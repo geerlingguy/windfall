@@ -1,0 +1,143 @@
+/* SPDX-License-Identifier: MIT
+ * malum_mirror.h - the renderer's frames on the card's own outputs, without a copy to the CPU (WINDFALL_MIRROR).
+ *
+ * The protocol of include/rx_scanout.h, which PectinMetal's compositor speaks too: each finished screen is converted
+ * into one of five BGRA buffers in this process's VRAM and published, and pectin-amdgpu's mirror (`desktop --scanout`,
+ * root) flips the display to it. While no mirror is alive, frames go to WindowServer through the CPU as before.
+ * Needs no root here. Included by malum_gpud.c. */
+#include "rx_scanout.h"
+#include <mach/mach_time.h>
+
+unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc); /* ac_pectin_drm.c */
+
+static struct {
+    int state; /* 0: not set up, 1: ready, -1: cannot */
+    RvRxsFile *file;
+    const RvRxsAck *ack;
+    struct rwa_texture *buf[RV_RXS_BUFFERS];
+    unsigned w, h;
+    uint64_t seq;
+    double retry_at;
+} mir;
+
+/* the mirror's heartbeat is fresh */
+static int mirror_alive(void) {
+    if (!mir.ack) {
+        if (now_ms() < mir.retry_at) return 0;
+        mir.retry_at = now_ms() + 500;
+        int fd = open(RV_RXS_ACK_PATH, O_RDONLY | O_NOFOLLOW);
+        struct stat st;
+        if (fd < 0) return 0;
+        void *m = !fstat(fd, &st) && st.st_size >= RV_RXS_FILE_BYTES
+                      ? mmap(NULL, RV_RXS_FILE_BYTES, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+        close(fd);
+        if (m == MAP_FAILED) return 0;
+        mir.ack = m;
+    }
+    if (mir.ack->magic != RV_RXS_ACK_MAGIC || mir.ack->version != RV_RXS_VERSION) return 0;
+    const uint64_t beat = __atomic_load_n(&mir.ack->beat, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    return beat && (now < beat || now - beat < RV_RXS_BEAT_TICKS);
+}
+
+static int mirror_setup(const struct tex *e) {
+    char why[300] = "";
+    const unsigned pitch = (e->w * 4 + 255) & ~255u, step = (pitch * e->h + (1u << 20) - 1) >> 20; /* MiB each */
+    uint64_t mc = 0;
+    mir.state = -1;
+    const unsigned at = ac_pectin_scanout_alloc((uint64_t)step * RV_RXS_BUFFERS << 20, &mc);
+    if (!at) {
+        printf("mirror: no VRAM for %u scanout buffers\n", RV_RXS_BUFFERS);
+        return 0;
+    }
+    struct rwa_texture_shape sh = {.pixel_format = 80, /* BGRA8Unorm: the screen's halves are gamma-encoded */
+                                   .type = 2, .width = e->w, .height = e->h, .depth = 1, .array_length = 1,
+                                   .mip_levels = 1, .sample_count = 1, .usage = 1 | 4};
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
+        mir.buf[i] = rwa_texture_from_surface(dev, &sh, (int)(at + i * step), 0, pitch, why, sizeof why);
+        if (!mir.buf[i]) {
+            printf("mirror: scanout buffer %u: %s\n", i, why);
+            return 0;
+        }
+    }
+    int fd = open(RV_RXS_PATH, O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
+    void *m = MAP_FAILED;
+    if (fd >= 0 && !ftruncate(fd, RV_RXS_FILE_BYTES))
+        m = mmap(NULL, RV_RXS_FILE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd >= 0) fchmod(fd, 0644), close(fd);
+    if (m == MAP_FAILED) {
+        printf("mirror: cannot write %s: %s\n", RV_RXS_PATH, strerror(errno));
+        return 0;
+    }
+    RvRxsFile *f = mir.file = m;
+    __atomic_store_n(&f->active, 0u, __ATOMIC_SEQ_CST);
+    f->head = 0;
+    memset(f->ring, 0, sizeof f->ring);
+    memset(f->owner, 0, sizeof f->owner);
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) f->mc[i] = mc + ((uint64_t)i * step << 20);
+    f->pid = getpid();
+    f->width = e->w, f->height = e->h, f->pitch = pitch, f->format = 0;
+    f->version = RV_RXS_VERSION, f->magic = RV_RXS_MAGIC;
+    __atomic_store_n(&f->generation, mach_absolute_time(), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&f->active, 1u, __ATOMIC_SEQ_CST);
+    mir.w = e->w, mir.h = e->h;
+    mir.state = 1;
+    printf("mirror: %ux%u screens go to %u scanout buffers at MC 0x%llx, without the CPU\n", e->w, e->h,
+           RV_RXS_BUFFERS, (unsigned long long)mc);
+    return 1;
+}
+
+/* Publish this screen. 1 when the mirror shows it; 0 leaves it to the copy through the CPU. */
+static int mirror_present(const struct tex *e) {
+    static int want = -1;
+    char why[300] = "";
+    if (want < 0) {
+        const char *v = getenv("MALUM_GPU_MIRROR");
+        want = v && v[0] == '1';
+    }
+    if (!want || mir.state < 0 || !mirror_alive() || (!mir.state && !mirror_setup(e))) return 0;
+    if (e->w != mir.w || e->h != mir.h) return 0;
+    RvRxsFile *f = mir.file;
+    /* before the mirror follows this generation, its taken and pending belong to another */
+    const int follows = __atomic_load_n(&mir.ack->generation, __ATOMIC_ACQUIRE) == f->generation;
+    const uint64_t seq = mir.seq + 1;
+    unsigned slot = RV_RXS_BUFFERS;
+    for (unsigned tried = 0; tried < 1u << RV_RXS_BUFFERS && slot == RV_RXS_BUFFERS;) {
+        const uint64_t taken = follows ? __atomic_load_n(&mir.ack->taken, __ATOMIC_SEQ_CST) : 0;
+        const uint64_t pend = follows ? __atomic_load_n(&mir.ack->pending, __ATOMIC_SEQ_CST) : 0;
+        unsigned best = RV_RXS_BUFFERS;
+        for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
+            const uint64_t o = f->owner[i];
+            if (tried >> i & 1 || (o && (o == mir.seq || o == taken || o == pend))) continue;
+            if (best == RV_RXS_BUFFERS || o < f->owner[best]) best = i;
+        }
+        if (best == RV_RXS_BUFFERS) break;
+        const uint64_t was = f->owner[best];
+        __atomic_store_n(&f->owner[best], seq, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (was && follows && (__atomic_load_n(&mir.ack->pending, __ATOMIC_SEQ_CST) == was ||
+                               __atomic_load_n(&mir.ack->taken, __ATOMIC_SEQ_CST) == was)) {
+            __atomic_store_n(&f->owner[best], was, __ATOMIC_SEQ_CST); /* the display has just taken it */
+            tried |= 1u << best;
+            continue;
+        }
+        slot = best;
+    }
+    if (slot == RV_RXS_BUFFERS) return 0;
+    unsigned o[3] = {0, 0, 0}, sz[3] = {e->w, e->h, 1};
+    if (rwa_texture_copy(e->t, 0, 0, o, sz, mir.buf[slot], 0, 0, o, why, sizeof why) ||
+        rwa_finish(dev, why, sizeof why)) {
+        printf("mirror: %s\n", why);
+        __atomic_store_n(&f->owner[slot], 0ull, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    RvRxsFrame *r = &f->ring[seq % RV_RXS_RING];
+    __atomic_store_n(&r->seq, 0ull, __ATOMIC_SEQ_CST);
+    r->index = slot;
+    r->fence = 0; /* finished above */
+    r->pi = 0;    /* shown at once */
+    r->handle = 0;
+    __atomic_store_n(&r->seq, seq, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&f->head, seq, __ATOMIC_SEQ_CST);
+    mir.seq = seq;
+    return 1;
+}

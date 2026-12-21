@@ -1501,6 +1501,10 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
 }
 #endif
 
+#ifdef WINDFALL_MIRROR
+#include "malum_mirror.h"
+#endif
+
 static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     char why[300] = "";
     memset(rep, 0, sizeof *rep);
@@ -1572,7 +1576,17 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     double t2 = now_ms();
     const unsigned shown = m->dw ? 0 : scanout_copy(e, m->slot, x, y, w, h);
     rep->slot = shown;
-    const int to_cpu = m->dw || !scanout_only; /* else WindowServer keeps its old pixels: the screen is the card's */
+    int to_cpu = m->dw || !scanout_only; /* else WindowServer keeps its old pixels: the screen is the card's */
+#ifdef WINDFALL_MIRROR
+    static unsigned stale; /* WindowServer's framebuffers (by slot) that missed pixels while the mirror showed ours */
+    if (!m->dw && m->slot && mirror_present(e)) {
+        to_cpu = 0;
+        stale = ~0u;
+    } else if (!m->dw && m->slot && stale >> (m->slot & 31) & 1) {
+        x = y = 0, w = e->w, h = e->h;
+        stale &= ~(1u << (m->slot & 31));
+    }
+#endif
     if (!to_cpu && rwa_finish(dev, why, sizeof why)) printf("scanout finish: %s\n", why);
     double t3 = now_ms();
     if (timed) tm_sum[2] += t3 - t2;

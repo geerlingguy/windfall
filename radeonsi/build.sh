@@ -223,7 +223,7 @@ if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ] && [ "${2:-}" != --no-llvm ]; then
 fi
 for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$STITCH" \
          "$PROJECT/renderer/sw_stubs.c"; do
-    "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" -DTARGET_ALTRA=1 -DGALLIUM_RADEONSI "${RINC[@]}" -O2 -g \
+    "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" -DTARGET_ALTRA=1 -DGALLIUM_RADEONSI -DWINDFALL_MIRROR=1 "${RINC[@]}" -O2 -g \
         -std=gnu11 -w -fno-math-errno -fno-trapping-math -c "$f" -o "$ROOT/obj/$(basename "$f" .c).o"
 done
 case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
