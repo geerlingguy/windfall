@@ -1,11 +1,12 @@
 #!/bin/sh
 # Runs desk-auto.sh as a background login item (a LaunchAgent), so the card mirrors the
 # Pi's desktop with no Terminal window open:
-#   sh desk-agent.sh install [path to pectin-amdgpu, default ~/pectin-amdgpu]
+#   sh desk-agent.sh install [--gfx-init "ARGS"] [path to pectin-amdgpu, default ~/pectin-amdgpu]
 #   sh desk-agent.sh uninstall | restart | status
 # The agent uses `desktop --scanout`, which needs no Screen Recording permission, so it
-# works outside Terminal. Run `sudo ./pectin-amdgpu gfx-init ...` after each boot as
-# before; until then the agent waits. Log: ~/Library/Logs/pectin-desk.log
+# works outside Terminal. With --gfx-init, the agent runs `sudo pectin-amdgpu gfx-init ARGS`
+# (from the tool's folder) once the card is up after each boot; without it, run gfx-init by hand
+# and the agent waits. Log: ~/Library/Logs/pectin-desk.log
 set -eu
 label=org.pectin.desk-mirror
 plist=$HOME/Library/LaunchAgents/$label.plist
@@ -14,7 +15,16 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 case ${1:-status} in
 install)
-    tool=${2:-$HOME/pectin-amdgpu}
+    shift
+    support="$HOME/Library/Application Support/pectin"
+    mkdir -p "$support"
+    if [ "${1:-}" = --gfx-init ]; then
+        printf '%s\n' "${2:?--gfx-init needs its arguments in one string}" >"$support/gfx-init.args"
+        shift 2
+    else
+        rm -f "$support/gfx-init.args"
+    fi
+    tool=${1:-$HOME/pectin-amdgpu}
     case $tool in /*) ;; *) tool=$(pwd)/$tool ;; esac
     mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$HOME/Library/Application Support/pectin"
     script="$HOME/Library/Application Support/pectin/desk-auto.sh"

@@ -1,0 +1,177 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Build Mesa's radeonsi for macOS over Windfall's kernel interface (ac_pectin_drm.c), and si_probe, its check.
+#
+# Mesa is the 26.3.2 archive aco/build.sh uses (shared download), unpacked on its own with radeonsi/mesa-26.patch
+# only, and built with ACO and no LLVM. libdrm and libelf are headers only: ac_pectin_drm.c stands in for libdrm,
+# mac_stubs.c for libelf.
+#
+# Usage: radeonsi/build.sh [mac|zig]
+#   mac  on a Mac, with the Command Line Tools (meson, ninja, python3 with mako)
+#   zig  on Linux, without Apple's SDK (ZIG=path/to/zig; libelf headers from libelf-dev), as CI and the Altra do
+# Output: build/radeonsi/si_probe (WINDFALL_RADEONSI_BUILD to move it)
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PROJECT="$(cd "$HERE/.." && pwd)"
+ROOT="${WINDFALL_RADEONSI_BUILD:-$PROJECT/build/radeonsi}"
+INPUTS="${PECTIN_INPUTS:-$PROJECT/build/pectin-aco/inputs}"
+ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.2.tar.xz}"
+mode="${1:-$( [ "$(uname)" = Darwin ] && echo mac || echo zig )}"
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+mkdir -p "$ROOT"
+ROOT="$(cd "$ROOT" && pwd)"
+export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
+
+if [ ! -f "$ARCHIVE" ]; then
+    mkdir -p "$(dirname "$ARCHIVE")"
+    curl -fsSL --retry 3 -o "$ARCHIVE.tmp" https://archive.mesa3d.org/mesa-26.3.2.tar.xz
+    mv "$ARCHIVE.tmp" "$ARCHIVE"
+fi
+test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d ||
+    { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
+MESA="$ROOT/mesa"
+revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2 barrier-1) | sha256 | cut -d' ' -f1)
+if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
+    tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
+    tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
+    (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-26.patch")
+    # radeonsi writes the context defaults itself instead of trusting CLEAR_STATE, whose table gfx-init doesn't load:
+    # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_PECTIN_CLEAR_STATE=1 trusts CLEAR_STATE again.
+    perl -0pi -e 's/^(\s*)(info->has_clear_state\s*=[^;]*;)/$1$2\n$1if (!getenv("AC_PECTIN_CLEAR_STATE") || getenv("AC_PECTIN_CLEAR_STATE")[0] != \x271\x27)\n$1   info->has_clear_state = false;/m or die "has_clear_state not found\n"' \
+        "$tmp/src/amd/common/ac_gpu_info.c"
+    grep -q '^#include <stdlib.h>' "$tmp/src/amd/common/ac_gpu_info.c" ||
+        perl -0pi -e 's/^(#include )/#include <stdlib.h>\n$1/m' "$tmp/src/amd/common/ac_gpu_info.c"
+    # macOS has no pthread barrier, and Mesa's fallback util_barrier_wait() returned true in every thread, so
+    # util_queue_finish_execute() could destroy the barrier while another thread still woke from it: si_probe froze
+    # on exit with an empty shader cache (RSI-9, 4 of 12; 0 of 24 with this). Only the last thread out gets true.
+    perl -0pi -e '$n = s/^(\s*)unsigned waiters;/$1unsigned waiters;\n$1unsigned leaving;/m; $n or die "u_thread.h: waiters not found\n"' \
+        "$tmp/src/util/u_thread.h"
+    perl -0pi -e '$i = 0; s/barrier->waiters = 0;/++$i == 1 ? "barrier->waiters = 0;\n   barrier->leaving = 0;" : "barrier->waiters = 0;\n      barrier->leaving = barrier->count;"/ge; $i == 2 or die "u_thread.c: $i waiters resets\n"; s/mtx_unlock\(&barrier->mutex\);(\s*)return true;/const bool last = --barrier->leaving == 0;\n   mtx_unlock(&barrier->mutex);$1return last;/ or die "u_thread.c: return true not found\n"' \
+        "$tmp/src/util/u_thread.c"
+    echo "$revision" > "$tmp/.revision"
+    rm -rf "$MESA" "$ROOT/mesa-build"
+    mv "$tmp" "$MESA"
+fi
+
+# libdrm 2.4.133 (MIT): headers only
+# (an archive, not a clone: Remote Control's sandbox can't write git's hook templates)
+DRM="$ROOT/libdrm"
+DRM_COMMIT=cb4669afe87470752643f46c81bddb45b0db48e4
+if [ "$(cat "$DRM/.revision" 2>/dev/null)" != "$DRM_COMMIT" ]; then
+    curl -fsSL --retry 3 -o "$ROOT/libdrm.tar.gz" \
+        "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
+    gzip -dc "$ROOT/libdrm.tar.gz" > "$ROOT/libdrm.tar"
+    test "$(git get-tar-commit-id < "$ROOT/libdrm.tar")" = "$DRM_COMMIT" || { echo "Unexpected libdrm archive" >&2; exit 1; }
+    rm -rf "$DRM"
+    mkdir "$DRM"
+    tar -xf "$ROOT/libdrm.tar" -C "$DRM" --strip-components 1
+    echo "$DRM_COMMIT" > "$DRM/.revision"
+    rm -f "$ROOT/libdrm.tar" "$ROOT/libdrm.tar.gz"
+fi
+PC="$ROOT/pc"
+ELF="$ROOT/elf"
+mkdir -p "$PC" "$ELF" "$ROOT/obj"
+for n in libdrm libdrm_amdgpu; do
+    printf 'Name: %s\nDescription: headers only\nVersion: 2.4.133\nCflags: -I%s -I%s -I%s\nLibs:\n' "$n" \
+        "$DRM" "$DRM/include/drm" "$DRM/amdgpu" > "$PC/$n.pc"
+done
+printf 'Name: libelf\nDescription: headers only\nVersion: 0.192\nCflags: -I%s\nLibs:\n' "$ELF" > "$PC/libelf.pc"
+printf 'Name: zlib\nDescription: the system zlib\nVersion: 1.2.12\nCflags:\nLibs: -lz\n' > "$PC/zlib.pc"
+
+# Mesa's util headers (libsync.h) the way Linux builds find them through libdrm's include path
+ARGS="'-DHAVE_TSERVER', '-I$MESA/src/util', '-I$DRM', '-I$DRM/include/drm', '-I$DRM/amdgpu'"
+case "$mode" in
+mac)
+    SDK="$(xcrun --sdk macosx --show-sdk-path)"
+    CC="$(xcrun -f clang)" CXX="$(xcrun -f clang++)" AR="$(xcrun -f ar)"
+    FLAGS=(-arch arm64 -mmacosx-version-min=15.0 -isysroot "$SDK")
+    TBDS=(-framework IOKit -framework CoreFoundation -lz)
+    # no libelf on macOS: radeonsi needs its declarations only (mac_stubs.c)
+    cp "$HERE/compat/"{libelf.h,gelf.h,elf.h} "$ELF/"
+    MACHINE=""
+    ;;
+zig)
+    : "${ZIG:?set ZIG to zig}"
+    mkdir -p "$ROOT/bin"
+    for t in cc c++; do printf '#!/bin/sh\nexec %s %s -target aarch64-macos.15.0 "$@"\n' "$ZIG" "$t" > "$ROOT/bin/$t"; done
+    for t in ar ranlib; do printf '#!/bin/sh\nexec %s %s "$@"\n' "$ZIG" "$t" > "$ROOT/bin/$t"; done
+    chmod +x "$ROOT/bin/"*
+    CC="$ROOT/bin/cc" CXX="$ROOT/bin/c++" AR="$ROOT/bin/ar"
+    FLAGS=()
+    TBDS=("$PROJECT/amdgpu/IOKit.tbd" "$HERE/CoreFoundation.tbd" "$HERE/libz.tbd")
+    cp /usr/include/{zlib,zconf}.h "$ELF/"
+    cp "$HERE/compat/"{libelf.h,gelf.h,elf.h} "$ELF/"
+    ARGS+=", '-I$ELF'"
+    MACHINE="[host_machine]
+system = 'darwin'
+subsystem = 'macos'
+kernel = 'xnu'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'"
+    ;;
+*) echo "usage: $0 [mac|zig]" >&2; exit 2 ;;
+esac
+flags=""
+for f in ${FLAGS[@]+"${FLAGS[@]}"}; do flags+="'$f', "; done
+cat > "$ROOT/cross.ini" <<EOF
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+objc = '$CC'
+ar = '$AR'
+pkg-config = 'pkg-config'
+[properties]
+pkg_config_libdir = '$PC'
+needs_exe_wrapper = true
+[built-in options]
+c_args = [$flags$ARGS]
+cpp_args = [$flags$ARGS]
+c_link_args = [${flags%, }]
+cpp_link_args = [${flags%, }]
+$MACHINE
+EOF
+
+BUILD="$ROOT/mesa-build"
+config="$(cat "$ROOT/cross.ini"; echo "$revision")"
+if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "$BUILD/.windfall-config" 2>/dev/null)" != "$config" ]; then
+    rm -rf "$BUILD"
+    PKG_CONFIG_LIBDIR="$PC" meson setup "$BUILD" "$MESA" --cross-file "$ROOT/cross.ini" --wrap-mode=nodownload \
+        -Dbuildtype=release -Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dllvm=disabled -Damd-use-llvm=false \
+        -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+        -Dvideo-codecs= -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=enabled \
+        -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dbuild-tests=false -Dtools= -Dperfetto=false > "$ROOT/meson-setup.log" || { tail -30 "$ROOT/meson-setup.log"; exit 1; }
+    printf '%s' "$config" > "$BUILD/.windfall-config"
+fi
+# Every archive the radeonsi target pulls in, from the build graph rather than a list that drifts with Mesa.
+ninja -k 0 -C "$BUILD" src/gallium/drivers/radeonsi/libradeonsi.a > "$ROOT/ninja.log" ||
+    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
+LIBS=()
+while IFS= read -r l; do LIBS+=("$BUILD/$l"); done < <(ninja -C "$BUILD" -t targets all | sed -n 's/^\(src\/[^:]*\.a\): .*/\1/p' |
+    grep -E '^src/(gallium/(drivers/radeonsi/|winsys/(amdgpu|radeon)/|auxiliary/libgallium(vl)?\.a$)|amd/(common|compiler|addrlib|vpelib|gmlib|lanczoslib)/|compiler/(nir/|spirv/|libcompiler\.a$)|util/|c11/)' |
+    grep -v test | sort -u)
+ninja -k 0 -C "$BUILD" "${LIBS[@]#"$BUILD/"}" >> "$ROOT/ninja.log" ||
+    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
+
+# radeonsi's own defines, as meson passed them to si_pipe.c
+DEFS=()
+while IFS= read -r d; do DEFS+=("$d"); done < <(python3 - "$BUILD/compile_commands.json" <<'PY'
+import json, shlex, sys
+for e in json.load(open(sys.argv[1])):
+    if e["file"].endswith("radeonsi/si_pipe.c"):
+        args = e.get("arguments") or shlex.split(e["command"])
+        print("\n".join(a for a in args if a.startswith("-D") and "PACKAGE_VERSION" not in a))
+        break
+PY
+)
+INC=(-I"$PROJECT/include" -I"$MESA/include" -I"$MESA/src" -I"$MESA/src/gallium/include" -I"$MESA/src/gallium/auxiliary"
+     -I"$MESA/src/gallium/drivers" -I"$MESA/src/amd/common" -I"$MESA/src/amd" -I"$MESA/src/util"
+     -I"$MESA/include/drm-uapi" -I"$BUILD/src" -I"$BUILD/src/util" -I"$BUILD/src/amd/common"
+     -I"$BUILD/src/gallium/drivers/radeonsi" -I"$DRM" -I"$DRM/include/drm" -I"$DRM/amdgpu" -I"$ELF")
+for f in ac_pectin_drm vram_fixup mac_stubs test/si_probe; do
+    "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" "${INC[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-parameter \
+        -c "$HERE/$f.c" -o "$ROOT/obj/$(basename "$f").o"
+done
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{si_probe,ac_pectin_drm,vram_fixup,mac_stubs}.o "${LIBS[@]}" \
+    "${TBDS[@]}" -o "$ROOT/si_probe"
+ls -l "$ROOT/si_probe"

@@ -37,6 +37,17 @@ modeset_all() {
     done
 }
 
+# gfx-init arguments written by `desk-agent.sh install --gfx-init`: start the GPU after boot.
+gfxargs="$HOME/Library/Application Support/pectin/gfx-init.args"
+gfx_init() {
+    [ -f "$gfxargs" ] || return 0
+    "$name" gfx-ready && return 0
+    echo "$(date '+%H:%M:%S') starting the GPU: gfx-init $(cat "$gfxargs")"
+    # shellcheck disable=SC2046,SC2024 # the file holds several arguments; the log is the user's
+    sudo "$name" gfx-init $(cat "$gfxargs") >>"$HOME/Library/Logs/pectin-gfx-init.log" 2>&1 ||
+        echo "$(date '+%H:%M:%S') gfx-init failed (see ~/Library/Logs/pectin-gfx-init.log)"
+}
+
 last=""
 moded="" # connectors whose modes are set; a retry after a quick failure keeps them
 while :; do
@@ -52,6 +63,7 @@ while :; do
         modeset_all "$cons" "$moded" || { sleep 5; continue; }
         moded=$cons
     fi
+    gfx_init
     echo "$(date '+%H:%M:%S') mirroring the main display"
     started=$(date +%s)
     # --scanout costs WindowServer nothing; older kernels lack it, so fall back to screen capture.

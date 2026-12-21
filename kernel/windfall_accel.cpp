@@ -371,6 +371,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         return kIOReturnSuccess;
     }
 #endif
+    const uint32_t outCapacity = args->scalarOutputCount; // INFO answers 9 values to a caller with room for them
     args->scalarOutputCount = kOut[selector];
 #if WF_HOST_CAPS & WF_CAP_MIRROR
     if (selector == WF_SEL_MIRROR) {
@@ -412,7 +413,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     if (selector == WF_SEL_INFO) {
         const uint64_t info[9] = {a->ready, a->vramBytes, a->vramMiB, a->fbMc, a->clientOffset, a->clientBytes,
                                   a->ready ? fence_value(a) : 0, WF_ABI_VERSION, WF_HOST_CAPS};
-        const unsigned n = args->scalarOutputCount >= 9 ? 9 : 7;
+        const unsigned n = outCapacity >= 9 ? 9 : 7;
         for (unsigned i = 0; i < n; ++i) out[i] = info[i];
         args->scalarOutputCount = n;
     } else if (selector == WF_SEL_SUBMIT) {

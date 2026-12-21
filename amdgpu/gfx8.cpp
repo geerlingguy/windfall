@@ -1023,8 +1023,8 @@ void emit_fence(Ring &ring, uint64_t addr, uint32_t seq) { // gfx_v8_0_ring_emit
 // Diagnostics
 // ---------------------------------------------------------------------------
 void dump_cp(const Gpu &g) {
-    printf("  GRBM_STATUS 0x%08x GRBM_STATUS2 0x%08x SRBM_STATUS 0x%08x\n", g.rd(mmGRBM_STATUS), g.rd(mmGRBM_STATUS2),
-           g.rd(mmSRBM_STATUS));
+    printf("  GRBM_STATUS 0x%08x GRBM_STATUS2 0x%08x SE0 0x%08x SE1 0x%08x SRBM_STATUS 0x%08x\n", g.rd(mmGRBM_STATUS),
+           g.rd(mmGRBM_STATUS2), g.rd(mmGRBM_STATUS_SE0), g.rd(mmGRBM_STATUS_SE1), g.rd(mmSRBM_STATUS));
     printf("  CP_ME_CNTL 0x%08x CP_MEC_CNTL 0x%08x CP_STAT 0x%08x CP_BUSY_STAT 0x%08x CP_CPF_STATUS 0x%08x\n",
            g.rd(mmCP_ME_CNTL), g.rd(mmCP_MEC_CNTL), g.rd(mmCP_STAT), g.rd(mmCP_BUSY_STAT), g.rd(mmCP_CPF_STATUS));
     printf("  CP_STALLED_STAT1/2/3 0x%08x 0x%08x 0x%08x\n", g.rd(mmCP_STALLED_STAT1), g.rd(mmCP_STALLED_STAT2),
@@ -1171,6 +1171,34 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
 
 } // namespace
 
+// The draw state the hardware holds now (offsets from Mesa's sid.h), to see why a draw stalls in the vertex stage:
+// a shader address, a stage enable or an export format that radeonsi set wrong, or a default nobody set.
+void dump_3d(const Gpu &g) {
+    struct Reg { const char *name; uint32_t reg; };
+    static const Reg regs[] = {
+        {"SPI_SHADER_PGM_LO_VS", 0x2c48}, {"SPI_SHADER_PGM_HI_VS", 0x2c49}, {"SPI_SHADER_PGM_RSRC1_VS", 0x2c4a},
+        {"SPI_SHADER_PGM_RSRC2_VS", 0x2c4b}, {"SPI_SHADER_PGM_RSRC3_VS", 0x2c46},
+        {"SPI_SHADER_LATE_ALLOC_VS", 0x2c47}, {"SPI_SHADER_PGM_LO_PS", 0x2c08},
+        {"SPI_SHADER_PGM_HI_PS", 0x2c09}, {"SPI_SHADER_PGM_RSRC1_PS", 0x2c0a}, {"SPI_SHADER_PGM_RSRC2_PS", 0x2c0b},
+        {"SPI_SHADER_PGM_RSRC3_PS", 0x2c07}, {"VGT_SHADER_STAGES_EN", 0xa2d5}, {"VGT_GS_MODE", 0xa290},
+        {"VGT_PRIMITIVE_TYPE", 0xc242}, {"VGT_MAX_VTX_INDX", 0xa100}, {"VGT_MIN_VTX_INDX", 0xa101},
+        {"VGT_INDX_OFFSET", 0xa102}, {"IA_MULTI_VGT_PARAM", 0xa2aa}, {"VGT_REUSE_OFF", 0xa2ad},
+        {"VGT_VTX_CNT_EN", 0xa2ae}, {"VGT_OUT_DEALLOC_CNTL", 0xa317}, {"VGT_VERTEX_REUSE_BLOCK_CNTL", 0xa316},
+        {"SPI_VS_OUT_CONFIG", 0xa1b1}, {"SPI_SHADER_POS_FORMAT", 0xa1c3}, {"SPI_SHADER_Z_FORMAT", 0xa1c4},
+        {"SPI_SHADER_COL_FORMAT", 0xa1c5}, {"SPI_PS_INPUT_ENA", 0xa1b3}, {"SPI_PS_INPUT_ADDR", 0xa1b4},
+        {"SPI_PS_IN_CONTROL", 0xa1b6}, {"SPI_BARYC_CNTL", 0xa1b8}, {"SPI_TMPRING_SIZE", 0xa1ba},
+        {"PA_CL_VTE_CNTL", 0xa206}, {"PA_CL_CLIP_CNTL", 0xa204}, {"PA_SU_SC_MODE_CNTL", 0xa205},
+        {"PA_CL_VS_OUT_CNTL", 0xa207}, {"DB_SHADER_CONTROL", 0xa203}, {"CB_TARGET_MASK", 0xa08e},
+        {"CB_SHADER_MASK", 0xa08f}, {"CB_COLOR_CONTROL", 0xa202}, {"CB_COLOR0_BASE", 0xa318},
+        {"CB_COLOR0_INFO", 0xa31c}, {"CB_COLOR0_ATTRIB", 0xa31d}, {"PA_SC_RASTER_CONFIG", 0xa0d4},
+        {"PA_SC_RASTER_CONFIG_1", 0xa0d5}, {"PA_SC_FIFO_SIZE", 0x22f3}, {"PA_SC_IF_FIFO_SIZE", 0x22f5},
+        {"VGT_CNTL_STATUS", 0x223c}, {"SPI_CONFIG_CNTL", 0x2440}, {"SPI_CONFIG_CNTL_1", 0x244f},
+    };
+    for (size_t i = 0; i < sizeof regs / sizeof regs[0]; ++i)
+        printf("  %s 0x%08x%s", regs[i].name, g.rd(regs[i].reg),
+               i % 4 == 3 || i + 1 == sizeof regs / sizeof regs[0] ? "\n" : "");
+}
+
 void gfx_status(const Bus &bus) {
     Gpu g{bus};
     if (!init_layout(g)) return;
@@ -1178,6 +1206,10 @@ void gfx_status(const Bus &bus) {
     dump_mc(g);
     printf("Graphics engine:\n");
     dump_cp(g);
+    printf("Draw state:\n");
+    dump_3d(g);
+    const unsigned waves = dump_waves(g, 16);
+    printf("  %u live wave(s)%s\n", waves, waves > 16 ? " (first 16 shown)" : "");
     printf("SMC (PCI %04x rev %02x):\n", bus.deviceId, bus.revision);
     dump_smc(g);
     print_thermal(bus);

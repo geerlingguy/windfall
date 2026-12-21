@@ -86,3 +86,20 @@ jobs:
         run: aco/build.sh
       - name: PectinPolaris.bundle and polaris-metal-test
         run: metal/build.sh
+
+  radeonsi:
+    # Mesa's radeonsi for macOS over Windfall's kernel interface, cross-built like the malum job
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zlib1g-dev bison flex
+          pip install --user ziglang==0.17.1 meson mako pyyaml packaging
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          key: mesa-26.3.2
+      - name: radeonsi and si_probe
+        run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" radeonsi/build.sh zig
