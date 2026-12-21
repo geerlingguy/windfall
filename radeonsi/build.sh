@@ -218,4 +218,7 @@ done
 case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
 "$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,ac_pectin_drm,vram_fixup,mac_stubs}.o \
     "$ROOT/obj/$(basename "$STITCH" .c).o" "${LIBS[@]}" ${LLVM_LINK[@]+"${LLVM_LINK[@]}"} "${TBDS[@]}" -o "$ROOT/malum_gpud"
-ls -l "$ROOT/malum_gpud"
+# rec_replay: plays a MALUM_GPU_RECORD recording into a renderer (MALUM_GPU_FIFO), to test it without WindowServer
+"$CC" ${FLAGS[@]+"${FLAGS[@]}"} -O2 -std=gnu11 -Wall -c "$HERE/test/rec_replay.c" -o "$ROOT/obj/rec_replay.o"
+"$CC" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/rec_replay.o" -o "$ROOT/rec_replay"
+ls -l "$ROOT/malum_gpud" "$ROOT/rec_replay"
