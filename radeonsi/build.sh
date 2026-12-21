@@ -117,8 +117,7 @@ if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "$BUILD/.windfall-config" 2>/dev/nu
         -Dbuildtype=release -Dgallium-drivers=radeonsi -Dvulkan-drivers= -Dllvm=disabled -Damd-use-llvm=false \
         -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
         -Dvideo-codecs= -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dshader-cache=enabled \
-        -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dbuild-tests=false -Dtools= -Dperfetto=false \
-        -Damd-options= > "$ROOT/meson-setup.log" || { tail -30 "$ROOT/meson-setup.log"; exit 1; }
+        -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dbuild-tests=false -Dtools= -Dperfetto=false > "$ROOT/meson-setup.log" || { tail -30 "$ROOT/meson-setup.log"; exit 1; }
     printf '%s' "$config" > "$BUILD/.windfall-config"
 fi
 # Every archive the radeonsi target pulls in, from the build graph rather than a list that drifts with Mesa.
