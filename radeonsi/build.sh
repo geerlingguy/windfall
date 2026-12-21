@@ -41,11 +41,19 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
 fi
 
 # libdrm 2.4.133 (MIT): headers only
+# (an archive, not a clone: Remote Control's sandbox can't write git's hook templates)
 DRM="$ROOT/libdrm"
-if [ "$(git -C "$DRM" rev-parse HEAD 2>/dev/null)" != cb4669afe87470752643f46c81bddb45b0db48e4 ]; then
+DRM_COMMIT=cb4669afe87470752643f46c81bddb45b0db48e4
+if [ "$(cat "$DRM/.revision" 2>/dev/null)" != "$DRM_COMMIT" ]; then
+    curl -fsSL --retry 3 -o "$ROOT/libdrm.tar.gz" \
+        "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
+    gzip -dc "$ROOT/libdrm.tar.gz" > "$ROOT/libdrm.tar"
+    test "$(git get-tar-commit-id < "$ROOT/libdrm.tar")" = "$DRM_COMMIT" || { echo "Unexpected libdrm archive" >&2; exit 1; }
     rm -rf "$DRM"
-    git clone -q --depth 1 -b libdrm-2.4.133 https://gitlab.freedesktop.org/mesa/libdrm.git "$DRM"
-    test "$(git -C "$DRM" rev-parse HEAD)" = cb4669afe87470752643f46c81bddb45b0db48e4
+    mkdir "$DRM"
+    tar -xf "$ROOT/libdrm.tar" -C "$DRM" --strip-components 1
+    echo "$DRM_COMMIT" > "$DRM/.revision"
+    rm -f "$ROOT/libdrm.tar" "$ROOT/libdrm.tar.gz"
 fi
 PC="$ROOT/pc"
 ELF="$ROOT/elf"
