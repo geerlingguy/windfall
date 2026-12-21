@@ -25,6 +25,9 @@
 #include "util/xmlconfig.h"
 #include "util/driconf.h"
 #include "util/format/u_format.h"
+#include "util/u_draw.h"
+#include "util/u_helpers.h"
+#include "util/u_simple_shaders.h"
 
 #ifdef SI_RECORD
 #include "ac_linux_drm.h"
@@ -212,6 +215,142 @@ static void texture_test(struct pipe_screen *screen, struct pipe_context *ctx, c
    pipe_resource_reference(&tex, NULL);
 }
 
+/* Real 3D: a 256x256 tiled BGRA8 target with a Z32 depth buffer. A green quad at depth 0.5, a red triangle in front
+ * (0.25), a blue triangle behind (0.75, must be hidden), then a half-transparent white quad over the bottom-right
+ * corner with depth off and alpha blending. Checks pixel colours and counts. */
+static void triangle_test(struct pipe_screen *screen, struct pipe_context *ctx)
+{
+   struct pipe_resource ct = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM, .width0 = 256, .height0 = 256,
+      .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource zt = ct;
+   zt.format = PIPE_FORMAT_Z32_FLOAT;
+   zt.bind = PIPE_BIND_DEPTH_STENCIL;
+   struct pipe_resource *color = screen->resource_create(screen, &ct), *depth = screen->resource_create(screen, &zt);
+   if (!color || !depth) {
+      check("triangles: targets", false);
+      return;
+   }
+   /* x, y, z, w, r, g, b, a */
+   static const float v[][8] = {
+      {-1, -1, 0.5f, 1, 0, 1, 0, 1}, {1, -1, 0.5f, 1, 0, 1, 0, 1}, {-1, 1, 0.5f, 1, 0, 1, 0, 1},
+      {1, -1, 0.5f, 1, 0, 1, 0, 1}, {1, 1, 0.5f, 1, 0, 1, 0, 1}, {-1, 1, 0.5f, 1, 0, 1, 0, 1},
+      {-0.5f, -0.5f, 0.25f, 1, 1, 0, 0, 1}, {0.5f, -0.5f, 0.25f, 1, 1, 0, 0, 1}, {0, 0.5f, 0.25f, 1, 1, 0, 0, 1},
+      {-1, -1, 0.75f, 1, 0, 0, 1, 1}, {1, -1, 0.75f, 1, 0, 0, 1, 1}, {-1, 1, 0.75f, 1, 0, 0, 1, 1},
+      {0.6f, 0.6f, 0, 1, 1, 1, 1, 0.5f}, {1, 0.6f, 0, 1, 1, 1, 1, 0.5f}, {0.6f, 1, 0, 1, 1, 1, 1, 0.5f},
+      {1, 0.6f, 0, 1, 1, 1, 1, 0.5f}, {1, 1, 0, 1, 1, 1, 1, 0.5f}, {0.6f, 1, 0, 1, 1, 1, 1, 0.5f},
+   };
+   struct pipe_resource *vbuf =
+      pipe_buffer_create_with_data(ctx, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE, sizeof(v), v);
+   struct pipe_vertex_element ve[2] = {
+      {.src_offset = 0, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 32},
+      {.src_offset = 16, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 32},
+   };
+   void *velems = ctx->create_vertex_elements_state(ctx, 2, ve);
+   struct pipe_vertex_buffer vb = {.buffer.resource = vbuf};
+   const enum tgsi_semantic names[2] = {TGSI_SEMANTIC_POSITION, TGSI_SEMANTIC_COLOR};
+   const unsigned indexes[2] = {0, 0};
+   void *vs = util_make_vertex_passthrough_shader(ctx, 2, names, indexes, false);
+   void *fs = util_make_fragment_passthrough_shader(ctx, TGSI_SEMANTIC_COLOR, TGSI_INTERPOLATE_PERSPECTIVE, false);
+   struct pipe_rasterizer_state rs = {
+      .half_pixel_center = 1, .bottom_edge_rule = 1, .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = 1,
+      .line_width = 1, .point_size = 1,
+   };
+   void *rast = ctx->create_rasterizer_state(ctx, &rs);
+   struct pipe_depth_stencil_alpha_state zon = {.depth_enabled = 1, .depth_writemask = 1, .depth_func = PIPE_FUNC_LESS};
+   struct pipe_depth_stencil_alpha_state zoff = {0};
+   void *dsa_on = ctx->create_depth_stencil_alpha_state(ctx, &zon);
+   void *dsa_off = ctx->create_depth_stencil_alpha_state(ctx, &zoff);
+   struct pipe_blend_state opaque = {0}, mix = {0};
+   opaque.rt[0].colormask = PIPE_MASK_RGBA;
+   mix.rt[0].colormask = PIPE_MASK_RGBA;
+   mix.rt[0].blend_enable = 1;
+   mix.rt[0].rgb_func = mix.rt[0].alpha_func = PIPE_BLEND_ADD;
+   mix.rt[0].rgb_src_factor = mix.rt[0].alpha_src_factor = PIPE_BLENDFACTOR_SRC_ALPHA;
+   mix.rt[0].rgb_dst_factor = mix.rt[0].alpha_dst_factor = PIPE_BLENDFACTOR_INV_SRC_ALPHA;
+   void *b_opaque = ctx->create_blend_state(ctx, &opaque), *b_mix = ctx->create_blend_state(ctx, &mix);
+
+   struct pipe_framebuffer_state fb = {.width = 256, .height = 256, .layers = 1, .nr_cbufs = 1};
+   fb.cbufs[0] = (struct pipe_surface){.texture = color, .format = ct.format};
+   fb.zsbuf = (struct pipe_surface){.texture = depth, .format = zt.format};
+   ctx->set_framebuffer_state(ctx, &fb);
+   struct pipe_viewport_state vp = {.scale = {128, 128, 1}, .translate = {128, 128, 0}};
+   ctx->set_viewport_states(ctx, 0, 1, &vp);
+   ctx->set_sample_mask(ctx, ~0u);
+   ctx->bind_rasterizer_state(ctx, rast);
+   ctx->bind_vertex_elements_state(ctx, velems);
+   util_set_vertex_buffers(ctx, 1, false, &vb);
+   ctx->bind_vs_state(ctx, vs);
+   ctx->bind_fs_state(ctx, fs);
+
+   union pipe_color_union black = {.f = {0, 0, 0, 1}};
+   ctx->clear(ctx, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, NULL, &black, 1.0, 0);
+   ctx->bind_depth_stencil_alpha_state(ctx, dsa_on);
+   ctx->bind_blend_state(ctx, b_opaque);
+   util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, 0, 12); /* green, red, blue */
+   ctx->bind_depth_stencil_alpha_state(ctx, dsa_off);
+   ctx->bind_blend_state(ctx, b_mix);
+   util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, 12, 6); /* white at alpha 0.5 */
+   struct pipe_fence_handle *fence = NULL;
+   ctx->flush(ctx, &fence, 0);
+   screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
+   screen->fence_reference(screen, &fence, NULL);
+
+   struct pipe_transfer *t;
+   const uint32_t *px = pipe_texture_map(ctx, color, 0, 0, PIPE_MAP_READ, 0, 0, 256, 256, &t);
+   unsigned red = 0, green = 0, blue = 0, black_px = 0, mixed = 0, other = 0;
+   uint32_t at_center = 0, at_corner = 0, at_mix = 0;
+   for (unsigned y = 0; px && y < 256; y++)
+      for (unsigned x = 0; x < 256; x++) {
+         const uint32_t c = px[y * t->stride / 4 + x];
+         const unsigned r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
+         if (c == 0xffff0000u)
+            red++;
+         else if (c == 0xff00ff00u)
+            green++;
+         else if (c == 0xff0000ffu)
+            blue++;
+         else if (c == 0xff000000u)
+            black_px++;
+         else if (g == 0xff && r >= 0x7e && r <= 0x81 && b >= 0x7e && b <= 0x81)
+            mixed++;
+         else
+            other++;
+      }
+   if (px) {
+      at_center = px[128 * t->stride / 4 + 128];
+      at_corner = px[20 * t->stride / 4 + 20];
+      at_mix = px[240 * t->stride / 4 + 240];
+      ctx->texture_unmap(ctx, t);
+   }
+   /* red triangle: base 128 px, height 128 px = 8192; blended square: x and y from 0.6 to 1 = pixels 205-255, 51 x 51 = 2601 */
+   printf("triangles: red %u (want ~8192), green %u, blue %u (want 0), black %u (want 0), blended %u (want 2601), "
+          "other %u; centre 0x%08x corner 0x%08x blended 0x%08x\n",
+          red, green, blue, black_px, mixed, other, at_center, at_corner, at_mix);
+   check("triangles: depth test", px && blue == 0 && red > 7900 && red < 8500 && at_center == 0xffff0000u &&
+                                    at_corner == 0xff00ff00u);
+   check("triangles: blending", px && mixed > 2500 && mixed < 2700 && ((at_mix >> 8) & 0xff) == 0xff &&
+                                  (at_mix >> 16 & 0xff) >= 0x7e && (at_mix >> 16 & 0xff) <= 0x81);
+   check("triangles: coverage", px && black_px == 0 && other < 600);
+
+   struct pipe_framebuffer_state none = {0};
+   ctx->set_framebuffer_state(ctx, &none);
+   ctx->bind_vs_state(ctx, NULL);
+   ctx->bind_fs_state(ctx, NULL);
+   ctx->delete_vs_state(ctx, vs);
+   ctx->delete_fs_state(ctx, fs);
+   ctx->delete_rasterizer_state(ctx, rast);
+   ctx->delete_depth_stencil_alpha_state(ctx, dsa_on);
+   ctx->delete_depth_stencil_alpha_state(ctx, dsa_off);
+   ctx->delete_blend_state(ctx, b_opaque);
+   ctx->delete_blend_state(ctx, b_mix);
+   ctx->delete_vertex_elements_state(ctx, velems);
+   pipe_resource_reference(&vbuf, NULL);
+   pipe_resource_reference(&color, NULL);
+   pipe_resource_reference(&depth, NULL);
+}
+
 int main(int argc, char **argv)
 {
    if (argc != 2) {
@@ -389,6 +528,7 @@ int main(int argc, char **argv)
    texture_test(screen, ctx, "linear texture upload", PIPE_BIND_LINEAR, true);
    texture_test(screen, ctx, "tiled texture upload", 0, true);
    texture_test(screen, ctx, "texture clear", 0, false);
+   triangle_test(screen, ctx);
 
    pipe_resource_reference(&buf, NULL);
    ctx->destroy(ctx);
