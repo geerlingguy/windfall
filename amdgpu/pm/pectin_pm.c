@@ -204,14 +204,29 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     g_adev.asic_type = chip == 10 ? CHIP_POLARIS10 : chip == 12 ? CHIP_POLARIS12 : CHIP_POLARIS11;
     g_adev.mode_info.atom_context = &g_atom;
     g_adev.clock.spll.reference_freq = reference_clock();
-    /* amdgpu_device_get_pcie_info: the card supports gen1-3 at up to x8; the link runs where it trained */
+    /* amdgpu_device_get_pcie_info: gen1-3; widths up to the one the link trained at (the RX 460 is x8, the
+     * RX 580 x16). A narrower cap goes into the SMC's link levels, and the RX 580 left the bus as soon as
+     * the SMC changed engine level with x8 there. */
     g_adev.pm.pcie_gen_mask = CAIL_PCIE_LINK_SPEED_SUPPORT_GEN1 | CAIL_PCIE_LINK_SPEED_SUPPORT_GEN2 |
                               CAIL_PCIE_LINK_SPEED_SUPPORT_GEN3 | CAIL_ASIC_PCIE_LINK_SPEED_SUPPORT_GEN1 |
                               CAIL_ASIC_PCIE_LINK_SPEED_SUPPORT_GEN2 | CAIL_ASIC_PCIE_LINK_SPEED_SUPPORT_GEN3;
-    g_adev.pm.pcie_mlw_mask = CAIL_PCIE_LINK_WIDTH_SUPPORT_X1 | CAIL_PCIE_LINK_WIDTH_SUPPORT_X2 |
-                              CAIL_PCIE_LINK_WIDTH_SUPPORT_X4 | CAIL_PCIE_LINK_WIDTH_SUPPORT_X8 |
-                              CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X1 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X2 |
-                              CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X4 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X8;
+    {
+        /* LC_LINK_WIDTH_RD: 1 x1, 2 x2, 3 x4, 4 x8, 5 x12, 6 x16 */
+        static const uint32_t widths[] = {
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X1 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X1,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X2 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X2,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X4 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X4,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X8 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X8,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X12 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X12,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X16 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X16,
+        };
+        static const unsigned lanes[] = {1, 2, 4, 8, 12, 16};
+        unsigned rd = (cgs_rd_ind(NULL, CGS_IND_REG__PCIE, ixPCIE_LC_LINK_WIDTH_CNTL) >> 4) & 7;
+        if (rd < 1 || rd > 6) rd = 4; /* unknown: x8, what this code assumed before */
+        g_adev.pm.pcie_mlw_mask = 0;
+        for (unsigned k = 0; k < rd; ++k) g_adev.pm.pcie_mlw_mask |= widths[k];
+        printf("pm: PCIe link trained at x%u\n", lanes[rd - 1]);
+    }
     /* amdgpu_pp_feature_mask default (0xfff7bfff), without AVFS and PCIe DPM (see above) */
     g_adev.pm.pp_feature = 0xfff7bfff & ~(PP_AVFS_MASK | PP_PCIE_DPM_MASK);
     if (host->pp_feature) g_adev.pm.pp_feature = host->pp_feature;
