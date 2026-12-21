@@ -202,12 +202,20 @@ R="$PROJECT/renderer/metal"
 RINC=("${INC[@]}" -I"$R/rwa" -I"$R" -I"$PROJECT/compiler" -I"$MESA/src/compiler/air" -I"$MESA/src/compiler"
       -I"$MESA/src/gallium/winsys/sw" -I"$MESA/src/gallium/winsys"
       -I"$MESA/src/compiler/nir" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir" -I"$BUILD/src/gallium/auxiliary")
-for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$PROJECT/compiler/air_stitch.c" \
+# AIR stitching (app Metal) needs LLVM's bitcode reader: Homebrew's, linked statically, on a Mac that has it
+LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
+STITCH="$PROJECT/renderer/stitch_stubs.c" LLVM_LINK=()
+if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ]; then
+    STITCH="$PROJECT/compiler/air_stitch.c"
+    RINC+=(-I"$("$LLVM_CONFIG" --includedir)")
+    read -r -a LLVM_LINK <<< "$("$LLVM_CONFIG" --link-static --ldflags --libs bitreader bitwriter core --system-libs | tr '\n' ' ')"
+fi
+for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$STITCH" \
          "$PROJECT/renderer/sw_stubs.c"; do
     "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" -DTARGET_ALTRA=1 -DGALLIUM_RADEONSI "${RINC[@]}" -O2 -g \
         -std=gnu11 -w -fno-math-errno -fno-trapping-math -c "$f" -o "$ROOT/obj/$(basename "$f" .c).o"
 done
 case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
-"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_stitch,air_metal,sw_stubs,ac_pectin_drm,vram_fixup,mac_stubs}.o \
-    "${LIBS[@]}" "${TBDS[@]}" -o "$ROOT/malum_gpud"
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,ac_pectin_drm,vram_fixup,mac_stubs}.o \
+    "$ROOT/obj/$(basename "$STITCH" .c).o" "${LIBS[@]}" ${LLVM_LINK[@]+"${LLVM_LINK[@]}"} "${TBDS[@]}" -o "$ROOT/malum_gpud"
 ls -l "$ROOT/malum_gpud"
