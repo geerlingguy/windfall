@@ -67,7 +67,7 @@ What works on a Pi 5 with Pectin 7603996 or later (`pectin_dual_hdmi=1` too):
 |---|---|---|
 | Monitor or EDID emulator | One or more displays | Same desktop on all of them, at the Pi's resolution |
 | Pulled while running | One or more displays | Stays live; the Pi keeps its resolution while the mirror reads it |
-| Empty at boot | One or more displays | Live, but only 1024x768 (the firmware's headless screen) in the corner of the card's mode, no pointer |
+| Empty at boot | One or more displays | Live, but only 1024x768 (the firmware's headless screen) in the corner of the card's mode; plugging a monitor or emulator into HDMI0 later brings 1080p without a reboot |
 
 So for a card-only setup today, put an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
 All card displays show one picture at CRTC 0's size; a clone whose monitor prefers another size gets CRTC
