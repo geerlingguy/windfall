@@ -16,6 +16,9 @@
  * - PCIe DPM is off (no PP_PCIE_DPM_MASK): the SMC must not retrain the link
  *   to the Pi's root complex on its own.
  * - No display is reported (num_display 0), no interrupts are registered.
+ * - The PCIe width mask stops at the width the link trained at (x1 on the
+ *   Pi 5, x8 for the RX 460, x16 for the RX 580 on the Altra), as amdgpu's
+ *   platform cap does; the SMC's link levels must not ask for another width.
  */
 #include "pectin_pm.h"
 #include "amdgpu.h"
@@ -53,7 +56,11 @@ static const struct pectin_pm_host *g_host;
 void pm_udelay(unsigned us) { usleep(us); }
 
 static uint32_t rd(uint32_t r) { return g_host->rd(g_host->cookie, r); }
-static void wr(uint32_t r, uint32_t v) { g_host->wr(g_host->cookie, r, v); }
+static int g_trace; /* PECTIN_PM_TRACE=1: print every register write, to compare with what amdgpu sends */
+static void wr(uint32_t r, uint32_t v) {
+    if (g_trace) printf("pm: w %05x %08x\n", r, v);
+    g_host->wr(g_host->cookie, r, v);
+}
 
 static uint32_t cgs_rd(struct cgs_device *d, unsigned off) { (void)d; return rd(off); }
 static void cgs_wr(struct cgs_device *d, unsigned off, uint32_t v) { (void)d; wr(off, v); }
@@ -186,6 +193,7 @@ static bool voltages_sane(struct pp_hwmgr *hwmgr) {
 int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     (void)verbose;
     g_host = host;
+    g_trace = getenv("PECTIN_PM_TRACE") != NULL;
     g_cgs.base.ops = &pectin_cgs_ops;
     g_cgs.host = host;
     g_pdev.device = host->device;
@@ -199,16 +207,33 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     g_adev.asic_type = chip == 10 ? CHIP_POLARIS10 : chip == 12 ? CHIP_POLARIS12 : CHIP_POLARIS11;
     g_adev.mode_info.atom_context = &g_atom;
     g_adev.clock.spll.reference_freq = reference_clock();
-    /* amdgpu_device_get_pcie_info: the card supports gen1-3 at up to x8; the link runs where it trained */
+    /* amdgpu_device_get_pcie_info: gen1-3; widths up to the one the link trained at (the RX 460 is x8, the
+     * RX 580 x16). A narrower cap goes into the SMC's link levels, and the RX 580 left the bus as soon as
+     * the SMC changed engine level with x8 there. */
     g_adev.pm.pcie_gen_mask = CAIL_PCIE_LINK_SPEED_SUPPORT_GEN1 | CAIL_PCIE_LINK_SPEED_SUPPORT_GEN2 |
                               CAIL_PCIE_LINK_SPEED_SUPPORT_GEN3 | CAIL_ASIC_PCIE_LINK_SPEED_SUPPORT_GEN1 |
                               CAIL_ASIC_PCIE_LINK_SPEED_SUPPORT_GEN2 | CAIL_ASIC_PCIE_LINK_SPEED_SUPPORT_GEN3;
-    g_adev.pm.pcie_mlw_mask = CAIL_PCIE_LINK_WIDTH_SUPPORT_X1 | CAIL_PCIE_LINK_WIDTH_SUPPORT_X2 |
-                              CAIL_PCIE_LINK_WIDTH_SUPPORT_X4 | CAIL_PCIE_LINK_WIDTH_SUPPORT_X8 |
-                              CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X1 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X2 |
-                              CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X4 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X8;
+    {
+        /* LC_LINK_WIDTH_RD: 1 x1, 2 x2, 3 x4, 4 x8, 5 x12, 6 x16 */
+        static const uint32_t widths[] = {
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X1 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X1,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X2 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X2,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X4 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X4,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X8 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X8,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X12 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X12,
+            CAIL_PCIE_LINK_WIDTH_SUPPORT_X16 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X16,
+        };
+        static const unsigned lanes[] = {1, 2, 4, 8, 12, 16};
+        unsigned rd = (cgs_rd_ind(NULL, CGS_IND_REG__PCIE, ixPCIE_LC_LINK_WIDTH_CNTL) >> 4) & 7;
+        if (rd < 1 || rd > 6) rd = 4; /* unknown: x8, what this code assumed before */
+        g_adev.pm.pcie_mlw_mask = 0;
+        for (unsigned k = 0; k < rd; ++k) g_adev.pm.pcie_mlw_mask |= widths[k];
+        printf("pm: PCIe link trained at x%u\n", lanes[rd - 1]);
+    }
     /* amdgpu_pp_feature_mask default (0xfff7bfff), without AVFS and PCIe DPM (see above) */
     g_adev.pm.pp_feature = 0xfff7bfff & ~(PP_AVFS_MASK | PP_PCIE_DPM_MASK);
+    if (host->pp_feature) g_adev.pm.pp_feature = host->pp_feature;
+    printf("pm: feature mask 0x%x\n", g_adev.pm.pp_feature);
     g_adev.pm.ac_power = true;
     g_adev.gmc.vram_width = host->vram_width;
     g_adev.gmc.vram_type = AMDGPU_VRAM_TYPE_GDDR5;
@@ -243,19 +268,25 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     }
     /* hwmgr_hw_init, step by step, with a check of the voltages before the
      * SMC is given them. */
+    /* One line per step, so a log cut short by the card dying shows which step did it. */
+    printf("pm: reading the PowerPlay table\n");
     r = hwmgr->pptable_func->pptable_init(hwmgr);
     if (r) { printf("pm: reading the PowerPlay table failed (%d)\n", r); return r; }
     g_adev.pm.no_fan = hwmgr->thermal_controller.fanInfo.bNoFan;
+    printf("pm: smu7 backend_init\n");
     r = hwmgr->hwmgr_func->backend_init(hwmgr);
     if (r) { printf("pm: smu7 backend_init failed (%d)\n", r); return r; }
     if (hwmgr->dyn_state.max_clock_voltage_on_dc.sclk == 0 || hwmgr->dyn_state.max_clock_voltage_on_dc.mclk == 0)
         hwmgr->dyn_state.max_clock_voltage_on_dc = hwmgr->dyn_state.max_clock_voltage_on_ac;
     if (!voltages_sane(hwmgr)) return -EINVAL;
+    printf("pm: power state table and ASIC setup\n");
     r = psm_init_power_state_table(hwmgr);
     if (!r) r = phm_setup_asic(hwmgr);
     if (r) { printf("pm: power state table / ASIC setup failed (%d)\n", r); return r; }
+    printf("pm: enabling DPM in the SMC\n");
     r = phm_enable_dynamic_state_management(hwmgr);
     if (r) { printf("pm: enabling DPM failed (%d)\n", r); return r; }
+    printf("pm: thermal controller and performance states\n");
     r = phm_start_thermal_controller(hwmgr);
     r |= psm_set_performance_states(hwmgr);
     if (r) { printf("pm: thermal controller / performance state setup failed (%d)\n", r); return r; }
@@ -263,6 +294,27 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     hwmgr->pm_en = true;
     /* amdgpu's pp_late_init: leave the boot state for the performance
      * state, which enables every engine and memory level in the SMC. */
+    /* The package power limit goes in before the switch, in case the switch is what draws too much. */
+    if (host->power_limit_w) {
+        const struct smu7_hwmgr *data = (const struct smu7_hwmgr *)hwmgr->backend;
+        if (!(data->power_containment_features & POWERCONTAINMENT_FEATURE_PkgPwrLimit))
+            printf("pm: power containment is off on this card; --power-limit ignored\n");
+        else if (hwmgr->hwmgr_func->set_power_limit(hwmgr, host->power_limit_w))
+            printf("pm: setting the power limit failed\n");
+        else
+            printf("pm: package power limit %u W\n", host->power_limit_w);
+    }
+    /* smu7 clamps a state's levels to the DC limits only on DC power, so the caps go there: the SMC
+     * never gets the levels above them, not even for the moment of the switch. */
+    if (host->sclk_max_mhz || host->mclk_max_mhz) {
+        struct phm_clock_and_voltage_limits *dc = &hwmgr->dyn_state.max_clock_voltage_on_dc;
+        *dc = hwmgr->dyn_state.max_clock_voltage_on_ac;
+        if (host->sclk_max_mhz && host->sclk_max_mhz * 100 < dc->sclk) dc->sclk = host->sclk_max_mhz * 100;
+        if (host->mclk_max_mhz && host->mclk_max_mhz * 100 < dc->mclk) dc->mclk = host->mclk_max_mhz * 100;
+        g_adev.pm.ac_power = false;
+        printf("pm: clocks capped before the switch: engine %u MHz, memory %u MHz\n", dc->sclk / 100, dc->mclk / 100);
+    }
+    printf("pm: switching to the performance state\n");
     r = hwmgr_handle_task(hwmgr, AMD_PP_TASK_COMPLETE_INIT, NULL);
     if (r) { printf("pm: switching to the performance state failed (%d)\n", r); return r; }
     /* The card only runs compute here. amdgpu's COMPUTE profile (what ROCm
@@ -277,7 +329,7 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
         else
             printf("pm: compute power profile (engine on its top two levels)\n");
     }
-    /* Optional limits (gfx-init --mclk-high, --power-limit W, --sclk-max MHZ).
+    /* Optional limits (gfx-init --mclk-high, --sclk-max MHZ; --power-limit W is set above).
      * The RX 580 in Jeff's DEG-I dock dropped off the bus twice under a
      * sustained llama.cpp load at ~78 C; these show whether capping power
      * keeps it on. */
@@ -303,14 +355,6 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
             if (!mask) mask = 1, top = data->dpm_table.sclk_table.dpm_levels[0].value / 100;
             if (!hwmgr->hwmgr_func->force_clock_level(hwmgr, PP_SCLK, mask))
                 printf("pm: engine limited to levels 0x%x (top %u MHz)\n", mask, top);
-        }
-        if (host->power_limit_w) {
-            if (!(data->power_containment_features & POWERCONTAINMENT_FEATURE_PkgPwrLimit))
-                printf("pm: power containment is off on this card; --power-limit ignored\n");
-            else if (hwmgr->hwmgr_func->set_power_limit(hwmgr, host->power_limit_w))
-                printf("pm: setting the power limit failed\n");
-            else
-                printf("pm: package power limit %u W\n", host->power_limit_w);
         }
     }
     if (verbose) pectin_pm_dump(hwmgr);

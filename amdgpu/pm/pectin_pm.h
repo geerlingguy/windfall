@@ -31,6 +31,8 @@ struct pectin_pm_host {
     uint32_t vram_width;
     uint32_t power_limit_w; /* nonzero: package power limit for the SMC (PkgPwrSetLimit) */
     uint32_t sclk_max_mhz;  /* nonzero: engine levels above this clock are disabled */
+    uint32_t mclk_max_mhz;  /* nonzero: memory levels above this clock are disabled */
+    uint32_t pp_feature;    /* nonzero: PowerPlay feature mask (amdgpu's ppfeaturemask) in place of the default */
     int mclk_high;          /* pin memory to its top level */
 };
 /* Runs what amdgpu's powerplay does at hw_init for a Polaris SMU7 part: reads the
