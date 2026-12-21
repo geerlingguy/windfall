@@ -64,6 +64,7 @@ struct ScanoutView {
     uint64_t cursor;
     int32_t cursor_x, cursor_y;
     uint32_t cursor_w, cursor_h, cursor_pitch;
+    uint64_t swap;
 };
 namespace kpi {
 enum : unsigned {

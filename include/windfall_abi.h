@@ -34,7 +34,9 @@
  *               mirror that reads it over PCIe: out[0] bus address,
  *               [1] width | height << 32, [2] pitch, [3] flip count; with 7
  *               outputs also the cursor: [4] bus address (0 none),
- *               [5] x | y << 32, [6] w | h << 16 | pitch << 32
+ *               [5] x | y << 32, [6] w | h << 16 | pitch << 32; with 8 (a
+ *               host that has it) [7] the IOSurface ID of WindowServer's
+ *               newest desktop swap | swap count << 32
  *
  * clientMemoryForType: WF_MAP_* below. A new HANDOFF forgets all VRAM and
  * host-window allocations.
