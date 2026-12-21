@@ -5226,6 +5226,7 @@ static int malum_gpu_present(RavynV3DMTLTexture *tex, uint32_t epoch) {
     struct mg_reply r;
 #if TARGET_ALTRA
     p.slot = malum_scanout_slot(tex);
+    p.surface = tex->_iosurface ? IOSurfaceGetID(tex->_iosurface) : 0;
     static uint64_t tWait, tCopy, tGap, tLast; /* microseconds over the last 20 presents */
     uint64_t t0 = malum_gpu_now() / 1000u;
 #endif

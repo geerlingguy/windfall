@@ -1610,7 +1610,7 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     int to_cpu = m->dw || !scanout_only; /* else WindowServer keeps its old pixels: the screen is the card's */
 #ifdef WINDFALL_MIRROR
     static unsigned stale; /* WindowServer's framebuffers (by slot) that missed pixels while the mirror showed ours */
-    if (!m->dw && m->slot && mirror_present(e, x, y, w, h)) {
+    if (!m->dw && m->slot && mirror_present(e, m->surface, x, y, w, h)) {
         to_cpu = 0;
         stale = ~0u;
     } else if (!m->dw && m->slot && stale >> (m->slot & 31) & 1) {

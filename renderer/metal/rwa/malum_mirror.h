@@ -73,6 +73,7 @@ static int mirror_setup(const struct tex *e) {
     f->head = 0;
     memset(f->ring, 0, sizeof f->ring);
     memset(f->rect, 0, sizeof f->rect);
+    memset(f->surface, 0, sizeof f->surface);
     memset(f->owner, 0, sizeof f->owner);
     for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) f->mc[i] = mc + ((uint64_t)i * step << 20);
     f->pid = getpid();
@@ -88,7 +89,7 @@ static int mirror_setup(const struct tex *e) {
 }
 
 /* Publish this screen, of which x, y, w, h changed since its last present. 1 when the mirror shows it; 0 leaves it to the copy through the CPU. */
-static int mirror_present(const struct tex *e, unsigned x, unsigned y, unsigned w, unsigned h) {
+static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, unsigned y, unsigned w, unsigned h) {
     static int want = -1;
     static unsigned missed; /* the last screen went through the CPU: the next one's change is unknown */
     char why[300] = "";
@@ -143,7 +144,8 @@ static int mirror_present(const struct tex *e, unsigned x, unsigned y, unsigned 
     __atomic_store_n(&r->seq, 0ull, __ATOMIC_SEQ_CST);
     r->index = slot;
     r->fence = 0; /* finished above */
-    r->pi = 0;    /* shown at once */
+    r->pi = 0;
+    f->surface[seq % RV_RXS_RING] = surface; /* shown once WindowServer swaps this surface */
     r->handle = 0;
     f->rect[seq % RV_RXS_RING] = missed ? (RvRxsRect){0, 0, 0, 0}
                                         : (RvRxsRect){(uint16_t)x, (uint16_t)y, (uint16_t)(x + w), (uint16_t)(y + h)};

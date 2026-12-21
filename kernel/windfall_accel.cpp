@@ -364,7 +364,12 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
             out[4] = v.cursor ? host::bus_addr(v.cursor) : 0;
             out[5] = uint32_t(v.cursor_x) | uint64_t(uint32_t(v.cursor_y)) << 32;
             out[6] = v.cursor_w | uint64_t(v.cursor_h) << 16 | uint64_t(v.cursor_pitch) << 32;
-            args->scalarOutputCount = 7;
+            if (args->scalarOutputCount >= 8) { // and its newest swap
+                out[7] = v.swap;
+                args->scalarOutputCount = 8;
+            } else {
+                args->scalarOutputCount = 7;
+            }
         } else {
             args->scalarOutputCount = 4;
         }

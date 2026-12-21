@@ -152,6 +152,7 @@ struct mg_present {
     uint32_t x, y, dw, dh; /* rectangle wanted; dw == 0: all of it */
 #if TARGET_ALTRA
     uint32_t slot; /* 1 + which of WindowServer's two display framebuffers this is, 0 for neither */
+    uint32_t surface; /* its IOSurface ID, which its swap names (0 in recordings from before it: it was padding) */
 #endif
 };
 

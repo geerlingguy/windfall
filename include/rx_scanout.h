@@ -64,6 +64,8 @@ typedef struct {
     uint64_t reserved[4];
     RvRxsFrame ring[RV_RXS_RING];
     RvRxsRect rect[RV_RXS_RING]; /* beside ring[], under its seq; writers without it leave zeros */
+    uint32_t surface[RV_RXS_RING]; /* likewise: the IOSurface drawn into. The mirror shows the frame when WindowServer
+                                    * swaps that surface (accelerator selector 11, output 7), not half drawn before */
 } RvRxsFile;
 
 typedef struct {
