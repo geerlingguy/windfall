@@ -1,5 +1,5 @@
 /* air_capture.h - one WindowServer AIR draw (a QuartzCore render pipeline drawn by mfrp on the V3D), for
- * replaying on the RX 580 (graphics/polaris/air_polaris.c: polaris-metal-test --air-replay DIR).
+ * replaying on the RX 580 (compositor/air_polaris.c: polaris-metal-test --air-replay DIR).
  *
  * PectinMetal (graphics/metal/device.m) writes /private/tmp/air_cap/draw-NNNNN.bin while
  * /private/tmp/pectin_ws_aircap holds "COUNT [STRIDE]": the next COUNT AIR draws (every STRIDE-th) into
@@ -12,7 +12,7 @@
  * from its offset), the index list (index_bytes, from the draw's first index), the fragment textures
  * (tex_bytes[t] from pixel 0, 0; fs_tex[t] describes them as stored: offset 0, level offsets relative),
  * then the destination rectangle rect before and after the draw (rows of (x1 - x0) * dst_bpp bytes).
- * The structs are PectinMetal's (graphics/compiler/mfcs.h) as bytes, pointers zeroed: writer and reader
+ * The structs are PectinMetal's (pectin's graphics/compiler/mfcs.h) as bytes, pointers zeroed: writer and reader
  * are both arm64 builds of the same headers (the sizes are checked). */
 #ifndef PECTIN_AIR_CAPTURE_H
 #define PECTIN_AIR_CAPTURE_H

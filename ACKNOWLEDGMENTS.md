@@ -1,0 +1,10 @@
+# Acknowledgments
+
+- **Linux amdgpu** (MIT parts only): `atom.c`'s design informs `kernel/atom_bios.cpp`; register offsets come from
+  the MIT-licensed `dce_11_2`, `gfx_8_0`, `gmc_8_1`, `smu_7_1` headers. SMU7 powerplay (`drivers/gpu/drm/amd/pm`,
+  MIT) is downloaded at build time by `amdgpu/pm/fetch.sh`, checksummed, and compiled unmodified.
+- **libdrm** `amdgpu.ids` (MIT): marketing names by PCI ID and revision.
+- **Mesa** (MIT): NIR, ACO, addrlib and radeonsi, from the pinned 26.3.2 release with the patches in `mesa/`.
+- **Project Malum** (github.com/Cam396/ProjectMalum): the arm64e slice method and the macOS-without-SDK build ideas
+  used by `metal/build-zig.sh`.
+- **Pectin** (github.com/Cosmo/pectin) and **macos-on-ampere**: the hosts Windfall came from.

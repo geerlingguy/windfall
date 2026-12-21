@@ -2,7 +2,7 @@
 # Compiles every ggml Metal kernel for the RX 460 on the Mac, without running
 # anything, and lists the ones PectinPolaris can't translate yet.
 #
-#   graphics/polaris/llama.cpp/sweep.sh EMBED_DIR|FILE.metal [--only TEXT] [--air-dir DIR]
+#   metal/llama.cpp/sweep.sh EMBED_DIR|FILE.metal [--only TEXT] [--air-dir DIR]
 #
 # --only TEXT limits the run to kernels whose name contains TEXT; --air-dir DIR
 # also writes their AIR as LLVM text (DIR/NAME.ll), for reading what Metal emits.
@@ -17,19 +17,19 @@ set -euo pipefail
 EMBED="${1:?usage: sweep.sh DIR_WITH_ggml-metal-embed-*.metal|FILE.metal [--only TEXT] [--air-dir DIR]}"
 shift
 SWEEP_ARGS=("$@")
-PROJECT="$(cd "$(dirname "$0")/../../.." && pwd)"
-HERE="$PROJECT/graphics/polaris/llama.cpp"
+PROJECT="$(cd "$(dirname "$0")/../.." && pwd)"
+HERE="$PROJECT/metal/llama.cpp"
 OUT="$PROJECT/build/ggml-sweep"
 PACO="$PROJECT/build/pectin-aco/libpaco.a"
 LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
-test -e "$PACO" || { echo "Missing $PACO: run tools/graphics/amdgpu/aco/build.sh first" >&2; exit 1; }
+test -e "$PACO" || { echo "Missing $PACO: run aco/build.sh first" >&2; exit 1; }
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
 MESA_LIBS=($(cat "$PROJECT/build/pectin-aco/mesa.libs"))
 LLVM_LIBS=($("$LLVM_CONFIG" --link-static --libs core bitreader ipo instcombine scalaropts transformutils analysis target))
-xcrun clang -arch arm64 -O2 -c "$PROJECT/graphics/compiler/mfcs_zstd_stubs.c" -o "$OUT/zstd_stubs.o"
-xcrun clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -I"$PROJECT/tools/graphics/amdgpu" \
+xcrun clang -arch arm64 -O2 -c "$PROJECT/compiler/mfcs_zstd_stubs.c" -o "$OUT/zstd_stubs.o"
+xcrun clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -I"$PROJECT/amdgpu" -I"$PROJECT/aco" \
     -I"$("$LLVM_CONFIG" --includedir)" \
     "$HERE/ggml_sweep.m" "$PACO" "${MESA_LIBS[@]}" "$OUT/zstd_stubs.o" \
     -L"$("$LLVM_CONFIG" --libdir)" "${LLVM_LIBS[@]}" \

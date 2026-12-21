@@ -3,7 +3,7 @@
  * WindowServer's Metal plug-in converts each frame straight into one of the display's two
  * framebuffers and then flips to it (device.m, direct path). stage_damage.inc already knows which
  * 128x64 cells each conversion wrote. The plug-in publishes that here, in a small shared file, so a
- * process that mirrors the display (tools/graphics/amdgpu `desktop --scanout`) can copy only
+ * process that mirrors the display (amdgpu `desktop --scanout`) can copy only
  * those cells instead of the whole frame.
  *
  * Why the cells are enough: a conversion rewrites everything that changed in its surface since that

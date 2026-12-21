@@ -2,7 +2,7 @@
  * paco_compile: compiles a Metal kernel for Polaris (GCN 3, gfx803), for
  * pectin-aco and the PectinPolaris Metal plug-in.
  *
- * AIR bitcode -> NIR with Pectin's air2nir (graphics/compiler), then Mesa's
+ * AIR bitcode -> NIR with Pectin's air2nir (pectin's graphics/compiler), then Mesa's
  * ACO compiler, the same back end RADV uses.
  *
  * Buffers: air2nir names a Metal [[buffer(n)]] argument by its slot n

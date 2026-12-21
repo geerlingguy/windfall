@@ -2,10 +2,10 @@
  * pectin-amdgpu: bring up a display on an AMD Polaris (DCE 11.2) GPU on the
  * Pi 5's external PCIe port, from user space.
  *
- * The kext posts the card at boot (drivers/pci/pcie1_devices.cpp) and lets
+ * The kext posts the card at boot (pectin's drivers/pci/pcie1_devices.cpp) and lets
  * an administrator map its BARs through PectinPCIe1UserClient. This tool maps
  * the register and VRAM BARs, runs the VBIOS display command tables through
- * the same AtomBIOS interpreter (drivers/pci/atom_bios.cpp), programs the
+ * the same AtomBIOS interpreter (kernel/atom_bios.cpp), programs the
  * graphics surface and draws a test pattern.
  *
  * The mode-set sequence and the command table arguments follow Linux amdgpu's
@@ -23,6 +23,7 @@
 #include "desktop_mac.hpp"
 #include "gfx8.hpp"
 #include "pm/pectin_pm.h"
+#include "windfall_abi.h"
 
 #include <cerrno>
 #include <csignal>
@@ -43,17 +44,18 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #endif
-#if defined(__APPLE__) && defined(PECTIN_MALUM)
+#if defined(__APPLE__)
+#if defined(PECTIN_MALUM)
 #include "malum_iokit.h"
-#elif defined(__APPLE__)
+#else
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#endif
 #include <libkern/OSCacheControl.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include "scanout_damage.h"
-#include "windfall_abi.h"
 #include "rx_scanout.h"
 #include <mach/mach_time.h>
 #include <sys/stat.h>
@@ -754,7 +756,7 @@ bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
     return true;
 }
 
-// Damage published by WindowServer's Metal plug-in (graphics/compositor/scanout_damage.h): which
+// Damage published by WindowServer's Metal plug-in (include/scanout_damage.h): which
 // 128x64 cells changed since the frame the mirror copied last. false means "copy everything".
 struct DamageReader {
     const RvDamageFile *f = nullptr;
@@ -854,7 +856,7 @@ bool flip_taken(const Device &dev) {
     return false;
 }
 
-// WindowServer's own scanout buffers in VRAM (graphics/compositor/rx_scanout.h, /private/tmp/pectin_ws_rx_scanout):
+// WindowServer's own scanout buffers in VRAM (include/rx_scanout.h, /private/tmp/pectin_ws_rx_scanout):
 // while WindowServer publishes frames, the display shows them directly (a flip per frame, no copy) and the Pi's
 // display is not mirrored. Each frame names the Pi display buffer its swap flips to; the display shows the newest
 // frame for the buffer the Pi shows now, so it changes when the Pi's display does (a picture QuartzCore commits

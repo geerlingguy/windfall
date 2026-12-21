@@ -1,6 +1,6 @@
 /* mfcs_tex_lower.inc - texture lowering (lower_instr): Metal texture reads, samples and writes as
  * loads and stores of raw texture memory, or V3D TMU units. Included by mfcs.c and by
- * graphics/polaris/air_polaris.c, which uses only the memory path (no units). The includer defines
+ * compositor/air_polaris.c, which uses only the memory path (no units). The includer defines
  * MFCS_PARAM_UBO, MFCS_TEX_SSBO_BASE, PARAM_TEX, CS_PARAM_IB, CS_PARAM_TEX_MIP and CS_PARAM_TEX_LAYERS. */
 
 /* Formats whose TMU result is not the exact value (2z8): RGB10A2 and the 16-bit floats return

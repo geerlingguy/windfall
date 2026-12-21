@@ -1534,7 +1534,7 @@ struct Runner {
 
 uint8_t vram_byte(const Gpu &g, uint64_t off) { return uint8_t(*g.cpu(off & ~3ull) >> (8 * (off & 3))); }
 
-// pectin_fill_buffer (graphics/compiler/mfcs_fill_buffer.metal): buffer 0 is
+// pectin_fill_buffer (compiler/mfcs_fill_buffer.metal): buffer 0 is
 // bound at the word holding the range's first byte, buffer 1 = uint4 {byte
 // offset in that word, length, value in all four bytes}. One thread per word.
 // `isolate`: every case gets its own binding table and parameter block, so no

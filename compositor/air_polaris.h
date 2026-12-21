@@ -8,12 +8,12 @@
  *     buffers by the pipeline's vertex descriptor, and the outputs stored to the vertex-out buffer: the
  *     position in window coordinates (x, y, viewport z, 1/w), then one 16-byte slot per varying, and
  *     the pixel bounds of each 32 vertices (so the buffer needs no initialisation: it can be private).
- *   - The fragment kernel shades the draw's box in 8x8 tiles of 2x2 quads (as graphics/polaris/
+ *   - The fragment kernel shades the draw's box in 8x8 tiles of 2x2 quads (as metal/
  *     mfws_polaris.c): every pixel walks the draw's triangles in order; where one covers it (consistent
  *     tie rule), the fragment function runs with its inputs interpolated (perspective-correct, no
  *     perspective or flat) and its colour, blended by the pipeline's blend state in the shader, becomes
  *     the pixel's value. The pixel is stored once. A tile outside the vertex kernel's bounds exits.
- *   - Textures are sampled in software (graphics/compiler/mfcs_tex_lower.inc, as mfcs does for V3D
+ *   - Textures are sampled in software (compiler/mfcs_tex_lower.inc, as mfcs does for V3D
  *     kernels): their memory and parameters are buffers.
  *
  * Bindings (Metal buffer slots of the compute pipelines; the binding table has 31):

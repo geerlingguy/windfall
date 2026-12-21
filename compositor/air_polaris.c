@@ -1,7 +1,7 @@
 /*
  * air_polaris: Metal render pipelines as Polaris compute kernels (see air_polaris.h).
  *
- * The vertex and fragment functions come from air2nir exactly as mfrp (graphics/compiler/mfcs.c) gets
+ * The vertex and fragment functions come from air2nir exactly as mfrp (pectin's graphics/compiler/mfcs.c) gets
  * them for V3D, with one varying table for both. Then:
  *   - texture reads and samples become loads of texture memory (mfcs_tex_lower.inc, its UBO mode: texture
  *     t at slot AIRP_SLOT_TEX0 + t, parameters at AIRP_SLOT_PARAM), while the fragment function is still

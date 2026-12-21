@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // PectinPolarisAccelerator for every Windfall host. Merged from pectin's
-// drivers/pci/polaris_accel.cpp (Pi 5, d3a6bc8) and macos-on-ampere's
+// kernel/windfall_accel.cpp (Pi 5, d3a6bc8) and macos-on-ampere's
 // malum/malum-kext/polaris_accel.cpp (Altra, after PR #59); host-specific
 // parts are behind WF_HOST_* (windfall_host.hpp).
 #include "windfall_accel.hpp"
@@ -188,7 +188,10 @@ IOReturn client_close(void *self) {
     return kIOReturnSuccess;
 }
 
-constexpr IOOptionBits kMapDefault = 0, kMapWriteCombine = 0x400u; // IOTypes.h
+constexpr IOOptionBits kMapWriteCombine = 0x400u; // IOTypes.h
+#if WF_HOST_CAPS & (WF_CAP_HOST_WINDOW | WF_CAP_HOSTALLOC)
+constexpr IOOptionBits kMapDefault = 0;
+#endif
 #if WF_HOST_CAPS & WF_CAP_IDS
 constexpr IOOptionBits kMapInhibit = 0x100u;
 #endif

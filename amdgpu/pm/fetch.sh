@@ -2,7 +2,7 @@
 # Fetch the Linux v6.18 powerplay sources pectin-amdgpu builds for SMU7 power
 # management (MIT licensed; see the headers of the fetched files). Files are
 # checked against linux-v6.18.sha256 and cached in the output directory.
-# Usage: tools/graphics/amdgpu/pm/fetch.sh OUTPUT_DIR
+# Usage: amdgpu/pm/fetch.sh OUTPUT_DIR
 set -eu
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d" " -f1; }
 here=$(cd "$(dirname "$0")" && pwd)

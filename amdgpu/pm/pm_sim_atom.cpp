@@ -1,4 +1,5 @@
 #include "atom_bios.hpp"
+bool g_atom_trace = false;
 #include <cstddef>
 using namespace pectin::pci;
 extern "C" {

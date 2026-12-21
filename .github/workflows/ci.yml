@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: MIT
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also build the macOS user package
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck clang lld llvm ninja-build libexpat1-dev zlib1g-dev libdrm-dev bison flex
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 21
+          pip install --user meson mako pyyaml packaging
+      - name: shellcheck
+        run: shellcheck -S error $(git ls-files '*.sh' | grep -v pi-round.sh)
+      - name: Kernel module (every host configuration)
+        run: ci/kernel/build.sh
+      - name: pectin-amdgpu for Linux
+        run: amdgpu/build.sh linux
+      - name: Power management against a simulated card
+        run: ci/pm_sim.sh
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          key: mesa-26.3.2
+      - name: pectin-aco (AIR front end + Mesa ACO)
+        run: LLVM_CONFIG=llvm-config-21 aco/build.sh
+      - name: Compile the built-in kernels
+        run: |
+          build/pectin-aco/pectin-aco --builtin fill_buffer -o build/fill.paco
+          build/pectin-aco/pectin-aco --builtin copy_bytes -o build/copy.paco
+          ls -l build/*.paco
+
+  malum:
+    # macOS binaries without Apple's SDK, the way the Altra builds them
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.1 (the version Malum's Altra build uses)
+        run: pip install --user ziglang==0.17.1
+      - name: pectin-amdgpu for Malum
+        run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" amdgpu/build.sh malum
+
+  macos:
+    # macOS runner minutes cost ten times as much on private repositories: master and on request only
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.macos)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          brew install llvm lld meson ninja
+          python3 -m pip install --user --break-system-packages mako pyyaml packaging
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          key: mesa-26.3.2
+      - name: pectin-amdgpu
+        run: amdgpu/build.sh macos
+      - name: pectin-aco
+        run: aco/build.sh
+      - name: PectinPolaris.bundle and polaris-metal-test
+        run: metal/build.sh

@@ -1,13 +1,13 @@
 # pectin-amdgpu
 
-An experimental display bring-up tool for an AMD Polaris card (tested target: Radeon RX 460, DCE 11.2) on the Pi 5's external PCIe lane. It runs on the Pi as root and drives the card's own AtomBIOS display tables through the same interpreter the kernel uses to post the card ([drivers/pci/atom_bios.cpp](../../../drivers/pci/atom_bios.cpp)).
+An experimental display bring-up tool for an AMD Polaris card (tested target: Radeon RX 460, DCE 11.2) on the Pi 5's external PCIe lane. It runs on the Pi as root and drives the card's own AtomBIOS display tables through the same interpreter the kernel uses to post the card ([kernel/atom_bios.cpp](../../../kernel/atom_bios.cpp)).
 
 Requirements: a kernel with `pcie1_devices.cpp` that posts the card at boot and publishes `PectinPCIe1UserClient`. The user client maps the register BAR (uncached) and the VRAM BAR (write-combined) into the tool. It refuses non-root callers.
 
 ## Build
 
 ```sh
-tools/graphics/amdgpu/build.sh
+amdgpu/build.sh
 ```
 
 The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
@@ -74,10 +74,10 @@ The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/lin
 
 ## Metal kernels
 
-`pectin-aco` compiles a Metal kernel for the card: Pectin's own AIR translator ([air2nir.c](../../../graphics/compiler/air2nir.c)) turns the kernel's AIR into NIR, and Mesa's ACO compiler, the back end of the RADV Vulkan driver, turns that into GCN 3 machine code. It runs on the Mac, at build time:
+`pectin-aco` compiles a Metal kernel for the card: Pectin's own AIR translator ([air2nir.c](../../../compiler/air2nir.c)) turns the kernel's AIR into NIR, and Mesa's ACO compiler, the back end of the RADV Vulkan driver, turns that into GCN 3 machine code. It runs on the Mac, at build time:
 
 ```
-tools/graphics/amdgpu/aco/build.sh
+aco/build.sh
 build/pectin-aco/pectin-aco --builtin fill_buffer -o fill.paco
 ```
 

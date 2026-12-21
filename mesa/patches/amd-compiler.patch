@@ -3,7 +3,7 @@ Build Mesa 26.3.2's AMD shader compiler (ACO), amd/common and addrlib without a 
 Adds -Damd-compiler=true. When neither RADV nor radeonsi is enabled, AC_NO_LIBDRM selects the
 libdrm-free stubs the Windows build already uses, but keeps Mesa's own drm-uapi structs so the
 device tables in amdgpu_devices.c keep their layout. For the RX 460 (Polaris, gfx803) work in
-tools/graphics/amdgpu; not used by the V3D build.
+amdgpu; not used by the V3D build.
 
 diff --git a/meson.build b/meson.build
 index f676f57..2a5e5ec 100644

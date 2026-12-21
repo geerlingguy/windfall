@@ -16,7 +16,7 @@ the files listed in `linux-v6.18.sha256` into `build/linux-pm-v6.18`, and
 - `pm_sim.c`, `pm_sim_atom.cpp`: an offline run against a VBIOS dump and a fake
   register file, to check table parsing without a card. Build by hand, e.g.
   compile everything `build.sh` compiles for pm plus these two and
-  `drivers/pci/atom_bios.cpp`, then run `pm_sim rx460.rom`.
+  `kernel/atom_bios.cpp`, then run `pm_sim rx460.rom`.
 
 `gfx-init --no-pm` skips power management (the card stays at its boot clocks).
 Once DPM runs it stays on until the Pi reboots; a later `gfx-init` sees that and

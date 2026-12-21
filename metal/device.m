@@ -2,7 +2,7 @@
  * PectinPolaris: a compute-only Metal device for Polaris GPUs (RX 460,
  * Polaris 11) on PCIe1, stage 4c of the RX 460 Metal plan.
  *
- * The kernel's PectinPolarisAccelerator (drivers/pci/polaris_accel.cpp) owns
+ * The kernel's PectinPolarisAccelerator (kernel/windfall_accel.cpp) owns
  * the GFX ring that `sudo pectin-amdgpu gfx-init` started; this plug-in opens
  * it as any user, maps the VRAM aperture and submits indirect buffers:
  *
@@ -20,16 +20,16 @@
  * agreed (a hash tells), and the ranges the GPU wrote are read back after.
  * Private buffers have no host copy.
  *
- * Blits run the plug-in's own Metal kernels (graphics/compiler/
+ * Blits run the plug-in's own Metal kernels (pectin's graphics/compiler/
  * mfcs_fill_buffer.metal and mfcs_copy_bytes.metal), compiled for gfx803 by
  * pectin-aco at build time (kernels.h). Every operation is one submission
  * that the command buffer waits for: correct before fast.
  *
  * Compute pipelines compile the function's AIR with paco_compile
- * (tools/graphics/amdgpu/aco, linked in as libpaco.a), once per threadgroup
- * size; see graphics/polaris/README.md for what isn't supported yet.
+ * (aco, linked in as libpaco.a), once per threadgroup
+ * size; see metal/README.md for what isn't supported yet.
  *
- * Built by graphics/polaris/build.sh on the Mac. Until the kernel names this
+ * Built by metal/build.sh on the Mac. Until the kernel names this
  * bundle in the accelerator's MetalPluginName, tools load it directly
  * (polaris_metal_test.m).
  */
@@ -152,7 +152,7 @@ enum {
     mmCOMPUTE_USER_DATA_0 = 0x2e40,
 };
 /* TCL1, TC, TC write-back, scalar and instruction caches (emit_mem_sync in
- * tools/graphics/amdgpu/gfx8.cpp: SURFACE_SYNC on the GFX ring). */
+ * amdgpu/gfx8.cpp: SURFACE_SYNC on the GFX ring). */
 #define COHER_ALL (1u << 22 | 1u << 23 | 1u << 18 | 1u << 27 | 1u << 29)
 /* Between dispatches of one submission only the per-CU caches (vector L1,
  * scalar K$) can be stale: L2 is shared by every CU, the CPU's writes for the
@@ -177,7 +177,7 @@ enum {
     kStageBytes = 8u << 20,
     kPrivateBytes = kStageOffset + kStageBytes,
     /* VRAM above the CPU's aperture that the kernel hands out (ALLOC flag 1):
-     * all of it but the top 16 MiB (drivers/pci/polaris_accel.cpp) */
+     * all of it but the top 16 MiB (kernel/windfall_accel.cpp) */
     kTopReserve = 16u << 20,
     /* Host-backed buffers up to this size go in the aperture when there is
      * room (the CPU copies them directly); larger ones, and read-only client
@@ -527,7 +527,7 @@ static int gpu_wait_inner(uint32_t fence) {
     }
     /* The kernel's WAIT polls every 50 us for 2 ms and then sleeps in 1 ms steps, which
      * oversleeps on long command buffers. The fence word lives in gfx-init's area at the top
-     * of the aperture (writeback + 192, tools/graphics/amdgpu/gfx8.cpp), which this process
+     * of the aperture (writeback + 192, amdgpu/gfx8.cpp), which this process
      * has mapped, so spin on it here; it is only trusted once it has matched what WAIT
      * returned. PECTIN_POLARIS_POLL=0 turns this off. */
     static volatile int poll = -1;
@@ -3058,12 +3058,12 @@ static int polaris_for_this_process(void) {
 }
 #if WINDFALL_COMPOSITOR
 /* Pectin private: the RX 580 compositor's kernel for an mfws pipeline key and destination format
- * (graphics/polaris/mfws_polaris.h), as a compute pipeline state for 64-thread threadgroups. */
+ * (compositor/mfws_polaris.h), as a compute pipeline state for 64-thread threadgroups. */
 - (id)newPectinCompositorPipelineWithKey:(uint64_t)key format:(int)dstFormat error:(NSError **)err {
     return new_compositor_pipeline(self, key, dstFormat, err);
 }
 /* Pectin private (air_polaris.h): a render pipeline described as mfrp does (struct mfrp_pipeline_desc,
- * graphics/compiler/mfcs.h) as RX 580 compute kernels. Translates its AIR: slow, call off the drawing thread. */
+ * pectin's graphics/compiler/mfcs.h) as RX 580 compute kernels. Translates its AIR: slow, call off the drawing thread. */
 - (id)newPectinAirPipeline:(const void *)desc error:(NSError **)err {
     char e[400] = "";
     pthread_mutex_lock(&gCompileLock);

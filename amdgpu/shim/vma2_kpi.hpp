@@ -1,5 +1,5 @@
 #pragma once
-// User-space stand-ins for the kext services drivers/pci/atom_bios.cpp uses,
+// User-space stand-ins for the kext services kernel/atom_bios.cpp uses,
 // so the same interpreter source runs in pectin-amdgpu.
 #include <cstdarg>
 #include <cstdint>

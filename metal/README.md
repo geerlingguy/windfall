@@ -6,8 +6,8 @@ Metal plan.
 
 | Piece | Where it runs | Privileges |
 | --- | --- | --- |
-| `PectinPolarisAccelerator` (drivers/pci/polaris_accel.cpp) | kernel | owns the GFX ring and register BAR |
-| `pectin-amdgpu gfx-init` (tools/graphics/amdgpu) | Pi, once per boot | root: loads firmware through the SMU, starts the ring, hands it to the kernel |
+| `PectinPolarisAccelerator` (kernel/windfall_accel.cpp) | kernel | owns the GFX ring and register BAR |
+| `pectin-amdgpu gfx-init` (amdgpu) | Pi, once per boot | root: loads firmware through the SMU, starts the ring, hands it to the kernel |
 | `PectinPolaris.bundle` (device.m) | in the app's process | any user: maps VRAM, submits indirect buffers |
 | `polaris-metal-test` | Pi | any user: loads the bundle and checks it through the Metal API |
 
@@ -43,13 +43,13 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
   copy per chunk. `recommendedMaxWorkingSetSize` counts both.
   `PECTIN_POLARIS_HIGH=0` keeps everything in the aperture, for comparisons.
 - **Pipelines compile per threadgroup size.** `paco_compile`
-  (tools/graphics/amdgpu/aco, linked in as `libpaco.a` with Mesa and a static
+  (aco, linked in as `libpaco.a` with Mesa and a static
   LLVM) turns the function's AIR into gfx803 code through air2nir, NIR and
   ACO for a fixed threadgroup size. A pipeline compiles 64x1x1 when created,
   to report errors and size `maxTotalThreadsPerThreadgroup`, and any other
   size the first time it's dispatched with it.
 - **Blits are Metal kernels.** The fill and copy kernels are Pectin's own
-  (`graphics/compiler/mfcs_fill_buffer.metal`, `mfcs_copy_bytes.metal`),
+  (`compiler/mfcs_fill_buffer.metal`, `mfcs_copy_bytes.metal`),
   compiled for gfx803 by `pectin-aco` when the bundle is built.
 - **One submission per operation.** Every blit is submitted and waited for, so
   `commit` returns with the command buffer complete. That's correct but slow.
@@ -94,10 +94,10 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
 
 ## Build and run
 
-On the Mac, after `tools/graphics/amdgpu/aco/build.sh`:
+On the Mac, after `aco/build.sh`:
 
 ```
-graphics/polaris/build.sh
+metal/build.sh
 ```
 
 On the Pi, after `sudo ./pectin-amdgpu gfx-init --fw polaris-fw`:

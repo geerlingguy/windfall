@@ -3,7 +3,7 @@
  * With /private/tmp/pectin_ws_rx_scanout (on top of pectin_ws_rx and pectin_ws_rx_air), WindowServer's Metal
  * plug-in converts each finished desktop picture (an RGBA16F "CA Framebuffer") from the card's VRAM copy into one
  * of three BGRA scanout buffers in VRAM (polaris_rx.inc rx_scanout), and the mirror
- * (tools/graphics/amdgpu `desktop --scanout`, root) points the card's display at it at the next vertical blank.
+ * (amdgpu `desktop --scanout`, root) points the card's display at it at the next vertical blank.
  * No pixel crosses PCIe; the Pi's own display is left as it was (frozen) while this runs.
  *
  * Two small shared files, one per writer, all little-endian:

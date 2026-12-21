@@ -1,5 +1,5 @@
 /* mfcs_tex_formats.inc - texture formats and sampler keys of the memory-path texture lowering.
- * Included by mfcs.c (V3D) and graphics/polaris/air_polaris.c (RX 580 AIR draws). */
+ * Included by mfcs.c (V3D) and compositor/air_polaris.c (RX 580 AIR draws). */
 
 /* ---- formats -------------------------------------------------------------- */
 

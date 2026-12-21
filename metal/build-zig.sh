@@ -4,10 +4,11 @@
 # - pectin's Mesa (ACO, NIR) and air2nir are cross-compiled with astra-gpu's zig and LLVM 21 (W).
 # - The Metal device is pectin's device.m against the declarations in sdk/.
 # - The fill and copy kernels come from pectin-aco.
-# Usage: build.sh W ACO_BUILD OUT  (W: astra-gpu's work directory; ACO_BUILD: pectin-aco's, already built)
+# Usage: build-zig.sh W ACO_BUILD OUT  (W: astra-gpu's work directory; ACO_BUILD: pectin-aco's, already built)
+# MALUM_METAL: Malum's malum-metal directory (its arm64e converter, build_malum_metal.py).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PECTIN="$(cd "$HERE/.." && pwd)"
+PECTIN="$(cd "$HERE/.." && pwd)" # the Windfall checkout
 W="$(cd "$1" && pwd)"
 ACO="$(cd "$2" && pwd)"
 mkdir -p "$3"
@@ -48,7 +49,7 @@ for e in json.load(open(sys.argv[1])):
         break
 PY
 )
-INC=(-I"$PECTIN/mesa/compat/include" -I"$PECTIN/compiler" -I"$PECTIN/v3d" -I"$PECTIN/amdgpu"
+INC=(-I"$PECTIN/mesa/compat/include" -I"$PECTIN/compiler" -I"$PECTIN/amdgpu" -I"$PECTIN/aco"
      -I"$MESA/include" -I"$MESA/src" -I"$MESA/src/compiler" -I"$MESA/src/compiler/nir" -I"$MESA/src/gallium/include"
      -I"$MESA/src/mesa" -I"$MESA/src/amd" -I"$MESA/src/amd/common" -I"$MESA/src/amd/common/nir"
      -I"$MESA/src/amd/compiler" -I"$BUILD/src" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir"
@@ -61,7 +62,7 @@ mkdir -p "$OBJ"
 "$CXX" -O2 -g -std=c++17 -fno-rtti -fno-exceptions -DNDEBUG "${LLVM_INC[@]}" \
     -c "$PECTIN/compiler/air2nir_passes.cpp" -o "$OBJ/air2nir_passes.o"
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
-"$CC" "${CFLAGS[@]}" -c "$PECTIN/amdgpu/aco/paco_compile.c" -o "$OBJ/paco_compile.o"
+"$CC" "${CFLAGS[@]}" -c "$PECTIN/aco/paco_compile.c" -o "$OBJ/paco_compile.o"
 rm -f "$OUT/libpaco.a"
 "$W/bin/mac-ar" rcs "$OUT/libpaco.a" "$OBJ"/{paco_compile,air2nir,air2nir_passes,amdgpu_devices}.o
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$OUT/mesa.libs"
@@ -88,7 +89,7 @@ for name, kernel in [("kPolarisFillPaco", "fill_buffer"), ("kPolarisCopyPaco", "
     lines.append("};")
 (out / "kernels.h").write_text("\n".join(lines) + "\n")
 PY
-OBJC=(-fobjc-runtime=macosx-15.0 -fblocks -O2 -g -std=gnu11 -I"$HERE/sdk" -I"$OUT" -I"$PECTIN/amdgpu")
+OBJC=(-fobjc-runtime=macosx-15.0 -fblocks -O2 -g -std=gnu11 -I"$HERE/sdk" -I"$OUT" -I"$PECTIN/amdgpu" -I"$PECTIN/aco" -I"$PECTIN/include" -I"$PECTIN/compiler")
 "$CC" "${OBJC[@]}" -fno-objc-arc -c "$HERE/device.m" -o "$OBJ/device.o"
 "$CC" "${OBJC[@]}" -fobjc-arc -c "$HERE/polaris_metal_test.m" -o "$OBJ/polaris_metal_test.o"
 # zig names the libc++ it builds for macOS only in its own link line.
@@ -107,7 +108,7 @@ mapfile -t MESA_LIBS < "$OUT/mesa.libs"
     -exported_symbol '_OBJC_CLASS_$_PectinPolarisDevice' -exported_symbol '_OBJC_METACLASS_$_PectinPolarisDevice' \
     -o "$OBJ/PectinPolaris.arm64"
 # Universal, with an arm64e slice made the way Malum makes RavynV3DMetal's, so platform processes can load it.
-python3 - "$PECTIN/../../malum-metal" "$OBJ" "$BUNDLE/Contents/MacOS/PectinPolaris" <<'PY2'
+python3 - "${MALUM_METAL:?set MALUM_METAL to the malum-metal directory of Malum}" "$OBJ" "$BUNDLE/Contents/MacOS/PectinPolaris" <<'PY2'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
