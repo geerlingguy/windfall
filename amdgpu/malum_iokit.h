@@ -4,6 +4,8 @@
 #include <mach/mach.h>
 #include <stdint.h>
 
+constexpr kern_return_t kIOReturnBusy = kern_return_t(0xe00002d5), kIOReturnNotReady = kern_return_t(0xe00002d8);
+
 extern "C" {
 typedef mach_port_t io_object_t;
 typedef io_object_t io_service_t;

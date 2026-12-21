@@ -177,6 +177,9 @@ IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out)
 
 IOReturn client_close(void *self) {
     Accel *a = owner(self);
+#if WF_HOST_CAPS & WF_CAP_SCANOUT_FLIP
+    host::scanout_release(reinterpret_cast<uintptr_t>(self));
+#endif
     kpi_IOLockLock(a->lock);
     release(a, self, 0, true);
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
@@ -358,6 +361,24 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
 #if WF_HOST_CAPS & WF_CAP_SCANOUT
     if (selector == WF_SEL_SCANOUT) { // the host's scanout, for a mirror that reads it over PCIe
         host::ScanoutView v{};
+#if WF_HOST_CAPS & WF_CAP_SCANOUT_FLIP
+        if (args->scalarInputCount) { // a mirror that writes back: the host's hidden buffer
+            const auto client = reinterpret_cast<uintptr_t>(self);
+            if (in[0] == WF_SCANOUT_RELEASE) {
+                host::scanout_release(client);
+            } else if (in[0] == WF_SCANOUT_FLIP && args->scalarInputCount > 1 && in[1] < 2) {
+                if (!host::scanout_flip(client, uint32_t(in[1]))) return kIOReturnError;
+            } else if (in[0] == WF_SCANOUT_TARGET) {
+                if (const IOReturn r = host::scanout_target(client, v)) return r;
+            } else {
+                return kIOReturnBadArgument;
+            }
+            out[0] = v.phys ? host::bus_addr(v.phys) : 0, out[1] = v.width | uint64_t(v.height) << 32;
+            out[2] = v.pitch, out[3] = v.flip;
+            args->scalarOutputCount = 4;
+            return kIOReturnSuccess;
+        }
+#endif
         if (!host::scanout_view(v)) return kIOReturnNotReady;
         out[0] = host::bus_addr(v.phys), out[1] = v.width | uint64_t(v.height) << 32, out[2] = v.pitch, out[3] = v.flip;
         if (args->scalarOutputCount >= 7) { // and the hardware cursor

@@ -16,7 +16,10 @@ for cfg in all none pectin malum; do
         # pectin's own glue, against the stub KPI: its display and platform headers are stood in for
         printf '%s\n' '#pragma once' '#include "kpi_stub.hpp"' 'namespace pectin { using namespace wfci;' \
             'namespace platform { using DeviceDmaRegion = wfci::DmaRegion; constexpr uint64_t phys_to_bcm2712_dma(uint64_t p) { return 1ull << 36 | p; } }' \
-            'namespace display { using ScanoutView = wfci::ScanoutView; bool scanout_view(ScanoutView &) noexcept; } }' \
+            'namespace display { using ScanoutView = wfci::ScanoutView; bool scanout_view(ScanoutView &) noexcept;' \
+            'enum class ScanoutResult : uint32_t { kOk = 0, kUnavailable, kBusy, kBadState };' \
+            'ScanoutResult scanout_mirror_target(uintptr_t, ScanoutView &) noexcept; void scanout_release(uintptr_t) noexcept;' \
+            'ScanoutResult scanout_flip(uintptr_t, uint32_t, uint32_t *) noexcept; } }' \
             > "$out/$cfg/vma2_kpi.hpp"
         : > "$out/$cfg/display_bcm2712.hpp"; : > "$out/$cfg/pcie.hpp"; : > "$out/$cfg/platform.hpp"
         cp "$root/hosts/pectin/windfall_host_impl.hpp" "$out/$cfg/"

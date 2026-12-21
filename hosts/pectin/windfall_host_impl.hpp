@@ -12,7 +12,7 @@
 #include "platform.hpp"
 #include "vma2_kpi.hpp"
 
-#define WF_HOST_CAPS (WF_CAP_HOSTALLOC | WF_CAP_SCANOUT)
+#define WF_HOST_CAPS (WF_CAP_HOSTALLOC | WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP)
 #define WF_HOST_IOGPU 1
 #define WF_HOST_PROGRAM_AGP 0
 #define WF_HOST_LATE_POST 0
@@ -32,5 +32,17 @@ inline void clean_inv(void *p, size_t n) {
 }
 using ScanoutView = display::ScanoutView;
 inline bool scanout_view(ScanoutView &v) { return display::scanout_view(v); }
+inline IOReturn scanout_target(uintptr_t client, ScanoutView &v) {
+    switch (display::scanout_mirror_target(client, v)) {
+        case display::ScanoutResult::kOk: return kIOReturnSuccess;
+        case display::ScanoutResult::kUnavailable: return kIOReturnNotReady;
+        case display::ScanoutResult::kBadState: return kIOReturnBusy;
+        default: return kIOReturnError;
+    }
+}
+inline bool scanout_flip(uintptr_t client, uint32_t index) {
+    return display::scanout_flip(client, index, nullptr) == display::ScanoutResult::kOk;
+}
+inline void scanout_release(uintptr_t client) { display::scanout_release(client); }
 } // namespace host
 } // namespace windfall

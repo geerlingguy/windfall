@@ -161,7 +161,7 @@ On the Pi, PectinMetal hands WindowServer to the renderer when `/Library/GPUBund
 `renderer/desktop/windfall-desktop` ([install](#raspberry-pi-5-pectin)) starts the renderer at boot and flips that
 switch, also over SSH. WindowServer goes back to PectinMetal's own drawing when the renderer doesn't start in 45 seconds, or after three
 starts in a row that each lasted under five minutes. Frames go from the card's memory straight to its outputs; the
-card copies what changed to the Pi's own HDMI, at most 30 times a second.
+card copies what changed into the hidden one of the Pi's two buffers and shows it once whole, at most 30 times a second.
 
 **Backing out stays possible at every step:**
 

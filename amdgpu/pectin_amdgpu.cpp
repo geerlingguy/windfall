@@ -1125,45 +1125,125 @@ struct RxsFollower {
 };
 
 // While the card shows WindowServer's frames from VRAM, nothing draws into the Pi's framebuffer: the card's copy
-// engine writes the changed area there, at most 30 times a second and in pieces the flips never wait for.
+// engine writes the changed area there, at most 30 times a second and in pieces the flips never wait for. It goes into
+// the Pi's hidden buffer, shown once whole (WF_CAP_SCANOUT_FLIP); without one, into the shown buffer, which tears.
 struct PiCopy {
-    uint32_t job[4] = {}, y = 0; // the area being copied, its next row
-    uint64_t to = 0, bytes = 0;
-    double next = 0, flagAt = -1;
-    bool off = false;
+    struct Area { // x0, y0, x1, y1
+        uint32_t v[4] = {};
+        bool empty() const { return v[2] <= v[0] || v[3] <= v[1]; }
+        void add(const uint32_t *r) {
+            if (r[2] <= r[0] || r[3] <= r[1]) return;
+            const bool none = empty();
+            for (int i = 0; i < 2; ++i) v[i] = none ? r[i] : std::min(v[i], r[i]);
+            for (int i = 2; i < 4; ++i) v[i] = none ? r[i] : std::max(v[i], r[i]);
+        }
+    };
+    Area job;                    // the area being copied
+    uint32_t y = 0;              // its next row
+    uint64_t to = 0, bytes = 0;  // the buffer it goes to
+    uint32_t pitch = 0;
+    int index = -1;              // that buffer's number, to flip to; -1: it is the shown one
+    Area stale[2];               // what each of the two buffers misses
+    uint64_t addr[2] = {};       // where they were; 0: contents unknown
+    uint64_t single = 0;         // the shown buffer written last, without flips
+    uint64_t flips = 0, lost = 0;
+    bool canFlip = (kernel_caps() & WF_CAP_SCANOUT_FLIP) != 0, owner = false, off = false, idle = false;
+    bool redo = false;           // copy again although nothing has changed
+    double next = 0, askAt = 0, flagAt = -1;
 
-    bool step(RxsFollower &rxs, double now, uint64_t piAddr, uint32_t pw, uint32_t ph, uint32_t ppitch) {
+    static kern_return_t call(uint64_t op, uint64_t arg, uint64_t out[4]) {
+        const uint64_t in[2] = {op, arg};
+        uint32_t n = 4;
+        return IOConnectCallScalarMethod(g_accel, WF_SEL_SCANOUT, in, 2, out, &n);
+    }
+
+    // Gives the Pi's buffers back: its display shows the first one again, with the last picture.
+    void release() {
+        submitted_done(true);
+        uint64_t out[4];
+        if (owner) call(WF_SCANOUT_RELEASE, 0, out);
+        owner = false;
+        index = -1;
+        job = {};
+        y = 0;
+        addr[0] = addr[1] = single = 0;
+    }
+
+    // 'spare': a hidden surface of the card, as large as its scanout.
+    bool step(RxsFollower &rxs, double now, uint64_t piAddr, uint32_t pw, uint32_t ph, uint32_t ppitch, uint64_t spare) {
         if (now - flagAt >= 0.5) {
             flagAt = now;
-            off = access("/private/tmp/pectin_rx_scanout_nopi", F_OK) == 0;
+            const bool want = access("/private/tmp/pectin_rx_scanout_nopi", F_OK) == 0;
+            if (want && !off) release();
+            off = want;
         }
         if (off || !submitted_done(false)) return true;
-        const uint32_t w = std::min(pw, g.W), h = std::min(ph, g.H);
-        if (piAddr != to) { // another framebuffer: all of it
-            to = piAddr;
-            y = job[3] = 0;
-            rxs.add_damage(0, 0, g.W, g.H);
-        }
-        if (y >= job[3]) {
-            if (now < next || rxs.dmg[2] <= rxs.dmg[0]) return true;
-            next = now + 1.0 / 30;
-            job[0] = std::min(rxs.dmg[0], w), job[1] = std::min(rxs.dmg[1], h);
-            job[2] = std::min(rxs.dmg[2], w), job[3] = std::min(rxs.dmg[3], h);
-            y = job[1];
-            memset(rxs.dmg, 0, sizeof rxs.dmg);
-            if (job[2] <= job[0]) y = job[3];
-        }
-        // Rows go one packet each (the pitches may differ); at most 1 MiB, ~2 ms of the x1 link, at a time.
-        const uint32_t n = (job[2] - job[0]) * 4;
         const uint64_t rowBytes = uint64_t(g.pitch) * 4, from = g.scanMc;
-        g.scanMc = to; // packet() writes relative to the scanout surface
-        for (uint32_t k = 0; y < job[3] && k + n <= 1u << 20 && g.n + 7 + 8 <= kIbBytes / 4; ++y, k += n) {
-            packet(rxs.shownMc + y * rowBytes + job[0] * 4 - g.hostMc, uint64_t(y) * ppitch + job[0] * 4, n);
-            bytes += n;
+        if (y >= job.v[3]) {
+            uint64_t t[4] = {};
+            if (index >= 0) { // the last piece has landed
+                if (call(WF_SCANOUT_FLIP, uint64_t(index), t) == KERN_SUCCESS) ++flips;
+                else addr[0] = addr[1] = 0, redo = true, ++lost; // the display changed meanwhile
+                index = -1;
+            }
+            Area changed;
+            changed.add(rxs.dmg);
+            const bool quiet = changed.empty() && !redo && !idle;
+            if (now < next || (quiet && (canFlip ? now < askAt : piAddr == single))) return true;
+            askAt = now + 0.5; // also when nothing changes: the monitor may have gone, or be another one
+            const kern_return_t kr = canFlip ? call(WF_SCANOUT_TARGET, 0, t) : KERN_FAILURE;
+            if (kr == kIOReturnBusy) return true; // the last flip waits for the Pi's vertical blank
+            if ((kr == kIOReturnNotReady) != idle) {
+                idle = !idle;
+                printf("  %s\n", idle ? "no monitor on the Pi: nothing is copied to its display"
+                                      : "copying to the Pi's display");
+            }
+            if (idle) { // rxs.dmg keeps what it misses
+                next = now + 0.1;
+                addr[0] = addr[1] = 0; // a new monitor may bring new buffers
+                return true;
+            }
+            if (quiet && kr == KERN_SUCCESS && addr[t[3] & 1] == t[0]) return true;
+            redo = false;
+            const uint32_t whole[4] = {0, 0, g.W, g.H};
+            if (kr == KERN_SUCCESS) {
+                owner = true;
+                index = int(t[3] & 1);
+                pw = uint32_t(t[1]), ph = uint32_t(t[1] >> 32), pitch = uint32_t(t[2]), to = t[0];
+                single = 0;
+                stale[0].add(changed.v), stale[1].add(changed.v);
+                if (addr[index] != to) stale[index].add(whole);
+                addr[index] = to;
+                job = stale[index];
+                stale[index] = {};
+            } else {
+                to = piAddr, pitch = ppitch;
+                job = changed;
+                if (to != single) job.add(whole);
+                single = to;
+                addr[0] = addr[1] = 0;
+            }
+            memset(rxs.dmg, 0, sizeof rxs.dmg);
+            job.v[2] = std::min(job.v[2], std::min(pw, g.W)), job.v[3] = std::min(job.v[3], std::min(ph, g.H));
+            if (job.empty()) job = {};
+            next = now + 1.0 / 30;
+            y = job.v[1];
+            // Its rows are kept aside first (VRAM to VRAM, well under 1 ms): the pieces below all come from one picture,
+            // also when WindowServer draws over that buffer meanwhile.
+            g.scanMc = spare;
+            for (uint64_t off2 = job.v[1] * rowBytes, end = job.v[3] * rowBytes; off2 < end; off2 += kPiece)
+                packet(rxs.shownMc + off2 - g.hostMc, off2, uint32_t(std::min<uint64_t>(kPiece, end - off2)));
+        } else {
+            // Rows go one packet each (the pitches may differ); at most 1 MiB, ~2 ms of the x1 link, at a time.
+            const uint32_t n = (job.v[2] - job.v[0]) * 4;
+            g.scanMc = to; // packet() writes relative to the scanout surface
+            for (uint32_t k = 0; y < job.v[3] && k + n <= 1u << 20 && g.n + 7 + 8 <= kIbBytes / 4; ++y, k += n) {
+                packet(spare + y * rowBytes + job.v[0] * 4 - g.hostMc, uint64_t(y) * pitch + job.v[0] * 4, n);
+                bytes += n;
+            }
         }
         g.scanMc = from;
-        if (g.n && !(g_unwaited = submit())) return false;
-        return true;
+        return !g.n || (g_unwaited = submit());
     }
 };
 
@@ -1231,7 +1311,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     DamageReader damage;
     RxsFollower rxs;
     PiCopy pi;
-    uint64_t wPi = 0;
+    uint64_t wPi = 0, wPiFlips = 0;
     uint64_t wRxs = 0;
     bool wasRxs = false;
     uint64_t wHead = 0; // WindowServer's record count at the window's start: frames it presented
@@ -1256,12 +1336,14 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         // WindowServer's own frames in VRAM: nothing to copy. Once they stop, a whole copy of the Pi's display.
         const bool rxsOn = surf[1] && rxs.step(dev, t, g.W, g.H, g.pitch, v[0], n >= 8 ? v[7] : 0);
         if (wasRxs && !rxsOn) {
+            pi.release();
             flip_taken(dev);
             lastCopy = lastFull = -10;
             last[0] = last[1] = ~0ull;
         }
         wasRxs = rxsOn;
-        if (rxsOn && !pi.step(rxs, t, v[0], uint32_t(v[1]), uint32_t(v[1] >> 32), uint32_t(v[2]))) return 1;
+        if (rxsOn && !pi.step(rxs, t, v[0], uint32_t(v[1]), uint32_t(v[1] >> 32), uint32_t(v[2]),
+                              surf[shown ^ 1])) return 1;
         // A flipping desktop shows each new picture once; a single buffer is redrawn in place.
         if (!rxsOn && (flipped || t - lastCopy >= (flips ? 1.0 : period))) {
             const uint64_t src = v[0];
@@ -1380,7 +1462,10 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                        (unsigned long long)rxs.raced, (unsigned long long)rxs.fenceWaits,
                        (unsigned long long)rxs.swapped, (unsigned long long)rxs.redrawn);
             if (pi.bytes > wPi) printf(", %.1f MB/s to the Pi's display", (pi.bytes - wPi) / span / 1e6);
+            if (pi.flips > wPiFlips || pi.lost)
+                printf(" (%.1f flips a second, %llu lost)", (pi.flips - wPiFlips) / span, (unsigned long long)pi.lost);
             wPi = pi.bytes;
+            wPiFlips = pi.flips;
             wRxs = rxs.frames;
             wHead = damage.used;
             printf("\n");
@@ -1393,6 +1478,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         if (g_quit || (seconds > 0 && t >= seconds)) {
             wr_crtcs(dev, mmCUR_CONTROL, 0);
             rxs.close();
+            pi.release();
             if (rxsOn) { // WindowServer's picture onto modeset's surface: its buffers may go away
                 flip_taken(dev);
                 g.scanMc = home;

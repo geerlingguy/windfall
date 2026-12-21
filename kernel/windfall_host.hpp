@@ -33,6 +33,13 @@
  *   With WF_CAP_SCANOUT:
  *     struct ScanoutView, bool scanout_view(ScanoutView &)
  *                                         as pectin::display has them
+ *   With WF_CAP_SCANOUT_FLIP (needs SCANOUT):
+ *     IOReturn scanout_target(uintptr_t client, ScanoutView &)
+ *                                         the hidden buffer, its index in
+ *                                         flip; errors as windfall_abi.h
+ *     bool scanout_flip(uintptr_t client, uint32_t index)
+ *     void scanout_release(uintptr_t client)
+ *                                         no-op unless this client flips
  *   With WF_CAP_MIRROR:
  *     bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch,
  *                 void (*flush)(void *), void *ctx)
