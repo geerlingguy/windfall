@@ -135,8 +135,8 @@ ninja -k 0 -C "$BUILD" src/gallium/drivers/radeonsi/libradeonsi.a > "$ROOT/ninja
     { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
 LIBS=()
 while IFS= read -r l; do LIBS+=("$BUILD/$l"); done < <(ninja -C "$BUILD" -t targets all | sed -n 's/^\(src\/[^:]*\.a\): .*/\1/p' |
-    grep -E '^src/(gallium/(drivers/radeonsi|winsys/amdgpu|auxiliary/libgallium\.a)|amd/(common|compiler|addrlib)|compiler/(nir|libcompiler|spirv)|util|c11)/' |
-    grep -v -E 'test|libgalliumvl' | sort -u)
+    grep -E '^src/(gallium/(drivers/radeonsi/|winsys/amdgpu/|auxiliary/libgallium(vl)?\.a$)|amd/(common|compiler|addrlib|vpelib|gmlib|lanczoslib)/|compiler/(nir/|spirv/|libcompiler\.a$)|util/|c11/)' |
+    grep -v test | sort -u)
 ninja -k 0 -C "$BUILD" "${LIBS[@]#"$BUILD/"}" >> "$ROOT/ninja.log" ||
     { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
 
