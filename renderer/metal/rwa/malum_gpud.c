@@ -262,19 +262,37 @@ static void on_pipe(const uint8_t *bytes, uint32_t len) {
     }
 }
 
-/* Reads what earlier runs logged and keeps the file open to add to it. */
-static int load_pipe_log(const char *path) {
-    pipe_log = open(path, O_RDWR | O_CREAT | O_APPEND, 0644);
-    if (pipe_log < 0) {
-        perror(path);
-        return -1;
-    }
+static void read_pipe_log(int fd) {
     static char t[65537];
     uint32_t len;
-    while (read(pipe_log, &len, sizeof len) == sizeof len && len < sizeof t && read(pipe_log, t, len) == (ssize_t)len) {
+    while (read(fd, &len, sizeof len) == sizeof len && len < sizeof t && read(fd, t, len) == (ssize_t)len) {
         t[len] = 0;
         describe_pipeline(t);
     }
+}
+
+/* Reads what earlier runs logged and keeps the file open to add to it. One we may only read (installed by root) gives
+ * the first pipelines, and ours go to a second file beside the shader cache. */
+static int load_pipe_log(const char *path) {
+    pipe_log = open(path, O_RDWR | O_CREAT | O_APPEND, 0644);
+    if (pipe_log < 0 && errno == EACCES) {
+        const int fd = open(path, O_RDONLY);
+        const char *dir = getenv("MESA_SHADER_CACHE_DIR");
+        char own[1024];
+        if (fd < 0) {
+            perror(path);
+            return -1;
+        }
+        read_pipe_log(fd);
+        close(fd);
+        snprintf(own, sizeof own, "%s/pipelines.bin", dir ? dir : ".");
+        pipe_log = open(own, O_RDWR | O_CREAT | O_APPEND, 0644);
+        if (pipe_log < 0) printf("%s: %s; new pipelines are not kept\n", own, strerror(errno));
+    } else if (pipe_log < 0) {
+        perror(path);
+        return -1;
+    }
+    if (pipe_log >= 0) read_pipe_log(pipe_log);
     printf("pipelines from earlier runs: %u\n", npipes);
     return 0;
 }
