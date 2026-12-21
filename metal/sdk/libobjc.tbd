@@ -5,6 +5,6 @@ targets: [ arm64-macos ]
 install-name: "/usr/lib/libobjc.A.dylib"
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ __objc_empty_cache, _objc_alloc, _objc_alloc_init, _objc_autorelease, _objc_enumerationMutation, _objc_getProtocol, _objc_msgSend, _objc_msgSendSuper2, _objc_release, _objc_retain, _object_getClassName, _protocol_getMethodDescription, _protocol_getName, _sel_getName, _objc_autoreleasePoolPop, _objc_autoreleasePoolPush, _objc_retainAutoreleasedReturnValue, ___objc_personality_v0 ]
+    symbols: [ __objc_empty_cache, _objc_alloc, _objc_alloc_init, _objc_autorelease, _objc_enumerationMutation, _objc_getProtocol, _objc_msgSend, _objc_msgSendSuper2, _objc_release, _objc_retain, _objc_retainBlock, _object_getClassName, _protocol_getMethodDescription, _protocol_getName, _sel_getName, _objc_autoreleasePoolPop, _objc_autoreleasePoolPush, _objc_retainAutoreleasedReturnValue, ___objc_personality_v0 ]
     objc-classes: [ NSObject ]
 ...

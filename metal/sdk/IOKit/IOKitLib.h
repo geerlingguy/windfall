@@ -23,6 +23,8 @@ kern_return_t IOConnectCallScalarMethod(mach_port_t connection, uint32_t selecto
                                         uint32_t inputCnt, uint64_t *output, uint32_t *outputCnt);
 kern_return_t IOConnectMapMemory64(io_connect_t connect, uint32_t memoryType, task_port_t intoTask,
                                    mach_vm_address_t *atAddress, mach_vm_size_t *ofSize, IOOptionBits options);
+kern_return_t IOConnectUnmapMemory64(io_connect_t connect, uint32_t memoryType, task_port_t fromTask,
+                                     mach_vm_address_t atAddress);
 kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t *entryID);
 const void *IORegistryEntryCreateCFProperty(io_registry_entry_t entry, const void *key, const void *allocator,
                                             IOOptionBits options);

@@ -5,7 +5,8 @@
 # - The Metal device is pectin's device.m against the declarations in sdk/.
 # - The fill and copy kernels come from pectin-aco.
 # Usage: build-zig.sh W ACO_BUILD OUT  (W: astra-gpu's work directory; ACO_BUILD: pectin-aco's, already built)
-# MALUM_METAL: Malum's malum-metal directory (its arm64e converter, build_malum_metal.py).
+# MALUM_METAL: Malum's malum-metal directory (its arm64e converter: build_altra_metal.py in macos-on-ampere, which
+# keeps the plug-in Malum replaced; build_malum_metal.py in Malum before d8c6711).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PECTIN="$(cd "$HERE/.." && pwd)" # the Windfall checkout
@@ -112,7 +113,10 @@ python3 - "${MALUM_METAL:?set MALUM_METAL to the malum-metal directory of Malum}
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-import build_malum_metal as m
+try:
+    import build_altra_metal as m
+except ImportError:
+    import build_malum_metal as m
 obj, out = Path(sys.argv[2]), Path(sys.argv[3])
 m.convert_arm64_to_arm64e_chained(obj / "PectinPolaris.arm64", obj / "PectinPolaris.arm64e")
 m.make_universal(obj / "PectinPolaris.arm64", obj / "PectinPolaris.arm64e", out)

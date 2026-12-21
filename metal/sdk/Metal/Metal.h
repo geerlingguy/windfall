@@ -11,6 +11,9 @@ typedef NSUInteger MTLResourceOptions, MTLResourceUsage, MTLBarrierScope, MTLPip
 typedef NSUInteger MTLStorageMode, MTLHazardTrackingMode, MTLPurgeableState, MTLDispatchType, MTLDeviceLocation;
 typedef NSUInteger MTLCommandBufferStatus, MTLCommandBufferErrorOption, MTLShaderValidation;
 typedef NSInteger MTLGPUFamily;
+typedef NSInteger MTLHeapType;
+typedef struct { NSUInteger size, align; } MTLSizeAndAlign;
+enum { MTLHeapTypeAutomatic = 0, MTLHeapTypePlacement = 1, MTLHeapTypeSparse = 2 };
 enum { MTLResourceStorageModeShift = 4, MTLResourceCPUCacheModeShift = 0, MTLResourceHazardTrackingModeShift = 8 };
 enum { MTLStorageModeShared = 0, MTLStorageModeManaged = 1, MTLStorageModePrivate = 2, MTLStorageModeMemoryless = 3 };
 enum { MTLResourceStorageModeShared = MTLStorageModeShared << MTLResourceStorageModeShift,
@@ -101,6 +104,20 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
 id<MTLDevice> MTLCreateSystemDefaultDevice(void);
 NSArray *MTLCopyAllDevices(void);
 
+// Descriptors device.m only reads; it never creates one.
+@interface MTLHeapDescriptor : NSObject
+- (NSUInteger)size;
+- (MTLStorageMode)storageMode;
+- (MTLCPUCacheMode)cpuCacheMode;
+- (MTLHazardTrackingMode)hazardTrackingMode;
+- (MTLHeapType)type;
+@end
+@interface MTLTextureDescriptor : NSObject
+- (NSUInteger)width;
+- (NSUInteger)height;
+- (NSUInteger)depth;
+- (NSUInteger)arrayLength;
+@end
 @interface MTLComputePipelineDescriptor : NSObject
 - (id)computeFunction;
 - (NSString *)label;
