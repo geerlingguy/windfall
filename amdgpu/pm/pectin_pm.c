@@ -16,6 +16,9 @@
  * - PCIe DPM is off (no PP_PCIE_DPM_MASK): the SMC must not retrain the link
  *   to the Pi's root complex on its own.
  * - No display is reported (num_display 0), no interrupts are registered.
+ * - The PCIe width mask stops at the width the link trained at (x1 on the
+ *   Pi 5, x8 for the RX 460, x16 for the RX 580 on the Altra), as amdgpu's
+ *   platform cap does; the SMC's link levels must not ask for another width.
  */
 #include "pectin_pm.h"
 #include "amdgpu.h"
