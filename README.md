@@ -1,8 +1,32 @@
 # Windfall
 
-A Metal driver for old AMD Polaris GPUs (GCN 4, gfx8: RX 460, RX 470/480, RX 570/580) under macOS on
+A Metal driver for old AMD Polaris GPUs (GCN 4, gfx8: RX 400 and RX 500 series) under macOS on
 hardware Apple never shipped them with. It is one tree for every host: Pectin on the Raspberry Pi 5 and
 Malum on the Ampere Altra today, and any other macOS environment that can publish a PCI device.
+
+**Supported:** Polaris (GCN 4th gen, "Arctic Islands"). **Not yet supported:** Vega (GCN 5th gen),
+Navi 1x (RDNA), Navi 2x (RDNA 2), Navi 3x (RDNA 3), Navi 4x (RDNA 4), and the older GCN 1st to 3rd gen
+parts (Southern, Sea and Volcanic Islands: HD 7000, R7/R9 200 and 300, Fury).
+
+## Compatibility
+
+The PCI ID decides, not the name on the box: some RX 550s and RX 560s use a different chip than the
+usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
+
+| Card | Chip | PCI IDs | Firmware | Pi 5 (Pectin) | Ampere Altra (Malum) |
+|---|---|---|---|---|---|
+| RX 580 | Polaris 20 | 1002:67df | `polaris10_*` | Tested (8 GB, Dec 2026) | Untested ([swap notes](docs/MALUM-HANDOFF.md#swapping-in-the-rx-580-8-gb-polaris-1020-on-the-astra)) |
+| RX 570 | Polaris 20 | 1002:67df | `polaris10_*` | Should work, untested | Untested |
+| RX 470, RX 480 | Polaris 10 | 1002:67df, 67c0-67cf | `polaris10_*` | Should work, untested | Untested |
+| RX 590 | Polaris 30 | 1002:67df (rev e1, f7) | `polaris10_*` | Should work, untested | Untested |
+| RX 460 | Polaris 11 | 1002:67ef | `polaris11_*` | Tested before Windfall (4 GB) | Tested before Windfall (4 GB) |
+| RX 560 | Polaris 21 | 1002:67ef, 67ff | `polaris11_*` | Should work, untested | Untested |
+| RX 540, RX 550 | Polaris 12 | 1002:6980-699f | `polaris12_*` | Untested (new, from amdgpu's tables) | Untested |
+| Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
+
+"Should work" means the chip family has been tested and only the card is new. On the Altra, the desktop
+renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers before it works (see
+[docs/MALUM-HANDOFF.md](docs/MALUM-HANDOFF.md)); Metal compute does not.
 
 Windfall grew out of two projects that wrote the same driver twice: the RX 460 and RX 580 work in
 [geerlingguy/pectin](https://github.com/geerlingguy/pectin) and the RX 460 work in
