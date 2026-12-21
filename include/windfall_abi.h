@@ -82,10 +82,7 @@ enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
 #define WF_CAP_SCANOUT (1u << 5)       /* SCANOUT */
 #define WF_CAP_CURSOR_FLIP (1u << 6)   /* the host display drives CRTC0's cursor and flips */
 #define WF_CAP_SCANOUT_FLIP (1u << 7)  /* SCANOUT's inputs */
-/* Board policy, for pectin-amdgpu: pin the memory clock at its top level.
- * The Altra needs it (the scanout blit starved the display FIFO at 300 MHz);
- * the RX 580 on the Pi 5 dropped off the bus with it. */
-#define WF_CAP_MCLK_HIGH (1u << 16)
+/* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */
 #define WF_ALLOC_HIGH 1u /* VRAM above the CPU aperture, GPU-only */

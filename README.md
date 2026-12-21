@@ -133,8 +133,7 @@ harness/astra-polaris boot MALUM_GPU_SCANOUT=16 MALUM_GPU_SCANOUT_ONLY=1   # or:
 ```
 
 `harness/astra-polaris boot-off` goes back to llvmpipe. The Altra draws its desktop with `renderer/`
-(checked at `d497b5c`, RX 580, 1080p60), still with its own copy of the WindowServer plug-in;
-[docs/MALUM-HANDOFF.md](docs/MALUM-HANDOFF.md) has the steps to move that too.
+(checked at `d497b5c`, RX 580, 1080p60).
 
 ### Card recording
 
@@ -205,7 +204,6 @@ Each host sets these in its glue header, and the kernel reports them in INFO so 
 | GPU address of host RAM | `1 << 36 \| phys` | `phys` |
 | Host memory | `HOSTALLOC`: 16 MiB contiguous regions | `HOST`: a 256 MiB window the loader reserves below 4 GiB |
 | AGP aperture | `pectin-amdgpu gfx-init` | the kernel, at `HANDOFF` |
-| Memory clock | left to DPM (pinned, the RX 580 dropped off the x1 bus and drew 25 W more) | pinned high (`WF_CAP_MCLK_HIGH`) |
 | Service | IOGPU when IOGPUFamily is there | IOAccelerator |
 | Posting | the kext, before publish | `pectin-amdgpu post`, after publish |
 | Desktop | radeonsi renderer behind a switch, else compositor kernels; VRAM scanout | radeonsi renderer + cursor and flips |

@@ -3,7 +3,7 @@
 # The AMD card draws the macOS desktop: installs and starts the renderer (malum_gpud) that WindowServer's Metal plug-in
 # hands its drawing to. For hosts whose own plug-in stays the default (Pectin on the Pi 5). Run as root:
 #   windfall-desktop install DIR   copy the files from DIR (see FILES) to /usr/local/windfall, start at boot; stays off
-#   windfall-desktop update        take newer files from ~/windfall-new of the user who ran sudo, and restart the renderer
+#   windfall-desktop update        take newer files from ~/windfall-new of the user who ran sudo, for the next boot
 #   windfall-desktop on | off      from the next boot on, WindowServer uses the renderer | its own plug-in
 #   windfall-desktop status
 #   windfall-desktop uninstall
@@ -68,7 +68,8 @@ update)
     home=$(dscl . -read "/Users/${SUDO_USER:?run it with sudo}" NFSHomeDirectory | awk '{print $2}')
     [ -d "$home/windfall-new" ] || die "$home/windfall-new is missing"
     take "$home/windfall-new"
-    launchctl kickstart -k "system/$LABEL"
+    # not now: a new renderer lacks the pictures WindowServer drew with the old one, and leaves stale pieces on screen
+    echo "Reboot to use the new files"
     ;;
 run) # launchd's job
     [ -e "$FLAG" ] || { echo "off"; exit 0; }
