@@ -4,6 +4,17 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* 10 or 11 for a Polaris 10/20/30 or Polaris 11 PCI ID, else 0: amdgpu's pciidlist, where four 0x67ff revisions
+ * are Polaris 10 (asic_type_quirks). */
+static inline int pectin_polaris_chip(uint16_t device, uint8_t revision) {
+    switch (device) {
+    case 0x67c0: case 0x67c1: case 0x67c2: case 0x67c4: case 0x67c7: case 0x67c8: case 0x67c9:
+    case 0x67ca: case 0x67cc: case 0x67cf: case 0x67d0: case 0x67d4: case 0x67df: case 0x6fdf: return 10;
+    case 0x67ff: return (revision == 0xe3 || revision == 0xe7 || revision == 0xf3 || revision == 0xf7) ? 10 : 11;
+    case 0x67e0: case 0x67e1: case 0x67e3: case 0x67e7: case 0x67e8: case 0x67e9: case 0x67eb: case 0x67ef: return 11;
+    default: return 0;
+    }
+}
 struct pectin_pm_host {
     void *cookie;
     uint32_t (*rd)(void *cookie, uint32_t dword);            /* MMIO register, dword offset */

@@ -38,15 +38,23 @@
 #include <string>
 #include <vector>
 
-#ifdef __APPLE__
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
+#if defined(__APPLE__) && defined(PECTIN_MALUM)
+#include "malum_iokit.h"
+#elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <libkern/OSCacheControl.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include "../../../graphics/compositor/scanout_damage.h"
-#include "../../../graphics/compositor/rx_scanout.h"
+#include "scanout_damage.h"
+#include "windfall_abi.h"
+#include "rx_scanout.h"
 #include <mach/mach_time.h>
 #include <sys/stat.h>
 #include <csignal>
@@ -238,6 +246,36 @@ void card_wr(void *cookie, uint32_t reg, uint32_t value) { static_cast<Device *>
 }
 
 #ifdef __APPLE__
+#ifdef PECTIN_MALUM
+io_connect_t open_accelerator();
+// A kernel with WF_CAP_IDS (the Altra): WF_SEL_IDS gives the IDs and sizes, WF_MAP_REGS the register
+// BAR (root only), 2 the kext's copy of the option ROM and 0 the VRAM aperture.
+void open_hardware(Device &dev) {
+    const io_connect_t conn = open_accelerator();
+    uint64_t ids[7] = {};
+    uint32_t n = 7;
+    if (IOConnectCallScalarMethod(conn, WF_SEL_IDS, nullptr, 0, ids, &n) != KERN_SUCCESS) die("IDS failed");
+    dev.deviceId = uint16_t(ids[0]);
+    dev.revision = uint8_t(ids[1]);
+    dev.subsystemVendor = uint16_t(ids[2]);
+    dev.subsystemId = uint16_t(ids[3]);
+    auto map = [&](uint32_t type, const char *what, uint64_t &size) -> void * {
+        mach_vm_address_t addr = 0;
+        mach_vm_size_t sz = 0;
+        if (IOConnectMapMemory64(conn, type, mach_task_self(), &addr, &sz, kIOMapAnywhere) != KERN_SUCCESS)
+            die("could not map the %s (the registers need root)", what);
+        size = sz;
+        return reinterpret_cast<void *>(addr);
+    };
+    uint64_t romSize = 0;
+    dev.regs = static_cast<volatile uint32_t *>(map(WF_MAP_REGS, "register BAR", dev.regsSize));
+    dev.vram = static_cast<volatile uint8_t *>(map(WF_MAP_VRAM, "VRAM aperture", dev.vramSize));
+    const auto *rom = static_cast<const uint8_t *>(map(WF_MAP_ROM, "option ROM copy", romSize));
+    dev.rom.assign(rom, rom + std::min<uint64_t>(romSize, ids[4]));
+    printf("Mapped the register BAR (%llu KiB), VRAM aperture (%llu MiB) and ROM (%zu bytes)\n",
+           (unsigned long long)dev.regsSize >> 10, (unsigned long long)dev.vramSize >> 20, dev.rom.size());
+}
+#else
 uint64_t cf_number(CFDictionaryRef dict, const char *key) {
     CFStringRef k = CFStringCreateWithCString(nullptr, key, kCFStringEncodingUTF8);
     auto n = static_cast<CFNumberRef>(CFDictionaryGetValue(dict, k));
@@ -318,10 +356,11 @@ void open_hardware(Device &dev) {
     printf("Mapped BAR%d registers (%llu KiB) and BAR%d VRAM aperture (%llu MiB)\n", regsBar,
            (unsigned long long)dev.regsSize >> 10, vramBar, (unsigned long long)dev.vramSize >> 20);
 }
+#endif
 
-// PectinPolarisAccelerator (drivers/pci/polaris_accel.hpp): any user can open it.
+// PectinPolarisAccelerator (windfall/kernel/windfall_accel.hpp): any user can open it.
 io_connect_t open_accelerator() {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
     if (!svc) die("no PectinPolarisAccelerator (needs a kernel with it, booted with the card posted)");
     io_connect_t conn = 0;
     const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
@@ -334,7 +373,7 @@ uint32_t accel_submit(void *, uint64_t ib, uint32_t dwords) {
     const uint64_t in[2] = {ib, dwords};
     uint64_t fence = 0;
     uint32_t n = 1;
-    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, 1, in, 2, &fence, &n);
+    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, WF_SEL_SUBMIT, in, 2, &fence, &n);
     if (kr != KERN_SUCCESS) fprintf(stderr, "SUBMIT returned 0x%x\n", kr);
     return kr == KERN_SUCCESS ? uint32_t(fence) : 0;
 }
@@ -342,10 +381,25 @@ bool accel_wait(void *, uint32_t fence) {
     const uint64_t in[2] = {fence, 2000000};
     uint64_t last = 0;
     uint32_t n = 1;
-    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, 2, in, 2, &last, &n);
+    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, WF_SEL_WAIT, in, 2, &last, &n);
     if (kr != KERN_SUCCESS) fprintf(stderr, "WAIT for fence %u returned 0x%x (last fence %llu)\n", fence, kr,
                                     (unsigned long long)last);
     return kr == KERN_SUCCESS;
+}
+
+// The kernel's WF_CAP_* bits (INFO), 0 for a kernel before Windfall ABI 1 or without the accelerator.
+uint32_t kernel_caps() {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
+    if (!svc) return 0;
+    io_connect_t conn = 0;
+    const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS) return 0;
+    uint64_t info[9] = {};
+    uint32_t n = 9;
+    const bool ok = IOConnectCallScalarMethod(conn, WF_SEL_INFO, nullptr, 0, info, &n) == KERN_SUCCESS && n >= 9;
+    IOServiceClose(conn);
+    return ok ? uint32_t(info[8]) : 0;
 }
 
 // Root: gives the GFX ring that gfx_init started to the kernel.
@@ -353,7 +407,7 @@ void hand_off(const pectin::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
     const uint64_t in[8] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
                             h.clientBytes};
-    const kern_return_t kr = IOConnectCallScalarMethod(conn, 3, in, 8, nullptr, nullptr);
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
 }
@@ -364,11 +418,11 @@ int client_run_kernel(const char *path, const char *check) {
     g_accel = open_accelerator();
     uint64_t info[7] = {};
     uint32_t n = 7;
-    if (IOConnectCallScalarMethod(g_accel, 0, nullptr, 0, info, &n) != KERN_SUCCESS) die("INFO failed");
+    if (IOConnectCallScalarMethod(g_accel, WF_SEL_INFO, nullptr, 0, info, &n) != KERN_SUCCESS) die("INFO failed");
     if (!info[0]) die("the GPU is not running yet: run 'sudo pectin-amdgpu gfx-init' first");
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
-    if (IOConnectMapMemory64(g_accel, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
+    if (IOConnectMapMemory64(g_accel, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
         die("could not map the VRAM aperture");
     printf("Running as uid %u through PectinPolarisAccelerator: %llu MiB VRAM, aperture %llu MiB mapped, "
            "last fence %llu\n", unsigned(getuid()), (unsigned long long)info[2], (unsigned long long)size >> 20,
@@ -436,17 +490,17 @@ int host_test(int steps) {
     g_accel = open_accelerator();
     uint64_t info[7] = {};
     uint32_t n = 7;
-    if (IOConnectCallScalarMethod(g_accel, 0, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0])
+    if (IOConnectCallScalarMethod(g_accel, WF_SEL_INFO, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0])
         die("the GPU is not running: run 'sudo pectin-amdgpu gfx-init' first");
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
-    if (IOConnectMapMemory64(g_accel, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
+    if (IOConnectMapMemory64(g_accel, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
         die("could not map the VRAM aperture");
     g_vram = reinterpret_cast<volatile uint32_t *>(addr);
     g_fbMc = info[3];
     uint64_t in[2] = {64u << 10, 0}, out[2] = {};
     n = 1;
-    if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) die("ALLOC failed");
+    if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, out, &n) != KERN_SUCCESS) die("ALLOC failed");
     g_blk = out[0];
     const uint64_t data = g_blk + 0x8000; // VRAM words the GPU copies host words into
     volatile uint32_t *vw = g_vram + (data >> 2);
@@ -462,7 +516,7 @@ int host_test(int steps) {
 
     in[0] = 64u << 10;
     n = 2;
-    if (IOConnectCallScalarMethod(g_accel, 6, in, 1, out, &n) != KERN_SUCCESS) die("HOSTALLOC failed (old kernel?)");
+    if (IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTALLOC, in, 1, out, &n) != KERN_SUCCESS) die("HOSTALLOC failed (a kernel before Windfall ABI 1, or a host without it?)");
     const uint64_t host = out[0], index = out[1];
     say("step 1: HOSTALLOC 64 KiB -> bus/GPU address 0x%llx, index %llu", (unsigned long long)host,
         (unsigned long long)index);
@@ -484,7 +538,7 @@ int host_test(int steps) {
     say("step 4: CPU maps the host memory (write-combined) and reads word 0");
     addr = 0;
     size = 0;
-    if (IOConnectMapMemory64(g_accel, uint32_t(index + 1), mach_task_self(), &addr, &size, kIOMapAnywhere) !=
+    if (IOConnectMapMemory64(g_accel, uint32_t(WF_MAP_HOSTALLOC + index), mach_task_self(), &addr, &size, kIOMapAnywhere) !=
         KERN_SUCCESS)
         die("map failed");
     volatile uint32_t *hw = reinterpret_cast<volatile uint32_t *>(addr);
@@ -653,30 +707,30 @@ void stats(void *, double *gpuMs, uint64_t *submits) {
 
 // Sets up the GPU path for the scanout surface at MC address scanMc; false: use CPU copies.
 bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
     if (!svc) return false;
     const kern_return_t okOpen = IOServiceOpen(svc, mach_task_self(), 0, &g_accel);
     IOObjectRelease(svc);
     if (okOpen != KERN_SUCCESS) return false;
     uint64_t info[7] = {};
     uint32_t n = 7;
-    if (IOConnectCallScalarMethod(g_accel, 0, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0]) {
+    if (IOConnectCallScalarMethod(g_accel, WF_SEL_INFO, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0]) {
         fprintf(stderr, "the GPU's ring is not running (no gfx-init): copying frames with the CPU\n");
         return false;
     }
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
-    if (IOConnectMapMemory64(g_accel, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS) return false;
+    if (IOConnectMapMemory64(g_accel, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS) return false;
     g.aperture = reinterpret_cast<volatile uint32_t *>(addr);
     g.fbMc = info[3];
     uint64_t in[2] = {kIbBytes, 0}, out[2] = {};
     n = 1;
-    if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) return false;
+    if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, out, &n) != KERN_SUCCESS) return false;
     g.ibOff = out[0];
     kern_return_t hk = KERN_FAILURE;
     for (in[0] = 16u << 20; in[0] >= (2u << 20); in[0] >>= 1) {
         n = 2;
-        hk = IOConnectCallScalarMethod(g_accel, 6, in, 1, out, &n);
+        hk = IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTALLOC, in, 1, out, &n);
         if (hk == KERN_SUCCESS) break;
     }
     if (hk != KERN_SUCCESS) {
@@ -687,7 +741,7 @@ bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
     g.hostBytes = in[0];
     addr = 0;
     size = 0;
-    if (IOConnectMapMemory64(g_accel, uint32_t(out[1] + 1) | 0x100u, mach_task_self(), &addr, &size, kIOMapAnywhere) !=
+    if (IOConnectMapMemory64(g_accel, uint32_t(WF_MAP_HOSTALLOC + out[1]) | WF_MAP_CACHED, mach_task_self(), &addr, &size, kIOMapAnywhere) !=
             KERN_SUCCESS ||
         size < g.hostBytes)
         return false;
@@ -863,7 +917,7 @@ struct RxsFollower {
     }
 
     // One poll: heartbeat, the frame for the Pi's current buffer flipped in, latched flips acknowledged. piAddr is
-    // the Pi's scanout bus address (selector 8). true while the display shows WindowServer's buffers (the caller
+    // the Pi's scanout bus address (WF_SEL_SCANOUT). true while the display shows WindowServer's buffers (the caller
     // copies nothing then).
     bool atSwap = false;                     // /private/tmp/pectin_rx_scanout_atswap: wait for the Pi's swap
     double flagAt = -1;
@@ -918,7 +972,7 @@ struct RxsFollower {
             const uint64_t in[2] = {fence, 0};
             uint64_t last = 0;
             uint32_t n = 1;
-            if (IOConnectCallScalarMethod(g_accel, 2, in, 2, &last, &n) != KERN_SUCCESS) { ++fenceWaits; return on; }
+            if (IOConnectCallScalarMethod(g_accel, WF_SEL_WAIT, in, 2, &last, &n) != KERN_SUCCESS) { ++fenceWaits; return on; }
         }
         // claim it, then check WindowServer has not started writing over it (rx_scanout.h)
         __atomic_store_n(&ack->pending, pick, __ATOMIC_SEQ_CST);
@@ -947,7 +1001,7 @@ struct RxsFollower {
 };
 
 // desktop --scanout: the GPU reads the Pi's own scanout buffer straight out of Pi RAM
-// (accelerator selector 8 names it) and copies it into the card's scanout. No virtual
+// (WF_SEL_SCANOUT names it) and copies it into the card's scanout. No virtual
 // display, no ScreenCaptureKit, no CPU copies: WindowServer does no extra work. Each new
 // flip is copied once, and only the cells WindowServer reports as changed; a full copy
 // at least once a second repairs anything missed. Single-buffered scanout (no flips) is
@@ -971,10 +1025,10 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     {
         uint64_t in[2] = {rowBytes * g.H, 0}, out[2] = {};
         uint32_t n = 1;
-        if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) {
+        if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, out, &n) != KERN_SUCCESS) {
             in[1] = 1; // above the CPU's aperture (snapshot cannot read it there)
             n = 1;
-            if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) != KERN_SUCCESS) out[0] = ~0ull;
+            if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, out, &n) != KERN_SUCCESS) out[0] = ~0ull;
         }
         if (out[0] != ~0ull) surf[1] = g.fbMc + out[0];
     }
@@ -995,7 +1049,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     {
         uint64_t in[2] = {kCurSide * kCurSide * 4, 0}, out[2] = {};
         uint32_t n = 1;
-        if (IOConnectCallScalarMethod(g_accel, 4, in, 2, out, &n) == KERN_SUCCESS) curMc = g.fbMc + out[0];
+        if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, out, &n) == KERN_SUCCESS) curMc = g.fbMc + out[0];
     }
     uint64_t last[2] = {~0ull, ~0ull}, lastCur[3] = {~0ull, ~0ull, ~0ull};
     timespec start, now;
@@ -1019,9 +1073,9 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     for (;;) {
         uint64_t v[7] = {};
         uint32_t n = 7;
-        const kern_return_t kr = IOConnectCallScalarMethod(g_accel, 8, nullptr, 0, v, &n);
+        const kern_return_t kr = IOConnectCallScalarMethod(g_accel, WF_SEL_SCANOUT, nullptr, 0, v, &n);
         if (kr != KERN_SUCCESS) {
-            fprintf(stderr, "the kernel does not report the Pi's scanout (0x%x): it needs a kernel with selector 8\n", kr);
+            fprintf(stderr, "the kernel does not report the Pi's scanout (0x%x): it needs a kernel with Windfall ABI 1 (SCANOUT)\n", kr);
             return 1;
         }
         ++polls;
@@ -1196,8 +1250,60 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
 
 #else
 int host_test(int) { die("needs macOS"); }
+#ifdef __linux__
+// Linux test backend (Astra): the card at PECTIN_PCI (DDDD:BB:DD.F) with no driver bound, BARs through sysfs.
+void *map_sysfs(const std::string &path, uint64_t &size) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_SYNC);
+    if (fd < 0) die("open %s: %s", path.c_str(), strerror(errno));
+    struct stat st{};
+    fstat(fd, &st);
+    size = uint64_t(st.st_size);
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) die("mmap %s: %s", path.c_str(), strerror(errno));
+    return p;
+}
+void open_hardware(Device &dev) {
+    const char *pci = getenv("PECTIN_PCI");
+    if (!pci) die("set PECTIN_PCI to the card's address, e.g. 0004:01:00.0");
+    const std::string base = std::string("/sys/bus/pci/devices/") + pci + "/";
+    uint8_t cfg[64] = {};
+    FILE *f = fopen((base + "config").c_str(), "rb");
+    if (!f || fread(cfg, 1, sizeof cfg, f) != sizeof cfg) die("could not read %sconfig", base.c_str());
+    fclose(f);
+    dev.deviceId = uint16_t(cfg[2] | cfg[3] << 8);
+    dev.revision = cfg[8];
+    dev.subsystemVendor = uint16_t(cfg[0x2c] | cfg[0x2d] << 8);
+    dev.subsystemId = uint16_t(cfg[0x2e] | cfg[0x2f] << 8);
+    const char *romFile = getenv("PECTIN_ROM");
+    if (romFile) {
+        f = fopen(romFile, "rb");
+    } else {
+        FILE *en = fopen((base + "rom").c_str(), "w");
+        if (en) fputs("1", en), fclose(en);
+        f = fopen((base + "rom").c_str(), "rb");
+    }
+    if (f) {
+        uint8_t buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) dev.rom.insert(dev.rom.end(), buf, buf + n);
+        fclose(f);
+    }
+    if (!romFile) {
+        FILE *en = fopen((base + "rom").c_str(), "w");
+        if (en) fputs("0", en), fclose(en);
+    }
+    if (dev.rom.size() < 512 || dev.rom[0] != 0x55 || dev.rom[1] != 0xaa) die("no option ROM (set PECTIN_ROM)");
+    dev.regs = static_cast<volatile uint32_t *>(map_sysfs(base + "resource5", dev.regsSize));
+    dev.vram = static_cast<volatile uint8_t *>(map_sysfs(base + "resource0", dev.vramSize));
+    printf("Mapped BAR5 registers (%llu KiB) and BAR0 VRAM aperture (%llu MiB), ROM %zu bytes\n",
+           (unsigned long long)dev.regsSize >> 10, (unsigned long long)dev.vramSize >> 20, dev.rom.size());
+}
+#else
 void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"); }
+#endif
 void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
+uint32_t kernel_caps() { return 0; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
 #endif
 
@@ -1798,6 +1904,28 @@ Scanout current_scanout(const Device &d) {
     return {W, H, pitch, reinterpret_cast<volatile uint32_t *>(d.vram + surface)};
 }
 
+#ifdef PECTIN_MALUM
+// The Astra: the kernel copies its screen into the surface CRTC 0 scans out, next to the VGA (the accelerator's MIRROR).
+int mirror(const Device &d, bool on) {
+    uint64_t in[4] = {0, 0, 0, 0};
+    if (on) {
+        const Scanout so = current_scanout(d);
+        in[0] = uint64_t(reinterpret_cast<uintptr_t>(so.fb) - reinterpret_cast<uintptr_t>(d.vram));
+        in[1] = so.W;
+        in[2] = so.H;
+        in[3] = uint64_t(so.pitch) * 4;
+    }
+    const io_connect_t conn = open_accelerator();
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_MIRROR, in, 4, nullptr, nullptr);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS) die("MIRROR failed: 0x%x (a kernel without it?)", kr);
+    if (on) printf("The kernel now copies the screen to %llux%llu at VRAM +%llu MiB\n", (unsigned long long)in[1],
+                   (unsigned long long)in[2], (unsigned long long)(in[0] >> 20));
+    else printf("The kernel no longer copies the screen to the card\n");
+    return 0;
+}
+#endif
+
 int play(const Device &d, const Video &v) {
     const Scanout so = current_scanout(d);
     const uint32_t W = so.W, H = so.H, pitch = so.pitch;
@@ -1880,15 +2008,33 @@ void show_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, const char 
     pectin::amdgpu::print_thermal(bus);
 }
 
-constexpr int kMaxTempForRaise = 80; // C; Polaris throttles near 90 and shuts down near 104
+constexpr int kMaxTempForRaise = 80;
+constexpr int kMclkLevelMax = 100; // --mclk-level max // C; Polaris throttles near 90 and shuts down near 104
 
-int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclkMHz, uint32_t mclkMHz, int fanPct) {
+int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclkMHz, uint32_t mclkMHz, int fanPct,
+               int mclkLevel) {
     uint32_t ds = 0, dm = 0;
     atom::default_clocks(ctx, &ds, &dm);
     printf("VBIOS defaults (FirmwareInfo): engine %u MHz, memory %u MHz\n", ds / 100, dm / 100);
     show_clocks(ctx, bus, "Before");
     int r = 0;
     if (fanPct >= 0) r |= pectin::amdgpu::set_fan_percent(bus, uint32_t(fanPct));
+    if (mclkLevel >= 0) {
+        // With DPM running, restrict its memory levels instead: the display starves at the lowest under GPU load.
+        const int temp = pectin::amdgpu::gpu_temperature(bus);
+        bool ok = pectin::amdgpu::dpm_running(bus) && temp >= 0 && temp < kMaxTempForRaise;
+        if (ok && mclkLevel == kMclkLevelMax) { // the SMC refuses a level the card lacks: highest it takes
+            int l = 7;
+            while (l >= 0 && !pectin::amdgpu::dpm_memory_levels(bus, 1u << l)) l--;
+            ok = l >= 0;
+        } else {
+            ok = ok && mclkLevel < 8 && pectin::amdgpu::dpm_memory_levels(bus, 1u << mclkLevel);
+        }
+        usleep(100000);
+        show_clocks(ctx, bus, "After");
+        printf("\n===== Results =====\nRESULT: %s\n", ok ? "done" : "refused (DPM off, too hot, or the SMC said no)");
+        return ok ? 0 : 1;
+    }
     if ((sclkMHz || mclkMHz) && pectin::amdgpu::dpm_running(bus)) {
         printf("Not changing clocks: power management is running and picks the clocks itself\n");
         printf("\n===== Results =====\nRESULT: refused, DPM is on\n");
@@ -1937,15 +2083,18 @@ void usage() {
             "       sudo pectin-amdgpu snapshot FILE.ppm   (what CRTC 0 shows)\n"
             "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
+            "       sudo pectin-amdgpu mirror | mirror-off   (the Astra, after modeset: show its screen on the card)\n"
+            "       sudo pectin-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
-            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-high]\n"
+            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--[no-]mclk-high]\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
+            "       sudo pectin-amdgpu clocks --mclk-level N|max   (DPM running: memory clock level N only)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
@@ -2038,8 +2187,11 @@ int main(int argc, char **argv) {
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int pcieGen = 0;
     int fanPct = -1;
-    bool noPm = false, mclkHigh = false;
+    bool noPm = false, mclkHigh = false, noMclkHigh = false;
     uint32_t powerLimitW = 0, sclkMaxMHz = 0;
+    int mclkLevel = -1;
+    const char *regList = nullptr, *regWrites = nullptr;
+    int regSe = -1;
     Video video;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2051,14 +2203,22 @@ int main(int argc, char **argv) {
         else if (a == "--chip" && i + 1 < argc) chip = argv[++i];
         else if (a == "--direct") directLoad = true;
         else if (a == "--check" && i + 1 < argc) check = argv[++i];
+        else if (a == "--reg" && i + 1 < argc) regList = argv[++i];
+        else if (a == "--write" && i + 1 < argc) regWrites = argv[++i];
+        else if (a == "--se" && i + 1 < argc) regSe = int(strtol(argv[++i], nullptr, 0));
         else if (a == "--left") left = true;
         else if (a == "--gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--pcie-gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--no-pcie-retrain") pcieGen = -1;
         else if (a == "--sclk" && i + 1 < argc) sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
+        else if (a == "--mclk-level" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            mclkLevel = v == "max" ? kMclkLevelMax : int(strtol(v.c_str(), nullptr, 10));
+        }
         else if (a == "--no-pm") noPm = true;
         else if (a == "--mclk-high") mclkHigh = true;
+        else if (a == "--no-mclk-high") noMclkHigh = true;
         else if (a == "--power-limit" && i + 1 < argc) powerLimitW = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--sclk-max" && i + 1 < argc) sclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--fan" && i + 1 < argc) fanPct = int(strtol(argv[++i], nullptr, 10));
@@ -2082,7 +2242,8 @@ int main(int argc, char **argv) {
     const std::string cmd = command;
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
-        cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot")
+        cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
+        cmd != "post" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs")
         usage();
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
@@ -2095,10 +2256,43 @@ int main(int argc, char **argv) {
     } else {
         open_hardware(dev);
     }
+    if (cmd == "regs") {
+        // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
+        // shader engine for per-SE registers, then goes back to broadcast.
+        constexpr uint32_t kGrbmGfxIndex = 0xc200, kBroadcast = 0xe0000000u;
+        if (regSe >= 0) dev.wr(kGrbmGfxIndex, uint32_t(regSe) << 16 | 0x60000000u);
+        // --write OFFSET=VALUE,...: for experiments, before the reads
+        for (const char *p = regWrites; p && *p;) {
+            char *end;
+            const uint32_t reg = uint32_t(strtoul(p, &end, 0));
+            if (*end != '=') die("--write wants OFFSET=VALUE,...");
+            const uint32_t value = uint32_t(strtoul(end + 1, &end, 0));
+            printf("0x%04x: 0x%08x -> 0x%08x\n", reg, dev.rd(reg), value);
+            dev.wr(reg, value);
+            p = *end == ',' ? end + 1 : nullptr;
+        }
+        for (const char *p = regList; p && *p;) {
+            char *end;
+            const uint32_t first = uint32_t(strtoul(p, &end, 0));
+            const uint32_t count = *end == ':' ? uint32_t(strtoul(end + 1, &end, 0)) : 1;
+            for (uint32_t i = 0; i < count; ++i) printf("0x%04x: 0x%08x\n", first + i, dev.rd(first + i));
+            p = *end == ',' ? end + 1 : nullptr;
+        }
+        if (regSe >= 0) dev.wr(kGrbmGfxIndex, kBroadcast);
+        return 0;
+    }
     atom::Card card{&dev, card_rd, card_wr};
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
 
+    if (cmd == "post") { // ASIC_Init, for a card the firmware left unposted (the Astra's UEFI does)
+        printf("CONFIG_MEMSIZE before 0x%x\n", dev.rd(0x150a));
+        const int r = atom::asic_init(ctx);
+        printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x\n", r ? "failed" : "finished", r,
+               atom::tables_run(ctx), atom::errors(ctx), dev.rd(0x150a));
+        atom::destroy(ctx);
+        return r;
+    }
     if (!dev.offline) {
         const uint32_t memsize = dev.rd(mmCONFIG_MEMSIZE);
         printf("CONFIG_MEMSIZE %u MiB, FB at MC 0x%llx\n", memsize, (unsigned long long)fb_base(dev));
@@ -2112,7 +2306,10 @@ int main(int argc, char **argv) {
         atom::destroy(ctx);
         return 0;
     }
-    if (!chip) chip = pectin::amdgpu::firmware_chip(dev.deviceId);
+    if (!chip && !pectin_polaris_chip(dev.deviceId, dev.revision))
+        die("PCI device 0x%04x is not a Polaris 10 or 11 this tool knows; --chip polaris10|polaris11 tries anyway",
+            dev.deviceId);
+    if (!chip) chip = pectin::amdgpu::firmware_chip(dev.deviceId, dev.revision);
     if (cmd == "gfx-init") {
         pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
         pectin_pm_host pm{};
@@ -2131,6 +2328,12 @@ int main(int argc, char **argv) {
         pm.vram_width = vram_width(dev);
         pm.power_limit_w = powerLimitW;
         pm.sclk_max_mhz = sclkMaxMHz;
+        // The board's default (WF_CAP_MCLK_HIGH): the Altra pins the memory clock (its scanout blit starved the
+        // display FIFO at 300 MHz); the Pi 5 doesn't (the RX 580 dropped off the bus with it pinned).
+        if (!mclkHigh && !noMclkHigh && (kernel_caps() & WF_CAP_MCLK_HIGH)) {
+            mclkHigh = true;
+            printf("Pinning the memory clock at its top level (this host's default; --no-mclk-high leaves it to DPM)\n");
+        }
         pm.mclk_high = mclkHigh;
         if (!noPm && !directLoad) bus.pm = &pm;
         pectin::amdgpu::Handoff h{};
@@ -2145,7 +2348,7 @@ int main(int argc, char **argv) {
     }
     if (cmd == "clocks") {
         const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
-        const int r = set_clocks(ctx, bus, sclkMHz, mclkMHz, fanPct);
+        const int r = set_clocks(ctx, bus, sclkMHz, mclkMHz, fanPct, mclkLevel);
         atom::destroy(ctx);
         return r;
     }
@@ -2159,7 +2362,7 @@ int main(int argc, char **argv) {
         return r;
     }
     if (cmd == "desktop") {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(PECTIN_MALUM)
         const Scanout so = current_scanout(dev);
         pectin_desktop::Target target{so.fb, so.W, so.H, so.pitch,
                                       [](void *c) { flush_hdp(*static_cast<const Device *>(c)); }, &dev};
@@ -2221,6 +2424,15 @@ int main(int argc, char **argv) {
         printf("wrote %ux%u snapshot of CRTC 0 to %s\n", so.W, so.H, video.path);
         atom::destroy(ctx);
         return 0;
+    }
+    if (cmd == "mirror" || cmd == "mirror-off") {
+#ifdef PECTIN_MALUM
+        const int r = mirror(dev, cmd == "mirror");
+        atom::destroy(ctx);
+        return r;
+#else
+        die("mirror needs the Astra's kernel");
+#endif
     }
     if (cmd == "play") {
         const int r = play(dev, video);

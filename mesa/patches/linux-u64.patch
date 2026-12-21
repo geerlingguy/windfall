@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# amd-compiler.patch's AC_NO_LIBDRM defines __u64 for macOS; on a Linux host <linux/types.h> already has it.
+--- a/src/amd/common/ac_drm_fourcc.h
++++ b/src/amd/common/ac_drm_fourcc.h
+@@ -9,7 +9,11 @@
+ 
+ #if defined(_WIN32) || defined(AC_NO_LIBDRM)
+ #include <stdint.h>
++#ifdef __linux__
++#include <linux/types.h>
++#else
+ typedef uint64_t __u64;
++#endif
+ #define DRM_FORMAT_MOD_VENDOR_NONE    0
+ #define DRM_FORMAT_MOD_VENDOR_AMD     0x02
+ #define DRM_FORMAT_RESERVED	      ((1ULL << 56) - 1)

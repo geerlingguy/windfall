@@ -24,9 +24,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../../tools/graphics/amdgpu/aco/paco_compile.h"
-#include "../compositor/mfws.h"
-#include "../compositor/mfws_key.h"
+#include "paco_compile.h"
+#include "mfws.h"
+#include "mfws_key.h"
 
 #ifdef __cplusplus
 extern "C" {

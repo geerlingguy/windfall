@@ -26,8 +26,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "../../../tools/graphics/amdgpu/paco.h"
-#include "../../../tools/graphics/amdgpu/aco/paco_compile.h"
+#include "paco.h"
+#include "paco_compile.h"
 
 @interface NSObject (PectinPolarisAIR)
 - (id)bitcodeData; /* -[_MTLFunction bitcodeData]: the function's AIR module */

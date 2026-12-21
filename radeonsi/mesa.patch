@@ -1,0 +1,230 @@
+SPDX-License-Identifier: MIT
+diff --git a/meson.build b/meson.build
+index 7b656caccd8..dea233b700e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1085,6 +1085,7 @@ if with_gallium_rusticl or with_microsoft_clc
+ endif
+ 
+ with_gfx_compute = [
++  true, # the AIR front end in src/compiler/air needs NIR
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff --git a/src/compiler/meson.build b/src/compiler/meson.build
+index 68f083273df..aad36a4ef92 100644
+--- a/src/compiler/meson.build
++++ b/src/compiler/meson.build
+@@ -64,6 +64,7 @@ idep_compiler = declare_dependency(
+ subdir('nir')
+ 
+ subdir('spirv')
++subdir('air')
+ 
+ if with_clc
+   subdir('clc')
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_init.c b/src/gallium/auxiliary/gallivm/lp_bld_init.c
+index 6cb90a95048..4e19be6886c 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_init.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_init.c
+@@ -145,6 +145,21 @@ gallivm_free_code(struct gallivm_state *gallivm)
+ }
+ 
+ 
++/* LLVM is slow on very large functions: CoreAnimation's do-everything shader takes 30 s at the usual level, 7 s unoptimized.
++ * GALLIVM_PERF=nopt spares compute shaders: built unoptimized, they come back from the shader cache storing to address 0 */
++bool
++gallivm_module_unoptimized(LLVMModuleRef module)
++{
++   size_t len;
++   const char *name = LLVMGetModuleIdentifier(module, &len);
++   if ((gallivm_perf & GALLIVM_PERF_NO_OPT) && !(len >= 2 && name[0] == 'c' && name[1] == 's'))
++      return true;
++   unsigned blocks = 0;
++   for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
++      blocks += LLVMCountBasicBlocks(f);
++   return blocks > 2000;
++}
++
+ static bool
+ init_gallivm_engine(struct gallivm_state *gallivm)
+ {
+@@ -153,7 +168,7 @@ init_gallivm_engine(struct gallivm_state *gallivm)
+       char *error = NULL;
+       int ret;
+ 
+-      if (gallivm_perf & GALLIVM_PERF_NO_OPT) {
++      if (gallivm_module_unoptimized(gallivm->module)) {
+          optlevel = None;
+       }
+       else {
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_init.h b/src/gallium/auxiliary/gallivm/lp_bld_init.h
+index 2d7f42962c5..7ef271716b9 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_init.h
++++ b/src/gallium/auxiliary/gallivm/lp_bld_init.h
+@@ -101,6 +101,9 @@ lp_build_init_native_width(void);
+ bool
+ lp_build_init(void);
+ 
++bool
++gallivm_module_unoptimized(LLVMModuleRef module);
++
+ 
+ struct gallivm_state *
+ gallivm_create(const char *name, struct lp_context_ref *context,
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_limits.h b/src/gallium/auxiliary/gallivm/lp_bld_limits.h
+index 9c9243e4f78..d285086d598 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_limits.h
++++ b/src/gallium/auxiliary/gallivm/lp_bld_limits.h
+@@ -48,7 +48,7 @@
+ 
+ #define LP_MAX_TGSI_CONSTS 4096
+ 
+-#define LP_MAX_TGSI_CONST_BUFFERS 16
++#define LP_MAX_TGSI_CONST_BUFFERS 32
+ 
+ #define LP_MAX_TGSI_CONST_BUFFER_SIZE (LP_MAX_TGSI_CONSTS * sizeof(float[4]))
+ 
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+index 9323fbc573f..784a704d5e0 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
++++ b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+@@ -624,6 +624,9 @@ lp_build_create_jit_compiler_for_module(LLVMExecutionEngineRef *OutJIT,
+       MCPU = util_get_cpu_caps()->has_msa ? "mips64r5" : "mips64r2";
+ #endif
+ 
++#if DETECT_OS_APPLE && DETECT_ARCH_AARCH64
++   MCPU = "neoverse-n1"; /* LLVM takes any Mac for an Apple CPU */
++#endif
+    builder.setMCPU(MCPU);
+    if (gallivm_debug & (GALLIVM_DEBUG_IR | GALLIVM_DEBUG_ASM | GALLIVM_DEBUG_DUMP_BC)) {
+       debug_printf("llc -mcpu option: %s\n", MCPU.str().c_str());
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_nir.c b/src/gallium/auxiliary/gallivm/lp_bld_nir.c
+index d0437bac32e..5f3f19498dc 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_nir.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_nir.c
+@@ -25,6 +25,7 @@
+ 
+ #include "lp_bld_nir.h"
+ #include "nir.h"
++#include "util/detect_arch.h"
+ 
+ /* do some basic opts to remove some things we don't want to see. */
+ void
+@@ -56,7 +57,12 @@ lp_build_opt_nir(struct nir_shader *nir)
+    }
+ 
+    NIR_PASS(_, nir, nir_lower_flrp, 16|32|64, true);
++#if DETECT_ARCH_AARCH64
++   /* FCVTN/FCVTL convert directly (to nearest even), where the lowering branches for every component. */
++   NIR_PASS(_, nir, nir_lower_fp16_casts, (nir_lower_fp16_all & ~nir_lower_fp16_rtne) | nir_lower_fp16_split_fp64);
++#else
+    NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_all | nir_lower_fp16_split_fp64);
++#endif
+ 
+    NIR_PASS(_, nir, nir_lower_alu);
+ 
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_nir_soa.c b/src/gallium/auxiliary/gallivm/lp_bld_nir_soa.c
+index 4b181479b14..d9104ead253 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_nir_soa.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_nir_soa.c
+@@ -3306,6 +3306,7 @@ do_alu_action(struct lp_build_nir_soa_context *bld,
+       result = lp_build_bitfield_reverse(int_bld, src[0]);
+       break;
+    case nir_op_f2f16:
++   case nir_op_f2f16_rtne:
+    case nir_op_f2f32:
+    case nir_op_f2f64:
+       /*
+@@ -6278,8 +6279,11 @@ void lp_build_nir_soa(struct gallivm_state *gallivm,
+                       const struct lp_build_tgsi_params *params,
+                       LLVMValueRef (*outputs)[4])
+ {
+-   lp_build_nir_soa_prepasses(shader);
+-   lp_build_nir_soa_func(gallivm, shader,
+-                         nir_shader_get_entrypoint(shader),
++   /* All variants share the shader, and the disk cache hashes it: changed here, the next variant would miss. */
++   nir_shader *clone = nir_shader_clone(NULL, shader);
++   lp_build_nir_soa_prepasses(clone);
++   lp_build_nir_soa_func(gallivm, clone,
++                         nir_shader_get_entrypoint(clone),
+                          params, outputs);
++   ralloc_free(clone);
+ }
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_passmgr.c b/src/gallium/auxiliary/gallivm/lp_bld_passmgr.c
+index 32248c44c8f..a2d9e748151 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_passmgr.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_passmgr.c
+@@ -29,6 +29,7 @@
+ #include "util/u_memory.h"
+ #include "util/os_time.h"
+ #include "lp_bld_debug.h"
++#include "lp_bld_init.h"
+ #include "lp_bld_passmgr.h"
+ 
+ #define USE_NEW_PASS (LLVM_VERSION_MAJOR >= 15)
+@@ -150,7 +151,7 @@ lp_passmgr_run(struct lp_passmgr *mgr,
+    LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
+    LLVMRunPasses(module, passes, tm, opts);
+ 
+-   if (!(gallivm_perf & GALLIVM_PERF_NO_OPT))
++   if (!gallivm_module_unoptimized(module))
+ #if LLVM_VERSION_MAJOR >= 18
+       strcpy(passes, "sroa,early-cse,simplifycfg,reassociate,mem2reg,instsimplify,instcombine<no-verify-fixpoint>");
+ #else
+diff --git a/src/gallium/drivers/llvmpipe/lp_state_sampler.c b/src/gallium/drivers/llvmpipe/lp_state_sampler.c
+index 8c7be29b2f1..4815fe0d809 100644
+--- a/src/gallium/drivers/llvmpipe/lp_state_sampler.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_sampler.c
+@@ -160,8 +160,13 @@ llvmpipe_set_sampler_views(struct pipe_context *pipe,
+                       "context\n", i);
+       }
+ 
+-      if (view)
++      /* Scenes are rasterized in order, so a fragment shader needs the writer only queued before it, not finished. */
++      if (view && shader == MESA_SHADER_FRAGMENT) {
++         if (llvmpipe_is_resource_referenced(pipe, view->texture, 0) & LP_REFERENCED_FOR_WRITE)
++            llvmpipe_flush(pipe, NULL, "sampler_view");
++      } else if (view) {
+          llvmpipe_flush_resource(pipe, view->texture, 0, true, false, false, "sampler_view");
++      }
+ 
+       pipe_sampler_view_reference(&llvmpipe->sampler_views[shader][start + i], view);
+    }
+diff --git a/src/util/streaming-load-memcpy.c b/src/util/streaming-load-memcpy.c
+index 836963b4f2e..b3c852abc96 100644
+--- a/src/util/streaming-load-memcpy.c
++++ b/src/util/streaming-load-memcpy.c
+@@ -104,7 +104,7 @@ util_streaming_load_memcpy(void *restrict dst, void *restrict src, size_t len)
+ 
+          /* Based on ARM optimized routines, using non-temporal loads:
+           * https://github.com/ARM-software/optimized-routines/blob/master/string/aarch64/memcpy-sve.S */
+-         "loop64:\n"
++         "1:\n"
+          "  ldnp q0, q1, [%[s]]\n"
+          "  stp q0, q1, [%[d]]\n"
+          "  ldnp q0, q1, [%[s], #32]\n"
+@@ -112,7 +112,7 @@ util_streaming_load_memcpy(void *restrict dst, void *restrict src, size_t len)
+          "  add %[s], %[s], #64\n"
+          "  add %[d], %[d], #64\n"
+          "  subs %[len], %[len], #64\n"
+-         "  b.pl loop64\n"
++         "  b.pl 1b\n"
+ 
+          /* Restore <len>. */
+          "  add %[len], %[len], #64\n"
+ 11 files changed, 48 insertions(+), 9 deletions(-)
+diff --git a/src/util/u_thread.c b/src/util/u_thread.c
+index 486e9688ad9..eef940613dd 100644
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -85,6 +85,9 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
+     * that tracking mechanism.
+     */
+    sigdelset(&new_set, SIGSEGV);
++   /* Device memory mapped to user space raises SIGBUS on unaligned access (macOS on the Altra), which a handler
++    * fixes up; a blocked synchronous SIGBUS instead re-faults forever on XNU. */
++   sigdelset(&new_set, SIGBUS);
+    pthread_sigmask(SIG_BLOCK, &new_set, &saved_set);
+    ret = thrd_create(thrd, thread_routine, paramp);
+    pthread_sigmask(SIG_SETMASK, &saved_set, NULL);

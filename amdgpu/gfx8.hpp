@@ -4,6 +4,8 @@
 // VRAM aperture, so none of this needs bus mastering, a GART or interrupts.
 #include <cstdint>
 
+#include "pm/pectin_pm.h"
+
 struct pectin_pm_host;
 
 namespace pectin::amdgpu {
@@ -28,9 +30,12 @@ struct Bus {
 };
 
 // Polaris 10/20/30 (RX 470/480/570/580/590): 4 shader engines, 256-bit memory.
-// Everything else this tool knows is Polaris 11 (RX 460/560).
-inline bool is_polaris10(uint16_t deviceId) { return deviceId == 0x67df || deviceId == 0x6fdf; }
-inline const char *firmware_chip(uint16_t deviceId) { return is_polaris10(deviceId) ? "polaris10" : "polaris11"; }
+// Polaris 11 (RX 460/560): 2 shader engines. Polaris 12 (RX 540/550) and other IDs are not supported.
+inline bool is_polaris10(uint16_t deviceId, uint8_t rev) { return pectin_polaris_chip(deviceId, rev) == 10; }
+inline bool is_polaris11(uint16_t deviceId, uint8_t rev) { return pectin_polaris_chip(deviceId, rev) == 11; }
+inline const char *firmware_chip(uint16_t deviceId, uint8_t rev) {
+    return is_polaris10(deviceId, rev) ? "polaris10" : "polaris11";
+}
 
 // What gfx_init hands to PectinPolarisAccelerator (its HANDOFF selector).
 struct Handoff {
@@ -42,6 +47,7 @@ void gfx_status(const Bus &bus);
 void print_thermal(const Bus &bus);
 int gpu_temperature(const Bus &bus); // degrees C, -1 if no valid reading
 bool dpm_running(const Bus &bus);    // the SMC runs power management (gfx-init set it up)
+bool dpm_memory_levels(const Bus &bus, uint32_t mask); // which memory clock levels DPM may pick, bit per level
 int set_fan_percent(const Bus &bus, uint32_t pct);
 
 // Loads the graphics microcode from `fwDir` (linux-firmware's amdgpu files:

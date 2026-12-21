@@ -22,7 +22,7 @@
 
 #define PARAM_STRIDE 1024u
 #define MFWS_NIR_OPTIONS paco_nir_options()
-#include "../compositor/mfws_shaders.inc"
+#include "mfws_shaders.inc"
 
 enum { HEADER_BYTES = 64, VERTEX_BYTES = MFWSP_VERTEX_FLOATS * 4 };
 _Static_assert(sizeof(struct mfwsp_header) == HEADER_BYTES, "mfwsp_header layout");

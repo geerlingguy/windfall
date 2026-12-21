@@ -825,7 +825,7 @@ void cp_gfx_resume(const Gpu &g, Ring &ring) {
     ring.emit(packet3(PACKET3_SET_CONTEXT_REG, 2));
     ring.emit(uint32_t(mmPA_SC_RASTER_CONFIG) - uint32_t(PACKET3_SET_CONTEXT_REG_START));
     ring.emit(0x16000012); // Polaris raster config (gfx_v8_0_get_csb_buffer)
-    ring.emit(is_polaris10(g.bus.deviceId) ? 0x0000002a : 0x00000000);
+    ring.emit(is_polaris10(g.bus.deviceId, g.bus.revision) ? 0x0000002a : 0x00000000);
     ring.emit(packet3(PACKET3_PREAMBLE_CNTL, 0));
     ring.emit(PREAMBLE_END_CLEAR_STATE);
     ring.emit(packet3(PACKET3_CLEAR_STATE, 0));
@@ -895,7 +895,7 @@ void apply_golden_registers(const Gpu &g) {
         mmSPI_RESOURCE_RESERVE_EN_CU_0, 0xffffffff, 0x00FF7FBF,
         mmSPI_RESOURCE_RESERVE_EN_CU_1, 0xffffffff, 0x00FF7FAF,
     };
-    const bool big = is_polaris10(g.bus.deviceId);
+    const bool big = is_polaris10(g.bus.deviceId, g.bus.revision);
     const uint32_t *seq = big ? p10 : p11;
     const size_t n = big ? sizeof p10 / sizeof p10[0] : sizeof p11 / sizeof p11[0];
     for (size_t i = 0; i < n; i += 3) {
@@ -911,7 +911,7 @@ void apply_golden_registers(const Gpu &g) {
 
 constexpr uint32_t kMaxCu = 16;
 // Shader engines: Polaris 10 has 4 (9 CUs each), Polaris 11 has 2 (8 each).
-uint32_t num_se(const Gpu &g) { return is_polaris10(g.bus.deviceId) ? 4 : 2; }
+uint32_t num_se(const Gpu &g) { return is_polaris10(g.bus.deviceId, g.bus.revision) ? 4 : 2; }
 
 void select_se(const Gpu &g, uint32_t se, uint32_t cu) { g.wr(mmGRBM_GFX_INDEX, se << 16 | cu); }
 
@@ -972,7 +972,10 @@ void init_shader_memory(const Gpu &g) {
     // atomic waiting for its old value never got it, hanging the GPU. NC
     // fixed both on hardware.
     g.wr(mmSH_MEM_CONFIG, MTYPE_NC << 5 | MTYPE_NC << 8 | SH_MEM_ALIGNMENT_MODE_UNALIGNED << 3);
-    g.wr(mmSH_MEM_BASES, 0);
+    // FLAT accesses inside the LDS and scratch apertures (each 4 GiB at its base << 48) go to LDS or scratch: at
+    // base 0 that is every address below 4 GiB, where the Astra's host window for the GPU is. amdgpu's compute
+    // VMIDs put both at 0x6000 << 48 (DEFAULT_SH_MEM_BASES in gfx_v8_0.c); nothing here uses flat LDS or scratch.
+    g.wr(mmSH_MEM_BASES, 0x6000u << 16 | 0x6000u);
     g.wr(mmSH_MEM_APE1_BASE, 1);
     g.wr(mmSH_MEM_APE1_LIMIT, 0);
 }
@@ -1134,7 +1137,7 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
         rlc_resume(g, nullptr);
     }
 
-    printf("Applying %s golden registers\n", is_polaris10(g.bus.deviceId) ? "Polaris 10" : "Polaris 11");
+    printf("Applying %s golden registers\n", is_polaris10(g.bus.deviceId, g.bus.revision) ? "Polaris 10" : "Polaris 11");
     apply_golden_registers(g);
     // With per-VMID invalidation on (the reset value), SURFACE_SYNC and
     // ACQUIRE_MEM left the scalar caches holding what an earlier dispatch
@@ -1194,6 +1197,12 @@ bool dpm_running(const Bus &bus) {
     // make sure our firmware is what runs.
     return smc_running(g) && (smc_rd(g, ixFIRMWARE_FLAGS) & 1) &&
            (smc_rd(g, kFeatureStatus) & kFeatureVoltageControllerOn);
+}
+
+// PPSMC_MSG_MCLKDPM_SetEnabledMask (smu7_ppsmc.h), as powerplay sends it to force a level.
+bool dpm_memory_levels(const Bus &bus, uint32_t mask) {
+    Gpu g{bus};
+    return smc_msg(g, 0x146, mask);
 }
 
 int gpu_temperature(const Bus &bus) {

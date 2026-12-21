@@ -1,0 +1,1190 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * ac_pectin_drm: Mesa's ac_linux_drm.h on macOS, over PectinPolarisAccelerator (malum-kext/polaris_accel.hpp)
+ * instead of Linux's amdgpu, so radeonsi and its amdgpu winsys run unchanged on the Astra's Polaris card.
+ *
+ * - The GPU runs VMID 0 without page tables, so a buffer's GPU address is its VRAM's MC address. Each process takes
+ *   one large block of VRAM from the kernel and hands out buffers inside it. The whole of VRAM is in the CPU's
+ *   aperture, so every buffer can be mapped, and all of it shares one upper 32-bit half (address32_hi).
+ * - GTT is a block of the kext's host window (RAM below 4 GiB the GPU reaches through its AGP aperture), cached for
+ *   the CPU, so readbacks are fast; buffers that need a 32-bit address stay in VRAM.
+ * - Queries replay amdgpu's own replies, recorded on the Astra's Linux by test/si_probe.c ($AC_DRM_REPLAY), except
+ *   the few that describe Linux's virtual memory or rings we don't have.
+ * - Everything runs on the one GFX ring the kernel owns: a submission's IBs go to SUBMIT in order, and fences and
+ *   syncobjs are the kernel's sequence numbers.
+ * - As root it programs the tiling tables amdgpu would have (GB_TILE_MODE*, GB_MACROTILE_MODE*), from the same
+ *   recording, because addrlib lays surfaces out by them.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "ac_gpu_info.h"
+#include "ac_linux_drm.h"
+#include "util/u_sync_provider.h"
+#include "xf86drm.h"
+
+/* IOKit, declared here: the build has no Apple SDK. */
+typedef unsigned io_object_t, io_connect_t;
+extern unsigned mach_task_self_;
+void *IOServiceMatching(const char *name);
+io_object_t IOServiceGetMatchingService(unsigned main_port, void *matching);
+int IOServiceOpen(io_object_t service, unsigned task, uint32_t type, io_connect_t *connect);
+int IOServiceClose(io_connect_t connect);
+int IOConnectCallScalarMethod(io_connect_t c, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out,
+                              uint32_t *nout);
+int IOConnectMapMemory64(io_connect_t c, uint32_t type, unsigned task, uint64_t *addr, uint64_t *size, uint32_t opt);
+
+void vram_fixup_install(void *base, uint64_t size); /* vram_fixup.c */
+
+enum { SEL_INFO = 0, SEL_SUBMIT = 1, SEL_WAIT = 2, SEL_ALLOC = 4, SEL_FREE = 5, SEL_HOST = 8 };
+#define IO_TIMEOUT 0xe00002d6 /* kIOReturnTimeout */
+#define IO_BUSY 0xe00002d5    /* kIOReturnBusy */
+
+#define LOG(...) fprintf(stderr, "ac_pectin: " __VA_ARGS__)
+
+/* ------------------------------------------------------------------------------------------- recorded replies */
+
+struct reply {
+   char fn[32];
+   uint64_t a, b, c;
+   int r;
+   uint8_t *data;
+   size_t size;
+};
+static struct reply *replies;
+static unsigned nreplies;
+
+static void load_replies(void)
+{
+   const char *path = getenv("AC_DRM_REPLAY");
+   if (!path)
+      path = "/usr/local/malum-gpu/polaris/gpu.rec"; /* astra-polaris install: this card's recording */
+   FILE *f = fopen(path, "r");
+   if (!f) {
+      LOG("cannot read %s: %s\n", path, strerror(errno));
+      return;
+   }
+   static char line[1 << 16];
+   while (fgets(line, sizeof(line), f)) {
+      struct reply r = {0};
+      char hex[sizeof(line)];
+      unsigned long long a, b, c;
+      hex[0] = 0;
+      if (sscanf(line, "%31s %llu %llu %llu %d %s", r.fn, &a, &b, &c, &r.r, hex) < 5)
+         continue;
+      r.a = a, r.b = b, r.c = c;
+      r.size = strlen(hex) / 2;
+      r.data = malloc(r.size + 1);
+      for (size_t i = 0; i < r.size; i++)
+         sscanf(hex + 2 * i, "%2hhx", &r.data[i]);
+      replies = realloc(replies, (nreplies + 1) * sizeof(*replies));
+      replies[nreplies++] = r;
+   }
+   fclose(f);
+   LOG("%u recorded replies from %s\n", nreplies, path);
+}
+
+/* Copies the recorded reply into out (up to size bytes); its return code, or -EINVAL when none was recorded. */
+static int replay(const char *fn, uint64_t a, uint64_t b, uint64_t c, void *out, size_t size)
+{
+   for (unsigned i = 0; i < nreplies; i++) {
+      struct reply *r = &replies[i];
+      if (strcmp(r->fn, fn) || r->a != a || r->b != b || r->c != c)
+         continue;
+      if (out)
+         memcpy(out, r->data, r->size < size ? r->size : size);
+      return r->r;
+   }
+   LOG("no recorded reply for %s %llu %llu %llu\n", fn, (unsigned long long)a, (unsigned long long)b,
+       (unsigned long long)c);
+   return -EINVAL;
+}
+
+/* -------------------------------------------------------------------------------------------------- the card */
+
+struct ac_drm_device {
+   io_connect_t conn;
+   int fd;
+   uint8_t *aperture;     /* CPU mapping of the whole VRAM aperture */
+   uint64_t fb_mc;        /* MC address of aperture offset 0 */
+   uint64_t heap_offset;  /* this process's block, in aperture offsets */
+   uint64_t client_offset; /* where processes' blocks start; below it is pectin-amdgpu's own (scanout at 16 MiB) */
+   uint64_t heap_size;
+   uint8_t *host;         /* CPU mapping of the kext's host window: cached, and the GPU's DMA snoops */
+   uint64_t host_mc;      /* its GPU address, which is its physical address (AGP) */
+   pthread_mutex_t lock;
+   struct util_sync_provider sync;
+};
+static struct ac_drm_device *the_dev; /* the sync provider's callbacks find the device here */
+
+/* --- VRAM: a first-fit list of free ranges in the process's block ----------------------------------------- */
+
+struct range {
+   uint64_t offset, size;
+   struct range *next;
+};
+static struct range *free_list, *gtt_free_list;
+
+/* Offsets from HOST_OFFSET on are in the host window (the kext's ALLOC flag 2 returns them so): GTT. */
+#define HOST_OFFSET (1ull << 48)
+static uint64_t mc_of(const struct ac_drm_device *d, uint64_t offset)
+{
+   return offset >= HOST_OFFSET ? d->host_mc + (offset - HOST_OFFSET) : d->fb_mc + offset;
+}
+static uint8_t *cpu_of(const struct ac_drm_device *d, uint64_t offset)
+{
+   return offset >= HOST_OFFSET ? d->host + (offset - HOST_OFFSET) : d->aperture + offset;
+}
+
+static bool heap_alloc(struct ac_drm_device *d, bool gtt, uint64_t size, uint64_t align, uint64_t *offset)
+{
+   size = (size + 4095) & ~4095ull;
+   if (align < 4096)
+      align = 4096;
+   pthread_mutex_lock(&d->lock);
+   for (struct range **p = gtt ? &gtt_free_list : &free_list; *p; p = &(*p)->next) {
+      struct range *r = *p;
+      /* align the GPU (MC) address, which is what the hardware sees */
+      uint64_t mc = mc_of(d, r->offset);
+      uint64_t start = r->offset + (((mc + align - 1) & ~(align - 1)) - mc);
+      if (start + size > r->offset + r->size)
+         continue;
+      uint64_t end = r->offset + r->size;
+      if (start > r->offset) {
+         struct range *before = malloc(sizeof(*before));
+         *before = (struct range){r->offset, start - r->offset, r};
+         *p = before;
+         p = &before->next;
+      }
+      if (start + size < end) {
+         r->offset = start + size;
+         r->size = end - r->offset;
+      } else {
+         *p = r->next;
+         free(r);
+      }
+      pthread_mutex_unlock(&d->lock);
+      *offset = start;
+      return true;
+   }
+   pthread_mutex_unlock(&d->lock);
+   return false;
+}
+
+static void heap_free(struct ac_drm_device *d, uint64_t offset, uint64_t size)
+{
+   size = (size + 4095) & ~4095ull;
+   pthread_mutex_lock(&d->lock);
+   struct range **list = offset >= HOST_OFFSET ? &gtt_free_list : &free_list, **p = list;
+   while (*p && (*p)->offset < offset)
+      p = &(*p)->next;
+   struct range *r = malloc(sizeof(*r));
+   *r = (struct range){offset, size, *p};
+   *p = r;
+   /* merge with the next range, then the previous one */
+   if (r->next && r->offset + r->size == r->next->offset) {
+      struct range *n = r->next;
+      r->size += n->size;
+      r->next = n->next;
+      free(n);
+   }
+   for (struct range *q = *list; q && q != r; q = q->next) {
+      if (q->next == r && q->offset + q->size == r->offset) {
+         q->size += r->size;
+         q->next = r->next;
+         free(r);
+         break;
+      }
+   }
+   pthread_mutex_unlock(&d->lock);
+}
+
+/* --- buffers ----------------------------------------------------------------------------------------------- */
+
+struct amdgpu_bo {
+   uint64_t offset, size, align; /* offset: in the aperture, or from HOST_OFFSET in the host window */
+   uint32_t handle;
+   bool has_va;
+   bool imported; /* VRAM outside the heap (a scanout surface): never given back to it */
+};
+struct amdgpu_va {
+   uint64_t offset, size; /* backing it owns, when no buffer came with it */
+   bool owns;
+};
+static struct amdgpu_bo **bos; /* by handle */
+static uint32_t nbos;
+static __thread struct amdgpu_bo *pending; /* allocated, waiting for va_range_alloc to give it its address */
+
+/* --- fences ---------------------------------------------------------------------------------------------- */
+
+static uint64_t last_submitted, last_done;
+static uint64_t *user_fences[16]; /* the winsys's user fence slots: written when a wait sees the GPU finish */
+static unsigned nuser_fences;
+
+static void note_done(uint64_t done)
+{
+   if (done <= last_done)
+      return;
+   last_done = done;
+   for (unsigned i = 0; i < nuser_fences; i++)
+      *user_fences[i] = done;
+}
+
+/* Waits for the GPU to reach seq; timeout in ns (relative), INT64_MAX for ever. True when reached. */
+static bool wait_seq(struct ac_drm_device *d, uint64_t seq, int64_t timeout_ns)
+{
+   if (seq <= last_done)
+      return true;
+   uint64_t in[2] = {seq, timeout_ns < 0 ? 0 : (uint64_t)(timeout_ns / 1000)}, out = 0;
+   uint32_t n = 1;
+   if (timeout_ns == INT64_MAX)
+      in[1] = 60ull * 1000 * 1000; /* the kernel takes microseconds: a minute, then report a hang */
+   int r = IOConnectCallScalarMethod(d->conn, SEL_WAIT, in, 2, &out, &n);
+   pthread_mutex_lock(&d->lock);
+   note_done(out);
+   pthread_mutex_unlock(&d->lock);
+   if (r && r != IO_TIMEOUT)
+      LOG("WAIT for %llu failed: 0x%x\n", (unsigned long long)seq, r);
+   if (r == IO_TIMEOUT && timeout_ns == INT64_MAX)
+      LOG("the GPU has not reached %llu after a minute (at %llu): hung?\n", (unsigned long long)seq,
+          (unsigned long long)out);
+   return out >= seq;
+}
+
+static int64_t rel_timeout(int64_t abs_ns)
+{
+   if (abs_ns == INT64_MAX)
+      return INT64_MAX;
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   int64_t now = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+   return abs_ns > now ? abs_ns - now : 0;
+}
+
+/* --- freeing: amdgpu's winsys hands buffers back once they are submitted, and Linux keeps their memory until the
+ * GPU is done with them; so does this, by the fence of the last submission at the time of the free. */
+
+struct deferred {
+   uint64_t offset, size, seq;
+   struct deferred *next;
+};
+static struct deferred *deferred_head, **deferred_tail = &deferred_head;
+
+static void release_later(struct ac_drm_device *d, uint64_t offset, uint64_t size)
+{
+   static int keep = -1; /* AC_PECTIN_NOFREE=1, for debugging: never reuse memory */
+   if (keep < 0)
+      keep = getenv("AC_PECTIN_NOFREE") != NULL;
+   if (keep)
+      return;
+   pthread_mutex_lock(&d->lock);
+   const uint64_t seq = last_submitted;
+   if (seq > last_done) {
+      struct deferred *r = malloc(sizeof(*r));
+      *r = (struct deferred){offset, size, seq, NULL};
+      *deferred_tail = r;
+      deferred_tail = &r->next;
+      pthread_mutex_unlock(&d->lock);
+      return;
+   }
+   pthread_mutex_unlock(&d->lock);
+   heap_free(d, offset, size);
+}
+
+/* Frees what the GPU has finished with; with wait, first waits for the oldest. False when nothing is deferred. */
+static bool reclaim(struct ac_drm_device *d, bool wait)
+{
+   pthread_mutex_lock(&d->lock);
+   const uint64_t oldest = deferred_head ? deferred_head->seq : 0;
+   pthread_mutex_unlock(&d->lock);
+   if (!oldest)
+      return false;
+   wait_seq(d, oldest, wait ? INT64_MAX : 0);
+   for (;;) {
+      pthread_mutex_lock(&d->lock);
+      struct deferred *r = deferred_head;
+      if (!r || r->seq > last_done) {
+         pthread_mutex_unlock(&d->lock);
+         return true;
+      }
+      deferred_head = r->next;
+      if (!deferred_head)
+         deferred_tail = &deferred_head;
+      pthread_mutex_unlock(&d->lock);
+      heap_free(d, r->offset, r->size);
+      free(r);
+   }
+}
+
+static bool vram_alloc(struct ac_drm_device *d, bool gtt, uint64_t size, uint64_t align, uint64_t *offset)
+{
+   reclaim(d, false);
+   while (!heap_alloc(d, gtt, size, align, offset))
+      if (!reclaim(d, true))
+         return false;
+   return true;
+}
+
+/* --- syncobjs: the sequence number of the submission that signals them ----------------------------------------- */
+
+struct syncobj {
+   bool used, signaled;
+   uint64_t seq; /* 0: no submission yet */
+};
+static struct syncobj *syncobjs;
+static uint32_t nsyncobjs;
+
+static int sync_create(struct util_sync_provider *p, uint32_t flags, uint32_t *handle)
+{
+   (void)p;
+   pthread_mutex_lock(&the_dev->lock);
+   uint32_t h = 1;
+   while (h < nsyncobjs && syncobjs[h].used)
+      h++;
+   if (h >= nsyncobjs) {
+      uint32_t n = nsyncobjs ? nsyncobjs * 2 : 256;
+      syncobjs = realloc(syncobjs, n * sizeof(*syncobjs));
+      memset(syncobjs + nsyncobjs, 0, (n - nsyncobjs) * sizeof(*syncobjs));
+      nsyncobjs = n;
+      h = h ? h : 1;
+   }
+   syncobjs[h] = (struct syncobj){true, (flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0, 0};
+   pthread_mutex_unlock(&the_dev->lock);
+   *handle = h;
+   return 0;
+}
+static int sync_destroy(struct util_sync_provider *p, uint32_t handle)
+{
+   (void)p;
+   if (handle < nsyncobjs)
+      syncobjs[handle].used = false;
+   return 0;
+}
+static bool sync_done(uint32_t h)
+{
+   return h >= nsyncobjs || syncobjs[h].signaled || (syncobjs[h].seq && syncobjs[h].seq <= last_done);
+}
+static int sync_wait(struct util_sync_provider *p, uint32_t *handles, unsigned n, int64_t abs_ns, unsigned flags,
+                     uint32_t *first)
+{
+   (void)p;
+   const bool all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+   for (;;) {
+      unsigned done = 0, pick = n;
+      uint64_t lowest = UINT64_MAX;
+      for (unsigned i = 0; i < n; i++) {
+         if (sync_done(handles[i])) {
+            done++;
+            if (!all) {
+               if (first)
+                  *first = i;
+               return 0;
+            }
+         } else if (syncobjs[handles[i]].seq && syncobjs[handles[i]].seq < lowest) {
+            lowest = syncobjs[handles[i]].seq;
+            pick = i;
+         }
+      }
+      if (done == n) {
+         if (first)
+            *first = 0;
+         return 0;
+      }
+      int64_t left = rel_timeout(abs_ns);
+      if (pick == n) {
+         /* nothing submitted yet: wait for a submission only when asked to */
+         if (!(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))
+            return -EINVAL;
+         if (!left)
+            return -ETIME;
+         usleep(100);
+         continue;
+      }
+      if (!wait_seq(the_dev, lowest, left))
+         return -ETIME;
+   }
+}
+static int sync_reset(struct util_sync_provider *p, const uint32_t *handles, uint32_t n)
+{
+   (void)p;
+   for (uint32_t i = 0; i < n; i++)
+      if (handles[i] < nsyncobjs)
+         syncobjs[handles[i]].signaled = false, syncobjs[handles[i]].seq = 0;
+   return 0;
+}
+static int sync_signal(struct util_sync_provider *p, const uint32_t *handles, uint32_t n)
+{
+   (void)p;
+   for (uint32_t i = 0; i < n; i++)
+      if (handles[i] < nsyncobjs)
+         syncobjs[handles[i]].signaled = true;
+   return 0;
+}
+static int sync_timeline_signal(struct util_sync_provider *p, const uint32_t *h, uint64_t *points, uint32_t n)
+{
+   (void)points;
+   return sync_signal(p, h, n);
+}
+static int sync_timeline_wait(struct util_sync_provider *p, uint32_t *h, uint64_t *points, unsigned n,
+                              int64_t abs_ns, unsigned flags, uint32_t *first)
+{
+   (void)points;
+   return sync_wait(p, h, n, abs_ns, flags, first);
+}
+static int sync_query(struct util_sync_provider *p, uint32_t *h, uint64_t *points, uint32_t n, uint32_t flags)
+{
+   (void)p, (void)flags;
+   for (uint32_t i = 0; i < n; i++)
+      points[i] = sync_done(h[i]) ? UINT64_MAX >> 1 : 0;
+   return 0;
+}
+static int sync_transfer(struct util_sync_provider *p, uint32_t dst, uint64_t dst_point, uint32_t src,
+                         uint64_t src_point, uint32_t flags)
+{
+   (void)p, (void)dst_point, (void)src_point, (void)flags;
+   if (dst < nsyncobjs && src < nsyncobjs) {
+      syncobjs[dst].signaled = syncobjs[src].signaled;
+      syncobjs[dst].seq = syncobjs[src].seq;
+   }
+   return 0;
+}
+static int sync_nofd(struct util_sync_provider *p, uint32_t h, int *fd)
+{
+   (void)p, (void)h, (void)fd;
+   return -ENOSYS;
+}
+static int sync_fd_to_handle(struct util_sync_provider *p, int fd, uint32_t *h)
+{
+   (void)p, (void)fd, (void)h;
+   return -ENOSYS;
+}
+static int sync_import(struct util_sync_provider *p, uint32_t h, int fd)
+{
+   (void)p, (void)h, (void)fd;
+   return -ENOSYS;
+}
+static void sync_finalize(struct util_sync_provider *p)
+{
+   (void)p;
+}
+static struct util_sync_provider *sync_clone(struct util_sync_provider *p)
+{
+   return p;
+}
+
+/* --- tiling: what amdgpu writes at start-up (gfx_8_0_d.h offsets, checked against amdgpu on the Astra's Linux) */
+
+static void program_tiling(struct ac_drm_device *d)
+{
+   if (geteuid() != 0)
+      return;
+   struct amdgpu_gpu_info gi;
+   if (replay("query_gpu_info", 0, 0, 0, &gi, sizeof(gi)))
+      return;
+   uint64_t addr = 0, size = 0;
+   if (IOConnectMapMemory64(d->conn, 1, mach_task_self_, &addr, &size, 1)) {
+      LOG("cannot map the registers to program tiling\n");
+      return;
+   }
+   volatile uint32_t *regs = (volatile uint32_t *)(uintptr_t)addr;
+   unsigned changed = 0;
+   /* Write every entry, even equal ones: until rewritten, the CB acts on a stale table here and
+    * writes render targets linearly though the registers read 1D-tiled (m13-replay1). */
+   for (unsigned i = 0; i < 32; i++)
+      changed += regs[0x2644 + i] != gi.gb_tile_mode[i], regs[0x2644 + i] = gi.gb_tile_mode[i];
+   for (unsigned i = 0; i < 16; i++)
+      changed += regs[0x2664 + i] != gi.gb_macro_tile_mode[i], regs[0x2664 + i] = gi.gb_macro_tile_mode[i];
+   uint32_t addr_config = regs[0x263e];
+   LOG("tiling: 48 registers written, %u differed; GB_ADDR_CONFIG 0x%08x (amdgpu 0x%08x)\n", changed, addr_config,
+       gi.gb_addr_cfg);
+}
+
+/* Two kinds of surface still go wrong here and not under Linux's amdgpu, so radeonsi is told to avoid them (it reads
+ * AMD_DEBUG before it opens the device, hence before main):
+ * - DCC compression: tiled textures read back scrambled, every time (boot 18, m13-render5), even without SDMA;
+ *   AC_PECTIN_DCC=1 keeps it.
+ * - 2D (macro) tiling: a cleared texture keeps 7 of its tiles unwritten (boots 19-20); AC_PECTIN_2D=1 keeps it. */
+__attribute__((constructor)) static void avoid_broken_surfaces(void)
+{
+   const char *was = getenv("AMD_DEBUG");
+   char flags[256];
+   snprintf(flags, sizeof(flags), "%s%s%s", was ? was : "", getenv("AC_PECTIN_DCC") ? "" : ",nodcc",
+            getenv("AC_PECTIN_2D") ? "" : ",no2d");
+   setenv("AMD_DEBUG", flags[0] == ',' ? flags + 1 : flags, 1);
+}
+
+/* ------------------------------------------------------------------------------------------- ac_linux_drm.h */
+
+int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *minor, ac_drm_device **out)
+{
+   (void)is_virtio;
+   if (the_dev) {
+      *major = 3, *minor = 64;
+      *out = the_dev;
+      return 0;
+   }
+   struct ac_drm_device *d = calloc(1, sizeof(*d));
+   pthread_mutex_init(&d->lock, NULL);
+   d->fd = fd;
+   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
+   if (!svc || IOServiceOpen(svc, mach_task_self_, 0, &d->conn)) {
+      LOG("no PectinPolarisAccelerator\n");
+      return -ENODEV;
+   }
+   uint64_t info[7] = {0};
+   uint32_t n = 7;
+   if (IOConnectCallScalarMethod(d->conn, SEL_INFO, NULL, 0, info, &n) || !info[0]) {
+      LOG("the GPU is not running: run 'pectin-amdgpu gfx-init' first\n");
+      return -ENODEV;
+   }
+   d->fb_mc = info[3];
+   d->client_offset = info[4];
+   /* write-combined: still Device memory, but writes gather (1.3 GB/s memcpy against 0.1 uncached) */
+   uint32_t map_opt = getenv("AC_PECTIN_MAP") ? strtoul(getenv("AC_PECTIN_MAP"), NULL, 0) : 0x400;
+   uint64_t addr = 0, size = 0;
+   if (IOConnectMapMemory64(d->conn, 0, mach_task_self_, &addr, &size, 1 | map_opt)) {
+      LOG("cannot map VRAM\n");
+      return -ENOMEM;
+   }
+   d->aperture = (uint8_t *)(uintptr_t)addr;
+   vram_fixup_install(d->aperture, size); /* Device memory: unaligned accesses and DC ZVA need help */
+   d->heap_size = (getenv("AC_PECTIN_HEAP_MB") ? strtoull(getenv("AC_PECTIN_HEAP_MB"), NULL, 0) : 1024) << 20;
+   uint64_t in[2] = {d->heap_size, 0};
+   n = 1;
+   if (IOConnectCallScalarMethod(d->conn, SEL_ALLOC, in, 2, &d->heap_offset, &n)) {
+      LOG("no %llu MiB of VRAM for this process\n", (unsigned long long)(d->heap_size >> 20));
+      return -ENOMEM;
+   }
+   free_list = calloc(1, sizeof(*free_list));
+   *free_list = (struct range){d->heap_offset, d->heap_size, NULL};
+   /* GTT: a block of the host window, when the kext has one (AC_PECTIN_GTT_MB, 0 for none) */
+   uint64_t host[2] = {0}, gtt = (getenv("AC_PECTIN_GTT_MB") ? strtoull(getenv("AC_PECTIN_GTT_MB"), NULL, 0) : 128) << 20;
+   n = 2;
+   if (gtt && !IOConnectCallScalarMethod(d->conn, SEL_HOST, NULL, 0, host, &n) && host[1] &&
+       !IOConnectMapMemory64(d->conn, 3, mach_task_self_, &addr, &size, 1)) {
+      uint64_t want[2] = {gtt, 2}, off = 0;
+      n = 1;
+      if (!IOConnectCallScalarMethod(d->conn, SEL_ALLOC, want, 2, &off, &n)) {
+         d->host = (uint8_t *)(uintptr_t)addr;
+         d->host_mc = host[0];
+         gtt_free_list = calloc(1, sizeof(*gtt_free_list));
+         *gtt_free_list = (struct range){off, gtt, NULL};
+         LOG("GTT: %llu MiB of host RAM at 0x%llx\n", (unsigned long long)(gtt >> 20),
+             (unsigned long long)mc_of(d, off));
+      }
+   }
+   if (((d->fb_mc + d->heap_offset) >> 32) != ((d->fb_mc + d->heap_offset + d->heap_size - 1) >> 32))
+      LOG("warning: the heap crosses a 4 GiB boundary; 32-bit addresses may break\n");
+   d->sync = (struct util_sync_provider){
+      .create = sync_create, .destroy = sync_destroy, .handle_to_fd = sync_nofd, .fd_to_handle = sync_fd_to_handle,
+      .import_sync_file = sync_import, .export_sync_file = sync_nofd, .wait = sync_wait, .reset = sync_reset,
+      .signal = sync_signal, .timeline_signal = sync_timeline_signal, .timeline_wait = sync_timeline_wait,
+      .query = sync_query, .transfer = sync_transfer, .finalize = sync_finalize, .clone = sync_clone,
+   };
+   the_dev = d;
+   load_replies();
+   program_tiling(d);
+   LOG("VRAM at MC 0x%llx; this process has %llu MiB at +%llu MiB\n", (unsigned long long)d->fb_mc,
+       (unsigned long long)(d->heap_size >> 20), (unsigned long long)(d->heap_offset >> 20));
+   *major = 3, *minor = 64; /* the amdgpu interface recorded on Linux: DRM 3.64 */
+   *out = d;
+   return 0;
+}
+
+struct util_sync_provider *ac_drm_device_get_sync_provider(ac_drm_device *dev) { return &dev->sync; }
+uintptr_t ac_drm_device_get_cookie(ac_drm_device *dev) { return (uintptr_t)dev; }
+void ac_drm_device_deinitialize(ac_drm_device *dev) { (void)dev; }
+int ac_drm_device_get_fd(ac_drm_device *dev) { return dev->fd; }
+
+int ac_drm_bo_set_metadata(ac_drm_device *dev, uint32_t h, struct amdgpu_bo_metadata *info)
+{
+   (void)dev, (void)h, (void)info;
+   return 0;
+}
+int ac_drm_bo_query_info(ac_drm_device *dev, uint32_t h, struct amdgpu_bo_info *info)
+{
+   pthread_mutex_lock(&dev->lock);
+   const struct amdgpu_bo *b = h < nbos ? bos[h] : NULL;
+   pthread_mutex_unlock(&dev->lock);
+   if (!b)
+      return -ENOENT;
+   /* no tiling metadata: an import is linear */
+   memset(info, 0, sizeof(*info));
+   info->alloc_size = b->size;
+   info->phys_alignment = b->align;
+   info->preferred_heap = b->offset >= HOST_OFFSET ? AMDGPU_GEM_DOMAIN_GTT : AMDGPU_GEM_DOMAIN_VRAM;
+   return 0;
+}
+int ac_drm_bo_wait_for_idle(ac_drm_device *dev, ac_drm_bo bo, uint64_t timeout_ns, bool *busy)
+{
+   (void)bo;
+   *busy = !wait_seq(dev, last_submitted, timeout_ns > INT64_MAX ? INT64_MAX : (int64_t)timeout_ns);
+   return 0;
+}
+
+int ac_drm_bo_va_op(ac_drm_device *dev, uint32_t h, uint64_t offset, uint64_t size, uint64_t addr, uint64_t flags,
+                    uint32_t ops)
+{
+   return ac_drm_bo_va_op_raw(dev, h, offset, size, addr, flags, ops);
+}
+int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t h, uint64_t offset, uint64_t size, uint64_t addr,
+                        uint64_t flags, uint32_t ops)
+{
+   (void)size, (void)flags;
+   /* No page tables: a buffer can only be "mapped" at its own VRAM's address. */
+   if (ops == AMDGPU_VA_OP_MAP && h < nbos && bos[h] && mc_of(dev, bos[h]->offset) + offset != addr) {
+      LOG("buffer %u is at 0x%llx, not at 0x%llx\n", h, (unsigned long long)mc_of(dev, bos[h]->offset),
+          (unsigned long long)addr);
+      return -EINVAL;
+   }
+   return 0;
+}
+int ac_drm_bo_va_op_raw2(ac_drm_device *dev, uint32_t h, uint64_t offset, uint64_t size, uint64_t addr,
+                         uint64_t flags, uint32_t ops, uint32_t tl_out, uint64_t tl_point, uint64_t in_handles,
+                         uint32_t n_in)
+{
+   (void)tl_out, (void)tl_point, (void)in_handles, (void)n_in;
+   return ac_drm_bo_va_op_raw(dev, h, offset, size, addr, flags, ops);
+}
+
+int ac_drm_cs_ctx_create2(ac_drm_device *dev, uint32_t priority, uint32_t *ctx_id)
+{
+   static uint32_t next = 1;
+   (void)dev, (void)priority;
+   *ctx_id = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+   return 0;
+}
+int ac_drm_cs_ctx_free(ac_drm_device *dev, uint32_t ctx_id)
+{
+   (void)dev, (void)ctx_id;
+   return 0;
+}
+int ac_drm_cs_ctx_stable_pstate(ac_drm_device *dev, uint32_t ctx_id, uint32_t op, uint32_t flags, uint32_t *out)
+{
+   (void)dev, (void)ctx_id, (void)op, (void)flags;
+   if (out)
+      *out = 0;
+   return 0;
+}
+int ac_drm_cs_query_reset_state2(ac_drm_device *dev, uint32_t ctx_id, uint64_t *flags)
+{
+   (void)dev, (void)ctx_id;
+   *flags = 0;
+   return 0;
+}
+int ac_drm_cs_query_fence_status(ac_drm_device *dev, uint32_t ctx_id, uint32_t ip_type, uint32_t ip_instance,
+                                 uint32_t ring, uint64_t seq, uint64_t timeout_ns, uint64_t flags, uint32_t *expired)
+{
+   (void)ctx_id, (void)ip_type, (void)ip_instance, (void)ring;
+   int64_t t = timeout_ns > INT64_MAX ? INT64_MAX : (int64_t)timeout_ns;
+   if (flags & AMDGPU_QUERY_FENCE_TIMEOUT_IS_ABSOLUTE)
+      t = rel_timeout(t);
+   *expired = wait_seq(dev, seq, t);
+   return 0;
+}
+
+int ac_drm_cs_create_syncobj2(ac_drm_device *dev, uint32_t flags, uint32_t *handle)
+{
+   return sync_create(&dev->sync, flags, handle);
+}
+int ac_drm_cs_destroy_syncobj(ac_drm_device *dev, uint32_t handle) { return sync_destroy(&dev->sync, handle); }
+int ac_drm_cs_syncobj_wait(ac_drm_device *dev, uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned flags,
+                           uint32_t *first)
+{
+   return sync_wait(&dev->sync, handles, n, timeout_nsec, flags, first);
+}
+int ac_drm_cs_syncobj_query2(ac_drm_device *dev, uint32_t *handles, uint64_t *points, unsigned n, uint32_t flags)
+{
+   return sync_query(&dev->sync, handles, points, n, flags);
+}
+int ac_drm_cs_import_syncobj(ac_drm_device *dev, int fd, uint32_t *handle)
+{
+   (void)dev, (void)fd, (void)handle;
+   return -ENOSYS;
+}
+int ac_drm_cs_syncobj_export_sync_file(ac_drm_device *dev, uint32_t h, int *fd)
+{
+   (void)dev, (void)h, (void)fd;
+   return -ENOSYS;
+}
+int ac_drm_cs_syncobj_import_sync_file(ac_drm_device *dev, uint32_t h, int fd)
+{
+   (void)dev, (void)h, (void)fd;
+   return -ENOSYS;
+}
+int ac_drm_cs_syncobj_export_sync_file2(ac_drm_device *dev, uint32_t h, uint64_t point, uint32_t flags, int *fd)
+{
+   (void)dev, (void)h, (void)point, (void)flags, (void)fd;
+   return -ENOSYS;
+}
+int ac_drm_cs_syncobj_transfer(ac_drm_device *dev, uint32_t dst, uint64_t dst_point, uint32_t src, uint64_t src_point,
+                               uint32_t flags)
+{
+   return sync_transfer(&dev->sync, dst, dst_point, src, src_point, flags);
+}
+int ac_drm_cs_syncobj_timeline_wait(ac_drm_device *dev, uint32_t *handles, uint64_t *points, unsigned n,
+                                    int64_t timeout_nsec, unsigned flags, uint32_t *first)
+{
+   return sync_timeline_wait(&dev->sync, handles, points, n, timeout_nsec, flags, first);
+}
+
+/* The user fence goes in the context's fence buffer, one 64-bit slot per offset unit, as amdgpu's ABI has it. */
+void ac_drm_cs_chunk_fence_info_to_data(uint32_t bo_handle, uint64_t offset, struct drm_amdgpu_cs_chunk_data *data)
+{
+   data->fence_data.handle = bo_handle;
+   data->fence_data.offset = offset * sizeof(uint64_t);
+}
+
+int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list, int nchunks,
+                          struct drm_amdgpu_cs_chunk *chunks, uint64_t *seq_no)
+{
+   (void)ctx_id, (void)bo_list;
+   uint64_t seq = 0;
+   uint32_t *signal = NULL;
+   unsigned nsignal = 0;
+   for (int i = 0; i < nchunks; i++) {
+      struct drm_amdgpu_cs_chunk *c = &chunks[i];
+      void *data = (void *)(uintptr_t)c->chunk_data;
+      if (c->chunk_id == AMDGPU_CHUNK_ID_FENCE) {
+         struct drm_amdgpu_cs_chunk_fence *f = data;
+         if (f->handle < nbos && bos[f->handle] && nuser_fences < 16) {
+            uint64_t *slot = (uint64_t *)(cpu_of(dev, bos[f->handle]->offset) + f->offset);
+            bool known = false;
+            for (unsigned k = 0; k < nuser_fences; k++)
+               known |= user_fences[k] == slot;
+            if (!known)
+               user_fences[nuser_fences++] = slot;
+         }
+      } else if (c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_OUT || c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL) {
+         /* both start with the handle; the timeline form is 16 bytes, the plain one 8 */
+         unsigned stride = c->chunk_id == AMDGPU_CHUNK_ID_SYNCOBJ_OUT ? 8 : 16;
+         unsigned count = c->length_dw * 4 / stride;
+         signal = realloc(signal, (nsignal + count) * sizeof(*signal));
+         for (unsigned k = 0; k < count; k++)
+            signal[nsignal++] = *(uint32_t *)((uint8_t *)data + k * stride);
+      }
+   }
+   /* CPU stores to the VRAM aperture are Device-GRE: posted, and can still be in flight when the kext flushes the
+    * HDP and rings the doorbell, so the GPU read descriptors as stale VRAM (boot 30). A barrier, then a read through
+    * the aperture, which on PCIe cannot pass the earlier writes, lands them first. */
+   __asm__ volatile("dsb sy" ::: "memory");
+   (void)*(volatile uint32_t *)dev->aperture;
+   __asm__ volatile("dsb sy" ::: "memory");
+   /* The one ring runs everything in order, so input dependencies are already met. */
+   for (int i = 0; i < nchunks; i++) {
+      if (chunks[i].chunk_id != AMDGPU_CHUNK_ID_IB)
+         continue;
+      struct drm_amdgpu_cs_chunk_ib *ib = (void *)(uintptr_t)chunks[i].chunk_data;
+      if (ib->flags & AMDGPU_IB_FLAG_CE) {
+         LOG("a constant engine IB: not supported\n");
+         free(signal);
+         return -EINVAL;
+      }
+      uint64_t in[2] = {ib->va_start, ib->ib_bytes / 4}, out = 0;
+      uint32_t n = 1;
+      int r;
+      /* a full ring (kIOReturnBusy) drains as the GPU works: wait for it, up to the hang timeout */
+      for (int tries = 0; (r = IOConnectCallScalarMethod(dev->conn, SEL_SUBMIT, in, 2, &out, &n)) == IO_BUSY &&
+                          tries < 60000; tries++) {
+         usleep(1000);
+         n = 1;
+      }
+      if (r) {
+         LOG("SUBMIT of %u dwords at 0x%llx failed: 0x%x\n", ib->ib_bytes / 4, (unsigned long long)ib->va_start, r);
+         free(signal);
+         return -EIO;
+      }
+      seq = out;
+   }
+   pthread_mutex_lock(&dev->lock);
+   if (seq > last_submitted)
+      last_submitted = seq;
+   for (unsigned k = 0; k < nsignal; k++)
+      if (signal[k] < nsyncobjs)
+         syncobjs[signal[k]].seq = seq, syncobjs[signal[k]].signaled = false;
+   pthread_mutex_unlock(&dev->lock);
+   free(signal);
+   *seq_no = seq;
+   static int sync = -1; /* AC_PECTIN_SYNC=1, for debugging: each submission finishes before the next is made */
+   if (sync < 0)
+      sync = getenv("AC_PECTIN_SYNC") != NULL;
+   if (sync)
+      wait_seq(dev, seq, INT64_MAX);
+   return 0;
+}
+
+/* --- queries -------------------------------------------------------------------------------------------------- */
+
+int ac_drm_query_info(ac_drm_device *dev, unsigned id, unsigned size, void *value)
+{
+   (void)dev;
+   return replay("query_info", id, size, 0, value, size);
+}
+int ac_drm_read_mm_registers(ac_drm_device *dev, unsigned off, unsigned count, uint32_t instance, uint32_t flags,
+                             uint32_t *values)
+{
+   (void)dev;
+   return replay("read_mm_registers", off, count, (uint64_t)instance << 32 | flags, values, count * 4);
+}
+int ac_drm_query_hw_ip_count(ac_drm_device *dev, unsigned type, uint32_t *count)
+{
+   (void)dev;
+   /* Only the GFX ring is ours: no compute rings, SDMA or video engines. */
+   *count = type == AMDGPU_HW_IP_GFX;
+   return 0;
+}
+int ac_drm_query_hw_ip_info(ac_drm_device *dev, unsigned type, unsigned inst, struct drm_amdgpu_info_hw_ip *info)
+{
+   (void)dev;
+   int r = replay("query_hw_ip_info", type, inst, 0, info, sizeof(*info));
+   if (type != AMDGPU_HW_IP_GFX)
+      info->available_rings = 0;
+   return r;
+}
+int ac_drm_query_firmware_version(ac_drm_device *dev, unsigned fw, unsigned inst, unsigned idx, uint32_t *version,
+                                  uint32_t *feature)
+{
+   (void)dev;
+   uint32_t both[2] = {0, 0};
+   int r = replay("query_firmware_version", fw, inst, idx, both, sizeof(both));
+   *version = both[0], *feature = both[1];
+   return r;
+}
+int ac_drm_query_uq_fw_area_info(ac_drm_device *dev, unsigned type, unsigned inst,
+                                 struct drm_amdgpu_info_uq_metadata *info)
+{
+   (void)dev, (void)type, (void)inst, (void)info;
+   return -EINVAL; /* no user queues */
+}
+int ac_drm_query_gpu_info(ac_drm_device *dev, struct amdgpu_gpu_info *info)
+{
+   (void)dev;
+   return replay("query_gpu_info", 0, 0, 0, info, sizeof(*info));
+}
+int ac_drm_query_heap_info(ac_drm_device *dev, uint32_t heap, uint32_t flags, struct amdgpu_heap_info *info)
+{
+   (void)dev;
+   memset(info, 0, sizeof(*info));
+   if (replay("query_heap_info", heap, flags, 0, info, sizeof(*info)))
+      info->heap_size = dev->heap_size; /* not recorded: say what this process has */
+   return 0;
+}
+int ac_drm_query_sensor_info(ac_drm_device *dev, unsigned type, unsigned size, void *value)
+{
+   (void)dev, (void)type, (void)size, (void)value;
+   return -EINVAL; /* no power management reporting here */
+}
+int ac_drm_query_video_caps_info(ac_drm_device *dev, unsigned cap, unsigned size, void *value)
+{
+   (void)dev, (void)cap;
+   memset(value, 0, size); /* no video engines */
+   return 0;
+}
+int ac_drm_query_gpuvm_fault_info(ac_drm_device *dev, unsigned size, void *value)
+{
+   (void)dev;
+   memset(value, 0, size);
+   return 0;
+}
+int ac_drm_vm_reserve_vmid(ac_drm_device *dev, uint32_t flags)
+{
+   (void)dev, (void)flags;
+   return 0;
+}
+int ac_drm_vm_unreserve_vmid(ac_drm_device *dev, uint32_t flags)
+{
+   (void)dev, (void)flags;
+   return 0;
+}
+const char *ac_drm_get_marketing_name(ac_drm_device *dev)
+{
+   static char name[128];
+   (void)dev;
+   if (!name[0] && replay("get_marketing_name", 0, 0, 0, name, sizeof(name) - 1))
+      return NULL;
+   return name;
+}
+/* 32-bit buffers (descriptors, constants) live in the host window, below 4 GiB: in VRAM the desktop hangs (boots
+ * 30-34, 38). AC_PECTIN_LOW32=0 puts them back in VRAM. */
+static bool low32(const struct ac_drm_device *d)
+{
+   const char *e = getenv("AC_PECTIN_LOW32");
+   return d->host && !(e && e[0] == '0');
+}
+
+int ac_drm_query_sw_info(ac_drm_device *dev, enum amdgpu_sw_info what, void *value)
+{
+   if (what == amdgpu_sw_info_address32_hi && low32(dev)) {
+      *(uint32_t *)value = (uint32_t)(dev->host_mc >> 32);
+      return 0;
+   }
+   if (what == amdgpu_sw_info_address32_hi) {
+      /* every buffer is in VRAM, whose MC addresses share one upper half */
+      *(uint32_t *)value = (uint32_t)((dev->fb_mc + dev->heap_offset) >> 32);
+      return 0;
+   }
+   return replay("query_sw_info", what, 0, 0, value, 4);
+}
+int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
+{
+   (void)dev;
+   uint32_t pci[4] = {0, 0, 0, 0};
+   int r = replay("query_pci_bus_info", 0, 0, 0, pci, sizeof(pci));
+   info->pci.domain = pci[0], info->pci.bus = pci[1], info->pci.dev = pci[2], info->pci.func = pci[3];
+   info->pci.valid = true;
+   return r;
+}
+void ac_drm_query_has_vm_always_valid(ac_drm_device *dev, struct radeon_info *info)
+{
+   (void)dev;
+   uint8_t v = 1;
+   replay("query_has_vm_always_valid", 0, 0, 0, &v, 1);
+   info->has_vm_always_valid = v;
+}
+
+/* --- buffers ------------------------------------------------------------------------------------------------- */
+
+static struct amdgpu_bo *new_bo(ac_drm_device *dev, uint64_t offset, uint64_t size, uint64_t align, bool imported);
+int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_drm_bo *bo)
+{
+   uint64_t offset;
+   const bool gtt = gtt_free_list && req->preferred_heap == AMDGPU_GEM_DOMAIN_GTT;
+   if (!(gtt && vram_alloc(dev, true, req->alloc_size, req->phys_alignment, &offset)) &&
+       !vram_alloc(dev, false, req->alloc_size, req->phys_alignment, &offset)) {
+      LOG("out of VRAM for %llu bytes (AC_PECTIN_HEAP_MB is %llu)\n", (unsigned long long)req->alloc_size,
+          (unsigned long long)(dev->heap_size >> 20));
+      return -ENOMEM;
+   }
+   bo->abo = new_bo(dev, offset, req->alloc_size, req->phys_alignment, false);
+   return 0;
+}
+static struct amdgpu_bo *new_bo(ac_drm_device *dev, uint64_t offset, uint64_t size, uint64_t align, bool imported)
+{
+   struct amdgpu_bo *b = calloc(1, sizeof(*b));
+   b->offset = offset;
+   b->size = size;
+   b->align = align;
+   b->imported = imported;
+   pthread_mutex_lock(&dev->lock);
+   uint32_t h = 1;
+   while (h < nbos && bos[h])
+      h++;
+   if (h >= nbos) {
+      uint32_t n = nbos ? nbos * 2 : 1024;
+      bos = realloc(bos, n * sizeof(*bos));
+      memset(bos + nbos, 0, (n - nbos) * sizeof(*bos));
+      nbos = n;
+      h = h ? h : 1;
+   }
+   b->handle = h;
+   bos[h] = b;
+   pthread_mutex_unlock(&dev->lock);
+   pending = b;
+   return b;
+}
+int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_type type, uint32_t *shared)
+{
+   (void)dev;
+   if (type != amdgpu_bo_handle_type_kms && type != amdgpu_bo_handle_type_kms_noimport)
+      return -ENOSYS;
+   *shared = ((struct amdgpu_bo *)bo.abo)->handle;
+   return 0;
+}
+/* An import names VRAM by its offset in MiB: the scanout surface pectin-amdgpu's modeset made (VRAM +16 MiB), which
+ * the renderer draws the screen into (MALUM_GPU_SCANOUT). Only below the processes' area, and only for root. */
+#define IMPORT_BYTES (32ull << 20)
+int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared,
+                     struct ac_drm_bo_import_result *out)
+{
+   const uint64_t offset = (uint64_t)shared << 20;
+   if (type != amdgpu_bo_handle_type_dma_buf_fd || !shared || geteuid() != 0 ||
+       offset + IMPORT_BYTES > dev->client_offset) {
+      LOG("import of VRAM +%u MiB refused: root only, and below the processes' area at +%llu MiB\n", shared,
+          (unsigned long long)(dev->client_offset >> 20));
+      return -EINVAL;
+   }
+   out->bo.abo = new_bo(dev, offset, IMPORT_BYTES, 1ull << 16, true);
+   out->alloc_size = IMPORT_BYTES;
+   LOG("imported VRAM +%u MiB (MC 0x%llx)\n", shared, (unsigned long long)mc_of(dev, offset));
+   return 0;
+}
+int ac_drm_create_bo_from_user_mem(ac_drm_device *dev, void *cpu, uint64_t size, ac_drm_bo *bo)
+{
+   (void)dev, (void)cpu, (void)size, (void)bo;
+   return -ENOSYS; /* the GPU reaches only the kext's host window, not arbitrary memory */
+}
+int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
+{
+   struct amdgpu_bo *b = bo.abo;
+   if (!b)
+      return 0;
+   if (pending == b)
+      pending = NULL;
+   pthread_mutex_lock(&dev->lock);
+   bos[b->handle] = NULL;
+   pthread_mutex_unlock(&dev->lock);
+   if (!b->imported)
+      release_later(dev, b->offset, b->size);
+   free(b);
+   return 0;
+}
+int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu)
+{
+   *cpu = cpu_of(dev, ((struct amdgpu_bo *)bo.abo)->offset);
+   return 0;
+}
+int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)
+{
+   (void)dev, (void)bo;
+   return 0;
+}
+
+int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uint64_t size, uint64_t align,
+                          uint64_t required, uint64_t *va_out, amdgpu_va_handle *handle, uint64_t flags)
+{
+   (void)type;
+   struct amdgpu_va *va = calloc(1, sizeof(*va));
+   if (pending && !required) {
+      /* the buffer this thread just allocated: its address is fixed already, but a 32-bit one must share the upper
+       * half address32_hi names (VRAM's, or the host window's with AC_PECTIN_LOW32), so it moves there while it
+       * has no contents yet */
+      uint64_t offset;
+      const bool want_host = low32(dev);
+      if ((flags & AMDGPU_VA_RANGE_32_BIT) && (pending->offset >= HOST_OFFSET) != want_host) {
+         if (vram_alloc(dev, want_host, pending->size, pending->align, &offset)) {
+            heap_free(dev, pending->offset, pending->size);
+            pending->offset = offset;
+         } else {
+            LOG("no room to move a 32-bit buffer of %llu bytes: its address will be wrong\n",
+                (unsigned long long)pending->size);
+         }
+      }
+      *va = (struct amdgpu_va){pending->offset, size, false};
+      *va_out = mc_of(dev, pending->offset);
+      pending = NULL;
+   } else {
+      /* an address range without a buffer behind it: give it VRAM of its own */
+      uint64_t offset;
+      if ((flags & AMDGPU_VA_RANGE_32_BIT) && low32(dev))
+         LOG("a 32-bit address range without a buffer: in VRAM, outside address32_hi's half\n");
+      if (!vram_alloc(dev, false, size, align, &offset)) {
+         free(va);
+         return -ENOMEM;
+      }
+      if (required && dev->fb_mc + offset != required) {
+         heap_free(dev, offset, size);
+         free(va);
+         return -EINVAL;
+      }
+      *va = (struct amdgpu_va){offset, size, true};
+      *va_out = dev->fb_mc + offset;
+   }
+   *handle = va;
+   return 0;
+}
+int ac_drm_va_range_free(amdgpu_va_handle handle)
+{
+   struct amdgpu_va *va = handle;
+   if (va && va->owns)
+      release_later(the_dev, va->offset, va->size);
+   free(va);
+   return 0;
+}
+int ac_drm_va_range_query(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uint64_t *start, uint64_t *end)
+{
+   (void)type;
+   *start = dev->fb_mc + dev->heap_offset;
+   *end = *start + dev->heap_size;
+   return 0;
+}
+
+int ac_drm_create_userqueue(ac_drm_device *dev, uint32_t ip, uint32_t doorbell, uint32_t doorbell_offset,
+                            uint64_t queue_va, uint64_t queue_size, uint64_t wptr_va, uint64_t rptr_va, void *mqd,
+                            uint32_t flags, uint32_t *id)
+{
+   (void)dev, (void)ip, (void)doorbell, (void)doorbell_offset, (void)queue_va, (void)queue_size, (void)wptr_va;
+   (void)rptr_va, (void)mqd, (void)flags, (void)id;
+   return -ENOSYS;
+}
+int ac_drm_free_userqueue(ac_drm_device *dev, uint32_t id)
+{
+   (void)dev, (void)id;
+   return -ENOSYS;
+}
+int ac_drm_userq_signal(ac_drm_device *dev, struct drm_amdgpu_userq_signal *s)
+{
+   (void)dev, (void)s;
+   return -ENOSYS;
+}
+int ac_drm_userq_wait(ac_drm_device *dev, struct drm_amdgpu_userq_wait *w)
+{
+   (void)dev, (void)w;
+   return -ENOSYS;
+}
+
+/* ------------------------------------------------------------------- the rest of libdrm that Mesa reaches for */
+
+drmVersionPtr drmGetVersion(int fd)
+{
+   (void)fd;
+   drmVersionPtr v = calloc(1, sizeof(*v));
+   v->version_major = 3, v->version_minor = 64;
+   v->name = strdup("amdgpu"), v->name_len = 6;
+   v->date = strdup(""), v->desc = strdup("");
+   return v;
+}
+void drmFreeVersion(drmVersionPtr v)
+{
+   if (!v)
+      return;
+   free(v->name), free(v->date), free(v->desc), free(v);
+}
+int drmGetCap(int fd, uint64_t cap, uint64_t *value)
+{
+   (void)fd, (void)cap;
+   *value = 0;
+   return -EINVAL;
+}
+char *drmGetFormatModifierName(uint64_t modifier)
+{
+   (void)modifier;
+   return NULL;
+}
+int drmGetNodeTypeFromFd(int fd)
+{
+   (void)fd;
+   return DRM_NODE_RENDER;
+}
+char *drmGetRenderDeviceNameFromFd(int fd)
+{
+   (void)fd;
+   return strdup("PectinPolarisAccelerator");
+}
+int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+   (void)fd, (void)prime_fd, (void)handle;
+   return -ENOSYS;
+}
+int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+{
+   (void)fd, (void)flags, (void)device;
+   return -ENODEV;
+}
+void drmFreeDevice(drmDevicePtr *device)
+{
+   (void)device;
+}
+
+/* libdrm_amdgpu calls the winsys makes directly */
+uint64_t amdgpu_va_get_start_addr(amdgpu_va_handle handle)
+{
+   struct amdgpu_va *va = handle;
+   return mc_of(the_dev, va->offset);
+}
+int amdgpu_va_range_free(amdgpu_va_handle handle) { return ac_drm_va_range_free(handle); }

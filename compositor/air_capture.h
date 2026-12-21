@@ -18,7 +18,7 @@
 #define PECTIN_AIR_CAPTURE_H
 
 #include <stdint.h>
-#include "../compiler/mfcs.h"
+#include "mfcs.h"
 
 #define AIRCAP_MAGIC 0x50414341u /* "ACAP" */
 #define AIRCAP_VERSION 1u

@@ -24,9 +24,11 @@
 #include "mfcs_copy_bytes_air.h"
 #include "mfcs_fill_buffer_air.h"
 #include "paco_compile.h"
-#include "../../../../graphics/compositor/mfws.h"
-#include "../../../../graphics/polaris/mfws_polaris.h"
-#include "../../../../graphics/polaris/air_polaris.h"
+#if WINDFALL_COMPOSITOR /* the host's WindowServer compositor kernels (compositor/) */
+#include "mfws.h"
+#include "mfws_polaris.h"
+#include "air_polaris.h"
+#endif
 
 static void *
 read_file(const char *path, size_t *size)
@@ -92,7 +94,8 @@ compile_all(const void *bitcode, size_t size, const unsigned local[3], const uin
    return bad ? 1 : 0;
 }
 
-/* --mfws: compile the RX 580 compositor kernels for common draw kinds (graphics/polaris/mfws_polaris.c) */
+#if WINDFALL_COMPOSITOR
+/* --mfws: compile the RX 580 compositor kernels for common draw kinds (compositor/mfws_polaris.c) */
 static int
 compile_mfws(bool print_nir, bool disasm)
 {
@@ -174,6 +177,7 @@ compile_mfws(bool print_nir, bool disasm)
    }
    return bad ? 1 : 0;
 }
+#endif /* WINDFALL_COMPOSITOR */
 
 static void
 usage(void)
@@ -223,10 +227,17 @@ main(int argc, char **argv)
       else
          usage();
    }
+#if WINDFALL_COMPOSITOR
    if (airp)
       return airp_selftest(print_nir) ? 1 : 0;
    if (mfws)
       return compile_mfws(print_nir, disasm);
+#else
+   if (airp || mfws) {
+      fprintf(stderr, "pectin-aco: built without the compositor kernels (WINDFALL_COMPOSITOR)\n");
+      return 2;
+   }
+#endif
    if (all && air_path) {
       size_t size;
       void *bitcode = read_file(air_path, &size);

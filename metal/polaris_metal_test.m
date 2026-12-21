@@ -23,10 +23,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if WINDFALL_COMPOSITOR /* the host's WindowServer compositor kernels (compositor/) */
 #include "mfws_polaris.h"
-#include "../compositor/mfws_capture.h"
+#include "mfws_capture.h"
 #include "air_capture.h"
 #include "air_polaris.h"
+#endif
 #pragma clang diagnostic ignored "-Wmissing-field-initializers" /* the test tables below */
 
 static int failures = 0;
@@ -574,6 +576,7 @@ static int vram_scan(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 }
 
 
+#if WINDFALL_COMPOSITOR
 /* --compositor: mfws draws as RX 580 compute kernels (mfws_polaris.h), offscreen, against a CPU model of
  * the same draw: coverage with the same tie rule, varyings interpolated, the shader, the blend, the target's
  * precision after every triangle. Vertex coordinates sit on a half-pixel grid, so coverage ties are exact on
@@ -1484,6 +1487,8 @@ static int air_replay(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *dir)
     return bad || tskip ? 1 : 0;
 }
 
+#endif /* WINDFALL_COMPOSITOR */
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {0};
@@ -1543,6 +1548,7 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--vram-scan")) return vram_scan(dev, q);
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--perf")) return perf(dev, q);
+#if WINDFALL_COMPOSITOR
         for (int i = 1; i < argc; ++i)
             if (!strcmp(argv[i], "--compositor")) return compositor_test(dev, q);
         for (int i = 1; i < argc; ++i)
@@ -1553,6 +1559,7 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "--replay-v3d")) return replay(dev, q, argv[i + 1], true);
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--air-replay")) return air_replay(dev, q, argv[i + 1]);
+#endif
         for (int i = 1; i + 1 < argc; ++i)
             if (!strcmp(argv[i], "--vram-find")) return vram_find(dev, q, argv[i + 1]);
 

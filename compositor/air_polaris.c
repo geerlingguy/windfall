@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../tools/graphics/amdgpu/aco/paco_compile.h"
+#include "paco_compile.h"
 #include "air2nir.h"
 #include "mfcs.h"
 #include "mfv3d.h"

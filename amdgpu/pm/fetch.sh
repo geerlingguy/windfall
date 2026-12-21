@@ -4,16 +4,17 @@
 # checked against linux-v6.18.sha256 and cached in the output directory.
 # Usage: tools/graphics/amdgpu/pm/fetch.sh OUTPUT_DIR
 set -eu
+sum() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d" " -f1; }
 here=$(cd "$(dirname "$0")" && pwd)
 out=$1
 base=https://raw.githubusercontent.com/torvalds/linux/v6.18
 mkdir -p "$out"
 while read -r sum path; do
     dest="$out/$path"
-    if [ -f "$dest" ] && [ "$(shasum -a 256 "$dest" | cut -d' ' -f1)" = "$sum" ]; then continue; fi
+    if [ -f "$dest" ] && [ "$(sum "$dest")" = "$sum" ]; then continue; fi
     mkdir -p "$(dirname "$dest")"
     curl -sfL --retry 3 -o "$dest.tmp" "$base/$path"
-    got=$(shasum -a 256 "$dest.tmp" | cut -d' ' -f1)
+    got=$(sum "$dest.tmp")
     if [ "$got" != "$sum" ]; then
         echo "checksum mismatch for $path" >&2
         rm -f "$dest.tmp"

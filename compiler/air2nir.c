@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <llvm/Config/llvm-config.h>
 #include <llvm-c/BitReader.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Linker.h>
@@ -3037,7 +3038,11 @@ s32_branch_uniform(struct ctx *c, LLVMBasicBlockRef bb, LLVMValueRef *stack, uns
    if (LLVMGetNumSuccessors(t) <= 1)
       return true;
    const LLVMOpcode op = LLVMGetInstructionOpcode(t);
+#if LLVM_VERSION_MAJOR >= 22
    if (op == LLVMCondBr)
+#else
+   if (op == LLVMBr) /* two successors: conditional */
+#endif
       return s32_uniform(c, LLVMGetCondition(t), stack, depth + 1);
    if (op == LLVMSwitch)
       return s32_uniform(c, LLVMGetOperand(t, 0), stack, depth + 1);
@@ -5733,8 +5738,12 @@ emit_cfg(struct ctx *c, LLVMValueRef fn, struct outputs *outs)
          if (multi)
             nir_goto(b, impl->end_block);
          break;
+#if LLVM_VERSION_MAJOR >= 22
       case LLVMUncondBr:
       case LLVMCondBr: {
+#else
+      case LLVMBr: { /* LLVM 22 split it into UncondBr and CondBr; Malum's macOS build has LLVM 21 */
+#endif
          if (!multi) {
             fail(c, "internal: branch in a single-block function");
             break;

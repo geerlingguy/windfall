@@ -53,11 +53,14 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (tools/graphics/amdgpu/paco.h) */
-#include "../../tools/graphics/amdgpu/paco.h"
-#include "../../tools/graphics/amdgpu/aco/paco_compile.h"
+#include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (amdgpu/paco.h) */
+#include "paco.h"
+#include "paco_compile.h"
+#include "windfall_abi.h"
+#if WINDFALL_COMPOSITOR /* the host's WindowServer compositor kernels (compositor/) */
 #include "mfws_polaris.h"
 #include "air_polaris.h"
+#endif
 
 @interface _MTLDevice : NSObject
 @end
@@ -199,6 +202,7 @@ static struct {
     uint64_t vramTotal;       /* all VRAM; vramBytes is the aperture's share */
     uint64_t highBytes;       /* GPU-only VRAM above the aperture, 0 with an older kernel */
     uint64_t priv;            /* this process's block: IB, code, arena */
+    uint32_t abi, caps;       /* windfall_abi.h: WF_ABI_VERSION, WF_CAP_* (0 with a kernel before ABI 1) */
     char model[64];           /* the accelerator's model property */
     os_unfair_lock heapLock;  /* allocated */
     uint64_t allocated;
@@ -364,15 +368,22 @@ static void vram_read_parallel(void *dst, uint64_t offset, uint64_t n) {
 /* n a multiple of 8, offset 8-byte aligned */
 static void vram_write(uint64_t offset, const void *src, uint64_t n) { vram_write_any(offset, src, n); }
 
-/* --- host memory (selector 6 HOSTALLOC): contiguous Pi RAM the GPU reaches
- * at its PCIe bus address (gfx-init's AGP aperture). Uploads and readbacks
- * go through it with one GPU copy each, instead of CPU accesses across PCIe
- * (~100 MB/s). Mapped write-combined, or cacheable with
- * PECTIN_POLARIS_HOST_CACHED=1; lines are flushed around GPU use either way. --- */
+/* --- host memory: RAM the GPU reaches over PCIe. Uploads and readbacks go
+ * through it with one GPU copy each, instead of CPU accesses across PCIe
+ * (~100 MB/s on the Pi, 78 MB/s reads on the Altra).
+ *   WF_CAP_HOSTALLOC (Pi 5): a contiguous region from HOSTALLOC at its bus
+ *     address (gfx-init's AGP aperture). Mapped write-combined, or cacheable
+ *     with PECTIN_POLARIS_HOST_CACHED=1; lines are flushed around GPU use
+ *     either way: the BCM2712's PCIe doesn't snoop.
+ *   WF_CAP_HOST_WINDOW (Altra): a block of the loader's host window, from
+ *     ALLOC flag WF_ALLOC_HOST. With WF_CAP_COHERENT it is mapped cacheable
+ *     and needs no cache maintenance: the Altra's PCIe snoops. --- */
 static struct {
     volatile uint8_t *cpu; /* NULL: no host memory (an older kernel, or it failed its check) */
     uint64_t mc, bytes, index, minBytes;
-    int cached;
+    int cached, coherent;
+    volatile uint8_t *window; /* the whole host window's mapping (WF_CAP_HOST_WINDOW), else NULL */
+    uint64_t windowOffset;    /* ALLOC's offset of our block (WF_HOST_OFFSET + x) */
 } gHost;
 /* Round 26-28 (host-test): a CPU store to the "write-combined" mapping was
  * not visible to the GPU after a dsb, nor after sys_dcache_flush (a no-op on
@@ -384,7 +395,7 @@ static void dc_civac(const volatile void *p, uint64_t n) {
     for (uintptr_t a = (uintptr_t)p & ~63ull; a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
-#define sys_dcache_flush(p, n) dc_civac((p), (n))
+#define sys_dcache_flush(p, n) (gHost.coherent ? (void)0 : dc_civac((p), (n)))
 static void host_write(uint64_t offset, const void *src, uint64_t n) {
     volatile uint8_t *d = gHost.cpu + offset;
     if (gHost.cached) {
@@ -426,7 +437,7 @@ static int heap_alloc_in(uint64_t size, int high, uint64_t *offset) {
     const uint64_t in[2] = {size, high ? 1u : 0u};
     uint64_t out = 0;
     uint32_t n = 1;
-    if (IOConnectCallScalarMethod(gPol.conn, 4, in, 2, &out, &n) != KERN_SUCCESS) return 0;
+    if (IOConnectCallScalarMethod(gPol.conn, WF_SEL_ALLOC, in, 2, &out, &n) != KERN_SUCCESS) return 0;
     *offset = out;
     os_unfair_lock_lock(&gPol.heapLock);
     gPol.allocated += size;
@@ -452,7 +463,7 @@ static int heap_alloc_any(uint64_t size, int preferHigh, uint64_t *offset, int *
     return 0;
 }
 static void heap_free(uint64_t offset, uint64_t size) {
-    IOConnectCallScalarMethod(gPol.conn, 5, &offset, 1, NULL, NULL);
+    IOConnectCallScalarMethod(gPol.conn, WF_SEL_FREE, &offset, 1, NULL, NULL);
     os_unfair_lock_lock(&gPol.heapLock);
     gPol.allocated -= size;
     os_unfair_lock_unlock(&gPol.heapLock);
@@ -482,7 +493,7 @@ static uint32_t gpu_submit(const uint32_t *ib, uint32_t dwords) {
     const uint64_t in[2] = {vram_mc(ibOffset), dwords};
     uint64_t fence = 0;
     uint32_t n = 1;
-    kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, 1, in, 2, &fence, &n);
+    kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_SUBMIT, in, 2, &fence, &n);
     if (kr != KERN_SUCCESS || !fence) {
         polaris_log("SUBMIT failed: 0x%x", kr);
         return 0;
@@ -543,7 +554,7 @@ static int gpu_wait_inner(uint32_t fence) {
     uint64_t last = 0;
     n = 1;
     const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-    kr = IOConnectCallScalarMethod(gPol.conn, 2, w, 2, &last, &n);
+    kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_WAIT, w, 2, &last, &n);
     if (kr == KERN_SUCCESS && poll == 1 && (uint32_t)last != *(const volatile uint32_t *)(gPol.vram + fenceOff))
         poll = 0; /* not the fence word after all */
     if (kr == KERN_SUCCESS && poll == 2 && (uint32_t)last == *(const volatile uint32_t *)(gPol.vram + fenceOff)) {
@@ -1034,10 +1045,43 @@ static int load_kernel(PolarisKernel *k, const uint32_t *file, size_t words, uin
 }
 
 static void host_close(void) {
-    if (gHost.cpu) IOConnectUnmapMemory64(gPol.conn, (uint32_t)(gHost.index + 1) | (gHost.cached ? 0x100u : 0u),
-                                          mach_task_self(), (mach_vm_address_t)gHost.cpu);
-    IOConnectCallScalarMethod(gPol.conn, 7, &gHost.index, 1, NULL, NULL);
+    if (gHost.window) {
+        IOConnectUnmapMemory64(gPol.conn, WF_MAP_HOST_WINDOW, mach_task_self(), (mach_vm_address_t)gHost.window);
+        IOConnectCallScalarMethod(gPol.conn, WF_SEL_FREE, &gHost.windowOffset, 1, NULL, NULL);
+        gHost.window = NULL;
+    } else {
+        if (gHost.cpu)
+            IOConnectUnmapMemory64(gPol.conn, (uint32_t)(WF_MAP_HOSTALLOC + gHost.index) | (gHost.cached ? WF_MAP_CACHED : 0u),
+                                   mach_task_self(), (mach_vm_address_t)gHost.cpu);
+        IOConnectCallScalarMethod(gPol.conn, WF_SEL_HOSTFREE, &gHost.index, 1, NULL, NULL);
+    }
     gHost.cpu = NULL;
+}
+/* WF_CAP_HOST_WINDOW: a block of the host window; fills gHost.cpu and .mc. in: bytes wanted, down to 2 MiB. */
+static kern_return_t host_window_open(uint64_t *in) {
+    uint64_t win[2] = {0, 0};
+    uint32_t n = 2;
+    kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_HOST, NULL, 0, win, &n);
+    if (kr != KERN_SUCCESS || !win[1]) return kr ? kr : KERN_FAILURE;
+    for (; *in >= (2u << 20); *in >>= 1) {
+        uint64_t a[2] = {*in, WF_ALLOC_HOST};
+        n = 1;
+        kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_ALLOC, a, 2, &gHost.windowOffset, &n);
+        if (kr == KERN_SUCCESS) break;
+    }
+    if (kr != KERN_SUCCESS) return kr;
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    kr = IOConnectMapMemory64(gPol.conn, WF_MAP_HOST_WINDOW, mach_task_self(), &addr, &size, kIOMapAnywhere);
+    const uint64_t at = gHost.windowOffset - WF_HOST_OFFSET;
+    if (kr != KERN_SUCCESS || at + *in > size) {
+        IOConnectCallScalarMethod(gPol.conn, WF_SEL_FREE, &gHost.windowOffset, 1, NULL, NULL);
+        return kr ? kr : KERN_FAILURE;
+    }
+    gHost.window = (volatile uint8_t *)addr;
+    gHost.cpu = gHost.window + at;
+    gHost.mc = win[0] + at; /* the window's GPU address is its bus address (WF_HOST_PROGRAM_AGP) */
+    return KERN_SUCCESS;
 }
 /* CP DMA (PM4 DMA_DATA, GFX7+ layout as in Mesa's si_cp_dma.c): the command
  * processor's own copy engine, in pieces of up to 1 MiB. tcl2: through the
@@ -1137,32 +1181,46 @@ static void host_open(void) {
     gHost.minBytes = m ? strtoull(m, NULL, 0) : (16u << 10);
     const char *c = getenv("PECTIN_POLARIS_HOST_CACHED");
     gHost.cached = c && atoi(c);
-    /* contiguous RAM: after the desktop has been up a while a big block may
-     * not be free, so try smaller ones down to 2 MiB */
     uint64_t in = mib << 20, out[2] = {0, 0};
     kern_return_t hk = KERN_FAILURE;
-    for (; in >= (2u << 20); in >>= 1) {
-        uint32_t n = 2;
-        hk = IOConnectCallScalarMethod(gPol.conn, 6, &in, 1, out, &n);
-        if (hk == KERN_SUCCESS) break;
-    }
-    if (hk != KERN_SUCCESS) {
-        fprintf(stderr, "PectinPolaris: no host memory (HOSTALLOC 0x%x); using PCIe CPU copies\n", hk);
-        return;
+    if (gPol.caps & WF_CAP_HOST_WINDOW) {
+        gHost.coherent = (gPol.caps & WF_CAP_COHERENT) != 0;
+        gHost.cached = 1; /* the kernel maps the window cacheable on a coherent host, else write-combined */
+        if (!gHost.coherent) gHost.cached = 0;
+        hk = host_window_open(&in);
+        if (hk != KERN_SUCCESS) {
+            fprintf(stderr, "PectinPolaris: no host memory (host window 0x%x); using PCIe CPU copies\n", hk);
+            gHost.coherent = 0;
+            return;
+        }
+    } else if (gPol.caps & WF_CAP_HOSTALLOC) {
+        /* contiguous RAM: after the desktop has been up a while a big block may
+         * not be free, so try smaller ones down to 2 MiB */
+        for (; in >= (2u << 20); in >>= 1) {
+            uint32_t n = 2;
+            hk = IOConnectCallScalarMethod(gPol.conn, WF_SEL_HOSTALLOC, &in, 1, out, &n);
+            if (hk == KERN_SUCCESS) break;
+        }
+        if (hk != KERN_SUCCESS) {
+            fprintf(stderr, "PectinPolaris: no host memory (HOSTALLOC 0x%x); using PCIe CPU copies\n", hk);
+            return;
+        }
+        gHost.index = out[1];
+        mach_vm_address_t addr = 0;
+        mach_vm_size_t size = 0;
+        if (IOConnectMapMemory64(gPol.conn, (uint32_t)(WF_MAP_HOSTALLOC + out[1]) | (gHost.cached ? WF_MAP_CACHED : 0u),
+                                 mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS ||
+            size < in) {
+            fprintf(stderr, "PectinPolaris: can't map host memory; using PCIe CPU copies\n");
+            host_close();
+            return;
+        }
+        gHost.cpu = (volatile uint8_t *)addr;
+        gHost.mc = out[0];
+    } else {
+        return; /* a kernel without host memory (or before ABI 1) */
     }
     mib = in >> 20;
-    gHost.index = out[1];
-    mach_vm_address_t addr = 0;
-    mach_vm_size_t size = 0;
-    if (IOConnectMapMemory64(gPol.conn, (uint32_t)(out[1] + 1) | (gHost.cached ? 0x100u : 0u), mach_task_self(), &addr,
-                             &size, kIOMapAnywhere) != KERN_SUCCESS ||
-        size < in) {
-        fprintf(stderr, "PectinPolaris: can't map host memory; using PCIe CPU copies\n");
-        host_close();
-        return;
-    }
-    gHost.cpu = (volatile uint8_t *)addr;
-    gHost.mc = out[0];
     gHost.bytes = in - 4096; /* the last page holds the completion marker */
     /* the kernel keeps host regions between clients: a marker left by an
      * earlier process must not match one of ours */
@@ -1223,7 +1281,7 @@ static void host_open(void) {
     }
     if (getenv("PECTIN_POLARIS_STATS") || getenv("PECTIN_POLARIS_TRACE"))
         fprintf(stderr, "[PectinPolaris] host memory: %llu MiB at GPU 0x%llx (%s), checked\n", (unsigned long long)mib,
-                (unsigned long long)gHost.mc, gHost.cached ? "cached" : "write-combined");
+                (unsigned long long)gHost.mc, gHost.coherent ? "cached, coherent" : gHost.cached ? "cached" : "write-combined");
     if (getenv("PECTIN_POLARIS_HOST_PERF")) host_perf();
 }
 
@@ -1241,9 +1299,9 @@ static void host_ensure(void) {
 static int polaris_open(io_service_t service) {
     if (gPol.ready) return 1;
     if (IOServiceOpen(service, mach_task_self(), 0, &gPol.conn) != KERN_SUCCESS) return 0;
-    uint64_t info[7] = {0};
-    uint32_t n = 7;
-    if (IOConnectCallScalarMethod(gPol.conn, 0, NULL, 0, info, &n) != KERN_SUCCESS || !info[0]) {
+    uint64_t info[9] = {0};
+    uint32_t n = 9;
+    if (IOConnectCallScalarMethod(gPol.conn, WF_SEL_INFO, NULL, 0, info, &n) != KERN_SUCCESS || !info[0]) {
         polaris_log("the GPU is not running; run 'sudo pectin-amdgpu gfx-init' first");
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
@@ -1251,13 +1309,15 @@ static int polaris_open(io_service_t service) {
     }
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
-    if (IOConnectMapMemory64(gPol.conn, 0, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS ||
+    if (IOConnectMapMemory64(gPol.conn, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS ||
         info[4] + info[5] > size) {
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
         return 0;
     }
     gPol.vram = (volatile uint8_t *)addr;
+    gPol.abi = n >= 9 ? (uint32_t)info[7] : 0;
+    gPol.caps = n >= 9 ? (uint32_t)info[8] : 0;
     gPol.apertureBytes = size;
     gPol.vramBytes = info[1];
     gPol.fbMc = info[3];
@@ -1907,6 +1967,7 @@ static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, NSSt
     return p;
 }
 
+#if WINDFALL_COMPOSITOR
 /* A pipeline for one of the RX 580 compositor's kernels (mfws_polaris.h): mfws's fragment shader for the
  * pipeline key, as a compute kernel for MFWSP_LOCAL x 1 x 1 threads, bound as mfws_polaris.h says. */
 static PectinPolarisComputePipeline *new_compositor_pipeline(id device, uint64_t key, int dstFormat, NSError **error) {
@@ -2017,6 +2078,8 @@ static BOOL air_kernels(id device, PectinPolarisAirPipeline *air, const struct a
     pthread_mutex_unlock(&gCompileLock);
     return pv != nil;
 }
+
+#endif /* WINDFALL_COMPOSITOR */
 
 /* A dispatch as encoded: the pipeline variant, grid, and what each Metal
  * buffer slot held. */
@@ -2874,6 +2937,22 @@ POLARIS_FORWARDING("MTLArchitecture")
 POLARIS_FORWARDING("MTLCompiler")
 @end
 
+/* Apple's own programs (icon services, the Dock, Safari, ...) get no device: their frameworks take any device they
+ * find, then need textures and render pipelines this compute-only device lacks, and icon services crashed with it
+ * (boot 58). PECTIN_POLARIS_SYSTEM=1 lists it there anyway, =0 hides it everywhere. */
+extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
+static int polaris_for_this_process(void) {
+    const char *e = getenv("PECTIN_POLARIS_SYSTEM");
+    if (e) return e[0] == '1';
+    char path[1024];
+    uint32_t n = sizeof path;
+    if (_NSGetExecutablePath(path, &n)) return 1;
+    static const char *const kApple[] = {"/System/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/bin/", "/sbin/"};
+    for (size_t i = 0; i < sizeof kApple / sizeof kApple[0]; ++i)
+        if (!strncmp(path, kApple[i], strlen(kApple[i]))) return 0;
+    return 1;
+}
+
 @interface PectinPolarisDevice : _MTLDevice {
     id _polarisService;
 }
@@ -2887,10 +2966,11 @@ POLARIS_FORWARDING("MTLCompiler")
     /* Not before [super init]: -[_MTLDevice dealloc] expects its ivars set up. */
     self = [super init];
     if (!self) return nil;
-    /* WindowServer composites with PectinMetal; it gets no device here, except the one PectinMetal's
-     * RX 580 compositing hook asks for by name (graphics/metal/polaris_rx.inc, RX_DEVICE_OPTS). */
+    /* WindowServer composites with the host's own Metal device; it gets no device here, except the one Pectin's
+     * RX 580 compositing hook asks for by name (pectin graphics/metal/polaris_rx.inc, RX_DEVICE_OPTS). */
     const BOOL compositor = opts == 0x5043525843ull; /* "PCRXC" */
-    if ((!strcmp(getprogname(), "WindowServer") && !compositor) || !polaris_open(port)) {
+    if ((!strcmp(getprogname(), "WindowServer") && !compositor) || (!compositor && !polaris_for_this_process()) ||
+        !polaris_open(port)) {
         [self release];
         return nil;
     }
@@ -2912,6 +2992,9 @@ POLARIS_FORWARDING("MTLCompiler")
 - (void)_purgeDevice { }
 - (NSString *)name { return [NSString stringWithUTF8String:gPol.model]; }
 - (NSString *)vendorName { return @"AMD"; }
+/* Metal asserts when this is nil (+[MTLLoader sliceIDForDevice:...], as RenderBox loads its binary archive); an empty
+ * architecture is enough there. */
+- (id)targetDeviceArchitecture { return [[NSClassFromString(@"MTLTargetDeviceArchitecture") new] autorelease]; }
 - (NSString *)familyName { return @"Polaris"; }
 - (NSString *)productName { return [self name]; }
 - (uint64_t)registryID { return gPol.registryID; }
@@ -2973,6 +3056,7 @@ POLARIS_FORWARDING("MTLCompiler")
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err {
     return new_compute_pipeline(self, fn, nil, 0, err);
 }
+#if WINDFALL_COMPOSITOR
 /* Pectin private: the RX 580 compositor's kernel for an mfws pipeline key and destination format
  * (graphics/polaris/mfws_polaris.h), as a compute pipeline state for 64-thread threadgroups. */
 - (id)newPectinCompositorPipelineWithKey:(uint64_t)key format:(int)dstFormat error:(NSError **)err {
@@ -3009,6 +3093,7 @@ POLARIS_FORWARDING("MTLCompiler")
     if (!ok && err) *err = library_error(air ? e : "no AIR pipeline");
     return ok;
 }
+#endif /* WINDFALL_COMPOSITOR */
 - (id)newComputePipelineStateWithFunction:(id)fn options:(MTLPipelineOption)opts reflection:(id *)refl
                                     error:(NSError **)err {
     (void)opts;
