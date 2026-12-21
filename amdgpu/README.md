@@ -45,7 +45,7 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB. DisplayPort is not 
 
 `desktop` needs no kernel display driver. It creates a virtual display through WindowServer's private `CGVirtualDisplay` interface (the same one Chromium's display tests use), captures that display with ScreenCaptureKit and copies each changed rectangle into the scanout surface. The CPU moves every pixel, so expect a usable desktop rather than smooth video. Run it from Terminal in the Pi's desktop session after `modeset`, and allow Screen & System Audio Recording for Terminal when macOS asks. The display goes away when the tool exits.
 
-`desktop --scanout` mirrors the Pi's own display instead: the card's DMA engine reads the Pi's scanout buffer straight out of Pi RAM (the kernel's accelerator names it) and shows the Pi's cursor as the card's hardware cursor. It needs `gfx-init` first, but no virtual display, no Screen Recording permission and no work from WindowServer. [desk-auto.sh](desk-auto.sh) waits for a display on an HDMI or DVI port, sets its preferred mode and mirrors. To keep it running without a Terminal window, install it as a login item (a LaunchAgent in `~/Library/LaunchAgents`, no admin rights needed):
+`desktop --scanout` mirrors the Pi's own display instead: the card's DMA engine reads the Pi's scanout buffer straight out of Pi RAM (the kernel's accelerator names it) and shows the Pi's cursor as the card's hardware cursor. It needs `gfx-init` first, but no virtual display, no Screen Recording permission and no work from WindowServer. [desk-auto.sh](desk-auto.sh) waits for displays on the HDMI and DVI ports, sets their modes (the first on CRTC 0, the others as clones on CRTCs 1, 2, ... at the same size) and mirrors to all of them; plugging, moving or pulling a cable restarts the mirror within about 5 seconds. To keep it running without a Terminal window, install it as a login item (a LaunchAgent in `~/Library/LaunchAgents`, no admin rights needed):
 
 ```
 sh desk-agent.sh install ~/pectin-amdgpu
@@ -55,7 +55,28 @@ sh desk-agent.sh uninstall
 
 The agent waits until `gfx-init` has run after each boot. Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo pectin-amdgpu`, so that command must not ask for a password.
 
-This is a stopgap. A native display would be an IOMobileFramebuffer service for the card in the kext, with mode setting in the kernel.
+### Mirroring the Pi's desktop
+
+Where each part lives: the mirror (`desktop --scanout`, `modeset --crtc`, `desk-auto.sh`, `desk-agent.sh`)
+is Windfall's; keeping the Pi's display alive while the mirror runs is in Pectin's display driver
+(`drivers/display/display_bcm2712.cpp`), because macOS stops drawing a display it is told is gone.
+
+What works on a Pi 5 with Pectin 7603996 or later (`pectin_dual_hdmi=1` too):
+
+| Pi's HDMI0 | Card ports | Result |
+|---|---|---|
+| Monitor or EDID emulator | One or more displays | Same desktop on all of them, at the Pi's resolution |
+| Pulled while running | One or more displays | Stays live; the Pi keeps its resolution while the mirror reads it |
+| Empty at boot | One or more displays | Live, but only 1024x768 (the firmware's headless screen) in the corner of the card's mode; plugging a monitor or emulator into HDMI0 later brings 1080p without a reboot |
+
+So for a card-only setup today, put an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
+All card displays show one picture at CRTC 0's size; a clone whose monitor prefers another size gets CRTC
+0's size when it is 1080p, 720p or 1024x768, and no mirror otherwise.
+
+Known gaps: a 1080p headless screen without the emulator (Pectin: its own framebuffer in RAM when the
+firmware gives none), the Pi following the card monitor's resolution, and separate desktops per monitor.
+The real fix is step 5 of the [roadmap](../README.md#roadmap-one-desktop-path): the card as a native
+display, an IOMobileFramebuffer service with mode setting in the kernel.
 
 ## Graphics engine
 

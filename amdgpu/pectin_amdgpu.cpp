@@ -842,9 +842,33 @@ void on_quit(int) { g_quit = 1; }
 // GRPH_FLIP_CONTROL H_RETRACE_EN 0, write the primary address, read it back to post).
 // GRPH_UPDATE bit 2 (GRPH_SURFACE_UPDATE_PENDING) stays set until the flip is taken.
 constexpr uint32_t kSurfacePending = 0x4;
+// Register offsets of the CRTCs that show CRTC 0's surface (modeset --crtc N clones); CRTC 0 first.
+std::vector<uint32_t> g_crtcs = {0};
+void find_clones(const Device &dev) {
+    g_crtcs = {0};
+    const uint32_t addr = dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS), hi = dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH);
+    for (uint8_t c = 1; c < 6; ++c) {
+        const uint32_t o = kCrtcOffset[c];
+        if (!(dev.rd(mmCRTC_CONTROL + o) & 1) || !(dev.rd(mmGRPH_ENABLE + o) & 1)) continue;
+        if (dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS + o) != addr || dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH + o) != hi)
+            continue;
+        if (dev.rd(mmGRPH_X_END + o) != dev.rd(mmGRPH_X_END) || dev.rd(mmGRPH_Y_END + o) != dev.rd(mmGRPH_Y_END) ||
+            dev.rd(mmGRPH_PITCH + o) != dev.rd(mmGRPH_PITCH)) {
+            printf("  CRTC%u shows the surface at another size: not mirrored to it\n", c);
+            continue;
+        }
+        g_crtcs.push_back(o);
+        printf("  CRTC%u shows the same surface: mirrored to it too\n", c);
+    }
+}
+void wr_crtcs(const Device &dev, uint32_t reg, uint32_t v) {
+    for (uint32_t o : g_crtcs) dev.wr(reg + o, v);
+}
 void flip_to(const Device &dev, uint64_t mc) {
-    dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH, uint32_t(mc >> 32));
-    dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS, uint32_t(mc));
+    for (uint32_t o : g_crtcs) {
+        dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH + o, uint32_t(mc >> 32));
+        dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS + o, uint32_t(mc));
+    }
     (void)dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
 }
 // Waits up to 50 ms for a flip to be taken; false if it never was.
@@ -1013,6 +1037,7 @@ struct RxsFollower {
 // a partial copy covers this frame's cells and the previous copy's.
 int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage) {
     if (!g.aperture) return 1;
+    find_clones(dev);
     const uint64_t rowBytes = uint64_t(g.pitch) * 4;
     // modeset puts the scanout 16 MiB into VRAM; anything else was left by a mirror that
     // was killed while it showed its second surface (freed when it exited)
@@ -1176,19 +1201,19 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                 if (!ok) return 1;
                 ++cursorImages;
             }
-            dev.wr(mmCUR_UPDATE, 0x10000); // CURSOR_UPDATE_LOCK: the changes below land together
+            wr_crtcs(dev, mmCUR_UPDATE, 0x10000); // CURSOR_UPDATE_LOCK: the changes below land together
             if (show) {
                 const uint32_t hx = cx < 0 ? uint32_t(-cx) : 0, hy = cy < 0 ? uint32_t(-cy) : 0;
-                dev.wr(mmCUR_SURFACE_ADDRESS_HIGH, uint32_t(curMc >> 32));
-                dev.wr(mmCUR_SURFACE_ADDRESS, uint32_t(curMc));
-                dev.wr(mmCUR_SIZE, (cw - 1) << 16 | (ch - 1));
-                dev.wr(mmCUR_HOT_SPOT, hx << 16 | hy);
-                dev.wr(mmCUR_POSITION, uint32_t(cx < 0 ? 0 : cx) << 16 | uint32_t(cy < 0 ? 0 : cy));
-                dev.wr(mmCUR_CONTROL, 1u | 2u << 8); // CURSOR_EN, 32-bit premultiplied alpha
+                wr_crtcs(dev, mmCUR_SURFACE_ADDRESS_HIGH, uint32_t(curMc >> 32));
+                wr_crtcs(dev, mmCUR_SURFACE_ADDRESS, uint32_t(curMc));
+                wr_crtcs(dev, mmCUR_SIZE, (cw - 1) << 16 | (ch - 1));
+                wr_crtcs(dev, mmCUR_HOT_SPOT, hx << 16 | hy);
+                wr_crtcs(dev, mmCUR_POSITION, uint32_t(cx < 0 ? 0 : cx) << 16 | uint32_t(cy < 0 ? 0 : cy));
+                wr_crtcs(dev, mmCUR_CONTROL, 1u | 2u << 8); // CURSOR_EN, 32-bit premultiplied alpha
             } else {
-                dev.wr(mmCUR_CONTROL, 0);
+                wr_crtcs(dev, mmCUR_CONTROL, 0);
             }
-            dev.wr(mmCUR_UPDATE, 0);
+            wr_crtcs(dev, mmCUR_UPDATE, 0);
             lastCur[0] = v[4];
             lastCur[1] = v[5];
             lastCur[2] = v[6];
@@ -1219,7 +1244,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             reportAt = t + 5;
         }
         if (g_quit || (seconds > 0 && t >= seconds)) {
-            dev.wr(mmCUR_CONTROL, 0);
+            wr_crtcs(dev, mmCUR_CONTROL, 0);
             rxs.close();
             if (rxsOn) { // WindowServer's picture onto modeset's surface: its buffers may go away
                 flip_taken(dev);
@@ -1832,7 +1857,7 @@ int modeset(const Device &d, atom::Context *ctx, Plan &p) {
     transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_DISABLE);
     d.mask(mmLB_DATA_FORMAT + o, 0x8, 0);
 
-    draw_pattern(d, p);
+    if (p.crtc == 0) draw_pattern(d, p); // a clone CRTC shares CRTC 0's surface: leave its picture
 
     // crtc commit: CRTC on, unblank, LUT, unlock.
     crtc_cmd(ctx, kEnableCRTC, p.crtc, ATOM_ENABLE);
@@ -2100,6 +2125,7 @@ void usage() {
             "       pectin-amdgpu --rom FILE info\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
+            "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
             "  --mode M        edid (default), 1080p, 720p or 1024x768\n"
             "  --hdmi          HDMI encoder mode instead of DVI (no audio either way)\n"
             "  --rom FILE      parse a VBIOS dump instead of the attached card (info only)\n"
@@ -2185,6 +2211,7 @@ int main(int argc, char **argv) {
     const char *fwDir = "firmware", *chip = nullptr, *check = "fill-buffer";
     bool directLoad = false;
     int connectorIndex = -1;
+    int crtcIndex = 0;
     bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false, fullFrames = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     int pcieGen = 0;
@@ -2199,6 +2226,7 @@ int main(int argc, char **argv) {
         const std::string a = argv[i];
         if (a == "--rom" && i + 1 < argc) romPath = argv[++i];
         else if (a == "--connector" && i + 1 < argc) connectorIndex = atoi(argv[++i]);
+        else if (a == "--crtc" && i + 1 < argc) crtcIndex = atoi(argv[++i]);
         else if (a == "--mode" && i + 1 < argc) modeName = argv[++i];
         else if (a == "--hdmi") hdmi = true;
         else if (a == "--fw" && i + 1 < argc) fwDir = argv[++i];
@@ -2499,6 +2527,8 @@ int main(int argc, char **argv) {
     if (connectorIndex >= int(cons.size())) die("no connector %d", connectorIndex);
     Plan p;
     p.con = cons[size_t(connectorIndex)];
+    if (crtcIndex < 0 || crtcIndex > 5) die("no CRTC %d (0-5)", crtcIndex);
+    p.crtc = uint8_t(crtcIndex);
     if (is_dp(p.con.id())) die("connector %d is DisplayPort; this tool only drives TMDS (DVI/HDMI) so far", connectorIndex);
     p.encoderMode = hdmi && is_hdmi(p.con.id()) ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
     const std::string m = modeName;
@@ -2512,6 +2542,19 @@ int main(int argc, char **argv) {
         else if (hasPreferred[size_t(connectorIndex)])
             printf("EDID prefers a mode above 165 MHz; using 1080p60 instead\n");
     } else usage();
+    if (cmd == "modeset" && p.crtc != 0 && !dev.offline && (dev.rd(mmCRTC_CONTROL) & 1)) {
+        // a clone shows CRTC 0's surface, so it needs CRTC 0's size
+        const uint32_t w = dev.rd(mmGRPH_X_END), h = dev.rd(mmGRPH_Y_END);
+        if (p.mode.hdisplay != w || p.mode.vdisplay != h) {
+            const Mode *same = nullptr;
+            for (const Mode *k : {&k1080p, &k720p, &k1024x768})
+                if (k->hdisplay == w && k->vdisplay == h) same = k;
+            if (same) {
+                printf("CRTC 0 shows %ux%u: using that size here too, so both show the same surface\n", w, h);
+                p.mode = *same;
+            } else printf("CRTC 0 shows %ux%u, which this CRTC cannot match: it will not get the mirror\n", w, h);
+        }
+    }
 
     int r = 0;
     if (cmd == "modeset") r = modeset(dev, ctx, p);

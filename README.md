@@ -45,6 +45,9 @@ the Altra passes its RX 460 round on Windfall:
 2. Card facts (chip, CUs, tiling, VRAM) read from the card and VBIOS instead of a Linux recording.
 3. Proven on the Altra (RX 460, then RX 580), then brought to the Pi for the RX 580.
 4. Measured against the Pi's compositor (drag bench moves/s, p95/p99, gaps over 50 ms).
+5. The card becomes a real macOS display on the Pi (its own IOMobileFramebuffer with the monitor's EDID
+   modes), so the Pi's HDMI and the mirror are no longer involved. Until then the card mirrors the Pi's
+   display (see [amdgpu/README.md](amdgpu/README.md#mirroring-the-pis-desktop)).
 
 **Backing out stays possible at every step:**
 

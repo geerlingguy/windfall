@@ -1,10 +1,10 @@
 #!/bin/sh
-# Mirror the Pi's main display to whichever card output gets a display plugged in.
+# Mirror the Pi's main display to every card output with a display plugged in.
 #   sh desk-auto.sh [--scanout-only] [path to pectin-amdgpu, default ~/pectin-amdgpu]
 # Without --scanout-only it falls back to screen capture, which needs Terminal in the GUI
 # session (Screen Recording). desk-agent.sh runs it as a login item with --scanout-only.
-# It polls hot-plug every few seconds; once a DVI/HDMI port reads HIGH (or answers EDID) it sets
-# that port's preferred mode and mirrors until the mirror exits, then goes back to waiting.
+# It polls hot-plug every few seconds; DVI/HDMI ports that read HIGH (or answer EDID) get their
+# preferred mode and the mirror; plugging or pulling a cable restarts it with the new set.
 set -u
 scanout_only=0
 if [ "${1:-}" = --scanout-only ]; then scanout_only=1; shift; fi
@@ -14,40 +14,68 @@ name=./$(basename "$tool")
 cd "$dir" || exit 1
 
 pick() {
-    # Prints the index of the first HDMI/DVI connector with a sink, or nothing.
+    # Prints the indexes of the HDMI/DVI connectors with a sink, space separated.
     sudo "$name" info 2>/dev/null | awk '
         /^Connector [0-9]+:/ { idx = $2; sub(":", "", idx); tmds = ($0 ~ /HDMI|DVI/); mon = ($0 ~ /monitor present/) }
-        /HPD pin HIGH/ { if (tmds) { print idx; exit } }
-        /HPD pin/ { if (tmds && mon) { print idx; exit } }'
+        /HPD pin/ { if (tmds && ($0 ~ /HPD pin HIGH/ || mon)) out = out (out ? " " : "") idx }
+        END { print out }'
+}
+
+# Sets each display's mode: the first on CRTC 0, the rest as clones on CRTCs 1, 2, ...
+# (the mirror shows the same picture on every CRTC at CRTC 0's size). Turns off ports unplugged since.
+modeset_all() {
+    crtc=0
+    for c in $2; do
+        case " $1 " in *" $c "*) ;; *) sudo "$name" off --connector "$c" --crtc "$crtc" >/dev/null 2>&1 ;; esac
+        crtc=$((crtc + 1))
+    done
+    crtc=0
+    for c in $1; do
+        echo "$(date '+%H:%M:%S') display on connector $c: CRTC $crtc, its preferred mode"
+        sudo "$name" modeset --connector "$c" --crtc "$crtc" --mode edid || return 1
+        crtc=$((crtc + 1))
+    done
 }
 
 last=""
-moded="" # connector whose mode is set; a retry after a quick failure keeps it
+moded="" # connectors whose modes are set; a retry after a quick failure keeps them
 while :; do
-    con=$(pick)
-    if [ -z "$con" ]; then
+    cons=$(pick)
+    if [ -z "$cons" ]; then
         [ "$last" = waiting ] || echo "$(date '+%H:%M:%S') waiting for a display on an HDMI/DVI port"
         last=waiting
         moded=""
         sleep 3
         continue
     fi
-    if [ "$con" != "$moded" ]; then
-        echo "$(date '+%H:%M:%S') display on connector $con: setting its preferred mode"
-        sudo "$name" modeset --connector "$con" --mode edid || { sleep 5; continue; }
-        moded=$con
+    if [ "$cons" != "$moded" ]; then
+        modeset_all "$cons" "$moded" || { sleep 5; continue; }
+        moded=$cons
     fi
     echo "$(date '+%H:%M:%S') mirroring the main display"
     started=$(date +%s)
     # --scanout costs WindowServer nothing; older kernels lack it, so fall back to screen capture.
     if [ $scanout_only = 1 ]; then
-        sudo "$name" desktop --fps 60 --scanout
+        sudo "$name" desktop --fps 60 --scanout &
     else
-        sudo "$name" desktop --fps 60 --scanout || sudo "$name" desktop --fps 60 --capture-main
+        { sudo "$name" desktop --fps 60 --scanout || sudo "$name" desktop --fps 60 --capture-main; } &
     fi
+    mirror=$!
+    # A cable moved, added or pulled: stop the mirror and set the modes again.
+    while kill -0 "$mirror" 2>/dev/null; do
+        sleep 5
+        now=$(pick)
+        if [ "$now" != "$moded" ]; then
+            echo "$(date '+%H:%M:%S') displays changed ($moded -> ${now:-none}): restarting the mirror"
+            pkill -TERM -P "$mirror" 2>/dev/null
+            kill -TERM "$mirror" 2>/dev/null
+            break
+        fi
+    done
+    wait "$mirror"
     status=$?
     echo "$(date '+%H:%M:%S') mirror stopped (status $status)"
     last=""
     # A mirror that fails at once usually means gfx-init has not run since boot: wait longer.
-    if [ $(( $(date +%s) - started )) -lt 5 ]; then sleep 20; else moded=""; sleep 3; fi
+    if [ $(( $(date +%s) - started )) -lt 5 ]; then sleep 20; else sleep 3; fi
 done
