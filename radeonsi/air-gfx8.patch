@@ -1,0 +1,19 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1309,6 +1309,16 @@
+    (void)data;
+    if (instr->type == nir_instr_type_tex) {
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
++      /* GFX8 returns 16-bit texels unpacked, a dword each, and Mesa 26.3's ACO reads them packed (main fixed it in
++       * MR 45522): sample at 32 bits and convert. Half-float blur textures came out red-only without this (REN-2). */
++      if (tex->def.bit_size == 16) {
++         nir_alu_type half = tex->dest_type;
++         tex->dest_type = nir_alu_type_get_base_type(half) | 32;
++         tex->def.bit_size = 32;
++         b->cursor = nir_after_instr(instr);
++         nir_def *narrow = nir_type_convert(b, &tex->def, tex->dest_type, half, nir_rounding_mode_undef);
++         nir_def_rewrite_uses_after(&tex->def, narrow);
++      }
+       if (nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) >= 0 ||
+           nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+          return false;
