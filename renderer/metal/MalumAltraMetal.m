@@ -4667,22 +4667,29 @@ static int malum_has_prefix(const char *s, const char *p) {
     while (s && *p && *s == *p) ++s, ++p;
     return !*p;
 }
-/* A 10-bit 4:2:0 IOSurface as RGB10A2 (malloc'd), or NULL. */
+/* A two-plane video IOSurface as RGB10A2 (10-bit) or BGRA8 (8-bit), malloc'd; NULL for others. */
 static uint32_t *malum_gpu_ycbcr(RavynV3DMTLTexture *t) {
     void *io = t->_iosurface;
+    const NSUInteger mtl = t->_pixelFormat;
+    if (mtl != 505 && mtl != 500 && mtl != 502 && mtl != 503) return NULL;
     if (!io || IOSurfaceGetPlaneCount(io) != 2) return NULL;
     uint32_t pf = IOSurfaceGetPixelFormat(io);
     id mx = (id)IOSurfaceCopyValue(io, (void *)[NSString stringWithUTF8String:"IOSurfaceYCbCrMatrix"]);
     const char *ms = (mx && [mx respondsToSelector:@selector(UTF8String)]) ? [(NSString *)mx UTF8String] : NULL;
     float kr = .2126f, kb = .0722f;
+    if (mtl != 505 && !ms) { kr = .299f; kb = .114f; } /* Apple's default for 8-bit surfaces */
     if (malum_has_prefix(ms, "ITU_R_601")) { kr = .299f; kb = .114f; }
     if (malum_has_prefix(ms, "ITU_R_2020")) { kr = .2627f; kb = .0593f; }
     char b[160];
-    snprintf(b, sizeof b, "10-bit 4:2:0 %lux%lu surface format %08x matrix %s", (unsigned long)t->_width,
-             (unsigned long)t->_height, pf, ms ? ms : "(none)");
+    snprintf(b, sizeof b, "video texture format %lu %lux%lu surface format %08x matrix %s",
+             (unsigned long)mtl, (unsigned long)t->_width, (unsigned long)t->_height, pf, ms ? ms : "(none)");
     ravyn_public_log(b);
     uint32_t *out = (uint32_t *)malloc(t->_width * t->_height * 4);
-    if (out) /* 'xf20' is full range, 'x420' video range */
+    if (out && mtl != 505) /* '420f', '422f' and '444f' are full range */
+        malum_ycbcr8_to_bgra8(out, t->_width, t->_height, IOSurfaceGetBaseAddressOfPlane(io, 0),
+                              IOSurfaceGetBytesPerRowOfPlane(io, 0), IOSurfaceGetBaseAddressOfPlane(io, 1),
+                              IOSurfaceGetBytesPerRowOfPlane(io, 1), mtl != 503, mtl == 500, (pf & 0xff) == 'f', kr, kb);
+    else if (out) /* 'xf20' is full range, 'x420' video range */
         malum_ycbcr10_to_rgb10a2(out, t->_width, t->_height, IOSurfaceGetBaseAddressOfPlane(io, 0),
                                  IOSurfaceGetBytesPerRowOfPlane(io, 0), IOSurfaceGetBaseAddressOfPlane(io, 1),
                                  IOSurfaceGetBytesPerRowOfPlane(io, 1), pf == 0x78663230u, kr, kb);
@@ -4743,9 +4750,9 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
     m.sw = t->_swizzle;
     m.len = (uint32_t)t->_bytesLen;
 #if TARGET_ALTRA
-    uint32_t *rgb = t->_pixelFormat == 505 ? malum_gpu_ycbcr(t) : NULL;
+    uint32_t *rgb = malum_gpu_ycbcr(t);
     if (rgb) {
-        m.fmt = 90;
+        m.fmt = t->_pixelFormat == 505 ? 90 : 80;
         m.pitch = m.w * 4;
         m.len = m.pitch * m.h;
     }

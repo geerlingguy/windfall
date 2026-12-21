@@ -28,6 +28,8 @@ jobs:
         run: shellcheck -S error $(git ls-files '*.sh' | grep -v pi-round.sh)
       - name: Kernel module (every host configuration)
         run: ci/kernel/build.sh
+      - name: Video pixel conversion
+        run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - uses: actions/cache@v4
         with:
           path: build/linux-pm-v6.18
