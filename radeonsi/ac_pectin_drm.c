@@ -592,6 +592,8 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    d->client_offset = info[4];
    d->aperture_size = info[1];
    d->caps = n >= 9 ? (uint32_t)info[8] : CAP_HOST_WINDOW | CAP_COHERENT; /* before ABI 1: the Altra's kext */
+   LOG("kernel: INFO gave %u values, ABI %llu, capabilities 0x%x\n", n, (unsigned long long)(n >= 9 ? info[7] : 0),
+       d->caps);
    /* write-combined: still Device memory, but writes gather (1.3 GB/s memcpy against 0.1 uncached) */
    uint32_t map_opt = getenv("AC_PECTIN_MAP") ? strtoul(getenv("AC_PECTIN_MAP"), NULL, 0) : 0x400;
    uint64_t addr = 0, size = 0;
@@ -1078,8 +1080,11 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
 {
    uint64_t offset;
    const bool gtt = gtt_free_list && req->preferred_heap == AMDGPU_GEM_DOMAIN_GTT;
-   /* GPU-only buffers go above the CPU's window when there is room there */
-   const bool high = high_free_list && !gtt && (req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS);
+   /* Above the CPU's window when there is room: GPU-only buffers, and large ones the CPU needn't reach (radeonsi
+    * reads and fills VRAM buffers through staging copies; Linux would move them on a CPU map, which we can't) */
+   const bool high = high_free_list && !gtt &&
+                     ((req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) ||
+                      (!(req->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) && req->alloc_size >= (4u << 20)));
    if (!(gtt && vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset)) &&
        !(high && vram_alloc(dev, HEAP_HIGH, req->alloc_size, req->phys_alignment, &offset)) &&
        !vram_alloc(dev, HEAP_VRAM, req->alloc_size, req->phys_alignment, &offset)) {
@@ -1163,6 +1168,8 @@ int ac_drm_bo_free(ac_drm_device *dev, ac_drm_bo bo)
 int ac_drm_bo_cpu_map(ac_drm_device *dev, ac_drm_bo bo, void **cpu)
 {
    *cpu = cpu_of(dev, ((struct amdgpu_bo *)bo.abo)->offset);
+   if (!*cpu)
+      LOG("a CPU map of GPU-only VRAM (%llu bytes) refused\n", (unsigned long long)((struct amdgpu_bo *)bo.abo)->size);
    return *cpu ? 0 : -EINVAL;
 }
 int ac_drm_bo_cpu_unmap(ac_drm_device *dev, ac_drm_bo bo)

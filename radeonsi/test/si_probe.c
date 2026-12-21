@@ -325,6 +325,9 @@ int main(int argc, char **argv)
       struct pipe_resource *b = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, n);
       struct pipe_box all = {.width = n, .height = 1, .depth = 1};
       struct pipe_fence_handle *fence = NULL;
+      check("64 MiB VRAM buffers", a && b);
+      if (!a || !b)
+         return 1;
       ctx->resource_copy_region(ctx, b, 0, 0, 0, 0, a, 0, &all); /* warm up: shaders compiled */
       ctx->flush(ctx, &fence, 0);
       screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
@@ -343,14 +346,17 @@ int main(int argc, char **argv)
       pipe_resource_reference(&b, NULL);
    }
 
-   /* Readback: the GPU fills a VRAM buffer and copies it to a staging buffer (GTT: host RAM when the kext has a
-    * window), and the CPU reads that. */
+   /* Readback: the GPU fills a VRAM buffer and copies it to a staging buffer (GTT: host RAM when the kernel has
+    * some for the GPU), and the CPU reads that. 16 MiB: the Pi 5's GTT is one 32 MiB region. */
    {
-      const unsigned n = 64u << 20;
+      const unsigned n = 16u << 20;
       struct pipe_resource *a = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, n);
       struct pipe_resource *b = pipe_buffer_create(screen, 0, PIPE_USAGE_STAGING, n);
       struct pipe_box all = {.width = n, .height = 1, .depth = 1};
       const uint32_t pattern = 0x5eedf00d;
+      check("fill and staging buffers", a && b);
+      if (!a || !b)
+         return 1;
       ctx->clear_buffer(ctx, a, 0, n, &pattern, 4);
       ctx->resource_copy_region(ctx, b, 0, 0, 0, 0, a, 0, &all);
       struct pipe_transfer *t = NULL;
@@ -371,8 +377,8 @@ int main(int argc, char **argv)
       }
       const double w = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9;
       const double r = m ? (t2.tv_sec - t1.tv_sec) + (t2.tv_nsec - t1.tv_nsec) * 1e-9 : 0;
-      printf("readback: GPU fill and copy to staging waited %.1f ms; CPU read 64 MiB in %.1f ms (%.0f MB/s); "
-             "%u of %u words wrong\n", w * 1e3, r * 1e3, r ? n / r / 1e6 : 0.0, bad, n / 4);
+      printf("readback: GPU fill and copy to staging waited %.1f ms; CPU read %u MiB in %.1f ms (%.0f MB/s); "
+             "%u of %u words wrong\n", w * 1e3, n >> 20, r * 1e3, r ? n / r / 1e6 : 0.0, bad, n / 4);
       check("readback", m && !bad && sum);
       pipe_resource_reference(&a, NULL);
       pipe_resource_reference(&b, NULL);
