@@ -38,3 +38,16 @@ For the Ampere session. macos-on-ampere `b8e63fc` is the baseline; Windfall's fi
    57-58 fps, `client-run fill.paco`. Check that gfx-init prints the mclk pin line (it must on the Altra).
 
 Report anything that breaks back to the Windfall repo as an issue or PR rather than patching a copy.
+
+## Swapping in the RX 580 (8 GB, Polaris 10/20) on the Astra
+
+Do the RX 460 on Windfall first, so a later failure is the card's, not the merge's. Then:
+
+- **radeonsi recording**: `ac_pectin_drm.c` replays amdgpu's answers from `gpu.rec` (`astra-polaris record`,
+  `test/si_probe.c`); they describe the RX 460 (chip, CUs, tiling registers). Record again under Linux with the 580.
+  Better: one recording per PCI ID, and refuse to start when none matches.
+- **VRAM window**: the renderer takes a 1 GB heap (`AC_PECTIN_HEAP_MB`) in the CPU-visible client area. With a
+  256 MiB BAR it doesn't fit: check resizable BAR on the Astra, or lower the heap.
+- **mclk pin** (`WF_CAP_MCLK_HIGH`): costs ~25 W idle on the 580; on the Pi's x1 dock the pinned 580 dropped off the
+  bus. Watch it; `gfx-init --no-mclk-high` opts out.
+- **Firmware and power**: `polaris10_*` firmware (the 460 uses `polaris11_*`); the 580's 8-pin PCIe power.
