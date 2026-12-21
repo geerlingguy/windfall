@@ -53,7 +53,11 @@ static const struct pectin_pm_host *g_host;
 void pm_udelay(unsigned us) { usleep(us); }
 
 static uint32_t rd(uint32_t r) { return g_host->rd(g_host->cookie, r); }
-static void wr(uint32_t r, uint32_t v) { g_host->wr(g_host->cookie, r, v); }
+static int g_trace; /* PECTIN_PM_TRACE=1: print every register write, to compare with what amdgpu sends */
+static void wr(uint32_t r, uint32_t v) {
+    if (g_trace) printf("pm: w %05x %08x\n", r, v);
+    g_host->wr(g_host->cookie, r, v);
+}
 
 static uint32_t cgs_rd(struct cgs_device *d, unsigned off) { (void)d; return rd(off); }
 static void cgs_wr(struct cgs_device *d, unsigned off, uint32_t v) { (void)d; wr(off, v); }
@@ -186,6 +190,7 @@ static bool voltages_sane(struct pp_hwmgr *hwmgr) {
 int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     (void)verbose;
     g_host = host;
+    g_trace = getenv("PECTIN_PM_TRACE") != NULL;
     g_cgs.base.ops = &pectin_cgs_ops;
     g_cgs.host = host;
     g_pdev.device = host->device;
