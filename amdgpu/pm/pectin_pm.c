@@ -15,7 +15,9 @@
  *   PowerPlay/EVV tables instead.
  * - PCIe DPM is off (no PP_PCIE_DPM_MASK): the SMC must not retrain the link
  *   to the Pi's root complex on its own.
- * - No display is reported (num_display 0), no interrupts are registered.
+ * - One 60 Hz display is always reported, so the SMC switches memory clocks in
+ *   vertical blank (with none, the card's HDMI picture tore at each switch).
+ *   No interrupts are registered.
  * - The PCIe width mask stops at the width the link trained at (x1 on the
  *   Pi 5, x8 for the RX 460, x16 for the RX 580 on the Altra), as amdgpu's
  *   platform cap does; the SMC's link levels must not ask for another width.
@@ -168,6 +170,39 @@ static uint32_t reference_clock(void) {
 
 void pectin_pm_dump(struct pp_hwmgr *hwmgr);
 
+/* What amdgpu reports for one 60 Hz display. 500 us of blank is less than any mode we set has (1080p60: 667), and
+ * more than the 450 us under which smu7 stops switching memory clocks. */
+static void report_display(void) {
+    g_display.num_display = 1;
+    g_display.vrefresh = 60;
+    g_display.min_vblank_time = 500;
+    g_display.crtc_index = 0;
+}
+
+/* With DPM already running (set up before the last Pi reboot, maybe without a display), tell the SMC directly what
+ * smu7's display_config_changed and set_power_state would: switch memory clocks in vertical blank, then HasDisplay. */
+static void tell_smc_display(struct pp_hwmgr *hwmgr, uint32_t soft_regs) {
+    const uint32_t frame_us = 1000000 / g_display.vrefresh;
+    const uint32_t pre_vbi_us = frame_us - 200 - g_display.min_vblank_time;
+    uint32_t gap = cgs_read_ind_register(hwmgr->device, CGS_IND_REG__SMC, ixCG_DISPLAY_GAP_CNTL);
+    gap = PHM_SET_FIELD(gap, CG_DISPLAY_GAP_CNTL, DISP_GAP, DISPLAY_GAP_VBLANK_OR_WM);
+    cgs_write_ind_register(hwmgr->device, CGS_IND_REG__SMC, ixCG_DISPLAY_GAP_CNTL, gap);
+    cgs_write_ind_register(hwmgr->device, CGS_IND_REG__SMC, ixCG_DISPLAY_GAP_CNTL2,
+                           pre_vbi_us * (amdgpu_asic_get_xclk(&g_adev) / 100));
+    cgs_write_ind_register(hwmgr->device, CGS_IND_REG__SMC,
+                           soft_regs + smum_get_offsetof(hwmgr, SMU_SoftRegisters, PreVBlankGap), 0x64);
+    cgs_write_ind_register(hwmgr->device, CGS_IND_REG__SMC,
+                           soft_regs + smum_get_offsetof(hwmgr, SMU_SoftRegisters, VBlankTimeout), frame_us - pre_vbi_us);
+    if (hwmgr->feature_mask & PP_VBI_TIME_SUPPORT_MASK) {
+        const uint32_t x2 = frame_us * 2 / 100;
+        smum_send_msg_to_smc_with_parameter(hwmgr, (PPSMC_Msg)PPSMC_MSG_SetVBITimeout, x2 < 280 ? 280 : x2, NULL);
+    }
+    if (smum_send_msg_to_smc(hwmgr, (PPSMC_Msg)PPSMC_HasDisplay, NULL))
+        printf("pm: the SMC refused HasDisplay\n");
+    else
+        printf("pm: told the running SMC about the display (memory clock switches in vertical blank)\n");
+}
+
 /* Every engine and memory level must ask for a voltage in the range Polaris
  * parts run at. EVV and leakage lookups go through VBIOS tables and fuses; a
  * misread there would otherwise reach the voltage regulator. */
@@ -262,8 +297,10 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     smu7_read_smc_sram_dword(hwmgr, SMU7_FIRMWARE_HEADER_LOCATION + offsetof(SMU74_Firmware_Header, Version),
                              &hwmgr->smu_version, 0x40000);
     printf("pm: SMC firmware version 0x%x, soft registers at 0x%x\n", hwmgr->smu_version, smu->soft_regs_start);
+    report_display();
     if (smum_is_dpm_running(hwmgr)) {
         printf("pm: DPM is already running (enabled since the last reboot); not setting it up again\n");
+        tell_smc_display(hwmgr, smu->soft_regs_start);
         return 0;
     }
     /* hwmgr_hw_init, step by step, with a check of the voltages before the

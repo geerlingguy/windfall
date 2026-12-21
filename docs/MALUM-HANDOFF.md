@@ -51,3 +51,20 @@ Do the RX 460 on Windfall first, so a later failure is the card's, not the merge
 - **mclk pin** (`WF_CAP_MCLK_HIGH`): costs ~25 W idle on the 580; on the Pi's x1 dock the pinned 580 dropped off the
   bus. Watch it; `gfx-init --no-mclk-high` opts out.
 - **Firmware and power**: `polaris10_*` firmware (the 460 uses `polaris11_*`); the 580's 8-pin PCIe power.
+
+## The desktop renderer now lives in Windfall (Dec 21)
+
+Jeff chose one copy of Malum's renderer for both hosts. `renderer/metal/` is macos-on-ampere `4524230`'s
+`malum/malum-metal/` (plug-in `MalumAltraMetal.m`, `rwa/malum_gpud.c`, `rwa/malum_appd.c`), copied unmodified, plus
+`renderer/altra-gpu/` (build.sh, plists, tests). Provenance: `renderer/PROVENANCE.md`.
+
+- From now on, change the renderer and plug-in in Windfall (PR against Windfall master), not in
+  `malum/malum-metal/`. Port anything newer than `4524230` over once.
+- `renderer/build.sh [mac|zig] [--no-llvm]` builds `malum_gpud` and `rec_replay` on Windfall's own Mesa (26.3.2,
+  radeonsi + ACO, no llvmpipe) with DarwinTV's AIR front end plus `radeonsi/air.patch`. Two compat edits for 26.3.2
+  live in `radeonsi/build.sh` (`nir_parameter_out` -> `is_return`; no software winsys). The Astra's llvmpipe build
+  (`renderer/altra-gpu/build.sh`, Mesa `a2ca0acb`) still works from the copy until the Astra moves over.
+- Mesa fixes Windfall carries are listed in the README ("Changes to Mesa we carry"). The barrier fix (exit freeze
+  with an empty shader cache) likely applies to the Astra's Mesa too.
+- `si_probe.c` now needs Mesa 25.2+ (`pipe_framebuffer_state` embeds `pipe_surface`); `a2ca0acb` should be newer.
+- Pi status: `malum_gpud` starts on the RX 460 under Pectin (radeonsi, 16 MiB GTT); replay of a recording is next.

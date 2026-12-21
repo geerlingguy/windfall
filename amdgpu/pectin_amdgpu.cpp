@@ -188,6 +188,9 @@ enum : uint32_t {
     mmALPHA_CONTROL = 0x1abc,
     mmLB_DATA_FORMAT = 0x1ac0,
     mmLB_MEMORY_CTRL = 0x1ac1,
+    // Display urgency (dce_11_2_d.h, per CRTC): two watermark sets, A and B, picked by the mask register
+    mmDPG_WATERMARK_MASK_CONTROL = 0x1b32,
+    mmDPG_PIPE_URGENCY_CONTROL = 0x1b33,
     mmLB_DESKTOP_HEIGHT = 0x1ac3,
     mmVIEWPORT_START = 0x1b5c,
     mmVIEWPORT_SIZE = 0x1b5d,
@@ -1755,6 +1758,25 @@ void line_buffer(const Device &d, const Plan &p) { // dce_v11_0_line_buffer_adju
     printf("  warning: DMIF buffer allocation did not complete\n");
 }
 
+// Urgency watermarks, as amdgpu's DCE 11 code sets them: when less than "low" ns of pixels are left in the display
+// buffer, its memory requests go first. Nothing set them, and the card's HDMI picture tore under heavy drawing at
+// 300 MHz memory (REN-2). Linux's estimate is MC latency 2 us + pipe latency + two 4 KiB chunks and a cursor line at
+// the slowest memory clock; 8 GB/s stands in for that (an RX 460 at 300 MHz has ~13), erring early.
+void watermarks(const Device &d, const Plan &p) {
+    const uint32_t o = kCrtcOffset[p.crtc];
+    const uint32_t lineNs = std::min<uint32_t>(uint64_t(p.mode.htotal) * 1000000 / p.mode.clock, 65535);
+    const uint32_t bwMBs = 8000;
+    const uint32_t lowNs = std::min<uint32_t>(2000 + 40000000 / p.mode.clock + 2 * 4096 * 1000 / bwMBs +
+                                                  512 * 1000 / bwMBs, 65535);
+    const uint32_t mask = d.rd(mmDPG_WATERMARK_MASK_CONTROL + o);
+    for (uint32_t set = 1; set <= 2; ++set) {
+        d.wr(mmDPG_WATERMARK_MASK_CONTROL + o, (mask & ~0x700u) | set << 8);
+        d.wr(mmDPG_PIPE_URGENCY_CONTROL + o, lineNs << 16 | lowNs);
+    }
+    d.wr(mmDPG_WATERMARK_MASK_CONTROL + o, mask);
+    printf("  display urgency: %u ns before the buffer runs dry (line %u ns)\n", lowNs, lineNs);
+}
+
 void flush_hdp(const Device &d) {
     d.wr(mmHDP_MEM_COHERENCY_FLUSH_CNTL, 1);
     (void)d.rd(mmHDP_MEM_COHERENCY_FLUSH_CNTL);
@@ -1863,6 +1885,7 @@ int modeset(const Device &d, atom::Context *ctx, Plan &p) {
     run(ctx, kSetCRTC_UsingDTDTiming, t);
     set_base(d, p);
     line_buffer(d, p);
+    watermarks(d, p);
     Args os; // SET_CRTC_OVERSCAN_PARAMETERS: all borders zero
     os.u8(8, p.crtc);
     run(ctx, kSetCRTC_OverScan, os);

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>local.malum-gpud</string>
+<key>ProgramArguments</key><array><string>/usr/local/malum-gpu/malum_gpud</string>
+<string>/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib</string>
+<string>/usr/local/malum-gpu/pipelines.bin</string>
+<string>/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib</string>
+<string>/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSImage.framework/Versions/A/Resources/default.metallib</string></array>
+<key>EnvironmentVariables</key><dict><key>RWA_SOFTWARE</key><string>1</string><key>MESA_SHADER_CACHE_DIR</key><string>/usr/local/malum-gpu/cache</string></dict>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>ProcessType</key><string>Interactive</string>
+<key>StandardOutPath</key><string>/var/log/malum_gpud.log</string><key>StandardErrorPath</key><string>/var/log/malum_gpud.log</string>
+</dict></plist>
