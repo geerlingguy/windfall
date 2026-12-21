@@ -279,6 +279,16 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
         else
             printf("pm: package power limit %u W\n", host->power_limit_w);
     }
+    /* smu7 clamps a state's levels to the DC limits only on DC power, so the caps go there: the SMC
+     * never gets the levels above them, not even for the moment of the switch. */
+    if (host->sclk_max_mhz || host->mclk_max_mhz) {
+        struct phm_clock_and_voltage_limits *dc = &hwmgr->dyn_state.max_clock_voltage_on_dc;
+        *dc = hwmgr->dyn_state.max_clock_voltage_on_ac;
+        if (host->sclk_max_mhz && host->sclk_max_mhz * 100 < dc->sclk) dc->sclk = host->sclk_max_mhz * 100;
+        if (host->mclk_max_mhz && host->mclk_max_mhz * 100 < dc->mclk) dc->mclk = host->mclk_max_mhz * 100;
+        g_adev.pm.ac_power = false;
+        printf("pm: clocks capped before the switch: engine %u MHz, memory %u MHz\n", dc->sclk / 100, dc->mclk / 100);
+    }
     printf("pm: switching to the performance state\n");
     r = hwmgr_handle_task(hwmgr, AMD_PP_TASK_COMPLETE_INIT, NULL);
     if (r) { printf("pm: switching to the performance state failed (%d)\n", r); return r; }
