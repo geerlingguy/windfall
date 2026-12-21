@@ -252,6 +252,19 @@ static uint64_t last_submitted, last_done;
 static uint64_t *user_fences[16]; /* the winsys's user fence slots: written when a wait sees the GPU finish */
 static unsigned nuser_fences;
 
+/* Host memory on a host whose PCIe doesn't snoop (Pi 5): XNU maps HOSTALLOC cacheable even when asked to
+ * write-combine (metal/device.m found the same), so the CPU's lines must reach RAM before the GPU reads them and be
+ * dropped before the CPU reads what the GPU wrote. The whole GTT block each time: simple, a few ms per 32 MiB. */
+static void host_sync(const struct ac_drm_device *d)
+{
+   if (!d->host || (d->caps & CAP_COHERENT))
+      return;
+   const uintptr_t end = (uintptr_t)d->host + d->gtt_size;
+   for (uintptr_t a = (uintptr_t)d->host & ~63ull; a < end; a += 64)
+      __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+   __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static unsigned hangs; /* waits that gave up on a GPU that never got there */
 unsigned ac_pectin_hangs(void) { return hangs; }
 
@@ -274,6 +287,7 @@ static bool wait_seq(struct ac_drm_device *d, uint64_t seq, int64_t timeout_ns)
    if (timeout_ns == INT64_MAX)
       in[1] = 60ull * 1000 * 1000; /* the kernel takes microseconds: a minute, then report a hang */
    int r = IOConnectCallScalarMethod(d->conn, SEL_WAIT, in, 2, &out, &n);
+   host_sync(d); /* what the GPU wrote to host memory, not the CPU's old lines */
    pthread_mutex_lock(&d->lock);
    note_done(out);
    pthread_mutex_unlock(&d->lock);
@@ -873,6 +887,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list,
    __asm__ volatile("dsb sy" ::: "memory");
    (void)*(volatile uint32_t *)dev->aperture;
    __asm__ volatile("dsb sy" ::: "memory");
+   host_sync(dev); /* IBs, descriptors and uploads the CPU wrote to host memory */
    /* The one ring runs everything in order, so input dependencies are already met. */
    for (int i = 0; i < nchunks; i++) {
       if (chunks[i].chunk_id != AMDGPU_CHUNK_ID_IB)
@@ -1200,8 +1215,11 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
             heap_free(dev, pending->offset, pending->size);
             pending->offset = offset;
          } else {
-            LOG("no room to move a 32-bit buffer of %llu bytes: its address will be wrong\n",
+            LOG("no room for a 32-bit buffer of %llu bytes in GTT (AC_PECTIN_GTT_MB)\n",
                 (unsigned long long)pending->size);
+            pending = NULL;
+            free(va);
+            return -ENOMEM;
          }
       }
       *va = (struct amdgpu_va){pending->offset, size, false};
