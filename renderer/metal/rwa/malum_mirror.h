@@ -18,6 +18,7 @@ static struct {
     unsigned w, h;
     uint64_t seq;
     double retry_at;
+    uint64_t shown[2]; /* fences of the last two frames published before the GPU finished them */
 } mir;
 
 /* the mirror's heartbeat is fresh */
@@ -88,8 +89,22 @@ static int mirror_setup(const struct tex *e) {
     return 1;
 }
 
-/* Publish this screen, of which x, y, w, h changed since its last present. 1 when the mirror shows it; 0 leaves it to the copy through the CPU. */
-static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, unsigned y, unsigned w, unsigned h) {
+/* Whether the next screen can be published before the GPU has finished it. MALUM_GPU_WAIT=1, to compare: never. */
+static int mirror_ahead(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("MALUM_GPU_WAIT") || getenv("MALUM_GPU_SYNC") || getenv("MALUM_GPU_DUMP");
+    return !off && mir.state > 0 && mirror_alive();
+}
+
+/* At most two frames wait for the GPU: more would only add delay */
+static void mirror_pace(void) {
+    if (mir.shown[0]) ac_pectin_wait(mir.shown[0]);
+}
+
+/* Publish this screen, of which x, y, w, h changed since its last present. With `fence`, without waiting for the GPU:
+ * it gets the fence the frame is ready at, which the mirror checks before it shows the frame. 1 when the mirror shows it; 0 leaves it to the copy through the CPU. */
+static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, unsigned y, unsigned w, unsigned h,
+                          uint64_t *fence) {
     static int want = -1;
     static unsigned missed; /* the last screen went through the CPU: the next one's change is unknown */
     char why[300] = "";
@@ -134,16 +149,21 @@ static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, uns
     }
     unsigned o[3] = {0, 0, 0}, sz[3] = {e->w, e->h, 1};
     if (rwa_texture_copy(e->t, 0, 0, o, sz, mir.buf[slot], 0, 0, o, why, sizeof why) ||
-        rwa_finish(dev, why, sizeof why)) {
+        (!fence && rwa_finish(dev, why, sizeof why))) {
         printf("mirror: %s\n", why);
         __atomic_store_n(&f->owner[slot], 0ull, __ATOMIC_SEQ_CST);
         missed = 1;
         return 0;
     }
+    if (fence) {
+        rwa_submit(dev);
+        *fence = ac_pectin_submitted();
+        mir.shown[0] = mir.shown[1], mir.shown[1] = *fence;
+    }
     RvRxsFrame *r = &f->ring[seq % RV_RXS_RING];
     __atomic_store_n(&r->seq, 0ull, __ATOMIC_SEQ_CST);
     r->index = slot;
-    r->fence = 0; /* finished above */
+    r->fence = fence ? (uint32_t)*fence : 0; /* 0: finished above */
     r->pi = 0;
     f->surface[seq % RV_RXS_RING] = surface; /* shown once WindowServer swaps this surface */
     r->handle = 0;

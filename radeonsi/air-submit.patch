@@ -1,0 +1,26 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -6353,6 +6353,12 @@
+    device->pipe->flush(device->pipe, NULL, PIPE_FLUSH_ASYNC);
+ }
+ 
++void
++rwa_submit(struct rwa_device *device)
++{
++   device->pipe->flush(device->pipe, NULL, 0);
++}
++
+ /*
+  * ---------------------------------------------------------------------------------------
+  * Drawing.
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -693,6 +693,8 @@
+ int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
+ /* Hand what was recorded so far to the GPU, without waiting: it starts while the rest of the frame comes in */
+ void rwa_flush(struct rwa_device *device);
++/* The same, back once the driver has submitted it: its fence is the last one */
++void rwa_submit(struct rwa_device *device);
+ /* whether rwa_render_draw and rwa_dispatch_buffers wait (default true; a driver that calls rwa_finish once a command buffer sets false) */
+ void rwa_draw_wait(int wait);
+ /* With RWA_PROBE's bit 0 set: the samples the last of the first 256 draws passed (all ones:

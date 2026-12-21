@@ -254,14 +254,19 @@ static unsigned nuser_fences;
 
 /* Host memory on a host whose PCIe doesn't snoop (Pi 5): XNU maps HOSTALLOC cacheable even when asked to
  * write-combine (metal/device.m found the same), so the CPU's lines must reach RAM before the GPU reads them and be
- * dropped before the CPU reads what the GPU wrote. The whole GTT block each time: simple, a few ms per 32 MiB. */
+ * dropped before the CPU reads what the GPU wrote. */
+static void host_sync_range(const struct ac_drm_device *d, uint64_t offset, uint64_t size)
+{
+   const uintptr_t end = (uintptr_t)d->host + offset + size;
+   for (uintptr_t a = ((uintptr_t)d->host + offset) & ~63ull; a < end; a += 64)
+      __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+}
+/* the whole GTT block: after a wait, which can't tell what the GPU wrote */
 static void host_sync(const struct ac_drm_device *d)
 {
    if (!d->host || (d->caps & CAP_COHERENT))
       return;
-   const uintptr_t end = (uintptr_t)d->host + d->gtt_size;
-   for (uintptr_t a = (uintptr_t)d->host & ~63ull; a < end; a += 64)
-      __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+   host_sync_range(d, 0, d->gtt_size);
    __asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -852,6 +857,62 @@ void ac_drm_cs_chunk_fence_info_to_data(uint32_t bo_handle, uint64_t offset, str
    data->fence_data.offset = offset * sizeof(uint64_t);
 }
 
+/* What the CPU wrote to host memory for this submission: the IBs and the buffers on its list, which is complete because
+ * has_vm_always_valid is off here. The whole block at every submission took a fifth of the submit thread's time. */
+static void host_sync_submit(ac_drm_device *dev, int nchunks, const struct drm_amdgpu_cs_chunk *chunks)
+{
+   if (!dev->host || (dev->caps & CAP_COHERENT))
+      return;
+   static int whole = -1; /* AC_PECTIN_SYNC_ALL=1, to compare: the whole block each time */
+   if (whole < 0)
+      whole = getenv("AC_PECTIN_SYNC_ALL") != NULL;
+   bool listed = false;
+   for (int i = 0; i < nchunks && !whole; i++) {
+      const void *data = (const void *)(uintptr_t)chunks[i].chunk_data;
+      if (chunks[i].chunk_id == AMDGPU_CHUNK_ID_IB) {
+         const struct drm_amdgpu_cs_chunk_ib *ib = data;
+         if (ib->va_start >= dev->host_mc && ib->va_start + ib->ib_bytes <= dev->host_mc + dev->gtt_size)
+            host_sync_range(dev, ib->va_start - dev->host_mc, ib->ib_bytes);
+      } else if (chunks[i].chunk_id == AMDGPU_CHUNK_ID_BO_HANDLES) {
+         const struct drm_amdgpu_bo_list_in *list = data;
+         const struct drm_amdgpu_bo_list_entry *e = (const void *)(uintptr_t)list->bo_info_ptr;
+         listed = true;
+         pthread_mutex_lock(&dev->lock); /* bos may move while another thread makes a buffer */
+         for (uint32_t k = 0; k < list->bo_number; k++) {
+            const struct amdgpu_bo *b = e[k].bo_handle < nbos ? bos[e[k].bo_handle] : NULL;
+            if (b && b->offset >= HOST_OFFSET)
+               host_sync_range(dev, b->offset - HOST_OFFSET, b->size);
+         }
+         pthread_mutex_unlock(&dev->lock);
+      }
+   }
+   if (listed)
+      __asm__ volatile("dsb sy" ::: "memory");
+   else
+      host_sync(dev);
+}
+
+/* For a renderer that publishes frames before the GPU has finished them: the fence of the newest submission, and a wait
+ * for one. */
+uint64_t ac_pectin_submitted(void)
+{
+   pthread_mutex_lock(&the_dev->lock);
+   const uint64_t seq = last_submitted;
+   pthread_mutex_unlock(&the_dev->lock);
+   return seq;
+}
+bool ac_pectin_wait(uint64_t seq) { return wait_seq(the_dev, seq, INT64_MAX); }
+/* Only asks. It doesn't record the answer: the winsys would then read buffers host_sync() hasn't been over. */
+bool ac_pectin_done(uint64_t seq)
+{
+   if (seq <= last_done)
+      return true;
+   uint64_t in[2] = {seq, 0}, out = 0;
+   uint32_t n = 1;
+   (void)IOConnectCallScalarMethod(the_dev->conn, SEL_WAIT, in, 2, &out, &n);
+   return out >= seq;
+}
+
 int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list, int nchunks,
                           struct drm_amdgpu_cs_chunk *chunks, uint64_t *seq_no)
 {
@@ -887,7 +948,7 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list,
    __asm__ volatile("dsb sy" ::: "memory");
    (void)*(volatile uint32_t *)dev->aperture;
    __asm__ volatile("dsb sy" ::: "memory");
-   host_sync(dev); /* IBs, descriptors and uploads the CPU wrote to host memory */
+   host_sync_submit(dev, nchunks, chunks);
    /* The one ring runs everything in order, so input dependencies are already met. */
    for (int i = 0; i < nchunks; i++) {
       if (chunks[i].chunk_id != AMDGPU_CHUNK_ID_IB)
@@ -1088,9 +1149,10 @@ int ac_drm_query_pci_bus_info(ac_drm_device *dev, struct radeon_info *info)
 }
 void ac_drm_query_has_vm_always_valid(ac_drm_device *dev, struct radeon_info *info)
 {
-   (void)dev;
    uint8_t v = 1;
    replay("query_has_vm_always_valid", 0, 0, 0, &v, 1);
+   if (!(dev->caps & CAP_COHERENT))
+      v = 0; /* every buffer on each submission's list: host_sync_submit() needs it */
    info->has_vm_always_valid = v;
 }
 

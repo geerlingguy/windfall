@@ -447,6 +447,7 @@ static uint64_t frame_no;
 static uint32_t client_caps;
 static uint64_t textures_released;
 static int dirty_since_finish;
+static int inflight; /* a published frame may still be on the GPU, though nothing new was recorded (WINDFALL_MIRROR) */
 
 static struct tex *tex_find(uint64_t id) {
     for (unsigned i = 0; i < ntex; i++)
@@ -497,12 +498,12 @@ static unsigned fmt_bpp(unsigned fmt) {
 
 static void finish(void) {
     char why[300] = "";
-    if (dirty_since_finish && rwa_finish(dev, why, sizeof why)) printf("finish: %s\n", why);
-    dirty_since_finish = 0;
+    if ((dirty_since_finish || inflight) && rwa_finish(dev, why, sizeof why)) printf("finish: %s\n", why);
+    dirty_since_finish = inflight = 0;
 }
 
 static void tex_drop(struct tex *e) {
-    finish();
+    if (dirty_since_finish) finish(); /* a published frame is submitted: the driver keeps its memory until its fence */
     rwa_texture_destroy(e->t);
 #if TARGET_ALTRA
     uint64_t id = e->id;
@@ -582,12 +583,33 @@ static void evict(void) {
 struct pool_buf {
     struct rwa_buffer *b;
     size_t cap, used;
+#ifdef WINDFALL_MIRROR
+    int open;     /* the frame being drawn uses it */
+    uint64_t seq; /* the fence of the last published frame that did */
+#endif
 };
 static struct pool_buf pool[64];
 static unsigned npool;
 static struct rwa_buffer *oversize[64];
 static unsigned noversize;
+#ifdef WINDFALL_MIRROR
+#define POOL_BUF (1u << 20) /* small: on a host without snooping, every buffer a submission uses is flushed whole */
+uint64_t ac_pectin_submitted(void); /* these three: ac_pectin_drm.c */
+bool ac_pectin_wait(uint64_t seq);
+bool ac_pectin_done(uint64_t seq);
+
+/* A buffer whose frames the GPU has finished, emptied; or, when `wait`, the one that will be first. -1: none. */
+static int pool_reclaim(int wait) {
+    int oldest = -1;
+    for (unsigned i = 0; i < npool; i++)
+        if (!pool[i].open && pool[i].used && (oldest < 0 || pool[i].seq < pool[oldest].seq)) oldest = (int)i;
+    if (oldest < 0 || !(ac_pectin_done(pool[oldest].seq) || (wait && ac_pectin_wait(pool[oldest].seq)))) return -1;
+    pool[oldest].used = 0;
+    return oldest;
+}
+#else
 #define POOL_BUF (4u << 20)
+#endif
 
 static int pool_alloc(const void *bytes, size_t len, struct rwa_buffer **out, size_t *off) {
     char why[300] = "";
@@ -609,10 +631,20 @@ static int pool_alloc(const void *bytes, size_t len, struct rwa_buffer **out, si
         return 0;
     }
     for (unsigned i = 0; i <= npool; i++) {
+#ifdef WINDFALL_MIRROR
+        int r = -1;
+        if (i == npool && (r = pool_reclaim(0)) >= 0) i = (unsigned)r;
+#endif
         if (i == npool) {
-            if (npool >= 64) return -1;
-            pool[npool].b = rwa_buffer_create(dev, POOL_BUF, why, sizeof why);
-            if (!pool[npool].b) return -1;
+            struct rwa_buffer *b = npool < 64 ? rwa_buffer_create(dev, POOL_BUF, why, sizeof why) : NULL;
+#ifdef WINDFALL_MIRROR
+            if (!b && (r = pool_reclaim(1)) >= 0) { /* no memory for another: wait for a frame */
+                i = (unsigned)r - 1;
+                continue;
+            }
+#endif
+            if (!b) return -1;
+            pool[npool].b = b;
             pool[npool].cap = POOL_BUF;
             pool[npool].used = 0;
             npool++;
@@ -627,19 +659,38 @@ static int pool_alloc(const void *bytes, size_t len, struct rwa_buffer **out, si
             *out = pool[i].b;
             *off = pool[i].used;
             pool[i].used += need;
+#ifdef WINDFALL_MIRROR
+            pool[i].open = 1;
+#endif
             return 0;
         }
     }
     return -1;
 }
 
+/* the GPU is idle: every buffer is free again */
 static void pool_reset(void) {
-    for (unsigned i = 0; i < npool; i++)
+    for (unsigned i = 0; i < npool; i++) {
         pool[i].used = 0;
+#ifdef WINDFALL_MIRROR
+        pool[i].open = 0;
+#endif
+    }
     for (unsigned i = 0; i < noversize; i++)
         rwa_buffer_destroy(oversize[i]);
     noversize = 0;
 }
+
+#ifdef WINDFALL_MIRROR
+/* the frame's uploads belong to the GPU until fence seq */
+static void pool_retire(uint64_t seq) {
+    for (unsigned i = 0; i < npool; i++)
+        if (pool[i].open) pool[i].open = 0, pool[i].seq = seq;
+    for (unsigned i = 0; i < noversize; i++)
+        rwa_buffer_destroy(oversize[i]); /* the driver keeps the memory until its last submission is done */
+    noversize = 0;
+}
+#endif
 
 /* ---- draw accounting --------------------------------------------------------------------------------------------- */
 static unsigned n_draws, n_ok, n_refused;
@@ -1554,7 +1605,16 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     if (!m->dw) tm_busy = 0;
     if (!m->dw) tm_last = t0;
 #endif
+#ifdef WINDFALL_MIRROR
+    /* WindowServer needn't wait for the GPU when the mirror shows the frame: it is published with its fence */
+    const int ahead = !m->dw && m->slot && mirror_ahead();
+    if (ahead)
+        mirror_pace();
+    else
+        finish();
+#else
     finish();
+#endif
 #if TARGET_ALTRA
     double t1 = now_ms();
     if (timed) tm_sum[1] += t1 - t0;
@@ -1580,6 +1640,9 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     unsigned x = m->x, y = m->y, w = m->dw, h = m->dh;
     if (!w || !h) {
         if (e->dx1 <= e->dx0 || e->dy1 <= e->dy0) {
+#ifdef WINDFALL_MIRROR
+            if (ahead) finish();
+#endif
             pool_reset();
             evict();
             return;
@@ -1610,7 +1673,8 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     int to_cpu = m->dw || !scanout_only; /* else WindowServer keeps its old pixels: the screen is the card's */
 #ifdef WINDFALL_MIRROR
     static unsigned stale; /* WindowServer's framebuffers (by slot) that missed pixels while the mirror showed ours */
-    if (!m->dw && m->slot && mirror_present(e, m->surface, x, y, w, h)) {
+    uint64_t fence = 0; /* not 0: the frame is still on the GPU */
+    if (!m->dw && m->slot && mirror_present(e, m->surface, x, y, w, h, ahead ? &fence : NULL)) {
         to_cpu = 0;
         stale = ~0u;
     } else if (!m->dw && m->slot && stale >> (m->slot & 31) & 1) {
@@ -1618,7 +1682,12 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
         stale &= ~(1u << (m->slot & 31));
     }
 #endif
+#ifdef WINDFALL_MIRROR
+    if (ahead && !fence) finish();
+    if (!to_cpu && !fence && rwa_finish(dev, why, sizeof why)) printf("scanout finish: %s\n", why);
+#else
     if (!to_cpu && rwa_finish(dev, why, sizeof why)) printf("scanout finish: %s\n", why);
+#endif
     double t3 = now_ms();
     if (timed) tm_sum[2] += t3 - t2;
     tm_pscan = t3 - t2;
@@ -1701,7 +1770,13 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
         tm_n = 0;
     }
 #endif
-    pool_reset();
+#ifdef WINDFALL_MIRROR
+    if (fence) {
+        dirty_since_finish = 0, inflight = 1;
+        pool_retire(fence);
+    } else
+#endif
+        pool_reset();
     evict();
 }
 

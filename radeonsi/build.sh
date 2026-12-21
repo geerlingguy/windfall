@@ -36,7 +36,7 @@ AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
 revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2 barrier-1
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch"; }) | sha256 | cut -d' ' -f1)
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -66,6 +66,8 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-gfx8.patch")
         # A pipeline's textures read from its own translation, not from a second one
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-textures.patch")
+        # Submitting a frame without waiting for it
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-submit.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \

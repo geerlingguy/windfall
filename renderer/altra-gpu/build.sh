@@ -31,14 +31,15 @@ options="-Dbuildtype=release -Dgallium-drivers=llvmpipe,softpipe -Dvulkan-driver
 -Dvideo-codecs= -Dzstd=disabled -Dzlib=enabled -Dshader-cache=enabled -Dvalgrind=disabled -Dlibunwind=disabled"
 
 cd "$W"
-# fetch_air DIR: DarwinTV's AIR front end into DIR, with air.patch and air-textures.patch applied
+# fetch_air DIR: DarwinTV's AIR front end into DIR, with air.patch, air-textures.patch and air-submit.patch applied
 fetch_air() {
   mkdir -p "$1"
   for f in air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c \
            air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h; do
     curl -fsS -o "$1/$f" "https://raw.githubusercontent.com/elkir0/darwintv/$air_commit/tools/gpu/air/$f"
   done
-  (cd "$1" && patch -s -p1 < "$wf/radeonsi/air.patch" && patch -s -p1 < "$wf/radeonsi/air-textures.patch")
+  (cd "$1" && patch -s -p1 < "$wf/radeonsi/air.patch" && patch -s -p1 < "$wf/radeonsi/air-textures.patch" &&
+    patch -s -p1 < "$wf/radeonsi/air-submit.patch")
   cat "$wf"/radeonsi/air{,-textures}.patch | sha256sum > "$1/.air.patch.sha"
 }
 if [ ! -d mesa ]; then
