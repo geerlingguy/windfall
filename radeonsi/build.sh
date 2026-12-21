@@ -30,14 +30,14 @@ fi
 test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d ||
     { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
 MESA="$ROOT/mesa"
-revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-1) | sha256 | cut -d' ' -f1)
+revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-26.patch")
-    # AC_PECTIN_CLEAR_STATE=0: radeonsi writes the context defaults itself instead of trusting CLEAR_STATE,
-    # whose table the kernel may not have loaded (the Pi's draws hung on power-on leftovers).
-    perl -0pi -e 's/^(\s*)(info->has_clear_state\s*=[^;]*;)/$1$2\n$1if (getenv("AC_PECTIN_CLEAR_STATE") \&\& getenv("AC_PECTIN_CLEAR_STATE")[0] == \x270\x27)\n$1   info->has_clear_state = false;/m or die "has_clear_state not found\n"' \
+    # radeonsi writes the context defaults itself instead of trusting CLEAR_STATE, whose table gfx-init doesn't load:
+    # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_PECTIN_CLEAR_STATE=1 trusts CLEAR_STATE again.
+    perl -0pi -e 's/^(\s*)(info->has_clear_state\s*=[^;]*;)/$1$2\n$1if (!getenv("AC_PECTIN_CLEAR_STATE") || getenv("AC_PECTIN_CLEAR_STATE")[0] != \x271\x27)\n$1   info->has_clear_state = false;/m or die "has_clear_state not found\n"' \
         "$tmp/src/amd/common/ac_gpu_info.c"
     grep -q '^#include <stdlib.h>' "$tmp/src/amd/common/ac_gpu_info.c" ||
         perl -0pi -e 's/^(#include )/#include <stdlib.h>\n$1/m' "$tmp/src/amd/common/ac_gpu_info.c"
