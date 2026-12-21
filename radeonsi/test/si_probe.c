@@ -393,6 +393,11 @@ int main(int argc, char **argv)
    pipe_resource_reference(&buf, NULL);
    ctx->destroy(ctx);
    screen->destroy(screen);
+   extern unsigned ac_pectin_hangs(void) __attribute__((weak));
+   if (ac_pectin_hangs && ac_pectin_hangs()) {
+      printf("GPU hangs (waits that gave up): %u\n", ac_pectin_hangs());
+      fails++;
+   }
    printf("RESULT: %s\n", fails ? "FAIL" : "all checks passed");
    return fails ? 1 : 0;
 }

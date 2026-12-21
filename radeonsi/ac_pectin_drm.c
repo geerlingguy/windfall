@@ -252,6 +252,9 @@ static uint64_t last_submitted, last_done;
 static uint64_t *user_fences[16]; /* the winsys's user fence slots: written when a wait sees the GPU finish */
 static unsigned nuser_fences;
 
+static unsigned hangs; /* waits that gave up on a GPU that never got there */
+unsigned ac_pectin_hangs(void) { return hangs; }
+
 static void note_done(uint64_t done)
 {
    if (done <= last_done)
@@ -277,7 +280,7 @@ static bool wait_seq(struct ac_drm_device *d, uint64_t seq, int64_t timeout_ns)
    if (r && r != IO_TIMEOUT)
       LOG("WAIT for %llu failed: 0x%x\n", (unsigned long long)seq, r);
    if (r == IO_TIMEOUT && timeout_ns == INT64_MAX)
-      LOG("the GPU has not reached %llu after a minute (at %llu): hung?\n", (unsigned long long)seq,
+      __atomic_fetch_add(&hangs, 1, __ATOMIC_RELAXED), LOG("the GPU has not reached %llu after a minute (at %llu): hung?\n", (unsigned long long)seq,
           (unsigned long long)out);
    return out >= seq;
 }
@@ -648,13 +651,18 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
              (unsigned long long)mc_of(d, off));
       }
    } else if (gtt && (d->caps & CAP_HOSTALLOC)) {
-      /* no host window (Pi 5): one HOSTALLOC region of contiguous RAM, at most 32 MiB, mapped write-combined */
+      /* no host window (Pi 5): one HOSTALLOC region of contiguous RAM, at most 32 MiB, mapped write-combined; once
+       * the desktop has run a while a big block may not be free, so smaller ones down to 2 MiB */
       if (gtt > (32ull << 20))
          gtt = 32ull << 20;
       uint64_t out[2] = {0};
-      n = 2;
-      if (!IOConnectCallScalarMethod(d->conn, SEL_HOSTALLOC, &gtt, 1, out, &n) &&
-          !IOConnectMapMemory64(d->conn, MAP_HOSTALLOC + (uint32_t)out[1], mach_task_self_, &addr, &size, 1)) {
+      int hr = -1;
+      for (; gtt >= (2ull << 20); gtt >>= 1) {
+         n = 2;
+         if (!(hr = IOConnectCallScalarMethod(d->conn, SEL_HOSTALLOC, &gtt, 1, out, &n)))
+            break;
+      }
+      if (!hr && !IOConnectMapMemory64(d->conn, MAP_HOSTALLOC + (uint32_t)out[1], mach_task_self_, &addr, &size, 1)) {
          d->host = (uint8_t *)(uintptr_t)addr;
          d->host_mc = out[0];
          d->gtt_size = gtt;
@@ -1032,15 +1040,13 @@ const char *ac_drm_get_marketing_name(ac_drm_device *dev)
       return NULL;
    return name;
 }
-/* 32-bit buffers (descriptors, constants) live in the host window, below 4 GiB: in VRAM the desktop hangs (boots
- * 30-34, 38). AC_PECTIN_LOW32=0 puts them back in VRAM. Without a coherent host window (Pi 5: write-combined
- * RAM over one PCIe lane) they stay in VRAM unless AC_PECTIN_LOW32=1. */
+/* 32-bit buffers (descriptors, constants) live in GTT (the host window, or the Pi's HOSTALLOC region): in VRAM the
+ * GPU read stale descriptors and the desktop hung (Altra boots 30-34, 38; the Pi's first draws hang the same way).
+ * AC_PECTIN_LOW32=0 puts them back in VRAM. */
 static bool low32(const struct ac_drm_device *d)
 {
    const char *e = getenv("AC_PECTIN_LOW32");
-   if (e)
-      return d->host && e[0] != '0';
-   return d->host && (d->caps & CAP_COHERENT);
+   return d->host && !(e && e[0] == '0');
 }
 
 int ac_drm_query_sw_info(ac_drm_device *dev, enum amdgpu_sw_info what, void *value)
