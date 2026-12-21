@@ -1023,8 +1023,8 @@ void emit_fence(Ring &ring, uint64_t addr, uint32_t seq) { // gfx_v8_0_ring_emit
 // Diagnostics
 // ---------------------------------------------------------------------------
 void dump_cp(const Gpu &g) {
-    printf("  GRBM_STATUS 0x%08x GRBM_STATUS2 0x%08x SRBM_STATUS 0x%08x\n", g.rd(mmGRBM_STATUS), g.rd(mmGRBM_STATUS2),
-           g.rd(mmSRBM_STATUS));
+    printf("  GRBM_STATUS 0x%08x GRBM_STATUS2 0x%08x SE0 0x%08x SE1 0x%08x SRBM_STATUS 0x%08x\n", g.rd(mmGRBM_STATUS),
+           g.rd(mmGRBM_STATUS2), g.rd(mmGRBM_STATUS_SE0), g.rd(mmGRBM_STATUS_SE1), g.rd(mmSRBM_STATUS));
     printf("  CP_ME_CNTL 0x%08x CP_MEC_CNTL 0x%08x CP_STAT 0x%08x CP_BUSY_STAT 0x%08x CP_CPF_STATUS 0x%08x\n",
            g.rd(mmCP_ME_CNTL), g.rd(mmCP_MEC_CNTL), g.rd(mmCP_STAT), g.rd(mmCP_BUSY_STAT), g.rd(mmCP_CPF_STATUS));
     printf("  CP_STALLED_STAT1/2/3 0x%08x 0x%08x 0x%08x\n", g.rd(mmCP_STALLED_STAT1), g.rd(mmCP_STALLED_STAT2),
