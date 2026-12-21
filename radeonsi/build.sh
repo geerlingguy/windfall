@@ -205,10 +205,17 @@ RINC=("${INC[@]}" -I"$R/rwa" -I"$R" -I"$PROJECT/compiler" -I"$MESA/src/compiler/
 # AIR stitching (app Metal) needs LLVM's bitcode reader: Homebrew's, linked statically, on a Mac that has it
 LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
 STITCH="$PROJECT/renderer/stitch_stubs.c" LLVM_LINK=()
-if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ]; then
+if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ] && [ -z "${WINDFALL_NO_LLVM:-}" ]; then
     STITCH="$PROJECT/compiler/air_stitch.c"
     RINC+=(-I"$("$LLVM_CONFIG" --includedir)")
     read -r -a LLVM_LINK <<< "$("$LLVM_CONFIG" --link-static --ldflags --libs bitreader bitwriter core --system-libs | tr '\n' ' ')"
+    # LLVM's -lzstd: Homebrew's static archive, so the Pi needs no Homebrew libraries
+    ZSTD_A="${ZSTD_A:-$(dirname "$(dirname "$LLVM_CONFIG")")/../zstd/lib/libzstd.a}"
+    [ -f "$ZSTD_A" ] || ZSTD_A=/opt/homebrew/opt/zstd/lib/libzstd.a
+    if [[ " ${LLVM_LINK[*]} " == *" -lzstd "* ]]; then
+        if [ -f "$ZSTD_A" ]; then LLVM_LINK=("${LLVM_LINK[@]/#-lzstd/$ZSTD_A}")
+        else echo "no static zstd for LLVM: AIR stitching left out (set ZSTD_A)"; STITCH="$PROJECT/renderer/stitch_stubs.c" LLVM_LINK=(); fi
+    fi
 fi
 for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$STITCH" \
          "$PROJECT/renderer/sw_stubs.c"; do
@@ -222,3 +229,6 @@ case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurfac
 "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -O2 -std=gnu11 -Wall -c "$HERE/test/rec_replay.c" -o "$ROOT/obj/rec_replay.o"
 "$CC" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/rec_replay.o" -o "$ROOT/rec_replay"
 ls -l "$ROOT/malum_gpud" "$ROOT/rec_replay"
+if [ "$mode" = mac ] && otool -L "$ROOT/malum_gpud" | grep -E '/opt/homebrew|/usr/local/(opt|Cellar)'; then
+    echo "malum_gpud links Homebrew libraries the Pi doesn't have" >&2; exit 1
+fi
