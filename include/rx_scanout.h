@@ -4,7 +4,8 @@
  * plug-in converts each finished desktop picture (an RGBA16F "CA Framebuffer") from the card's VRAM copy into one
  * of three BGRA scanout buffers in VRAM (polaris_rx.inc rx_scanout), and the mirror
  * (amdgpu `desktop --scanout`, root) points the card's display at it at the next vertical blank.
- * No pixel crosses PCIe; the Pi's own display is left as it was (frozen) while this runs.
+ * No pixel crosses PCIe for the card's display. The Pi's own display gets the changed areas copied back by the
+ * mirror, at a limited rate (/private/tmp/pectin_rx_scanout_nopi: not at all, it stays frozen).
  *
  * Two small shared files, one per writer, all little-endian:
  *   RV_RXS_PATH      written by WindowServer: the buffers and a ring of finished frames.
@@ -46,6 +47,11 @@ typedef struct {
     uint32_t handle;  /* the converted surface (BO), for logs */
 } RvRxsFrame;
 
+/* What changed since the frame before, in pixels; all zero: unknown, the whole picture */
+typedef struct {
+    uint16_t x0, y0, x1, y1;
+} RvRxsRect;
+
 typedef struct {
     uint32_t magic, version;
     uint64_t generation;   /* changes whenever WindowServer starts over (new buffers) */
@@ -57,6 +63,7 @@ typedef struct {
     uint64_t owner[RV_RXS_BUFFERS]; /* the frame each buffer holds or is being written with (0: none) */
     uint64_t reserved[4];
     RvRxsFrame ring[RV_RXS_RING];
+    RvRxsRect rect[RV_RXS_RING]; /* beside ring[], under its seq; writers without it leave zeros */
 } RvRxsFile;
 
 typedef struct {

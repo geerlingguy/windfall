@@ -1149,20 +1149,46 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_typ
    return 0;
 }
 /* An import names VRAM by its offset in MiB: the scanout surface pectin-amdgpu's modeset made (VRAM +16 MiB), which
- * the renderer draws the screen into (MALUM_GPU_SCANOUT). Only below the processes' area, and only for root. */
+ * the renderer draws the screen into (MALUM_GPU_SCANOUT): only below the processes' area, and only for root. Or this
+ * process's own scanout buffers (ac_pectin_scanout_alloc). */
 #define IMPORT_BYTES (32ull << 20)
+
+/* This process's own scanout buffers, for a mirror to show (renderer/metal/rwa/malum_mirror.h): VRAM from the kernel's
+ * allocator, which an import may name without being root. Returns its offset in MiB, 0 for none; *mc is its address. */
+static uint64_t scan_offset, scan_size;
+unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
+{
+   if (!the_dev || scan_size)
+      return 0;
+   const uint64_t mib = 1ull << 20, size = (bytes + 2 * mib - 1) & ~(mib - 1); /* room to start on a whole MiB */
+   uint64_t in[2] = {size, ALLOC_HIGH}, offset = 0;
+   uint32_t n = 1;
+   if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n)) {
+      in[1] = 0, n = 1;
+      if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n))
+         return 0;
+   }
+   scan_offset = (offset + mib - 1) & ~(mib - 1);
+   scan_size = offset + size - scan_offset;
+   *mc = the_dev->fb_mc + scan_offset;
+   return (unsigned)(scan_offset >> 20);
+}
 int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared,
                      struct ac_drm_bo_import_result *out)
 {
    const uint64_t offset = (uint64_t)shared << 20;
-   if (type != amdgpu_bo_handle_type_dma_buf_fd || !shared || geteuid() != 0 ||
-       offset + IMPORT_BYTES > dev->client_offset) {
+   uint64_t bytes = IMPORT_BYTES;
+   const bool own = scan_size && offset >= scan_offset && offset < scan_offset + scan_size;
+   if (own && bytes > scan_offset + scan_size - offset)
+      bytes = scan_offset + scan_size - offset;
+   if (type != amdgpu_bo_handle_type_dma_buf_fd || !shared ||
+       (!own && (geteuid() != 0 || offset + IMPORT_BYTES > dev->client_offset))) {
       LOG("import of VRAM +%u MiB refused: root only, and below the processes' area at +%llu MiB\n", shared,
           (unsigned long long)(dev->client_offset >> 20));
       return -EINVAL;
    }
-   out->bo.abo = new_bo(dev, offset, IMPORT_BYTES, 1ull << 16, true);
-   out->alloc_size = IMPORT_BYTES;
+   out->bo.abo = new_bo(dev, offset, bytes, 1ull << 16, true);
+   out->alloc_size = bytes;
    LOG("imported VRAM +%u MiB (MC 0x%llx)\n", shared, (unsigned long long)mc_of(dev, offset));
    return 0;
 }

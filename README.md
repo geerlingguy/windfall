@@ -49,13 +49,25 @@ the Altra passes its RX 460 round on Windfall:
    modes), so the Pi's HDMI and the mirror are no longer involved. Until then the card mirrors the Pi's
    display (see [amdgpu/README.md](amdgpu/README.md#mirroring-the-pis-desktop)).
 
+On the Pi this now exists behind a switch and is being tested: PectinMetal hands WindowServer to the renderer when
+`/Library/GPUBundles/windfall-desktop.on` is there, and `renderer/desktop/windfall-desktop` installs the renderer,
+starts it at boot and flips the switch:
+
+```sh
+sudo windfall-desktop install DIR   # malum_gpud, pectin-amdgpu, polaris-fw, card.rec, pipelines.bin
+sudo windfall-desktop on            # or off; from the next boot (works over SSH)
+```
+
+WindowServer goes back to PectinMetal's own drawing when the renderer doesn't start in 45 seconds, or after three
+starts in a row that each lasted under five minutes. Frames go from the card's memory straight to its outputs; the
+card copies what changed to the Pi's own HDMI, at most 30 times a second.
+
 **Backing out stays possible at every step:**
 
 - The current paths stay in the tree and keep building in CI until the new one has beaten them on hardware.
   `compositor/` is removed only in its own PR after that, so reverting that one PR brings it back.
-- The new path is opt-in per host while it is tested: a build switch (`WINDFALL_DESKTOP=radeonsi`, default
-  the host's current path) and a run-time off switch that works over SSH (the screen may be blank), so a
-  machine goes back with a WindowServer restart or reboot, no rebuild. If the new path can't start, the
+- The new path is opt-in per host while it is tested: a run-time switch that works over SSH (the
+  screen may be blank), off by default, so a machine goes back with a reboot, no rebuild. If the new path can't start, the
   host falls back to its current one and logs why.
 - A host that fails a step keeps its current path; the other host can still move on.
 - Before each install, the kernel image, bundles and tools are saved together; on the Pi they are restored
@@ -77,6 +89,7 @@ the Altra passes its RX 460 round on Windfall:
 | `metal/` | `PectinPolaris.bundle`, the Metal device, and `polaris-metal-test`; llama.cpp patches | Metal apps |
 | `compositor/` | WindowServer compositor kernels (Pectin only; needs Pectin's mfws headers) | WindowServer |
 | `radeonsi/` | Mesa radeonsi winsys for macOS (Malum's all-in-VRAM desktop) | Malum's renderer |
+| `renderer/` | Project Malum's desktop renderer (`malum_gpud`) and its WindowServer plug-in; `desktop/windfall-desktop` runs it on the Pi | its own process, WindowServer |
 | `mesa/` | Patches to the pinned Mesa 26.3.2 | build |
 | `ci/` | Host-independent checks GitHub Actions runs | CI |
 
