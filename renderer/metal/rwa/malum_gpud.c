@@ -35,12 +35,13 @@
 /* MALUM_GPU_FIFO=PREFIX: other FIFOs and frame file, so that a second daemon can replay a recording beside
  * WindowServer's (windfall/radeonsi/test/rec_replay.c) */
 static char mg_req[256] = MG_REQ, mg_rep[256] = MG_REP, mg_fb[256] = MG_FB, mg_fb_new[264] = MG_FB ".new",
-            mg_sizes[256] = MG_SIZES, mg_ring[256] = MG_RING;
+            mg_sizes[256] = MG_SIZES, mg_ring[256] = MG_RING, mg_ready[256] = MG_READY;
 static void mg_paths(void) {
     const char *p = getenv("MALUM_GPU_FIFO");
     if (!p) return;
     snprintf(mg_sizes, sizeof mg_sizes, "%s.sizes", p);
     snprintf(mg_ring, sizeof mg_ring, "%s.ring", p);
+    snprintf(mg_ready, sizeof mg_ready, "%s.ready", p);
     snprintf(mg_req, sizeof mg_req, "%s.req", p);
     snprintf(mg_rep, sizeof mg_rep, "%s.rep", p);
     snprintf(mg_fb, sizeof mg_fb, "%s.fb", p);
@@ -1579,7 +1580,7 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     int to_cpu = m->dw || !scanout_only; /* else WindowServer keeps its old pixels: the screen is the card's */
 #ifdef WINDFALL_MIRROR
     static unsigned stale; /* WindowServer's framebuffers (by slot) that missed pixels while the mirror showed ours */
-    if (!m->dw && m->slot && mirror_present(e)) {
+    if (!m->dw && m->slot && mirror_present(e, x, y, w, h)) {
         to_cpu = 0;
         stale = ~0u;
     } else if (!m->dw && m->slot && stale >> (m->slot & 31) & 1) {
@@ -2176,6 +2177,9 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     unlink(MG_SOCK);
+#if TARGET_ALTRA
+    unlink(mg_ready);
+#endif
     int keeper = open_listener();
     if (keeper < 0) return 1;
 
@@ -2218,6 +2222,10 @@ int main(int argc, char **argv) {
     rwa_draw_wait(getenv("MALUM_GPU_SYNC") != NULL); /* finish() waits, once for all draws */
 #endif
     if (start_pipeline_worker()) return 1;
+#if TARGET_ALTRA
+    int ready = open(mg_ready, O_WRONLY | O_CREAT, 0644);
+    if (ready >= 0) close(ready);
+#endif
     printf("listening on %s / %s\n", MG_REQ_PATH, MG_REP_PATH);
     for (;;) {
         int rq = open(MG_REQ_PATH, O_RDONLY);

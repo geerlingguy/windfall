@@ -6032,6 +6032,13 @@ RAVYN_RESOLVE_FALLBACK
     self = [super init];
     if (!self) return nil;
     gDev.accelPort = port;
+#ifdef WINDFALL_HOST_PECTIN
+    /* The accelerator is the Pi's V3D, which draws nothing here: without a connection every texture and buffer is plain
+     * memory, and a present goes to the renderer only. */
+    IORegistryEntryGetRegistryEntryID(port, &gDev.registryID);
+    gDev.ver = 71; gDev.iprev = 7; gDev.totalQpus = 16;
+    return self;
+#endif
     if (!gDev.conn) {
         if (IOServiceOpen(port, mach_task_self(), 0, &gDev.conn) != KERN_SUCCESS) { [self release]; return nil; }
     }
@@ -6698,3 +6705,7 @@ static RavynV3DMTLLibrary *malum_tag_library(RavynV3DMTLLibrary *lib, uint32_t i
 - (id)newFunctionWithGLESIR:(void *)ir functionType:(NSUInteger)ft { (void)ir; (void)ft; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
 - (id)newFunctionWithIR:(void *)ir { (void)ir; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
 @end
+
+#ifdef WINDFALL_HOST_PECTIN
+#include "windfall_desktop.h"
+#endif
