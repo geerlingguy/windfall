@@ -931,6 +931,7 @@ bool flip_taken(const Device &dev) {
 struct RxsFollower {
     const volatile RvRxsFile *f = nullptr;
     volatile RvRxsAck *ack = nullptr;
+    ino_t inode = 0; // of the file f maps
     uint64_t gen = 0, used = 0, pending = 0; // generation followed, newest frame flipped to, flip not yet latched
     uint64_t shownMc = 0;
     uint32_t dmg[4] = {};                    // x0, y0, x1, y1 changed since take_damage()
@@ -957,13 +958,23 @@ struct RxsFollower {
             }
             if (fd >= 0) ::close(fd);
         }
-        if (!f && now >= retryAt) {
+        if (now >= retryAt) {
             retryAt = now + 0.5;
+            struct stat st {};
             const int fd = ::open(RV_RXS_PATH, O_RDONLY);
-            if (fd < 0) return;
-            void *m = mmap(nullptr, RV_RXS_FILE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
-            ::close(fd);
-            if (m != MAP_FAILED) f = static_cast<const volatile RvRxsFile *>(m);
+            const bool there = fd >= 0 && fstat(fd, &st) == 0 && st.st_size >= RV_RXS_FILE_BYTES;
+            if (f && (!there || st.st_ino != inode)) { // deleted, or made again by a new writer
+                munmap(const_cast<RvRxsFile *>(f), RV_RXS_FILE_BYTES);
+                f = nullptr;
+            }
+            if (!f && there) {
+                void *m = mmap(nullptr, RV_RXS_FILE_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    f = static_cast<const volatile RvRxsFile *>(m);
+                    inode = st.st_ino;
+                }
+            }
+            if (fd >= 0) ::close(fd);
         }
     }
 
