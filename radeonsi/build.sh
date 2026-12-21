@@ -162,13 +162,13 @@ if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "$BUILD/.windfall-config" 2>/dev/nu
 fi
 # Every archive the radeonsi target pulls in, from the build graph rather than a list that drifts with Mesa.
 ninja -k 0 -C "$BUILD" src/gallium/drivers/radeonsi/libradeonsi.a > "$ROOT/ninja.log" ||
-    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
+    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; grep -m8 -A3 "error:" "$ROOT/ninja.log"; exit 1; }
 LIBS=()
 while IFS= read -r l; do LIBS+=("$BUILD/$l"); done < <(ninja -C "$BUILD" -t targets all | sed -n 's/^\(src\/[^:]*\.a\): .*/\1/p' |
     grep -E '^src/(gallium/(drivers/radeonsi/|winsys/(amdgpu|radeon)/|auxiliary/libgallium(vl)?\.a$)|amd/(common|compiler|addrlib|vpelib|gmlib|lanczoslib)/|compiler/(nir/|spirv/|air/|libcompiler\.a$)|util/|c11/)' |
     grep -v test | sort -u)
 ninja -k 0 -C "$BUILD" "${LIBS[@]#"$BUILD/"}" >> "$ROOT/ninja.log" ||
-    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
+    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; grep -m8 -A3 "error:" "$ROOT/ninja.log"; exit 1; }
 
 # radeonsi's own defines, as meson passed them to si_pipe.c
 DEFS=()
