@@ -195,11 +195,8 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     g_atom.bios = host->bios;
     g_adev.pdev = &g_pdev;
     g_adev.family = AMDGPU_FAMILY_VI;
-    g_adev.asic_type = pectin_polaris_chip(host->device, host->revision) == 10 ? CHIP_POLARIS10
-                       : (host->device == 0x6987 || host->device == 0x6981 || host->device == 0x6985 ||
-                          host->device == 0x6986 || host->device == 0x6995 || host->device == 0x6997 ||
-                          host->device == 0x699F) ? CHIP_POLARIS12
-                       : CHIP_POLARIS11;
+    const int chip = pectin_polaris_chip(host->device, host->revision);
+    g_adev.asic_type = chip == 10 ? CHIP_POLARIS10 : chip == 12 ? CHIP_POLARIS12 : CHIP_POLARIS11;
     g_adev.mode_info.atom_context = &g_atom;
     g_adev.clock.spll.reference_freq = reference_clock();
     /* amdgpu_device_get_pcie_info: the card supports gen1-3 at up to x8; the link runs where it trained */

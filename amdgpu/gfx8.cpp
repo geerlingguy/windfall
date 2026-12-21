@@ -571,6 +571,12 @@ bool start_smc(const Gpu &g, const char *fwDir, const char *chip) {
             (g.bus.deviceId == 0x6fdf && (r == 0xe7 || r == 0xef || r == 0xff)))
             block = "k_smc";
         if (g.bus.deviceId == 0x67df && (r == 0xe1 || r == 0xf7)) block = "k2_smc";
+        // Polaris 12: ASICID_IS_P23 kickers
+        if ((g.bus.deviceId == 0x6987 && (r == 0xc0 || r == 0xc1 || r == 0xc3 || r == 0xc7)) ||
+            (g.bus.deviceId == 0x6981 && (r == 0x00 || r == 0x01 || r == 0x10)))
+            block = "k_smc";
+    } else if (pectin_polaris_chip(g.bus.deviceId, g.bus.revision) == 12) {
+        block = "smc"; // amdgpu names no polaris12_smc_sk.bin
     }
     printf("  SMC is stopped: %s mode, %s key; loading %s_%s.bin\n", protectedMode ? "protected" : "non-protected",
            hardKey ? "hard" : "soft", chip, block.c_str());
@@ -910,7 +916,8 @@ void apply_golden_registers(const Gpu &g) {
 }
 
 constexpr uint32_t kMaxCu = 16;
-// Shader engines: Polaris 10 has 4 (9 CUs each), Polaris 11 has 2 (8 each).
+// Shader engines: Polaris 10 has 4 (9 CUs each), Polaris 11 has 2 (8 each); Polaris 12 takes Polaris 11's
+// settings throughout gfx_v8_0.c and gmc_v8_0.c (golden registers, raster config, tiling), so 2 here too.
 uint32_t num_se(const Gpu &g) { return is_polaris10(g.bus.deviceId, g.bus.revision) ? 4 : 2; }
 
 void select_se(const Gpu &g, uint32_t se, uint32_t cu) { g.wr(mmGRBM_GFX_INDEX, se << 16 | cu); }
@@ -1137,7 +1144,7 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
         rlc_resume(g, nullptr);
     }
 
-    printf("Applying %s golden registers\n", is_polaris10(g.bus.deviceId, g.bus.revision) ? "Polaris 10" : "Polaris 11");
+    printf("Applying %s golden registers\n", is_polaris10(g.bus.deviceId, g.bus.revision) ? "Polaris 10" : "Polaris 11/12");
     apply_golden_registers(g);
     // With per-VMID invalidation on (the reset value), SURFACE_SYNC and
     // ACQUIRE_MEM left the scalar caches holding what an earlier dispatch

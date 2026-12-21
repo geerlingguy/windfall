@@ -12,6 +12,8 @@ static inline int pectin_polaris_chip(uint16_t device, uint8_t revision) {
     case 0x67ca: case 0x67cc: case 0x67cf: case 0x67d0: case 0x67d4: case 0x67df: case 0x6fdf: return 10;
     case 0x67ff: return (revision == 0xe3 || revision == 0xe7 || revision == 0xf3 || revision == 0xf7) ? 10 : 11;
     case 0x67e0: case 0x67e1: case 0x67e3: case 0x67e7: case 0x67e8: case 0x67e9: case 0x67eb: case 0x67ef: return 11;
+    /* Polaris 12 (Lexa: RX 540/550, Radeon 540/550/Pro WX 2100/3100): amdgpu_drv.c pciidlist */
+    case 0x6980: case 0x6981: case 0x6985: case 0x6986: case 0x6987: case 0x6995: case 0x6997: case 0x699f: return 12;
     default: return 0;
     }
 }

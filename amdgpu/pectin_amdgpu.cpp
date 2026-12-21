@@ -2105,7 +2105,7 @@ void usage() {
             "  --rom FILE      parse a VBIOS dump instead of the attached card (info only)\n"
             "  -v              trace every AtomBIOS command table\n"
             "  --fw DIR        linux-firmware amdgpu files for gfx-test (default ./firmware)\n"
-            "  --chip NAME     firmware name prefix (default from the PCI ID: polaris10 or polaris11)\n"
+            "  --chip NAME     firmware name prefix (default from the PCI ID: polaris10, 11 or 12)\n"
             "  --direct        gfx-test: write microcode through the CP ports instead of the SMU\n"
             "  --check NAME    run-kernel: which kernel's results to check (default fill-buffer)\n"
             "play (after modeset) shows raw frames, 1 bit per pixel MSB first by default:\n"
@@ -2309,7 +2309,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!chip && !pectin_polaris_chip(dev.deviceId, dev.revision))
-        die("PCI device 0x%04x is not a Polaris 10 or 11 this tool knows; --chip polaris10|polaris11 tries anyway",
+        die("PCI device 0x%04x is not a Polaris 10, 11 or 12 this tool knows; --chip polaris10|polaris11|polaris12 tries anyway",
             dev.deviceId);
     if (!chip) chip = pectin::amdgpu::firmware_chip(dev.deviceId, dev.revision);
     if (cmd == "gfx-init") {

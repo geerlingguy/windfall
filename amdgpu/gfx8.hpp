@@ -34,7 +34,8 @@ struct Bus {
 inline bool is_polaris10(uint16_t deviceId, uint8_t rev) { return pectin_polaris_chip(deviceId, rev) == 10; }
 inline bool is_polaris11(uint16_t deviceId, uint8_t rev) { return pectin_polaris_chip(deviceId, rev) == 11; }
 inline const char *firmware_chip(uint16_t deviceId, uint8_t rev) {
-    return is_polaris10(deviceId, rev) ? "polaris10" : "polaris11";
+    const int c = pectin_polaris_chip(deviceId, rev);
+    return c == 10 ? "polaris10" : c == 12 ? "polaris12" : "polaris11";
 }
 
 // What gfx_init hands to PectinPolarisAccelerator (its HANDOFF selector).
