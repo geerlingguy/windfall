@@ -33,6 +33,30 @@ Windfall grew out of two projects that wrote the same driver twice: the RX 460 a
 [geerlingguy/macos-on-ampere](https://github.com/geerlingguy/macos-on-ampere). Neither host loads kexts
 at run time, so the kernel half is compiled into each host's kernel image from this tree.
 
+## Roadmap: one desktop path
+
+Today each host draws the macOS desktop its own way: Pectin runs WindowServer's common draws as compute
+kernels (`compositor/`), Malum runs them through Mesa's radeonsi (`radeonsi/`). Metal compute
+(`PectinPolaris.bundle`) is already shared. The plan is one desktop path on radeonsi for both, starting once
+the Altra passes its RX 460 round on Windfall:
+
+1. radeonsi's connector (`radeonsi/ac_pectin_drm.c`) works on either host: ABI caps, HOSTALLOC, cache
+   maintenance when not coherent, its heap in GPU-only VRAM.
+2. Card facts (chip, CUs, tiling, VRAM) read from the card and VBIOS instead of a Linux recording.
+3. Proven on the Altra (RX 460, then RX 580), then brought to the Pi for the RX 580.
+4. Measured against the Pi's compositor (drag bench moves/s, p95/p99, gaps over 50 ms).
+
+**Backing out stays possible at every step:**
+
+- The current paths stay in the tree and keep building in CI until the new one has beaten them on hardware.
+  `compositor/` is removed only in its own PR after that, so reverting that one PR brings it back.
+- The new path is opt-in per host while it is tested: a build switch (`WINDFALL_DESKTOP=radeonsi`, default
+  the host's current path) and a run-time off switch, so a machine can go back without a rebuild.
+- Each step is its own PR with the hardware result in it; master is tagged before the switch flips on a
+  host (`pre-radeonsi-pectin`, `pre-radeonsi-malum`), and hosts pin Windfall by commit, so a host goes back
+  by moving its submodule to the tag.
+- Kernel ABI changes only add selectors and caps (ABI version goes up); old user space keeps working.
+
 ## Layout
 
 | Path | What | Runs in |
