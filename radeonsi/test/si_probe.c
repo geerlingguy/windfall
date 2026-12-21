@@ -26,7 +26,6 @@
 #include "util/driconf.h"
 #include "util/format/u_format.h"
 #include "util/u_draw.h"
-#include "util/u_helpers.h"
 #include "util/u_simple_shaders.h"
 
 #ifdef SI_RECORD
@@ -280,12 +279,19 @@ static void triangle_test(struct pipe_screen *screen, struct pipe_context *ctx)
    ctx->set_sample_mask(ctx, ~0u);
    ctx->bind_rasterizer_state(ctx, rast);
    ctx->bind_vertex_elements_state(ctx, velems);
-   util_set_vertex_buffers(ctx, 1, false, &vb);
+   struct pipe_vertex_buffer vb_ref = vb; /* set_vertex_buffers takes the reference */
+   vb_ref.buffer.resource = NULL;
+   pipe_resource_reference(&vb_ref.buffer.resource, vbuf);
+   ctx->set_vertex_buffers(ctx, 1, &vb_ref);
    ctx->bind_vs_state(ctx, vs);
    ctx->bind_fs_state(ctx, fs);
 
-   union pipe_color_union black = {.f = {0, 0, 0, 1}};
-   ctx->clear(ctx, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, NULL, &black, 1.0, 0);
+   /* clear_texture, not clear: its signature moves between Mesa releases */
+   const struct pipe_box all = {.width = 256, .height = 256, .depth = 1};
+   const uint32_t black = 0xff000000u;
+   const float far = 1.0f;
+   ctx->clear_texture(ctx, color, 0, &all, &black);
+   ctx->clear_texture(ctx, depth, 0, &all, &far);
    ctx->bind_depth_stencil_alpha_state(ctx, dsa_on);
    ctx->bind_blend_state(ctx, b_opaque);
    util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, 0, 12); /* green, red, blue */
@@ -336,6 +342,7 @@ static void triangle_test(struct pipe_screen *screen, struct pipe_context *ctx)
 
    struct pipe_framebuffer_state none = {0};
    ctx->set_framebuffer_state(ctx, &none);
+   ctx->set_vertex_buffers(ctx, 0, NULL);
    ctx->bind_vs_state(ctx, NULL);
    ctx->bind_fs_state(ctx, NULL);
    ctx->delete_vs_state(ctx, vs);
