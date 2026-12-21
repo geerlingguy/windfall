@@ -77,6 +77,18 @@ The render node needs the `render` group or root. Metal names textures, samplers
 
 `test/si_probe.c` is the check (`si_probe.mac` and, with `si`, `si_probe.linux`). DCC and 2D tiling are off by default because they still fail on macOS but not on Linux; see the bring-up log, boots 17-21.
 
+## On the Pi 5 (Pectin)
+
+`radeonsi/build.sh mac` (on a Mac with the Command Line Tools) or `radeonsi/build.sh zig` (Linux, as CI does) builds `build/radeonsi/si_probe` for Pectin. Then on the Pi, with the card started by `sudo pectin-amdgpu gfx-init --fw polaris-fw --tiling windfall-rx460.rec` (the tiling tables come from the recording and are lost when the dock loses power):
+
+```bash
+AC_PECTIN_GTT_MB=16 AC_DRM_REPLAY=$HOME/windfall-rx460.rec ./si_probe /dev/null
+```
+
+- GTT is the kernel's HOSTALLOC memory (WF_CAP_HOSTALLOC). The Pi's PCIe doesn't snoop, so the connector cleans and invalidates it around every submit and wait (`dc civac`). The desktop mirror shares the same 16 MiB, so pause it for a 16 MiB GTT; the default 8 MiB is too small for radeonsi's first draw.
+- radeonsi writes every context default itself (`has_clear_state` off, edited in by `build.sh`): gfx-init's clear state holds only the raster config, and with radeonsi trusting it every draw hung on power-on leftovers (RSI-6/7). `AC_PECTIN_CLEAR_STATE=1` trusts CLEAR_STATE again.
+- `pectin-amdgpu gfx-status` shows the draw state and live waves during a hang; register reads show context 0, not necessarily the one a draw used.
+
 ## Known limits
 
 - Apps get no Metal device. macOS 27's CoreImage has no other way to draw, so Finder's folder and document icons are blank.

@@ -53,7 +53,7 @@ sh desk-agent.sh status
 sh desk-agent.sh uninstall
 ```
 
-The agent waits until `gfx-init` has run after each boot. Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo pectin-amdgpu`, so that command must not ask for a password.
+The agent waits until `gfx-init` has run after each boot, or runs it itself when installed with its arguments, for example `sh desk-agent.sh install --gfx-init "--fw polaris-fw --power-limit 110 --sclk-max 1100" ~/pectin-amdgpu` (paths relative to the tool's folder; `pectin-amdgpu gfx-ready` tells whether it has run). Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo pectin-amdgpu`, so that command must not ask for a password.
 
 ### Mirroring the Pi's desktop
 
