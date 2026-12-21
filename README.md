@@ -51,7 +51,12 @@ the Altra passes its RX 460 round on Windfall:
 - The current paths stay in the tree and keep building in CI until the new one has beaten them on hardware.
   `compositor/` is removed only in its own PR after that, so reverting that one PR brings it back.
 - The new path is opt-in per host while it is tested: a build switch (`WINDFALL_DESKTOP=radeonsi`, default
-  the host's current path) and a run-time off switch, so a machine can go back without a rebuild.
+  the host's current path) and a run-time off switch that works over SSH (the screen may be blank), so a
+  machine goes back with a WindowServer restart or reboot, no rebuild. If the new path can't start, the
+  host falls back to its current one and logs why.
+- A host that fails a step keeps its current path; the other host can still move on.
+- Before each install, the kernel image, bundles and tools are saved together; on the Pi they are restored
+  together, because the kernel trusts specific bundle builds.
 - Each step is its own PR with the hardware result in it; master is tagged before the switch flips on a
   host (`pre-radeonsi-pectin`, `pre-radeonsi-malum`), and hosts pin Windfall by commit, so a host goes back
   by moving its submodule to the tag.
