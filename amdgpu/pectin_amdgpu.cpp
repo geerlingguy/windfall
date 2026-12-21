@@ -404,6 +404,21 @@ uint32_t kernel_caps() {
     return ok ? uint32_t(info[8]) : 0;
 }
 
+// True once gfx-init has given the kernel a running GPU (INFO out[0]).
+bool gpu_running() {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
+    if (!svc) return false;
+    io_connect_t conn = 0;
+    const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS) return false;
+    uint64_t info[9] = {};
+    uint32_t n = 9;
+    const bool ok = IOConnectCallScalarMethod(conn, WF_SEL_INFO, nullptr, 0, info, &n) == KERN_SUCCESS && info[0];
+    IOServiceClose(conn);
+    return ok;
+}
+
 // Root: gives the GFX ring that gfx_init started to the kernel.
 void hand_off(const pectin::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
@@ -1331,6 +1346,7 @@ void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"
 #endif
 void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
 uint32_t kernel_caps() { return 0; }
+bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
 #endif
 
@@ -2117,6 +2133,7 @@ void usage() {
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--[no-]mclk-high]\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
+            "       pectin-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
@@ -2273,8 +2290,9 @@ int main(int argc, char **argv) {
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
-        cmd != "post" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs")
+        cmd != "post" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready")
         usage();
+    if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
     if (cmd == "client-run") return client_run_kernel(video.path, check);
