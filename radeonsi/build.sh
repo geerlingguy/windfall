@@ -57,7 +57,8 @@ done
 printf 'Name: libelf\nDescription: headers only\nVersion: 0.192\nCflags: -I%s\nLibs:\n' "$ELF" > "$PC/libelf.pc"
 printf 'Name: zlib\nDescription: the system zlib\nVersion: 1.2.12\nCflags:\nLibs: -lz\n' > "$PC/zlib.pc"
 
-ARGS="'-DHAVE_TSERVER', '-I$PROJECT/mesa/compat/include'"
+# Mesa's util headers (libsync.h) the way Linux builds find them through libdrm's include path
+ARGS="'-DHAVE_TSERVER', '-I$PROJECT/mesa/compat/include', '-I$MESA/src/util'"
 case "$mode" in
 mac)
     SDK="$(xcrun --sdk macosx --show-sdk-path)"
@@ -122,13 +123,14 @@ if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "$BUILD/.windfall-config" 2>/dev/nu
     printf '%s' "$config" > "$BUILD/.windfall-config"
 fi
 # Every archive the radeonsi target pulls in, from the build graph rather than a list that drifts with Mesa.
-ninja -C "$BUILD" src/gallium/drivers/radeonsi/libradeonsi.a > "$ROOT/ninja.log" ||
-    { grep -m20 -E "error|FAILED" "$ROOT/ninja.log"; exit 1; }
+ninja -k 0 -C "$BUILD" src/gallium/drivers/radeonsi/libradeonsi.a > "$ROOT/ninja.log" ||
+    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
 LIBS=()
 while IFS= read -r l; do LIBS+=("$BUILD/$l"); done < <(ninja -C "$BUILD" -t targets all | sed -n 's/^\(src\/[^:]*\.a\): .*/\1/p' |
     grep -E '^src/(gallium/(drivers/radeonsi|winsys/amdgpu|auxiliary/libgallium\.a)|amd/(common|compiler|addrlib)|compiler/(nir|libcompiler|spirv)|util|c11)/' |
     grep -v -E 'test|libgalliumvl' | sort -u)
-ninja -C "$BUILD" "${LIBS[@]#"$BUILD/"}" >> "$ROOT/ninja.log" || { grep -m20 -E "error|FAILED" "$ROOT/ninja.log"; exit 1; }
+ninja -k 0 -C "$BUILD" "${LIBS[@]#"$BUILD/"}" >> "$ROOT/ninja.log" ||
+    { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
 
 # radeonsi's own defines, as meson passed them to si_pipe.c
 DEFS=()
