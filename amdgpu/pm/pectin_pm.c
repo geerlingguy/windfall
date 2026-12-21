@@ -243,19 +243,25 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     }
     /* hwmgr_hw_init, step by step, with a check of the voltages before the
      * SMC is given them. */
+    /* One line per step, so a log cut short by the card dying shows which step did it. */
+    printf("pm: reading the PowerPlay table\n");
     r = hwmgr->pptable_func->pptable_init(hwmgr);
     if (r) { printf("pm: reading the PowerPlay table failed (%d)\n", r); return r; }
     g_adev.pm.no_fan = hwmgr->thermal_controller.fanInfo.bNoFan;
+    printf("pm: smu7 backend_init\n");
     r = hwmgr->hwmgr_func->backend_init(hwmgr);
     if (r) { printf("pm: smu7 backend_init failed (%d)\n", r); return r; }
     if (hwmgr->dyn_state.max_clock_voltage_on_dc.sclk == 0 || hwmgr->dyn_state.max_clock_voltage_on_dc.mclk == 0)
         hwmgr->dyn_state.max_clock_voltage_on_dc = hwmgr->dyn_state.max_clock_voltage_on_ac;
     if (!voltages_sane(hwmgr)) return -EINVAL;
+    printf("pm: power state table and ASIC setup\n");
     r = psm_init_power_state_table(hwmgr);
     if (!r) r = phm_setup_asic(hwmgr);
     if (r) { printf("pm: power state table / ASIC setup failed (%d)\n", r); return r; }
+    printf("pm: enabling DPM in the SMC\n");
     r = phm_enable_dynamic_state_management(hwmgr);
     if (r) { printf("pm: enabling DPM failed (%d)\n", r); return r; }
+    printf("pm: thermal controller and performance states\n");
     r = phm_start_thermal_controller(hwmgr);
     r |= psm_set_performance_states(hwmgr);
     if (r) { printf("pm: thermal controller / performance state setup failed (%d)\n", r); return r; }
@@ -263,6 +269,17 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     hwmgr->pm_en = true;
     /* amdgpu's pp_late_init: leave the boot state for the performance
      * state, which enables every engine and memory level in the SMC. */
+    /* The package power limit goes in before the switch, in case the switch is what draws too much. */
+    if (host->power_limit_w) {
+        const struct smu7_hwmgr *data = (const struct smu7_hwmgr *)hwmgr->backend;
+        if (!(data->power_containment_features & POWERCONTAINMENT_FEATURE_PkgPwrLimit))
+            printf("pm: power containment is off on this card; --power-limit ignored\n");
+        else if (hwmgr->hwmgr_func->set_power_limit(hwmgr, host->power_limit_w))
+            printf("pm: setting the power limit failed\n");
+        else
+            printf("pm: package power limit %u W\n", host->power_limit_w);
+    }
+    printf("pm: switching to the performance state\n");
     r = hwmgr_handle_task(hwmgr, AMD_PP_TASK_COMPLETE_INIT, NULL);
     if (r) { printf("pm: switching to the performance state failed (%d)\n", r); return r; }
     /* The card only runs compute here. amdgpu's COMPUTE profile (what ROCm
@@ -277,7 +294,7 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
         else
             printf("pm: compute power profile (engine on its top two levels)\n");
     }
-    /* Optional limits (gfx-init --mclk-high, --power-limit W, --sclk-max MHZ).
+    /* Optional limits (gfx-init --mclk-high, --sclk-max MHZ; --power-limit W is set above).
      * The RX 580 in Jeff's DEG-I dock dropped off the bus twice under a
      * sustained llama.cpp load at ~78 C; these show whether capping power
      * keeps it on. */
@@ -303,14 +320,6 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
             if (!mask) mask = 1, top = data->dpm_table.sclk_table.dpm_levels[0].value / 100;
             if (!hwmgr->hwmgr_func->force_clock_level(hwmgr, PP_SCLK, mask))
                 printf("pm: engine limited to levels 0x%x (top %u MHz)\n", mask, top);
-        }
-        if (host->power_limit_w) {
-            if (!(data->power_containment_features & POWERCONTAINMENT_FEATURE_PkgPwrLimit))
-                printf("pm: power containment is off on this card; --power-limit ignored\n");
-            else if (hwmgr->hwmgr_func->set_power_limit(hwmgr, host->power_limit_w))
-                printf("pm: setting the power limit failed\n");
-            else
-                printf("pm: package power limit %u W\n", host->power_limit_w);
         }
     }
     if (verbose) pectin_pm_dump(hwmgr);

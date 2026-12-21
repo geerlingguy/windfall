@@ -2207,6 +2207,7 @@ uint32_t vram_width(const Device &dev) {
 } // namespace
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0); // a card that dies mid-step still leaves the lines before it in a log file
     const char *romPath = nullptr, *modeName = "edid", *command = nullptr;
     const char *fwDir = "firmware", *chip = nullptr, *check = "fill-buffer";
     bool directLoad = false;
