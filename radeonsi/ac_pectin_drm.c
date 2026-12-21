@@ -102,10 +102,15 @@ static int replay(const char *fn, uint64_t a, uint64_t b, uint64_t c, void *out,
 {
    for (unsigned i = 0; i < nreplies; i++) {
       struct reply *r = &replies[i];
-      if (strcmp(r->fn, fn) || r->a != a || r->b != b || r->c != c)
+      /* query_info's b is the reply's size, which grows as Mesa adds fields (dev_info: 440 bytes for the Astra's
+       * recording, 448 in Mesa 26.3): the recorded bytes, then zeros, as an older kernel answers */
+      const bool grown = !strcmp(fn, "query_info") && r->b < b;
+      if (strcmp(r->fn, fn) || r->a != a || (r->b != b && !grown) || r->c != c)
          continue;
-      if (out)
+      if (out) {
+         memset(out, 0, size);
          memcpy(out, r->data, r->size < size ? r->size : size);
+      }
       return r->r;
    }
    LOG("no recorded reply for %s %llu %llu %llu\n", fn, (unsigned long long)a, (unsigned long long)b,
@@ -625,11 +630,13 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    /* GTT: a block of the host window, when the kext has one (AC_PECTIN_GTT_MB, 0 for none) */
    uint64_t host[2] = {0}, gtt = (getenv("AC_PECTIN_GTT_MB") ? strtoull(getenv("AC_PECTIN_GTT_MB"), NULL, 0) : 128) << 20;
    n = 2;
-   if (gtt && !IOConnectCallScalarMethod(d->conn, SEL_HOST, NULL, 0, host, &n) && host[1] &&
+   if (gtt && (d->caps & CAP_HOST_WINDOW) && !IOConnectCallScalarMethod(d->conn, SEL_HOST, NULL, 0, host, &n) && host[1] &&
        !IOConnectMapMemory64(d->conn, 3, mach_task_self_, &addr, &size, 1)) {
       uint64_t want[2] = {gtt, 2}, off = 0;
       n = 1;
-      if (!IOConnectCallScalarMethod(d->conn, SEL_ALLOC, want, 2, &off, &n)) {
+      if (IOConnectCallScalarMethod(d->conn, SEL_ALLOC, want, 2, &off, &n)) {
+         LOG("no %llu MiB in the host window for GTT\n", (unsigned long long)(gtt >> 20));
+      } else {
          d->host = (uint8_t *)(uintptr_t)addr;
          d->host_mc = host[0];
          d->gtt_size = gtt;
@@ -657,6 +664,8 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
          LOG("no host RAM for GTT (HOSTALLOC): GTT buffers go to VRAM\n");
       }
    }
+   if (!d->host)
+      LOG("no GTT: GTT buffers go to VRAM (kernel capabilities 0x%x)\n", d->caps);
    if (((d->fb_mc + d->heap_offset) >> 32) != ((d->fb_mc + d->heap_offset + d->heap_size - 1) >> 32))
       LOG("warning: the heap crosses a 4 GiB boundary; 32-bit addresses may break\n");
    d->sync = (struct util_sync_provider){
