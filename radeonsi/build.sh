@@ -58,7 +58,7 @@ printf 'Name: libelf\nDescription: headers only\nVersion: 0.192\nCflags: -I%s\nL
 printf 'Name: zlib\nDescription: the system zlib\nVersion: 1.2.12\nCflags:\nLibs: -lz\n' > "$PC/zlib.pc"
 
 # Mesa's util headers (libsync.h) the way Linux builds find them through libdrm's include path
-ARGS="'-DHAVE_TSERVER', '-I$PROJECT/mesa/compat/include', '-I$MESA/src/util'"
+ARGS="'-DHAVE_TSERVER', '-I$MESA/src/util'"
 case "$mode" in
 mac)
     SDK="$(xcrun --sdk macosx --show-sdk-path)"
