@@ -2118,6 +2118,50 @@ int pm_atom_cmd(void *a, int index, uint8_t *f, uint8_t *c) {
     return atom::command_revision(static_cast<atom::Context *>(a), index, f, c) ? 1 : 0;
 }
 
+// gfx-init --tiling FILE: the tiling tables amdgpu programs (GB_TILE_MODE0-31, GB_MACROTILE_MODE0-15), from a
+// recording of its answers (radeonsi/test/si_probe.c's AC_DRM_RECORD): the query_gpu_info line holds libdrm's
+// struct amdgpu_gpu_info, with gb_addr_cfg at byte 96, gb_tile_mode[32] at 100 and gb_macro_tile_mode[16] at 228.
+// Nothing else sets them on the Pi, and radeonsi lays out every texture by them.
+bool program_tiling(Device &dev, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "cannot read %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    std::vector<uint8_t> info;
+    static char line[1 << 16];
+    while (fgets(line, sizeof(line), f) && info.empty()) {
+        char fn[32], hex[sizeof(line)];
+        unsigned long long a, b, c;
+        int r;
+        if (sscanf(line, "%31s %llu %llu %llu %d %s", fn, &a, &b, &c, &r, hex) != 6 || strcmp(fn, "query_gpu_info") || r)
+            continue;
+        for (size_t i = 0; hex[2 * i] && hex[2 * i + 1]; ++i) {
+            unsigned v;
+            sscanf(hex + 2 * i, "%2x", &v);
+            info.push_back(uint8_t(v));
+        }
+    }
+    fclose(f);
+    if (info.size() < 292) {
+        fprintf(stderr, "%s has no query_gpu_info reply\n", path);
+        return false;
+    }
+    auto at = [&](size_t o) { uint32_t v; memcpy(&v, &info[o], 4); return v; };
+    constexpr uint32_t kAddrConfig = 0x263e, kTileMode0 = 0x2644, kMacroTileMode0 = 0x2664;
+    if (at(96) != dev.rd(kAddrConfig)) {
+        fprintf(stderr, "%s is from another card: GB_ADDR_CONFIG 0x%08x, this card 0x%08x\n", path, at(96),
+                dev.rd(kAddrConfig));
+        return false;
+    }
+    unsigned changed = 0;
+    for (unsigned i = 0; i < 32; ++i) changed += dev.rd(kTileMode0 + i) != at(100 + 4 * i), dev.wr(kTileMode0 + i, at(100 + 4 * i));
+    for (unsigned i = 0; i < 16; ++i)
+        changed += dev.rd(kMacroTileMode0 + i) != at(228 + 4 * i), dev.wr(kMacroTileMode0 + i, at(228 + 4 * i));
+    printf("Tiling tables: 48 registers written from %s, %u changed\n", path, changed);
+    return true;
+}
+
 void usage() {
     fprintf(stderr,
             "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
@@ -2131,6 +2175,7 @@ void usage() {
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--[no-]mclk-high]\n"
+            "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
@@ -2236,7 +2281,7 @@ int main(int argc, char **argv) {
     bool noPm = false, mclkHigh = false, noMclkHigh = false;
     uint32_t powerLimitW = 0, sclkMaxMHz = 0;
     int mclkLevel = -1;
-    const char *regList = nullptr, *regWrites = nullptr;
+    const char *regList = nullptr, *regWrites = nullptr, *tilingRec = nullptr;
     int regSe = -1;
     Video video;
     for (int i = 1; i < argc; ++i) {
@@ -2253,6 +2298,7 @@ int main(int argc, char **argv) {
         else if (a == "--reg" && i + 1 < argc) regList = argv[++i];
         else if (a == "--write" && i + 1 < argc) regWrites = argv[++i];
         else if (a == "--se" && i + 1 < argc) regSe = int(strtol(argv[++i], nullptr, 0));
+        else if (a == "--tiling" && i + 1 < argc) tilingRec = argv[++i];
         else if (a == "--left") left = true;
         else if (a == "--gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--pcie-gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
@@ -2389,6 +2435,7 @@ int main(int argc, char **argv) {
         atom::destroy(ctx);
         if (r) return r;
         hand_off(h);
+        if (tilingRec && !program_tiling(dev, tilingRec)) return 1;
         if (pcieGen >= 0) pcie_retrain(dev, pcieGen);
         printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
                "  ./pectin-amdgpu client-run fill.paco\n");
