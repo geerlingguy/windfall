@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- scroll.html: scrolls itself down and up again, a step per animation frame, for docs/METRICS.md's Safari rows.
+     Its title shows the page's own frame rate and gaps: open -a Safari scroll.html, then read the title or the
+     renderer's present times. -->
+<html><head><meta charset="utf-8"><title>scroll test</title>
+<style>
+body { font: 16px/1.5 -apple-system, Helvetica, sans-serif; margin: 0 auto; max-width: 900px; padding: 20px; }
+.card { border-radius: 14px; margin: 18px 0; padding: 16px 20px; box-shadow: 0 4px 16px rgba(0,0,0,.18); }
+.sw { height: 90px; border-radius: 10px; margin-top: 10px; }
+h2 { margin: 0 0 6px; }
+</style></head><body>
+<div id="list"></div>
+<script>
+var words = 'the quick brown fox jumps over a lazy dog while metal shaders draw glass and blur on a polaris card'.split(' ');
+var list = document.getElementById('list'), html = '';
+for (var i = 0; i < 200; i++) {
+  var t = '';
+  for (var j = 0; j < 60; j++) t += words[(i * 7 + j * 3) % words.length] + ' ';
+  var h = (i * 37) % 360;
+  html += '<div class="card" style="background:hsl(' + h + ',60%,96%)"><h2>Card ' + (i + 1) + '</h2><p>' + t +
+    '</p><div class="sw" style="background:linear-gradient(90deg,hsl(' + h + ',70%,55%),hsl(' + (h + 90) % 360 +
+    ',70%,55%))"></div></div>';
+}
+list.innerHTML = html;
+var speed = 12, dir = 1, last = 0, n = 0, sum = 0, worst = 0, over25 = 0, t0 = 0;
+function step(t) {
+  if (last) {
+    var g = t - last; n++; sum += g; if (g > worst) worst = g; if (g > 25) over25++;
+    if (t - t0 > 5000) {
+      document.title = 'scroll ' + (1000 * n / sum).toFixed(1) + ' fps, worst ' + worst.toFixed(0) + ' ms, over 25 ms ' + over25;
+      n = sum = worst = over25 = 0; t0 = t;
+    }
+  } else t0 = t;
+  last = t;
+  var y = window.scrollY + dir * speed;
+  if (y <= 0 || y + innerHeight >= document.body.scrollHeight) dir = -dir;
+  window.scrollTo(0, y);
+  requestAnimationFrame(step);
+}
+requestAnimationFrame(step);
+</script></body></html>

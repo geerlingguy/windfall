@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Builds pectin-amdgpu, the card's bring-up tool (posting, firmware, GFX ring, power management, display).
+# Usage: amdgpu/build.sh [macos|malum|linux] [OUT]
+#   macos  on a Mac with the Command Line Tools (the default there): everything, the desktop command too
+#   malum  for macOS from Linux, without Apple's SDK (ZIG=path/to/zig): no desktop command (Malum, the Altra)
+#   linux  for Linux (the default elsewhere): BARs through sysfs, amdgpu unbound (PECTIN_PCI=DDDD:BB:DD.F)
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+if [ "$(uname)" = Darwin ]; then mode=${1:-macos}; else mode=${1:-linux}; fi
+out=${2:-"$root/build/pectin-amdgpu"}
+obj=$(mktemp -d)
+trap 'rm -rf "$obj"' EXIT
+mkdir -p "$(dirname "$out")"
+flags="-O2 -Wall -Wextra -I$here/shim -I$here -I$root/kernel -I$root/include"
+case $mode in
+macos)
+    cc="xcrun clang -arch arm64 -mmacosx-version-min=14.0"
+    cxx="xcrun clang++ -arch arm64 -mmacosx-version-min=14.0"
+    libs="-framework IOKit -framework CoreFoundation -framework Foundation -framework CoreGraphics
+          -framework CoreMedia -framework CoreVideo -framework ScreenCaptureKit"
+    ;;
+malum)
+    cc="${ZIG:?set ZIG to zig} cc -target aarch64-macos.15.0"
+    cxx="$ZIG c++ -target aarch64-macos.15.0"
+    flags="$flags -DPECTIN_MALUM"
+    libs="$here/IOKit.tbd"
+    ;;
+linux)
+    cc=${CC:-clang}
+    cxx=${CXX:-clang++}
+    libs=
+    ;;
+*) echo "usage: $0 [macos|malum|linux] [OUT]" >&2; exit 2 ;;
+esac
+for src in "$here/pectin_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
+    $cxx -std=c++20 $flags -c "$src" -o "$obj/$(basename "$src" .cpp).o"
+done
+if [ "$mode" = macos ]; then
+    $cxx -std=c++20 -fobjc-arc $flags -c "$here/desktop_mac.mm" -o "$obj/desktop.o"
+fi
+# Power management: Linux v6.18 SMU7 powerplay (MIT), fetched and checksummed on first build.
+linux="${WINDFALL_LINUX_PM:-$root/build/linux-pm-v6.18}"
+"$here/pm/fetch.sh" "$linux"
+amd="$linux/drivers/gpu/drm/amd"
+pminc="-I$here/pm/shim -I$here/pm -I$amd/pm/powerplay/inc -I$amd/pm/powerplay/hwmgr -I$amd/pm/powerplay/smumgr"
+pminc="$pminc -I$amd/include -I$amd/include/asic_reg -I$linux/include"
+for src in "$amd"/pm/powerplay/hwmgr/*.c "$amd"/pm/powerplay/smumgr/*.c "$here"/pm/pectin_pm.c \
+    "$here"/pm/pectin_pm_dump.c "$here"/pm/stubs_other.c; do
+    $cc -std=gnu11 -O2 -w $pminc -c "$src" -o "$obj/pm_$(basename "$src" .c).o"
+done
+# shellcheck disable=SC2086
+$cxx "$obj"/*.o $libs -o "$out"
+if [ "$mode" = macos ]; then codesign -s - -f "$out" >/dev/null 2>&1 || true; fi
+echo "built $out"

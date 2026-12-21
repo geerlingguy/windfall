@@ -1,0 +1,9 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: MIT
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: "/usr/lib/libz.1.dylib"
+exports:
+  - targets: [ arm64-macos ]
+    symbols: [ _deflate, _deflateInit_, _deflateInit2_, _deflateEnd, _deflateBound, _deflateReset, _inflate, _inflateInit_, _inflateInit2_, _inflateEnd, _inflateReset, _compress, _compress2, _compressBound, _uncompress, _crc32, _adler32, _zlibVersion, _zError, _gzopen, _gzread, _gzwrite, _gzclose, _gzbuffer, _gzeof, _gzerror, _gzgets, _gzputs, _gzflush ]
+...

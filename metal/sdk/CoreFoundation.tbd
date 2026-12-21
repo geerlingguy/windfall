@@ -1,0 +1,10 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: MIT
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+exports:
+  - targets: [ arm64-macos ]
+    symbols: [ _CFAbsoluteTimeGetCurrent, _CFGetTypeID, _CFRelease, _CFStringGetCString, _CFStringGetTypeID, _kCFAllocatorDefault, ___CFConstantStringClassReference ]
+
+...

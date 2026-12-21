@@ -1,0 +1,9 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: MIT
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface"
+exports:
+  - targets: [ arm64-macos ]
+    symbols: [ _IOSurfaceLookup, _IOSurfaceLock, _IOSurfaceGetBaseAddress, _IOSurfaceGetAllocSize, _IOSurfaceGetHeight, _IOSurfaceGetBytesPerRow ]
+...
