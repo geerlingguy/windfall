@@ -36,7 +36,14 @@
  *               outputs also the cursor: [4] bus address (0 none),
  *               [5] x | y << 32, [6] w | h << 16 | pitch << 32; with 8 (a
  *               host that has it) [7] the IOSurface ID of WindowServer's
- *               newest desktop swap | swap count << 32
+ *               newest desktop swap | swap count << 32.
+ *               With inputs (WF_CAP_SCANOUT_FLIP), for a mirror that writes
+ *               its picture back: in[0] WF_SCANOUT_TARGET -> out[0-2] as
+ *               above for the hidden buffer, [3] its index (NotReady: no
+ *               monitor; Busy: the last flip is not taken yet; other errors:
+ *               no second buffer), WF_SCANOUT_FLIP with in[1] the index
+ *               shows it, WF_SCANOUT_RELEASE gives the buffers back (closing
+ *               the client does too)
  *
  * clientMemoryForType: WF_MAP_* below. A new HANDOFF forgets all VRAM and
  * host-window allocations.
@@ -64,6 +71,7 @@ enum {
     WF_SEL_SCANOUT = 11,
     WF_SEL_COUNT = 12,
 };
+enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
 
 /* INFO out[8]: what this host's kernel offers. */
 #define WF_CAP_HOST_WINDOW (1u << 0)   /* ALLOC flag 2, HOST, map type 3 */
@@ -73,6 +81,7 @@ enum {
 #define WF_CAP_MIRROR (1u << 4)        /* MIRROR */
 #define WF_CAP_SCANOUT (1u << 5)       /* SCANOUT */
 #define WF_CAP_CURSOR_FLIP (1u << 6)   /* the host display drives CRTC0's cursor and flips */
+#define WF_CAP_SCANOUT_FLIP (1u << 7)  /* SCANOUT's inputs */
 /* Board policy, for pectin-amdgpu: pin the memory clock at its top level.
  * The Altra needs it (the scanout blit starved the display FIFO at 300 MHz);
  * the RX 580 on the Pi 5 dropped off the bus with it. */
