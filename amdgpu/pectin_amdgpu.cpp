@@ -1141,7 +1141,7 @@ struct PiCopy {
     Area job;                    // the area being copied
     uint32_t y = 0;              // its next row
     uint64_t to = 0, bytes = 0;  // the buffer it goes to
-    uint32_t pitch = 0, piece = 256u << 10;
+    uint32_t pitch = 0, piece = 512u << 10;
     int index = -1;              // that buffer's number, to flip to; -1: it is the shown one
     Area stale[2];               // what each of the two buffers misses
     uint64_t addr[2] = {};       // where they were; 0: contents unknown
@@ -1181,7 +1181,7 @@ struct PiCopy {
                 if (fscanf(f, "%u", &kib) != 1) kib = 0;
                 fclose(f);
             }
-            piece = std::clamp(kib ? kib : 256u, 16u, 1024u) << 10;
+            piece = std::clamp(kib ? kib : 512u, 16u, 1024u) << 10;
         }
         if (off || !submitted_done(false)) return true;
         const uint64_t rowBytes = uint64_t(g.pitch) * 4, from = g.scanMc;
@@ -1241,7 +1241,7 @@ struct PiCopy {
                 packet(rxs.shownMc + off2 - g.hostMc, off2, uint32_t(std::min<uint64_t>(kPiece, end - off2)));
         } else {
             // Rows go one packet each (the pitches may differ). The renderer's draws share the card's ring and wait behind
-            // a piece: 256 KiB is about 0.5 ms of the x1 link.
+            // a piece, ~1 ms of the x1 link for 512 KiB. Measured in drags: 1 MiB costs the card ~6 fps, 256 KiB the Pi 7.
             const uint32_t n = (job.v[2] - job.v[0]) * 4;
             g.scanMc = to; // packet() writes relative to the scanout surface
             for (uint32_t k = 0; y < job.v[3] && (!k || k + n <= piece) && g.n + 7 + 8 <= kIbBytes / 4; ++y, k += n) {
