@@ -13,7 +13,9 @@ while read -r sum path; do
     dest="$out/$path"
     if [ -f "$dest" ] && [ "$(sum "$dest")" = "$sum" ]; then continue; fi
     mkdir -p "$(dirname "$dest")"
-    curl -sfL --retry 3 -o "$dest.tmp" "$base/$path"
+    # raw.githubusercontent.com rate-limits bursts from CI runners: retry every error, with a pause
+    curl -sSfL --retry 6 --retry-all-errors --retry-delay 5 -o "$dest.tmp" "$base/$path" ||
+        { echo "could not fetch $base/$path" >&2; exit 1; }
     got=$(sum "$dest.tmp")
     if [ "$got" != "$sum" ]; then
         echo "checksum mismatch for $path" >&2
