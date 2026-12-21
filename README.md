@@ -132,8 +132,9 @@ harness/astra-polaris start                                                # onc
 harness/astra-polaris boot MALUM_GPU_SCANOUT=16 MALUM_GPU_SCANOUT_ONLY=1   # or: at every boot, with the desktop on its HDMI
 ```
 
-`harness/astra-polaris boot-off` goes back to llvmpipe. The Altra still builds the renderer from its own copy;
-[docs/MALUM-HANDOFF.md](docs/MALUM-HANDOFF.md) has the steps to move it to `renderer/`.
+`harness/astra-polaris boot-off` goes back to llvmpipe. The Altra draws its desktop with `renderer/`
+(checked at `d497b5c`, RX 580, 1080p60), still with its own copy of the WindowServer plug-in;
+[docs/MALUM-HANDOFF.md](docs/MALUM-HANDOFF.md) has the steps to move that too.
 
 ### Card recording
 

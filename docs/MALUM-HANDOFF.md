@@ -67,4 +67,8 @@ Jeff chose one copy of Malum's renderer for both hosts. `renderer/metal/` is mac
 - Mesa fixes Windfall carries are listed in the README ("Changes to Mesa we carry"). The barrier fix (exit freeze
   with an empty shader cache) likely applies to the Astra's Mesa too.
 - `si_probe.c` now needs Mesa 25.2+ (`pipe_framebuffer_state` embeds `pipe_surface`); `a2ca0acb` should be newer.
-- Pi status: `malum_gpud` starts on the RX 460 under Pectin (radeonsi, 16 MiB GTT); replay of a recording is next.
+- Pi status: `renderer/` draws the Pi's desktop on the RX 460.
+- Astra status (Dec 21, `d497b5c`, RX 580): `renderer/`, zig build, draws the desktop from boot: 1080p60, memory clock
+  not pinned, nothing refused, warm-up 3.8 s (its own copy: 40 s). Replays match its own renderer but for rounding.
+  Left to move and test there: the plug-in (`renderer/metal/MalumAltraMetal.m`, 8-bit video textures) and the kernel
+  part's report of the newest desktop swap (SCANOUT).
