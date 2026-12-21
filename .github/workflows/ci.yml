@@ -103,3 +103,20 @@ jobs:
           key: mesa-26.3.2
       - name: radeonsi and si_probe
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" radeonsi/build.sh zig
+
+  renderer:
+    # the desktop renderer (Malum's malum_gpud) on radeonsi, with the AIR front end
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zlib1g-dev bison flex
+          pip install --user ziglang==0.17.1 meson mako pyyaml packaging
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          key: mesa-26.3.2
+      - name: malum_gpud
+        run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" renderer/build.sh zig

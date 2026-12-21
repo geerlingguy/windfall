@@ -10,6 +10,8 @@
 #   mac  on a Mac, with the Command Line Tools (meson, ninja, python3 with mako)
 #   zig  on Linux, without Apple's SDK (ZIG=path/to/zig; libelf headers from libelf-dev), as CI and the Altra do
 # Output: build/radeonsi/si_probe (WINDFALL_RADEONSI_BUILD to move it)
+# WINDFALL_AIR=1 (renderer/build.sh sets it): also the AIR front end (DarwinTV's, with radeonsi/air.patch) and the
+# desktop renderer, build/renderer/malum_gpud
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
@@ -30,7 +32,11 @@ fi
 test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d ||
     { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
 MESA="$ROOT/mesa"
-revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2 barrier-1) | sha256 | cut -d' ' -f1)
+AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
+AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
+air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
+revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2 barrier-1
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT"; cat "$HERE/air.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -48,6 +54,17 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         "$tmp/src/util/u_thread.h"
     perl -0pi -e '$i = 0; s/barrier->waiters = 0;/++$i == 1 ? "barrier->waiters = 0;\n   barrier->leaving = 0;" : "barrier->waiters = 0;\n      barrier->leaving = barrier->count;"/ge; $i == 2 or die "u_thread.c: $i waiters resets\n"; s/mtx_unlock\(&barrier->mutex\);(\s*)return true;/const bool last = --barrier->leaving == 0;\n   mtx_unlock(&barrier->mutex);$1return last;/ or die "u_thread.c: return true not found\n"' \
         "$tmp/src/util/u_thread.c"
+    if [ -n "${WINDFALL_AIR:-}" ]; then
+        # HakiOS's AIR front end as DarwinTV ships it (MIT), with Malum's changes (air.patch), built as src/compiler/air
+        mkdir -p "$tmp/src/compiler/air"
+        for f in $AIR_FILES; do
+            curl -fsSL --retry 3 -o "$tmp/src/compiler/air/$f" \
+                "https://raw.githubusercontent.com/elkir0/darwintv/$AIR_COMMIT/tools/gpu/air/$f"
+        done
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air.patch")
+        perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \
+            "$tmp/src/compiler/meson.build"
+    fi
     echo "$revision" > "$tmp/.revision"
     rm -rf "$MESA" "$ROOT/mesa-build"
     mv "$tmp" "$MESA"
@@ -148,7 +165,7 @@ ninja -k 0 -C "$BUILD" src/gallium/drivers/radeonsi/libradeonsi.a > "$ROOT/ninja
     { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
 LIBS=()
 while IFS= read -r l; do LIBS+=("$BUILD/$l"); done < <(ninja -C "$BUILD" -t targets all | sed -n 's/^\(src\/[^:]*\.a\): .*/\1/p' |
-    grep -E '^src/(gallium/(drivers/radeonsi/|winsys/(amdgpu|radeon)/|auxiliary/libgallium(vl)?\.a$)|amd/(common|compiler|addrlib|vpelib|gmlib|lanczoslib)/|compiler/(nir/|spirv/|libcompiler\.a$)|util/|c11/)' |
+    grep -E '^src/(gallium/(drivers/radeonsi/|winsys/(amdgpu|radeon)/|auxiliary/libgallium(vl)?\.a$)|amd/(common|compiler|addrlib|vpelib|gmlib|lanczoslib)/|compiler/(nir/|spirv/|air/|libcompiler\.a$)|util/|c11/)' |
     grep -v test | sort -u)
 ninja -k 0 -C "$BUILD" "${LIBS[@]#"$BUILD/"}" >> "$ROOT/ninja.log" ||
     { grep -E "error:" "$ROOT/ninja.log" | sort | uniq -c | sort -rn | head -40; exit 1; }
@@ -175,3 +192,18 @@ done
 "$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{si_probe,ac_pectin_drm,vram_fixup,mac_stubs}.o "${LIBS[@]}" \
     "${TBDS[@]}" -o "$ROOT/si_probe"
 ls -l "$ROOT/si_probe"
+[ -n "${WINDFALL_AIR:-}" ] || exit 0
+
+# The desktop renderer: Malum's malum_gpud (renderer/metal/rwa) on radeonsi. TARGET_ALTRA selects its Gallium
+# renderer (not Malum's V3D one); it runs on any host Windfall's kernel module serves.
+R="$PROJECT/renderer/metal"
+RINC=("${INC[@]}" -I"$R/rwa" -I"$R" -I"$PROJECT/compiler" -I"$MESA/src/compiler/air" -I"$MESA/src/compiler"
+      -I"$MESA/src/compiler/nir" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir" -I"$BUILD/src/gallium/auxiliary")
+for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$PROJECT/compiler/air_stitch.c"; do
+    "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" -DTARGET_ALTRA=1 -DGALLIUM_RADEONSI "${RINC[@]}" -O2 -g \
+        -std=gnu11 -w -fno-math-errno -fno-trapping-math -c "$f" -o "$ROOT/obj/$(basename "$f" .c).o"
+done
+case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_stitch,air_metal,ac_pectin_drm,vram_fixup,mac_stubs}.o \
+    "${LIBS[@]}" "${TBDS[@]}" -o "$ROOT/malum_gpud"
+ls -l "$ROOT/malum_gpud"
