@@ -870,7 +870,7 @@ static const struct pipe_ent *find_pipeline(const char *label) {
     return NULL;
 }
 
-/* The entries never move, and the worker alone writes build results before publishing PIPE_READY. */
+/* The entries never move, and only the worker that took one writes its build results, before publishing PIPE_READY. */
 static struct rcache *pipeline_slot(const struct pipe_ent *pipeline, unsigned fmt) {
     for (unsigned i = 0; i < nrcache; i++)
         if (rcaches[i].pipeline == pipeline && rcaches[i].fmt == fmt) return &rcaches[i];
@@ -928,8 +928,7 @@ static void build_pipeline(struct rcache *rc) {
         note_sizes(label, rc->r);
 #endif
         char w2[400] = "";
-        if (rwa_module_textures(dev, pe->fs->bc, pe->fs->bcsize, pe->fs->base, rc->td, 16, &rc->ntd, w2,
-                                sizeof w2)) {
+        if (rwa_render_textures(rc->r, rc->td, 16, &rc->ntd, w2, sizeof w2)) {
             printf("textures of %s: %s\n", label, w2);
             rc->ntd = 0;
         }
@@ -949,9 +948,10 @@ static struct rcache *queued_pipeline(void) {
 
 static void *pipeline_worker(void *unused) {
     (void)unused;
-    unsigned warmed = 0, refused = 0;
-    double start = now_ms();
+    static unsigned warmed, refused; /* under pipeline_lock */
+    static double start;
     pthread_mutex_lock(&pipeline_lock);
+    if (!start) start = now_ms();
     for (;;) {
         struct rcache *rc = queued_pipeline();
         if (!rc) {
@@ -961,6 +961,7 @@ static void *pipeline_worker(void *unused) {
         rc->state = PIPE_BUILDING;
         pthread_mutex_unlock(&pipeline_lock);
         build_pipeline(rc);
+        pthread_mutex_lock(&pipeline_lock);
         if (rc->warm) {
             if (rc->r)
                 warmed++;
@@ -972,7 +973,6 @@ static void *pipeline_worker(void *unused) {
                 printf("warmed %u pipelines (%u refused) in %.1f s\n", warmed, refused,
                        (now_ms() - start) / 1e3);
         }
-        pthread_mutex_lock(&pipeline_lock);
         rc->state = PIPE_READY;
 #if TARGET_ALTRA
         pthread_cond_broadcast(&pipeline_done);
@@ -988,11 +988,23 @@ static int start_pipeline_worker(void) {
         pipeline_slot(pe, fmt)->warm = 1; /* at most npipes entries, fewer than the cache capacity */
     }
     nwarm = nrcache;
-    pthread_t worker;
-    int error = pthread_create(&worker, NULL, pipeline_worker, NULL);
-    if (error) {
-        fprintf(stderr, "pipeline worker: %s\n", strerror(error));
-        return -1;
+#if TARGET_ALTRA
+    /* Turning AIR into NIR is most of a build and shares nothing: one core stays free for drawing. The driver's own
+     * part is under the pipe lock. */
+    long workers = sysconf(_SC_NPROCESSORS_ONLN) - 1;
+    workers = workers < 1 ? 1 : workers > 8 ? 8 : workers;
+#else
+    const long workers = 1;
+#endif
+    for (long i = 0; i < workers; i++) {
+        pthread_t worker;
+        int error = pthread_create(&worker, NULL, pipeline_worker, NULL);
+        if (error) {
+            fprintf(stderr, "pipeline worker: %s\n", strerror(error));
+            if (!i) return -1;
+            break;
+        }
+        pthread_detach(worker);
     }
     return 0;
 }

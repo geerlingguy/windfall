@@ -1,0 +1,114 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -6570,6 +6570,10 @@
+    }
+ }
+ 
++static int
++texture_decls(const struct air_shader_info *info, const struct rwa_slot *slots, struct rwa_texture_decl *out,
++              unsigned max, unsigned *count, char *why, size_t why_size);
++
+ /*
+  * What textures a module declares (air_metal.h). Here rather than beside the texture
+  * calls because it is count_resources and slot_shapes that answer it, and those are the
+@@ -6640,28 +6644,38 @@
+       ralloc_free(mem_ctx);
+       return -1;
+    }
+-   const char *name = info.entry_point ? info.entry_point : "the function";
++   struct rwa_slot slots[RWA_MAX_TEXTURES] = { 0 };
++   unsigned buffers = 0, textures = 0, samplers = 0;
++   count_resources(&info, slots, &buffers, &textures, &samplers);
++   slot_shapes(nir, slots, NULL);
++
++   int result = texture_decls(&info, slots, out, max, count, why, why_size);
++   ralloc_free(mem_ctx);
++   return result;
++}
++
++/* The textures of a translated stage, from its interface and its slots: what rwa_module_textures and
++ * rwa_render_textures both report */
++static int
++texture_decls(const struct air_shader_info *info, const struct rwa_slot *slots, struct rwa_texture_decl *out,
++              unsigned max, unsigned *count, char *why, size_t why_size)
++{
++   const char *name = info->entry_point ? info->entry_point : "the function";
+ 
+    /* A slot past the sixteen is refused here and by name, on check_bindings' grounds: a
+     * caller told "three textures" that cannot be told WHICH three would bind the wrong
+     * ones and dispatch over them.
+     */
+-   for (unsigned i = 0; i < info.num_resources; i++) {
+-      const struct air_resource *r = &info.resources[i];
++   for (unsigned i = 0; i < info->num_resources; i++) {
++      const struct air_resource *r = &info->resources[i];
+       if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) &&
+           r->index >= RWA_MAX_TEXTURES) {
+          say(why, why_size, "%s binds a texture at index %u, past the %u slots this "
+                             "library fills", name, r->index, RWA_MAX_TEXTURES);
+-         ralloc_free(mem_ctx);
+          return -1;
+       }
+    }
+ 
+-   struct rwa_slot slots[RWA_MAX_TEXTURES] = { 0 };
+-   unsigned buffers = 0, textures = 0, samplers = 0;
+-   count_resources(&info, slots, &buffers, &textures, &samplers);
+-   slot_shapes(nir, slots, NULL);
+-
+    unsigned n = 0;
+    for (unsigned i = 0; i < RWA_MAX_TEXTURES; i++) {
+       if (!slots[i].sampled && !slots[i].stored)
+@@ -6669,7 +6683,6 @@
+       if (n >= max) {
+          say(why, why_size, "%s declares a texture at slot %u and there is room for %u "
+                             "declaration%s", name, i, max, max == 1 ? "" : "s");
+-         ralloc_free(mem_ctx);
+          return -1;
+       }
+ 
+@@ -6705,8 +6718,8 @@
+        * which this call frees, and a caller printing a table wants the declaration as
+        * its author wrote it rather than this library's reconstruction of it.
+        */
+-      for (unsigned k = 0; k < info.num_resources; k++) {
+-         const struct air_resource *r = &info.resources[k];
++      for (unsigned k = 0; k < info->num_resources; k++) {
++         const struct air_resource *r = &info->resources[k];
+          if ((r->kind != AIR_RESOURCE_TEXTURE && r->kind != AIR_RESOURCE_IMAGE) ||
+              r->index != i || !r->type_name)
+             continue;
+@@ -6717,7 +6730,6 @@
+ 
+    if (count)
+       *count = n;
+-   ralloc_free(mem_ctx);
+    return 0;
+ }
+ 
+@@ -9048,6 +9060,13 @@
+    return bytes;
+ }
+ 
++int
++rwa_render_textures(const struct rwa_render *render, struct rwa_texture_decl *out, unsigned max,
++                    unsigned *count, char *why, size_t why_size)
++{
++   return texture_decls(&render->finfo, render->frag_slots, out, max, count, why, why_size);
++}
++
+ struct rwa_render *
+ rwa_render_create(struct rwa_device *device,
+                   const void *vertex_bitcode, size_t vertex_size,
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -1213,6 +1213,9 @@
+  * declared size (air.buffer_size), or 0 when the shader does not say or reads it as a device buffer. A driver that
+  * copies a client's constants per draw sends that many instead of a guess. */
+ unsigned rwa_render_buffer_bytes(const struct rwa_render *render, int fragment, unsigned index);
++/* What rwa_module_textures says of a pipeline's fragment stage, without translating the module a second time. */
++int rwa_render_textures(const struct rwa_render *render, struct rwa_texture_decl *out, unsigned max,
++			unsigned *count, char *why, size_t why_size);
+ /* How long a pipeline's making took, in milliseconds, by part: translating the fragment stage
+  * and the vertex stage, linking their varyings, and the screen's compiling of each (the
+  * fragment's, then the vertex's). A driver says them for a pipeline that took long: under QEMU

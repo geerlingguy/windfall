@@ -31,15 +31,15 @@ options="-Dbuildtype=release -Dgallium-drivers=llvmpipe,softpipe -Dvulkan-driver
 -Dvideo-codecs= -Dzstd=disabled -Dzlib=enabled -Dshader-cache=enabled -Dvalgrind=disabled -Dlibunwind=disabled"
 
 cd "$W"
-# fetch_air DIR: DarwinTV's AIR front end into DIR, with air.patch applied
+# fetch_air DIR: DarwinTV's AIR front end into DIR, with air.patch and air-textures.patch applied
 fetch_air() {
   mkdir -p "$1"
   for f in air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c \
            air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h; do
     curl -fsS -o "$1/$f" "https://raw.githubusercontent.com/elkir0/darwintv/$air_commit/tools/gpu/air/$f"
   done
-  (cd "$1" && patch -s -p1 < "$wf/radeonsi/air.patch")
-  sha256sum < "$wf/radeonsi/air.patch" > "$1/.air.patch.sha"
+  (cd "$1" && patch -s -p1 < "$wf/radeonsi/air.patch" && patch -s -p1 < "$wf/radeonsi/air-textures.patch")
+  cat "$wf"/radeonsi/air{,-textures}.patch | sha256sum > "$1/.air.patch.sha"
 }
 if [ ! -d mesa ]; then
   git clone -q --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git mesa.new
@@ -47,8 +47,8 @@ if [ ! -d mesa ]; then
   git -C mesa.new apply "$wf/radeonsi/mesa.patch"
   fetch_air mesa.new/src/compiler/air
   mv mesa.new mesa
-elif ! sha256sum < "$wf/radeonsi/air.patch" | cmp -s - mesa/src/compiler/air/.air.patch.sha; then
-  # air.patch changed (or this tree predates the check): the front end again, from its pristine files
+elif ! cat "$wf"/radeonsi/air{,-textures}.patch | sha256sum | cmp -s - mesa/src/compiler/air/.air.patch.sha; then
+  # A patch changed (or this tree predates the check): the front end again, from its pristine files
   rm -rf mesa/src/compiler/air.new && fetch_air mesa/src/compiler/air.new
   rm -rf mesa/src/compiler/air && mv mesa/src/compiler/air.new mesa/src/compiler/air
 fi
