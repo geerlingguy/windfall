@@ -44,7 +44,9 @@ fi
 linux="${WINDFALL_LINUX_PM:-$root/build/linux-pm-v6.18}"
 "$here/pm/fetch.sh" "$linux"
 amd="$linux/drivers/gpu/drm/amd"
-pminc="-I$here/pm/shim -I$here/pm -I$amd/pm/powerplay/inc -I$amd/pm/powerplay/hwmgr -I$amd/pm/powerplay/smumgr"
+# atom-types.h takes the byte order from __BIG_ENDIAN, which libc always defines (as a constant): say it here,
+# or every ATOM bitfield (the engine PLL's clock input among them) gets the big-endian layout.
+pminc="-DATOM_BIG_ENDIAN=0 -I$here/pm/shim -I$here/pm -I$amd/pm/powerplay/inc -I$amd/pm/powerplay/hwmgr -I$amd/pm/powerplay/smumgr"
 pminc="$pminc -I$amd/include -I$amd/include/asic_reg -I$linux/include"
 for src in "$amd"/pm/powerplay/hwmgr/*.c "$amd"/pm/powerplay/smumgr/*.c "$here"/pm/pectin_pm.c \
     "$here"/pm/pectin_pm_dump.c "$here"/pm/stubs_other.c; do
