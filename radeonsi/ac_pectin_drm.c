@@ -1082,7 +1082,7 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    const bool gtt = gtt_free_list && req->preferred_heap == AMDGPU_GEM_DOMAIN_GTT;
    /* Above the CPU's window when there is room: GPU-only buffers, and large ones the CPU needn't reach (radeonsi
     * reads and fills VRAM buffers through staging copies; Linux would move them on a CPU map, which we can't) */
-   const bool high = high_free_list && !gtt &&
+   const bool high = high_free_list && !(req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) &&
                      ((req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) ||
                       (!(req->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) && req->alloc_size >= (4u << 20)));
    if (!(gtt && vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset)) &&
