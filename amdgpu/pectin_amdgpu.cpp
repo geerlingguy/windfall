@@ -2114,7 +2114,7 @@ void usage() {
             "       sudo pectin-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
-            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--[no-]mclk-high]\n"
+            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--[no-]mclk-high]\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
@@ -2218,7 +2218,7 @@ int main(int argc, char **argv) {
     int pcieGen = 0;
     int fanPct = -1;
     bool noPm = false, mclkHigh = false, noMclkHigh = false;
-    uint32_t powerLimitW = 0, sclkMaxMHz = 0, mclkMaxMHz = 0;
+    uint32_t powerLimitW = 0, sclkMaxMHz = 0, mclkMaxMHz = 0, ppFeature = 0;
     int mclkLevel = -1;
     const char *regList = nullptr, *regWrites = nullptr;
     int regSe = -1;
@@ -2253,6 +2253,7 @@ int main(int argc, char **argv) {
         else if (a == "--power-limit" && i + 1 < argc) powerLimitW = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--sclk-max" && i + 1 < argc) sclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk-max" && i + 1 < argc) mclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
+        else if (a == "--pp-feature" && i + 1 < argc) ppFeature = uint32_t(strtoul(argv[++i], nullptr, 0));
         else if (a == "--fan" && i + 1 < argc) fanPct = int(strtol(argv[++i], nullptr, 10));
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
@@ -2361,6 +2362,7 @@ int main(int argc, char **argv) {
         pm.power_limit_w = powerLimitW;
         pm.sclk_max_mhz = sclkMaxMHz;
         pm.mclk_max_mhz = mclkMaxMHz;
+        pm.pp_feature = ppFeature;
         // The board's default (WF_CAP_MCLK_HIGH): the Altra pins the memory clock (its scanout blit starved the
         // display FIFO at 300 MHz); the Pi 5 doesn't (the RX 580 dropped off the bus with it pinned).
         if (!mclkHigh && !noMclkHigh && (kernel_caps() & WF_CAP_MCLK_HIGH)) {

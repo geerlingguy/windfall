@@ -209,6 +209,8 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
                               CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X4 | CAIL_ASIC_PCIE_LINK_WIDTH_SUPPORT_X8;
     /* amdgpu_pp_feature_mask default (0xfff7bfff), without AVFS and PCIe DPM (see above) */
     g_adev.pm.pp_feature = 0xfff7bfff & ~(PP_AVFS_MASK | PP_PCIE_DPM_MASK);
+    if (host->pp_feature) g_adev.pm.pp_feature = host->pp_feature;
+    printf("pm: feature mask 0x%x\n", g_adev.pm.pp_feature);
     g_adev.pm.ac_power = true;
     g_adev.gmc.vram_width = host->vram_width;
     g_adev.gmc.vram_type = AMDGPU_VRAM_TYPE_GDDR5;
