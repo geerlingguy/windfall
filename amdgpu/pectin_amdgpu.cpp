@@ -637,8 +637,26 @@ void clean(const void *p, uint64_t bytes) {
 }
 
 // Submits the queued copies and waits for them (the host area is reused next).
-bool flush() {
-    if (!g.n) return true;
+uint32_t g_unwaited = 0; // fence of a submit() whose packets may still run; the IB is theirs until then
+
+// true once those packets have run; 'wait' false: just asks
+bool submitted_done(bool wait) {
+    if (!g_unwaited) return true;
+    if (wait) {
+        if (!accel_wait(nullptr, g_unwaited)) return false;
+    } else {
+        const uint64_t in[2] = {g_unwaited, 0};
+        uint64_t last = 0;
+        uint32_t n = 1;
+        if (IOConnectCallScalarMethod(g_accel, WF_SEL_WAIT, in, 2, &last, &n) != KERN_SUCCESS) return false;
+    }
+    g_unwaited = 0;
+    return true;
+}
+
+// Starts the packets on the card; 0 when it could not.
+uint32_t submit() {
+    if (!submitted_done(true)) return 0;
     g.ib[g.n - 6] |= 1u << 31;  // last packet's header word: CP_SYNC
     g.ib[g.n - 1] &= ~(1u << 21); // ...and write confirm
     while (g.n & 7) g.ib[g.n++] = pk3(kNop, 0x3fff);
@@ -646,15 +664,21 @@ bool flush() {
     volatile uint32_t *dst = g.aperture + (g.ibOff >> 2);
     for (uint32_t i = 0; i < g.n; ++i) dst[i] = g.ib[i];
     __asm__ volatile("dsb sy" ::: "memory");
-    timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     const uint32_t fence = accel_submit(nullptr, g.fbMc + g.ibOff, g.n);
-    const bool ok = fence && accel_wait(nullptr, fence);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    g.gpuMs += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     ++g.submits;
     g.n = g.packets = 0;
     g.used = 0;
+    return fence;
+}
+
+bool flush() {
+    if (!g.n) return true;
+    timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const uint32_t fence = submit();
+    const bool ok = fence && accel_wait(nullptr, fence);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    g.gpuMs += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     return ok;
 }
 
@@ -909,6 +933,7 @@ struct RxsFollower {
     volatile RvRxsAck *ack = nullptr;
     uint64_t gen = 0, used = 0, pending = 0; // generation followed, newest frame flipped to, flip not yet latched
     uint64_t shownMc = 0;
+    uint32_t dmg[4] = {};                    // x0, y0, x1, y1 changed since take_damage()
     bool on = false;
     double retryAt = 0;
     uint64_t lastHead = 0;
@@ -1027,6 +1052,15 @@ struct RxsFollower {
             ++raced;
             return on;
         }
+        for (uint64_t k = used + 1; k <= pick; ++k) {
+            const volatile RvRxsRect *r = &f->rect[k % RV_RXS_RING];
+            const uint32_t x0 = r->x0, y0 = r->y0, x1 = r->x1, y1 = r->y1;
+            uint32_t i3, f3, p3;
+            const bool known = on && pick - used < RV_RXS_RING && x1 > x0 && y1 > y0 && x1 <= W && y1 <= H &&
+                               entry(k, i3, f3, p3);
+            add_damage(known ? x0 : 0, known ? y0 : 0, known ? x1 : W, known ? y1 : H);
+            if (!known) break;
+        }
         if (!on) printf("  showing WindowServer's own frames from VRAM (no copies), at the Pi's swaps\n");
         on = true;
         shownMc = f->mc[index];
@@ -1038,9 +1072,60 @@ struct RxsFollower {
         return on;
     }
 
+    void add_damage(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        const bool none = dmg[2] <= dmg[0];
+        dmg[0] = none ? x0 : std::min(dmg[0], x0);
+        dmg[1] = none ? y0 : std::min(dmg[1], y0);
+        dmg[2] = none ? x1 : std::max(dmg[2], x1);
+        dmg[3] = none ? y1 : std::max(dmg[3], y1);
+    }
+
     // Stop: WindowServer sees no heartbeat and goes back to the Pi's display.
     void close() {
         if (ack) __atomic_store_n(&ack->beat, 0ull, __ATOMIC_RELEASE);
+    }
+};
+
+// While the card shows WindowServer's frames from VRAM, nothing draws into the Pi's framebuffer: the card's copy
+// engine writes the changed area there, at most 30 times a second and in pieces the flips never wait for.
+struct PiCopy {
+    uint32_t job[4] = {}, y = 0; // the area being copied, its next row
+    uint64_t to = 0, bytes = 0;
+    double next = 0, flagAt = -1;
+    bool off = false;
+
+    bool step(RxsFollower &rxs, double now, uint64_t piAddr, uint32_t pw, uint32_t ph, uint32_t ppitch) {
+        if (now - flagAt >= 0.5) {
+            flagAt = now;
+            off = access("/private/tmp/pectin_rx_scanout_nopi", F_OK) == 0;
+        }
+        if (off || !submitted_done(false)) return true;
+        const uint32_t w = std::min(pw, g.W), h = std::min(ph, g.H);
+        if (piAddr != to) { // another framebuffer: all of it
+            to = piAddr;
+            y = job[3] = 0;
+            rxs.add_damage(0, 0, g.W, g.H);
+        }
+        if (y >= job[3]) {
+            if (now < next || rxs.dmg[2] <= rxs.dmg[0]) return true;
+            next = now + 1.0 / 30;
+            job[0] = std::min(rxs.dmg[0], w), job[1] = std::min(rxs.dmg[1], h);
+            job[2] = std::min(rxs.dmg[2], w), job[3] = std::min(rxs.dmg[3], h);
+            y = job[1];
+            memset(rxs.dmg, 0, sizeof rxs.dmg);
+            if (job[2] <= job[0]) y = job[3];
+        }
+        // Rows go one packet each (the pitches may differ); at most 1 MiB, ~2 ms of the x1 link, at a time.
+        const uint32_t n = (job[2] - job[0]) * 4;
+        const uint64_t rowBytes = uint64_t(g.pitch) * 4, from = g.scanMc;
+        g.scanMc = to; // packet() writes relative to the scanout surface
+        for (uint32_t k = 0; y < job[3] && k + n <= 1u << 20 && g.n + 7 + 8 <= kIbBytes / 4; ++y, k += n) {
+            packet(rxs.shownMc + y * rowBytes + job[0] * 4 - g.hostMc, uint64_t(y) * ppitch + job[0] * 4, n);
+            bytes += n;
+        }
+        g.scanMc = from;
+        if (g.n && !(g_unwaited = submit())) return false;
+        return true;
     }
 };
 
@@ -1107,6 +1192,8 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     double wGpuMs = 0, lastCopy = -1, lastFull = -1, reportAt = 5, windowStart = 0;
     DamageReader damage;
     RxsFollower rxs;
+    PiCopy pi;
+    uint64_t wPi = 0;
     uint64_t wRxs = 0;
     bool wasRxs = false;
     uint64_t wHead = 0; // WindowServer's record count at the window's start: frames it presented
@@ -1136,6 +1223,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             last[0] = last[1] = ~0ull;
         }
         wasRxs = rxsOn;
+        if (rxsOn && !pi.step(rxs, t, v[0], uint32_t(v[1]), uint32_t(v[1] >> 32), uint32_t(v[2]))) return 1;
         // A flipping desktop shows each new picture once; a single buffer is redrawn in place.
         if (!rxsOn && (flipped || t - lastCopy >= (flips ? 1.0 : period))) {
             const uint64_t src = v[0];
@@ -1252,6 +1340,8 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                        "%llu lost a race, %llu fence waits)", (rxs.frames - wRxs) / span,
                        (unsigned long long)rxs.matched, (unsigned long long)rxs.untagged, (unsigned long long)rxs.late,
                        (unsigned long long)rxs.raced, (unsigned long long)rxs.fenceWaits);
+            if (pi.bytes > wPi) printf(", %.1f MB/s to the Pi's display", (pi.bytes - wPi) / span / 1e6);
+            wPi = pi.bytes;
             wRxs = rxs.frames;
             wHead = damage.used;
             printf("\n");
