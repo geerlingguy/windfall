@@ -20,6 +20,7 @@ mode="${1:-$( [ "$(uname)" = Darwin ] && echo mac || echo zig )}"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 mkdir -p "$ROOT"
 ROOT="$(cd "$ROOT" && pwd)"
+export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
 
 if [ ! -f "$ARCHIVE" ]; then
     mkdir -p "$(dirname "$ARCHIVE")"
