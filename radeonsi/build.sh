@@ -30,7 +30,7 @@ fi
 test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d ||
     { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
 MESA="$ROOT/mesa"
-revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2) | sha256 | cut -d' ' -f1)
+revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2 barrier-1) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -41,6 +41,13 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         "$tmp/src/amd/common/ac_gpu_info.c"
     grep -q '^#include <stdlib.h>' "$tmp/src/amd/common/ac_gpu_info.c" ||
         perl -0pi -e 's/^(#include )/#include <stdlib.h>\n$1/m' "$tmp/src/amd/common/ac_gpu_info.c"
+    # macOS has no pthread barrier, and Mesa's fallback util_barrier_wait() returned true in every thread, so
+    # util_queue_finish_execute() could destroy the barrier while another thread still woke from it: si_probe froze
+    # on exit with an empty shader cache (RSI-9, 4 of 12; 0 of 24 with this). Only the last thread out gets true.
+    perl -0pi -e '$n = s/^(\s*)unsigned waiters;/$1unsigned waiters;\n$1unsigned leaving;/m; $n or die "u_thread.h: waiters not found\n"' \
+        "$tmp/src/util/u_thread.h"
+    perl -0pi -e '$i = 0; s/barrier->waiters = 0;/++$i == 1 ? "barrier->waiters = 0;\n   barrier->leaving = 0;" : "barrier->waiters = 0;\n      barrier->leaving = barrier->count;"/ge; $i == 2 or die "u_thread.c: $i waiters resets\n"; s/mtx_unlock\(&barrier->mutex\);(\s*)return true;/const bool last = --barrier->leaving == 0;\n   mtx_unlock(&barrier->mutex);$1return last;/ or die "u_thread.c: return true not found\n"' \
+        "$tmp/src/util/u_thread.c"
     echo "$revision" > "$tmp/.revision"
     rm -rf "$MESA" "$ROOT/mesa-build"
     mv "$tmp" "$MESA"
