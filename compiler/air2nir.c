@@ -4391,6 +4391,18 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          return;
       }
    }
+   if (starts(name, "air.fence_") && parse_tex_dim_suffix(name + 10) >= 0) {
+      /* t.fence(): this thread's later reads of the texture see its earlier writes */
+      struct aval *tex = get_tex(c, LLVMGetOperand(inst, 0));
+      if (!tex || tex->kind != AV_TEXTURE) {
+         fail(c, "texture fence on a non-argument texture");
+         return;
+      }
+      if (tex->res != ~0u)
+         nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_image);
+      return;
+   }
    if (starts(name, "air.simdgroup_matrix_")) {
       emit_sgmat_call(c, inst, name, nargs);
       return;
@@ -4549,8 +4561,15 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       return;
    }
    nir_def *a[4] = { 0 };
-   for (unsigned i = 0; i < nargs && i < 4; i++)
+   for (unsigned i = 0; i < nargs && i < 4; i++) {
+      const struct aval *v = get(c, LLVMGetOperand(inst, i));
+      if (v && (v->kind == AV_TEXTURE || v->kind == AV_SAMPLER)) {
+         /* every texture intrinsic known here has returned above */
+         fail(c, "AIR intrinsic %s not supported yet", name);
+         return;
+      }
       a[i] = getd(c, LLVMGetOperand(inst, i));
+   }
    if (c->failed)
       return;
    nir_def *d = NULL;

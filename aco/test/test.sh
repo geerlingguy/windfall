@@ -21,7 +21,7 @@ c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" 
 
 "$BIN/llvm-as" "$HERE/textures.ll" -o "$OUT/textures.air"
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --all
-# Each kernel's image instructions, in order. "glc" on the reads of accumulate: they must see its own writes.
+# Each kernel's image instructions, in order. "glc" on the reads of accumulate and fenced: they must see its own writes.
 # No "d16" anywhere: Polaris returns 16-bit texels unpacked, which this ACO doesn't expect.
 expect() {
     local kernel="$1" want="$2" got
@@ -47,5 +47,7 @@ expect sample_arg "image_sample_lz image_store"
 expect sample_expr "image_sample_lz image_store"
 expect sample_3d "image_sample_lz image_store"
 expect size_uint ""
+expect size_level ""
 expect accumulate "image_load+glc image_store image_load+glc image_store"
+expect fenced "image_load+glc image_store image_load+glc image_store"
 exit "$FAILED"

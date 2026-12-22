@@ -250,14 +250,15 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:kTextureSource options:nil error:&err];
     check(lib != nil, [NSString stringWithFormat:@"compile the texture kernels%s", lib ? "" : err.description.UTF8String]);
+    if (!lib) return;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso = [NSMutableDictionary dictionary];
     for (NSString *name in @[ @"tex_copy", @"tex_half", @"tex_sample", @"tex_layers", @"tex_twice", @"tex_size" ]) {
         id<MTLFunction> fn = [lib newFunctionWithName:name];
         NSError *perr = nil;
         id<MTLComputePipelineState> p = fn ? [dev newComputePipelineStateWithFunction:fn error:&perr] : nil;
-        check(p != nil, [NSString stringWithFormat:@"pipeline %@%s", name, p ? "" : perr.localizedDescription.UTF8String]);
-        if (!p) return;
-        pso[name] = p;
+        check(p != nil, p ? [NSString stringWithFormat:@"pipeline %@", name]
+                          : [NSString stringWithFormat:@"pipeline %@ (%@)", name, perr.localizedDescription]);
+        if (p) pso[name] = p; /* without it, the checks that need this kernel fail and the others still run */
     }
     enum { W = 101, H = 37 };
     static uint8_t in[H][W][4], out[H][W][4];
@@ -271,7 +272,7 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     [a getBytes:out bytesPerRow:W * 4 fromRegion:all mipmapLevel:0];
     check(!memcmp(in, out, sizeof in), @"replaceRegion: then getBytes:");
 
-    BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+    BOOL ran = pso[@"tex_copy"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso[@"tex_copy"]];
         [e setTexture:a atIndex:0];
         [e setTexture:b atIndex:1];
@@ -318,7 +319,7 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     check(ran && !wrong, [NSString stringWithFormat:@"blit buffer to texture to texture to buffer (%lu wrong)", (unsigned long)wrong]);
 
     id<MTLTexture> half = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatRGBA16Float, W, H, 1)];
-    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+    ran = pso[@"tex_half"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso[@"tex_half"]];
         [e setTexture:half atIndex:0];
         [e dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
@@ -343,7 +344,7 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     static const float at[8] = {0.375f, 0.625f, 0.5f, 0.5f, -1.0f, 0.125f, 0.25f, 0.875f};
     const float want[4] = {(2 * 4 + 1) * 4, (1.5f * 4 + 1.5f) * 4, 0, (3 * 4 + 0.5f) * 4};
     id<MTLBuffer> got = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+    ran = pso[@"tex_sample"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso[@"tex_sample"]];
         [e setTexture:f atIndex:0];
         [e setSamplerState:linear atIndex:0];
@@ -365,7 +366,7 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
                                                         levels:NSMakeRange(1, 1) slices:NSMakeRange(1, 2)];
     id<MTLBuffer> layers = [dev newBufferWithLength:50 * 30 * 4 * 2 options:MTLResourceStorageModeShared];
     check(view.width == 50 && view.height == 30, @"a view of level 1 of a mipmapped array");
-    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+    ran = pso[@"tex_layers"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso[@"tex_layers"]];
         [e setTexture:view atIndex:0];
         [e dispatchThreads:MTLSizeMake(50, 30, 2) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -385,7 +386,7 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLBuffer> lb = [dev newBufferWithLength:align * 17 options:MTLResourceStorageModeShared];
     for (NSUInteger i = 0; i < align * 17 / 4; ++i) ((uint32_t *)lb.contents)[i] = (uint32_t)i;
     id<MTLTexture> lt = [lb newTextureWithDescriptor:tex_desc(MTLPixelFormatR32Uint, 40, 16, 1) offset:align bytesPerRow:align];
-    ran = lt && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+    ran = lt && pso[@"tex_twice"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso[@"tex_twice"]];
         [e setTexture:lt atIndex:0];
         [e dispatchThreads:MTLSizeMake(40, 16, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -397,7 +398,7 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 
     id<MTLTexture> mips = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatRGBA8Unorm, 100, 60, 5)];
     id<MTLBuffer> sizes = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
-    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+    ran = pso[@"tex_size"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso[@"tex_size"]];
         [e setTexture:mips atIndex:0];
         [e setBuffer:sizes offset:0 atIndex:0];

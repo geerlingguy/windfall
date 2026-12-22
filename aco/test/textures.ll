@@ -7,7 +7,9 @@
 ;   size_uint:   b[0] = uint4(in.get_width(), in.get_height(), in.get_array_size(), in.get_num_mip_levels())
 ;   copy_half:   copy_2d with half4 texels
 ;   sample_3d:   out.write(in.sample(s, float3(gid.xyx) * 0.5), gid)              texture3d, constexpr sampler
-;   accumulate:  t.write(t.read(gid) + 1, gid), twice                             access::read_write
+;   accumulate:  t.write(t.read(gid) + 1, gid), twice, a barrier between          access::read_write
+;   fenced:      the same with uint texels and t.fence() between
+;   size_level:  b[0] = uint4(t.get_width(), t.get_height(), t.get_num_mip_levels(), t.get_width(1))
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -28,6 +30,12 @@ declare i32 @air.get_array_size_texture_2d_array(ptr addrspace(1))
 declare i32 @air.get_num_mip_levels_texture_2d_array(ptr addrspace(1))
 declare ptr addrspace(2) @air.get_read_sampler()
 declare void @air.wg.barrier(i32, i32)
+declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)
+declare void @air.fence_texture_2d(ptr addrspace(1))
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+declare i32 @air.get_height_texture_2d(ptr addrspace(1), i32)
+declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
 declare <2 x float> @air.convert.f.v2f32.u.v2i32(<2 x i32>)
 
 define void @copy_2d(ptr addrspace(1) %in, ptr addrspace(1) %out, <2 x i32> %gid) {
@@ -95,6 +103,33 @@ define void @accumulate(ptr addrspace(1) %t, <2 x i32> %gid) {
   ret void
 }
 
+define void @fenced(ptr addrspace(1) %t, <2 x i32> %gid) {
+  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %v = extractvalue { <4 x i32>, i8 } %r, 0
+  %a = add <4 x i32> %v, <i32 1, i32 1, i32 1, i32 1>
+  call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %t, <2 x i32> %gid, <4 x i32> %a, i32 0, i32 3)
+  call void @air.fence_texture_2d(ptr addrspace(1) %t)
+  %r2 = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %v2 = extractvalue { <4 x i32>, i8 } %r2, 0
+  %a2 = add <4 x i32> %v2, <i32 1, i32 1, i32 1, i32 1>
+  call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %t, <2 x i32> %gid, <4 x i32> %a2, i32 0, i32 3)
+  ret void
+}
+
+define void @size_level(ptr addrspace(1) %in, ptr addrspace(1) %b) {
+  %w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %in, i32 0)
+  %h = call i32 @air.get_height_texture_2d(ptr addrspace(1) %in, i32 0)
+  %m = call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %in)
+  %w1 = call i32 @air.get_width_texture_2d(ptr addrspace(1) %in, i32 1)
+  %v0 = insertelement <4 x i32> poison, i32 %w, i64 0
+  %v1 = insertelement <4 x i32> %v0, i32 %h, i64 1
+  %v2 = insertelement <4 x i32> %v1, i32 %m, i64 2
+  %v3 = insertelement <4 x i32> %v2, i32 %w1, i64 3
+  store <4 x i32> %v3, ptr addrspace(1) %b, align 16
+  ret void
+}
+
 define void @copy_half(ptr addrspace(1) %in, ptr addrspace(1) %out, <2 x i32> %gid) {
   %s = call ptr addrspace(2) @air.get_read_sampler()
   %r = call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %in, ptr addrspace(2) %s, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 0)
@@ -113,7 +148,7 @@ define void @sample_3d(ptr addrspace(1) %in, ptr addrspace(1) %out, <2 x i32> %g
   ret void
 }
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8}
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10}
 !0 = !{}
 !1 = !{ptr @copy_2d, !0, !11}
 !2 = !{ptr @copy_array, !0, !12}
@@ -123,6 +158,10 @@ define void @sample_3d(ptr addrspace(1) %in, ptr addrspace(1) %out, <2 x i32> %g
 !6 = !{ptr @accumulate, !0, !16}
 !7 = !{ptr @copy_half, !0, !17}
 !8 = !{ptr @sample_3d, !0, !18}
+!9 = !{ptr @fenced, !0, !19}
+!10 = !{ptr @size_level, !0, !15}
+!19 = !{!35, !34}
+!35 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<uint, read_write>", !"air.arg_name", !"t"}
 !17 = !{!27, !28, !30}
 !18 = !{!29, !21, !30}
 !27 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<half, sample>", !"air.arg_name", !"in"}
