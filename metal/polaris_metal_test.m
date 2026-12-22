@@ -236,9 +236,10 @@ static NSString *const kTextureSource = @
     "}\n"
     "kernel void tex_level_write(texture2d<uint, access::write> out [[texture(0)]], constant uint &lod [[buffer(0)]],\n"
     "                            uint2 p [[thread_position_in_grid]]) { out.write(uint4(p.x + 100 * p.y + 7), p, lod); }\n"
-    "kernel void tex_level_read(texture2d<uint> in [[texture(0)]], constant uint &lod [[buffer(0)]],\n"
-    "                           device uint *out [[buffer(1)]], uint2 p [[thread_position_in_grid]],\n"
-    "                           uint2 size [[threads_per_grid]]) { out[p.x + size.x * p.y] = in.read(p, lod).x; }\n";
+    "kernel void tex_level_read(texture2d<uint> in [[texture(0)]], constant uint2 &level [[buffer(0)]],\n"
+    "                           device uint *out [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    out[p.x + level.y * p.y] = in.read(p, level.x).x; /* level: its number and width */\n"
+    "}\n";
 static MTLTextureDescriptor *tex_desc(MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger levels) {
     MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
     d.textureType = MTLTextureType2D;
@@ -399,52 +400,58 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             }
     }
 
-    /* every level by its number, in the whole texture and in a view from level 1: the GPU derives the addresses */
-    id<MTLTexture> levels = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatR32Uint, 100, 60, 4)];
-    id<MTLTexture> from1 = [levels newTextureViewWithPixelFormat:MTLPixelFormatR32Uint textureType:MTLTextureType2D
-                                                          levels:NSMakeRange(1, 3) slices:NSMakeRange(0, 1)];
-    static uint32_t texels[60 * 100];
-    for (uint32_t l = 0; l < 4; ++l) {
-        for (uint32_t i = 0; i < 6000; ++i) texels[i] = i + 1000000 * (l + 1);
-        [levels replaceRegion:MTLRegionMake2D(0, 0, 100 >> l, 60 >> l) mipmapLevel:l withBytes:texels bytesPerRow:(100 >> l) * 4];
+    /* every level by its number, in the whole texture and in a view from level 1: the GPU derives the addresses.
+     * 66x34 rounds up to other powers of two before halving than after */
+    static const uint32_t mip_sizes[2][2] = {{100, 60}, {66, 34}};
+    for (int n = 0; n < 2; ++n) {
+        const uint32_t w0 = mip_sizes[n][0], h0 = mip_sizes[n][1];
+        id<MTLTexture> levels = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatR32Uint, w0, h0, 4)];
+        id<MTLTexture> from1 = [levels newTextureViewWithPixelFormat:MTLPixelFormatR32Uint textureType:MTLTextureType2D
+                                                              levels:NSMakeRange(1, 3) slices:NSMakeRange(0, 1)];
+        static uint32_t texels[60 * 100];
+        for (uint32_t l = 0; l < 4; ++l) {
+            for (uint32_t i = 0; i < 6000; ++i) texels[i] = i + 1000000 * (l + 1);
+            [levels replaceRegion:MTLRegionMake2D(0, 0, w0 >> l, h0 >> l) mipmapLevel:l withBytes:texels bytesPerRow:(w0 >> l) * 4];
+        }
+        for (uint32_t l = 0; l < 4; ++l)
+            for (uint32_t first = 0; first <= (l ? 1 : 0); ++first) {
+                const uint32_t w = w0 >> l, h = h0 >> l;
+                const struct { uint32_t lod, width; } at_level = {l - first, w};
+                id<MTLTexture> tex = first ? from1 : levels;
+                id<MTLBuffer> read = [dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+                ran = tex && pso[@"tex_level_read"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"tex_level_read"]];
+                    [e setTexture:tex atIndex:0];
+                    [e setBytes:&at_level length:sizeof at_level atIndex:0];
+                    [e setBuffer:read offset:0 atIndex:1];
+                    [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                });
+                wrong = 0;
+                for (uint32_t i = 0; i < w * h; ++i) wrong += ((const uint32_t *)read.contents)[i] != i + 1000000 * (l + 1);
+                check(ran && !wrong, [NSString stringWithFormat:@"a kernel reads level %u of %ux%u%s (%lu wrong, starts %u)", l, w0, h0,
+                                                                first ? " through a view from level 1" : "", (unsigned long)wrong,
+                                                                *(const uint32_t *)read.contents]);
+            }
+        for (uint32_t l = 0; l < 4; ++l)
+            for (uint32_t first = 0; first <= (l ? 1 : 0); ++first) {
+                const uint32_t w = w0 >> l, h = h0 >> l, lod = l - first;
+                id<MTLTexture> tex = first ? from1 : levels;
+                memset(texels, 0, sizeof texels);
+                [levels replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l withBytes:texels bytesPerRow:w * 4];
+                ran = tex && pso[@"tex_level_write"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"tex_level_write"]];
+                    [e setTexture:tex atIndex:0];
+                    [e setBytes:&lod length:sizeof lod atIndex:0];
+                    [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                });
+                [levels getBytes:texels bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l];
+                wrong = 0;
+                for (uint32_t i = 0; i < w * h; ++i) wrong += texels[i] != i % w + 100 * (i / w) + 7;
+                check(ran && !wrong, [NSString stringWithFormat:@"a kernel writes level %u of %ux%u%s (%lu wrong, starts %u)", l, w0, h0,
+                                                                first ? " through a view from level 1" : "", (unsigned long)wrong,
+                                                                texels[0]]);
+            }
     }
-    for (uint32_t l = 0; l < 4; ++l)
-        for (uint32_t first = 0; first <= (l ? 1 : 0); ++first) {
-            const uint32_t w = 100 >> l, h = 60 >> l, lod = l - first;
-            id<MTLTexture> tex = first ? from1 : levels;
-            id<MTLBuffer> read = [dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
-            ran = tex && pso[@"tex_level_read"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
-                [e setComputePipelineState:pso[@"tex_level_read"]];
-                [e setTexture:tex atIndex:0];
-                [e setBytes:&lod length:sizeof lod atIndex:0];
-                [e setBuffer:read offset:0 atIndex:1];
-                [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            });
-            wrong = 0;
-            for (uint32_t i = 0; i < w * h; ++i) wrong += ((const uint32_t *)read.contents)[i] != i + 1000000 * (l + 1);
-            check(ran && !wrong, [NSString stringWithFormat:@"a kernel reads level %u%s (%lu wrong, starts %u)", l,
-                                                            first ? " through a view from level 1" : "", (unsigned long)wrong,
-                                                            *(const uint32_t *)read.contents]);
-        }
-    for (uint32_t l = 0; l < 4; ++l)
-        for (uint32_t first = 0; first <= (l ? 1 : 0); ++first) {
-            const uint32_t w = 100 >> l, h = 60 >> l, lod = l - first;
-            id<MTLTexture> tex = first ? from1 : levels;
-            memset(texels, 0, sizeof texels);
-            [levels replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l withBytes:texels bytesPerRow:w * 4];
-            ran = tex && pso[@"tex_level_write"] && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
-                [e setComputePipelineState:pso[@"tex_level_write"]];
-                [e setTexture:tex atIndex:0];
-                [e setBytes:&lod length:sizeof lod atIndex:0];
-                [e dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            });
-            [levels getBytes:texels bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l];
-            wrong = 0;
-            for (uint32_t i = 0; i < w * h; ++i) wrong += texels[i] != i % w + 100 * (i / w) + 7;
-            check(ran && !wrong, [NSString stringWithFormat:@"a kernel writes level %u%s (%lu wrong, starts %u)", l,
-                                                            first ? " through a view from level 1" : "", (unsigned long)wrong,
-                                                            texels[0]]);
-        }
 
     /* a texture on a shared buffer, read and written by one kernel */
     const NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatR32Uint];

@@ -21,6 +21,7 @@ static int failures, checks;
 static uint32_t bits(const uint32_t *d, unsigned word, unsigned lo, unsigned n) {
    return d[word] >> lo & (n == 32 ? ~0u : (1u << n) - 1);
 }
+static uint32_t pow2(uint32_t n) { uint32_t p = 1; while (p < n) p *= 2; return p; }
 static uint32_t mip(uint32_t size, uint32_t level) { return size >> level ? size >> level : 1; }
 
 static const uint32_t formats[] = {1,  10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 30, 31, 32,  33,  34,  53,  54,  55,  60,  62, 63, 64,
@@ -42,6 +43,14 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
       CHECK(t.level[l].offset % 256 == 0 && t.level[l].pitch % 8 == 0, "%s: level %u alignment", what, l);
       CHECK(t.level[l].pitch >= mip(w, l) * t.bpp, "%s: level %u pitch %u", what, l, t.level[l].pitch);
       CHECK(t.level[l].slice_bytes >= (uint64_t)t.level[l].pitch * mip(h, l), "%s: level %u slice", what, l);
+      if (levels > 1) { /* the GPU pads every size to a power of two, level 0 too */
+         CHECK(t.level[l].pitch == pow2(t.level[l].pitch) && t.level[l].pitch >= t.bpp * pow2(mip(w, l)) &&
+                  t.level[l].slice_bytes % ((uint64_t)t.level[l].pitch * pow2(mip(h, l))) == 0,
+               "%s: level %u pitch %u, slice of %llu", what, l, t.level[l].pitch, (unsigned long long)t.level[l].slice_bytes);
+         CHECK(!l || t.level[l].offset >= t.level[l - 1].offset + pow2(type == PACO_TEX_3D ? mip(d, l - 1) : layers) *
+                                                                      t.level[l - 1].slice_bytes,
+               "%s: level %u starts at %llu", what, l, (unsigned long long)t.level[l].offset);
+      }
       end = t.level[l].offset + slices * t.level[l].slice_bytes;
    }
    CHECK(end <= t.size, "%s: %llu bytes, size %llu", what, (unsigned long long)end, (unsigned long long)t.size);

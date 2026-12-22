@@ -20,6 +20,7 @@
 #include "ac_gpu_info.h"
 #include "ac_surface.h"
 #include "amdgfxregs.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/macros.h"
@@ -134,6 +135,8 @@ compute_surface(const struct paco_texture_layout *t, struct radeon_surf *surf)
       .blk_h = 1,
       .bpe = t->bpp,
       .surf_flags = RADEON_SURF_DISABLE_DCC | RADEON_SURF_NO_FMASK | RADEON_SURF_NO_HTILE,
+      /* 0 means linear, and that path skips the power-of-two padding mipmaps need */
+      .modifier = DRM_FORMAT_MOD_INVALID,
    };
    pthread_mutex_lock(&g_lock);
    const int r = ac_compute_surface(g_addrlib, &g_tex_info, &cfg, RADEON_SURF_MODE_LINEAR_ALIGNED, surf);
