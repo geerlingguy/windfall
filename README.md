@@ -39,15 +39,14 @@ still builds it into its own kernel.
 
 ### Raspberry Pi 5 (Pectin or Malum)
 
-You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. The slot
-is new: Malum's main branch has it since Dec 22, 2026 ([PR 46](https://github.com/Cam396/ProjectMalum/pull/46)).
-**Pectin doesn't yet** ([PR 31](https://github.com/Cosmo/pectin/pull/31)); until then, use
-[this commit](https://github.com/geerlingguy/pectin/commit/1b5c812), or
-[this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3ted6p) with display sharing. On a host without it, the
-installer says so and changes nothing.
+You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. Both have
+it on their main branch since Dec 22, 2026. On an older one, the installer says so and changes nothing.
 
-Tested on a Pi 5 with Pectin and an RX 460. Malum's slot has been tested on a Pi with a small
-test driver, but not with Windfall.
+`windfall mirror` also needs a host that shares its display through the slot. Neither main branch does that yet; for
+Pectin, use [this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6).
+
+Tested on a Pi 5 with an RX 460 and Pectin: the branch above, and without the mirror, the commit that added the slot.
+Malum's slot has been tested on a Pi with a small test driver, but not with Windfall.
 
 Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
 `brew install llvm lld meson ninja`):
@@ -73,7 +72,7 @@ The card starts at every boot and Metal compute apps can use it. Check it with
 | See what is installed | `sudo windfall status` |
 | Update Windfall | `install` from the new package, then restart |
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
-| Show the Pi's desktop on the card's HDMI port (Pectin only, [details](amdgpu/README.md#extending-the-desktop)) | `sudo windfall mirror on` |
+| Show the Pi's desktop on the card's HDMI port (needs [display sharing](#raspberry-pi-5-pectin-or-malum), [details](amdgpu/README.md#extending-the-desktop)) | `sudo windfall mirror on` |
 | Let the card draw the desktop | `sudo windfall desktop card.rec pipelines.bin`, then restart |
 | Go back to the Pi's GPU, with the card for Metal compute only ([details](#switching-the-desktop-off-and-on)) | `sudo windfall desktop off`, then restart |
 | Let the card draw the desktop again | `sudo /usr/local/windfall/windfall-desktop on`, then restart |
