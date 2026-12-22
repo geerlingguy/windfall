@@ -61,7 +61,9 @@ typedef struct {
     uint64_t mc[RV_RXS_BUFFERS]; /* the buffers' MC addresses (256-byte aligned) */
     uint64_t head;         /* seq of the newest complete frame */
     uint64_t owner[RV_RXS_BUFFERS]; /* the frame each buffer holds or is being written with (0: none) */
-    uint64_t reserved[4];
+    uint64_t promised;     /* the newest frame its writer has agreed to publish (0, or before head: none ahead). Its surface[]
+                            * is set already, so a swap that comes before the frame does is not missed */
+    uint64_t reserved[3];
     RvRxsFrame ring[RV_RXS_RING];
     RvRxsRect rect[RV_RXS_RING]; /* beside ring[], under its seq; writers without it leave zeros */
     uint32_t surface[RV_RXS_RING]; /* likewise: the IOSurface drawn into. The mirror shows the frame when WindowServer
@@ -74,7 +76,8 @@ typedef struct {
     uint64_t taken;        /* the newest frame whose flip the display has latched */
     uint64_t beat;         /* mach_absolute_time() at the mirror's last poll */
     uint64_t pending;      /* the frame the display has a flip to, not yet latched (0: none) */
-    uint64_t reserved[3];
+    uint64_t promises;     /* 1: this mirror reads 'promised' */
+    uint64_t reserved[2];
 } RvRxsAck;
 
 _Static_assert(sizeof(RvRxsFile) <= RV_RXS_FILE_BYTES, "rx scanout file layout too large");
