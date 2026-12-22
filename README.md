@@ -4,6 +4,10 @@ A Metal driver for old AMD Polaris GPUs (GCN 4, gfx8: RX 400 and RX 500 series) 
 hardware Apple never shipped them with. It is one tree for every host: Pectin on the Raspberry Pi 5 and
 Malum on the Ampere Altra today, and any other macOS environment that can publish a PCI device.
 
+<p align="center">
+  <img src="docs/images/amd-gpu-raspberry-pi.jpg" alt="A Raspberry Pi 5 next to a Sapphire AMD Radeon graphics card" width="600">
+</p>
+
 **Supported:**
 
 - Polaris (GCN 4th gen, "Arctic Islands"): RX 400 and RX 500 series
