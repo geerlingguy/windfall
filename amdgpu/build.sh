@@ -34,16 +34,18 @@ linux)
     ;;
 *) echo "usage: $0 [macos|malum|linux] [OUT]" >&2; exit 2 ;;
 esac
-for src in "$here/pectin_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
-    $cxx -std=c++20 $flags -c "$src" -o "$obj/$(basename "$src" .cpp).o"
-done
-if [ "$mode" = macos ]; then
-    $cxx -std=c++20 -fobjc-arc $flags -c "$here/desktop_mac.mm" -o "$obj/desktop.o"
-fi
-# Power management: Linux v6.18 SMU7 powerplay (MIT), fetched and checksummed on first build.
+# Linux v6.18's headers and SMU7 powerplay (MIT), fetched and checksummed on first build.
 linux="${WINDFALL_LINUX_PM:-$root/build/linux-pm-v6.18}"
 "$here/pm/fetch.sh" "$linux"
 amd="$linux/drivers/gpu/drm/amd"
+for src in "$here/pectin_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
+    $cxx -std=c++20 $flags -c "$src" -o "$obj/$(basename "$src" .cpp).o"
+done
+$cxx -std=c++20 $flags -isystem "$amd/include" -isystem "$amd" -c "$here/gfx10.cpp" -o "$obj/gfx10.o"
+if [ "$mode" = macos ]; then
+    $cxx -std=c++20 -fobjc-arc $flags -c "$here/desktop_mac.mm" -o "$obj/desktop.o"
+fi
+# Power management
 # atom-types.h takes the byte order from __BIG_ENDIAN, which libc always defines (as a constant): say it here,
 # or every ATOM bitfield (the engine PLL's clock input among them) gets the big-endian layout.
 pminc="-DATOM_BIG_ENDIAN=0 -I$here/pm/shim -I$here/pm -I$amd/pm/powerplay/inc -I$amd/pm/powerplay/hwmgr -I$amd/pm/powerplay/smumgr"

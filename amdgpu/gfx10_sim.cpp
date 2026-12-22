@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MIT
+// Runs gfx10.cpp against a simulated Navi 22: a register file, 12 GiB of VRAM behind a 256 MiB BAR, and just
+// enough of the PSP, SMU, RLC and command processor to answer it. It checks the order of the steps, the
+// addresses and the packets; it can't tell whether real hardware agrees. The firmware files are made up.
+// Usage: gfx10_sim DIR   (DIR receives the firmware files)
+#include "gfx10.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "asic_reg/gc/gc_10_3_0_offset.h"
+#include "asic_reg/gc/gc_10_3_0_sh_mask.h"
+#include "asic_reg/hdp/hdp_5_0_0_offset.h"
+#include "asic_reg/mmhub/mmhub_2_0_0_offset.h"
+#include "asic_reg/mp/mp_11_0_offset.h"
+#include "asic_reg/nbio/nbio_2_3_offset.h"
+#include "amdgpu/nvd.h"
+#include "amdgpu/psp_gfx_if.h"
+
+namespace {
+
+constexpr uint64_t kBar = 256u << 20, kMem = 12272ull << 20;
+constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
+
+// The card's own bases. HDP is not where Linux's header has it, to show that the discovery table is used.
+enum { GC, MMHUB, HDP, NBIO, MP0, MP1, kIps };
+struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; };
+const Block kBlocks[kIps] = {
+    {11, 10, 3, 2, {0x1260, 0xa000, 0x1c000, 0x2402c00}},
+    {34, 2, 1, 0, {0x1a000, 0x2408800}},
+    {41, 5, 0, 3, {0xf30, 0x240a400}},
+    {108, 3, 3, 1, {0, 0x14, 0xd20, 0x10400, 0x241b000}},
+    {255, 11, 0, 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+    {1, 11, 0, 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+};
+#define REG(ip, name) (kBlocks[ip].base[mm##name##_BASE_IDX] + mm##name)
+
+enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, kFaults };
+const char *const kFaultNames[] = {"a good card", "a card that is not posted", "a PSP that already runs",
+                                   "no discovery table", "a refused image", "an RLC that never finishes",
+                                   "a shader with one wrong result"};
+
+struct Card {
+    Fault fault = NONE;
+    std::vector<uint32_t> vram = std::vector<uint32_t>(kBar / 4, 0xa5a5a5a5);
+    std::map<uint64_t, uint32_t> high; // VRAM past the BAR
+    std::map<uint32_t, uint32_t> reg;
+    std::vector<uint32_t> boot, loaded; // bootloader commands and firmware types, in order
+    uint64_t rptr = 0;
+    unsigned problems = 0, dispatches = 0;
+    bool toc = false, tmr = false, smu = false, autoload = false;
+
+    void bad(const char *what, uint64_t v) {
+        ++problems;
+        printf("SIM: %s (0x%llx)\n", what, (unsigned long long)v);
+    }
+    // Dword at an MC address; only VRAM exists.
+    uint32_t *at(uint64_t mc) {
+        if (mc < kFbMc || mc - kFbMc + 4 > kBar || mc & 3) {
+            bad("the card was given an address outside the VRAM the driver uses", mc);
+            static uint32_t sink;
+            return &sink;
+        }
+        return &vram[(mc - kFbMc) / 4];
+    }
+
+    void bootloader(uint32_t cmd) {
+        const uint64_t buf = uint64_t(reg[REG(MP0, MP0_SMN_C2PMSG_36)]) << 20;
+        boot.push_back(cmd);
+        if (cmd == 0x100000) { // long training
+            if (buf + (1u << 20) > kMem || buf < kMem - (8u << 20)) bad("training data is not at the end of VRAM", buf);
+            high[kMem - 0x8000] = 0x54534942;
+        } else {
+            const uint32_t *image = at(buf);
+            if (image[0] != 0x1a6e0000u + boot.size() - 1) bad("the bootloader got the wrong image", image[0]);
+        }
+        reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
+        if (cmd == 0x20000) {
+            const std::vector<uint32_t> want{0x100000, 0x80000, 0x10000000, 0x10000, 0x20000};
+            if (boot != want) bad("bootloader steps out of order", boot.size());
+            reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 0x1234;
+            reg[REG(MP0, MP0_SMN_C2PMSG_64)] = 0x80000000;
+        }
+    }
+
+    void psp_ring(uint32_t wptr) {
+        const uint64_t ring = uint64_t(reg[REG(MP0, MP0_SMN_C2PMSG_70)]) << 32 | reg[REG(MP0, MP0_SMN_C2PMSG_69)];
+        psp_gfx_rb_frame f;
+        memcpy(&f, at(ring + (wptr * 4 + 0x1000 - sizeof f) % 0x1000), sizeof f);
+        auto *cmd = reinterpret_cast<psp_gfx_cmd_resp *>(at(uint64_t(f.cmd_buf_addr_hi) << 32 | f.cmd_buf_addr_lo));
+        uint32_t status = 0;
+        switch (cmd->cmd_id) {
+        case GFX_CMD_ID_LOAD_TOC:
+            toc = true;
+            cmd->resp.tmr_size = 0x1000000;
+            break;
+        case GFX_CMD_ID_SETUP_TMR: {
+            const auto &t = cmd->cmd.cmd_setup_tmr;
+            const uint64_t mc = uint64_t(t.buf_phy_addr_hi) << 32 | t.buf_phy_addr_lo;
+            const uint64_t pa = uint64_t(t.system_phy_addr_hi) << 32 | t.system_phy_addr_lo;
+            at(mc), at(mc + t.buf_size - 4);
+            if (!toc || !smu) bad("trusted memory set up too early", cmd->cmd_id);
+            if (mc & 0xfffff || t.buf_size != 0x1000000) bad("trusted memory misplaced", mc);
+            if (pa - kFbPa != mc - kFbMc) bad("trusted memory's physical address is wrong", pa);
+            tmr = true;
+            break;
+        }
+        case GFX_CMD_ID_LOAD_IP_FW: {
+            const auto &l = cmd->cmd.cmd_load_ip_fw;
+            const uint32_t *image = at(uint64_t(l.fw_phy_addr_hi) << 32 | l.fw_phy_addr_lo);
+            if (l.fw_type == GFX_FW_TYPE_SMU) smu = true;
+            else if (!tmr) bad("firmware loaded before the trusted memory exists", l.fw_type);
+            if (image[0] >> 16 != 0x1a6e) bad("not an image", image[0]);
+            if (fault == REFUSE_FIRMWARE && l.fw_type == GFX_FW_TYPE_CP_ME) status = 0xffff000d;
+            loaded.push_back(l.fw_type);
+            break;
+        }
+        case GFX_CMD_ID_AUTOLOAD_RLC:
+            if (loaded.empty() || loaded.back() != GFX_FW_TYPE_RLC_G) bad("the RLC's own firmware must be last", 0);
+            autoload = true;
+            if (fault != RLC_STUCK)
+                reg[REG(GC, RLC_RLCS_BOOTLOAD_STATUS)] = RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK;
+            break;
+        default: bad("unknown PSP command", cmd->cmd_id);
+        }
+        cmd->resp.status = status;
+        *at(uint64_t(f.fence_addr_hi) << 32 | f.fence_addr_lo) = f.fence_value;
+    }
+
+    void dispatch(uint32_t groups, uint32_t initiator) {
+        ++dispatches;
+        const auto sh = [&](uint32_t r) { return reg[r]; };
+        const uint64_t code = uint64_t(sh(REG(GC, COMPUTE_PGM_HI))) << 40 | uint64_t(sh(REG(GC, COMPUTE_PGM_LO))) << 8;
+        const uint64_t out = uint64_t(sh(REG(GC, COMPUTE_USER_DATA_1))) << 32 | sh(REG(GC, COMPUTE_USER_DATA_0));
+        const uint32_t threads = sh(REG(GC, COMPUTE_NUM_THREAD_X));
+        const uint32_t *p = at(code), *end = p;
+        while (end < p + 256 && *end != 0xbf810000) ++end; // s_endpgm
+        if (end == p + 256) return bad("no shader at COMPUTE_PGM", code);
+        if (!(initiator & 1) || !(initiator & COMPUTE_DISPATCH_INITIATOR__CS_W32_EN_MASK)) bad("odd dispatch", initiator);
+        if (!sh(REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE0)) || !sh(REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE1)))
+            bad("no shader engine may run the shader", 0);
+        for (uint32_t i = 0; i < groups * threads; ++i) *at(out + i * 4) = 0xc0de0000 | i;
+        if (fault == SHADER_WRONG) *at(out + 400) = 0;
+    }
+
+    void command_processor(uint32_t wptr) {
+        if (!autoload || reg[REG(GC, CP_ME_CNTL)] & (CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK)) return;
+        const uint64_t ring =
+            (uint64_t(reg[REG(GC, CP_RB0_BASE_HI)]) << 32 | reg[REG(GC, CP_RB0_BASE)]) << 8;
+        const uint32_t dwords = 2u << (reg[REG(GC, CP_RB0_CNTL)] & CP_RB0_CNTL__RB_BUFSZ_MASK);
+        const auto next = [&] { return *at(ring + (rptr++ % dwords) * 4); };
+        while (rptr < wptr) {
+            const uint32_t h = next(), op = h >> 8 & 0xff;
+            uint32_t n = (h >> 16 & 0x3fff) + 1;
+            if (h >> 30 != 3) return bad("not a type 3 packet", h);
+            if (op == PACKET3_NOP && n == 0x4000) continue;
+            if (rptr + n > wptr) return bad("a packet runs past the write pointer", h);
+            std::vector<uint32_t> b(n);
+            for (uint32_t &v : b) v = next();
+            const auto set = [&](uint32_t base) {
+                for (uint32_t i = 1; i < n; ++i) reg[base + (b[0] & 0xffff) + i - 1] = b[i];
+            };
+            switch (op) {
+            case PACKET3_SET_UCONFIG_REG: set(PACKET3_SET_UCONFIG_REG_START); break;
+            case PACKET3_SET_SH_REG: set(PACKET3_SET_SH_REG_START); break;
+            case PACKET3_SET_CONTEXT_REG: set(PACKET3_SET_CONTEXT_REG_START); break;
+            case PACKET3_DISPATCH_DIRECT: dispatch(b[0] * b[1] * b[2], b[3]); break;
+            case PACKET3_RELEASE_MEM:
+                if (n != 7) bad("RELEASE_MEM has the wrong length", n);
+                else *at(uint64_t(b[3]) << 32 | b[2]) = b[4];
+                break;
+            case PACKET3_ACQUIRE_MEM:
+                if (n != 7) bad("ACQUIRE_MEM has the wrong length", n);
+                break;
+            case PACKET3_PREAMBLE_CNTL: case PACKET3_CONTEXT_CONTROL: case PACKET3_CLEAR_STATE:
+            case PACKET3_SET_BASE: case PACKET3_EVENT_WRITE: break;
+            default: bad("unknown packet", h);
+            }
+        }
+    }
+
+    uint32_t rd(uint32_t r) {
+        if (r == 1) { // MM_DATA
+            const uint64_t off = uint64_t(reg[6]) << 31 | (reg[0] & 0x7fffffff);
+            if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
+            return off < kBar ? vram[off / 4] : high.count(off) ? high[off] : 0;
+        }
+        if (r == REG(NBIO, PCIE_DATA2)) return reg[REG(NBIO, PCIE_INDEX2)] == (0x03b00000 | 0x3010024) ? smu : 0;
+        return reg[r];
+    }
+    void wr(uint32_t r, uint32_t v) {
+        reg[r] = v;
+        const uint32_t gcEng = mmGCVM_INVALIDATE_ENG1_REQ - mmGCVM_INVALIDATE_ENG0_REQ;
+        const uint32_t mmEng = mmMMVM_INVALIDATE_ENG1_REQ - mmMMVM_INVALIDATE_ENG0_REQ;
+        if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
+        if (r == REG(MMHUB, MMVM_INVALIDATE_ENG0_REQ) + 17 * mmEng)
+            reg[REG(MMHUB, MMVM_INVALIDATE_ENG0_ACK) + 17 * mmEng] = 1;
+        if (r == REG(MP0, MP0_SMN_C2PMSG_35)) bootloader(v);
+        if (r == REG(MP0, MP0_SMN_C2PMSG_64)) reg[r] = 0x80000000;
+        if (r == REG(MP0, MP0_SMN_C2PMSG_67)) psp_ring(v);
+        if (r == REG(MP1, MP1_SMN_C2PMSG_66)) {
+            reg[REG(MP1, MP1_SMN_C2PMSG_82)] = v == 2 ? 0x00413f00 : 0x3b;
+            reg[REG(MP1, MP1_SMN_C2PMSG_90)] = smu ? 1 : 0xff;
+        }
+        if (r == REG(GC, CP_RB0_WPTR) && v) command_processor(v);
+    }
+
+    void put_discovery() {
+        std::vector<uint8_t> t(10240);
+        const auto p16 = [&](size_t o, uint32_t v) { t[o] = uint8_t(v), t[o + 1] = uint8_t(v >> 8); };
+        const auto p32 = [&](size_t o, uint32_t v) { p16(o, v & 0xffff), p16(o + 2, v >> 16); };
+        const uint32_t ip = 64, die = ip + 80;
+        p32(0, 0x28211407), p16(12, ip);
+        p32(ip, 0x53445049), p16(ip + 16, die);
+        p16(die + 2, kIps);
+        uint32_t o = die + 4;
+        for (const Block &b : kBlocks) {
+            p16(o, b.hwid), t[o + 3] = uint8_t(b.base.size()), t[o + 4] = b.major, t[o + 5] = b.minor, t[o + 6] = b.rev;
+            for (size_t k = 0; k < b.base.size(); ++k) p32(o + 8 + 4 * k, b.base[k]);
+            o += 8 + 4 * uint32_t(b.base.size());
+        }
+        p16(10, o);
+        uint32_t sum = 0;
+        for (uint32_t i = 10; i < o; ++i) sum += t[i];
+        p16(8, sum & 0xffff);
+        for (size_t i = 0; i < t.size(); i += 4) memcpy(&high[kMem - 0x10000 + i], &t[i], 4);
+    }
+    explicit Card(Fault f) : fault(f) {
+        reg[REG(NBIO, RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE)] = f == UNPOSTED ? 0 : uint32_t(kMem >> 20);
+        reg[REG(GC, GCMC_VM_FB_LOCATION_BASE)] = uint32_t(kFbMc >> 24);
+        reg[REG(GC, GCMC_VM_FB_OFFSET)] = uint32_t(kFbPa >> 24);
+        reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK | CP_ME_CNTL__CE_HALT_MASK;
+        reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
+        if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
+        if (f != NO_DISCOVERY) put_discovery();
+    }
+};
+
+// Files with amdgpu's headers and images that hold only their number.
+struct File {
+    std::vector<uint32_t> w = std::vector<uint32_t>(128); // header area, 512 bytes
+    uint32_t image(uint32_t id, uint32_t bytes) {
+        const uint32_t at = uint32_t(w.size()) * 4;
+        w.resize(w.size() + bytes / 4);
+        w[at / 4] = 0x1a6e0000 + id;
+        return at;
+    }
+    void save(const std::string &dir, const char *name, uint32_t major, uint32_t minor) {
+        w[0] = uint32_t(w.size()) * 4;
+        w[2] = major | minor << 16;
+        FILE *f = fopen((dir + "/navy_flounder_" + name + ".bin").c_str(), "wb");
+        if (!f || fwrite(w.data(), 4, w.size(), f) != w.size()) exit((perror(dir.c_str()), 1));
+        fclose(f);
+    }
+};
+void make_firmware(const std::string &dir) {
+    File s;
+    const uint32_t base = s.image(3, 4096), os = s.image(4, 4096), kdb = s.image(1, 4096), spl = s.image(2, 512);
+    const uint32_t toc = s.image(9, 512);
+    s.w[6] = base;
+    const auto put = [&](uint32_t at, uint32_t image, uint32_t bytes) { s.w[at / 4 + 1] = image - base, s.w[at / 4 + 2] = bytes; };
+    put(32, os, 4096), put(44, toc, 512), put(56, kdb, 4096), put(68, spl, 512);
+    s.save(dir, "sos", 1, 3);
+    for (const char *name : {"smc", "sdma", "ce", "pfp", "me", "mec", "mec2"}) {
+        File f;
+        f.w[6] = f.image(16, 8192), f.w[5] = 8192;
+        if (!strncmp(name, "mec", 3)) f.w[10] = 64;
+        f.save(dir, name, !strcmp(name, "smc") ? 2 : 1, 0);
+    }
+    File r;
+    r.w[6] = r.image(32, 8192), r.w[5] = 8192;
+    for (uint32_t dword : {29u, 33u, 37u}) r.w[dword + 1] = r.image(33, 512), r.w[dword] = 512; // restore lists
+    r.save(dir, "rlc", 2, 4);
+}
+
+uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
+void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v); }
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
+    make_firmware(argv[1]);
+    if (pectin::amdgpu::gfx10_firmware_check(argv[1])) return 1;
+    unsigned failed = 0;
+    for (int f = 0; f < kFaults; ++f) {
+        printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);
+        Card c{Fault(f)};
+        const pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar,
+                                      0x73df, 0xc1};
+        const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], {0x400, 0});
+        const bool ok = !c.problems && (f == NONE ? r == 0 && c.dispatches == 1 : r != 0);
+        printf("SIM %s: %s\n", ok ? "PASS" : "FAIL", kFaultNames[f]);
+        failed += !ok;
+    }
+    return failed ? 1 : 0;
+}

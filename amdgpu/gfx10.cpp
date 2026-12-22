@@ -1,0 +1,1019 @@
+// SPDX-License-Identifier: MIT
+/*
+ * GFX10.3 bring-up for pectin-amdgpu (Navi 22, "navy_flounder").
+ *
+ * The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.):
+ * amdgpu_discovery.c (IP discovery table), gfxhub_v2_1.c, mmhub_v2_0.c and hdp_v5_0.c (memory hubs),
+ * psp_v11_0.c and amdgpu_psp.c (PSP bootloader, ring and firmware loading), amdgpu_ucode.h (firmware
+ * headers), gfx_v10_0.c (golden settings, RLC autoload, the legacy path of cp_gfx_resume) and
+ * smu_cmn.c (SMU mailbox). Register offsets and fields, the PSP interface, the packet encodings and the
+ * clear state come from Linux's own MIT headers, downloaded by pm/fetch.sh.
+ *
+ * Differences from Linux, all to keep the GPU inside its own VRAM:
+ *  - Firmware images, the PSP ring, the GFX ring, fences and the GART table are in VRAM; the GART is empty
+ *    and faulting accesses go to a page of VRAM instead of host memory.
+ *  - The GFX ring runs on CP_RB0 without a doorbell, KIQ or MEC, and in VMID 0.
+ *  - No SMU features (clock and power management), clock gating or interrupts yet.
+ */
+#include "gfx10.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+#include "asic_reg/gc/gc_10_3_0_offset.h"
+#include "asic_reg/gc/gc_10_3_0_sh_mask.h"
+#include "asic_reg/gc/gc_10_3_0_default.h"
+#include "asic_reg/hdp/hdp_5_0_0_offset.h"
+#include "asic_reg/hdp/hdp_5_0_0_sh_mask.h"
+#include "asic_reg/mmhub/mmhub_2_0_0_offset.h"
+#include "asic_reg/mmhub/mmhub_2_0_0_sh_mask.h"
+#include "asic_reg/mmhub/mmhub_2_0_0_default.h"
+#include "asic_reg/mp/mp_11_0_offset.h"
+#include "asic_reg/nbio/nbio_2_3_offset.h"
+#include "asic_reg/nbio/nbio_2_3_sh_mask.h"
+#include "amdgpu/nvd.h"
+#undef PACKET3 // the header's is a signed int
+#define PACKET3(op, n) (3u << 30 | ((op) & 0xffu) << 8 | ((n) & 0x3fffu) << 16)
+#include "amdgpu/psp_gfx_if.h"
+
+struct cs_extent_def { // clearstate_defs.h
+    const unsigned int *extent;
+    const unsigned int reg_index;
+    const unsigned int reg_count;
+};
+enum section_id { SECT_NONE, SECT_CONTEXT };
+struct cs_section_def {
+    const struct cs_extent_def *section;
+    const enum section_id id;
+};
+#include "amdgpu/clearstate_gfx10.h"
+
+// Registers missing from gc_10_3_0_offset.h; values from gfx_v10_0.c and gc_10_1_0_offset.h.
+#define mmCGTT_SPI_CS_CLK_CTRL_NV 0x507c
+#define mmCGTT_SPI_CS_CLK_CTRL_NV_BASE_IDX 1
+#define mmCGTT_SPI_RA0_CLK_CTRL_NV 0x507a
+#define mmCGTT_SPI_RA0_CLK_CTRL_NV_BASE_IDX 1
+#define mmCGTT_SPI_RA1_CLK_CTRL_NV 0x507b
+#define mmCGTT_SPI_RA1_CLK_CTRL_NV_BASE_IDX 1
+#define mmGL2C_CTRL3_NV 0x2e0c
+#define mmGL2C_CTRL3_NV_BASE_IDX 1
+#define mmTA_CNTL_AUX_NV 0x12e2
+#define mmTA_CNTL_AUX_NV_BASE_IDX 0
+#define mmGCUTCL2_CGTT_CLK_CTRL_NV 0x16f3
+#define mmGCUTCL2_CGTT_CLK_CTRL_NV_BASE_IDX 0
+#define mmGCVM_L2_CGTT_CLK_CTRL_NV 0x15db
+#define mmGCVM_L2_CGTT_CLK_CTRL_NV_BASE_IDX 0
+
+namespace pectin::amdgpu {
+namespace {
+
+static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64);
+
+// ---------------------------------------------------------------------------
+// VRAM layout: 128 MiB up, clear of the scanout (16 MiB) and of memory training (the bottom 32 MiB)
+// ---------------------------------------------------------------------------
+constexpr uint64_t kMiB = 1u << 20;
+constexpr uint64_t kPspBuf = 128 * kMiB; // 1 MiB, 1 MiB aligned: images for the PSP's bootloader
+constexpr uint64_t kPspRing = 129 * kMiB, kPspCmd = kPspRing + 0x1000, kPspFence = kPspRing + 0x2000;
+constexpr uint64_t kFaultPage = kPspRing + 0x3000;
+constexpr uint64_t kGartTable = 130 * kMiB; // 64 MiB of GART: 16384 entries of 8 bytes, all invalid
+constexpr uint64_t kGartBytes = 64 * kMiB, kGartTableBytes = kGartBytes / 4096 * 8;
+constexpr uint64_t kImages = 136 * kMiB, kImagesEnd = 160 * kMiB;
+constexpr uint64_t kGfxRing = 160 * kMiB;
+constexpr uint32_t kRingBytes = 64u << 10;
+constexpr uint64_t kGfxWb = kGfxRing + kRingBytes; // +0 read pointer, +64 write pointer, +128 fence
+constexpr uint64_t kCsb = kGfxWb + 0x1000;
+constexpr uint64_t kShader = kCsb + 0x4000, kShaderOut = kShader + 0x1000;
+constexpr uint64_t kTmr = 192 * kMiB; // the PSP's own memory; its size comes from the TOC
+constexpr uint64_t kWorkEnd = 224 * kMiB;
+
+constexpr uint32_t kPspRingBytes = 0x1000;
+constexpr uint32_t kFwCap2StageTraining = 0x400; // ATOM_FIRMWARE_CAP_ENABLE_2STAGE_BIST_TRAINING
+constexpr uint32_t kTrainSignature = 0x54534942; // MEM_TRAIN_SYSTEM_SIGNATURE
+constexpr uint32_t kCacheFlushAndInvTs = 0x14;   // navi10_enum.h CACHE_FLUSH_AND_INV_TS_EVENT
+constexpr uint32_t kMtypeUc = 3;                 // navi10_enum.h MTYPE_UC
+
+// ---------------------------------------------------------------------------
+// Register bases: per IP block and segment, replaced by the card's own discovery table
+// ---------------------------------------------------------------------------
+enum Ip { GC, MMHUB, HDP, NBIO, MP0, MP1, kIps };
+struct IpInfo {
+    const char *name;
+    uint16_t hwid; // soc15_hw_ip.h
+    uint32_t base[6];
+    uint8_t major, minor, rev;
+};
+// Bases from sienna_cichlid_ip_offset.h: enough to reach the discovery table.
+IpInfo g_ip[kIps] = {
+    {"GC", 11, {0x1260, 0xa000, 0x1c000, 0x2402c00}, 0, 0, 0},
+    {"MMHUB", 34, {0x1a000, 0x2408800}, 0, 0, 0},
+    {"HDP", 41, {0xf20, 0x240a400}, 0, 0, 0},
+    {"NBIO", 108, {0, 0x14, 0xd20, 0x10400, 0x241b000}, 0, 0, 0},
+    {"MP0", 255, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}, 0, 0, 0},
+    {"MP1", 1, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}, 0, 0, 0},
+};
+
+#define REG(ip, name) (g_ip[ip].base[mm##name##_BASE_IDX] + mm##name)
+#define FIELD(reg, field, value) (uint32_t(uint32_t(value) << reg##__##field##__SHIFT) & uint32_t(reg##__##field##_MASK))
+#define SETF(v, reg, field, value) (v = (v & ~uint32_t(reg##__##field##_MASK)) | FIELD(reg, field, value))
+
+void sleep_us(long us) {
+    const timespec ts{us / 1000000, us % 1000000 * 1000};
+    nanosleep(&ts, nullptr);
+}
+void barrier() {
+#ifdef __aarch64__
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
+struct Gpu {
+    const Bus &bus;
+    uint64_t memBytes = 0; // all of VRAM, not only what the BAR shows
+    uint64_t fbMc = 0;     // MC address of VRAM offset 0
+    uint64_t fbPa = 0;     // its physical address, which page tables and the PSP's TMR use
+    uint32_t pspFence = 0;
+    uint32_t wptr = 0, fence = 0;
+
+    explicit Gpu(const Bus &b) : bus(b) {}
+    uint32_t rd(uint32_t reg) const { return bus.rd(bus.cookie, reg); }
+    void wr(uint32_t reg, uint32_t v) const { bus.wr(bus.cookie, reg, v); }
+    uint32_t smn(uint32_t addr) const { // amdgpu_device_indirect_rreg
+        wr(REG(NBIO, PCIE_INDEX2), addr);
+        rd(REG(NBIO, PCIE_INDEX2));
+        return rd(REG(NBIO, PCIE_DATA2));
+    }
+    uint32_t vr(uint64_t off) const {
+        if (off + 4 <= bus.vramSize) return reinterpret_cast<volatile uint32_t *>(bus.vram)[off / 4];
+        wr(0, uint32_t(off) | 1u << 31); // MM_INDEX, MM_INDEX_HI, MM_DATA (amdgpu_device_mm_access)
+        wr(6, uint32_t(off >> 31));
+        return rd(1);
+    }
+    // Dword stores only: the BAR may be mapped as device memory.
+    void vw(uint64_t off, uint32_t v) const { reinterpret_cast<volatile uint32_t *>(bus.vram)[off / 4] = v; }
+    void fill(uint64_t off, uint64_t bytes, uint32_t v) const {
+        for (uint64_t i = 0; i < bytes; i += 4) vw(off + i, v);
+    }
+    void copy(uint64_t off, const void *src, size_t bytes) const {
+        const auto *p = static_cast<const uint8_t *>(src);
+        for (size_t i = 0; i < bytes; i += 4) {
+            uint32_t v = 0;
+            memcpy(&v, p + i, std::min<size_t>(4, bytes - i));
+            vw(off + i, v);
+        }
+    }
+    // Pushes CPU writes to VRAM through the host data path (nbio_v2_3_hdp_flush without the remap).
+    void flush() const {
+        barrier();
+        wr(REG(NBIO, BIF_BX_PF_HDP_MEM_COHERENCY_FLUSH_CNTL), 0);
+        rd(REG(NBIO, BIF_BX_PF_HDP_MEM_COHERENCY_FLUSH_CNTL));
+    }
+    void invalidate() const { // hdp_v5_0_invalidate_hdp
+        wr(REG(HDP, HDP_READ_CACHE_INVALIDATE), 1);
+        rd(REG(HDP, HDP_READ_CACHE_INVALIDATE));
+        barrier();
+    }
+    uint32_t fresh(uint64_t off) const {
+        invalidate();
+        return vr(off);
+    }
+    uint64_t mc(uint64_t off) const { return fbMc + off; }
+    uint64_t pa(uint64_t off) const { return fbPa + off; }
+};
+
+bool wait_for(const std::function<bool()> &done, int ms) {
+    timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        if (done()) return true;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 > ms) return done();
+        sleep_us(50);
+    }
+}
+bool wait_reg(const Gpu &g, uint32_t reg, uint32_t mask, uint32_t want, int ms) {
+    return wait_for([&] { return (g.rd(reg) & mask) == want; }, ms);
+}
+
+// ---------------------------------------------------------------------------
+// IP discovery (discovery.h): the table the card's boot firmware leaves near the end of VRAM
+// ---------------------------------------------------------------------------
+constexpr uint32_t kDiscoveryBytes = 10u << 10, kDiscoveryFromEnd = 64u << 10;
+
+struct Bytes {
+    const std::vector<uint8_t> &b;
+    uint8_t u8(size_t at) const { return at < b.size() ? b[at] : 0; }
+    uint16_t u16(size_t at) const { return uint16_t(u8(at) | u8(at + 1) << 8); }
+    uint32_t u32(size_t at) const { return u16(at) | uint32_t(u16(at + 2)) << 16; }
+};
+
+bool read_discovery(Gpu &g, bool verbose) {
+    std::vector<uint8_t> raw(kDiscoveryBytes);
+    for (uint32_t i = 0; i < kDiscoveryBytes; i += 4) {
+        const uint32_t v = g.vr(g.memBytes - kDiscoveryFromEnd + i);
+        memcpy(&raw[i], &v, 4);
+    }
+    const Bytes b{raw};
+    if (b.u32(0) != 0x28211407) {
+        printf("No IP discovery table at the end of VRAM (found 0x%08x)\n", b.u32(0));
+        return false;
+    }
+    uint16_t sum = 0;
+    for (uint32_t i = 10; i < b.u16(10); ++i) sum = uint16_t(sum + b.u8(i));
+    if (sum != b.u16(8) || b.u16(10) > kDiscoveryBytes) {
+        printf("The IP discovery table's checksum is wrong (0x%04x, want 0x%04x)\n", sum, b.u16(8));
+        return false;
+    }
+    const uint32_t ipTable = b.u16(12), gcTable = b.u16(20);
+    if (b.u32(ipTable) != 0x53445049) return false;
+    unsigned found = 0;
+    const uint32_t die = b.u16(ipTable + 16); // the first die's offset: Navi 22 has one
+    uint32_t at = die + 4;
+    for (unsigned i = 0; i < b.u16(die + 2); ++i) {
+        const uint16_t hwid = b.u16(at);
+        const uint8_t inst = b.u8(at + 2), bases = b.u8(at + 3);
+        if (verbose) {
+            printf("  hwid %3u.%u v%u.%u.%u:", hwid, inst, b.u8(at + 4), b.u8(at + 5), b.u8(at + 6));
+            for (unsigned k = 0; k < bases; ++k) printf(" 0x%x", b.u32(at + 8 + 4 * k));
+            printf("\n");
+        }
+        for (IpInfo &ip : g_ip) {
+            if (ip.hwid != hwid || inst) continue;
+            ++found;
+            ip.major = b.u8(at + 4), ip.minor = b.u8(at + 5), ip.rev = b.u8(at + 6);
+            for (unsigned k = 0; k < 6; ++k) {
+                const uint32_t base = k < bases ? b.u32(at + 8 + 4 * k) : 0;
+                if (base != ip.base[k])
+                    printf("  %s segment %u is at 0x%x here (0x%x in Linux's header)\n", ip.name, k, base, ip.base[k]);
+                ip.base[k] = base;
+            }
+        }
+        at += 8 + 4u * bases;
+    }
+    printf("IP discovery: GC %u.%u.%u, MP0 %u.%u.%u, MP1 %u.%u.%u, MMHUB %u.%u.%u", g_ip[GC].major, g_ip[GC].minor,
+           g_ip[GC].rev, g_ip[MP0].major, g_ip[MP0].minor, g_ip[MP0].rev, g_ip[MP1].major, g_ip[MP1].minor,
+           g_ip[MP1].rev, g_ip[MMHUB].major, g_ip[MMHUB].minor, g_ip[MMHUB].rev);
+    if (gcTable && b.u32(gcTable) == 0x4347) // gc_info_v1_0
+        printf("; %u shader engines, %u arrays each, %u+%u WGPs per array", b.u32(gcTable + 12),
+               b.u32(gcTable + 12 + 4 * 16), b.u32(gcTable + 16), b.u32(gcTable + 20));
+    printf("\n");
+    if (found != kIps) {
+        printf("The IP discovery table lacks a block this code needs (%u of %d)\n", found, kIps);
+        return false;
+    }
+    return true;
+}
+
+bool open_gpu(Gpu &g, bool verbose) {
+    const uint32_t mib = gfx10_memsize(g.bus);
+    if (!mib || mib == 0xffffffffu) {
+        printf("CONFIG_MEMSIZE 0x%x: the card is not posted (run 'post')\n", mib);
+        return false;
+    }
+    g.memBytes = uint64_t(mib) << 20;
+    if (!read_discovery(g, verbose)) return false;
+    g.fbMc = uint64_t(g.rd(REG(GC, GCMC_VM_FB_LOCATION_BASE)) & GCMC_VM_FB_LOCATION_BASE__FB_BASE_MASK) << 24;
+    g.fbPa = uint64_t(g.rd(REG(GC, GCMC_VM_FB_OFFSET))) << 24;
+    printf("%u MiB of VRAM (%llu MiB in the BAR) at MC 0x%llx, physical 0x%llx\n", mib,
+           (unsigned long long)g.bus.vramSize >> 20, (unsigned long long)g.fbMc, (unsigned long long)g.fbPa);
+    return true;
+}
+
+void print_state(const Gpu &g) {
+    const struct { const char *name; uint32_t reg; } regs[] = {
+        {"PSP C2PMSG_33 (boot firmware)", REG(MP0, MP0_SMN_C2PMSG_33)},
+        {"PSP C2PMSG_35 (bootloader)", REG(MP0, MP0_SMN_C2PMSG_35)},
+        {"PSP C2PMSG_64 (ring command)", REG(MP0, MP0_SMN_C2PMSG_64)},
+        {"PSP C2PMSG_81 (OS sign of life)", REG(MP0, MP0_SMN_C2PMSG_81)},
+        {"SMU C2PMSG_90 (response)", REG(MP1, MP1_SMN_C2PMSG_90)},
+        {"RLC_RLCS_BOOTLOAD_STATUS", REG(GC, RLC_RLCS_BOOTLOAD_STATUS)},
+        {"RLC_CNTL", REG(GC, RLC_CNTL)},
+        {"RLC_STAT", REG(GC, RLC_STAT)},
+        {"GRBM_STATUS", REG(GC, GRBM_STATUS)},
+        {"GRBM_STATUS2", REG(GC, GRBM_STATUS2)},
+        {"CP_STAT", REG(GC, CP_STAT)},
+        {"CP_ME_CNTL", REG(GC, CP_ME_CNTL)},
+        {"CP_MEC_CNTL", REG(GC, CP_MEC_CNTL)},
+        {"CP_RB0_CNTL", REG(GC, CP_RB0_CNTL)},
+        {"CP_RB0_RPTR", REG(GC, CP_RB0_RPTR)},
+        {"CP_RB0_WPTR", REG(GC, CP_RB0_WPTR)},
+        {"GB_ADDR_CONFIG", REG(GC, GB_ADDR_CONFIG)},
+        {"GCVM_CONTEXT0_CNTL", REG(GC, GCVM_CONTEXT0_CNTL)},
+        {"GCMC_VM_MX_L1_TLB_CNTL", REG(GC, GCMC_VM_MX_L1_TLB_CNTL)},
+        {"GCVM fault status", REG(GC, GCVM_L2_PROTECTION_FAULT_STATUS)},
+        {"GCVM fault page (low)", REG(GC, GCVM_L2_PROTECTION_FAULT_ADDR_LO32)},
+        {"GCVM fault page (high)", REG(GC, GCVM_L2_PROTECTION_FAULT_ADDR_HI32)},
+        {"MMVM fault status", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_STATUS)},
+    };
+    for (const auto &r : regs) printf("  %-32s [0x%05x] 0x%08x\n", r.name, r.reg, g.rd(r.reg));
+}
+
+// ---------------------------------------------------------------------------
+// Firmware files (amdgpu_ucode.h). Every field is a little-endian dword at a fixed offset.
+// ---------------------------------------------------------------------------
+struct Image {
+    std::string name;
+    uint32_t type = 0; // GFX_FW_TYPE_*, or the bootloader's command
+    std::vector<uint8_t> data;
+};
+struct Firmware {
+    std::vector<Image> boot; // for the PSP's bootloader, in order
+    Image toc, smu;
+    std::vector<Image> ip; // for GFX_CMD_ID_LOAD_IP_FW, in Linux's order; RLC_G is last
+};
+
+bool load_file(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) {
+        printf("cannot open %s\n", path.c_str());
+        return false;
+    }
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    const Bytes b{out};
+    if (out.size() < 256 || b.u32(0) != out.size()) { // common_firmware_header.size_bytes
+        printf("%s is not a whole amdgpu firmware file\n", path.c_str());
+        return false;
+    }
+    return true;
+}
+bool cut(const std::vector<uint8_t> &file, const std::string &name, uint32_t type, uint32_t off, uint32_t bytes,
+         Image &out) {
+    if (!bytes || off > file.size() || bytes > file.size() - off) {
+        printf("%s: bad image (offset %u, %u bytes)\n", name.c_str(), off, bytes);
+        return false;
+    }
+    out.name = name;
+    out.type = type;
+    out.data.assign(file.begin() + off, file.begin() + off + bytes);
+    return true;
+}
+
+bool load_firmware(const char *dir, Firmware &fw) {
+    const std::string prefix = std::string(dir) + "/navy_flounder_";
+    auto file = [&](const char *name, std::vector<uint8_t> &out, uint16_t major, uint16_t minor) {
+        out.clear();
+        if (!load_file(prefix + name + ".bin", out)) return false;
+        const Bytes b{out};
+        if (b.u16(8) != major || b.u16(10) < minor) {
+            printf("%s: header version %u.%u, this code knows %u.%u\n", name, b.u16(8), b.u16(10), major, minor);
+            return false;
+        }
+        printf("  %-5s version 0x%08x\n", name, b.u32(16));
+        return true;
+    };
+    std::vector<uint8_t> f;
+    // sos: psp_firmware_header_v1_3; each description is version, offset, size
+    if (!file("sos", f, 1, 3)) return false;
+    {
+        const Bytes b{f};
+        const uint32_t at = b.u32(24), sos = 32, toc = 44, kdb = 56, spl = 68;
+        fw.boot.resize(4);
+        if (!cut(f, "PSP key database", 0x80000, at + b.u32(kdb + 4), b.u32(kdb + 8), fw.boot[0]) ||
+            !cut(f, "PSP SPL table", 0x10000000, at + b.u32(spl + 4), b.u32(spl + 8), fw.boot[1]) ||
+            !cut(f, "PSP system driver", 0x10000, at, b.u32(sos + 4), fw.boot[2]) || // it ends where the OS starts
+            !cut(f, "PSP secure OS", 0x20000, at + b.u32(sos + 4), b.u32(sos + 8), fw.boot[3]) ||
+            !cut(f, "TOC", 0, at + b.u32(toc + 4), b.u32(toc + 8), fw.toc))
+            return false;
+    }
+    if (!file("smc", f, 2, 0) || !cut(f, "SMU", GFX_FW_TYPE_SMU, Bytes{f}.u32(24), Bytes{f}.u32(20), fw.smu)) return false;
+
+    auto add = [&](const char *name, uint32_t type, uint32_t off, uint32_t bytes) {
+        Image i;
+        if (!cut(f, name, type, off, bytes, i)) return false;
+        fw.ip.push_back(std::move(i));
+        return true;
+    };
+    const struct { const char *file, *name; uint32_t type; bool mec; } simple[] = {
+        {"sdma", "SDMA", GFX_FW_TYPE_SDMA0, false}, {"ce", "CP CE", GFX_FW_TYPE_CP_CE, false},
+        {"pfp", "CP PFP", GFX_FW_TYPE_CP_PFP, false}, {"me", "CP ME", GFX_FW_TYPE_CP_ME, false},
+        {"mec", "CP MEC1", GFX_FW_TYPE_CP_MEC, true}, {"mec2", "CP MEC2", GFX_FW_TYPE_CP_MEC, true},
+    };
+    for (const auto &s : simple) {
+        if (!file(s.file, f, 1, 0)) return false;
+        const Bytes b{f};
+        // gfx_firmware_header_v1_0: the MEC's jump table is not part of what the PSP takes
+        const uint32_t jt = s.mec ? b.u32(40) * 4 : 0;
+        if (jt >= b.u32(20) || !add(s.name, s.type, b.u32(24), b.u32(20) - jt)) return false;
+    }
+    if (!file("rlc", f, 2, 4)) return false;
+    const Bytes b{f};
+    // rlc_firmware_header_v2_4: v2_0 is 26 dwords, v2_1 adds 13, v2_2 4, v2_3 8 and v2_4 10
+    constexpr uint32_t v21 = 26 * 4, v22 = v21 + 13 * 4, v23 = v22 + 4 * 4, v24 = v23 + 8 * 4;
+    const struct { const char *name; uint32_t type, size, off; bool optional; } rlc[] = {
+        {"global tap delays", GFX_FW_TYPE_GLOBAL_TAP_DELAYS, v24, v24 + 4, true},
+        {"SE0 tap delays", GFX_FW_TYPE_SE0_TAP_DELAYS, v24 + 8, v24 + 12, true},
+        {"SE1 tap delays", GFX_FW_TYPE_SE1_TAP_DELAYS, v24 + 16, v24 + 20, true},
+        {"SE2 tap delays", GFX_FW_TYPE_SE2_TAP_DELAYS, v24 + 24, v24 + 28, true},
+        {"SE3 tap delays", GFX_FW_TYPE_SE3_TAP_DELAYS, v24 + 32, v24 + 36, true},
+        {"RLC restore list CNTL", GFX_FW_TYPE_RLC_RESTORE_LIST_SRM_CNTL, v21 + 12, v21 + 16, true},
+        {"RLC restore list GPM", GFX_FW_TYPE_RLC_RESTORE_LIST_GPM_MEM, v21 + 28, v21 + 32, true},
+        {"RLC restore list SRM", GFX_FW_TYPE_RLC_RESTORE_LIST_SRM_MEM, v21 + 44, v21 + 48, true},
+        {"RLC IRAM", GFX_FW_TYPE_RLC_IRAM, v22, v22 + 4, true},
+        {"RLC DRAM", GFX_FW_TYPE_RLC_DRAM_BOOT, v22 + 8, v22 + 12, true},
+        {"RLC P", GFX_FW_TYPE_RLC_P, v23 + 8, v23 + 12, true},
+        {"RLC V", GFX_FW_TYPE_RLC_V, v23 + 24, v23 + 28, true},
+        {"RLC G", GFX_FW_TYPE_RLC_G, 20, 24, false},
+    };
+    for (const auto &r : rlc) {
+        if (r.optional && !b.u32(r.size)) continue; // fw_load_skip_check
+        if (!add(r.name, r.type, b.u32(r.off), b.u32(r.size))) return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Memory hubs: gfxhub_v2_1_gart_enable and mmhub_v2_0_gart_enable for VMID 0
+// ---------------------------------------------------------------------------
+#define SETUP_HUB(g, IP, P)                                                                                        \
+    do {                                                                                                           \
+        const uint64_t pt = (g).pa(kGartTable) | 1; /* AMDGPU_PTE_VALID */                                         \
+        const uint64_t fault = (g).pa(kFaultPage), end = kGartBytes - 1;                                           \
+        uint32_t v;                                                                                                \
+        (g).wr(REG(IP, P##VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32), uint32_t(pt));                                   \
+        (g).wr(REG(IP, P##VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32), uint32_t(pt >> 32));                             \
+        (g).wr(REG(IP, P##VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32), 0);                                             \
+        (g).wr(REG(IP, P##VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32), 0);                                             \
+        (g).wr(REG(IP, P##VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32), uint32_t(end >> 12));                             \
+        (g).wr(REG(IP, P##VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32), uint32_t(end >> 44));                             \
+        (g).wr(REG(IP, P##MC_VM_AGP_BASE), 0); /* AGP aperture off */                                              \
+        (g).wr(REG(IP, P##MC_VM_AGP_BOT), 0xffffff);                                                               \
+        (g).wr(REG(IP, P##MC_VM_AGP_TOP), 0);                                                                      \
+        (g).wr(REG(IP, P##MC_VM_SYSTEM_APERTURE_LOW_ADDR), uint32_t((g).fbMc >> 18));                              \
+        (g).wr(REG(IP, P##MC_VM_SYSTEM_APERTURE_HIGH_ADDR), uint32_t(((g).fbMc + (g).memBytes - 1) >> 18));        \
+        (g).wr(REG(IP, P##MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB), uint32_t(fault >> 12));                         \
+        (g).wr(REG(IP, P##MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB), uint32_t(fault >> 44));                         \
+        (g).wr(REG(IP, P##VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32), uint32_t(fault >> 12));                       \
+        (g).wr(REG(IP, P##VM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32), uint32_t(fault >> 44));                       \
+        v = (g).rd(REG(IP, P##VM_L2_PROTECTION_FAULT_CNTL2));                                                      \
+        SETF(v, P##VM_L2_PROTECTION_FAULT_CNTL2, ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY, 1);                         \
+        (g).wr(REG(IP, P##VM_L2_PROTECTION_FAULT_CNTL2), v);                                                       \
+        v = (g).rd(REG(IP, P##MC_VM_MX_L1_TLB_CNTL));                                                              \
+        SETF(v, P##MC_VM_MX_L1_TLB_CNTL, ENABLE_L1_TLB, 1);                                                        \
+        SETF(v, P##MC_VM_MX_L1_TLB_CNTL, SYSTEM_ACCESS_MODE, 3);                                                   \
+        SETF(v, P##MC_VM_MX_L1_TLB_CNTL, ENABLE_ADVANCED_DRIVER_MODEL, 1);                                         \
+        SETF(v, P##MC_VM_MX_L1_TLB_CNTL, SYSTEM_APERTURE_UNMAPPED_ACCESS, 0);                                      \
+        SETF(v, P##MC_VM_MX_L1_TLB_CNTL, MTYPE, kMtypeUc);                                                         \
+        (g).wr(REG(IP, P##MC_VM_MX_L1_TLB_CNTL), v);                                                               \
+        v = (g).rd(REG(IP, P##VM_L2_CNTL));                                                                        \
+        SETF(v, P##VM_L2_CNTL, ENABLE_L2_CACHE, 1);                                                                \
+        SETF(v, P##VM_L2_CNTL, ENABLE_L2_FRAGMENT_PROCESSING, 0);                                                  \
+        SETF(v, P##VM_L2_CNTL, ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY, 0); /* Linux: 1. Faults stay in VRAM */   \
+        SETF(v, P##VM_L2_CNTL, L2_PDE0_CACHE_TAG_GENERATION_MODE, 0);                                              \
+        SETF(v, P##VM_L2_CNTL, PDE_FAULT_CLASSIFICATION, 0);                                                       \
+        SETF(v, P##VM_L2_CNTL, CONTEXT1_IDENTITY_ACCESS_MODE, 1);                                                  \
+        SETF(v, P##VM_L2_CNTL, IDENTITY_MODE_FRAGMENT_SIZE, 0);                                                    \
+        (g).wr(REG(IP, P##VM_L2_CNTL), v);                                                                         \
+        v = (g).rd(REG(IP, P##VM_L2_CNTL2));                                                                       \
+        SETF(v, P##VM_L2_CNTL2, INVALIDATE_ALL_L1_TLBS, 1);                                                        \
+        SETF(v, P##VM_L2_CNTL2, INVALIDATE_L2_CACHE, 1);                                                           \
+        (g).wr(REG(IP, P##VM_L2_CNTL2), v);                                                                        \
+        v = mm##P##VM_L2_CNTL3_DEFAULT;                                                                            \
+        SETF(v, P##VM_L2_CNTL3, BANK_SELECT, 9);                                                                   \
+        SETF(v, P##VM_L2_CNTL3, L2_CACHE_BIGK_FRAGMENT_SIZE, 6);                                                   \
+        (g).wr(REG(IP, P##VM_L2_CNTL3), v);                                                                        \
+        v = mm##P##VM_L2_CNTL4_DEFAULT;                                                                            \
+        SETF(v, P##VM_L2_CNTL4, VMC_TAP_PDE_REQUEST_PHYSICAL, 0);                                                  \
+        SETF(v, P##VM_L2_CNTL4, VMC_TAP_PTE_REQUEST_PHYSICAL, 0);                                                  \
+        (g).wr(REG(IP, P##VM_L2_CNTL4), v);                                                                        \
+        v = mm##P##VM_L2_CNTL5_DEFAULT;                                                                            \
+        SETF(v, P##VM_L2_CNTL5, L2_CACHE_SMALLK_FRAGMENT_SIZE, 0);                                                 \
+        (g).wr(REG(IP, P##VM_L2_CNTL5), v);                                                                        \
+        v = (g).rd(REG(IP, P##VM_CONTEXT0_CNTL));                                                                  \
+        SETF(v, P##VM_CONTEXT0_CNTL, ENABLE_CONTEXT, 1);                                                           \
+        SETF(v, P##VM_CONTEXT0_CNTL, PAGE_TABLE_DEPTH, 0);                                                         \
+        SETF(v, P##VM_CONTEXT0_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);                                   \
+        (g).wr(REG(IP, P##VM_CONTEXT0_CNTL), v);                                                                   \
+        (g).wr(REG(IP, P##VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_LO32), 0xffffffff);                            \
+        (g).wr(REG(IP, P##VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR_HI32), 0xf);                                   \
+        (g).wr(REG(IP, P##VM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_LO32), 0);                                    \
+        (g).wr(REG(IP, P##VM_L2_CONTEXT1_IDENTITY_APERTURE_HIGH_ADDR_HI32), 0);                                    \
+        (g).wr(REG(IP, P##VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_LO32), 0);                                        \
+        (g).wr(REG(IP, P##VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET_HI32), 0);                                        \
+        const uint32_t next = mm##P##VM_INVALIDATE_ENG1_ADDR_RANGE_LO32 - mm##P##VM_INVALIDATE_ENG0_ADDR_RANGE_LO32; \
+        for (uint32_t i = 0; i < 18; ++i) {                                                                        \
+            (g).wr(REG(IP, P##VM_INVALIDATE_ENG0_ADDR_RANGE_LO32) + i * next, 0xffffffff);                         \
+            (g).wr(REG(IP, P##VM_INVALIDATE_ENG0_ADDR_RANGE_HI32) + i * next, 0x1f);                               \
+        }                                                                                                          \
+    } while (0)
+
+// gmc_v10_0_flush_gpu_tlb for VMID 0 on engine 17, without the semaphore (power gating is off).
+#define FLUSH_HUB(g, IP, P, ok)                                                                                    \
+    do {                                                                                                           \
+        const uint32_t eng = 17 * (mm##P##VM_INVALIDATE_ENG1_REQ - mm##P##VM_INVALIDATE_ENG0_REQ);                 \
+        const uint32_t req = FIELD(P##VM_INVALIDATE_ENG0_REQ, PER_VMID_INVALIDATE_REQ, 1) |                        \
+                             FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PTES, 1) |                             \
+                             FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE0, 1) |                             \
+                             FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE1, 1) |                             \
+                             FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE2, 1) |                             \
+                             FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L1_PTES, 1);                              \
+        (g).wr(REG(IP, P##VM_INVALIDATE_ENG0_REQ) + eng, req);                                                     \
+        ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 1, 1, 100);                                     \
+    } while (0)
+
+bool start_memory_hubs(Gpu &g) {
+    g.fill(kGartTable, kGartTableBytes, 0);
+    g.fill(kFaultPage, 0x1000, 0);
+    g.wr(REG(NBIO, BIF_FB_EN), BIF_FB_EN__FB_READ_EN_MASK | BIF_FB_EN__FB_WRITE_EN_MASK);
+    g.flush();
+    SETUP_HUB(g, GC, GC);
+    SETUP_HUB(g, MMHUB, MM);
+    uint32_t v = g.rd(REG(HDP, HDP_MISC_CNTL)); // hdp_v5_0_init_registers
+    g.wr(REG(HDP, HDP_MISC_CNTL), v | HDP_MISC_CNTL__FLUSH_INVALIDATE_CACHE_MASK);
+    g.flush();
+    bool mm = false, gc = false;
+    FLUSH_HUB(g, MMHUB, MM, mm);
+    FLUSH_HUB(g, GC, GC, gc);
+    printf("Memory hubs: GC TLB flush %s, MM TLB flush %s\n", gc ? "ok" : "TIMED OUT", mm ? "ok" : "TIMED OUT");
+    return gc && mm;
+}
+
+// ---------------------------------------------------------------------------
+// PSP (psp_v11_0.c, amdgpu_psp.c)
+// ---------------------------------------------------------------------------
+bool bootloader_ready(const Gpu &g, int ms) {
+    return wait_reg(g, REG(MP0, MP0_SMN_C2PMSG_35), 0x8000ffff, 0x80000000, ms);
+}
+
+// The PSP trains the GDDR6 links before its OS starts, if the VBIOS asks for it (psp_v11_0_memory_training).
+bool train_memory(const Gpu &g, const Gfx10Vbios &vbios) {
+    if (!(vbios.capability & kFwCap2StageTraining)) {
+        printf("The VBIOS does not ask for memory training\n");
+        return true;
+    }
+    const uint64_t reserve = vbios.reservedKb ? uint64_t(vbios.reservedKb) << 10 : kDiscoveryFromEnd;
+    const uint64_t c2p = (g.memBytes - reserve - kMiB + kMiB - 1) & ~(kMiB - 1);
+    if (!bootloader_ready(g, 2000)) {
+        printf("The PSP's bootloader is not ready to train memory\n");
+        return false;
+    }
+    g.wr(REG(MP0, MP0_SMN_C2PMSG_36), uint32_t(c2p >> 20));
+    g.wr(REG(MP0, MP0_SMN_C2PMSG_35), 0x100000); // PSP_BL__DRAM_LONG_TRAIN
+    const bool ok = wait_reg(g, REG(MP0, MP0_SMN_C2PMSG_35), 0x80000000, 0x80000000, 3000);
+    const uint32_t header = g.fresh(g.memBytes - 0x8000); // GDDR6_MEM_TRAINING_OFFSET
+    printf("Memory training %s; data signature 0x%08x (want 0x%08x)\n", ok ? "finished" : "TIMED OUT", header,
+           kTrainSignature);
+    return ok;
+}
+
+bool start_psp_os(const Gpu &g, const Firmware &fw) {
+    const uint32_t sol = REG(MP0, MP0_SMN_C2PMSG_81);
+    for (const Image &i : fw.boot) {
+        const bool os = i.type == 0x20000;
+        if (!bootloader_ready(g, 2000)) {
+            printf("The PSP's bootloader is not ready for the %s (C2PMSG_35 0x%08x)\n", i.name.c_str(),
+                   g.rd(REG(MP0, MP0_SMN_C2PMSG_35)));
+            return false;
+        }
+        if (i.data.size() > kMiB) return false;
+        g.fill(kPspBuf, kMiB, 0);
+        g.copy(kPspBuf, i.data.data(), i.data.size());
+        g.flush();
+        g.wr(REG(MP0, MP0_SMN_C2PMSG_36), uint32_t(g.mc(kPspBuf) >> 20));
+        g.wr(REG(MP0, MP0_SMN_C2PMSG_35), i.type);
+        if (os) sleep_us(20000);
+        const bool ok = os ? wait_for([&] { return g.rd(sol) != 0; }, 2000) : bootloader_ready(g, 2000);
+        printf("  %-24s %6zu bytes: %s\n", i.name.c_str(), i.data.size(), ok ? "accepted" : "TIMED OUT");
+        if (!ok) return false;
+    }
+    printf("The PSP's OS runs (C2PMSG_81 0x%08x, version 0x%08x)\n", g.rd(sol), g.rd(REG(MP0, MP0_SMN_C2PMSG_58)));
+    return true;
+}
+
+bool create_psp_ring(const Gpu &g) {
+    const uint32_t cmd = REG(MP0, MP0_SMN_C2PMSG_64);
+    g.fill(kPspRing, kFaultPage - kPspRing, 0);
+    g.flush();
+    if (!wait_reg(g, cmd, 0x8000ffff, 0x80000000, 2000)) {
+        printf("The PSP is not ready for a ring (C2PMSG_64 0x%08x)\n", g.rd(cmd));
+        return false;
+    }
+    g.wr(REG(MP0, MP0_SMN_C2PMSG_69), uint32_t(g.mc(kPspRing)));
+    g.wr(REG(MP0, MP0_SMN_C2PMSG_70), uint32_t(g.mc(kPspRing) >> 32));
+    g.wr(REG(MP0, MP0_SMN_C2PMSG_71), kPspRingBytes);
+    g.wr(cmd, 2u << 16); // PSP_RING_TYPE__KM
+    sleep_us(20000);
+    const bool ok = wait_reg(g, cmd, 0x8000ffff, 0x80000000, 2000);
+    printf("PSP ring: %s (C2PMSG_64 0x%08x)\n", ok ? "created" : "FAILED", g.rd(cmd));
+    return ok;
+}
+
+bool psp_command(Gpu &g, const char *what, psp_gfx_cmd_resp &cmd, uint32_t *tmrBytes = nullptr) {
+    const uint32_t wptrReg = REG(MP0, MP0_SMN_C2PMSG_67), ringDw = kPspRingBytes / 4;
+    g.copy(kPspCmd, &cmd, sizeof cmd);
+    psp_gfx_rb_frame frame{};
+    const uint64_t cmdMc = g.mc(kPspCmd), fenceMc = g.mc(kPspFence);
+    frame.cmd_buf_addr_lo = uint32_t(cmdMc);
+    frame.cmd_buf_addr_hi = uint32_t(cmdMc >> 32);
+    frame.fence_addr_lo = uint32_t(fenceMc);
+    frame.fence_addr_hi = uint32_t(fenceMc >> 32);
+    frame.fence_value = ++g.pspFence;
+    const uint32_t wptr = g.rd(wptrReg) % ringDw;
+    g.copy(kPspRing + wptr * 4, &frame, sizeof frame);
+    g.flush();
+    g.wr(wptrReg, (wptr + sizeof frame / 4) % ringDw);
+    if (!wait_for([&] { return g.fresh(kPspFence) == g.pspFence; }, 20000)) {
+        printf("  %-24s TIMED OUT (fence %u, want %u)\n", what, g.fresh(kPspFence), g.pspFence);
+        return false;
+    }
+    constexpr uint64_t resp = kPspCmd + offsetof(psp_gfx_cmd_resp, resp);
+    const uint32_t status = g.vr(resp + offsetof(psp_gfx_resp, status));
+    if (tmrBytes) *tmrBytes = g.vr(resp + offsetof(psp_gfx_resp, tmr_size));
+    printf("  %-24s %s (status 0x%x)\n", what, status ? "REFUSED" : "ok", status);
+    return !status;
+}
+
+bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at) {
+    g.copy(at, i.data.data(), i.data.size());
+    psp_gfx_cmd_resp cmd{};
+    cmd.cmd_id = GFX_CMD_ID_LOAD_IP_FW;
+    cmd.cmd.cmd_load_ip_fw.fw_phy_addr_lo = uint32_t(g.mc(at));
+    cmd.cmd.cmd_load_ip_fw.fw_phy_addr_hi = uint32_t(g.mc(at) >> 32);
+    cmd.cmd.cmd_load_ip_fw.fw_size = uint32_t(i.data.size());
+    cmd.cmd.cmd_load_ip_fw.fw_type = psp_gfx_fw_type(i.type);
+    return psp_command(g, i.name.c_str(), cmd);
+}
+
+bool smu_message(const Gpu &g, uint32_t msg, uint32_t arg, uint32_t &out) {
+    g.wr(REG(MP1, MP1_SMN_C2PMSG_90), 0);
+    g.wr(REG(MP1, MP1_SMN_C2PMSG_82), arg);
+    g.wr(REG(MP1, MP1_SMN_C2PMSG_66), msg);
+    if (!wait_for([&] { return g.rd(REG(MP1, MP1_SMN_C2PMSG_90)) != 0; }, 1000)) return false;
+    out = g.rd(REG(MP1, MP1_SMN_C2PMSG_82));
+    return g.rd(REG(MP1, MP1_SMN_C2PMSG_90)) == 1; // PPSMC_Result_OK
+}
+
+bool load_all_firmware(Gpu &g, const Firmware &fw) {
+    printf("Loading firmware through the PSP:\n");
+    // The TOC tells how much memory the PSP wants for itself (psp_tmr_init).
+    g.fill(kPspBuf, kMiB, 0);
+    g.copy(kPspBuf, fw.toc.data.data(), fw.toc.data.size());
+    psp_gfx_cmd_resp cmd{};
+    cmd.cmd_id = GFX_CMD_ID_LOAD_TOC;
+    cmd.cmd.cmd_load_toc.toc_phy_addr_lo = uint32_t(g.mc(kPspBuf));
+    cmd.cmd.cmd_load_toc.toc_phy_addr_hi = uint32_t(g.mc(kPspBuf) >> 32);
+    cmd.cmd.cmd_load_toc.toc_size = uint32_t(fw.toc.data.size());
+    uint32_t tmr = 0;
+    if (!psp_command(g, "TOC", cmd, &tmr)) return false;
+    printf("  the PSP wants %u KiB for its trusted memory\n", tmr >> 10);
+    if (!tmr || kTmr + tmr > kWorkEnd) return false;
+
+    // On MP0 11.0.11 the SMU comes before the trusted memory (pmfw_centralized_cstate_management).
+    if (!load_ip_firmware(g, fw.smu, kImages)) return false;
+    // smnMP1_FIRMWARE_FLAGS in the MP1_Public aperture (smu_v11_0.h)
+    const bool alive = wait_for([&] { return g.smn(0x03b00000 | 0x3010024) & 1; }, 1000);
+    uint32_t version = 0, interface = 0;
+    const bool talks = smu_message(g, 2, 0, version) && smu_message(g, 3, 0, interface); // PPSMC_MSG_GetSmuVersion...
+    printf("  SMU: %s, %s, firmware %u.%u.%u, interface 0x%x\n", alive ? "running" : "NOT RUNNING",
+           talks ? "answers" : "DOES NOT ANSWER", version >> 16 & 0xff, version >> 8 & 0xff, version & 0xff, interface);
+
+    cmd = {};
+    cmd.cmd_id = GFX_CMD_ID_SETUP_TMR;
+    auto &t = cmd.cmd.cmd_setup_tmr;
+    t.buf_phy_addr_lo = uint32_t(g.mc(kTmr));
+    t.buf_phy_addr_hi = uint32_t(g.mc(kTmr) >> 32);
+    t.buf_size = tmr;
+    t.bitfield.virt_phy_addr = 1;
+    t.system_phy_addr_lo = uint32_t(g.pa(kTmr));
+    t.system_phy_addr_hi = uint32_t(g.pa(kTmr) >> 32);
+    if (!psp_command(g, "trusted memory", cmd)) return false;
+
+    uint64_t at = kImages + ((fw.smu.data.size() + 0xfff) & ~0xfffull);
+    for (const Image &i : fw.ip) {
+        if (at + i.data.size() > kImagesEnd) return false;
+        if (!load_ip_firmware(g, i, at)) return false;
+        at += (i.data.size() + 0xfff) & ~0xfffull;
+    }
+    cmd = {};
+    cmd.cmd_id = GFX_CMD_ID_AUTOLOAD_RLC;
+    return psp_command(g, "start RLC autoload", cmd);
+}
+
+// ---------------------------------------------------------------------------
+// GFX (gfx_v10_0.c)
+// ---------------------------------------------------------------------------
+struct Golden { uint32_t reg, mask, value; };
+void golden_settings(const Gpu &g) {
+#define G(name, mask, value) {REG(GC, name), mask, value}
+    const Golden table[] = { // golden_settings_gc_10_3_2
+        G(CGTT_SPI_CS_CLK_CTRL_NV, 0xff7f0fff, 0x78000100), G(CGTT_SPI_PS_CLK_CTRL, 0xff7f0fff, 0x78000100),
+        G(CGTT_SPI_RA0_CLK_CTRL_NV, 0xff7f0fff, 0x30000100), G(CGTT_SPI_RA1_CLK_CTRL_NV, 0xff7f0fff, 0x7e000100),
+        G(CPF_GCR_CNTL, 0x0007ffff, 0x0000c000), G(DB_DEBUG3, 0xffffffff, 0x00000280),
+        G(DB_DEBUG4, 0xffffffff, 0x00800000), G(DB_EXCEPTION_CONTROL, 0x7fff0f1f, 0x00b80000),
+        G(GCR_GENERAL_CNTL, 0x1ff1ffff, 0x00000500), G(GCUTCL2_CGTT_CLK_CTRL_NV, 0xffffffff, 0xff008080),
+        G(GCVM_L2_CGTT_CLK_CTRL_NV, 0xffff8fff, 0xff008080), G(GE_PC_CNTL, 0x003fffff, 0x00280400),
+        G(GL2A_ADDR_MATCH_MASK, 0xffffffff, 0xffffffcf), G(GL2C_ADDR_MATCH_MASK, 0xffffffff, 0xffffffcf),
+        G(GL2C_CM_CTRL1, 0xff8fff0f, 0x580f1008), G(GL2C_CTRL3_NV, 0xf7ffffff, 0x00f80988),
+        G(PA_CL_ENHANCE, 0xf17fffff, 0x01200007), G(PA_SC_BINNER_TIMEOUT_COUNTER, 0xffffffff, 0x00000800),
+        G(PA_SC_ENHANCE_2, 0xffffffbf, 0x00000820), G(SPI_CONFIG_CNTL_1, 0xffffffff, 0x00070104),
+        G(SPI_START_PHASE, 0x000000ff, 0x00000004), G(SQ_CONFIG, 0xe07df47f, 0x00180070),
+        G(SQ_PERFCOUNTER0_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER1_SELECT, 0xf0f001ff, 0),
+        G(SQ_PERFCOUNTER10_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER11_SELECT, 0xf0f001ff, 0),
+        G(SQ_PERFCOUNTER12_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER13_SELECT, 0xf0f001ff, 0),
+        G(SQ_PERFCOUNTER14_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER15_SELECT, 0xf0f001ff, 0),
+        G(SQ_PERFCOUNTER2_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER3_SELECT, 0xf0f001ff, 0),
+        G(SQ_PERFCOUNTER4_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER5_SELECT, 0xf0f001ff, 0),
+        G(SQ_PERFCOUNTER6_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER7_SELECT, 0xf0f001ff, 0),
+        G(SQ_PERFCOUNTER8_SELECT, 0xf0f001ff, 0), G(SQ_PERFCOUNTER9_SELECT, 0xf0f001ff, 0),
+        G(TA_CNTL_AUX_NV, 0xfff7ffff, 0x01030000), G(UTCL1_CTRL, 0xffbfffff, 0x00a00000),
+        G(VGT_GS_MAX_WAVE_ID, 0x00000fff, 0x000003ff),
+        G(LDS_CONFIG, 0x00000020, 0x00000020), // Linux: "fixes a GPU hang on Navy Flounder"
+    };
+#undef G
+    for (const Golden &e : table)
+        g.wr(e.reg, e.mask == 0xffffffff ? e.value : (g.rd(e.reg) & ~e.mask) | (e.value & e.mask));
+}
+
+// User drivers write the old addresses of seven registers; the GRBM's CAM sends them to the new ones.
+void remap_grbm_cam(const Gpu &g) {
+    const uint32_t ring = REG(GC, VGT_ESGS_RING_SIZE), user = REG(GC, VGT_ESGS_RING_SIZE_UMD);
+    const uint32_t old = g.rd(ring);
+    g.wr(ring, 0);
+    g.wr(user, 0xdeadbeef);
+    if (g.rd(ring) == 0xdeadbeef) {
+        g.wr(user, old);
+        return;
+    }
+    g.wr(ring, old);
+    const uint32_t map[][2] = {
+        {REG(GC, VGT_TF_RING_SIZE_UMD), REG(GC, VGT_TF_RING_SIZE)},
+        {REG(GC, VGT_TF_MEMORY_BASE_UMD), REG(GC, VGT_TF_MEMORY_BASE)},
+        {REG(GC, VGT_TF_MEMORY_BASE_HI_UMD), REG(GC, VGT_TF_MEMORY_BASE_HI)},
+        {REG(GC, VGT_HS_OFFCHIP_PARAM_UMD), REG(GC, VGT_HS_OFFCHIP_PARAM)},
+        {user, ring},
+        {REG(GC, VGT_GSVS_RING_SIZE_UMD), REG(GC, VGT_GSVS_RING_SIZE)},
+        {REG(GC, SPI_CONFIG_CNTL_REMAP), REG(GC, SPI_CONFIG_CNTL)},
+    };
+    g.wr(REG(GC, GRBM_CAM_INDEX), 0); // advances by itself after each entry
+    for (const auto &m : map) {
+        g.wr(REG(GC, GRBM_CAM_DATA_UPPER), 0);
+        g.wr(REG(GC, GRBM_CAM_DATA), m[0] << GRBM_CAM_DATA__CAM_ADDR__SHIFT | m[1] << GRBM_CAM_DATA__CAM_REMAPADDR__SHIFT);
+    }
+}
+
+void select_vmid(const Gpu &g, uint32_t vmid) { g.wr(REG(GC, GRBM_GFX_CNTL), FIELD(GRBM_GFX_CNTL, VMID, vmid)); }
+
+void set_constants(const Gpu &g) { // gfx_v10_0_constants_init
+    uint32_t v = g.rd(REG(GC, GRBM_CNTL));
+    g.wr(REG(GC, GRBM_CNTL), SETF(v, GRBM_CNTL, READ_TIMEOUT, 0xff));
+    for (uint32_t vmid = 0; vmid < 16; ++vmid) {
+        select_vmid(g, vmid);
+        g.wr(REG(GC, SH_MEM_CONFIG), // 64-bit addresses, unaligned access allowed
+             FIELD(SH_MEM_CONFIG, ALIGNMENT_MODE, 3) | FIELD(SH_MEM_CONFIG, INITIAL_INST_PREFETCH, 3));
+        if (vmid) g.wr(REG(GC, SH_MEM_BASES), 0x60006000);
+    }
+    select_vmid(g, 0);
+    for (uint32_t vmid = 1; vmid < 16; ++vmid) {
+        g.wr(REG(GC, GDS_VMID0_BASE) + 2 * vmid, 0);
+        g.wr(REG(GC, GDS_VMID0_SIZE) + 2 * vmid, 0);
+        g.wr(REG(GC, GDS_GWS_VMID0) + vmid, 0);
+        g.wr(REG(GC, GDS_OA_VMID0) + vmid, 0);
+    }
+}
+
+std::vector<uint32_t> clear_state() { // gfx_v10_0_get_csb_buffer
+    std::vector<uint32_t> p{PACKET3(PACKET3_PREAMBLE_CNTL, 0), uint32_t(PACKET3_PREAMBLE_BEGIN_CLEAR_STATE),
+                            PACKET3(PACKET3_CONTEXT_CONTROL, 1), 0x80000000, 0x80000000};
+    for (const cs_section_def *s = gfx10_cs_data; s->section; ++s)
+        for (const cs_extent_def *e = s->section; e->extent; ++e) {
+            p.push_back(PACKET3(PACKET3_SET_CONTEXT_REG, e->reg_count));
+            p.push_back(e->reg_index - PACKET3_SET_CONTEXT_REG_START);
+            p.insert(p.end(), e->extent, e->extent + e->reg_count);
+        }
+    p.insert(p.end(), {PACKET3(PACKET3_SET_CONTEXT_REG, 1),
+                       REG(GC, PA_SC_TILE_STEERING_OVERRIDE) - PACKET3_SET_CONTEXT_REG_START, 0,
+                       PACKET3(PACKET3_PREAMBLE_CNTL, 0), uint32_t(PACKET3_PREAMBLE_END_CLEAR_STATE),
+                       PACKET3(PACKET3_CLEAR_STATE, 0), 0});
+    return p;
+}
+
+void submit(Gpu &g, std::vector<uint32_t> p) {
+    constexpr uint32_t dwords = kRingBytes / 4;
+    while ((g.wptr + p.size()) & 0xff) p.push_back(PACKET3(PACKET3_NOP, 0x3fff)); // one-dword NOP
+    for (uint32_t v : p) g.vw(kGfxRing + uint64_t(g.wptr++ % dwords) * 4, v);
+    g.flush();
+    g.wr(REG(GC, CP_RB0_WPTR), g.wptr); // counts on past the ring's end, as amdgpu's 64-bit pointer does
+    g.wr(REG(GC, CP_RB0_WPTR_HI), 0);
+}
+
+bool start_gfx(Gpu &g) {
+    if (!wait_for([&] {
+            return g.rd(REG(GC, CP_STAT)) == 0 &&
+                   g.rd(REG(GC, RLC_RLCS_BOOTLOAD_STATUS)) & RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK;
+        }, 2000)) {
+        printf("The RLC did not finish loading the graphics firmware\n");
+        return false;
+    }
+    printf("The RLC loaded the graphics firmware (0x%08x)\n", g.rd(REG(GC, RLC_RLCS_BOOTLOAD_STATUS)));
+    const std::vector<uint32_t> cs = clear_state();
+    g.copy(kCsb, cs.data(), cs.size() * 4);
+    g.flush();
+    g.wr(REG(GC, RLC_CSIB_ADDR_HI), uint32_t(g.mc(kCsb) >> 32));
+    g.wr(REG(GC, RLC_CSIB_ADDR_LO), uint32_t(g.mc(kCsb)) & ~3u);
+    g.wr(REG(GC, RLC_CSIB_LENGTH), uint32_t(cs.size()));
+    g.wr(REG(GC, RLC_SRM_CNTL),
+         g.rd(REG(GC, RLC_SRM_CNTL)) | RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK | RLC_SRM_CNTL__SRM_ENABLE_MASK);
+    g.wr(REG(GC, CP_MEC_CNTL), CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK);
+
+    // gfx_v10_0_cp_gfx_resume, ring 0
+    g.fill(kGfxRing, kRingBytes, 0);
+    g.fill(kGfxWb, 0x1000, 0);
+    g.flush();
+    g.wr(REG(GC, CP_RB_WPTR_DELAY), 0);
+    g.wr(REG(GC, CP_RB_VMID), 0);
+    select_vmid(g, 0);
+    const uint32_t size = 31 - uint32_t(__builtin_clz(kRingBytes / 8));
+    const uint32_t cntl = FIELD(CP_RB0_CNTL, RB_BUFSZ, size) | FIELD(CP_RB0_CNTL, RB_BLKSZ, size - 2);
+    g.wr(REG(GC, CP_RB0_CNTL), cntl);
+    g.wptr = 0;
+    g.wr(REG(GC, CP_RB0_WPTR), 0);
+    g.wr(REG(GC, CP_RB0_WPTR_HI), 0);
+    const uint64_t rptr = g.mc(kGfxWb), poll = g.mc(kGfxWb + 64), ring = g.mc(kGfxRing) >> 8;
+    g.wr(REG(GC, CP_RB0_RPTR_ADDR), uint32_t(rptr));
+    g.wr(REG(GC, CP_RB0_RPTR_ADDR_HI), uint32_t(rptr >> 32) & 0xffff);
+    g.wr(REG(GC, CP_RB_WPTR_POLL_ADDR_LO), uint32_t(poll));
+    g.wr(REG(GC, CP_RB_WPTR_POLL_ADDR_HI), uint32_t(poll >> 32));
+    sleep_us(1000);
+    g.wr(REG(GC, CP_RB0_CNTL), cntl);
+    g.wr(REG(GC, CP_RB0_BASE), uint32_t(ring));
+    g.wr(REG(GC, CP_RB0_BASE_HI), uint32_t(ring >> 32));
+    g.wr(REG(GC, CP_RB_ACTIVE), 1);
+    uint32_t v = g.rd(REG(GC, CP_RB_DOORBELL_CONTROL));
+    g.wr(REG(GC, CP_RB_DOORBELL_CONTROL), SETF(v, CP_RB_DOORBELL_CONTROL, DOORBELL_EN, 0));
+
+    // gfx_v10_0_cp_gfx_start
+    g.wr(REG(GC, CP_MAX_CONTEXT), 7);
+    g.wr(REG(GC, CP_DEVICE_ID), 1);
+    v = g.rd(REG(GC, CP_ME_CNTL));
+    SETF(v, CP_ME_CNTL, ME_HALT, 0);
+    SETF(v, CP_ME_CNTL, PFP_HALT, 0);
+    SETF(v, CP_ME_CNTL, CE_HALT, 0);
+    g.wr(REG(GC, CP_ME_CNTL), v);
+    if (!wait_reg(g, REG(GC, CP_STAT), ~0u, 0, 1000)) {
+        printf("The command processor stays busy after starting (CP_STAT 0x%08x)\n", g.rd(REG(GC, CP_STAT)));
+        return false;
+    }
+    std::vector<uint32_t> p = cs;
+    p.insert(p.end(), {PACKET3(PACKET3_SET_BASE, 2), PACKET3_BASE_INDEX(CE_PARTITION_BASE), 0x8000, 0x8000});
+    submit(g, p);
+    return true;
+}
+
+// Flushes the shader caches to memory, then writes the fence (gfx_v10_0_ring_emit_fence).
+void add_fence(Gpu &g, std::vector<uint32_t> &p) {
+    const uint64_t at = g.mc(kGfxWb + 128);
+    p.insert(p.end(), {PACKET3(PACKET3_RELEASE_MEM, 6),
+                       PACKET3_RELEASE_MEM_GCR_SEQ | PACKET3_RELEASE_MEM_GCR_GL2_WB | PACKET3_RELEASE_MEM_GCR_GLM_INV |
+                           PACKET3_RELEASE_MEM_GCR_GLM_WB | PACKET3_RELEASE_MEM_CACHE_POLICY(3) |
+                           PACKET3_RELEASE_MEM_EVENT_TYPE(kCacheFlushAndInvTs) | PACKET3_RELEASE_MEM_EVENT_INDEX(5),
+                       PACKET3_RELEASE_MEM_DATA_SEL(1), uint32_t(at), uint32_t(at >> 32), ++g.fence, 0, 0});
+}
+bool run(Gpu &g, const char *what, std::vector<uint32_t> p) {
+    add_fence(g, p);
+    submit(g, std::move(p));
+    const bool ok = wait_for([&] { return g.fresh(kGfxWb + 128) == g.fence; }, 2000);
+    printf("%s: %s (fence %u, want %u)\n", what, ok ? "done" : "TIMED OUT", g.fresh(kGfxWb + 128), g.fence);
+    return ok;
+}
+
+void set_sh(std::vector<uint32_t> &p, uint32_t reg, std::initializer_list<uint32_t> values) {
+    p.push_back(PACKET3_COMPUTE(PACKET3_SET_SH_REG, uint32_t(values.size())));
+    p.push_back(reg - PACKET3_SET_SH_REG_START);
+    p.insert(p.end(), values);
+}
+
+// 64 groups of 64 threads; each thread stores 0xc0de0000 | its number. s[0:1] = output, s2 = group, v0 = thread.
+constexpr uint32_t kGroups = 64, kThreads = 64;
+constexpr uint32_t kStoreIds[] = { // llvm-mc -arch=amdgcn -mcpu=gfx1031
+    0x8f038602,             // s_lshl_b32 s3, s2, 6
+    0x4a020003,             // v_add_nc_u32_e32 v1, s3, v0
+    0x380402ff, 0xc0de0000, // v_or_b32_e32 v2, 0xc0de0000, v1
+    0x34060282,             // v_lshlrev_b32_e32 v3, 2, v1
+    0xd70f6a04, 0x00020600, // v_add_co_u32 v4, vcc_lo, s0, v3
+    0x7e0c0201,             // v_mov_b32_e32 v6, s1
+    0x500a0c80,             // v_add_co_ci_u32_e32 v5, vcc_lo, 0, v6, vcc_lo
+    0xdc708000, 0x007d0204, // global_store_dword v[4:5], v2, off
+    0xbbfd0000,             // s_waitcnt_vscnt null, 0x0
+    0xbf810000,             // s_endpgm
+};
+
+bool shader_test(Gpu &g) {
+    g.copy(kShader, kStoreIds, sizeof kStoreIds);
+    g.fill(kShader + sizeof kStoreIds, 256, 0xbf9f0000); // s_code_end: the prefetcher reads past the end
+    g.fill(kShaderOut, kGroups * kThreads * 4, 0xdeadbeef);
+    const uint64_t code = g.mc(kShader) >> 8, out = g.mc(kShaderOut);
+    std::vector<uint32_t> p{PACKET3(PACKET3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0xa, // emit_mem_sync
+                            PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_WB(1) |
+                                PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_WB(1) |
+                                PACKET3_ACQUIRE_MEM_GCR_CNTL_GL1_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GLV_INV(1) |
+                                PACKET3_ACQUIRE_MEM_GCR_CNTL_GLK_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GLI_INV(1)};
+    set_sh(p, REG(GC, COMPUTE_START_X), {0, 0, 0});
+    set_sh(p, REG(GC, COMPUTE_NUM_THREAD_X), {kThreads, 1, 1});
+    set_sh(p, REG(GC, COMPUTE_PGM_LO), {uint32_t(code), uint32_t(code >> 32)});
+    set_sh(p, REG(GC, COMPUTE_PGM_RSRC1),
+           {FIELD(COMPUTE_PGM_RSRC1, FLOAT_MODE, 0xc0) | FIELD(COMPUTE_PGM_RSRC1, DX10_CLAMP, 1) |
+                FIELD(COMPUTE_PGM_RSRC1, IEEE_MODE, 1) | FIELD(COMPUTE_PGM_RSRC1, MEM_ORDERED, 1), // 8 VGPRs
+            FIELD(COMPUTE_PGM_RSRC2, USER_SGPR, 2) | FIELD(COMPUTE_PGM_RSRC2, TGID_X_EN, 1)});
+    set_sh(p, REG(GC, COMPUTE_PGM_RSRC3), {0});
+    set_sh(p, REG(GC, COMPUTE_RESOURCE_LIMITS), {0});
+    set_sh(p, REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE0), {~0u, ~0u});
+    set_sh(p, REG(GC, COMPUTE_TMPRING_SIZE), {0});
+    set_sh(p, REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE2), {~0u, ~0u});
+    set_sh(p, REG(GC, COMPUTE_USER_DATA_0), {uint32_t(out), uint32_t(out >> 32)});
+    p.insert(p.end(), {uint32_t(PACKET3_COMPUTE(PACKET3_DISPATCH_DIRECT, 3)), kGroups, 1, 1,
+                       FIELD(COMPUTE_DISPATCH_INITIATOR, COMPUTE_SHADER_EN, 1) |
+                           FIELD(COMPUTE_DISPATCH_INITIATOR, FORCE_START_AT_000, 1) |
+                           FIELD(COMPUTE_DISPATCH_INITIATOR, ORDER_MODE, 1) |
+                           FIELD(COMPUTE_DISPATCH_INITIATOR, CS_W32_EN, 1),
+                       PACKET3(PACKET3_EVENT_WRITE, 0), 7u | 4u << 8}); // CS_PARTIAL_FLUSH
+    if (!run(g, "Compute shader", p)) return false;
+    unsigned wrong = 0;
+    for (uint32_t i = 0; i < kGroups * kThreads; ++i) {
+        const uint32_t v = g.vr(kShaderOut + i * 4), want = 0xc0de0000 | i;
+        if (v != want && wrong++ < 4) printf("  word %u is 0x%08x, want 0x%08x\n", i, v, want);
+    }
+    printf("Compute shader: %u of %u words right\n", kGroups * kThreads - wrong, kGroups * kThreads);
+    return !wrong;
+}
+
+} // namespace
+
+uint32_t gfx10_memsize(const Bus &bus) { return bus.rd(bus.cookie, REG(NBIO, RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE)); }
+
+bool gfx10_wait_boot(const Bus &bus) { // amdgpu_discovery_read_binary_from_mem
+    return wait_reg(Gpu(bus), REG(MP0, MP0_SMN_C2PMSG_33), 0x80000000, 0x80000000, 2000);
+}
+
+int gfx10_status(const Bus &bus) {
+    Gpu g(bus);
+    if (!open_gpu(g, true)) return 1;
+    print_state(g);
+    return 0;
+}
+
+int gfx10_firmware_check(const char *fwDir) {
+    Firmware fw;
+    if (!load_firmware(fwDir, fw)) return 1;
+    uint64_t total = 0;
+    auto show = [&](const Image &i) {
+        printf("  %-24s type 0x%-8x %7zu bytes\n", i.name.c_str(), i.type, i.data.size());
+        total += (i.data.size() + 0xfff) & ~0xfffull;
+    };
+    for (const Image &i : fw.boot) show(i);
+    show(fw.toc);
+    show(fw.smu);
+    for (const Image &i : fw.ip) show(i);
+    printf("%llu KiB of images\n", (unsigned long long)total >> 10);
+    return 0;
+}
+
+int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios) {
+    Firmware fw;
+    if (!load_firmware(fwDir, fw)) return 1;
+    Gpu g(bus);
+    if (bus.vramSize < kWorkEnd) {
+        printf("The VRAM BAR is too small (%llu MiB)\n", (unsigned long long)bus.vramSize >> 20);
+        return 1;
+    }
+    if (!open_gpu(g, false)) return 1;
+    if (g_ip[GC].major != 10 || g_ip[GC].minor != 3 || g_ip[GC].rev != 2) {
+        printf("GC %u.%u.%u is not Navi 22 (10.3.2)\n", g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev);
+        return 1;
+    }
+    // Linux resets the card here (nv_need_reset_on_init): a second start on a running PSP is not defined.
+    if (const uint32_t sol = g.rd(REG(MP0, MP0_SMN_C2PMSG_81))) {
+        printf("The PSP already runs (C2PMSG_81 0x%08x): reset the card and post it first\n", sol);
+        return 1;
+    }
+    auto steps = [&] {
+        if (!start_memory_hubs(g) || !train_memory(g, vbios) || !start_psp_os(g, fw) || !create_psp_ring(g) ||
+            !load_all_firmware(g, fw))
+            return false;
+        golden_settings(g);
+        remap_grbm_cam(g);
+        set_constants(g);
+        if (!start_gfx(g)) return false;
+        const uint32_t scratch = REG(GC, SCRATCH_REG0); // gfx_v10_0_ring_test_ring
+        g.wr(scratch, 0xcafedead);
+        submit(g, {PACKET3(PACKET3_SET_UCONFIG_REG, 1), scratch - PACKET3_SET_UCONFIG_REG_START, 0xdeadbeef});
+        const bool ring = wait_reg(g, scratch, ~0u, 0xdeadbeef, 1000);
+        printf("Ring test: %s (SCRATCH_REG0 0x%08x)\n", ring ? "passed" : "FAILED", g.rd(scratch));
+        return ring && run(g, "Fence test", {}) && shader_test(g);
+    };
+    const bool ok = steps();
+    printf("State after the %s:\n", ok ? "tests" : "failure");
+    print_state(g);
+    printf("\n===== Results =====\nRESULT: %s\n", ok ? "the ring, fence and compute shader tests passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
+} // namespace pectin::amdgpu

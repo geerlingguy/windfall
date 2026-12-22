@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+// RDNA2 (GFX10.3) bring-up for pectin-amdgpu: Navi 22 (RX 6700 XT) from posted to a compute shader.
+// Everything the GPU touches lives in VRAM: no bus mastering, no host memory, no interrupts.
+#include "gfx8.hpp"
+
+namespace pectin::amdgpu {
+
+inline bool is_navi22(uint16_t deviceId) { return deviceId == 0x73df; }
+
+// What the start code needs from the VBIOS's firmwareinfo table (atomfirmware.h, atom_firmware_info_v3_x).
+struct Gfx10Vbios {
+    uint32_t capability = 0; // firmware_capability
+    uint32_t reservedKb = 0; // fw_reserved_size_in_kb (v3.4), 0 = unknown
+};
+
+// CONFIG_MEMSIZE in MiB: 0 before the card is posted.
+uint32_t gfx10_memsize(const Bus &bus);
+// Waits until the card's own boot firmware has finished (needed before posting).
+bool gfx10_wait_boot(const Bus &bus);
+// Prints the IP discovery table and the PSP, SMU, RLC and CP state. Reads registers and VRAM only.
+int gfx10_status(const Bus &bus);
+// Parses and lists the firmware images in fwDir. No hardware.
+int gfx10_firmware_check(const char *fwDir);
+// Loads the firmware through the PSP, starts the GFX ring in VRAM and runs the ring, fence and shader
+// tests. Needs a posted card whose PSP has not been started since its last reset. Returns 0 when all pass.
+int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios);
+
+} // namespace pectin::amdgpu
