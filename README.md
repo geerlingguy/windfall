@@ -125,8 +125,7 @@ HDMI.
 
 #### Starting the Pi with the card powered off
 
-This is how the code handles it; it has not been tested on a Pi yet. Nothing needs to be uninstalled or switched off
-first:
+Windfall can stay installed, with its desktop on or off:
 
 - **Desktop on:** WindowServer waits up to 45 seconds for the renderer, then uses the Pi's GPU. Expect the login screen
   that much later. The switch stays on, and the renderer keeps retrying in the background and logging to
@@ -136,7 +135,7 @@ first:
 
 The card is only looked for while macOS starts, so after powering it on, restart the Pi. With the desktop on, the card
 then draws it again. Shut the Pi down before cutting the card's power: Windfall can't handle a card that disappears
-while macOS runs. Some eGPU docks power on together with the Pi, so check that the card really is off when testing this.
+while macOS runs. Some eGPU docks power on together with the Pi; to keep the card off, cut the dock's own power.
 
 ### Ampere Altra (Malum)
 
