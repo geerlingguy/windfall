@@ -4619,6 +4619,7 @@ static int gRavynCommitLog = 0;
 - (void)waitUntilCompleted { }
 - (NSUInteger)status { return _status; }
 - (NSUInteger)protectionOptions { return 0; }
+- (void)setProtectionOptions:(NSUInteger)o { (void)o; } /* set on every one: too often for the fallback */
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (double)kernelStartTime { return 0.0; }
 - (double)kernelEndTime { return 0.0; }
