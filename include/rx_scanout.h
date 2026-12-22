@@ -1,7 +1,7 @@
 /* rx_scanout.h - the RX 580's HDMI shows WindowServer's desktop straight from VRAM (step 4)
  *
  * With /private/tmp/pectin_ws_rx_scanout (on top of pectin_ws_rx and pectin_ws_rx_air), WindowServer's Metal
- * plug-in converts each finished desktop picture (an RGBA16F "CA Framebuffer") from the card's VRAM copy into one
+ * plug-in converts each finished desktop picture (a "CA Framebuffer", RGBA16F or BGRA8) from the card's VRAM copy into one
  * of three BGRA scanout buffers in VRAM (polaris_rx.inc rx_scanout), and the mirror
  * (amdgpu `desktop --scanout`, root) points the card's display at it at the next vertical blank.
  * No pixel crosses PCIe for the card's display. The Pi's own display gets the changed areas copied back by the

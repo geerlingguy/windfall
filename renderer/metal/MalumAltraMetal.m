@@ -4215,12 +4215,22 @@ static void malum_scanout_tag(RavynV3DMTLTexture *tex, uint32_t fb, uint32_t slo
     IOSurfaceSetValue(tex->_iosurface, (void *)[NSString stringWithUTF8String:"MalumScanoutSlot"],
                       (void *)[NSString stringWithUTF8String:v]);
 }
+/* QuartzCore names its display surfaces "CA Framebuffer", or "CA Transient Framebuffer" while a display reconfigures */
+static int malum_is_framebuffer(void *io) {
+    id v = (id)IOSurfaceCopyValue(io, (void *)[NSString stringWithUTF8String:"IOSurfaceName"]);
+    const char *n = (v && [v respondsToSelector:@selector(UTF8String)]) ? [(NSString *)v UTF8String] : NULL;
+    const int yes = n && (strcmp(n, "CA Framebuffer") == 0 || strcmp(n, "CA Transient Framebuffer") == 0);
+    if (v) CFRelease((void *)v);
+    return yes;
+}
 static uint32_t malum_scanout_slot(RavynV3DMTLTexture *tex) {
     static uint32_t ids[2], last;
-    /* the display framebuffers ("CA Framebuffer") are half-float; screen-sized BGRA targets (backdrops) are not */
-    if (!tex->_iosurface || tex->_pixelFormat != 115u || tex->_width < 1024 || tex->_height < 700 ||
+    if (!tex->_iosurface || tex->_width < 1024 || tex->_height < 700 ||
         (uint64_t)tex->_width * tex->_height * 4u > (8u << 20)) /* each buffer is 8 MiB */
         return 0;
+    /* A virtual display's framebuffers are half-float, and no other screen-sized target is. A real display's (Pectin
+     * reports one to WindowServer) are BGRA8, as backdrops are: those go by name. */
+    if (tex->_pixelFormat != 115u && (tex->_pixelFormat != 80u || !malum_is_framebuffer(tex->_iosurface))) return 0;
     const uint32_t sid = IOSurfaceGetID(tex->_iosurface);
     uint32_t s;
     if (ids[0] == sid) {
