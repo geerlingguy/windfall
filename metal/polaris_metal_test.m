@@ -583,6 +583,29 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         for (int i = 0; i < 512; ++i) wrong += ((const uint32_t *)texels)[i] != 0x42424242;
         check(ran && !wrong, [NSString stringWithFormat:@"they share memory (%lu wrong)", (unsigned long)wrong]);
     }
+
+    /* a shared one, as MPSGraph plans its tensors: two buffers that overlap, written and read in one command buffer,
+     * after the CPU wrote through one of them */
+    hd.storageMode = MTLStorageModeShared;
+    heap = [dev newHeapWithDescriptor:hd];
+    id<MTLBuffer> h1 = [heap newBufferWithLength:65536 options:MTLResourceStorageModeShared offset:65536];
+    id<MTLBuffer> h2 = [heap newBufferWithLength:65536 options:MTLResourceStorageModeShared offset:65536 + 32768];
+    id<MTLBuffer> back = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+    check(h1 && h2 && (uint8_t *)h2.contents == (uint8_t *)h1.contents + 32768, @"overlapping buffers of a shared placement heap");
+    if (h1 && h2) {
+        memset(h1.contents, 0x11, 65536);
+        ran = run(q, ^(id<MTLBlitCommandEncoder> e) {
+            [e fillBuffer:h2 range:NSMakeRange(0, 16384) value:0x22];
+            [e copyFromBuffer:h1 sourceOffset:0 toBuffer:back destinationOffset:0 size:65536];
+        });
+        const uint8_t *g = back.contents, *c = h1.contents;
+        wrong = 0;
+        for (int i = 0; i < 65536; ++i) {
+            const uint8_t want = i >= 32768 && i < 49152 ? 0x22 : 0x11;
+            wrong += g[i] != want || c[i] != want;
+        }
+        check(ran && !wrong, [NSString stringWithFormat:@"they share memory, on the GPU and the CPU (%lu wrong)", (unsigned long)wrong]);
+    }
 }
 
 static void on_crash(int sig, siginfo_t *info, void *ctx) {

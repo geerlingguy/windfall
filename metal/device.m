@@ -1437,7 +1437,7 @@ static int polaris_open(io_service_t service) {
     uint64_t _readGen, _writeOnlyGen; /* a commit that reads it / that only writes it (no upload) */
     uint64_t _writtenStart, _writtenEnd;
     id _heapOwner;       /* the heap it was made from (retained): its usedSize counts this buffer */
-    BOOL _placed;        /* a part of that heap's own VRAM block, at _heapOffset */
+    BOOL _placed;        /* a part of that heap's own VRAM block (and its host copy), at _heapOffset */
     BOOL _aliasable;     /* makeAliasable: no longer counted */
     uint64_t _heapOffset;
 }
@@ -1469,7 +1469,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (_deallocator) {
         ((void (*)(id, void *, NSUInteger))block_invoke(_deallocator))(_deallocator, _host, (NSUInteger)_length);
         [_deallocator release];
-    } else if (!_clientHost) {
+    } else if (!_clientHost && !_placed) {
         free(_host);
     }
     if (_heapOwner && !_aliasable) heap_owner_uncount(_heapOwner, _allocLength);
@@ -1519,7 +1519,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
  * host copy if it changed since they last matched. */
 - (void)prepareForGPU {
     if (!_host || _preparedGen == gPol.commitGen) return;
-    const BOOL fresh = !_preparedGen; /* no command buffer has used it yet */
+    const BOOL fresh = !_preparedGen && !_placed; /* no command buffer has used this memory yet */
     _preparedGen = gPol.commitGen;
     if (_readGen != gPol.commitGen) {
         /* only written (whole 8-byte words, by blits): nothing of the host
@@ -1967,7 +1967,7 @@ POLARIS_FORWARDING("MTLSamplerState")
     NSUInteger _options; /* storage and CPU cache mode, as resource options */
     MTLHazardTrackingMode _hazard;
     MTLHeapType _type;
-    PectinPolarisBuffer *_block; /* the VRAM of a private placement heap, else nil */
+    PectinPolarisBuffer *_block; /* the memory of a placement heap, else nil: buffers that overlap share it */
 }
 @end
 static void heap_owner_uncount(id heap, uint64_t bytes) {
@@ -1976,7 +1976,7 @@ static void heap_owner_uncount(id heap, uint64_t bytes) {
 }
 /* length bytes of a heap; offset: where in a placement heap, or NSUIntegerMax. hostCopy: whether shared memory needs
  * its host copy (buffers do, textures don't). */
-static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+static PectinPolarisBuffer *heap_take_quiet(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
     const uint64_t alloc = (length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
     const BOOL placed = offset != NSUIntegerMax;
     if (!length || length > h->_size) return nil;
@@ -1987,7 +1987,8 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
     const NSUInteger kMode = (NSUInteger)0xf << MTLResourceStorageModeShift;
     const NSUInteger opts = (options & ~kMode) | (h->_options & kMode);
     PectinPolarisBuffer *b;
-    if (placed && h->_block) {
+    /* a texture has no host copy to keep in step with the block's, so in a shared heap it gets memory of its own */
+    if (placed && h->_block && (hostCopy || !h->_block->_host)) {
         b = [[PectinPolarisBuffer alloc] init];
         b->_device = [h->_device retain];
         b->_length = length;
@@ -1995,6 +1996,10 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
         b->_offset = h->_block->_offset + offset;
         b->_high = h->_block->_high;
         b->_placed = YES;
+        if (h->_block->_host) {
+            b->_host = h->_block->_host + offset;
+            b->_hostBytes = b->_allocLength;
+        }
     } else {
         const BOOL host = hostCopy && (opts & kMode) != MTLResourceStorageModePrivate;
         b = new_buffer(h->_device, (NSUInteger)length, host ? opts : MTLResourceStorageModePrivate,
@@ -2005,6 +2010,15 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
     b->_heapOffset = placed ? offset : 0;
     b->_heapOwner = [h retain];
     __atomic_fetch_add(&h->_used, b->_allocLength, __ATOMIC_RELAXED);
+    return b;
+}
+static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+    PectinPolarisBuffer *b = heap_take_quiet(h, length, options, offset, hostCopy);
+    if (!b)
+        fprintf(stderr, "PectinPolaris: heap of %llu bytes (type %ld, options 0x%lx, %llu used): no room for %llu at %lld\n",
+                (unsigned long long)h->_size, (long)h->_type, (unsigned long)h->_options,
+                (unsigned long long)__atomic_load_n(&h->_used, __ATOMIC_RELAXED), (unsigned long long)length,
+                offset == NSUIntegerMax ? -1ll : (long long)offset);
     return b;
 }
 /* A texture of the device (heap nil) or of a heap. */
@@ -3850,9 +3864,11 @@ static int is_private(NSUInteger options) {
     h->_hazard = [desc respondsToSelector:@selector(hazardTrackingMode)] ? [desc hazardTrackingMode]
                                                                          : MTLHazardTrackingModeTracked;
     h->_type = [desc respondsToSelector:@selector(type)] ? [desc type] : MTLHeapTypeAutomatic;
-    if (h->_type == MTLHeapTypePlacement && [desc storageMode] == MTLStorageModePrivate) {
-        h->_block = new_buffer(self, (NSUInteger)h->_size, MTLResourceStorageModePrivate, 1);
+    if (h->_type == MTLHeapTypePlacement) {
+        const BOOL priv = [desc storageMode] == MTLStorageModePrivate;
+        h->_block = new_buffer(self, (NSUInteger)h->_size, h->_options, priv || h->_size > kDirectMaxBytes);
         if (!h->_block) {
+            fprintf(stderr, "PectinPolaris: no memory for a heap of %llu bytes\n", (unsigned long long)h->_size);
             [h release];
             return nil;
         }
