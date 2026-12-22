@@ -20,7 +20,7 @@ libraries from Metal source (Apple's front end, through `_MTLDevice`),
 compute pipeline states, and the compute encoder's buffers, `setBytes:`,
 `dispatchThreadgroups:` and `dispatchThreads:` (partial threadgroups).
 
-Written, not yet run on a card (`polaris-metal-test`, "Textures"): textures
+Also, tested on an RX 460 (`polaris-metal-test`, "Textures"): textures
 (1D, 2D, 3D, cube and arrays, with mipmaps; views; on a buffer; from a heap)
 and samplers in kernels, `replaceRegion:` and `getBytes:`, and blits between
 buffers and textures. Placement heaps of private storage are one block of
