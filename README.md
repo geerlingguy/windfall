@@ -42,6 +42,9 @@ usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 | RX 540, RX 550 | Polaris 12 | 1002:6980-699f | `polaris12_*` | Untested (new, from amdgpu's tables) | Untested |
 | Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
 
+The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) is being brought up: `pectin-amdgpu` posts it and runs a
+first compute shader on it, so far only under Linux on the Altra. Nothing else here supports it yet.
+
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));
 Metal compute does not. The desktop renderer has run on the RX 460 on both hosts, and on the RX 580 on the Altra.
@@ -243,6 +246,7 @@ package/build.sh           # the Pi 5 package on a Mac: everything here and the 
 metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh without Apple's SDK)
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
+ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
 ```
 
 A host without the slot builds `kernel/windfall_accel.cpp` and `kernel/atom_bios.cpp` with `kernel/`, `include/` and its
