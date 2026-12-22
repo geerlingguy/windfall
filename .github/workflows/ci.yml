@@ -40,6 +40,8 @@ jobs:
         run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: Video pixel conversion
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
+      - name: Extended-range pixel formats
+        run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_xr.c -lm -o /tmp/xr && /tmp/xr
       - uses: actions/cache@v4
         with:
           path: build/linux-pm-v6.18
