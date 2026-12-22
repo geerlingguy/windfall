@@ -137,6 +137,9 @@ void mf_air_keep_int64(bool keep);
 /* Turns reads of a texture that the kernel also writes into nir_image_load (its first source: the texture index), so
  * that a read after a write sees it. For back ends with image loads. */
 void mf_air_image_loads(bool on);
+/* [[threads_per_grid]] as nir_load_global_size, for back ends that know it. By default it is threadgroups times
+ * threadgroup size, too large when dispatchThreads: ends in partial threadgroups. */
+void mf_air_global_size(bool on);
 
 /* Translate function 'name' of one AIR bitcode module. Returns NULL and a
  * message in 'err' when the function uses something the prototype does not

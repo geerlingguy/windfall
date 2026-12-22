@@ -53,6 +53,7 @@ mf_nir_options(struct mf_device *dev)
 struct lower_state {
    struct ac_shader_args *args;
    struct ac_arg table;
+   struct ac_arg grid; /* grid size in threads */
    uint32_t written; /* slots stored to (all, if a slot index isn't constant) */
    struct paco_header layout; /* the slots used, for paco_texture_offset and paco_sampler_offset */
    const struct mf_air_info *air;
@@ -178,6 +179,17 @@ lower_buffers(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    }
    nir_def_replace(&intr->def, res);
+   return true;
+}
+
+static bool
+lower_grid_size(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct lower_state *st = data;
+   if (in->intrinsic != nir_intrinsic_load_global_size)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def_replace(&in->def, nir_u2uN(b, ac_nir_load_arg(b, st->args, st->grid), in->def.bit_size));
    return true;
 }
 
@@ -585,6 +597,7 @@ paco_init(char *err, size_t errlen)
    mf_air_keep_subgroup_ops(true); /* lower_simd32 */
    mf_air_keep_int64(true);         /* nir_lower_int64 / ACO */
    mf_air_image_loads(true);        /* lower_textures */
+   mf_air_global_size(true);        /* lower_grid_size */
    ready = true;
    return true;
 }
@@ -666,6 +679,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    };
    ac_add_arg(&args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &st.table);
    ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &args.num_work_groups);
+   ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &st.grid);
    for (int i = 0; i < 3; i++)
       ac_add_arg(&args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args.workgroup_ids[i]);
    ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_id_x);
@@ -755,6 +769,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       s->info.num_textures = s->info.num_images = 0; /* no binding table of Mesa's */
    }
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_buffers, nir_metadata_control_flow, &st);
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_grid_size, nir_metadata_control_flow, &st);
    nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, s, nir_lower_system_values);

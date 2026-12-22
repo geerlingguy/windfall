@@ -137,6 +137,10 @@ static NSString *const kComputeSource = @
     "                  constant SaxpyParams &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
     "    if (i < p.n) y[i] = p.alpha * x[i] + y[i];\n"
     "}\n"
+    "kernel void grid_size(device uint3 *out [[buffer(0)]], uint3 n [[threads_per_grid]], uint3 g [[threadgroups_per_grid]],\n"
+    "                      uint3 p [[thread_position_in_grid]]) {\n"
+    "    if (all(p == n - 1)) { out[0] = n; out[1] = g; }\n"
+    "}\n"
     "kernel void grid2d(device uint *out [[buffer(0)]], constant uint &w [[buffer(1)]],\n"
     "                   uint2 p [[thread_position_in_grid]]) {\n"
     "    out[p.y * w + p.x] = p.x * 1000 + p.y;\n"
@@ -1932,7 +1936,7 @@ int main(int argc, char **argv) {
             check(lib != nil, [NSString stringWithFormat:@"compile Metal source to AIR (%.0f ms)%s%s", libS * 1e3,
                                                          lib ? "" : ": ", lib ? "" : err.description.UTF8String]);
             NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso = [NSMutableDictionary dictionary];
-            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"group_sum", @"count_odd", @"simd_ops", @"simd_matrix" ]) {
+            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"grid_size", @"group_sum", @"count_odd", @"simd_ops", @"simd_matrix" ]) {
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
                 NSError *perr = nil;
                 t = now_s();
@@ -2044,6 +2048,26 @@ int main(int argc, char **argv) {
                 check(cb.status == MTLCommandBufferStatusCompleted && !wrong,
                       [NSString stringWithFormat:@"enqueue, then encode a concurrent compute encoder (%lu wrong)",
                                                  (unsigned long)wrong]);
+            }
+            if (pso[@"grid_size"]) {
+                /* dispatchThreads: with partial threadgroups, one that divides evenly, and dispatchThreadgroups: */
+                const MTLSize tg = MTLSizeMake(16, 8, 2);
+                const uint32_t want[3][6] = {{100, 37, 3, 7, 5, 2}, {64, 16, 4, 4, 2, 2}, {48, 16, 2, 3, 2, 1}};
+                for (int i = 0; i < 3; ++i) {
+                    id<MTLBuffer> out = [dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+                    const MTLSize threads = MTLSizeMake(want[i][0], want[i][1], want[i][2]);
+                    const MTLSize groups = MTLSizeMake(want[i][3], want[i][4], want[i][5]);
+                    const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:pso[@"grid_size"]];
+                        [e setBuffer:out offset:0 atIndex:0];
+                        if (i < 2) [e dispatchThreads:threads threadsPerThreadgroup:tg];
+                        else [e dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+                    });
+                    const uint32_t *o = out.contents;
+                    check(ran && !memcmp(o, want[i], 12) && !memcmp(o + 4, &want[i][3], 12),
+                          [NSString stringWithFormat:@"threads_per_grid and threadgroups_per_grid (%u %u %u, %u %u %u)", o[0],
+                                                     o[1], o[2], o[4], o[5], o[6]]);
+                }
             }
             if (pso[@"grid2d"]) {
                 const uint32_t w = 100, h = 37;

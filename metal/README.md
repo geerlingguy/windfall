@@ -32,8 +32,7 @@ sampler or writing one, rendering, threadgroup buffer arguments
 (`setThreadgroupMemoryLength:atIndex:`; static `threadgroup` arrays work),
 scratch memory (kernels that spill registers or index private arrays),
 indirect dispatch, and argument buffers. A kernel that needs one of these
-fails at pipeline creation with an error. `threads_per_grid` reads as the
-threadgroup count times the threadgroup size, also for `dispatchThreads:`.
+fails at pipeline creation with an error.
 
 ## Design notes
 
