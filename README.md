@@ -89,7 +89,7 @@ The card starts at every boot and Metal compute apps can use it. Check it with
 `/usr/local/windfall/polaris-metal-test --system`.
 
 | To | Run |
-|---|---|
+|:---|:---|
 | See what is installed | `sudo windfall status` |
 | Update Windfall | `install` from the new package, then restart |
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
