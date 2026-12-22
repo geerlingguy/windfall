@@ -42,11 +42,14 @@ still builds it into its own kernel.
 You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. Both have
 it on their main branch since Dec 22, 2026. On an older one, the installer says so and changes nothing.
 
-`windfall mirror` also needs a host that shares its display through the slot. Neither main branch does that yet; for
-Pectin, use [this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6).
+Metal compute needs nothing else. The desktop also needs a host that **shares its display** through the slot, which
+neither main branch does yet; for Pectin, use
+[this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6). Without it, `windfall mirror`
+doesn't work, and a desktop drawn by the card is slow, because the CPU copies every frame back: window drags on an
+RX 460 ran at about 17 fps, against 59 fps with that branch.
 
-Tested on a Pi 5 with an RX 460 and Pectin: the branch above, and, for Metal only, the commit that added the slot.
-Malum's slot has been tested on a Pi with a small test driver, but not with Windfall.
+Tested on a Pi 5 with an RX 460, on that branch and on Pectin's main branch (`309dbc9`). Malum's slot has been tested
+on a Pi with a small test driver, but not with Windfall.
 
 Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
 `brew install llvm lld meson ninja`):
