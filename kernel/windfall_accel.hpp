@@ -13,7 +13,7 @@
  *
  * The user-client interface is windfall/include/windfall_abi.h.
  *
- * Each host compiles this file into its own kernel image and provides
+ * On the Pi 5 it is a loadable module (hosts/pi5). A host that compiles it in provides
  * windfall_host_impl.hpp next to its glue (see windfall_host.hpp for what it
  * must define): the KPI layer, DMA facts, and which optional parts it builds.
  */
@@ -37,6 +37,9 @@ struct Card {
     uint32_t romBytes;
     uint64_t hostPa;         // host RAM reserved for the GPU (WF_CAP_HOST_WINDOW): CPU physical address
     uint64_t hostBytes;      // and size; 0 when there is none
+    const void *hostCtx;     // passed to the host's scanout functions
+    uint32_t capsOff;        // WF_CAP_* bits this build has but this machine does not
+    bool acceleratorOnly;    // never an IOGPU, whatever WF_HOST_IOGPU says
 };
 
 void publish(const Card &card) noexcept;

@@ -1,0 +1,240 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Installs Windfall on a Raspberry Pi 5 that runs macOS with Pectin or Malum, without rebuilding either.
+#
+#   sudo ./windfall install [--gfx-init "ARGS"]   install or update; ARGS: extra pectin-amdgpu gfx-init arguments
+#   windfall status
+#   sudo windfall mirror on | off                 show the desktop on the card's own HDMI port too
+#   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop (needs a recording of the card)
+#   sudo windfall desktop off
+#   sudo windfall uninstall
+#
+# Each takes effect at the next restart, except mirror. A new Pectin or Malum kernel comes without Windfall: run
+# `sudo windfall install` again after updating it. WINDFALL_BOOT=DIR: the mounted BOOT volume, if it isn't found.
+set -euo pipefail
+DEST=${WINDFALL_DESTDIR:-} # for tests: everything goes below this folder
+ROOT=$DEST/usr/local/windfall
+BUNDLES=$DEST/Library/GPUBundles
+DAEMONS=$DEST/Library/LaunchDaemons
+SUDOERS=$DEST/etc/sudoers.d/windfall
+COMMAND=$DEST/usr/local/bin/windfall
+LABEL=org.windfall.card
+LOG=/var/log/windfall.log
+FLAG=$BUNDLES/windfall-desktop.on
+FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amdgpu
+FILES=(windfall windfall-image windfall-kernel.so windfall-desktop pectin-amdgpu polaris-metal-test desk-agent.sh
+    desk-auto.sh firmware.sha256 VERSION PectinPolaris.bundle AddonDesktop.bundle)
+OPTIONAL=(malum_gpud)
+self=${BASH_SOURCE[0]}
+[ ! -L "$self" ] || self=$(readlink "$self")
+HERE=$(cd "$(dirname "$self")" && pwd)
+
+die() { echo "windfall: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || die "run it with sudo"; }
+sha256() { shasum -a 256; } # of stdin
+
+# BOOT on the disk macOS runs from, or else the only BOOT there is.
+boot_partition() {
+    local store disk list part found='' own=''
+    store=$(diskutil info -plist / | plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw -o - - 2>/dev/null || true)
+    disk=${store%s[0-9]*}
+    list=$(diskutil list | awk '$2 == "EFI" && $3 == "BOOT" { print $NF }')
+    for part in $list; do
+        found="$found $part"
+        [ "${part%s[0-9]*}" != "$disk" ] || own="$own $part"
+    done
+    # shellcheck disable=SC2086 # counts the words
+    set -- $own
+    # shellcheck disable=SC2086
+    [ $# -gt 0 ] || set -- $found
+    [ $# = 1 ] || die "found $# BOOT volumes. Mount the right one and set WINDFALL_BOOT to its folder"
+    echo "$1"
+}
+
+mounted=''
+work=''
+cleanup() {
+    [ -z "$work" ] || rm -rf "${work:?}"
+    [ -z "$mounted" ] || diskutil unmount "$mounted" >/dev/null || echo "windfall: $mounted is still mounted" >&2
+}
+trap cleanup EXIT
+
+mount_boot() { # sets BOOT; unmounts it at the end if it wasn't mounted
+    local part
+    BOOT=${WINDFALL_BOOT:-}
+    if [ -z "$BOOT" ]; then
+        part=$(boot_partition)
+        BOOT=$(diskutil info -plist "$part" | plutil -extract MountPoint raw -o - - 2>/dev/null || true)
+        if [ -z "$BOOT" ]; then
+            diskutil mount "$part" >/dev/null || die "cannot mount $part"
+            mounted=$part
+            BOOT=$(diskutil info -plist "$part" | plutil -extract MountPoint raw -o - -)
+        fi
+    fi
+    KERNEL=$BOOT/kernel_2712.img
+    [ -f "$KERNEL" ] || die "no kernel_2712.img in $BOOT"
+}
+
+replace_kernel() { # NEW: whole and checked before the old one goes
+    local free size
+    size=$(($(wc -c <"$1") / 1024 + 1))
+    free=$(df -Pk "$BOOT" | awk 'NR == 2 { print $4 }')
+    [ "$free" -gt "$size" ] || die "BOOT needs $((size / 1024)) MB of free space for the new kernel"
+    if ! { cp "$1" "$KERNEL.new" && sync && cmp -s "$1" "$KERNEL.new"; }; then
+        rm -f "${KERNEL:?}.new"
+        die "could not write to BOOT; the old kernel is still there"
+    fi
+    mv -f "$KERNEL.new" "$KERNEL"
+    sync
+}
+
+put() { # SOURCE DESTINATION: swapped in whole, owned by root
+    rm -rf "${2:?}.new"
+    cp -R "$1" "$2.new"
+    chown -R root:wheel "$2.new"
+    chmod -R go-w "$2.new"
+    rm -rf "${2:?}"
+    mv "$2.new" "$2"
+}
+
+fetch_firmware() { # DIR: AMD's, from linux-firmware; only what is missing
+    local sum name
+    mkdir -p "$1"
+    while read -r sum name; do
+        [ ! -f "$1/$name" ] || [ "$(sha256 <"$1/$name" | cut -d' ' -f1)" != "$sum" ] || continue
+        curl -fsSL --retry 3 -o "$1/$name.new" "$FIRMWARE/$name" || die "cannot download the card's firmware ($name)"
+        [ "$(sha256 <"$1/$name.new" | cut -d' ' -f1)" = "$sum" ] || die "$name is not the expected firmware"
+        mv "$1/$name.new" "$1/$name"
+    done <"$HERE/firmware.sha256"
+}
+
+install_all() {
+    local f args=''
+    if [ "${1:-}" = --gfx-init ]; then args=${2?--gfx-init needs its arguments in one string}; shift 2; fi
+    [ $# = 0 ] || die "unknown argument $1"
+    for f in "${FILES[@]}"; do [ -e "$HERE/$f" ] || die "$HERE/$f is missing"; done
+    mount_boot
+    work=$(mktemp -d)
+    # Everything that can fail comes before the first change to what runs now.
+    "$HERE/windfall-image" install "$KERNEL" "$work/kernel" "$HERE/windfall-kernel.so" "$(cat "$HERE/VERSION")" \
+        "$HERE/PectinPolaris.bundle/Contents/MacOS/PectinPolaris" "$HERE/AddonDesktop.bundle/Contents/MacOS/AddonDesktop"
+    mkdir -p "$ROOT" "$BUNDLES" "$DAEMONS" "$(dirname "$COMMAND")"
+    chown root:wheel "$ROOT"
+    chmod 755 "$ROOT"
+    fetch_firmware "$ROOT/polaris-fw"
+    if [ "$HERE" != "$(cd "$ROOT" && pwd)" ]; then
+        for f in "${FILES[@]}" "${OPTIONAL[@]}"; do
+            [ ! -e "$HERE/$f" ] || put "$HERE/$f" "$ROOT/$f"
+        done
+    fi
+    [ -z "$args" ] || printf '%s\n' "$args" >"$ROOT/gfx-init.args"
+    cat >"$DAEMONS/$LABEL.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>/usr/local/windfall/windfall</string><string>start</string></array>
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>$LOG</string><key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+EOF
+    chown root:wheel "$DAEMONS/$LABEL.plist"
+    chmod 644 "$DAEMONS/$LABEL.plist"
+    ln -sf /usr/local/windfall/windfall "$COMMAND"
+    for f in PectinPolaris AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
+    replace_kernel "$work/kernel"
+    echo "Restart to use it. If macOS then doesn't start, add windfall=0 to cmdline.txt on BOOT."
+}
+
+uninstall_all() {
+    mount_boot
+    work=$(mktemp -d)
+    if "$HERE/windfall-image" status "$KERNEL" >/dev/null; then
+        "$HERE/windfall-image" remove "$KERNEL" "$work/kernel"
+        replace_kernel "$work/kernel"
+    fi
+    [ ! -f "$SUDOERS" ] || mirror off
+    # What runs now keeps its open files until the restart; stopping it here would freeze a desktop the card draws.
+    rm -f "${FLAG:?}" "${COMMAND:?}"
+    rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist"
+    rm -rf "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${ROOT:?}"
+    echo "Removed. Restart to finish."
+}
+
+# launchd's job, and the desktop renderer's first step: whichever comes first starts the card.
+start_card() {
+    local lock=$DEST/var/run/windfall-start.lock tries=0 args=()
+    cd "$ROOT"
+    until mkdir "$lock" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ $tries -lt 120 ] || die "another start is stuck ($lock)"
+        sleep 1
+    done
+    # shellcheck disable=SC2064
+    trap "rmdir '$lock'" EXIT
+    ! ./pectin-amdgpu gfx-ready || { echo "the card is running"; return; }
+    [ ! -f card.rec ] || args=(--tiling card.rec)
+    echo "$(date '+%F %T') starting the card"
+    # shellcheck disable=SC2046 # the file holds several arguments
+    ./pectin-amdgpu gfx-init --fw polaris-fw ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
+}
+
+mirror() { # on|off, for the user who ran sudo
+    local user=${SUDO_USER:?run it with sudo from the account whose desktop it is}
+    case $1 in
+    on)
+        [ -x "$ROOT/pectin-amdgpu" ] || die "install Windfall first"
+        # the login item reads the card's connectors and copies the picture as root, with nobody there to type a password
+        mkdir -p "$(dirname "$SUDOERS")"
+        printf '%s ALL=(root) NOPASSWD: /usr/local/windfall/pectin-amdgpu\n' "$user" >"$SUDOERS.new"
+        chmod 440 "$SUDOERS.new"
+        visudo -cqf "$SUDOERS.new" || { rm -f "${SUDOERS:?}.new"; die "cannot allow $user to run pectin-amdgpu"; }
+        mv "$SUDOERS.new" "$SUDOERS"
+        sudo -H -u "$user" sh "$ROOT/desk-agent.sh" install /usr/local/windfall/pectin-amdgpu
+        echo "$user may now run pectin-amdgpu as root without a password; mirror off takes that back"
+        ;;
+    off)
+        sudo -H -u "$user" sh "$ROOT/desk-agent.sh" uninstall
+        rm -f "${SUDOERS:?}"
+        ;;
+    *) die "mirror on | off" ;;
+    esac
+}
+
+desktop() {
+    [ -x "$ROOT/windfall-desktop" ] || die "install Windfall first"
+    if [ "$1" = off ]; then exec "$ROOT/windfall-desktop" off; fi
+    [ -f "$1" ] || die "$1: no such recording"
+    [ -x "$ROOT/malum_gpud" ] || die "this package was built without the desktop renderer (malum_gpud)"
+    cp "$1" "$ROOT/card.rec.new"
+    mv "$ROOT/card.rec.new" "$ROOT/card.rec"
+    if [ -n "${2:-}" ]; then cp "$2" "$ROOT/pipelines.bin"; fi
+    [ -f "$ROOT/pipelines.bin" ] || : >"$ROOT/pipelines.bin"
+    "$ROOT/windfall-desktop" install "$ROOT"
+    "$ROOT/windfall-desktop" on
+}
+
+status() {
+    local rc=0
+    if [ -x "$ROOT/pectin-amdgpu" ]; then
+        echo "Windfall $(cat "$ROOT/VERSION") is in /usr/local/windfall"
+        if "$ROOT/pectin-amdgpu" gfx-ready; then echo "the card is running"; else echo "the card is not running (see $LOG)"; fi
+        echo "desktop drawn by the card: $([ -e "$FLAG" ] && echo on || echo off)"
+    else
+        echo "Windfall is not installed"
+    fi
+    if [ "$(id -u)" != 0 ]; then echo "for the kernel on BOOT: sudo windfall status"; return; fi
+    mount_boot
+    "$HERE/windfall-image" status "$KERNEL" || rc=$?
+    [ $rc != 3 ] || [ ! -d "$ROOT" ] || echo "the kernel was updated since: run sudo windfall install"
+}
+
+case ${1:-} in
+install) need_root; shift; install_all "$@" ;;
+uninstall) need_root; uninstall_all ;;
+status) status ;;
+start) need_root; start_card ;;
+mirror) need_root; mirror "${2:-}" ;;
+desktop) need_root; [ $# -ge 2 ] || die "desktop CARD.REC [PIPELINES] | off"; desktop "$2" "${3:-}" ;;
+*) sed -n '3,13s/^# \{0,1\}//p' "$self"; exit 2 ;;
+esac

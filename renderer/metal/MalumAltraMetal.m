@@ -1,4 +1,4 @@
-/* The Metal plug-in WindowServer loads (RavynV3DMetal.bundle; Pectin links this file into PectinMetal.bundle).
+/* The Metal plug-in WindowServer loads (RavynV3DMetal.bundle; AddonDesktop.bundle on the Pi).
  *
  * It started as Malum's plug-in for the Raspberry Pi 5's V3D and keeps that one's class names. Render passes, draws,
  * compute and textures go to malum_gpud, which draws them on the Radeon; every buffer and texture here is plain memory.
@@ -5269,6 +5269,6 @@ static RavynV3DMTLLibrary *malum_tag_library(RavynV3DMTLLibrary *lib, uint32_t i
 - (id)newFunctionWithIR:(void *)ir { (void)ir; return [[self newDefaultLibrary] newFunctionWithName:nil]; }
 @end
 
-#ifdef WINDFALL_HOST_PECTIN
+#ifdef WINDFALL_ADDON
 #include "windfall_desktop.h"
 #endif

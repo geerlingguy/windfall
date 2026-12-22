@@ -24,21 +24,25 @@
  *   bool before_register()                run before the classes register
  *                                         (load families they depend on)
  *   struct RegisterGuard                  held while the classes register
- *                                         (a lock the host's loader needs)
+ *                                         (a lock the host's loader needs;
+ *                                         made with Card::hostCtx if it
+ *                                         has a constructor for one
  *   With WF_CAP_HOSTALLOC:
  *     struct DmaRegion { IOBufferMemoryDescriptor *desc; uint64_t phys;
  *                        size_t size_bytes; bool alloc(size_t, size_t); }
  *                                         contiguous, zeroed host RAM
  *     void clean_inv(void *p, size_t n)   clean and invalidate CPU caches
  *   With WF_CAP_SCANOUT:
- *     struct ScanoutView, bool scanout_view(ScanoutView &)
- *                                         as pectin::display has them
+ *     struct ScanoutView, bool scanout_view(const void *ctx, ScanoutView &)
+ *                                         members as addon_slot.h's
+ *                                         addon_scanout; ctx is
+ *                                         Card::hostCtx, here and below
  *   With WF_CAP_SCANOUT_FLIP (needs SCANOUT):
- *     IOReturn scanout_target(uintptr_t client, ScanoutView &)
+ *     IOReturn scanout_target(ctx, uintptr_t client, ScanoutView &)
  *                                         the hidden buffer, its index in
  *                                         flip; errors as windfall_abi.h
- *     bool scanout_flip(uintptr_t client, uint32_t index)
- *     void scanout_release(uintptr_t client)
+ *     bool scanout_flip(ctx, uintptr_t client, uint32_t index)
+ *     void scanout_release(ctx, uintptr_t client)
  *                                         no-op unless this client flips
  *   With WF_CAP_MIRROR:
  *     bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch,

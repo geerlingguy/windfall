@@ -19,9 +19,9 @@ struct RegisterGuard {
 using DmaRegion = wfci::DmaRegion;
 void clean_inv(void *, size_t);
 using ScanoutView = wfci::ScanoutView;
-bool scanout_view(ScanoutView &);
-wfci::IOReturn scanout_target(uintptr_t, ScanoutView &);
-bool scanout_flip(uintptr_t, uint32_t);
-void scanout_release(uintptr_t);
+bool scanout_view(const void *, ScanoutView &);
+wfci::IOReturn scanout_target(const void *, uintptr_t, ScanoutView &);
+bool scanout_flip(const void *, uintptr_t, uint32_t);
+void scanout_release(const void *, uintptr_t);
 bool mirror(uint64_t, uint32_t, uint32_t, uint32_t, void (*)(void *), void *);
 } // namespace windfall::host

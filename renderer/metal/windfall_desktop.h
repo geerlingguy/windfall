@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * windfall_desktop.h - the renderer's WindowServer device for a host whose own Metal plug-in stays the default
- * (WINDFALL_HOST_PECTIN). Included at the end of MalumAltraMetal.m.
+ * (Pectin and Malum on the Pi). Included at the end of MalumAltraMetal.m.
  *
- * The host's plug-in calls windfall_desktop_device() when WindowServer asks it for a device, and carries on with its
+ * The host's plug-in calls addon_desktop_device() (include/addon_slot.h) when WindowServer asks it for a device, and carries on with its
  * own when that returns nil: the desktop is switched off, the renderer didn't start, or WindowServer keeps dying. */
 #define WF_DESKTOP_ON "/Library/GPUBundles/windfall-desktop.on" /* installed by renderer/desktop/windfall-desktop */
 #define WF_DESKTOP_STARTS "/private/tmp/windfall-ws-starts"
@@ -48,7 +48,7 @@ static int wf_keeps_dying(void) {
     return s.n > WF_DESKTOP_TRIES;
 }
 
-__attribute__((visibility("hidden"))) id windfall_desktop_device(mach_port_t port) {
+__attribute__((visibility("default"))) id addon_desktop_device(mach_port_t port) {
     if (!wf_exists(WF_DESKTOP_ON)) {
         if (*__error() != 2 /* ENOENT */) ravyn_public_log("windfall: cannot read " WF_DESKTOP_ON);
         return nil;

@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Runs Windfall's Pi 5 module out of a patched stand-in image on an emulated CPU, with a small model of the kernel
+functions it calls, the BCM2712's root complex and a posted RX 580. Needs unicorn (pip).
+Usage: test_module.py WINDFALL_IMAGE MODULE"""
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from unicorn import UC_ARCH_ARM64, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_ARM, Uc, UcError
+from unicorn import arm64_const as reg
+
+import fake_image as fi
+
+TOOL, MODULE = sys.argv[1], sys.argv[2]
+X = [getattr(reg, f"UC_ARM64_REG_X{i}") for i in range(31)]
+HEAP, HEAP_BYTES = 0x1_0000_0000, 32 << 20
+STACK = 0x2_0000_0000
+IO = 0x3_0000_0000  # ml_io_map hands out windows here
+RETURN = 0x4_0000_0000
+HOST = 0x5_0000_0000
+RC, WIN_CPU, WIN_PCI = 0x1000110000, 0x1B80000000, 0x80000000
+MASK = (1 << 64) - 1
+
+
+class Card:
+    """PCI functions 0 (RX 580) and 1 (its audio), config space and registers."""
+
+    def __init__(self, vendor=0x1002, device=0x67DF, cls=0x030000, link=True):
+        self.link = link
+        self.rc = {}
+        self.regs = {0x150A: 8192, 0x3045: 0, 0x21C0: 0}  # CONFIG_MEMSIZE: posted
+        self.cfg = {0: {0: device << 16 | vendor, 8: cls << 8 | 0xE7, 0xC: 0x800000, 0x2C: 0x1DA2E366},
+                    1: {0: 0xAAF0 << 16 | vendor, 8: 0x040300 << 8, 0xC: 0x800000, 0x2C: 0x1DA2AAF0}}
+        # BAR index: (size, flags)
+        self.bars = {0: {0: (256 << 20, 0xC), 2: (2 << 20, 0xC), 4: (256, 1), 5: (256 << 10, 0)}, 1: {0: (16 << 10, 4)}}
+        self.vram = {}
+
+    def config(self, fn, off, value=None):
+        cfg = self.cfg.get(fn)
+        if cfg is None:
+            return 0xFFFFFFFF
+        idx = (off - 0x10) // 4
+        if 0 <= idx < 6:
+            low = self.bars[fn].get(idx)
+            high = self.bars[fn].get(idx - 1)
+            if value is None:
+                return cfg.get(off, low[1] if low else 0)
+            if low:
+                cfg[off] = value & ~(low[0] - 1) & 0xFFFFFFFF | low[1]
+            elif high and high[1] & 4:
+                cfg[off] = value
+            return None
+        if off == 0x30:
+            return 0 if value is None else None  # no option ROM
+        if value is None:
+            return cfg.get(off, 0)
+        cfg[off] = value
+
+    def read(self, phys):
+        if RC <= phys < RC + 0x10000:
+            off = phys - RC
+            if off == 0x4068:
+                return 0x30 if self.link else 0
+            if off == 0xBC:
+                return (3 | 1 << 4) << 16
+            if 0x8000 <= off < 0x9000:
+                return self.config(self.rc.get(0x9000, 0) >> 12 & 7, off - 0x8000)
+            return self.rc.get(off, 0)
+        kind, off = self.decode(phys)
+        return self.regs.get(off // 4, 0) if kind == "regs" else self.vram.get(off, 0)
+
+    def write(self, phys, value):
+        if RC <= phys < RC + 0x10000:
+            off = phys - RC
+            if 0x8000 <= off < 0x9000:
+                self.config(self.rc.get(0x9000, 0) >> 12 & 7, off - 0x8000, value)
+            else:
+                self.rc[off] = value
+            return
+        kind, off = self.decode(phys)
+        (self.regs if kind == "regs" else self.vram)[off // 4 if kind == "regs" else off] = value
+
+    def decode(self, phys):
+        """Through window 0 and the BARs, as the bus does: any wrong address is an error."""
+        assert self.rc.get(0x400C) == WIN_PCI and self.rc.get(0x4010) == 0, "window 0's PCI address"
+        packed = self.rc[0x4070]
+        base = (self.rc[0x4080] << 12 | packed >> 4 & 0xFFF) << 20
+        limit = ((self.rc[0x4084] << 12 | packed >> 20) << 20) + 0xFFFFF
+        assert base <= phys <= limit, f"{phys:#x} is outside window 0 ({base:#x}-{limit:#x})"
+        pci = phys - base + WIN_PCI
+        assert self.cfg[0][4] & 2, "memory decode is off"
+        for idx, kind in ((0, "vram"), (5, "regs")):
+            size, _ = self.bars[0][idx]
+            at = self.cfg[0][0x10 + 4 * idx] & ~0xF
+            if at <= pci < at + size:
+                return kind, pci - at
+        raise AssertionError(f"no BAR at {pci:#x}")
+
+
+class Kernel:
+    def __init__(self, image, kc, name=b"pectin", display=True, card=None):
+        self.card = card or Card()
+        self.syms = fi.symbols()
+        self.by_addr = {v: k for k, v in self.syms.items()}
+        self.other = fi.BASE + fi.FUNCS + 0x3000
+        self.log, self.props, self.published, self.calls = [], {}, [], []
+        self.heap, self.io, self.lock, self.phys = HEAP + 0x1000, IO, 0, {}
+        self.error = None
+        uc = self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        uc.mem_map(fi.BASE & ~0xFFFF, (fi.KC_BYTES + 0x1FFFF) & ~0xFFFF, 5)  # read and execute only
+        uc.mem_write(fi.BASE, bytes(image[kc:kc + fi.KC_BYTES]))
+        uc.mem_map(HEAP, HEAP_BYTES, 3)
+        uc.mem_map(STACK, 1 << 20, 3)
+        uc.mem_map(RETURN, 0x1000, 5)
+        uc.mem_map(HOST, 0x1000, 5)
+        uc.mem_map(IO, 0x10000000, 3)
+        uc.reg_write(reg.UC_ARM64_REG_SP, STACK + (1 << 20) - 64)
+        # Only the kernel's functions: a hook on every instruction is slow.
+        uc.hook_add(UC_HOOK_CODE, self.code, None, fi.BASE + fi.FUNCS, fi.BASE + fi.TABLES - 1)
+        uc.hook_add(UC_HOOK_CODE, self.code, None, HOST + 0x800, HOST + 0x83F)
+        uc.hook_add(UC_HOOK_MEM_READ, self.mmio, None, IO, IO + 0x10000000)
+        uc.hook_add(UC_HOOK_MEM_WRITE, self.mmio, None, IO, IO + 0x10000000)
+        # struct addon_host; the display functions are stubs at HOST + 0x800
+        uc.mem_write(HOST + 0x100, name + b"\0")
+        uc.mem_write(HOST + 0x200, struct.pack("<Q", 0x1234))  # sKextLock
+        fns = [HOST + 0x800 + 16 * i if display else 0 for i in range(4)]
+        for f in fns:
+            if f:
+                uc.mem_write(f, struct.pack("<I", 0xD65F03C0))
+        uc.mem_write(HOST, struct.pack("<II6Q", 56, 0, HOST + 0x100, HOST + 0x200, *fns))
+        self.display = dict(zip(fns, ("view", "target", "flip", "release"))) if display else {}
+        self.windows = []
+
+    def cstr(self, p):
+        out = b""
+        while (c := bytes(self.uc.mem_read(p, 1))) != b"\0":
+            out += c
+            p += 1
+        return out.decode()
+
+    def u64(self, p):
+        return struct.unpack("<Q", self.uc.mem_read(p, 8))[0]
+
+    def put(self, p, fmt, *v):
+        self.uc.mem_write(p, struct.pack(fmt, *v))
+
+    def alloc(self, n):
+        p = self.heap
+        self.heap = (self.heap + n + 0x3F) & ~0x3F
+        assert self.heap < HEAP + HEAP_BYTES, "heap"
+        return p
+
+    def mmio(self, uc, access, addr, size, value, _):
+        try:
+            assert size == 4 and addr % 4 == 0, f"device access of {size} bytes at {addr:#x}"
+            for start, phys, n in self.windows:
+                if start <= addr < start + n:
+                    phys += addr - start
+                    if access == 17:  # UC_MEM_WRITE
+                        self.card.write(phys, value & 0xFFFFFFFF)
+                    else:
+                        uc.mem_write(addr, struct.pack("<I", self.card.read(phys)))
+                    return
+            raise AssertionError(f"unmapped device address {addr:#x}")
+        except Exception as e:  # noqa: BLE001 - unicorn drops exceptions in callbacks
+            self.error = self.error or e
+            uc.emu_stop()
+
+    def code(self, uc, addr, size, _):
+        name = self.by_addr.get(addr)
+        try:
+            if name or addr in self.display or addr == self.other:
+                a = [uc.reg_read(X[i]) for i in range(8)]
+                r = self.call(name or self.display.get(addr, "an unknown method"), a)
+                # what the ABI lets a function destroy, so that the module cannot rely on it
+                for i in range(1, 19):
+                    uc.reg_write(X[i], 0xDEAD0000 + i)
+                uc.reg_write(X[0], (r or 0) & MASK)
+        except Exception as e:  # noqa: BLE001
+            self.error = self.error or e
+            uc.emu_stop()
+
+    def call(self, n, a):
+        self.calls.append(n)
+        if n == "_IOLog":
+            sp = self.uc.reg_read(reg.UC_ARM64_REG_SP)
+            fmt, out, i = self.cstr(a[0]), "", 0
+            for part in re.split(r"(%[-0-9]*l*[xudsc])", fmt):
+                if part.startswith("%"):
+                    v = self.u64(sp + 8 * i)
+                    i += 1
+                    kind = part[-1]
+                    out += self.cstr(v) if kind == "s" else (part.replace("l", "")[:-1] + ("d" if kind == "u" else kind)) % v
+                else:
+                    out += part
+            self.log.append(out)
+        elif n in ("_IOMallocData",):
+            return self.alloc(a[0])
+        elif n == "_ml_io_map":
+            assert a[0] % 16384 == 0 and a[1] % 16384 == 0, "ml_io_map wants whole pages"
+            self.windows.append((self.io, a[0], a[1]))
+            self.io += a[1]
+            return self.windows[-1][0]
+        elif n == "_PE_parse_boot_argn":
+            return 0
+        elif n == "_IOLockAlloc":
+            return self.alloc(16)
+        elif n in ("_IOLockLock", "_IOLockUnlock", "_IODelay", "_IOSleep", "_IOFreeData"):
+            return 0
+        elif n == "_IORecursiveLockLock":
+            assert a[0] == 0x1234, "the wrong lock"
+            self.lock += 1
+        elif n == "_IORecursiveLockUnlock":
+            self.lock -= 1
+        elif n == "_clock_get_uptime":
+            self.put(a[0], "<Q", 1000)
+        elif n == "_absolutetime_to_nanoseconds":
+            self.put(a[1], "<Q", a[0])
+        elif n == "_OSKextLoadKextWithIdentifier":
+            for cls in ("IOPCIDevice", "IOGPU"):  # their metaclasses exist now
+                p = self.syms[f"__ZN{len(cls)}{cls}10gMetaClassE"]
+                self.uc.mem_write(p, struct.pack("<Q", 0x5555))
+            self.log.append("load " + self.cstr(a[0]))
+            return 0
+        elif "preModLoad" in n:
+            assert self.lock, "class registration without OSKext's lock"
+            return 0x77
+        elif "postModLoad" in n:
+            assert self.lock and a[0] == 0x77
+            return 0
+        elif n.startswith("__ZN11OSMetaClassC2"):
+            self.log.append("class " + self.cstr(a[1]))
+        elif "setPropertyEPKcS1_" in n:
+            self.props.setdefault(a[0], {})[self.cstr(a[1])] = self.cstr(a[2])
+            return 1
+        elif "setPropertyEPKcyj" in n:
+            self.props.setdefault(a[0], {})[self.cstr(a[1])] = a[2]
+            return 1
+        elif "setPropertyEPKcP8OSObject" in n:
+            return 1
+        elif "registerService" in n:
+            self.published.append(a[0])
+        elif "getPhysicalSegment" in n:
+            self.put(a[2], "<Q", 32 << 20)
+            return 0x8000_0000
+        elif "7prepareEj" in n or "8completeEj" in n or "7releaseEv" in n:
+            return 0
+        elif "getBytesNoCopy" in n:
+            return a[0]
+        elif "24IOBufferMemoryDescriptor11withOptions" in n:
+            return HEAP + (16 << 20)  # one region is enough here
+        elif "withPhysicalAddress" in n:
+            p = self.alloc(64)
+            self.phys[p] = (a[0], a[1])
+            return p
+        elif "clientHasPrivilege" in n:
+            return 0 if self.root else 0xE00002C1
+        elif n == "view":
+            self.put(a[0], "<QIIIIQiiIIIIQ", 0x10000000, 1920, 1080, 7680, 9, 0, 0, 0, 0, 0, 0, 0, 5 | 2 << 32)
+            return 1
+        elif n == "flip":
+            return 1
+        elif n == "release":
+            return 0
+        elif n == "target":
+            return 0xE00002D8
+        elif is_plain(n):
+            return self.alloc(64) if "with" in n or "getResource" in n else 1
+        else:
+            raise AssertionError(f"{n} was called")
+        return 0
+
+    root = True
+
+    def run(self, addr, *args):
+        for i, v in enumerate(args):
+            self.uc.reg_write(X[i], v & MASK)
+        self.uc.reg_write(X[18], 0x1818)
+        self.uc.reg_write(X[30], RETURN)
+        saved = {i: 0xC0DE0000 + i for i in range(19, 30)}
+        for i, v in saved.items():
+            self.uc.reg_write(X[i], v)
+        sp = self.uc.reg_read(reg.UC_ARM64_REG_SP)
+        try:
+            self.uc.emu_start(addr, RETURN, count=200_000_000)
+        except UcError as e:
+            pc = self.uc.reg_read(reg.UC_ARM64_REG_PC)
+            raise SystemExit(f"FAIL: {e} at slot+{pc - fi.BASE - fi.SLOT:#x}; {self.error}") from e
+        if self.error:
+            raise SystemExit(f"FAIL: {self.error}; log: {self.log}")
+        assert self.uc.reg_read(reg.UC_ARM64_REG_PC) == RETURN, "did not return"
+        assert self.uc.reg_read(reg.UC_ARM64_REG_SP) == sp, "stack"
+        assert all(self.uc.reg_read(X[i]) == v for i, v in saved.items()), "callee-saved registers"
+        return self.uc.reg_read(X[0])
+
+    def start(self):
+        entry = struct.unpack("<I", self.uc.mem_read(fi.BASE + fi.SLOT + 20, 4))[0]
+        self.run(fi.BASE + fi.SLOT + entry, HOST)
+
+    def method(self, obj, slot):
+        return self.u64(self.u64(obj) + 8 * slot)
+
+
+def is_plain(n):
+    return any(s in n for s in ("IOServiceC2", "IOUserClientC2", "IOAcceleratorC2", "IOGPUC2", "instanceConstructed",
+                                "4initE", "6attachE", "5startE", "setName", "withBytes", "withNumber", "withCapacity",
+                                "setObject", "getResourceService", "initWithTask", "terminate"))
+
+
+def find(k, cls):
+    return next((o for o, p in k.props.items() if p.get("IOClass") == cls), None)
+
+
+def main():
+    host, kc = fi.build()
+    work = Path(tempfile.mkdtemp())
+    (work / "in").write_bytes(host)
+    subprocess.run([TOOL, "install", work / "in", work / "out", MODULE, "test"], check=True, capture_output=True)
+    image = (work / "out").read_bytes()
+    n = fi.slots()
+
+    k = Kernel(image, kc)
+    k.start()
+    print("\n".join("  " + x.rstrip() for x in k.log))
+    gpu, accel = find(k, "PectinPCIe1Device"), find(k, "PectinPolarisAccelerator")
+    assert gpu and accel and accel in k.published, "the service is not published"
+    assert "RX 580" in k.props[accel]["model"] and k.props[accel]["VRAM,totalMB"] == 8192, k.props[accel]
+    assert k.lock == 0 and "__ZN5IOGPUC2EPK11OSMetaClass" in k.calls
+    assert k.card.cfg[0][4] & 7 == 6 and k.card.cfg[1][4] & 7 == 2, "bus mastering for the GPU only"
+
+    # A process opens the service and uses it.
+    out = HEAP + 0x400
+    assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
+    client = k.u64(out)
+    args, ins, outs = HEAP + 0x500, HEAP + 0x600, HEAP + 0x680
+
+    def method(sel, scalars, outputs):
+        k.put(ins, f"<{len(scalars) + 1}Q", *scalars, 0)
+        k.put(args, "<IIIIQIIQIIQIIQQIIQIIQII", 2, sel, 0, 0, 0, 0, 0, ins, len(scalars), 0, 0, 0, 0, 0, outs, outputs, 0,
+              0, 0, 0, 0, 0, 0)
+        r = k.run(k.method(client, n["kSlotUCExternalMethod"]), client, sel, args, 0, 0, 0) & 0xFFFFFFFF
+        return r, struct.unpack("<9Q", k.uc.mem_read(outs, 72))
+
+    r, v = method(0, [], 9)
+    assert r == 0 and v[0] == 0 and v[2] == 8192 and v[7] == 1 and v[8] == 0xA4, (hex(r), v)
+    # HANDOFF: ring at 1 MiB, fence behind it, clients from 64 MiB
+    r, _ = method(3, [1 << 20, 1024, 0, (1 << 20) + 4096, 7, 0xF400000000, 64 << 20, 192 << 20], 0)
+    assert r == 0, hex(r)
+    r, v = method(1, [0xF404000000, 16], 1)
+    assert r == 0 and v[0] == 8 and k.card.regs[0x3045] == 16, (hex(r), v, k.card.regs)
+    assert k.card.vram[1 << 20] >> 8 & 0xFF == 0x3F, "INDIRECT_BUFFER"
+    k.card.vram[(1 << 20) + 4096] = 8
+    r, v = method(2, [8, 1000], 1)
+    assert r == 0 and v[0] == 8, "WAIT"
+    r, v = method(4, [100000], 1)
+    assert r == 0 and v[0] == 64 << 20, "ALLOC"
+    r, v = method(9, [1 << 20], 2)
+    assert r == 0 and v[0] == 1 << 36 | 0x80000000, "HOSTALLOC"
+    r, v = method(11, [], 8)
+    assert r == 0 and v[0] == 1 << 36 | 0x10000000 and v[1] == 1920 | 1080 << 32 and v[7] == 5 | 2 << 32, "SCANOUT"
+    r, _ = method(11, [1], 4)
+    assert r == 0xE00002D8, "SCANOUT target"
+    r, _ = method(11, [2, 1], 4)
+    assert r == 0 and "flip" in k.calls
+    mem = HEAP + 0x780
+    assert k.run(k.method(client, n["kSlotUCClientMemoryForType"]), client, 0, mem, mem + 8) == 0
+    assert k.phys[k.u64(mem + 8)] == (WIN_CPU, 256 << 20), "VRAM mapping"
+    assert k.run(k.method(client, n["kSlotUCClientClose"]), client) == 0 and "release" in k.calls
+
+    # Without root there is no HANDOFF and no scanout.
+    k.root = False
+    k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out)
+    client = k.u64(out)
+    assert method(3, [0] * 8, 0)[0] == 0xE00002C1 and method(11, [], 4)[0] == 0xE00002C1
+
+    # Malum: an IOAccelerator, and no display functions means no scanout capability.
+    m = Kernel(image, kc, name=b"malum", display=False)
+    m.start()
+    assert find(m, "PectinPolarisAccelerator") and "__ZN13IOAcceleratorC2EPK11OSMetaClass" in m.calls
+    assert "__ZN5IOGPUC2EPK11OSMetaClass" not in m.calls and "load com.apple.iokit.IOGraphicsFamily" in m.log
+    k, accel = m, find(m, "PectinPolarisAccelerator")
+    assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
+    client = k.u64(out)
+
+    # No card, and a card that is not ours: nothing is written to it.
+    for card in (Card(link=False), Card(vendor=0x144D, device=0xA808, cls=0x010802), Card(vendor=0x10DE)):
+        q = Kernel(image, kc, card=card)
+        q.start()
+        assert not q.published and not any(0x4000 <= o < 0x4100 for o in card.rc) and 4 not in card.cfg[0], q.log
+        print("  " + q.log[-1].rstrip())
+    print("the module runs: card found, service published, every call answered; other devices left alone")
+
+
+main()
