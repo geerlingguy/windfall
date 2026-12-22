@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Host tests of textures in compute kernels, after aco/build.sh: layouts and descriptors (texture_test.c), and the GPU
+# Host tests of textures and threads_per_grid in compute kernels, after aco/build.sh: layouts and descriptors (texture_test.c), and the GPU
 # code of the kernels in textures.ll. No GPU needed.
 # Usage: LLVM_CONFIG=llvm-config-21 aco/test/test.sh
 set -euo pipefail
@@ -23,15 +23,17 @@ c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" 
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --all
 # Each kernel's image instructions, in order. "glc" on the reads of accumulate and fenced: they must see its own writes.
 # No "d16" anywhere: Polaris returns 16-bit texels unpacked, which this ACO doesn't expect.
-expect() {
-    local kernel="$1" want="$2" got
-    "$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > /dev/null
-    got="$(python3 -I - "$OUT/k.paco" <<'PY' | "$BIN/llvm-mc" -arch=amdgcn -mcpu=gfx803 -disassemble 2>/dev/null |
+disassemble() { # $OUT/k.paco
+    python3 -I - "$OUT/k.paco" <<'PY' | "$BIN/llvm-mc" -arch=amdgcn -mcpu=gfx803 -disassemble 2>/dev/null
 import struct, sys
 d = open(sys.argv[1], "rb").read()
 print(" ".join(f"0x{b:02x}" for b in d[72:72 + 4 * struct.unpack_from("<I", d, 16)[0]]))
 PY
-        awk '/image_/ { s = $1; if (/ glc/) s = s "+glc"; if (/ da/) s = s "+da"; if (/ d16/) s = s "+d16"; printf "%s%s", sep, s; sep = " " }')"
+}
+expect() {
+    local kernel="$1" want="$2" got
+    "$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > /dev/null
+    got="$(disassemble | awk '/image_/ { s = $1; if (/ glc/) s = s "+glc"; if (/ da/) s = s "+da"; if (/ d16/) s = s "+d16"; printf "%s%s", sep, s; sep = " " }')"
     if [ "$got" = "$want" ]; then
         echo "$kernel: PASS"
     else
@@ -50,4 +52,15 @@ expect size_uint ""
 expect size_level ""
 expect accumulate "image_load+glc image_store image_load+glc image_store"
 expect fenced "image_load+glc image_store image_load+glc image_store"
+# threads_per_grid is s[5:7] (amdgpu/paco.h), stored as it is
+"$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel grid_size --local 8,8,1 -o "$OUT/k.paco" > /dev/null
+CODE="$(disassemble)"
+if [ "$(grep -oE 'v_mov_b32_e32 v[0-9]+, s[567]$' <<< "$CODE" | grep -oE 's[567]$' | sort -u | tr '\n' ' ')" = "s5 s6 s7 " ] &&
+    [[ "$CODE" != *mul* ]]; then
+    echo "grid_size: PASS"
+else
+    echo "grid_size: FAIL"
+    echo "$CODE"
+    FAILED=1
+fi
 exit "$FAILED"

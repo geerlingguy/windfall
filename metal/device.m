@@ -801,7 +801,7 @@ static uint32_t batch_flush_async(int *ok) {
  * rounded to 256 bytes). */
 static int batch_reserve(uint64_t arenaBytes) {
     if (!gBatch.n && !gBatch.arena) slot_ready(); /* a fresh batch: its slot's last submission must be done */
-    if (gBatch.n + 64 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
+    if (gBatch.n + 80 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
     return batch_flush();
 }
 /* Places data in the arena; returns its MC address. */
@@ -886,7 +886,9 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     const uint32_t pgmLo[2] = {(uint32_t)(pgm >> 8), (uint32_t)(pgm >> 40) & 0xff};
     const uint32_t rsrc[2] = {h->rsrc1, h->rsrc2};
     const uint32_t limits[6] = {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff};
-    const uint32_t user[5] = {(uint32_t)tableMc, (uint32_t)(tableMc >> 32), groups[0], groups[1], groups[2]};
+    uint32_t user[PACO_USER_SGPRS] = {(uint32_t)tableMc, (uint32_t)(tableMc >> 32), groups[0], groups[1], groups[2]};
+    for (int i = 0; i < 3; ++i) /* the grid in threads */
+        user[5 + i] = partial[i] ? (groups[i] - 1) * h->local[i] + partial[i] : groups[i] * h->local[i];
     ib_sh_regs(mmCOMPUTE_START_X, start, 6);
     ib_sh_regs(mmCOMPUTE_PGM_LO, pgmLo, 2);
     ib_sh_regs(mmCOMPUTE_PGM_RSRC1, rsrc, 2);
@@ -896,7 +898,7 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     static int limitsEvery = -1;
     if (limitsEvery < 0) limitsEvery = getenv("PECTIN_POLARIS_LIMITS_EVERY") != NULL;
     if (first || limitsEvery) ib_sh_regs(mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
-    ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, 5);
+    ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, PACO_USER_SGPRS);
     ib_emit(pm4_compute(PM4_DISPATCH_DIRECT, 3));
     ib_emit(groups[0]);
     ib_emit(groups[1]);

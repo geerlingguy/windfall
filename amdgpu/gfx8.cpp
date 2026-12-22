@@ -1530,7 +1530,8 @@ struct Runner {
         const uint32_t groups = (threads + k.h.local[0] - 1) / k.h.local[0];
         const uint64_t table = g.mc(tableOffset);
         return dispatch_raw(kShaderOffset, k.h.rsrc1, k.h.rsrc2, k.h.local, groups,
-                            {uint32_t(table), uint32_t(table >> 32), groups, 1, 1});
+                            {uint32_t(table), uint32_t(table >> 32), groups, 1, 1,
+                             groups * k.h.local[0], k.h.local[1], k.h.local[2]});
     }
 
     // One DISPATCH_DIRECT of `groups` threadgroups of the code at `pgmOffset`,
