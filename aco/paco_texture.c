@@ -20,9 +20,11 @@
 #include "ac_gpu_info.h"
 #include "ac_surface.h"
 #include "amdgfxregs.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/macros.h"
+#include "util/u_math.h"
 
 static struct radeon_info g_tex_info;
 static struct ac_addrlib *g_addrlib;
@@ -133,6 +135,8 @@ compute_surface(const struct paco_texture_layout *t, struct radeon_surf *surf)
       .blk_h = 1,
       .bpe = t->bpp,
       .surf_flags = RADEON_SURF_DISABLE_DCC | RADEON_SURF_NO_FMASK | RADEON_SURF_NO_HTILE,
+      /* 0 means linear, and that path skips the power-of-two padding mipmaps need */
+      .modifier = DRM_FORMAT_MOD_INVALID,
    };
    pthread_mutex_lock(&g_lock);
    const int r = ac_compute_surface(g_addrlib, &g_tex_info, &cfg, RADEON_SURF_MODE_LINEAR_ALIGNED, surf);
@@ -236,19 +240,21 @@ paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_t
       view[i] = v->swizzle[i] < 6 ? k_swizzle[v->swizzle[i]] : PIPE_SWIZZLE_X + i;
    util_format_compose_swizzles(depth ? k_depth : fd->swizzle, view, swz);
 
+   /* The view's first level becomes level 0 of the descriptor, as radv and radeonsi do for storage images up to GFX8 */
+   const unsigned base = v->first_level;
    struct ac_texture_state st = {
       .surf = &surf,
       .format = format,
       .img_format = format,
-      .width = t->width,
-      .height = t->height,
-      .depth = v->type == PACO_TEX_3D ? t->depth : cube ? t->layers / 6 : t->layers,
+      .width = u_minify(t->width, base),
+      .height = u_minify(t->height, base),
+      .depth = v->type == PACO_TEX_3D ? u_minify(t->depth, base) : cube ? t->layers / 6 : t->layers,
       .type = k_hw_type[v->type],
       .swizzle = {swz[0], swz[1], swz[2], swz[3]},
       .num_samples = 1,
       .num_storage_samples = 1,
-      .first_level = v->first_level,
-      .last_level = v->first_level + v->levels - 1,
+      .first_level = 0,
+      .last_level = v->levels - 1,
       .num_levels = t->levels,
       .first_layer = v->first_layer,
       .last_layer = v->first_layer + v->layers - 1,
@@ -257,7 +263,7 @@ paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_t
    const struct ac_mutable_tex_state mut = {
       .surf = &surf,
       .va = va,
-      .gfx6 = {.base_level_info = &surf.u.legacy.level[0], .base_level = 0, .block_width = 1},
+      .gfx6 = {.base_level_info = &surf.u.legacy.level[base], .base_level = base, .block_width = 1},
    };
    ac_set_mutable_tex_desc_fields(&g_tex_info, &mut, desc);
    return true;

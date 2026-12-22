@@ -21,6 +21,7 @@ static int failures, checks;
 static uint32_t bits(const uint32_t *d, unsigned word, unsigned lo, unsigned n) {
    return d[word] >> lo & (n == 32 ? ~0u : (1u << n) - 1);
 }
+static uint32_t pow2(uint32_t n) { uint32_t p = 1; while (p < n) p *= 2; return p; }
 static uint32_t mip(uint32_t size, uint32_t level) { return size >> level ? size >> level : 1; }
 
 static const uint32_t formats[] = {1,  10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 30, 31, 32,  33,  34,  53,  54,  55,  60,  62, 63, 64,
@@ -42,6 +43,14 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
       CHECK(t.level[l].offset % 256 == 0 && t.level[l].pitch % 8 == 0, "%s: level %u alignment", what, l);
       CHECK(t.level[l].pitch >= mip(w, l) * t.bpp, "%s: level %u pitch %u", what, l, t.level[l].pitch);
       CHECK(t.level[l].slice_bytes >= (uint64_t)t.level[l].pitch * mip(h, l), "%s: level %u slice", what, l);
+      if (levels > 1) { /* the GPU pads every size to a power of two, level 0 too */
+         CHECK(t.level[l].pitch == pow2(t.level[l].pitch) && t.level[l].pitch >= t.bpp * pow2(mip(w, l)) &&
+                  t.level[l].slice_bytes % ((uint64_t)t.level[l].pitch * pow2(mip(h, l))) == 0,
+               "%s: level %u pitch %u, slice of %llu", what, l, t.level[l].pitch, (unsigned long long)t.level[l].slice_bytes);
+         CHECK(!l || t.level[l].offset >= t.level[l - 1].offset + pow2(type == PACO_TEX_3D ? mip(d, l - 1) : layers) *
+                                                                      t.level[l - 1].slice_bytes,
+               "%s: level %u starts at %llu", what, l, (unsigned long long)t.level[l].offset);
+      }
       end = t.level[l].offset + slices * t.level[l].slice_bytes;
    }
    CHECK(end <= t.size, "%s: %llu bytes, size %llu", what, (unsigned long long)end, (unsigned long long)t.size);
@@ -93,7 +102,10 @@ int main(void) {
                                   .swizzle = {2, 3, 4, 5}};
    CHECK(paco_texture_layout(&t, 0, err, sizeof err), "%s", err);
    CHECK(paco_texture_descriptor(&t, &v, 0, r), "view");
-   CHECK(bits(r, 3, 12, 4) == 2 && bits(r, 3, 16, 4) == 3, "view levels");
+   CHECK(bits(r, 3, 12, 4) == 0 && bits(r, 3, 16, 4) == 1, "view levels, counted from its first");
+   CHECK(bits(r, 0, 0, 32) == t.level[2].offset >> 8 && bits(r, 2, 0, 14) == 63 && bits(r, 2, 14, 14) == 31 &&
+            (bits(r, 4, 13, 14) + 1) * 4 == t.level[2].pitch && bits(r, 3, 25, 1) == 1 && bits(r, 3, 20, 5) == 8,
+         "a view starts at its first level");
    CHECK(bits(r, 5, 0, 13) == 4 && bits(r, 5, 13, 13) == 4, "view layers");
    CHECK(bits(r, 1, 20, 6) == 4 && bits(r, 1, 26, 4) == 7, "R32F is DATA_FORMAT_32, NUM_FORMAT_FLOAT");
    CHECK(bits(r, 3, 0, 12) == (4u | 0u << 3 | 0u << 6 | 1u << 9), "R32F reads (r, 0, 0, 1): 0x%x", bits(r, 3, 0, 12));
