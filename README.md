@@ -132,8 +132,8 @@ harness/astra-polaris start                                                # onc
 harness/astra-polaris boot MALUM_GPU_SCANOUT=16 MALUM_GPU_SCANOUT_ONLY=1   # or: at every boot, with the desktop on its HDMI
 ```
 
-`harness/astra-polaris boot-off` goes back to llvmpipe. The Altra still builds the renderer from its own copy;
-[docs/MALUM-HANDOFF.md](docs/MALUM-HANDOFF.md) has the steps to move it to `renderer/`.
+`harness/astra-polaris boot-off` goes back to llvmpipe. The Altra draws its desktop with `renderer/`
+(checked at `d497b5c`, RX 580, 1080p60).
 
 ### Card recording
 
@@ -204,7 +204,6 @@ Each host sets these in its glue header, and the kernel reports them in INFO so 
 | GPU address of host RAM | `1 << 36 \| phys` | `phys` |
 | Host memory | `HOSTALLOC`: 16 MiB contiguous regions | `HOST`: a 256 MiB window the loader reserves below 4 GiB |
 | AGP aperture | `pectin-amdgpu gfx-init` | the kernel, at `HANDOFF` |
-| Memory clock | left to DPM (pinned, the RX 580 dropped off the x1 bus and drew 25 W more) | pinned high (`WF_CAP_MCLK_HIGH`) |
 | Service | IOGPU when IOGPUFamily is there | IOAccelerator |
 | Posting | the kext, before publish | `pectin-amdgpu post`, after publish |
 | Desktop | radeonsi renderer behind a switch, else compositor kernels; VRAM scanout | radeonsi renderer + cursor and flips |
@@ -238,7 +237,7 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 | GFX8 16-bit texels: Polaris returns them a dword per channel, and 26.3's ACO reads them packed, so half-float textures came out red-only. The renderer samples at 32 bits instead | `radeonsi/air-gfx8.patch` (renderer builds only) | Fixed on main by MR !45522 (Oct 2026), not in 26.3 |
 | `streaming-load-memcpy` asm labels that Apple's assembler rejects | `mesa-26.patch` | Maybe |
 | Threads keep SIGBUS unblocked (device memory faults on unaligned access) | `mesa-26.patch`, `u_thread.c` | No: specific to our setup |
-| AIR front end (DarwinTV's, MIT) as `src/compiler/air`, for the desktop renderer | `build.sh` with `WINDFALL_AIR=1`, `radeonsi/air.patch`, `radeonsi/air-textures.patch` | No: not part of Mesa |
+| AIR front end (DarwinTV's, MIT) as `src/compiler/air`, for the desktop renderer | `build.sh` with `WINDFALL_AIR=1`, `radeonsi/air.patch`, `radeonsi/air-textures.patch`, `radeonsi/air-submit.patch` | No: not part of Mesa |
 
 Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list.
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-/* rec_replay: feeds a recording of the plug-in's commands to a running malum_gpud, like replay_rec.py with INJECT=0
- * and no frames kept, for machines without Python (macOS). Run the daemon with MALUM_GPU_DUMP=N:DIR to compare its
+/* rec_replay: feeds a recording of the plug-in's commands to a running malum_gpud and keeps
+ * no frames. Run the daemon with MALUM_GPU_DUMP=N:DIR to compare its
  * textures with another renderer's (test/cmptex.py).
  * usage: rec_replay RECORDING FIFO_PREFIX [WARM_SECONDS]   e.g. rec_replay rec.bin /private/tmp/malum-gpu 45 */
 #include <errno.h>
