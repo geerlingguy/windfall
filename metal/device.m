@@ -1876,7 +1876,9 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     const unsigned l[3] = {local[0], local[1], local[2]};
     /* PECTIN_POLARIS_DUMP=substring (debug): prints the code of matching kernels as hex words */
     const char *dump = getenv("PECTIN_POLARIS_DUMP");
-    if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, false, false, &k, err, errlen)) {
+    /* PECTIN_POLARIS_DUMP_IR=1 with it: also NIR and ACO's code, on stdout */
+    const bool ir = dump && strstr(p->_name, dump) && getenv("PECTIN_POLARIS_DUMP_IR");
+    if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, ir, ir, &k, err, errlen)) {
         if (dump && strstr(p->_name, dump)) {
             /* and its AIR, for pectin-aco: PECTIN_POLARIS_DUMP_AIR=directory */
             const char *dir = getenv("PECTIN_POLARIS_DUMP_AIR");

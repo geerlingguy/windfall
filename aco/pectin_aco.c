@@ -276,6 +276,11 @@ main(int argc, char **argv)
 
    char err[512] = "";
    struct paco_kernel k;
+   if (getenv("PACO_WARM")) { /* first for 64x1x1, as the Metal device does when it makes a pipeline */
+      const unsigned first[3] = {64, 1, 1};
+      if (paco_compile(bitcode, size, kernel, first, NULL, false, false, &k, err, sizeof(err)))
+         paco_kernel_free(&k);
+   }
    if (!paco_compile(bitcode, size, kernel, local, tg_len, print_nir, disasm, &k, err, sizeof(err))) {
       fprintf(stderr, "%s: %s\n", kernel, err);
       return 1;
