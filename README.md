@@ -45,6 +45,8 @@ is new and **not in either upstream yet**: for Pectin it is
 [this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3ted6p) with display sharing. On a host without it, the
 installer says so and changes nothing.
 
+Tested on a Pi 5 with Pectin and an RX 460. The Malum side builds, but has not been started on a Pi yet.
+
 Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
 `brew install llvm lld meson ninja`):
 
