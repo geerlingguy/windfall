@@ -21,6 +21,67 @@ static struct {
     uint64_t shown[2]; /* fences of the last two frames published before the GPU finished them */
 } mir;
 
+/* Presents answered by the request reader, before the frame's draws are done: WindowServer then prepares its next frame
+ * meanwhile. Such a frame gets its number at once (RvRxsFile.promised). One at a time: with one waiting, the next present
+ * is answered when it is done. */
+static struct {
+    pthread_mutex_t mu;
+    int ok;            /* the last screen was published ahead of the GPU: the next will be too */
+    uint64_t newest;   /* the last frame number given out */
+    uint64_t waiting;  /* the frame answered and not published yet (0: none) */
+    unsigned long long n;
+} prom = {.mu = PTHREAD_MUTEX_INITIALIZER};
+
+static int mirror_beats(void) {
+    const uint64_t beat = __atomic_load_n(&mir.ack->beat, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    return beat && (now < beat || now - beat < RV_RXS_BEAT_TICKS);
+}
+
+/* On the reader thread. 1: answer this present now. */
+static int mirror_promise(const struct mg_present *m) {
+    int yes = 0;
+    pthread_mutex_lock(&prom.mu);
+    if (prom.ok && !prom.waiting && m->slot && m->surface && !m->dw && m->w == mir.w && m->h == mir.h && mirror_beats()) {
+        prom.waiting = ++prom.newest;
+        prom.n++;
+        mir.file->surface[prom.waiting % RV_RXS_RING] = m->surface;
+        __atomic_store_n(&mir.file->promised, prom.waiting, __ATOMIC_RELEASE);
+        yes = 1;
+    }
+    pthread_mutex_unlock(&prom.mu);
+    return yes;
+}
+
+/* The present being drawn: whether it was answered already */
+static int mirror_promised(void) {
+    pthread_mutex_lock(&prom.mu);
+    const int yes = prom.waiting != 0;
+    pthread_mutex_unlock(&prom.mu);
+    return yes;
+}
+
+/* After a present. ahead: the next one may be answered early. */
+static void mirror_settle(int ahead) {
+    static double at;
+    static int late; /* /private/tmp/pectin_rx_scanout_late: answer when done, to compare */
+    if (now_ms() - at > 500) {
+        at = now_ms();
+        late = access("/private/tmp/pectin_rx_scanout_late", F_OK) == 0;
+    }
+    pthread_mutex_lock(&prom.mu);
+    prom.waiting = 0;
+    prom.ok = ahead && !late && mir.ack->promises;
+    pthread_mutex_unlock(&prom.mu);
+}
+
+/* a new client: nothing it sent is waiting */
+static void mirror_forget(void) {
+    pthread_mutex_lock(&prom.mu);
+    prom.waiting = 0;
+    prom.ok = 0;
+    pthread_mutex_unlock(&prom.mu);
+}
+
 /* the mirror's heartbeat is fresh */
 static int mirror_alive(void) {
     if (!mir.ack) {
@@ -36,8 +97,7 @@ static int mirror_alive(void) {
         mir.ack = m;
     }
     if (mir.ack->magic != RV_RXS_ACK_MAGIC || mir.ack->version != RV_RXS_VERSION) return 0;
-    const uint64_t beat = __atomic_load_n(&mir.ack->beat, __ATOMIC_ACQUIRE), now = mach_absolute_time();
-    return beat && (now < beat || now - beat < RV_RXS_BEAT_TICKS);
+    return mirror_beats();
 }
 
 static int mirror_setup(const struct tex *e) {
@@ -71,7 +131,7 @@ static int mirror_setup(const struct tex *e) {
     }
     RvRxsFile *f = mir.file = m;
     __atomic_store_n(&f->active, 0u, __ATOMIC_SEQ_CST);
-    f->head = 0;
+    f->head = f->promised = 0;
     memset(f->ring, 0, sizeof f->ring);
     memset(f->rect, 0, sizeof f->rect);
     memset(f->surface, 0, sizeof f->surface);
@@ -120,7 +180,9 @@ static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, uns
     RvRxsFile *f = mir.file;
     /* before the mirror follows this generation, its taken and pending belong to another */
     const int follows = __atomic_load_n(&mir.ack->generation, __ATOMIC_ACQUIRE) == f->generation;
-    const uint64_t seq = mir.seq + 1;
+    pthread_mutex_lock(&prom.mu);
+    const uint64_t seq = prom.waiting ? prom.waiting : ++prom.newest;
+    pthread_mutex_unlock(&prom.mu);
     unsigned slot = RV_RXS_BUFFERS;
     for (unsigned tried = 0; tried < 1u << RV_RXS_BUFFERS && slot == RV_RXS_BUFFERS;) {
         const uint64_t taken = follows ? __atomic_load_n(&mir.ack->taken, __ATOMIC_SEQ_CST) : 0;

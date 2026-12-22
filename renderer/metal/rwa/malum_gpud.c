@@ -1588,7 +1588,9 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
 #include "malum_mirror.h"
 #endif
 
-static void on_present(const struct mg_present *m, struct mg_reply *rep) {
+/* shown_ahead: set when the mirror got the frame before the GPU finished it */
+static void on_present(const struct mg_present *m, struct mg_reply *rep, int *shown_ahead) {
+    (void)shown_ahead;
     char why[300] = "";
     memset(rep, 0, sizeof *rep);
 #if TARGET_ALTRA
@@ -1608,7 +1610,7 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
 #endif
 #ifdef WINDFALL_MIRROR
     /* WindowServer needn't wait for the GPU when the mirror shows the frame: it is published with its fence */
-    const int ahead = !m->dw && m->slot && mirror_ahead();
+    const int early = !m->dw && m->slot && mirror_promised(), ahead = !m->dw && m->slot && mirror_ahead();
     if (ahead)
         mirror_pace();
     else
@@ -1642,11 +1644,16 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     if (!w || !h) {
         if (e->dx1 <= e->dx0 || e->dy1 <= e->dy0) {
 #ifdef WINDFALL_MIRROR
-            if (ahead) finish();
+            if (!early) { /* the mirror waits for a promised frame */
+                if (ahead) finish();
 #endif
-            pool_reset();
-            evict();
-            return;
+                pool_reset();
+                evict();
+                return;
+#ifdef WINDFALL_MIRROR
+            }
+            e->dx1 = e->dy1 = 1, e->dx0 = e->dy0 = 0;
+#endif
         } /* nothing changed: status 0, no pixels */
         x = e->dx0;
         y = e->dy0;
@@ -1676,6 +1683,10 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
     static unsigned stale; /* WindowServer's framebuffers (by slot) that missed pixels while the mirror showed ours */
     uint64_t fence = 0; /* not 0: the frame is still on the GPU */
     if (!m->dw && m->slot && mirror_present(e, m->surface, x, y, w, h, ahead ? &fence : NULL)) {
+        to_cpu = 0;
+        stale = ~0u;
+        *shown_ahead = fence != 0;
+    } else if (early) { /* WindowServer has gone on: the next present brings it these pixels */
         to_cpu = 0;
         stale = ~0u;
     } else if (!m->dw && m->slot && stale >> (m->slot & 31) & 1) {
@@ -1753,6 +1764,9 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep) {
                "CPU %.2f ms; gaps over 25/50/100 ms %u/%u/%u, longest %.1f ms\n",
                tm_n, tm_sum[0] / tm_n, tm_sum[4] / tm_n, tm_sum[1] / tm_n, tm_sum[2] / tm_n, tm_sum[3] / tm_n,
                tm_gaps[0], tm_gaps[1], tm_gaps[2], tm_gap_max);
+#ifdef WINDFALL_MIRROR
+        printf("answered before their draws were done: %llu presents so far\n", prom.n);
+#endif
         /* idle: the renderer waited for WindowServer, so the late frame was decided upstream */
         if (tm_gaps[0])
             printf("gaps over 25 ms, mean: last present %.2f, other requests %.2f, idle %.2f ms\n",
@@ -1870,6 +1884,44 @@ static ssize_t ring_take(uint8_t *dst, size_t n) {
 }
 #endif
 
+#ifdef WINDFALL_MIRROR
+static int write_full(int fd, const void *buf, size_t n);
+static int rq_reply_fd = -1;
+static struct {
+    struct mg_hdr h;
+    size_t got, skip; /* of the header or of a present; bytes of another message still to pass */
+    struct mg_present p;
+    int in_present;
+} rq_msg;
+
+/* Follows the messages in what was read, before the renderer sees it, and answers a present at once when it may */
+static void rq_scan(const uint8_t *b, size_t n) {
+    while (n) {
+        if (rq_msg.skip) {
+            const size_t k = rq_msg.skip < n ? rq_msg.skip : n;
+            rq_msg.skip -= k, b += k, n -= k;
+            continue;
+        }
+        uint8_t *to = rq_msg.in_present ? (uint8_t *)&rq_msg.p : (uint8_t *)&rq_msg.h;
+        const size_t want = rq_msg.in_present ? sizeof rq_msg.p : sizeof rq_msg.h, k = want - rq_msg.got < n ? want - rq_msg.got : n;
+        memcpy(to + rq_msg.got, b, k);
+        rq_msg.got += k, b += k, n -= k;
+        if (rq_msg.got < want) return;
+        rq_msg.got = 0;
+        if (!rq_msg.in_present) {
+            if (rq_msg.h.type == MG_PRESENT && rq_msg.h.len == sizeof rq_msg.p) rq_msg.in_present = 1;
+            else rq_msg.skip = rq_msg.h.len;
+            continue;
+        }
+        rq_msg.in_present = 0;
+        if (!mirror_promise(&rq_msg.p)) continue;
+        struct { struct mg_hdr h; struct mg_reply r; } a = {.h = {MG_MAGIC, MG_REPLY, sizeof(struct mg_reply), rq_msg.h.seq}};
+        _Static_assert(sizeof a == sizeof(struct mg_hdr) + sizeof(struct mg_reply), "the reply is one piece");
+        (void)write_full(rq_reply_fd, &a, sizeof a); /* a client that is gone ends the requests too */
+    }
+}
+#endif
+
 static void *rq_reader(void *arg) {
     (void)arg;
     for (;;) {
@@ -1896,6 +1948,9 @@ static void *rq_reader(void *arg) {
             r = read(rq_fd, rq_ring + off, n);    /* the reader alone writes past rq_head */
         }
         if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+#ifdef WINDFALL_MIRROR
+        if (r > 0) rq_scan(rq_ring + off, (size_t)r);
+#endif
         pthread_mutex_lock(&rq_mu);
         if (r <= 0) rq_eof = 1;
         else rq_head += (size_t)r;
@@ -1932,6 +1987,10 @@ static int rq_start(int fd, pthread_t *t) {
     rq_fd = fd;
     rq_head = rq_tail = 0;
     rq_eof = rq_stop = 0;
+#ifdef WINDFALL_MIRROR
+    memset(&rq_msg, 0, sizeof rq_msg);
+    mirror_forget();
+#endif
 #ifdef __APPLE__
     rq_shm = 0;
 #endif
@@ -2124,8 +2183,15 @@ static int dispatch(const struct mg_hdr *h, uint8_t *buf, struct mg_reply *rep) 
         break;
     case MG_PRESENT:
         if (h->len >= sizeof(struct mg_present)) {
-            on_present((struct mg_present *)buf, rep);
+            int shown_ahead = 0;
+            on_present((struct mg_present *)buf, rep, &shown_ahead);
             reply = 1;
+#ifdef WINDFALL_MIRROR
+            if (!((struct mg_present *)buf)->dw && ((struct mg_present *)buf)->slot && mir.ack) {
+                if (mirror_promised()) reply = 0; /* rq_scan() has answered it */
+                mirror_settle(shown_ahead);
+            }
+#endif
         }
         break;
     default:
@@ -2350,6 +2416,9 @@ int main(int argc, char **argv) {
         printf("client connected\n");
 #if TARGET_ALTRA
         pthread_t reader;
+#ifdef WINDFALL_MIRROR
+        rq_reply_fd = rp;
+#endif
         if (rq_start(rq, &reader)) {
             perror("request reader");
             return 1;

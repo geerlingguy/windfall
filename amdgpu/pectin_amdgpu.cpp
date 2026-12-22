@@ -952,6 +952,7 @@ struct RxsFollower {
                     ack->generation = 0;
                     ack->taken = 0;
                     ack->pending = 0;
+                    ack->promises = 1;
                     ack->version = RV_RXS_VERSION;
                     ack->magic = RV_RXS_ACK_MAGIC;
                 }
@@ -1047,8 +1048,10 @@ struct RxsFollower {
         }
         if (swap != lastSwap) { // WindowServer has finished a picture: its surface's newest frame
             lastSwap = swap;
-            for (uint64_t k = head; k > used && head - k < RV_RXS_RING; --k)
-                if (surface(k) == uint32_t(swap)) { due = k; break; }
+            // one that is promised but not published yet counts: it is shown when it comes
+            const uint64_t newest = std::max(head, __atomic_load_n(&f->promised, __ATOMIC_ACQUIRE));
+            for (uint64_t k = newest; k > used && newest - k < RV_RXS_RING; --k)
+                if ((k > head ? f->surface[k % RV_RXS_RING] : surface(k)) == uint32_t(swap)) { due = k; break; }
         }
         if (pending) { // one flip at a time: a flip replaced before it latched could not be told apart
             if (dev.rd(mmGRPH_UPDATE) & kSurfacePending) return on;
