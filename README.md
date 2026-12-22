@@ -45,7 +45,7 @@ it on their main branch since Dec 22, 2026. On an older one, the installer says 
 `windfall mirror` also needs a host that shares its display through the slot. Neither main branch does that yet; for
 Pectin, use [this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6).
 
-Tested on a Pi 5 with an RX 460 and Pectin: the branch above, and without the mirror, the commit that added the slot.
+Tested on a Pi 5 with an RX 460 and Pectin: the branch above, and, for Metal only, the commit that added the slot.
 Malum's slot has been tested on a Pi with a small test driver, but not with Windfall.
 
 Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
