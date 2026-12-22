@@ -73,4 +73,13 @@ else
     echo "$CODE"
     FAILED=1
 fi
+# mix() needs lowering before ACO, which only prints an error for what it can't select and goes on
+"$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel mix_floats --local 8,8,1 -o "$OUT/k.paco" > "$OUT/mix.log" 2>&1 || true
+if [ -s "$OUT/k.paco" ] && ! grep -q 'ACO ERROR' "$OUT/mix.log" && grep -qE 'v_(ma[cd]|mul)_f32' <<< "$(disassemble)"; then
+    echo "mix_floats: PASS"
+else
+    echo "mix_floats: FAIL"
+    cat "$OUT/mix.log"
+    FAILED=1
+fi
 exit "$FAILED"

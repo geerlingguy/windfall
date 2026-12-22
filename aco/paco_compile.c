@@ -682,6 +682,8 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
 
    const unsigned wg = local[0] * local[1] * local[2];
    NIR_PASS(_, s, nir_lower_returns);
+   /* Metal's mix() arrives as flrp, which ACO can't select on GFX8 */
+   NIR_PASS(_, s, nir_lower_flrp, 16 | 32 | 64, false);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
    optimize(s);
