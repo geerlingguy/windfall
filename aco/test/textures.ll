@@ -155,7 +155,18 @@ define void @grid_size(ptr addrspace(1) %b, <3 x i32> %n) {
   ret void
 }
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10, !36}
+; a float4 20 bytes from the next in threadgroup memory, called 16-byte aligned (MPS's convolutions)
+define void @unaligned_tg(ptr addrspace(3) %t, <3 x i32> %p) {
+  %x = extractelement <3 x i32> %p, i32 0
+  %o = mul i32 %x, 5
+  %a = getelementptr float, ptr addrspace(3) %t, i32 %o
+  %f = uitofp i32 %x to float
+  %v = insertelement <4 x float> <float 1.0, float 2.0, float 3.0, float 4.0>, float %f, i32 0
+  store <4 x float> %v, ptr addrspace(3) %a, align 16
+  ret void
+}
+
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10, !36, !47}
 !36 = !{ptr @grid_size, !0, !37}
 !37 = !{!38, !39}
 !38 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"b"}
@@ -196,3 +207,7 @@ define void @grid_size(ptr addrspace(1) %b, <3 x i32> %n) {
 !32 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
 !33 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
 !34 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+!47 = !{ptr @unaligned_tg, !0, !48}
+!48 = !{!49, !50}
+!49 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"t"}
+!50 = !{i32 1, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"p"}

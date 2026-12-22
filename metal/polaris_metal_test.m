@@ -141,6 +141,16 @@ static NSString *const kComputeSource = @
     "                      uint3 p [[thread_position_in_grid]]) {\n"
     "    if (all(p == n - 1)) { out[0] = n; out[1] = g; }\n"
     "}\n"
+    "/* float4s 20 bytes apart in threadgroup memory, as MPS's convolutions keep them, shared across quads */\n"
+    "kernel void unaligned_tg(device float4 *out [[buffer(0)]], threadgroup float *t [[threadgroup(0)]],\n"
+    "                         ushort l [[thread_index_in_threadgroup]]) {\n"
+    "    *(threadgroup float4 *)(t + 5 * l) = float4(l * 4, l * 4 + 1, l * 4 + 2, l * 4 + 3);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    const uint n = (l + 1) % 64;\n"
+    "    out[2 * l] = float4(t[5 * n], t[5 * n + 1], t[5 * n + 2], t[5 * n + 3]);\n"
+    "    const float x = t[5 * l + 1];\n"
+    "    out[2 * l + 1] = float4(quad_broadcast(x, 0), quad_broadcast(x, 1), quad_broadcast(x, 2), quad_broadcast(x, 3));\n"
+    "}\n"
     "kernel void grid2d(device uint *out [[buffer(0)]], constant uint &w [[buffer(1)]],\n"
     "                   uint2 p [[thread_position_in_grid]]) {\n"
     "    out[p.y * w + p.x] = p.x * 1000 + p.y;\n"
@@ -2039,7 +2049,7 @@ int main(int argc, char **argv) {
             check(lib != nil, [NSString stringWithFormat:@"compile Metal source to AIR (%.0f ms)%s%s", libS * 1e3,
                                                          lib ? "" : ": ", lib ? "" : err.description.UTF8String]);
             NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso = [NSMutableDictionary dictionary];
-            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"grid_size", @"group_sum", @"count_odd", @"simd_ops", @"simd_matrix" ]) {
+            for (NSString *name in @[ @"vadd", @"saxpy", @"grid2d", @"grid_size", @"unaligned_tg", @"group_sum", @"count_odd", @"simd_ops", @"simd_matrix" ]) {
                 id<MTLFunction> fn = [lib newFunctionWithName:name];
                 NSError *perr = nil;
                 t = now_s();
@@ -2171,6 +2181,24 @@ int main(int argc, char **argv) {
                           [NSString stringWithFormat:@"threads_per_grid and threadgroups_per_grid (%u %u %u, %u %u %u)", o[0],
                                                      o[1], o[2], o[4], o[5], o[6]]);
                 }
+            }
+            if (pso[@"unaligned_tg"]) {
+                id<MTLBuffer> out = [dev newBufferWithLength:64 * 32 options:MTLResourceStorageModeShared];
+                const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pso[@"unaligned_tg"]];
+                    [e setBuffer:out offset:0 atIndex:0];
+                    [e setThreadgroupMemoryLength:64 * 20 + 16 atIndex:0];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                });
+                const float *o = out.contents;
+                int bad = 0, badQuad = 0;
+                for (int l = 0; l < 64; ++l)
+                    for (int i = 0; i < 4; ++i) {
+                        bad += o[8 * l + i] != ((l + 1) % 64) * 4 + i;
+                        badQuad += o[8 * l + 4 + i] != ((l & ~3) + i) * 4 + 1;
+                    }
+                check(ran && !bad, [NSString stringWithFormat:@"float4s 20 bytes apart in threadgroup memory (%d of 256 wrong)", bad]);
+                check(ran && !badQuad, [NSString stringWithFormat:@"quad_broadcast of them (%d of 256 wrong)", badQuad]);
             }
             if (pso[@"grid2d"]) {
                 const uint32_t w = 100, h = 37;
