@@ -3,8 +3,10 @@
 #   sh desk-auto.sh [--scanout-only] [path to pectin-amdgpu, default ~/pectin-amdgpu]
 # Without --scanout-only it falls back to screen capture, which needs Terminal in the GUI
 # session (Screen Recording). desk-agent.sh runs it as a login item with --scanout-only.
-# It polls hot-plug every few seconds; DVI/HDMI ports that read HIGH (or answer EDID) get their
-# preferred mode and the mirror; plugging or pulling a cable restarts it with the new set.
+# DVI/HDMI ports whose hot-plug pin reads HIGH (or that answer EDID) get their preferred mode and
+# the mirror; plugging or pulling a cable restarts it with the new set. With --scanout-only the
+# mirror watches the pins itself, so a monitor that answers EDID but never raises its pin is found
+# only when the mirror starts.
 set -u
 scanout_only=0
 if [ "${1:-}" = --scanout-only ]; then scanout_only=1; shift; fi
@@ -73,8 +75,9 @@ while :; do
         { sudo "$name" desktop --fps 60 --scanout || sudo "$name" desktop --fps 60 --capture-main; } &
     fi
     mirror=$!
-    # A cable moved, added or pulled: stop the mirror and set the modes again.
-    while kill -0 "$mirror" 2>/dev/null; do
+    # A cable moved, added or pulled ends the --scanout mirror by itself, with no EDID reads (pick)
+    # while it runs. Screen capture does not watch the pins, so ask here.
+    while [ $scanout_only = 0 ] && kill -0 "$mirror" 2>/dev/null; do
         sleep 5
         now=$(pick)
         if [ "$now" != "$moded" ]; then
