@@ -66,6 +66,8 @@ jobs:
         run: |
           build/pectin-aco/pectin-aco --builtin fill_buffer -o build/fill.paco
           build/pectin-aco/pectin-aco --builtin copy_bytes -o build/copy.paco
+          build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 10 -o build/fill10.paco
+          build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 10 -o build/copy10.paco
           ls -l build/*.paco
 
   malum:

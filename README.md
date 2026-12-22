@@ -42,8 +42,9 @@ usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 | RX 540, RX 550 | Polaris 12 | 1002:6980-699f | `polaris12_*` | Untested (new, from amdgpu's tables) | Untested |
 | Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
 
-The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) is being brought up: `pectin-amdgpu` posts it and runs a
-first compute shader on it, so far only under Linux on the Altra. Nothing else here supports it yet.
+The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) runs Metal compute under macOS on the Altra (Dec 2026): buffers,
+kernels and blits, on all 12 GB. It has no textures, no access to host memory, no power management (it stays at its boot
+clocks), no display output and no desktop renderer yet, and hasn't been tried on the Pi 5.
 
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));

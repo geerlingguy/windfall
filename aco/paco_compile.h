@@ -1,5 +1,5 @@
 /*
- * paco_compile: AIR kernel -> gfx803 machine code (paco_compile.c).
+ * paco_compile: AIR kernel -> machine code for one GPU family (paco_compile.c).
  * Not thread-safe: callers compile one kernel at a time.
  */
 #ifndef PECTIN_PACO_COMPILE_H
@@ -14,6 +14,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* The GPU family to compile for: PACO_GFX8 (the default) or PACO_GFX10. Once per process, before anything else here. */
+void paco_set_gfx(uint32_t gfx);
 
 struct paco_kernel {
    struct paco_header h;

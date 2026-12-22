@@ -61,15 +61,15 @@ struct Card {
     }
     // Dword at an MC address; only VRAM exists.
     uint32_t *at(uint64_t mc) {
-        if (mc < kFbMc || mc - kFbMc + 4 > kBar || mc & 3) {
-            bad("the card was given an address outside the VRAM the driver uses", mc);
+        if (mc < kFbMc || mc - kFbMc + 4 > kMem || mc & 3) {
+            bad("the card was given an address outside its VRAM", mc);
             static uint32_t sink;
             return &sink;
         }
-        return &vram[(mc - kFbMc) / 4];
+        return mc - kFbMc < kBar ? &vram[(mc - kFbMc) / 4] : &high[mc - kFbMc];
     }
 
-    // Dword at a GPU address in a VMID with one flat page table; VMID 0 also sees VRAM directly.
+    // Dword at a GPU address: VMID 0 has one flat page table and sees VRAM directly, VMID 1 one level of 2 MiB pages.
     uint32_t *virt(uint32_t vmid, uint64_t va) {
         if (!vmid && va >= kFbMc) return at(va);
         const uint32_t lo = vmid ? REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32) : REG(GC, GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32);
@@ -77,10 +77,13 @@ struct Card {
         const uint32_t cntl = reg[vmid ? REG(GC, GCVM_CONTEXT1_CNTL) : REG(GC, GCVM_CONTEXT0_CNTL)];
         const uint64_t table = (uint64_t(reg[lo + 1]) << 32 | reg[lo]) & ~0xfffull;
         if (!(cntl & 1) || va >> 12 > reg[end]) return bad("page fault: no page table here", va), at(kFbMc);
-        const uint32_t *e = at(table - kFbPa + kFbMc + (va >> 12) * 8);
+        const uint32_t shift = vmid ? 21 : 12;
+        if ((cntl >> GCVM_CONTEXT1_CNTL__PAGE_TABLE_DEPTH__SHIFT & 3) != (vmid ? 1 : 0)) bad("wrong page table depth", cntl);
+        const uint32_t *e = at(table - kFbPa + kFbMc + (va >> shift) * 8);
         const uint64_t pte = uint64_t(e[1]) << 32 | e[0];
         if ((pte & 0x71) != 0x71) return bad("page fault: a page without all rights", va), at(kFbMc);
-        return at((pte & 0xfffffffff000ull) - kFbPa + kFbMc + (va & 0xfff));
+        if (vmid && !(pte >> 54 & 1)) return bad("a 2 MiB page without its PTE bit", pte), at(kFbMc);
+        return at((pte & 0xfffffffff000ull) - kFbPa + kFbMc + (va & ((1u << shift) - 1)));
     }
 
     void bootloader(uint32_t cmd) {
@@ -313,6 +316,10 @@ void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v)
 
 } // namespace
 
+namespace pectin::amdgpu {
+int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; } // gfx8.cpp's; nothing here compiles kernels
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
     make_firmware(argv[1]);
@@ -324,7 +331,7 @@ int main(int argc, char **argv) {
         const pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar,
                                       0x73df, 0xc1};
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], {0x400, 0});
-        const bool ok = !c.problems && (f == NONE ? r == 0 && c.dispatches == 1 : r != 0);
+        const bool ok = !c.problems && (f == NONE ? r == 0 && c.dispatches == 2 : r != 0);
         printf("SIM %s: %s\n", ok ? "PASS" : "FAIL", kFaultNames[f]);
         failed += !ok;
     }

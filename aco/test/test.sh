@@ -27,7 +27,7 @@ disassemble() { # $OUT/k.paco
     python3 -I - "$OUT/k.paco" <<'PY' | "$BIN/llvm-mc" -arch=amdgcn -mcpu=gfx803 -disassemble 2>/dev/null
 import struct, sys
 d = open(sys.argv[1], "rb").read()
-print(" ".join(f"0x{b:02x}" for b in d[72:72 + 4 * struct.unpack_from("<I", d, 16)[0]]))
+print(" ".join(f"0x{b:02x}" for b in d[76:76 + 4 * struct.unpack_from("<I", d, 16)[0]]))
 PY
 }
 expect() {

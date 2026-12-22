@@ -1,7 +1,7 @@
 /*
- * PACO: a compiled Polaris compute kernel, as pectin-aco writes it and
+ * PACO: a compiled compute kernel, as pectin-aco writes it and
  * `pectin-amdgpu run-kernel` loads it. Little-endian; the header is followed
- * by code_dw dwords of gfx803 machine code.
+ * by code_dw dwords of machine code for the GPU family in `gfx`.
  *
  * Kernel ABI (see aco/pectin_aco.c):
  *   s[0:1]  VRAM address of the binding table: PACO_TABLE_SLOTS entries of
@@ -20,7 +20,9 @@
 #include <stdint.h>
 
 #define PACO_MAGIC 0x4f434150u /* "PACO" */
-#define PACO_VERSION 3u
+#define PACO_VERSION 4u
+#define PACO_GFX8 8u    /* Polaris: gfx803 */
+#define PACO_GFX10 10u  /* Navi 22: gfx1031, wave64 */
 #define PACO_USER_SGPRS 8u
 #define PACO_TABLE_SLOTS 32u
 #define PACO_TABLE_ENTRY_BYTES 16u
@@ -48,6 +50,7 @@ struct paco_header {
    uint32_t texture_mask;   /* Metal texture slots the kernel uses */
    uint32_t texture_write_mask; /* ... of those, the ones it stores to */
    uint32_t sampler_mask;   /* Metal sampler slots the kernel uses (constexpr samplers are in the code) */
+   uint32_t gfx;            /* PACO_GFX8 or PACO_GFX10 */
 };
 
 /* The binding table holds only what the kernel uses, since the CPU writes it over PCIe for every

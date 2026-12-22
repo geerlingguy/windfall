@@ -7,7 +7,8 @@
  * starts the GFX ring in VRAM and hands the ring to this service. From then
  * on any process can open its user client, map the VRAM aperture and submit
  * indirect buffers it wrote there; the kernel owns the ring and the register
- * BAR. Clients run in VMID 0 with physical VRAM access and can reach the host
+ * BAR. Navi 22 (GFX10.3) works the same way, but its clients run in VMID 1, whose
+ * page table (pectin-amdgpu's) maps all of VRAM. On Polaris clients run in VMID 0 with physical VRAM access and can reach the host
  * memory mapped into the GPU's MC space, and any client can hang the GPU:
  * treat the service as root-equivalent (the card is only on test setups).
  *

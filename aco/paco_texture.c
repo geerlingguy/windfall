@@ -38,6 +38,14 @@ texture_init(void)
       g_addrlib = ac_addrlib_create(&g_tex_info, NULL);
 }
 
+/* The layouts and descriptors below are GFX8's. */
+static bool
+is_gfx10(void)
+{
+   pthread_once(&g_once, texture_init);
+   return g_tex_info.gfx_level >= GFX10;
+}
+
 /* MTLPixelFormat values from Apple's Metal documentation */
 static const struct {
    uint16_t mtl, pipe;
@@ -149,6 +157,10 @@ paco_texture_layout(struct paco_texture_layout *t, uint32_t bytes_per_row, char 
 {
    const bool cube = t->type == PACO_TEX_CUBE || t->type == PACO_TEX_CUBE_ARRAY;
    const uint32_t largest = MAX3(t->width, t->height, t->depth), limit = t->type == PACO_TEX_3D ? 2048 : 16384;
+   if (is_gfx10()) {
+      snprintf(err, errlen, "textures are not supported on this GPU yet");
+      return false;
+   }
    t->bpp = paco_format_bytes(t->format);
    t->size = 0;
    memset(t->level, 0, sizeof(t->level));

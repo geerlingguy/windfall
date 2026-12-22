@@ -94,7 +94,7 @@ static void
 usage(void)
 {
    fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--nir] "
-                   "[--disasm] -o OUT.paco\n"
+                   "[--disasm] [--gfx 8|10] -o OUT.paco\n"
                    "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
    exit(2);
 }
@@ -136,7 +136,12 @@ main(int argc, char **argv)
          }
       } else if (!strcmp(argv[i], "-o") && i + 1 < argc)
          out = argv[++i];
-      else if (!strcmp(argv[i], "--nir"))
+      else if (!strcmp(argv[i], "--gfx") && i + 1 < argc) {
+         const char *gfx = argv[++i];
+         if (strcmp(gfx, "8") && strcmp(gfx, "10"))
+            usage();
+         paco_set_gfx(!strcmp(gfx, "10") ? PACO_GFX10 : PACO_GFX8);
+      } else if (!strcmp(argv[i], "--nir"))
          print_nir = true;
       else if (!strcmp(argv[i], "--disasm"))
          disasm = true;
@@ -199,9 +204,9 @@ main(int argc, char **argv)
       perror(out);
       return 1;
    }
-   printf("%s: %u dwords of gfx803 code, %u SGPRs, %u VGPRs, %u bytes threadgroup memory, scratch %u bytes/wave, "
+   printf("%s: %u dwords of GFX%u code, %u SGPRs, %u VGPRs, %u bytes threadgroup memory, scratch %u bytes/wave, "
           "RSRC1 0x%08x RSRC2 0x%08x\n",
-          out, k.h.code_dw, k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes, k.h.scratch_bytes_per_wave, k.h.rsrc1,
+          out, k.h.code_dw, k.h.gfx, k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes, k.h.scratch_bytes_per_wave, k.h.rsrc1,
           k.h.rsrc2);
    if (k.h.scratch_bytes_per_wave)
       fprintf(stderr, "warning: the kernel needs scratch memory, which run-kernel does not set up yet\n");
