@@ -1266,7 +1266,9 @@ struct PiCopy {
 // The card shows one of two VRAM surfaces and copies go into the other, flipped in at
 // vertical blank, so no copy is seen half done. The hidden surface is two frames old, so
 // a partial copy covers this frame's cells and the previous copy's.
-int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage) {
+// pins: the HDMI/DVI connectors' hot-plug pins. The mirror ends when one changes, so the
+// caller (desk-auto.sh) can set the modes again.
+int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage, const std::vector<uint32_t> &pins) {
     if (!g.aperture) return 1;
     find_clones(dev);
     const uint64_t rowBytes = uint64_t(g.pitch) * 4;
@@ -1318,6 +1320,16 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     // per-report window
     uint64_t wFrames = 0, wFull = 0, wBytes = 0;
     double wGpuMs = 0, lastCopy = -1, lastFull = -1, reportAt = 5, windowStart = 0;
+    const auto plugged = [&] {
+        uint32_t m = 0;
+        for (size_t i = 0; i < pins.size(); ++i) m |= (dev.rd(mmDC_HPD_INT_STATUS + pins[i]) >> 1 & 1u) << i;
+        return m;
+    };
+    for (const uint32_t p : pins) dev.mask(mmDC_HPD_CONTROL + p, 0, 0x10000000); // the pins read low without it
+    if (!pins.empty()) usleep(20000);
+    const uint32_t pluggedAtStart = plugged();
+    double pinsAt = 0;
+    unsigned pinsChanged = 0;
     DamageReader damage;
     RxsFollower rxs;
     PiCopy pi;
@@ -1485,7 +1497,12 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             windowStart = t;
             reportAt = t + 5;
         }
-        if (g_quit || (seconds > 0 && t >= seconds)) {
+        if (t - pinsAt >= 1) { // two reads in a row, so a short pulse does not count
+            pinsAt = t;
+            pinsChanged = plugged() == pluggedAtStart ? 0 : pinsChanged + 1;
+            if (pinsChanged == 2) printf("  a display was plugged in or pulled: stopping\n");
+        }
+        if (g_quit || pinsChanged >= 2 || (seconds > 0 && t >= seconds)) {
             wr_crtcs(dev, mmCUR_CONTROL, 0);
             rxs.close();
             pi.release();
@@ -2712,7 +2729,10 @@ int main(int argc, char **argv) {
                                 dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
         if (scanout) {
             const bool ok = dmadesk::open(scanMc, so.W, so.H, so.pitch);
-            const int r = ok ? dmadesk::scanout_mirror(dev, video.fps, video.seconds, !fullFrames) : 1;
+            std::vector<uint32_t> pins;
+            for (const auto &c : connectors(dev, ctx))
+                if (!is_dp(c.id()) && c.hpd >= 0) pins.push_back(kHpdOffset[c.hpd]);
+            const int r = ok ? dmadesk::scanout_mirror(dev, video.fps, video.seconds, !fullFrames, pins) : 1;
             atom::destroy(ctx);
             return r;
         }
