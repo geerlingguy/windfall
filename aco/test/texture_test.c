@@ -93,7 +93,10 @@ int main(void) {
                                   .swizzle = {2, 3, 4, 5}};
    CHECK(paco_texture_layout(&t, 0, err, sizeof err), "%s", err);
    CHECK(paco_texture_descriptor(&t, &v, 0, r), "view");
-   CHECK(bits(r, 3, 12, 4) == 2 && bits(r, 3, 16, 4) == 3, "view levels");
+   CHECK(bits(r, 3, 12, 4) == 0 && bits(r, 3, 16, 4) == 1, "view levels, counted from its first");
+   CHECK(bits(r, 0, 0, 32) == t.level[2].offset >> 8 && bits(r, 2, 0, 14) == 63 && bits(r, 2, 14, 14) == 31 &&
+            (bits(r, 4, 13, 14) + 1) * 4 == t.level[2].pitch && bits(r, 3, 25, 1) == 1 && bits(r, 3, 20, 5) == 8,
+         "a view starts at its first level");
    CHECK(bits(r, 5, 0, 13) == 4 && bits(r, 5, 13, 13) == 4, "view layers");
    CHECK(bits(r, 1, 20, 6) == 4 && bits(r, 1, 26, 4) == 7, "R32F is DATA_FORMAT_32, NUM_FORMAT_FLOAT");
    CHECK(bits(r, 3, 0, 12) == (4u | 0u << 3 | 0u << 6 | 1u << 9), "R32F reads (r, 0, 0, 1): 0x%x", bits(r, 3, 0, 12));
