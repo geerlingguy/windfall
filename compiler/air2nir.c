@@ -4398,6 +4398,11 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          fail(c, "texture fence on a non-argument texture");
          return;
       }
+      if (!g_image_loads) {
+         /* reads stay texture fetches there, which NIR merges across a write whatever a barrier says */
+         fail(c, "%s needs image loads (mf_air_image_loads)", name);
+         return;
+      }
       if (tex->res != ~0u)
          nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
                      .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_image);
