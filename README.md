@@ -132,8 +132,8 @@ harness/astra-polaris start                                                # onc
 harness/astra-polaris boot MALUM_GPU_SCANOUT=16 MALUM_GPU_SCANOUT_ONLY=1   # or: at every boot, with the desktop on its HDMI
 ```
 
-`harness/astra-polaris boot-off` goes back to llvmpipe. The Altra draws its desktop with `renderer/`
-(checked at `d497b5c`, RX 580, 1080p60).
+`harness/astra-polaris boot-off` goes back to llvmpipe. The kernel module, plug-in, renderer and tools
+all come from Windfall (checked at `a318e68`, RX 580, 1080p60, with 8-bit video).
 
 ### Card recording
 

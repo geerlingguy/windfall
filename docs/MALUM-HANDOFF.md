@@ -67,7 +67,7 @@ Jeff chose one copy of Malum's renderer for both hosts. `renderer/metal/` is mac
   with an empty shader cache) likely applies to the Astra's Mesa too.
 - `si_probe.c` now needs Mesa 25.2+ (`pipe_framebuffer_state` embeds `pipe_surface`); `a2ca0acb` should be newer.
 - Pi status: `renderer/` draws the Pi's desktop on the RX 460.
-- Astra status (Dec 21, `d497b5c`, RX 580): `renderer/`, zig build, draws the desktop from boot: 1080p60, memory clock
-  not pinned, nothing refused, warm-up 3.8 s (its own copy: 40 s). Replays match its own renderer but for rounding.
-  Left to test there: the plug-in from here (8-bit video textures). The report of the newest desktop swap (SCANOUT) is
-  the Pi's only: `hosts/malum` has no `scanout_view()` and doesn't need one.
+- Astra status (Dec 22, `a318e68`, RX 580): the kernel module, plug-in, renderer and tools all come from Windfall
+  (macos-on-ampere PR 68). 1080p60 with the memory clock left to DPM, nothing refused, warm-up 3.7 s, 8-bit H.264 right.
+  The report of the newest desktop swap (SCANOUT) is the Pi's only: `hosts/malum` has no `scanout_view()` and doesn't
+  need one.
