@@ -1878,6 +1878,14 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     const char *dump = getenv("PECTIN_POLARIS_DUMP");
     if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, false, false, &k, err, errlen)) {
         if (dump && strstr(p->_name, dump)) {
+            /* and its AIR, for pectin-aco: PECTIN_POLARIS_DUMP_AIR=directory */
+            const char *dir = getenv("PECTIN_POLARIS_DUMP_AIR");
+            if (dir) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/%s-%ux%ux%u-tg%u.air", dir, p->_name, l[0], l[1], l[2], tgLen ? tgLen[0] : 0);
+                FILE *f = fopen(path, "wb");
+                if (f) fwrite([p->_air bytes], 1, [p->_air length], f), fclose(f);
+            }
             fprintf(stderr, "[PectinPolaris] DUMP %s %ux%ux%u rsrc1 0x%08x rsrc2 0x%08x, %u dwords\n", p->_name, l[0], l[1],
                     l[2], k.h.rsrc1, k.h.rsrc2, k.h.code_dw);
             for (uint32_t i = 0; i < k.h.code_dw; i += 8) {
