@@ -88,29 +88,6 @@ fails at pipeline creation with an error.
 - **Model name from the PCI IDs.** The kernel sets `model` (from libdrm's
   `amdgpu.ids` for Polaris 11) and `VRAM,totalMB` on the GPU's PCI nub and the
   accelerator. System Information and the Metal device's `name` show it.
-- **Compositor kernels (in progress).** `mfws_polaris.c` turns the WindowServer
-  compositor's fragment shaders (`graphics/compositor/mfws_shaders.inc`, the
-  ones V3D runs) into compute kernels: an 8x8 pixel tile per 64-thread
-  workgroup, arranged as 2x2 quads so derivatives work, every thread walking
-  the draw's triangles in order and blending in the shader, then storing the
-  pixel once. The device makes them through a private method,
-  `-newPectinCompositorPipelineWithKey:format:error:`; `pectin-aco --mfws`
-  compiles a set of common draw kinds and reports their size, and
-  `polaris-metal-test --compositor` runs some offscreen against a CPU model.
-  With `MFWSP_FMT_V3D` the kernels read and write WindowServer's surfaces in
-  place: each access finds its page in the V3D's own page table (a flat table
-  at physical 0x06400000 on the Pi 5) and reaches Pi RAM over PCIe through the
-  AGP aperture. mfws can capture real draws (`/private/tmp/pectin_ws_capture`,
-  `graphics/compositor/mfws_capture.h`) for `polaris-metal-test --replay` and
-  `--replay-v3d`. In WindowServer, touching `/private/tmp/pectin_ws_rx` sends
-  draws whose textures are all GPU surfaces to the RX 580
-  (`graphics/metal/polaris_rx.inc`). The card keeps VRAM copies of the
-  surfaces it draws into (each draw uploads only the part of its area the copy
-  lacks; the changed rectangle goes back to Pi RAM only before the V3D, the
-  CPU or the display uses the surface, and a writer other than the card makes
-  the copy start over) and reads other textures in place; draws are queued
-  without waiting. Its log lines are
-  `rx:` and `rx vram:` in `/private/tmp/mfws.log`.
 
 ## Build and run
 

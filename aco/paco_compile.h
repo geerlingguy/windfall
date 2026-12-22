@@ -39,17 +39,6 @@ bool paco_compile_linked(const void *air, size_t air_size, const char *kernel,
                          size_t errlen);
 void paco_kernel_free(struct paco_kernel *k);
 
-/* The same back end for a compute shader built directly in NIR (the RX 580
- * compositor's kernels): buffers are load_ubo / load_ssbo / store_ssbo by
- * binding-table slot, as from AIR; buffer_mask lists the slots it reads.
- * Takes ownership of s. paco_nir_options: the NIR options to build it with
- * (NULL if Mesa has no Polaris description). */
-struct nir_shader;
-struct nir_shader_compiler_options;
-const struct nir_shader_compiler_options *paco_nir_options(void);
-bool paco_compile_nir(struct nir_shader *s, const unsigned local[3], uint32_t buffer_mask, bool print_nir,
-                      bool disasm, struct paco_kernel *out, char *err, size_t errlen);
-
 /* Mesa's description of the GPU (for paco_texture.c); false if it has none. */
 struct radeon_info;
 bool paco_gpu_info(struct radeon_info *info);

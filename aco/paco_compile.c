@@ -617,13 +617,6 @@ paco_init(char *err, size_t errlen)
    return true;
 }
 
-const struct nir_shader_compiler_options *
-paco_nir_options(void)
-{
-   char err[80];
-   return paco_init(err, sizeof err) ? &g_nir_options : NULL;
-}
-
 static bool compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const uint32_t *tg_len,
                         const struct mf_air_info *air, bool print_nir, bool disasm, struct paco_kernel *out,
                         char *err, size_t errlen);
@@ -658,23 +651,7 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel,
    return compile_nir(s, kernel, local, tg_len, &air, print_nir, disasm, out, err, errlen);
 }
 
-bool
-paco_compile_nir(nir_shader *s, const unsigned local[3], uint32_t buffer_mask, bool print_nir, bool disasm,
-                 struct paco_kernel *out, char *err, size_t errlen)
-{
-   memset(out, 0, sizeof(*out));
-   if (!paco_init(err, errlen)) {
-      ralloc_free(s);
-      return false;
-   }
-   struct mf_air_info air;
-   memset(&air, 0, sizeof(air));
-   air.buffer_mask = buffer_mask;
-   const char *name = s->info.name ? s->info.name : "nir";
-   return compile_nir(s, name, local, NULL, &air, print_nir, disasm, out, err, errlen);
-}
-
-/* The back end: a compute shader in NIR (from AIR, or built directly) to gfx803 code. Frees s. */
+/* The back end: a compute shader in NIR to gfx803 code. Frees s. */
 static bool
 compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const uint32_t *tg_len,
             const struct mf_air_info *airp, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
@@ -705,8 +682,6 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
 
    const unsigned wg = local[0] * local[1] * local[2];
    NIR_PASS(_, s, nir_lower_returns);
-   /* flrp, as the options ask (shaders built directly in NIR use it; AIR never does) */
-   NIR_PASS(_, s, nir_lower_flrp, 16 | 32 | 64, false);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
    optimize(s);
