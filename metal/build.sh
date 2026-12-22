@@ -89,7 +89,7 @@ if xcrun clang -fno-objc-msgsend-class-selector-stubs -x objective-c -c /dev/nul
     OBJC_FLAGS+=(-fno-objc-msgsend-class-selector-stubs)
 fi
 xcrun clang "${COMMON[@]}" -c "$PROJECT/compiler/mfcs_zstd_stubs.c" -o "$OUT/zstd_stubs.o"
-xcrun clang "${COMMON[@]}" -fno-objc-arc "${OBJC_FLAGS[@]}" -I"$OUT" "${DEFS[@]}" \
+xcrun clang "${COMMON[@]}" -fno-objc-arc "${OBJC_FLAGS[@]}" -I"$OUT" -I"$PROJECT/compiler" "${DEFS[@]}" \
     -c "$HERE/device.m" -o "$OUT/device.o"
 # One path per line, and Pectin checkouts have no spaces (bash 3.2: no mapfile).
 MESA_LIBS=($(cat "$ACOBUILD/mesa.libs"))

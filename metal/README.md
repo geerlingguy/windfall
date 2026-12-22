@@ -26,6 +26,11 @@ and samplers in kernels, `replaceRegion:` and `getBytes:`, and blits between
 buffers and textures. Placement heaps of private storage are one block of
 VRAM, so resources in them can share memory.
 
+Written, not yet run on a card (`polaris-metal-test`, "Linked visible
+functions"): the visible functions a pipeline descriptor links
+(`linkedFunctions`), inlined into the kernel. Function pointers and visible
+function tables aren't supported.
+
 Not yet: compressed and multisample textures, texture buffers, IOSurface
 textures, `generateMipmapsForTexture:`, reading a cube texture without a
 sampler or writing one, rendering, threadgroup buffer arguments

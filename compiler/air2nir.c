@@ -6236,6 +6236,10 @@ link_visible_functions(struct ctx *c, LLVMContextRef lctx, const struct mf_air_l
          char uname[160];
          snprintf(uname, sizeof(uname), "air2nir.linked.%u.%.120s", serial++, fname);
          LLVMSetValueName2(def, uname, strlen(uname));
+         /* the module's other functions stay private to it: functions of one library may share a module */
+         for (LLVMValueRef f = LLVMGetFirstFunction(lm); f; f = LLVMGetNextFunction(f))
+            if (f != def && LLVMCountBasicBlocks(f))
+               LLVMSetLinkage(f, LLVMInternalLinkage);
          if (LLVMLinkModules2(c->mod, lm)) {   /* consumes lm */
             fail(c, "linked function %.80s: modules do not link", fname);
             break;

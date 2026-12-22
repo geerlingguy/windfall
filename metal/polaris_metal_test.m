@@ -207,6 +207,86 @@ static NSString *const kComputeSource = @
     "    out[p.x] = t.read(p, 0);\n"
     "}\n";
 
+/* Visible functions a pipeline links (MTLLinkedFunctions), as MPSGraph's convolutions use them */
+static NSString *const kLinkedKernel = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "extern [[visible]] float outer(float x);\n"
+    "kernel void apply(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = outer(b[i]); }\n";
+static NSString *const kLinkedOuter = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "extern [[visible]] float inner(float x);\n"
+    "[[visible]] float outer(float x) { return inner(x) + 4.0f; }\n";
+static NSString *const kLinkedInner = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "[[visible]] float inner(float x) { return x * 2.0f; }\n"
+    "[[stitchable]] float twice(float x) { return x * 2.0f; }\n"
+    "[[stitchable]] float plus4(float x) { return x + 4.0f; }\n";
+
+/* outer(x) = plus4(twice(x)), made with a function stitching graph */
+static id<MTLFunction> stitched_outer(id<MTLDevice> dev, NSArray *functions, NSError **err) {
+    MTLFunctionStitchingInputNode *in = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:0];
+    MTLFunctionStitchingFunctionNode *twice =
+        [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"twice" arguments:@[ in ] controlDependencies:@[]];
+    MTLFunctionStitchingFunctionNode *plus4 =
+        [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"plus4" arguments:@[ twice ] controlDependencies:@[]];
+    MTLStitchedLibraryDescriptor *desc = [MTLStitchedLibraryDescriptor new];
+    desc.functions = functions;
+    desc.functionGraphs = @[ [[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"outer"
+                                                                              nodes:@[ twice ]
+                                                                         outputNode:plus4
+                                                                         attributes:@[]] ];
+    return [[dev newLibraryWithStitchedDescriptor:desc error:err] newFunctionWithName:@"outer"];
+}
+
+static void linked_function_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    printf("Linked visible functions:\n");
+    NSError *err = nil;
+    id<MTLLibrary> kl = [dev newLibraryWithSource:kLinkedKernel options:nil error:&err];
+    id<MTLLibrary> ol = kl ? [dev newLibraryWithSource:kLinkedOuter options:nil error:&err] : nil;
+    id<MTLLibrary> il = ol ? [dev newLibraryWithSource:kLinkedInner options:nil error:&err] : nil;
+    check(il != nil, [NSString stringWithFormat:@"compile%s%s", il ? "" : ": ", il ? "" : err.description.UTF8String]);
+    if (!il) return;
+    id<MTLFunction> outer = [ol newFunctionWithName:@"outer"], inner = [il newFunctionWithName:@"inner"];
+    for (int kind = 0; kind < 3; ++kind) {
+        static const char *const names[] = {"functions, one calling another", "privateFunctions", "a stitched function"};
+        err = nil;
+        MTLLinkedFunctions *linked = [MTLLinkedFunctions new];
+        if (kind == 0) linked.functions = @[ outer, inner ];
+        if (kind == 1) linked.privateFunctions = @[ inner, outer ];
+        if (kind == 2) {
+            id<MTLFunction> f = stitched_outer(
+                dev, @[ [il newFunctionWithName:@"twice"], [il newFunctionWithName:@"plus4"] ], &err);
+            if (!f) {
+                check(NO, [NSString stringWithFormat:@"stitch a function: %s", err ? err.description.UTF8String : "nil"]);
+                continue;
+            }
+            linked.functions = @[ f ];
+        }
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = [kl newFunctionWithName:@"apply"];
+        desc.linkedFunctions = linked;
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:desc options:0 reflection:NULL
+                                                                            error:&err];
+        const uint32_t n = 1000;
+        id<MTLBuffer> b = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+        float *v = b.contents;
+        for (uint32_t i = 0; i < n; ++i) v[i] = (float)i;
+        /* 32 threads: a variant compiled after the pipeline was made */
+        const BOOL ran = p && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:p];
+            [e setBuffer:b offset:0 atIndex:0];
+            [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        });
+        uint32_t wrong = 0;
+        for (uint32_t i = 0; i < n; ++i) wrong += v[i] != (float)i * 2.0f + 4.0f;
+        check(ran && !wrong, [NSString stringWithFormat:@"%s (%u of %u wrong)%s%s", names[kind], wrong, n, p ? "" : ": ",
+                                                        p ? "" : err.description.UTF8String]);
+    }
+}
+
 /* A crash prints its stack (image and offset; symbolize the bundle's frames
  * with atos -o build/polaris-metal/PectinPolaris.arm64 -l 0) rather than
  * dying silently over ssh. */
@@ -2396,6 +2476,7 @@ int main(int argc, char **argv) {
 
         @autoreleasepool {
             texture_checks(dev, q);
+            linked_function_checks(dev, q);
         }
 
         printf("Throughput (includes moving host copies over PCIe):\n");
