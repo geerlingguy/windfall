@@ -30,6 +30,13 @@ struct paco_kernel {
 bool paco_compile(const void *air, size_t air_size, const char *kernel, const unsigned local[3],
                   const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
                   size_t errlen);
+/* The same for a kernel that calls visible functions its pipeline links (MTLLinkedFunctions; air2nir.h): each
+ * one it calls is inlined. */
+struct mf_air_linked_function;
+bool paco_compile_linked(const void *air, size_t air_size, const char *kernel,
+                         const struct mf_air_linked_function *linked, unsigned linked_count, const unsigned local[3],
+                         const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
+                         size_t errlen);
 void paco_kernel_free(struct paco_kernel *k);
 
 /* The same back end for a compute shader built directly in NIR (the RX 580

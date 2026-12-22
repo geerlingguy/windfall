@@ -23,6 +23,7 @@
 
 #include "mfcs_copy_bytes_air.h"
 #include "mfcs_fill_buffer_air.h"
+#include "air2nir.h"
 #include "paco_compile.h"
 #if WINDFALL_COMPOSITOR /* the host's WindowServer compositor kernels (compositor/) */
 #include "mfws.h"
@@ -182,7 +183,7 @@ compile_mfws(bool print_nir, bool disasm)
 static void
 usage(void)
 {
-   fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--nir] "
+   fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--nir] "
                    "[--disasm] -o OUT.paco\n"
                    "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n"
                    "       pectin-aco --mfws [--nir] [--disasm]   (compile the RX 580 compositor kernels, report each)\n"
@@ -197,6 +198,8 @@ main(int argc, char **argv)
    unsigned local[3] = {64, 1, 1};
    bool print_nir = false, disasm = false, all = false, mfws = false, airp = false;
    uint32_t tg_len[PACO_MAX_TG_BUFFERS] = {0};
+   struct mf_air_linked_function linked[16];   /* as MTLLinkedFunctions */
+   unsigned linked_count = 0;
    for (int i = 1; i < argc; i++) {
       if (!strcmp(argv[i], "--air") && i + 1 < argc)
          air_path = argv[++i];
@@ -212,6 +215,17 @@ main(int argc, char **argv)
          if (sscanf(argv[++i], "%u=%u", &n, &len) != 2 || n >= PACO_MAX_TG_BUFFERS)
             usage();
          tg_len[n] = len;
+      } else if (!strcmp(argv[i], "--link") && i + 1 < argc) {
+         char *path = strchr(argv[++i], '=');
+         if (!path || linked_count == sizeof(linked) / sizeof(linked[0]))
+            usage();
+         *path++ = 0;
+         struct mf_air_linked_function *f = &linked[linked_count++];
+         f->name = argv[i];
+         if (!(f->bitcode = read_file(path, &f->size))) {
+            perror(path);
+            return 1;
+         }
       } else if (!strcmp(argv[i], "-o") && i + 1 < argc)
          out = argv[++i];
       else if (!strcmp(argv[i], "--nir"))
@@ -276,7 +290,8 @@ main(int argc, char **argv)
 
    char err[512] = "";
    struct paco_kernel k;
-   if (!paco_compile(bitcode, size, kernel, local, tg_len, print_nir, disasm, &k, err, sizeof(err))) {
+   if (!paco_compile_linked(bitcode, size, kernel, linked, linked_count, local, tg_len, print_nir, disasm, &k, err,
+                            sizeof(err))) {
       fprintf(stderr, "%s: %s\n", kernel, err);
       return 1;
    }

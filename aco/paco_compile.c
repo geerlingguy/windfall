@@ -614,7 +614,8 @@ static bool compile_nir(nir_shader *s, const char *kernel, const unsigned local[
                         char *err, size_t errlen);
 
 static bool
-paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
+paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel,
+                  const struct mf_air_linked_function *linked, unsigned linked_count, const unsigned local[3],
                   const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
                   size_t errlen)
 {
@@ -625,7 +626,8 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
    struct mf_air_info air;
    memset(&varyings, 0, sizeof(varyings));
    memset(&air, 0, sizeof(air));
-   nir_shader *s = mf_air_to_nir(NULL, air_bytes, air_size, kernel, NULL, &varyings, &air, err, errlen);
+   nir_shader *s = mf_air_to_nir_linked(NULL, air_bytes, air_size, kernel, NULL, linked, linked_count, &varyings, &air, err,
+                                        errlen);
    if (!s)
       return false;
    if (s->info.stage != MESA_SHADER_COMPUTE) {
@@ -903,16 +905,20 @@ paco_kernel_free(struct paco_kernel *k)
 /* Fully unrolled simdgroup_matrix loops keep every tile in registers; when that spills (scratch,
  * which the driver has no support for yet), compile the kernel again with the loops rolled. */
 bool
-paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
-             const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err, size_t errlen)
+paco_compile_linked(const void *air_bytes, size_t air_size, const char *kernel,
+                    const struct mf_air_linked_function *linked, unsigned linked_count, const unsigned local[3],
+                    const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
+                    size_t errlen)
 {
-   if (!paco_compile_once(air_bytes, air_size, kernel, local, tg_len, print_nir, disasm, out, err, errlen))
+   if (!paco_compile_once(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir, disasm, out,
+                          err, errlen))
       return false;
    if (!out->h.scratch_bytes_per_wave)
       return true;
    struct paco_kernel rolled;
    mf_air_matrix_unroll(false);
-   const bool ok = paco_compile_once(air_bytes, air_size, kernel, local, tg_len, print_nir, disasm, &rolled, err, errlen);
+   const bool ok = paco_compile_once(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir,
+                                     disasm, &rolled, err, errlen);
    mf_air_matrix_unroll(true);
    if (!ok || rolled.h.scratch_bytes_per_wave >= out->h.scratch_bytes_per_wave) {
       if (ok)
@@ -922,4 +928,12 @@ paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const u
    paco_kernel_free(out);
    *out = rolled;
    return true;
+}
+
+bool
+paco_compile(const void *air_bytes, size_t air_size, const char *kernel, const unsigned local[3],
+             const uint32_t *tg_len, bool print_nir, bool disasm, struct paco_kernel *out, char *err, size_t errlen)
+{
+   return paco_compile_linked(air_bytes, air_size, kernel, NULL, 0, local, tg_len, print_nir, disasm, out, err,
+                              errlen);
 }

@@ -55,6 +55,7 @@
 
 #include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (amdgpu/paco.h) */
 #include "paco.h"
+#include "air2nir.h"
 #include "paco_compile.h"
 #include "paco_texture.h"
 #include "windfall_abi.h"
@@ -2299,6 +2300,8 @@ static pthread_mutex_t gCompileLock = PTHREAD_MUTEX_INITIALIZER; /* paco_compile
     id _device;
     NSString *_label;
     NSData *_air;
+    struct mf_air_linked_function *_linked; /* the descriptor's linkedFunctions, copied */
+    uint32_t _linkedCount;
     char *_name;
     PolarisVariant _variants[kMaxVariants];
     uint32_t _variantCount;
@@ -2353,6 +2356,13 @@ static const PolarisVariant *install_variant(PectinPolarisComputePipeline *p, co
     return NULL;
 }
 
+static void dump_file(const char *path, const void *bytes, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(bytes, 1, n, f);
+    fclose(f);
+}
+
 /* The variant for a threadgroup size, compiled on first use. NULL with a
  * reason in err if it doesn't compile. */
 static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, const uint32_t local[3],
@@ -2385,16 +2395,20 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     const char *dump = getenv("PECTIN_POLARIS_DUMP");
     /* PECTIN_POLARIS_DUMP_IR=1 with it: also NIR and ACO's code, on stdout */
     const bool ir = dump && strstr(p->_name, dump) && getenv("PECTIN_POLARIS_DUMP_IR");
-    if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, ir, ir, &k, err, errlen)) {
+    /* and its AIR, for pectin-aco, also if it doesn't compile: PECTIN_POLARIS_DUMP_AIR=directory */
+    const char *dir = dump && strstr(p->_name, dump) ? getenv("PECTIN_POLARIS_DUMP_AIR") : NULL;
+    if (dir) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/%s-%ux%ux%u-tg%u.air", dir, p->_name, l[0], l[1], l[2], tgLen[0]);
+        dump_file(path, [p->_air bytes], [p->_air length]);
+        for (uint32_t i = 0; i < p->_linkedCount; ++i) {
+            snprintf(path, sizeof path, "%s/%s-linked%u-%s.air", dir, p->_name, i, p->_linked[i].name);
+            dump_file(path, p->_linked[i].bitcode, p->_linked[i].size);
+        }
+    }
+    if (paco_compile_linked([p->_air bytes], [p->_air length], p->_name, p->_linked, p->_linkedCount, l, tgLen, ir, ir,
+                            &k, err, errlen)) {
         if (dump && strstr(p->_name, dump)) {
-            /* and its AIR, for pectin-aco: PECTIN_POLARIS_DUMP_AIR=directory */
-            const char *dir = getenv("PECTIN_POLARIS_DUMP_AIR");
-            if (dir) {
-                char path[512];
-                snprintf(path, sizeof path, "%s/%s-%ux%ux%u-tg%u.air", dir, p->_name, l[0], l[1], l[2], tgLen ? tgLen[0] : 0);
-                FILE *f = fopen(path, "wb");
-                if (f) fwrite([p->_air bytes], 1, [p->_air length], f), fclose(f);
-            }
             fprintf(stderr, "[PectinPolaris] DUMP %s %ux%ux%u rsrc1 0x%08x rsrc2 0x%08x, %u dwords\n", p->_name, l[0], l[1],
                     l[2], k.h.rsrc1, k.h.rsrc2, k.h.code_dw);
             for (uint32_t i = 0; i < k.h.code_dw; i += 8) {
@@ -2414,6 +2428,11 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
 - (void)dealloc {
     gpu_wait_idle();
     for (uint32_t i = 0; i < _variantCount; ++i) heap_free(_variants[i].codeOffset, _variants[i].codeBytes);
+    for (uint32_t i = 0; i < _linkedCount; ++i) {
+        free((void *)_linked[i].name);
+        free((void *)_linked[i].bitcode);
+    }
+    free(_linked);
     free(_name);
     [_air release];
     [_label release];
@@ -2442,11 +2461,36 @@ static NSError *library_error(const char *msg) {
     return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:info];
 }
 
+/* Keeps the visible functions a pipeline links, for the variants compiled later. One without AIR stops the
+ * pipeline only if the kernel calls it. */
+static void copy_linked_functions(PectinPolarisComputePipeline *p, id linked) {
+    NSArray *lists[2] = {[linked functions], [linked privateFunctions]};
+    const NSUInteger n = [lists[0] count] + [lists[1] count];
+    if (!n || !(p->_linked = calloc(n, sizeof *p->_linked))) return;
+    for (int k = 0; k < 2; ++k)
+        for (NSUInteger i = 0; i < [lists[k] count]; ++i) {
+            id fn = [lists[k] objectAtIndex:i];
+            NSString *nm = [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
+            id bc = [fn respondsToSelector:@selector(bitcodeData)] ? [fn bitcodeData] : nil;
+            if (!nm) continue;
+            struct mf_air_linked_function *f = &p->_linked[p->_linkedCount++];
+            f->name = strdup([nm UTF8String]);
+            void *copy = [bc length] ? malloc([bc length]) : NULL;
+            if (copy) {
+                memcpy(copy, [bc bytes], [bc length]);
+                f->bitcode = copy;
+                f->size = [bc length];
+            } else {
+                polaris_log("linked function %s (%s) has no AIR", f->name, object_getClassName(fn));
+            }
+        }
+}
+
 /* A pipeline for an AIR kernel function, compiled for 64x1x1 to check it
  * (and to size maxTotalThreadsPerThreadgroup); other sizes compile when
- * dispatched. descMax: the descriptor's maxTotalThreadsPerThreadgroup, or 0. */
-static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, NSString *label, NSUInteger descMax,
-                                                          NSError **error) {
+ * dispatched. linked: the descriptor's linkedFunctions, or nil. descMax: its maxTotalThreadsPerThreadgroup, or 0. */
+static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, id linked, NSString *label,
+                                                          NSUInteger descMax, NSError **error) {
     char err[400] = "";
     NSString *nm = fn && [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
     id bc = fn && [fn respondsToSelector:@selector(bitcodeData)] ? [fn bitcodeData] : nil;
@@ -2461,10 +2505,13 @@ static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, NSSt
     p->_label = [label copy];
     p->_air = [[NSData alloc] initWithBytes:[bc bytes] length:[bc length]];
     p->_name = strdup([nm UTF8String]);
+    copy_linked_functions(p, linked);
     static const uint32_t kProbe[3] = {64, 1, 1};
     const PolarisVariant *v = pipeline_variant(p, kProbe, NULL, err, sizeof err);
     if (!v) {
         fprintf(stderr, "PectinPolaris: %s\n", err);
+        for (uint32_t i = 0; i < p->_linkedCount; ++i)
+            fprintf(stderr, "PectinPolaris:   links %s (%zu bytes of AIR)\n", p->_linked[i].name, p->_linked[i].size);
         if (error) *error = library_error(err);
         [p release];
         return nil;
@@ -3650,7 +3697,7 @@ static int polaris_for_this_process(void) {
     return sCompiler;
 }
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err {
-    return new_compute_pipeline(self, fn, nil, 0, err);
+    return new_compute_pipeline(self, fn, nil, nil, 0, err);
 }
 #if WINDFALL_COMPOSITOR
 /* Pectin private: the RX 580 compositor's kernel for an mfws pipeline key and destination format
@@ -3694,20 +3741,21 @@ static int polaris_for_this_process(void) {
                                     error:(NSError **)err {
     (void)opts;
     if (refl) *refl = nil;
-    return new_compute_pipeline(self, fn, nil, 0, err);
+    return new_compute_pipeline(self, fn, nil, nil, 0, err);
 }
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc options:(MTLPipelineOption)opts
                                  reflection:(id *)refl error:(NSError **)err {
     (void)opts;
     if (refl) *refl = nil;
-    return new_compute_pipeline(self, [desc computeFunction], [desc label], [desc maxTotalThreadsPerThreadgroup], err);
+    return new_compute_pipeline(self, [desc computeFunction], [desc linkedFunctions], [desc label],
+                                [desc maxTotalThreadsPerThreadgroup], err);
 }
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)err {
     return [self newComputePipelineStateWithDescriptor:desc options:0 reflection:NULL error:err];
 }
 - (void)newComputePipelineStateWithFunction:(id)fn completionHandler:(void (^)(id, NSError *))handler {
     NSError *err = nil;
-    id p = new_compute_pipeline(self, fn, nil, 0, &err);
+    id p = new_compute_pipeline(self, fn, nil, nil, 0, &err);
     call_block2((id)handler, p, err);
     [p release];
 }
@@ -3715,7 +3763,7 @@ static int polaris_for_this_process(void) {
                           completionHandler:(void (^)(id, id, NSError *))handler {
     (void)opts;
     NSError *err = nil;
-    id p = new_compute_pipeline(self, fn, nil, 0, &err);
+    id p = new_compute_pipeline(self, fn, nil, nil, 0, &err);
     call_block3((id)handler, p, nil, err);
     [p release];
 }

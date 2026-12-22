@@ -58,6 +58,8 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/build.sh
       - name: Texture layouts, descriptors and kernels
         run: LLVM_CONFIG=llvm-config-21 aco/test/test.sh
+      - name: Linked visible functions
+        run: LLVM_CONFIG=llvm-config-21 aco/test/linked.sh
       - name: Compile the built-in kernels
         run: |
           build/pectin-aco/pectin-aco --builtin fill_buffer -o build/fill.paco

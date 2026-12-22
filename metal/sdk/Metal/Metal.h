@@ -50,7 +50,8 @@ extern NSString *const MTLCommandBufferErrorDomain;
 extern NSString *const MTLLibraryErrorDomain;
 
 @protocol MTLCommandBuffer, MTLFunction, MTLTexture;
-@class MTLTextureDescriptor, MTLSamplerDescriptor, MTLHeapDescriptor;
+@class MTLTextureDescriptor, MTLSamplerDescriptor, MTLHeapDescriptor, MTLComputePipelineDescriptor,
+    MTLStitchedLibraryDescriptor;
 typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
 
 // The protocols, with the members pectin's test tool uses.
@@ -154,6 +155,10 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor;
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error;
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)error;
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                             options:(MTLPipelineOption)options
+                                                          reflection:(id *)reflection error:(NSError **)error;
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError **)error;
 @end
 id<MTLDevice> MTLCreateSystemDefaultDevice(void);
 NSArray *MTLCopyAllDevices(void);
@@ -195,8 +200,28 @@ NSArray *MTLCopyAllDevices(void);
 @property MTLCompareFunction compareFunction;
 @property (copy) NSString *label;
 @end
+@interface MTLLinkedFunctions : NSObject
+@property(nonatomic, copy) NSArray *functions;
+@property(nonatomic, copy) NSArray *privateFunctions;
+@end
 @interface MTLComputePipelineDescriptor : NSObject
-- (id)computeFunction;
+@property(nonatomic, retain) id computeFunction;
+@property(nonatomic, copy) MTLLinkedFunctions *linkedFunctions;
 - (NSString *)label;
 - (NSUInteger)maxTotalThreadsPerThreadgroup;
+@end
+@interface MTLFunctionStitchingInputNode : NSObject
+- (instancetype)initWithArgumentIndex:(NSUInteger)argument;
+@end
+@interface MTLFunctionStitchingFunctionNode : NSObject
+- (instancetype)initWithName:(NSString *)name arguments:(NSArray *)arguments
+         controlDependencies:(NSArray *)controlDependencies;
+@end
+@interface MTLFunctionStitchingGraph : NSObject
+- (instancetype)initWithFunctionName:(NSString *)functionName nodes:(NSArray *)nodes
+                          outputNode:(MTLFunctionStitchingFunctionNode *)outputNode attributes:(NSArray *)attributes;
+@end
+@interface MTLStitchedLibraryDescriptor : NSObject
+@property(nonatomic, copy) NSArray *functionGraphs;
+@property(nonatomic, copy) NSArray *functions;
 @end
