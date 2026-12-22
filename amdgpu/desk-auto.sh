@@ -75,8 +75,8 @@ while :; do
         { sudo "$name" desktop --fps 60 --scanout || sudo "$name" desktop --fps 60 --capture-main; } &
     fi
     mirror=$!
-    # A cable moved, added or pulled ends the --scanout mirror by itself; asking every monitor for its
-    # EDID (pick) during a drag made it stutter. Screen capture does not watch the pins, so ask here.
+    # A cable moved, added or pulled ends the --scanout mirror by itself, with no EDID reads (pick)
+    # while it runs. Screen capture does not watch the pins, so ask here.
     while [ $scanout_only = 0 ] && kill -0 "$mirror" 2>/dev/null; do
         sleep 5
         now=$(pick)
