@@ -825,6 +825,15 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
          NIR_PASS(_, s, nir_opt_cse);
       }
    } while (late);
+   /* constant parts of threadgroup addresses go into the DS instructions' offset field: without this every access of an
+    * unrolled loop kept an address register of its own */
+   const nir_opt_offsets_options offsets = {
+      .shared_max = UINT16_MAX,
+      .shared_atomic_max = UINT16_MAX,
+      .allow_offset_wrap_cb = ac_nir_allow_offset_wrap_cb,
+      .cb_data = &g_info.gfx_level,
+   };
+   NIR_PASS(_, s, nir_opt_offsets, &offsets);
    NIR_PASS(_, s, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &g_info.gfx_level);
    NIR_PASS(_, s, nir_lower_load_const_to_scalar);
    NIR_PASS(_, s, nir_opt_copy_prop);

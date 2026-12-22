@@ -1,8 +1,8 @@
-# llama.cpp on the RX 460
+# llama.cpp on Polaris cards
 
 llama.cpp's Metal backend opens the system default GPU (V3D on Pectin) and
 enables its SIMD-group kernels only for Apple7 or Metal 3 family devices.
-`ggml-metal-device.patch` (against llama.cpp master, December 2026) adds three
+`ggml-metal-device.patch` (against llama.cpp master, December 2026) adds four
 environment variables:
 
 - `GGML_METAL_DEVICE_NAME=<text>`: use the first Metal device whose name
@@ -14,9 +14,15 @@ environment variables:
   spreads each matrix over a 32-lane SIMD-group as Apple GPUs do and multiplies
   through subgroup shuffles. Without it, prompts run through matrix-vector
   kernels one row at a time.
+- `GGML_METAL_MUL_MM_GCN=1`: with the one above, multiply Q4_K, Q6_K and Q8_0
+  weights with `mul_mm_gcn.metal`, written for GCN's 64-lane waves instead of
+  8x8 `simdgroup_matrix` operations. Other types, and rows whose length isn't a
+  multiple of 256, keep the stock kernels. `mm_bench.m` times the kernel alone
+  and checks its products.
 
 ```
 cd ~/llama.cpp && git apply ~/ggml-metal-device.patch && \
+cp ~/mul_mm_gcn.metal ggml/src/ggml-metal/kernels/ && \
 cmake --build build -j4 --target llama-bench llama-simple
 sudo ./pectin-amdgpu gfx-init --fw polaris-fw
 GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_RESIDENCY=1 \

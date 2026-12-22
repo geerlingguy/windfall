@@ -470,6 +470,22 @@ const_scalar(struct ctx *c, LLVMValueRef v, unsigned bits, bool is_float)
    return NULL;
 }
 
+/* A vector of n values. NIR has vectors of 1-5, 8 and 16 components only, and nir_vec of another size is undefined (on
+ * macOS it made alignbyte_amd, opcode 0): pad those with undefs. LLVM makes them, e.g. the <6 x i16> it takes a
+ * ushort of a uint3 [[threadgroup_position_in_grid]] from. */
+static nir_def *
+vec_any(nir_builder *b, nir_def **comps, unsigned n)
+{
+   assert(n <= NIR_MAX_VEC_COMPONENTS);
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < n; i++)
+      c[i] = comps[i];
+   while (!nir_num_components_valid(n))
+      c[n++] = nir_undef(b, 1, comps[0]->bit_size);
+   return nir_vec(b, c, n);
+}
+
+
 static nir_def *getd(struct ctx *c, LLVMValueRef v);
 static bool starts(const char *s, const char *p);
 static bool global_is_fixed_table(LLVMValueRef g);
@@ -613,10 +629,13 @@ get(struct ctx *c, LLVMValueRef v)
    nir_cursor saved = b->cursor;
    b->cursor = nir_before_impl(b->impl);
    nir_def *d = NULL;
+   unsigned vn = n; /* as vec_any pads */
+   while (!nir_num_components_valid(vn))
+      vn++;
    if (LLVMIsAUndefValue(v) || LLVMIsAPoisonValue(v)) {
-      d = nir_undef(b, n, bits);
+      d = nir_undef(b, vn, bits);
    } else if (LLVMIsAConstantAggregateZero(v)) {
-      d = bits == 1 ? nir_imm_zero(b, n, 1) : nir_imm_zero(b, n, bits);
+      d = nir_imm_zero(b, vn, bits);
    } else if (LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMVectorTypeKind) {
       nir_def *comps[16];
       for (unsigned i = 0; i < n; i++) {
@@ -627,7 +646,7 @@ get(struct ctx *c, LLVMValueRef v)
             return NULL;
          }
       }
-      d = nir_vec(b, comps, n);
+      d = vec_any(b, comps, n);
    } else {
       d = const_scalar(c, v, bits, f);
    }
@@ -1341,7 +1360,7 @@ priv_load(struct ctx *c, const struct aval *p, unsigned n, unsigned bits)
          comps[i] = nir_u2uN(b, nir_ushr(b, w, sh), bits);
       }
    }
-   return n == 1 ? comps[0] : nir_vec(b, comps, n);
+   return n == 1 ? comps[0] : vec_any(b, comps, n);
 }
 
 static void
@@ -4325,7 +4344,8 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
       nir_def *acc = C ? nir_f2f32(b, C) : nir_imm_zero(b, 2, 32);
       for (unsigned k = 0; k < 8; k++) {
          nir_def *a = nir_channel(b, arow[k / 2], k % 2);
-         acc = nir_ffma(b, nir_vec2(b, a, a), cb->v[k], acc);
+         /* not nir_ffma: Polaris runs v_fma_f32 at a quarter of v_mac_f32's rate */
+         acc = nir_fadd(b, nir_fmul(b, nir_vec2(b, a, a), cb->v[k]), acc);
       }
       set_def(c, inst, sgmat_to(b, acc, rbits));
       return;
@@ -5124,7 +5144,17 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
             fail(c, "bitcast between %u x %u-bit and %u x %u-bit values", x->num_components, x->bit_size, dn, dbits);
             break;
          }
-         x = nir_bitcast_vector(b, x, dbits);
+         if (nir_num_components_valid(dn)) {
+            x = nir_bitcast_vector(b, x, dbits);
+         } else if (dn > NIR_MAX_VEC_COMPONENTS) {
+            fail(c, "bitcast to %u components", dn);
+            break;
+         } else {
+            nir_def *part[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned i = 0; i < dn; i++)
+               part[i] = nir_extract_bits(b, &x, 1, i * dbits, 1, dbits);
+            x = vec_any(b, part, dn);
+         }
       }
       set_def(c, inst, x);
       break;
@@ -5340,7 +5370,7 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
          else
             comps[i] = (unsigned)m - xl < y->num_components ? nir_channel(b, y, m - xl) : nir_undef(b, 1, y->bit_size);
       }
-      set_def(c, inst, n == 1 ? comps[0] : nir_vec(b, comps, n));
+      set_def(c, inst, n == 1 ? comps[0] : vec_any(b, comps, n));
       break;
    }
    case LLVMExtractValue: {
@@ -5482,7 +5512,7 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
             q[i] = nir_pack_64_2x32_split(b, nir_channel(b, w, 0), nir_channel(b, w, 1));
          }
          if (!c->failed)
-            set_def(c, inst, n == 1 ? q[0] : nir_vec(b, q, n));
+            set_def(c, inst, n == 1 ? q[0] : vec_any(b, q, n));
          break;
       }
       set_def(c, inst, load_ptr(c, p, n, bits, LLVMGetAlignment(inst)));
