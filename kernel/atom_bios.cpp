@@ -920,12 +920,12 @@ void default_clocks(const Context *ctx, uint32_t *sclk, uint32_t *mclk) noexcept
 }
 
 int asic_init(Context *ctx) noexcept {
-    uint32_t ps[16];
+    uint32_t ps[18]; // asic_init_ps_allocation_v2_1, Navi's, is the longest
     mem_zero(ps, sizeof ps);
     default_clocks(ctx, &ps[0], &ps[1]);
     if (!ps[0] || !ps[1]) return 1;
     if (!CU16(ctx->cmd_table + 4 + 2 * kCmdInit)) return 1;
-    return execute_table(ctx, kCmdInit, ps, 16);
+    return execute_table(ctx, kCmdInit, ps, 18);
 }
 
 bool command_revision(const Context *ctx, int index, uint8_t *frev, uint8_t *crev) noexcept {

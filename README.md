@@ -4,6 +4,10 @@ A Metal driver for old AMD Polaris GPUs (GCN 4, gfx8: RX 400 and RX 500 series) 
 hardware Apple never shipped them with. It is one tree for every host: Pectin on the Raspberry Pi 5 and
 Malum on the Ampere Altra today, and any other macOS environment that can publish a PCI device.
 
+<p align="center">
+  <img src="docs/images/amd-gpu-raspberry-pi.jpg" alt="A Raspberry Pi 5 next to a Sapphire AMD Radeon graphics card" width="600">
+</p>
+
 **Supported:**
 
 - Polaris (GCN 4th gen, "Arctic Islands"): RX 400 and RX 500 series
@@ -41,6 +45,9 @@ usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 | RX 560 | Polaris 21 | 1002:67ef, 67ff | `polaris11_*` | Should work, untested | Untested |
 | RX 540, RX 550 | Polaris 12 | 1002:6980-699f | `polaris12_*` | Untested (new, from amdgpu's tables) | Untested |
 | Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
+
+The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) is being brought up: `pectin-amdgpu` posts it and runs a
+first compute shader on it, so far only under Linux on the Altra. Nothing else here supports it yet.
 
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));
@@ -243,6 +250,7 @@ package/build.sh           # the Pi 5 package on a Mac: everything here and the 
 metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh without Apple's SDK)
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
+ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
 ```
 
 A host without the slot builds `kernel/windfall_accel.cpp` and `kernel/atom_bios.cpp` with `kernel/`, `include/` and its
