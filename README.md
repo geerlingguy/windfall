@@ -8,31 +8,21 @@ Malum on the Ampere Altra today, and any other macOS environment that can publis
 
 - Polaris (GCN 4th gen, "Arctic Islands"): RX 400 and RX 500 series
 
-**Not yet supported:**
-
-- Vega (GCN 5th gen)
-- Navi 1x (RDNA)
-- Navi 2x (RDNA 2)
-- Navi 3x (RDNA 3)
-- Navi 4x (RDNA 4)
-- GCN 1st to 3rd gen (Southern, Sea and Volcanic Islands): HD 7000, R7/R9 200 and 300, Fury
-
 ## Benchmark results
 
-The two machines had different cards, so this doesn't compare the hosts. "Build" is the Windfall commit or pull
-request the number was measured on. Higher is better.
+The two machines had different cards, so this doesn't compare the hosts. Higher is better.
 
-| Benchmark | Pi 5, RX 460 (4 GB) | Build | Ampere Altra, RX 580 (8 GB) | Build |
-|---|---:|---|---:|---|
-| Geekbench 7 Metal GPU | Not run yet | | [4682](https://browser.geekbench.com/v7/gpu/533753) | `19ae058` |
-| Llama 3.2 3B prompt processing (tokens/s) | 192.8 | `ed6dccc` | 424.7 | `19ae058` |
-| Llama 3.2 3B token generation (tokens/s) | 30.0 | `ed6dccc` | 62.4 | `19ae058` |
-| Desktop frames while a window moves (fps, 60 at most) | 59 | [#18](https://github.com/geerlingguy/windfall/pull/18) | 57-58 | `a318e68` |
+| Benchmark | Pi 5, RX 460 (4 GB) | Ampere Altra, RX 580 (8 GB) |
+|---|---:|---:|
+| Geekbench 7 Metal GPU | Not run yet | [4682](https://browser.geekbench.com/v7/gpu/533753) |
+| Llama 3.2 3B prompt processing (tokens/s) | 192.8 | 424.7 |
+| Llama 3.2 3B token generation (tokens/s) | 30.0 | 62.4 |
+| Desktop frames while a window moves (capped at 60 fps) | 59 | 57-58 |
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp).
-- **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script, and the display
-  runs at 60 Hz. The Pi's own HDMI port shows about 28 of those frames a second.
+- **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
+  HDMI port shows about 28 of those frames a second.
 - **More results:** the Altra's runs, settings and logs are in macos-on-ampere's
   [BENCHMARKS.md](https://github.com/geerlingguy/macos-on-ampere/blob/master/docs/BENCHMARKS.md).
 
