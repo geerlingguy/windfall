@@ -22,6 +22,9 @@ typedef unsigned long CFTypeID;
 typedef long CFIndex;
 typedef uint32_t CFStringEncoding;
 typedef unsigned char Boolean;
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
 typedef struct { NSUInteger location, length; } NSRange;
 #define kCFStringEncodingUTF8 0x08000100u
 #define CFSTR(s) ((CFStringRef)__builtin___CFStringMakeConstantString("" s ""))

@@ -271,6 +271,7 @@ md_find(LLVMValueRef *ops, unsigned n, const char *key)
 static _Thread_local bool t_int64;
 static bool g_keep_int64; /* see mf_air_keep_int64 */
 static bool g_keep_subgroup_ops; /* see mf_air_keep_subgroup_ops */
+static bool g_image_loads; /* see mf_air_image_loads */
 static bool g_no_matrix_unroll; /* see mf_air_matrix_unroll */
 
 static bool
@@ -957,6 +958,10 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
             }
          }
       } else if (!strcmp(kind, "air.texture")) {
+         if (loc >= 32) {
+            fail(c, "texture slot %u: only slots 0 to 31 are supported", (unsigned)loc);
+            return;
+         }
          new_val(c, arg, AV_TEXTURE)->res = loc;
          c->info->texture_mask |= 1u << loc;
       } else if (!strcmp(kind, "air.sampler")) {
@@ -2285,7 +2290,7 @@ sample_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
                          LLVMConstRealGetDouble(bias_or_lod, &(LLVMBool){0}) == 0.0);
    const bool is_explicit_lod = is_lod_v && LLVMIsAConstantInt(is_lod_v) &&
                                 LLVMConstIntGetZExtValue(is_lod_v) != 0;
-   if (tex->res < 16)
+   if (tex->res < 32)
       c->info->texture_dim[tex->res] = (uint8_t)dim;
    if (coord->bit_size == 16)
       coord = nir_f2f32(b, coord);
@@ -2388,7 +2393,7 @@ gather_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
    }
    const bool zero_off = !offset || LLVMIsAConstantAggregateZero(offset) ||
                          (LLVMIsAConstantInt(offset) && LLVMConstIntGetZExtValue(offset) == 0);
-   if (tex->res < 16)
+   if (tex->res < 32)
       c->info->texture_dim[tex->res] = (uint8_t)dim;
    if (coord->bit_size == 16)
       coord = nir_f2f32(b, coord);
@@ -2458,7 +2463,7 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
       type_shape(ret_v, &rn, &rbits, &rf);
       if (tex->res == ~0u)
          return nir_imm_zero(b, rn, rbits);
-      if (tex->res < 16)
+      if (tex->res < 32)
          c->info->texture_dim[tex->res] = (uint8_t)dim;
       if (coord->bit_size != 32)
          coord = nir_u2u32(b, coord);
@@ -2503,7 +2508,7 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    type_shape(ret_v, &rn, &rbits, &rf);
    if (tex->res == ~0u)
       return nir_imm_zero(b, rn, rbits);
-   if (tex->res < 16)
+   if (tex->res < 32)
       c->info->texture_dim[tex->res] = (uint8_t)dim;
    if (coord->bit_size != 32)
       coord = nir_u2u32(b, coord);
@@ -2561,7 +2566,7 @@ write_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    if (tex->res == ~0u)
       return;
    nir_builder *b = &c->b;
-   if (tex->res < 16)
+   if (tex->res < 32)
       c->info->texture_dim[tex->res] = (uint8_t)dim;
    if (coord->bit_size != 32)
       coord = nir_u2u32(b, coord);
@@ -2607,7 +2612,7 @@ query_tex_size(struct ctx *c, LLVMValueRef call, int dim, unsigned comp)
    nir_builder *b = &c->b;
    if (tex->res == ~0u)
       return nir_imm_int(b, 0);
-   if (tex->res < 16)
+   if (tex->res < 32)
       c->info->texture_dim[tex->res] = (uint8_t)dim;
    /* txs result components: 1D->1, 1D_array->2, 2D/cube->2, 2D_array/3D/cube_array->3 */
    unsigned txs_base = (di.glsl_dim == GLSL_SAMPLER_DIM_CUBE) ? 2 : di.base_dims;
@@ -4425,7 +4430,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
             fail(c, "get_num_samples on non-argument texture");
             return;
          }
-         if (tex->res < 16)
+         if (tex->res < 32)
             c->info->texture_dim[tex->res] = (uint8_t)dim;
          /* every multisample texture of this device has 4 samples - V3D's one multisample mode
           * (supportsTextureSampleCount: 1 and 4 only); the null texture 0 */
@@ -4446,7 +4451,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
             set_def(c, inst, nir_imm_int(b, 0));
             return;
          }
-         if (tex->res < 16)
+         if (tex->res < 32)
             c->info->texture_dim[tex->res] = (uint8_t)dim;
          nir_tex_instr *t = nir_tex_instr_create(b->shader, 0);
          t->sampler_dim = di.glsl_dim;
@@ -6276,6 +6281,12 @@ mf_air_keep_int64(bool keep)
    g_keep_int64 = keep;
 }
 
+void
+mf_air_image_loads(bool on)
+{
+   g_image_loads = on;
+}
+
 struct nir_shader *
 mf_air_to_nir(struct mf_device *dev, const void *bitcode, size_t size, const char *name,
               const struct mf_air_constants *constants, struct mf_air_varyings *varyings,
@@ -6433,6 +6444,50 @@ group_allocas(struct ctx *c, LLVMValueRef fn)
          g->off = (r->total + 15) & ~(uint64_t)15;
          r->total = g->off + g->size;
       }
+}
+
+/* Reads of a texture that the kernel also writes (access::read_write), as image loads: NIR takes a txf for a pure
+ * function of its coordinates and merges two of them across a write. */
+static bool
+note_written_texture(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   (void)b;
+   if (in->intrinsic == nir_intrinsic_image_store)
+      *(uint32_t *)data |= nir_src_is_const(in->src[0]) ? 1u << (nir_src_as_uint(in->src[0]) & 31) : ~0u;
+   return false;
+}
+
+static bool
+load_written_texture(nir_builder *b, nir_instr *instr, void *data)
+{
+   const uint32_t written = *(uint32_t *)data;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *t = nir_instr_as_tex(instr);
+   if (t->op != nir_texop_txf || t->texture_index >= 32 || !(written >> t->texture_index & 1))
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *coord = nir_get_tex_src(t, nir_tex_src_coord), *lod = nir_get_tex_src(t, nir_tex_src_lod);
+   nir_def *offset = nir_get_tex_src(t, nir_tex_src_offset);
+   if (offset) {
+      /* an offset has no array layer */
+      nir_def *o = nir_pad_vector_imm_int(b, offset, 0, coord->num_components);
+      coord = nir_iadd(b, coord, o);
+   }
+   nir_def *r = nir_image_load(b, t->def.num_components, 32, nir_imm_int(b, (int)t->texture_index), nir_pad_vec4(b, coord),
+                               nir_imm_int(b, 0), lod ? lod : nir_imm_int(b, 0), .image_dim = t->sampler_dim,
+                               .image_array = t->is_array, .access = ACCESS_COHERENT, .dest_type = t->dest_type);
+   nir_def_replace(&t->def, r);
+   return true;
+}
+
+static void
+load_written_textures(nir_shader *s)
+{
+   uint32_t written = 0;
+   nir_shader_intrinsics_pass(s, note_written_texture, nir_metadata_all, &written);
+   if (written)
+      NIR_PASS(_, s, nir_shader_instructions_pass, load_written_texture, nir_metadata_control_flow, &written);
 }
 
 static void
@@ -6623,6 +6678,8 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
       group_allocas(&c, fn);
    if (!c.failed)
       emit_cfg(&c, fn, &outs);
+   if (!c.failed && g_image_loads)
+      load_written_textures(c.b.shader); /* before anything below merges reads */
    if (!c.failed && c.info->imageblock_pixel_bytes && c.ib_base_const) {
       uint32_t base = (c.b.shader->info.shared_size + 15u) & ~15u;
       c.info->imageblock_shared_base = base;

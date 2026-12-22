@@ -19,6 +19,7 @@
 #include <objc/runtime.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <math.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -201,13 +202,232 @@ static NSString *const kComputeSource = @
     "    o[320 + lane * 2] = mc.thread_elements()[0];\n"
     "    o[321 + lane * 2] = mc.thread_elements()[1];\n"
     "}\n"
-    "kernel void uses_texture(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
-    "    t.write(float4(1), p);\n"
+    "kernel void uses_multisample(texture2d_ms<float> t [[texture(0)]], device float4 *out [[buffer(0)]],\n"
+    "                             uint2 p [[thread_position_in_grid]]) {\n"
+    "    out[p.x] = t.read(p, 0);\n"
     "}\n";
 
 /* A crash prints its stack (image and offset; symbolize the bundle's frames
  * with atos -o build/polaris-metal/PectinPolaris.arm64 -l 0) rather than
  * dying silently over ssh. */
+/* Textures: every path in and out of them, and kernels that read, write and sample them. */
+static NSString *const kTextureSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void tex_copy(texture2d<float> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]],\n"
+    "                     uint2 p [[thread_position_in_grid]]) { out.write(in.read(p), p); }\n"
+    "kernel void tex_half(texture2d<half, access::write> out [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    out.write(half4(p.x, p.y, 0.5h, -1.0h), p);\n"
+    "}\n"
+    "kernel void tex_sample(texture2d<float> in [[texture(0)]], sampler s [[sampler(0)]], device float4 *out [[buffer(0)]],\n"
+    "                       constant float2 *at [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+    "    out[i] = in.sample(s, at[i]);\n"
+    "}\n"
+    "kernel void tex_layers(texture2d_array<uint, access::write> out [[texture(0)]], uint3 p [[thread_position_in_grid]]) {\n"
+    "    out.write(uint4(p.x + 100 * p.y + 10000 * (p.z + 1)), p.xy, p.z);\n"
+    "}\n"
+    "kernel void tex_twice(texture2d<uint, access::read_write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    t.write(t.read(p) + 1, p);\n"
+    "    t.fence();\n"
+    "    t.write(t.read(p) + 1, p);\n"
+    "}\n"
+    "kernel void tex_size(texture2d<float> t [[texture(0)]], device uint *out [[buffer(0)]]) {\n"
+    "    out[0] = t.get_width(); out[1] = t.get_height(); out[2] = t.get_num_mip_levels(); out[3] = t.get_width(1);\n"
+    "}\n";
+static MTLTextureDescriptor *tex_desc(MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger levels) {
+    MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
+    d.textureType = MTLTextureType2D;
+    d.pixelFormat = format;
+    d.width = w;
+    d.height = h;
+    d.mipmapLevelCount = levels;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.storageMode = MTLStorageModeManaged;
+    return d;
+}
+static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    printf("Textures:\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kTextureSource options:nil error:&err];
+    check(lib != nil, [NSString stringWithFormat:@"compile the texture kernels%s", lib ? "" : err.description.UTF8String]);
+    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pso = [NSMutableDictionary dictionary];
+    for (NSString *name in @[ @"tex_copy", @"tex_half", @"tex_sample", @"tex_layers", @"tex_twice", @"tex_size" ]) {
+        id<MTLFunction> fn = [lib newFunctionWithName:name];
+        NSError *perr = nil;
+        id<MTLComputePipelineState> p = fn ? [dev newComputePipelineStateWithFunction:fn error:&perr] : nil;
+        check(p != nil, [NSString stringWithFormat:@"pipeline %@%s", name, p ? "" : perr.localizedDescription.UTF8String]);
+        if (!p) return;
+        pso[name] = p;
+    }
+    enum { W = 101, H = 37 };
+    static uint8_t in[H][W][4], out[H][W][4];
+    for (uint32_t i = 0; i < sizeof in; ++i) ((uint8_t *)in)[i] = pattern(i);
+    id<MTLTexture> a = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatRGBA8Unorm, W, H, 1)];
+    id<MTLTexture> b = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatRGBA8Unorm, W, H, 1)];
+    check(a && b, @"two 101x37 RGBA8 textures");
+    if (!a || !b) return;
+    const MTLRegion all = MTLRegionMake2D(0, 0, W, H);
+    [a replaceRegion:all mipmapLevel:0 withBytes:in bytesPerRow:W * 4];
+    [a getBytes:out bytesPerRow:W * 4 fromRegion:all mipmapLevel:0];
+    check(!memcmp(in, out, sizeof in), @"replaceRegion: then getBytes:");
+
+    BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:pso[@"tex_copy"]];
+        [e setTexture:a atIndex:0];
+        [e setTexture:b atIndex:1];
+        [e dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    });
+    memset(out, 0, sizeof out);
+    [b getBytes:out bytesPerRow:W * 4 fromRegion:all mipmapLevel:0];
+    check(ran && !memcmp(in, out, sizeof in), @"a kernel copies a texture (read, write)");
+
+    /* a region in the middle leaves the texels around it alone */
+    static uint32_t patch[5][7];
+    memset(patch, 0xab, sizeof patch);
+    [b replaceRegion:MTLRegionMake2D(20, 10, 7, 5) mipmapLevel:0 withBytes:patch bytesPerRow:7 * 4];
+    [b getBytes:out bytesPerRow:W * 4 fromRegion:all mipmapLevel:0];
+    NSUInteger wrong = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            for (int c = 0; c < 4; ++c)
+                wrong += out[y][x][c] != (x >= 20 && x < 27 && y >= 10 && y < 15 ? 0xab : in[y][x][c]);
+    check(!wrong, [NSString stringWithFormat:@"replaceRegion: of a part (%lu wrong)", (unsigned long)wrong]);
+
+    /* buffer -> texture -> texture -> buffer, with row pitches of the app's */
+    const NSUInteger pitch = W * 4 + 12;
+    id<MTLBuffer> up = [dev newBufferWithLength:pitch * H + 5 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> down = [dev newBufferWithLength:pitch * H + 3 options:MTLResourceStorageModeShared];
+    for (int y = 0; y < H; ++y) memcpy((uint8_t *)up.contents + 5 + y * pitch, in[H - 1 - y], W * 4);
+    memset(down.contents, 0x11, down.length);
+    ran = run(q, ^(id<MTLBlitCommandEncoder> e) {
+        const MTLOrigin zero = MTLOriginMake(0, 0, 0);
+        const MTLSize size = MTLSizeMake(W, H, 1);
+        [e copyFromBuffer:up sourceOffset:5 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * H sourceSize:size toTexture:a
+            destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+        [e copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:size toTexture:b destinationSlice:0
+            destinationLevel:0 destinationOrigin:zero];
+        [e copyFromTexture:b sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:size toBuffer:down destinationOffset:3
+            destinationBytesPerRow:pitch destinationBytesPerImage:pitch * H];
+    });
+    wrong = 0;
+    for (int y = 0; y < H; ++y) {
+        const uint8_t *row = (const uint8_t *)down.contents + 3 + y * pitch;
+        wrong += memcmp(row, in[H - 1 - y], W * 4) != 0;
+        for (int i = W * 4; i < (int)pitch && y < H - 1; ++i) wrong += row[i] != 0x11;
+    }
+    check(ran && !wrong, [NSString stringWithFormat:@"blit buffer to texture to texture to buffer (%lu wrong)", (unsigned long)wrong]);
+
+    id<MTLTexture> half = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatRGBA16Float, W, H, 1)];
+    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:pso[@"tex_half"]];
+        [e setTexture:half atIndex:0];
+        [e dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
+    });
+    static __fp16 hv[H][W][4];
+    [half getBytes:hv bytesPerRow:W * 8 fromRegion:all mipmapLevel:0];
+    wrong = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            wrong += hv[y][x][0] != x || hv[y][x][1] != y || hv[y][x][2] != 0.5f || hv[y][x][3] != -1.0f;
+    check(ran && !wrong, [NSString stringWithFormat:@"a kernel writes half4 texels (%lu wrong)", (unsigned long)wrong]);
+
+    /* filtering: exact at texel centers, the mean halfway between them, the edge outside */
+    float grid[4][4][4];
+    for (int i = 0; i < 64; ++i) ((float *)grid)[i] = i;
+    id<MTLTexture> f = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatRGBA32Float, 4, 4, 1)];
+    [f replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:grid bytesPerRow:64];
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    id<MTLSamplerState> linear = [dev newSamplerStateWithDescriptor:sd];
+    static const float at[8] = {0.375f, 0.625f, 0.5f, 0.5f, -1.0f, 0.125f, 0.25f, 0.875f};
+    const float want[4] = {(2 * 4 + 1) * 4, (1.5f * 4 + 1.5f) * 4, 0, (3 * 4 + 0.5f) * 4};
+    id<MTLBuffer> got = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:pso[@"tex_sample"]];
+        [e setTexture:f atIndex:0];
+        [e setSamplerState:linear atIndex:0];
+        [e setBuffer:got offset:0 atIndex:0];
+        [e setBytes:at length:sizeof at atIndex:1];
+        [e dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    });
+    wrong = 0;
+    for (int i = 0; i < 4; ++i)
+        for (int c = 0; c < 4; ++c) wrong += fabsf(((const float *)got.contents)[4 * i + c] - (want[i] + c)) > 0.01f;
+    check(ran && linear && !wrong, [NSString stringWithFormat:@"linear sampling of RGBA32Float (%lu wrong)", (unsigned long)wrong]);
+
+    /* level 1 of a mipmapped array, through a view: the GPU derives the level's address, the blit has it computed */
+    MTLTextureDescriptor *ad = tex_desc(MTLPixelFormatR32Uint, 100, 60, 4);
+    ad.textureType = MTLTextureType2DArray;
+    ad.arrayLength = 3;
+    id<MTLTexture> array = [dev newTextureWithDescriptor:ad];
+    id<MTLTexture> view = [array newTextureViewWithPixelFormat:MTLPixelFormatR32Uint textureType:MTLTextureType2DArray
+                                                        levels:NSMakeRange(1, 1) slices:NSMakeRange(1, 2)];
+    id<MTLBuffer> layers = [dev newBufferWithLength:50 * 30 * 4 * 2 options:MTLResourceStorageModeShared];
+    check(view.width == 50 && view.height == 30, @"a view of level 1 of a mipmapped array");
+    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:pso[@"tex_layers"]];
+        [e setTexture:view atIndex:0];
+        [e dispatchThreads:MTLSizeMake(50, 30, 2) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    }) && run(q, ^(id<MTLBlitCommandEncoder> e) {
+        for (NSUInteger s = 0; s < 2; ++s)
+            [e copyFromTexture:array sourceSlice:1 + s sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(50, 30, 1) toBuffer:layers destinationOffset:s * 6000
+              destinationBytesPerRow:200 destinationBytesPerImage:6000];
+    });
+    wrong = 0;
+    for (uint32_t i = 0; i < 3000; ++i)
+        wrong += ((const uint32_t *)layers.contents)[i] != i % 50 + 100 * (i / 50 % 30) + 10000 * (i / 1500 + 1);
+    check(ran && !wrong, [NSString stringWithFormat:@"a kernel writes level 1, layers 1-2 (%lu wrong)", (unsigned long)wrong]);
+
+    /* a texture on a shared buffer, read and written by one kernel */
+    const NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatR32Uint];
+    id<MTLBuffer> lb = [dev newBufferWithLength:align * 17 options:MTLResourceStorageModeShared];
+    for (NSUInteger i = 0; i < align * 17 / 4; ++i) ((uint32_t *)lb.contents)[i] = (uint32_t)i;
+    id<MTLTexture> lt = [lb newTextureWithDescriptor:tex_desc(MTLPixelFormatR32Uint, 40, 16, 1) offset:align bytesPerRow:align];
+    ran = lt && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:pso[@"tex_twice"]];
+        [e setTexture:lt atIndex:0];
+        [e dispatchThreads:MTLSizeMake(40, 16, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    });
+    wrong = 0;
+    for (NSUInteger i = 0; i < align * 17 / 4; ++i)
+        wrong += ((const uint32_t *)lb.contents)[i] != i + (i >= align / 4 && i % (align / 4) < 40 ? 2 : 0);
+    check(ran && !wrong, [NSString stringWithFormat:@"read_write of a texture on a shared buffer (%lu wrong)", (unsigned long)wrong]);
+
+    id<MTLTexture> mips = [dev newTextureWithDescriptor:tex_desc(MTLPixelFormatRGBA8Unorm, 100, 60, 5)];
+    id<MTLBuffer> sizes = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:pso[@"tex_size"]];
+        [e setTexture:mips atIndex:0];
+        [e setBuffer:sizes offset:0 atIndex:0];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    });
+    const uint32_t *sz = sizes.contents;
+    check(ran && sz[0] == 100 && sz[1] == 60 && sz[2] == 5 && sz[3] == 50,
+          [NSString stringWithFormat:@"get_width, get_height, get_num_mip_levels (%u %u %u %u)", sz[0], sz[1], sz[2], sz[3]]);
+
+    /* a private placement heap: a texture and a buffer at one offset share memory */
+    MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+    hd.type = MTLHeapTypePlacement;
+    hd.storageMode = MTLStorageModePrivate;
+    hd.size = 4u << 20;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+    const MTLSizeAndAlign need = [dev heapTextureSizeAndAlignWithDescriptor:tex_desc(MTLPixelFormatR32Uint, 64, 8, 1)];
+    id<MTLTexture> ht = [heap newTextureWithDescriptor:tex_desc(MTLPixelFormatR32Uint, 64, 8, 1) offset:need.align];
+    id<MTLBuffer> hb = [heap newBufferWithLength:need.size options:MTLResourceStorageModePrivate offset:need.align];
+    check(heap && ht && hb, @"a texture and a buffer at one offset of a placement heap");
+    if (ht && hb) {
+        ran = run(q, ^(id<MTLBlitCommandEncoder> e) { [e fillBuffer:hb range:NSMakeRange(0, need.size) value:0x42]; });
+        uint32_t texels[8][64];
+        memset(texels, 0, sizeof texels);
+        [ht getBytes:texels bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 8) mipmapLevel:0];
+        wrong = 0;
+        for (int i = 0; i < 512; ++i) wrong += ((const uint32_t *)texels)[i] != 0x42424242;
+        check(ran && !wrong, [NSString stringWithFormat:@"they share memory (%lu wrong)", (unsigned long)wrong]);
+    }
+}
+
 static void on_crash(int sig, siginfo_t *info, void *ctx) {
     (void)ctx;
     char line[160];
@@ -2047,11 +2267,15 @@ int main(int argc, char **argv) {
                     check(NO, @"allocate three 48 MiB shared buffers");
                 }
             }
-            id<MTLFunction> tex = [lib newFunctionWithName:@"uses_texture"];
+            id<MTLFunction> tex = [lib newFunctionWithName:@"uses_multisample"];
             NSError *perr = nil;
             id<MTLComputePipelineState> bad = tex ? [dev newComputePipelineStateWithFunction:tex error:&perr] : nil;
-            check(tex && !bad && perr, [NSString stringWithFormat:@"a kernel with a texture is refused with an error (%s)",
+            check(tex && !bad && perr, [NSString stringWithFormat:@"a kernel with a multisample texture is refused with an error (%s)",
                                                                   perr ? perr.localizedDescription.UTF8String : "none"]);
+        }
+
+        @autoreleasepool {
+            texture_checks(dev, q);
         }
 
         printf("Throughput (includes moving host copies over PCIe):\n");

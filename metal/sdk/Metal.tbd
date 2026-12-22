@@ -6,5 +6,5 @@ install-name: "/System/Library/Frameworks/Metal.framework/Versions/A/Metal"
 exports:
   - targets: [ arm64-macos ]
     symbols: [ _MTLCommandBufferErrorDomain, _MTLLibraryErrorDomain, _MTLCopyAllDevices, _MTLCreateSystemDefaultDevice ]
-    objc-classes: [ _MTLDevice ]
+    objc-classes: [ _MTLDevice, MTLTextureDescriptor, MTLSamplerDescriptor, MTLHeapDescriptor ]
 ...

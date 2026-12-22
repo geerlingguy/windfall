@@ -1496,8 +1496,12 @@ bool load_paco(const char *path, Kernel &k) {
         ok = fread(k.code.data(), 4, k.code.size(), f) == k.code.size();
     }
     fclose(f);
-    if (!ok) fprintf(stderr, "%s: not a pectin-aco kernel (version %u)\n", path, PACO_VERSION);
-    else if (k.h.user_sgprs != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
+    if (ok && k.h.texture_mask) {
+        fprintf(stderr, "%s: uses textures, which only the Metal plug-in can bind\n", path);
+        ok = false;
+    } else if (!ok) {
+        fprintf(stderr, "%s: not a pectin-aco kernel (version %u)\n", path, PACO_VERSION);
+    } else if (k.h.user_sgprs != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
         fprintf(stderr, "%s: needs scratch, more threadgroup memory or another ABI than run-kernel provides\n", path);
         ok = false;
     }

@@ -142,6 +142,7 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
     -c "$PROJECT/compiler/air2nir_passes.cpp" -o "$OBJ/air2nir_passes.o"
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_compile.c" -o "$OBJ/paco_compile.o"
+"$CC" "${CFLAGS[@]}" -c "$HERE/paco_texture.c" -o "$OBJ/paco_texture.o"
 EXTRA=()
 if [ -n "$COMPOSITOR" ]; then
     # the host compositor's kernels: mfws's fragment shaders as compute kernels (compositor/mfws_polaris.c), and
@@ -156,10 +157,10 @@ fi
 # Metal plug-in (metal/build.sh), with the Mesa archives it needs
 # listed in mesa.libs.
 rm -f "$ROOT/libpaco.a"
-"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" ${EXTRA[@]+"${EXTRA[@]}"} "$OBJ/air2nir.o" \
+"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" ${EXTRA[@]+"${EXTRA[@]}"} "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o"
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$ROOT/mesa.libs"
-"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/paco_compile.o" ${EXTRA[@]+"${EXTRA[@]}"} \
+"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" ${EXTRA[@]+"${EXTRA[@]}"} \
     "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o" "${LIBS[@]/#/$BUILD/}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm

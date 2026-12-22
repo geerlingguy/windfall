@@ -110,7 +110,7 @@ struct mf_air_info {
    uint32_t phis;                  /* LLVM phis lowered through temporaries */
    uint64_t function_constants[MF_AIR_MAX_FUNCTION_CONSTANTS / 64]; /* indices the module declares */
    uint32_t fb_fetch_mask;         /* [[color(n)]] inputs: render targets read via the TLB */
-   uint8_t texture_dim[16];        /* per texture slot: MF_AIR_TEX_* */
+   uint8_t texture_dim[32];        /* per texture slot: MF_AIR_TEX_* */
    uint32_t imageblock_pixel_bytes;/* compute explicit imageblock bytes per pixel (0 = none) */
    uint32_t imageblock_shared_base;/* shared-memory byte offset where the imageblock starts */
    uint32_t imageblock_min_w;      /* max constant imageblock slice width seen in AIR (0 = wg) */
@@ -134,6 +134,9 @@ void mf_air_keep_subgroup_ops(bool keep);
 /* fully unroll loops around simdgroup_matrix calls (default on; off to retry a spilling kernel) */
 void mf_air_matrix_unroll(bool on);
 void mf_air_keep_int64(bool keep);
+/* Turns reads of a texture that the kernel also writes into nir_image_load (its first source: the texture index), so
+ * that a read after a write sees it. For back ends with image loads. */
+void mf_air_image_loads(bool on);
 
 /* Translate function 'name' of one AIR bitcode module. Returns NULL and a
  * message in 'err' when the function uses something the prototype does not

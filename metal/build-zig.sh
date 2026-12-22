@@ -64,8 +64,9 @@ mkdir -p "$OBJ"
     -c "$PECTIN/compiler/air2nir_passes.cpp" -o "$OBJ/air2nir_passes.o"
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
 "$CC" "${CFLAGS[@]}" -c "$PECTIN/aco/paco_compile.c" -o "$OBJ/paco_compile.o"
+"$CC" "${CFLAGS[@]}" -c "$PECTIN/aco/paco_texture.c" -o "$OBJ/paco_texture.o"
 rm -f "$OUT/libpaco.a"
-"$W/bin/mac-ar" rcs "$OUT/libpaco.a" "$OBJ"/{paco_compile,air2nir,air2nir_passes,amdgpu_devices}.o
+"$W/bin/mac-ar" rcs "$OUT/libpaco.a" "$OBJ"/{paco_compile,paco_texture,air2nir,air2nir_passes,amdgpu_devices}.o
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$OUT/mesa.libs"
 echo "built $OUT/libpaco.a"
 

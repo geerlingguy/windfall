@@ -56,6 +56,7 @@
 #include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (amdgpu/paco.h) */
 #include "paco.h"
 #include "paco_compile.h"
+#include "paco_texture.h"
 #include "windfall_abi.h"
 #if WINDFALL_COMPOSITOR /* the host's WindowServer compositor kernels (compositor/) */
 #include "mfws_polaris.h"
@@ -813,18 +814,29 @@ typedef struct {
  * it (a concurrent compute encoder with no memory barrier in between): no
  * wait for the previous dispatch and no cache invalidate. */
 static int gDispatchConcurrent;
+/* images: the kernel's texture and sampler descriptors, by slot (NULL if it has none) */
+typedef struct {
+    uint32_t texture[PACO_TEXTURE_SLOTS][PACO_TEXTURE_BYTES / 4];
+    uint32_t sampler[PACO_SAMPLER_SLOTS][PACO_SAMPLER_BYTES / 4];
+} PolarisImages;
 static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
-                           const uint32_t groups[3], const uint32_t partial[3]) {
+                               const PolarisImages *images, const uint32_t groups[3], const uint32_t partial[3]) {
     /* only the slots the kernel declares (up to the highest): every byte goes through the BAR */
-    const uint32_t slots = h->buffer_mask ? 32u - (uint32_t)__builtin_clz(h->buffer_mask) : PACO_TABLE_SLOTS;
-    uint32_t entries[PACO_TABLE_SLOTS * 4];
+    const uint32_t slots = paco_buffer_slots(h);
+    uint32_t entries[PACO_TABLE_MAX_BYTES / 4];
     for (uint32_t s = 0; s < slots; ++s) {
         entries[4 * s] = (uint32_t)table[s].addr;
         entries[4 * s + 1] = (uint32_t)(table[s].addr >> 32);
         entries[4 * s + 2] = table[s].size;
         entries[4 * s + 3] = 0;
     }
-    const uint64_t tableMc = arena_put(entries, slots * 16u);
+    for (uint32_t s = 0; images && s < PACO_TEXTURE_SLOTS; ++s)
+        if (h->texture_mask & (1u << s))
+            memcpy((uint8_t *)entries + paco_texture_offset(h, s), images->texture[s], PACO_TEXTURE_BYTES);
+    for (uint32_t s = 0; images && s < PACO_SAMPLER_SLOTS; ++s)
+        if (h->sampler_mask & (1u << s))
+            memcpy((uint8_t *)entries + paco_sampler_offset(h, s), images->sampler[s], PACO_SAMPLER_BYTES);
+    const uint64_t tableMc = arena_put(entries, images ? paco_table_bytes(h) : slots * PACO_TABLE_ENTRY_BYTES);
     vram_barrier();
     const int first = !gBatch.dispatches;
     if (first) ts_batch_start();
@@ -880,30 +892,36 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     return tableMc;
 }
 
-/* Adds a GPU copy of length bytes from VRAM offset src to dst (any
- * alignment); dstEnd and srcEnd bound the buffers they are in. */
 static const char *gCopyTag; /* profile name of the copies being issued (staging), else by size */
-/* The same between any GPU (MC) addresses: VRAM or host memory through the GART. */
-static int batch_copy_mc(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
+/* Adds a GPU copy of rows of length bytes between any GPU (MC) addresses of any alignment: VRAM, or host
+ * memory through the GART. dstEnd and srcEnd bound the buffers they are in; rows x pitch stays below 4 GiB. */
+static int batch_copy_rows(uint64_t dst, uint64_t dstEnd, uint32_t dstPitch, uint64_t src, uint64_t srcEnd,
+                           uint32_t srcPitch, uint64_t length, uint32_t rows) {
     static const uint32_t kFull[3] = {0, 0, 0};
     if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
     PolarisBinding table[PACO_TABLE_SLOTS];
     memset(table, 0, sizeof table);
     const uint64_t dw = dst & ~3ull, sw = src & ~3ull;
-    const uint32_t threadsPerRow = (uint32_t)(((dst & 3) + length + 3) / 4), local = gPol.copy.h.local[0];
-    const uint32_t params[8] = {(uint32_t)(dst & 3), (uint32_t)(src & 3), (uint32_t)length, 1, 0, 0, threadsPerRow, 0};
+    /* rows start at different bytes of a word when the pitch isn't whole words */
+    const uint32_t lead = rows > 1 && (dstPitch & 3) ? 3 : (uint32_t)(dst & 3);
+    const uint32_t threadsPerRow = (uint32_t)((lead + length + 3) / 4), local = gPol.copy.h.local[0];
+    const uint32_t params[8] = {(uint32_t)(dst & 3), (uint32_t)(src & 3), (uint32_t)length, rows,
+                                dstPitch, srcPitch, threadsPerRow, 0};
     table[0] = (PolarisBinding){dw, (uint32_t)(dstEnd - dw)};
     table[1] = (PolarisBinding){sw, (uint32_t)(srcEnd - sw)};
     table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
-    const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, 1, 1};
+    const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, rows, 1};
     if (!gCopyTag) {
-        gTsNext = length < (64u << 10) ? "(blit copy <64K)" : length < (1u << 20) ? "(blit copy <1M)"
+        gTsNext = rows > 1 ? "(blit copy rows)" : length < (64u << 10) ? "(blit copy <64K)" : length < (1u << 20) ? "(blit copy <1M)"
                   : length < (16u << 20) ? "(blit copy <16M)" : "(blit copy >=16M)";
     } else {
         gTsNext = gCopyTag;
     }
-    batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, groups, kFull);
+    batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, NULL, groups, kFull);
     return 1;
+}
+static int batch_copy_mc(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
+    return batch_copy_rows(dst, dstEnd, 0, src, srcEnd, 0, length, 1);
 }
 static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
     return batch_copy_mc(vram_mc(dst), vram_mc(dstEnd), vram_mc(src), vram_mc(srcEnd), length);
@@ -1400,10 +1418,13 @@ static int polaris_open(io_service_t service) {
     uint64_t _preparedGen, _writtenGen; /* commits that uploaded it / that the GPU wrote it in */
     uint64_t _readGen, _writeOnlyGen; /* a commit that reads it / that only writes it (no upload) */
     uint64_t _writtenStart, _writtenEnd;
-    id _heapOwner;       /* newBufferWithLength:options: of a heap (retained): its usedSize counts this buffer */
+    id _heapOwner;       /* the heap it was made from (retained): its usedSize counts this buffer */
+    BOOL _placed;        /* a part of that heap's own VRAM block, at _heapOffset */
+    BOOL _aliasable;     /* makeAliasable: no longer counted */
+    uint64_t _heapOffset;
 }
 @end
-static void heap_owner_release(id heap, uint64_t bytes);
+static void heap_owner_uncount(id heap, uint64_t bytes);
 
 /* Read-only client memory above the aperture (a mmap'd model), for
  * PECTIN_POLARIS_VERIFY. Holds gpuLock or is set up before any commit. */
@@ -1414,6 +1435,8 @@ static void verify_forget(PectinPolarisBuffer *b) {
         if (gVerifyBufs[i] == b) gVerifyBufs[i] = nil;
 }
 
+static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *desc, NSUInteger offset, NSUInteger bytesPerRow);
+
 @implementation PectinPolarisBuffer
 - (void)dealloc {
     if (_readOnlyHost && _high) { /* only those are in gVerifyBufs */
@@ -1421,15 +1444,18 @@ static void verify_forget(PectinPolarisBuffer *b) {
         verify_forget(self);
         os_unfair_lock_unlock(&gPol.gpuLock);
     }
-    gpu_wait_idle(); /* the GPU may still use the block */
-    heap_free(_offset, _allocLength);
+    if (!_placed) { /* else the heap's block goes with the heap */
+        gpu_wait_idle(); /* the GPU may still use the block */
+        heap_free(_offset, _allocLength);
+    }
     if (_deallocator) {
         ((void (*)(id, void *, NSUInteger))block_invoke(_deallocator))(_deallocator, _host, (NSUInteger)_length);
         [_deallocator release];
     } else if (!_clientHost) {
         free(_host);
     }
-    if (_heapOwner) heap_owner_release(_heapOwner, _allocLength);
+    if (_heapOwner && !_aliasable) heap_owner_uncount(_heapOwner, _allocLength);
+    [_heapOwner release];
     [_label release];
     [_device release];
     [super dealloc];
@@ -1456,9 +1482,16 @@ static void verify_forget(PectinPolarisBuffer *b) {
 - (id)heap { return _heapOwner; }
 - (id)iosurface { return nil; }
 - (NSUInteger)iosurfacePlane { return 0; }
-- (NSUInteger)heapOffset { return 0; }
-- (BOOL)isAliasable { return NO; }
-- (void)makeAliasable { }
+- (NSUInteger)heapOffset { return (NSUInteger)_heapOffset; }
+- (BOOL)isAliasable { return _aliasable; }
+- (void)makeAliasable {
+    if (!_heapOwner || _aliasable) return;
+    _aliasable = YES;
+    heap_owner_uncount(_heapOwner, _allocLength);
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
+    return new_texture_on_buffer(self, desc, offset, bytesPerRow);
+}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (void)didModifyRange:(NSRange)range { (void)range; _synced = NO; }
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
@@ -1599,9 +1632,312 @@ static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger 
     return b;
 }
 
-/* MTLHeap (MPSGraph allocates through heaps): a budget, not a block of VRAM. Each buffer is its own allocation,
- * as from the device, and counts against the heap's size; placement heaps take any offset. Textures: none (the
- * device has none). */
+/* ------------------------------------------------------------------------- */
+/* Textures and samplers                                                     */
+/* ------------------------------------------------------------------------- */
+/* A texture is rows of texels in a buffer (aco/paco_texture.c): one of its own in GPU-only VRAM, or the app's
+ * (newTextureWithDescriptor:offset:bytesPerRow: of a buffer). Kernels reach it through a hardware descriptor made
+ * here. Textures of their own have no host copy, whatever their storage mode: the CPU only gets at their texels
+ * through replaceRegion: and getBytes:, which copy them. */
+@interface PectinPolarisTexture : NSObject {
+@public
+    id _device;
+    NSString *_label;
+    PectinPolarisBuffer *_buf;      /* retained */
+    uint64_t _base;                 /* offset of the texture in _buf */
+    struct paco_texture_layout _layout;
+    struct paco_texture_view _view;
+    uint32_t _desc[PACO_TEXTURE_BYTES / 4];
+    NSUInteger _options, _usage, _bytesPerRow; /* _bytesPerRow: of a texture on a buffer, else 0 */
+    PectinPolarisTexture *_parent;  /* a view's (retained) */
+    NSUInteger _parentLevel, _parentSlice;
+}
+@end
+
+static uint32_t mip_size(uint32_t size, uint32_t level) { return size >> level ? size >> level : 1; }
+static int is_cube(uint32_t type) { return type == PACO_TEX_CUBE || type == PACO_TEX_CUBE_ARRAY; }
+
+/* The layout a descriptor asks for; NO with the reason in err if there is none. */
+static BOOL texture_layout(MTLTextureDescriptor *desc, NSUInteger bytesPerRow, struct paco_texture_layout *l, char *err,
+                           size_t errlen) {
+    const NSUInteger n[6] = {[desc width], [desc height], [desc depth], [desc arrayLength], [desc mipmapLevelCount], bytesPerRow};
+    for (int i = 0; i < 6; ++i)
+        if (n[i] > (i == 5 ? UINT32_MAX : 65536)) {
+            snprintf(err, errlen, "texture size out of range");
+            return NO;
+        }
+    if ([desc sampleCount] > 1) {
+        snprintf(err, errlen, "multisample textures are not supported");
+        return NO;
+    }
+    memset(l, 0, sizeof *l);
+    l->format = (uint32_t)[desc pixelFormat];
+    l->type = (uint32_t)[desc textureType];
+    l->width = (uint32_t)n[0];
+    l->height = (uint32_t)n[1];
+    l->depth = (uint32_t)n[2];
+    l->layers = (uint32_t)n[3] * (is_cube(l->type) ? 6 : 1);
+    l->levels = (uint32_t)n[4];
+    return paco_texture_layout(l, (uint32_t)bytesPerRow, err, errlen);
+}
+
+/* A texture at base in buf (retained), or nil. */
+static PectinPolarisTexture *new_texture_at(id device, MTLTextureDescriptor *desc, const struct paco_texture_layout *l,
+                                            PectinPolarisBuffer *buf, uint64_t base) {
+    PectinPolarisTexture *t = [[PectinPolarisTexture alloc] init];
+    t->_device = [device retain];
+    t->_buf = [buf retain];
+    t->_base = base;
+    t->_layout = *l;
+    t->_options = (NSUInteger)[desc resourceOptions];
+    t->_usage = (NSUInteger)[desc usage];
+    const MTLTextureSwizzleChannels z = [desc swizzle];
+    t->_view = (struct paco_texture_view){.format = l->format, .type = l->type, .levels = l->levels, .layers = l->layers,
+                                          .swizzle = {z.red, z.green, z.blue, z.alpha}};
+    if (!paco_texture_descriptor(l, &t->_view, vram_mc(buf->_offset + base), t->_desc)) {
+        fprintf(stderr, "PectinPolaris: no descriptor for a texture of format %u, type %u\n", l->format, l->type);
+        [t release];
+        return nil;
+    }
+    return t;
+}
+static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *desc, NSUInteger offset, NSUInteger bytesPerRow) {
+    struct paco_texture_layout l;
+    char err[200] = "";
+    if (!desc || !bytesPerRow || !texture_layout(desc, bytesPerRow, &l, err, sizeof err)) {
+        fprintf(stderr, "PectinPolaris: texture on a buffer: %s\n", err[0] ? err : "no descriptor or bytesPerRow");
+        return nil;
+    }
+    if (offset % PACO_TEX_BASE_ALIGN || offset > b->_length || l.size > b->_length - offset) {
+        fprintf(stderr, "PectinPolaris: texture on a buffer: %llu bytes at %lu of %llu don't fit or aren't %d-byte aligned\n",
+                (unsigned long long)l.size, (unsigned long)offset, (unsigned long long)b->_length, PACO_TEX_BASE_ALIGN);
+        return nil;
+    }
+    PectinPolarisTexture *t = new_texture_at(b->_device, desc, &l, b, offset);
+    if (!t) return nil;
+    t->_options = b->_options;
+    t->_bytesPerRow = bytesPerRow;
+    return t;
+}
+
+/* Byte offset in the texture's buffer of texel (x, y) of a slice; slice counts array layers, cube faces, or the planes
+ * of a 3D texture, from the view's first. */
+static uint64_t texture_at(const PectinPolarisTexture *t, NSUInteger slice, NSUInteger level, uint64_t x, uint64_t y) {
+    const uint32_t l = t->_view.first_level + (uint32_t)level;
+    return t->_base + t->_layout.level[l].offset + (t->_view.first_layer + slice) * t->_layout.level[l].slice_bytes +
+           y * t->_layout.level[l].pitch + x * t->_layout.bpp;
+}
+static uint32_t texture_pitch(const PectinPolarisTexture *t, NSUInteger level) {
+    return t->_layout.level[t->_view.first_level + level].pitch;
+}
+static MTLSize texture_size(const PectinPolarisTexture *t, NSUInteger level) {
+    const uint32_t l = t->_view.first_level + (uint32_t)level;
+    return MTLSizeMake(mip_size(t->_layout.width, l), mip_size(t->_layout.height, l), mip_size(t->_layout.depth, l));
+}
+/* Whether a region is inside a level; says so on stderr if not. */
+static BOOL texture_has(const PectinPolarisTexture *t, NSUInteger slice, NSUInteger level, MTLOrigin o, MTLSize s) {
+    if (t && level < t->_view.levels && slice < t->_view.layers) {
+        const MTLSize n = texture_size(t, level);
+        if (o.x <= n.width && s.width <= n.width - o.x && o.y <= n.height && s.height <= n.height - o.y &&
+            o.z <= n.depth && s.depth <= n.depth - o.z)
+            return YES;
+    }
+    fprintf(stderr, "PectinPolaris: texture region %lu,%lu,%lu %lux%lux%lu of slice %lu, level %lu is outside the texture\n",
+            (unsigned long)o.x, (unsigned long)o.y, (unsigned long)o.z, (unsigned long)s.width, (unsigned long)s.height,
+            (unsigned long)s.depth, (unsigned long)slice, (unsigned long)level);
+    return NO;
+}
+
+/* The CPU's copies to and from a buffer without a host copy, which the GPU isn't using. Hold gpuLock; offset
+ * 8-byte aligned. */
+static int private_write(PectinPolarisBuffer *b, uint64_t offset, const void *src, uint64_t n) {
+    if (b->_high || (gHost.cpu && n >= gHost.minBytes)) return stage_upload(b->_offset + offset, src, n);
+    vram_write_any(b->_offset + offset, src, n);
+    vram_barrier();
+    return 1;
+}
+static int private_read(PectinPolarisBuffer *b, uint64_t offset, void *dst, uint64_t n) {
+    if (b->_high || (gHost.cpu && n >= gHost.minBytes)) return stage_download(dst, b->_offset + offset, n);
+    vram_read_parallel(dst, b->_offset + offset, n);
+    return 1;
+}
+
+/* replaceRegion: and getBytes: */
+static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger level, NSUInteger slice, void *bytes,
+                             NSUInteger bytesPerRow, NSUInteger bytesPerImage, BOOL write) {
+    if (!bytes || !r.size.width || !r.size.height || !r.size.depth || !texture_has(t, slice, level, r.origin, r.size)) return NO;
+    const uint64_t rowBytes = (uint64_t)r.size.width * t->_layout.bpp, skip = (uint64_t)r.origin.x * t->_layout.bpp;
+    const uint32_t pitch = texture_pitch(t, level);
+    PectinPolarisBuffer *b = t->_buf;
+    if (write && b->_readOnlyHost) return NO;
+    /* whole rows go at once; the texels around a narrower region are read first and written back */
+    const BOOL whole = r.size.width == texture_size(t, level).width;
+    const NSUInteger maxRows = pitch < kStageBytes ? kStageBytes / pitch : 1;
+    uint8_t *tmp = b->_host ? NULL : malloc((r.size.height < maxRows ? r.size.height : maxRows) * (uint64_t)pitch);
+    if (!b->_host && !tmp) return NO;
+    BOOL ok = YES;
+    os_unfair_lock_lock(&gPol.gpuLock);
+    host_ensure();
+    gpu_wait_idle();
+    for (NSUInteger z = 0; z < r.size.depth && ok; ++z) {
+        for (NSUInteger y = 0; y < r.size.height && ok; y += maxRows) {
+            const NSUInteger rows = r.size.height - y < maxRows ? r.size.height - y : maxRows;
+            const uint64_t at = texture_at(t, slice + r.origin.z + z, level, 0, r.origin.y + y);
+            uint8_t *texels = b->_host ? b->_host + at : tmp;
+            if (tmp && (!write || !whole)) ok = private_read(b, at, tmp, rows * (uint64_t)pitch);
+            for (NSUInteger i = 0; i < rows && ok; ++i) {
+                uint8_t *app = (uint8_t *)bytes + z * bytesPerImage + (y + i) * bytesPerRow, *row = texels + i * (uint64_t)pitch + skip;
+                if (write) memcpy(row, app, rowBytes);
+                else memcpy(app, row, rowBytes);
+            }
+            if (tmp && write && ok) ok = private_write(b, at, tmp, rows * (uint64_t)pitch);
+        }
+    }
+    os_unfair_lock_unlock(&gPol.gpuLock);
+    free(tmp);
+    if (!ok) fprintf(stderr, "PectinPolaris: copying a texture region %s the CPU failed\n", write ? "from" : "to");
+    return ok;
+}
+
+@implementation PectinPolarisTexture
+- (void)dealloc {
+    [_buf release];
+    [_parent release];
+    [_label release];
+    [_device release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    const char *n = protocol_getName(p);
+    if (!strcmp(n, "MTLTexture") || !strcmp(n, "MTLResource") || !strcmp(n, "MTLAllocation")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label {
+    [_label release];
+    _label = [label copy];
+}
+- (NSUInteger)resourceOptions { return _options; }
+- (MTLStorageMode)storageMode { return (MTLStorageMode)((_options >> MTLResourceStorageModeShift) & 0xf); }
+- (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_options & 0xf); }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_buf->_allocLength; }
+- (id)heap { return _buf->_heapOwner; }
+- (NSUInteger)heapOffset { return (NSUInteger)_buf->_heapOffset; }
+- (BOOL)isAliasable { return _buf->_aliasable; }
+- (void)makeAliasable { [_buf makeAliasable]; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
+- (id)rootResource { return _parent ? (id)_parent : _bytesPerRow ? (id)_buf : nil; }
+- (id)parentTexture { return _parent; }
+- (NSUInteger)parentRelativeLevel { return _parentLevel; }
+- (NSUInteger)parentRelativeSlice { return _parentSlice; }
+- (id)buffer { return _bytesPerRow ? _buf : nil; }
+- (NSUInteger)bufferOffset { return _bytesPerRow ? (NSUInteger)_base : 0; }
+- (NSUInteger)bufferBytesPerRow { return _bytesPerRow; }
+- (id)iosurface { return nil; }
+- (NSUInteger)iosurfacePlane { return 0; }
+- (NSUInteger)textureType { return _view.type; }
+- (NSUInteger)pixelFormat { return _view.format; }
+- (NSUInteger)width { return texture_size(self, 0).width; }
+- (NSUInteger)height { return texture_size(self, 0).height; }
+- (NSUInteger)depth { return texture_size(self, 0).depth; }
+- (NSUInteger)mipmapLevelCount { return _view.levels; }
+- (NSUInteger)sampleCount { return 1; }
+- (NSUInteger)arrayLength { return is_cube(_view.type) ? _view.layers / 6 : _view.layers; }
+- (MTLTextureUsage)usage { return (MTLTextureUsage)_usage; }
+- (BOOL)isShareable { return NO; }
+- (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)allowGPUOptimizedContents { return NO; }
+- (NSInteger)compressionType { return 0; }
+- (BOOL)isSparse { return NO; }
+- (NSUInteger)firstMipmapInTail { return 0; }
+- (NSUInteger)tailSizeInBytes { return 0; }
+- (MTLTextureSwizzleChannels)swizzle {
+    return (MTLTextureSwizzleChannels){_view.swizzle[0], _view.swizzle[1], _view.swizzle[2], _view.swizzle[3]};
+}
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
+          bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
+    texture_cpu_copy(self, region, level, slice, (void *)bytes, bytesPerRow, bytesPerImage, YES);
+}
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes
+          bytesPerRow:(NSUInteger)bytesPerRow {
+    texture_cpu_copy(self, region, level, 0, (void *)bytes, bytesPerRow, bytesPerRow * region.size.height, YES);
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage
+      fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    texture_cpu_copy(self, region, level, slice, bytes, bytesPerRow, bytesPerImage, NO);
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
+    texture_cpu_copy(self, region, level, 0, bytes, bytesPerRow, bytesPerRow * region.size.height, NO);
+}
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format textureType:(NSUInteger)type levels:(NSRange)levels
+                             slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)z {
+    struct paco_texture_view v = {.format = (uint32_t)format, .type = (uint32_t)type, .swizzle = {z.red, z.green, z.blue, z.alpha}};
+    PectinPolarisTexture *t = nil;
+    if (levels.location <= _view.levels && levels.length <= _view.levels - levels.location &&
+        slices.location <= _view.layers && slices.length <= _view.layers - slices.location) {
+        v.first_level = _view.first_level + (uint32_t)levels.location;
+        v.levels = (uint32_t)levels.length;
+        v.first_layer = _view.first_layer + (uint32_t)slices.location;
+        v.layers = (uint32_t)slices.length;
+        t = [[PectinPolarisTexture alloc] init];
+        if (paco_texture_descriptor(&_layout, &v, vram_mc(_buf->_offset + _base), t->_desc)) {
+            t->_device = [_device retain];
+            t->_buf = [_buf retain];
+            t->_base = _base;
+            t->_layout = _layout;
+            t->_view = v;
+            t->_options = _options;
+            t->_usage = _usage;
+            t->_bytesPerRow = _bytesPerRow;
+            t->_parent = [self retain];
+            t->_parentLevel = levels.location;
+            t->_parentSlice = slices.location;
+            return t;
+        }
+        [t release];
+    }
+    fprintf(stderr, "PectinPolaris: no view of a format %u, type %u texture as format %lu, type %lu\n", _view.format, _view.type,
+            (unsigned long)format, (unsigned long)type);
+    return nil;
+}
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format textureType:(NSUInteger)type levels:(NSRange)levels slices:(NSRange)slices {
+    return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices swizzle:[self swizzle]];
+}
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format {
+    return [self newTextureViewWithPixelFormat:format textureType:_view.type levels:NSMakeRange(0, _view.levels)
+                                        slices:NSMakeRange(0, _view.layers)];
+}
+POLARIS_FORWARDING("MTLTexture", "MTLResource")
+@end
+
+@interface PectinPolarisSampler : NSObject {
+@public
+    id _device;
+    NSString *_label;
+    struct paco_sampler _state;
+}
+@end
+@implementation PectinPolarisSampler
+- (void)dealloc {
+    [_label release];
+    [_device release];
+    [super dealloc];
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    if (!strcmp(protocol_getName(p), "MTLSamplerState")) return YES;
+    return [super conformsToProtocol:p];
+}
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+POLARIS_FORWARDING("MTLSamplerState")
+@end
+
+/* MTLHeap (MPSGraph allocates through heaps). A placement heap of private storage is a block of VRAM, and what is made
+ * in it lies at the offset the app gives, so resources can share memory. Any other heap is a budget: each buffer or
+ * texture is its own allocation, as from the device, and counts against the heap's size until it is freed or made
+ * aliasable. */
 @interface PectinPolarisHeap : NSObject {
 @public
     id _device;
@@ -1611,15 +1947,65 @@ static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger 
     NSUInteger _options; /* storage and CPU cache mode, as resource options */
     MTLHazardTrackingMode _hazard;
     MTLHeapType _type;
+    PectinPolarisBuffer *_block; /* the VRAM of a private placement heap, else nil */
 }
 @end
-static void heap_owner_release(id heap, uint64_t bytes) {
+static void heap_owner_uncount(id heap, uint64_t bytes) {
     PectinPolarisHeap *h = heap;
     __atomic_fetch_sub(&h->_used, bytes, __ATOMIC_RELAXED);
-    [h release];
+}
+/* length bytes of a heap; offset: where in a placement heap, or NSUIntegerMax. hostCopy: whether shared memory needs
+ * its host copy (buffers do, textures don't). */
+static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+    const uint64_t alloc = (length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
+    const BOOL placed = offset != NSUIntegerMax;
+    if (!length || length > h->_size) return nil;
+    if (placed ? offset > h->_size - length || offset % PACO_TEX_BASE_ALIGN
+               : alloc > h->_size - MIN(h->_size, __atomic_load_n(&h->_used, __ATOMIC_RELAXED)))
+        return nil;
+    /* the heap's storage mode wins over the options' */
+    const NSUInteger kMode = (NSUInteger)0xf << MTLResourceStorageModeShift;
+    const NSUInteger opts = (options & ~kMode) | (h->_options & kMode);
+    PectinPolarisBuffer *b;
+    if (placed && h->_block) {
+        b = [[PectinPolarisBuffer alloc] init];
+        b->_device = [h->_device retain];
+        b->_length = length;
+        b->_allocLength = MIN(alloc, h->_size - offset);
+        b->_offset = h->_block->_offset + offset;
+        b->_high = h->_block->_high;
+        b->_placed = YES;
+    } else {
+        const BOOL host = hostCopy && (opts & kMode) != MTLResourceStorageModePrivate;
+        b = new_buffer(h->_device, (NSUInteger)length, host ? opts : MTLResourceStorageModePrivate,
+                       !host || length > kDirectMaxBytes);
+        if (!b) return nil;
+    }
+    b->_options = opts;
+    b->_heapOffset = placed ? offset : 0;
+    b->_heapOwner = [h retain];
+    __atomic_fetch_add(&h->_used, b->_allocLength, __ATOMIC_RELAXED);
+    return b;
+}
+/* A texture of the device (heap nil) or of a heap. */
+static PectinPolarisTexture *new_texture(id device, PectinPolarisHeap *heap, MTLTextureDescriptor *desc, NSUInteger offset) {
+    struct paco_texture_layout l;
+    char err[200] = "no descriptor";
+    if (!desc || !gPol.ready || !texture_layout(desc, 0, &l, err, sizeof err)) {
+        fprintf(stderr, "PectinPolaris: texture: %s\n", err);
+        return nil;
+    }
+    PectinPolarisBuffer *b = heap ? heap_take(heap, l.size, (NSUInteger)[desc resourceOptions], offset, NO)
+                                  : new_buffer(device, (NSUInteger)l.size, MTLResourceStorageModePrivate, 1);
+    if (!b) return nil;
+    PectinPolarisTexture *t = new_texture_at(device, desc, &l, b, 0);
+    if (t && heap) t->_options = b->_options;
+    [b release];
+    return t;
 }
 @implementation PectinPolarisHeap
 - (void)dealloc {
+    [_block release];
     [_label release];
     [_device release];
     [super dealloc];
@@ -1651,37 +2037,28 @@ static void heap_owner_release(id heap, uint64_t bytes) {
 - (MTLHeapType)type { return _type; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
-    const uint64_t alloc = ((uint64_t)length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
-    const uint64_t used = __atomic_load_n(&_used, __ATOMIC_RELAXED);
-    if (!length || used + alloc > _size) return nil;
-    /* the heap's storage mode wins over the options' */
-    const NSUInteger opts = (options & ~(NSUInteger)(0xf << MTLResourceStorageModeShift)) |
-                            (_options & (NSUInteger)(0xf << MTLResourceStorageModeShift));
-    const NSUInteger mode = (opts >> MTLResourceStorageModeShift) & 0xf;
-    PectinPolarisBuffer *b = new_buffer(_device, length, opts, mode == MTLStorageModePrivate || length > kDirectMaxBytes);
-    if (!b) return nil;
-    __atomic_fetch_add(&_used, b->_allocLength, __ATOMIC_RELAXED);
-    b->_heapOwner = [self retain];
-    return b;
+    return heap_take(self, length, options, NSUIntegerMax, YES);
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset {
-    (void)offset;
-    return [self newBufferWithLength:length options:options];
+    return heap_take(self, length, options, offset, YES);
 }
-- (id)newTextureWithDescriptor:(id)desc { (void)desc; return nil; }
-- (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)offset { (void)desc; (void)offset; return nil; }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc { return new_texture(_device, self, desc, NSUIntegerMax); }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
+    return new_texture(_device, self, desc, offset);
+}
 POLARIS_FORWARDING("MTLHeap", "MTLAllocation")
 @end
 
 /* ------------------------------------------------------------------------- */
 /* Command queue, command buffer, blit encoder                               */
 /* ------------------------------------------------------------------------- */
-typedef enum { OpFill, OpCopy, OpDispatch } PolarisOpKind;
+typedef enum { OpFill, OpCopy, OpCopyRows, OpDispatch } PolarisOpKind;
 struct PolarisDispatch;
 typedef struct {
     PolarisOpKind kind;
     PectinPolarisBuffer *dst, *src; /* retained */
     uint64_t dstOffset, srcOffset, length;
+    uint32_t rows, dstPitch, srcPitch; /* OpCopyRows: rows of length bytes */
     uint8_t value;
     struct PolarisDispatch *dispatch; /* OpDispatch: owned */
 } PolarisOp;
@@ -1761,7 +2138,113 @@ static CFTimeInterval host_seconds(void) {
     [_cb addOp:(PolarisOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO, .srcOffset = so,
                            .length = size}];
 }
+/* Rows of bytes between two buffers, in pieces whose offsets stay well inside the copy kernel's 32 bits. */
+- (void)copyRows:(uint64_t)rows of:(uint64_t)rowBytes from:(PectinPolarisBuffer *)src at:(uint64_t)so pitch:(uint64_t)srcPitch
+              to:(PectinPolarisBuffer *)dst at:(uint64_t)dO pitch:(uint64_t)dstPitch {
+    const uint64_t pitch = srcPitch > dstPitch ? srcPitch : dstPitch;
+    const uint64_t most = pitch > (1u << 30) ? 1 : pitch ? (1u << 30) / pitch : rows;
+    for (uint64_t at = 0; at < rows; at += most) {
+        const uint64_t n = rows - at < most ? rows - at : most;
+        [_cb addOp:(PolarisOp){.kind = OpCopyRows, .dst = [dst retain], .src = [src retain], .dstOffset = dO + at * dstPitch,
+                               .srcOffset = so + at * srcPitch, .length = rowBytes, .rows = (uint32_t)n,
+                               .dstPitch = n > 1 ? (uint32_t)dstPitch : 0, .srcPitch = n > 1 ? (uint32_t)srcPitch : 0}];
+    }
+}
+/* A texture region to or from a buffer. */
+- (void)copyTexture:(PectinPolarisTexture *)t slice:(NSUInteger)slice level:(NSUInteger)level origin:(MTLOrigin)o
+               size:(MTLSize)size buffer:(PectinPolarisBuffer *)b offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
+      bytesPerImage:(NSUInteger)bytesPerImage toTexture:(BOOL)toTexture {
+    if (!size.width || !size.height || !size.depth) return;
+    if (!b || !texture_has(t, slice, level, o, size)) {
+        _cb->_encodeFailed = YES;
+        return;
+    }
+    const uint64_t rowBytes = (uint64_t)size.width * t->_layout.bpp;
+    const uint64_t last = (uint64_t)(size.depth - 1) * bytesPerImage + (uint64_t)(size.height - 1) * bytesPerRow + rowBytes;
+    if (offset > b->_length || last > b->_length - offset) {
+        fprintf(stderr, "PectinPolaris: blit between a texture and a buffer: %llu bytes at %lu are outside the buffer's %llu\n",
+                (unsigned long long)last, (unsigned long)offset, (unsigned long long)b->_length);
+        _cb->_encodeFailed = YES;
+        return;
+    }
+    const uint32_t pitch = texture_pitch(t, level);
+    for (NSUInteger z = 0; z < size.depth; ++z) {
+        const uint64_t at = texture_at(t, slice + o.z + z, level, o.x, o.y), bat = offset + (uint64_t)z * bytesPerImage;
+        if (toTexture) [self copyRows:size.height of:rowBytes from:b at:bat pitch:bytesPerRow to:t->_buf at:at pitch:pitch];
+        else [self copyRows:size.height of:rowBytes from:t->_buf at:at pitch:pitch to:b at:bat pitch:bytesPerRow];
+    }
+}
+- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bytesPerRow
+    sourceBytesPerImage:(NSUInteger)bytesPerImage sourceSize:(MTLSize)size toTexture:(id)dst
+       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin {
+    [self copyTexture:dst slice:slice level:level origin:origin size:size buffer:src offset:so bytesPerRow:bytesPerRow
+        bytesPerImage:bytesPerImage toTexture:YES];
+}
+- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bytesPerRow
+    sourceBytesPerImage:(NSUInteger)bytesPerImage sourceSize:(MTLSize)size toTexture:(id)dst
+       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
+                options:(NSUInteger)options {
+    (void)options; /* depth and stencil parts of combined formats, which there are none of */
+    [self copyTexture:dst slice:slice level:level origin:origin size:size buffer:src offset:so bytesPerRow:bytesPerRow
+        bytesPerImage:bytesPerImage toTexture:YES];
+}
+- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)origin
+             sourceSize:(MTLSize)size toBuffer:(id)dst destinationOffset:(NSUInteger)dO
+    destinationBytesPerRow:(NSUInteger)bytesPerRow destinationBytesPerImage:(NSUInteger)bytesPerImage {
+    [self copyTexture:src slice:slice level:level origin:origin size:size buffer:dst offset:dO bytesPerRow:bytesPerRow
+        bytesPerImage:bytesPerImage toTexture:NO];
+}
+- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)origin
+             sourceSize:(MTLSize)size toBuffer:(id)dst destinationOffset:(NSUInteger)dO
+    destinationBytesPerRow:(NSUInteger)bytesPerRow destinationBytesPerImage:(NSUInteger)bytesPerImage options:(NSUInteger)options {
+    (void)options;
+    [self copyTexture:src slice:slice level:level origin:origin size:size buffer:dst offset:dO bytesPerRow:bytesPerRow
+        bytesPerImage:bytesPerImage toTexture:NO];
+}
+- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so
+             sourceSize:(MTLSize)size toTexture:(id)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+      destinationOrigin:(MTLOrigin)dO {
+    PectinPolarisTexture *s = src, *d = dst;
+    if (!size.width || !size.height || !size.depth) return;
+    if (!texture_has(s, ss, sl, so, size) || !texture_has(d, ds, dl, dO, size) || s->_layout.bpp != d->_layout.bpp) {
+        _cb->_encodeFailed = YES;
+        return;
+    }
+    for (NSUInteger z = 0; z < size.depth; ++z)
+        [self copyRows:size.height of:(uint64_t)size.width * s->_layout.bpp
+                  from:s->_buf at:texture_at(s, ss + so.z + z, sl, so.x, so.y) pitch:texture_pitch(s, sl)
+                    to:d->_buf at:texture_at(d, ds + dO.z + z, dl, dO.x, dO.y) pitch:texture_pitch(d, dl)];
+}
+- (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id)dst
+       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)slices levelCount:(NSUInteger)levels {
+    const MTLOrigin zero = {0, 0, 0};
+    for (NSUInteger l = 0; l < levels; ++l)
+        for (NSUInteger i = 0; i < slices; ++i) {
+            const MTLSize size = src && sl + l < ((PectinPolarisTexture *)src)->_view.levels ? texture_size(src, sl + l)
+                                                                                             : MTLSizeMake(1, 1, 1);
+            [self copyFromTexture:src sourceSlice:ss + i sourceLevel:sl + l sourceOrigin:zero sourceSize:size toTexture:dst
+                 destinationSlice:ds + i destinationLevel:dl + l destinationOrigin:zero];
+        }
+}
+- (void)copyFromTexture:(id)src toTexture:(id)dst {
+    PectinPolarisTexture *s = src, *d = dst;
+    if (!s || !d) return;
+    /* the levels of the larger texture that the other one's largest matches, and on */
+    NSUInteger sl = 0, dl = 0;
+    while (sl + 1 < s->_view.levels && texture_size(s, sl).width > texture_size(d, 0).width) ++sl;
+    while (dl + 1 < d->_view.levels && texture_size(d, dl).width > texture_size(s, 0).width) ++dl;
+    [self copyFromTexture:s sourceSlice:0 sourceLevel:sl toTexture:d destinationSlice:0 destinationLevel:dl
+               sliceCount:MIN(s->_view.layers, d->_view.layers) levelCount:MIN(s->_view.levels - sl, d->_view.levels - dl)];
+}
+- (void)generateMipmapsForTexture:(id)t {
+    (void)t;
+    fprintf(stderr, "PectinPolaris: generateMipmapsForTexture: is not supported\n");
+    _cb->_encodeFailed = YES;
+}
 - (void)synchronizeResource:(id)resource { (void)resource; }
+- (void)synchronizeTexture:(id)t slice:(NSUInteger)slice level:(NSUInteger)level { (void)t; (void)slice; (void)level; }
+- (void)optimizeContentsForGPUAccess:(id)t slice:(NSUInteger)slice level:(NSUInteger)level { (void)t; (void)slice; (void)level; }
+- (void)optimizeContentsForCPUAccess:(id)t slice:(NSUInteger)slice level:(NSUInteger)level { (void)t; (void)slice; (void)level; }
 - (void)optimizeContentsForGPUAccess:(id)resource { (void)resource; }
 - (void)optimizeContentsForCPUAccess:(id)resource { (void)resource; }
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
@@ -2092,6 +2575,8 @@ struct PolarisDispatch {
     uint64_t off[kSlots];
     uint8_t *bytes[kSlots];           /* setBytes: copies */
     uint32_t len[kSlots];
+    PectinPolarisTexture *tex[PACO_TEXTURE_SLOTS]; /* retained; only those the kernel uses */
+    PolarisImages *images; /* NULL if the kernel uses no textures */
     uint64_t tableMc; /* binding table of the last recording (debug output) */
     BOOL concurrent;  /* may overlap the dispatch before it (concurrent encoder, no barrier between) */
 };
@@ -2101,6 +2586,8 @@ static void free_dispatch(struct PolarisDispatch *d) {
         [d->buf[i] release];
         free(d->bytes[i]);
     }
+    for (uint32_t i = 0; i < PACO_TEXTURE_SLOTS; ++i) [d->tex[i] release];
+    free(d->images);
     [d->pso release];
     free(d);
 }
@@ -2108,12 +2595,14 @@ static void free_dispatch(struct PolarisDispatch *d) {
 /* Uploads what a dispatch reads; holds gpuLock. */
 static void prepare_dispatch(const PolarisOp *op) {
     for (uint32_t s = 0; s < kSlots; ++s) [op->dispatch->buf[s] prepareForGPU];
+    for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s)
+        if (op->dispatch->tex[s]) [op->dispatch->tex[s]->_buf prepareForGPU];
 }
 /* Adds the dispatch to the batch; holds gpuLock. */
 static int record_dispatch(const PolarisOp *op) {
     static const uint32_t kNone[3] = {0, 0, 0};
     const struct PolarisDispatch *d = op->dispatch;
-    uint64_t need = arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES);
+    uint64_t need = arena_need(d->images ? PACO_TABLE_MAX_BYTES : PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES);
     for (uint32_t s = 0; s < kSlots; ++s)
         if (!d->buf[s] && d->bytes[s]) need += arena_need(d->len[s]);
     if (!batch_reserve(need)) return 0;
@@ -2129,6 +2618,10 @@ static int record_dispatch(const PolarisOp *op) {
         } else if (d->bytes[s]) {
             table[s] = (PolarisBinding){arena_put(d->bytes[s], d->len[s]), d->len[s]};
         }
+    }
+    for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s) {
+        const PectinPolarisTexture *t = d->tex[s];
+        if (t && (d->variant->h.texture_write_mask & (1u << s))) [t->_buf willWriteFrom:t->_base to:t->_base + t->_layout.size];
     }
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
     gTsNext = d->pso->_name;
@@ -2174,7 +2667,7 @@ static int record_dispatch(const PolarisOp *op) {
     prevName = d->pso->_name;
     memcpy(prevSlots, slots, sizeof slots);
     gDispatchConcurrent = overlap;
-    ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->groups, partial);
+    ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->images, d->groups, partial);
     gDispatchConcurrent = 0;
     return 1;
 }
@@ -2189,6 +2682,8 @@ static int record_dispatch(const PolarisOp *op) {
     uint8_t *_bytes[kSlots];
     uint32_t _len[kSlots];
     uint32_t _tgLen[PACO_MAX_TG_BUFFERS];
+    PectinPolarisTexture *_tex[PACO_TEXTURE_SLOTS];
+    struct paco_sampler _smp[PACO_SAMPLER_SLOTS]; /* zeros: none, nearest and clamped to the edge */
     BOOL _concurrent; /* MTLDispatchTypeConcurrent */
     BOOL _overlapOK;  /* the next dispatch may overlap the previous one (no barrier since) */
 }
@@ -2200,6 +2695,7 @@ static int record_dispatch(const PolarisOp *op) {
         [_buf[i] release];
         free(_bytes[i]);
     }
+    for (uint32_t i = 0; i < PACO_TEXTURE_SLOTS; ++i) [_tex[i] release];
     [_pso release];
     [_label release];
     [super dealloc];
@@ -2252,6 +2748,37 @@ static int record_dispatch(const PolarisOp *op) {
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     if (index < PACO_MAX_TG_BUFFERS) _tgLen[index] = length > kMaxLds ? kMaxLds + 1u : (uint32_t)length;
 }
+- (void)setTexture:(id)texture atIndex:(NSUInteger)index {
+    if (index >= PACO_TEXTURE_SLOTS) {
+        if (texture) fprintf(stderr, "PectinPolaris: texture index %lu: only %u are supported\n", (unsigned long)index, PACO_TEXTURE_SLOTS);
+        return;
+    }
+    [texture retain];
+    [_tex[index] release];
+    _tex[index] = texture;
+}
+- (void)setTextures:(const id __unsafe_unretained *)textures withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setTexture:textures[i] atIndex:range.location + i];
+}
+- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index {
+    if (index >= PACO_SAMPLER_SLOTS) return;
+    if (sampler) _smp[index] = ((PectinPolarisSampler *)sampler)->_state;
+    else memset(&_smp[index], 0, sizeof _smp[index]);
+}
+- (void)setSamplerState:(id)sampler lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)index {
+    [self setSamplerState:sampler atIndex:index];
+    if (index >= PACO_SAMPLER_SLOTS || !sampler) return;
+    _smp[index].lod_min = lo;
+    _smp[index].lod_max = hi;
+}
+- (void)setSamplerStates:(const id __unsafe_unretained *)samplers withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setSamplerState:samplers[i] atIndex:range.location + i];
+}
+- (void)setSamplerStates:(const id __unsafe_unretained *)samplers lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi
+               withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setSamplerState:samplers[i] lodMinClamp:lo[i] lodMaxClamp:hi[i] atIndex:range.location + i];
+}
 /* groups: threadgroups per dimension; partial: threads in the last
  * threadgroup of a dimension when it is smaller, else 0. */
 - (void)encodeGroups:(const uint32_t[3])groups partial:(const uint32_t[3])partial local:(MTLSize)tg {
@@ -2287,6 +2814,17 @@ static int record_dispatch(const PolarisOp *op) {
             memcpy(d->bytes[i], _bytes[i], _len[i]);
             d->len[i] = _len[i];
         }
+    }
+    if (v->h.texture_mask) {
+        d->images = calloc(1, sizeof *d->images);
+        for (uint32_t i = 0; i < PACO_TEXTURE_SLOTS; ++i) {
+            if (!(v->h.texture_mask & (1u << i))) continue;
+            d->tex[i] = [_tex[i] retain];
+            if (_tex[i]) memcpy(d->images->texture[i], _tex[i]->_desc, sizeof _tex[i]->_desc);
+            else paco_null_texture_descriptor(d->images->texture[i]);
+        }
+        for (uint32_t i = 0; i < PACO_SAMPLER_SLOTS; ++i)
+            if (v->h.sampler_mask & (1u << i)) paco_sampler_descriptor(&_smp[i], d->images->sampler[i]);
     }
     [_cb addOp:(PolarisOp){.kind = OpDispatch, .dispatch = d}];
 }
@@ -2348,10 +2886,12 @@ static void mark_reads(const PolarisOp *op) {
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s)
             if (op->dispatch->buf[s]) op->dispatch->buf[s]->_readGen = gen;
+        for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s)
+            if (op->dispatch->tex[s]) op->dispatch->tex[s]->_buf->_readGen = gen;
         return;
     }
     if (op->src) op->src->_readGen = gen;
-    if (op->dst && ((op->dstOffset | op->length) & 7)) op->dst->_readGen = gen;
+    if (op->dst && (op->kind == OpCopyRows || ((op->dstOffset | op->length) & 7))) op->dst->_readGen = gen;
 }
 static void prepare_op(const PolarisOp *op) {
     if (op->kind == OpDispatch) {
@@ -2378,7 +2918,15 @@ static int record_op(const PolarisOp *op) {
         table[1] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
         const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
         gTsNext = "(blit fill)";
-        batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, groups, kFull);
+        batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, NULL, groups, kFull);
+    } else if (op->kind == OpCopyRows) {
+        const PectinPolarisBuffer *d = op->dst, *s = op->src;
+        if (!batch_copy_rows(vram_mc(d->_offset + op->dstOffset), vram_mc(d->_offset + d->_allocLength), op->dstPitch,
+                             vram_mc(s->_offset + op->srcOffset), vram_mc(s->_offset + s->_allocLength), op->srcPitch,
+                             op->length, op->rows))
+            return 0;
+        [op->dst willWriteFrom:op->dstOffset to:op->dstOffset + (uint64_t)(op->rows - 1) * op->dstPitch + op->length];
+        return 1;
     } else if (!batch_copy(op->dst->_offset + op->dstOffset, op->dst->_offset + op->dst->_allocLength,
                            op->src->_offset + op->srcOffset, op->src->_offset + op->src->_allocLength, op->length)) {
         return 0;
@@ -2391,6 +2939,8 @@ static int record_op(const PolarisOp *op) {
 static void finish_op(const PolarisOp *op) {
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s) [op->dispatch->buf[s] finishCommit];
+        for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s)
+            if (op->dispatch->tex[s]) [op->dispatch->tex[s]->_buf finishCommit];
         return;
     }
     [op->dst finishCommit];
@@ -2405,15 +2955,24 @@ static void print_slots(const struct PolarisDispatch *d) {
                 (d->variant->h.write_mask & (1u << s)) ? " writes" : "", (unsigned long long)(b->_offset + d->off[s]),
                 (unsigned long long)b->_offset, (unsigned long long)(b->_offset + b->_allocLength), b->_high ? ", high" : "");
     }
+    for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s) {
+        const PectinPolarisTexture *t = d->tex[s];
+        if (!t) continue;
+        fprintf(stderr, "[PectinPolaris]   texture %u%s: VRAM 0x%llx, %llu bytes, format %u, type %u, %ux%ux%u\n", s,
+                (d->variant->h.texture_write_mask & (1u << s)) ? " writes" : "",
+                (unsigned long long)(t->_buf->_offset + t->_base), (unsigned long long)t->_layout.size, t->_view.format,
+                t->_view.type, t->_layout.width, t->_layout.height, t->_layout.depth);
+    }
 }
 static void print_op(uint32_t i, const PolarisOp *op) {
     if (op->kind == OpFill) {
         fprintf(stderr, "[PectinPolaris]  op %u fill VRAM 0x%llx, %llu bytes\n", i,
                 (unsigned long long)(op->dst->_offset + op->dstOffset), (unsigned long long)op->length);
-    } else if (op->kind == OpCopy) {
-        fprintf(stderr, "[PectinPolaris]  op %u copy to VRAM 0x%llx from 0x%llx, %llu bytes\n", i,
+    } else if (op->kind == OpCopy || op->kind == OpCopyRows) {
+        fprintf(stderr, "[PectinPolaris]  op %u copy to VRAM 0x%llx from 0x%llx, %llu bytes, %u rows\n", i,
                 (unsigned long long)(op->dst->_offset + op->dstOffset),
-                (unsigned long long)(op->src->_offset + op->srcOffset), (unsigned long long)op->length);
+                (unsigned long long)(op->src->_offset + op->srcOffset), (unsigned long long)op->length,
+                op->kind == OpCopyRows ? op->rows : 1);
     } else {
         const struct PolarisDispatch *d = op->dispatch;
         fprintf(stderr, "[PectinPolaris]  op %u %s grid %ux%ux%u local %ux%ux%u\n", i, d->pso->_name, d->groups[0],
@@ -2612,6 +3171,8 @@ static int op_needs_finish(const PolarisOp *op) {
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s)
             if (buf_needs_finish(op->dispatch->buf[s])) return 1;
+        for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s)
+            if (op->dispatch->tex[s] && buf_needs_finish(op->dispatch->tex[s]->_buf)) return 1;
         return 0;
     }
     return buf_needs_finish(op->dst);
@@ -2802,8 +3363,8 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
             const double p0 = now_s();
             ok = batch_flush();
             prof_add(_ops[i].kind == OpDispatch ? _ops[i].dispatch->pso->_name
-                     : _ops[i].kind == OpCopy   ? "(blit copy)"
-                                                : "(blit fill)",
+                     : _ops[i].kind == OpFill   ? "(blit fill)"
+                                                : "(blit copy)",
                      now_s() - p0);
         }
         if (ok && watchOps) {
@@ -3023,7 +3584,7 @@ static int polaris_for_this_process(void) {
 - (BOOL)supportsRaytracing { return NO; }
 - (BOOL)supportsFunctionPointers { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
-- (BOOL)supports32BitFloatFiltering { return NO; }
+- (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
 - (BOOL)supportsCounterSampling:(NSUInteger)pt { (void)pt; return NO; }
 - (id)counterSets { return nil; }
@@ -3206,6 +3767,13 @@ static int is_private(NSUInteger options) {
     h->_hazard = [desc respondsToSelector:@selector(hazardTrackingMode)] ? [desc hazardTrackingMode]
                                                                          : MTLHazardTrackingModeTracked;
     h->_type = [desc respondsToSelector:@selector(type)] ? [desc type] : MTLHeapTypeAutomatic;
+    if (h->_type == MTLHeapTypePlacement && [desc storageMode] == MTLStorageModePrivate) {
+        h->_block = new_buffer(self, (NSUInteger)h->_size, MTLResourceStorageModePrivate, 1);
+        if (!h->_block) {
+            [h release];
+            return nil;
+        }
+    }
     return h;
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -3213,9 +3781,48 @@ static int is_private(NSUInteger options) {
     return (MTLSizeAndAlign){((NSUInteger)length + kAlign - 1) & ~(NSUInteger)(kAlign - 1), kAlign};
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
-    const uint64_t texels = (uint64_t)[desc width] * [desc height] * [desc depth] * [desc arrayLength];
-    return (MTLSizeAndAlign){(NSUInteger)((texels * 16 + kAlign - 1) & ~(uint64_t)(kAlign - 1)), kAlign};
+    struct paco_texture_layout l;
+    char err[200] = "no descriptor";
+    if (!desc || !texture_layout(desc, 0, &l, err, sizeof err)) {
+        fprintf(stderr, "PectinPolaris: texture: %s\n", err);
+        return (MTLSizeAndAlign){0, 0};
+    }
+    return (MTLSizeAndAlign){(NSUInteger)((l.size + kAlign - 1) & ~(uint64_t)(kAlign - 1)), kAlign};
 }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc { return new_texture(self, nil, desc, NSUIntegerMax); }
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)desc {
+    if (!desc) return nil;
+    PectinPolarisSampler *s = [[PectinPolarisSampler alloc] init];
+    s->_device = [self retain];
+    s->_label = [[desc label] copy];
+    s->_state = (struct paco_sampler){
+        .min_linear = [desc minFilter] != 0,
+        .mag_linear = [desc magFilter] != 0,
+        .mip = (uint8_t)[desc mipFilter],
+        .address = {(uint8_t)[desc sAddressMode], (uint8_t)[desc tAddressMode], (uint8_t)[desc rAddressMode]},
+        .border = (uint8_t)[desc borderColor],
+        .compare = (uint8_t)[desc compareFunction],
+        .max_aniso = (uint8_t)MIN([desc maxAnisotropy], 16),
+        .unnormalized = ![desc normalizedCoordinates],
+        .lod_min = [desc lodMinClamp],
+        .lod_max = [desc lodMaxClamp],
+    };
+    return s;
+}
+/* offset and bytesPerRow of a texture on a buffer: 64 texels, and 256 bytes */
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format { return paco_linear_pitch_align((uint32_t)format); }
+- (NSUInteger)readWriteTextureSupport { return 2; /* MTLReadWriteTextureTier2: kernels load any format from its descriptor */ }
+- (NSUInteger)maxTextureWidth1D { return 16384; }
+- (NSUInteger)maxTextureWidth2D { return 16384; }
+- (NSUInteger)maxTextureHeight2D { return 16384; }
+- (NSUInteger)maxTextureWidth3D { return 2048; }
+- (NSUInteger)maxTextureHeight3D { return 2048; }
+- (NSUInteger)maxTextureDepth3D { return 2048; }
+- (NSUInteger)maxTextureDimensionCube { return 16384; }
+- (NSUInteger)maxTextureLayers { return 2048; }
+- (NSUInteger)maxComputeBuffers { return kSlots; }
+- (NSUInteger)maxComputeTextures { return PACO_TEXTURE_SLOTS; }
+- (NSUInteger)maxComputeSamplers { return PACO_SAMPLER_SLOTS; }
 /* Metal enumerates this device in every process that lists devices: a
  * selector it lacks is answered with zeros and named on stderr rather than
  * raising. */
