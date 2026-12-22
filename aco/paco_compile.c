@@ -13,6 +13,10 @@
  * threadgroups, then the hardware appends the threadgroup id (x, y, z), and
  * v0-v2 hold the thread's position in its threadgroup (paco.h).
  *
+ * Textures and samplers: descriptors behind the buffers' entries of the same
+ * table (paco_texture_offset), for the GPU's image instructions. The pixel
+ * formats are in the descriptors, so a kernel compiles once whatever is bound.
+ *
  * The threadgroup size is fixed when compiling, so a Metal pipeline is
  * compiled once per threadgroup size it is dispatched with.
  */
@@ -23,6 +27,7 @@
 #include "paco_compile.h"
 
 #include "air2nir.h"
+#include "paco_texture.h"
 
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
@@ -49,6 +54,9 @@ struct lower_state {
    struct ac_shader_args *args;
    struct ac_arg table;
    uint32_t written; /* slots stored to (all, if a slot index isn't constant) */
+   struct paco_header layout; /* the slots used, for paco_texture_offset and paco_sampler_offset */
+   const struct mf_air_info *air;
+   const char *fail; /* a texture access that can't be translated */
 };
 
 /* The slots a buffer number can be: a constant, or selects between constants
@@ -170,6 +178,118 @@ lower_buffers(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    }
    nir_def_replace(&intr->def, res);
+   return true;
+}
+
+/* ---- textures ---- */
+
+/* A descriptor of the binding table: 8 dwords (texture) or 4 (sampler) */
+static nir_def *
+load_descriptor(nir_builder *b, struct lower_state *st, uint32_t offset, unsigned dwords)
+{
+   nir_def *table = nir_pack_64_2x32(b, ac_nir_load_arg(b, st->args, st->table));
+   return nir_load_global_constant(b, dwords, 32, nir_iadd_imm(b, table, offset), .align_mul = 16,
+                                   .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+}
+
+static nir_def *
+texture_descriptor(nir_builder *b, struct lower_state *st, unsigned slot)
+{
+   if (slot >= PACO_TEXTURE_SLOTS || !(st->layout.texture_mask >> slot & 1)) {
+      st->fail = "a texture that is not a kernel argument";
+      return nir_imm_zero(b, 8, 32);
+   }
+   return load_descriptor(b, st, paco_texture_offset(&st->layout, slot), 8);
+}
+
+static nir_def *
+sampler_descriptor(nir_builder *b, struct lower_state *st, unsigned slot)
+{
+   if (slot >= MF_AIR_INLINE_SAMPLER_BASE &&
+       slot - MF_AIR_INLINE_SAMPLER_BASE < st->air->inline_sampler_count) {
+      uint32_t d[4];
+      paco_inline_sampler_descriptor(st->air->inline_sampler_bits[slot - MF_AIR_INLINE_SAMPLER_BASE], d);
+      return nir_imm_ivec4(b, (int)d[0], (int)d[1], (int)d[2], (int)d[3]);
+   }
+   if (slot >= PACO_SAMPLER_SLOTS || !(st->layout.sampler_mask >> slot & 1)) {
+      st->fail = "a sampler that is not a kernel argument";
+      return nir_imm_zero(b, 4, 32);
+   }
+   return load_descriptor(b, st, paco_sampler_offset(&st->layout, slot), 4);
+}
+
+static bool
+is_cube(const struct lower_state *st, unsigned slot)
+{
+   const unsigned d = slot < ARRAY_SIZE(st->air->texture_dim) ? st->air->texture_dim[slot] : 0;
+   return d == MF_AIR_TEX_CUBE || d == MF_AIR_TEX_CUBE_ARRAY || d == MF_AIR_TEX_CUBE_DEPTH ||
+          d == MF_AIR_TEX_CUBE_ARRAY_DEPTH;
+}
+
+static bool
+note_image_stores(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   (void)b;
+   struct lower_state *st = data;
+   if (in->intrinsic == nir_intrinsic_image_store && nir_src_is_const(in->src[0]) &&
+       nir_src_as_uint(in->src[0]) < PACO_TEXTURE_SLOTS)
+      st->layout.texture_write_mask |= 1u << nir_src_as_uint(in->src[0]);
+   return false;
+}
+
+static bool
+lower_textures(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct lower_state *st = data;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      if (in->intrinsic == nir_intrinsic_barrier) {
+         /* air2nir's threadgroup barriers name buffers and threadgroup memory only */
+         if (!(nir_intrinsic_memory_modes(in) & nir_var_mem_ssbo))
+            return false;
+         nir_intrinsic_set_memory_modes(in, nir_intrinsic_memory_modes(in) | nir_var_image);
+         return true;
+      }
+      /* loads: air2nir's, of a texture the kernel also writes */
+      if (in->intrinsic != nir_intrinsic_image_store && in->intrinsic != nir_intrinsic_image_load)
+         return false;
+      b->cursor = nir_before_instr(instr);
+      if (!nir_src_is_const(in->src[0])) {
+         st->fail = "a texture chosen at run time";
+         return false;
+      }
+      const unsigned slot = nir_src_as_uint(in->src[0]);
+      if (is_cube(st, slot))
+         st->fail = "unfiltered access to a cube texture it writes";
+      nir_rewrite_image_intrinsic(in, texture_descriptor(b, st, slot), nir_image_intrinsic_type_bindless);
+      return true;
+   }
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *t = nir_instr_as_tex(instr);
+   const unsigned slot = t->texture_index;
+   b->cursor = nir_before_instr(instr);
+   if (t->sampler_dim == GLSL_SAMPLER_DIM_MS)
+      st->fail = "a multisample texture";
+   if (t->op == nir_texop_txf && is_cube(st, slot))
+      st->fail = "unfiltered reads of a cube texture"; /* those need a 2D array descriptor */
+   nir_tex_instr_add_src(t, nir_tex_src_texture_handle, texture_descriptor(b, st, slot));
+   if (nir_tex_instr_need_sampler(t))
+      nir_tex_instr_add_src(t, nir_tex_src_sampler_handle, sampler_descriptor(b, st, t->sampler_index));
+   t->texture_index = t->sampler_index = 0;
+   return true;
+}
+
+/* ac_nir_lower_resinfo's descriptor queries: the texture's descriptor itself */
+static bool
+lower_descriptor_query(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)b;
+   (void)data;
+   if (instr->type != nir_instr_type_tex || nir_instr_as_tex(instr)->op != nir_texop_descriptor_amd)
+      return false;
+   nir_tex_instr *t = nir_instr_as_tex(instr);
+   nir_def_replace(&t->def, nir_get_tex_src(t, nir_tex_src_texture_handle));
    return true;
 }
 
@@ -395,8 +515,8 @@ optimize(nir_shader *s)
    } while (progress);
 }
 
-static bool
-polaris11_info(struct radeon_info *info)
+bool
+paco_gpu_info(struct radeon_info *info)
 {
    const struct amdgpu_device *dev = NULL;
    for (int i = 0; i < num_amdgpu_devices; i++)
@@ -413,6 +533,17 @@ polaris11_info(struct radeon_info *info)
    ac_fill_feature_info(info, &dev->dev);
    ac_fill_bug_info(info);
    ac_fill_compiler_info(info, &dev->dev, false);
+   /* register, instance, value: what addrlib starts from (paco_texture.c). Linear layouts, the only ones used,
+    * don't depend on the card's pipes and banks. */
+   for (unsigned i = 0; i + 2 < ARRAY_SIZE(dev->mmr_regs); i += 3) {
+      const uint32_t reg = dev->mmr_regs[i], v = dev->mmr_regs[i + 2];
+      if (reg == 0x263e) /* GB_ADDR_CONFIG */
+         info->gb_addr_config = v;
+      else if (reg >= 0x2644 && reg < 0x2664) /* GB_TILE_MODE0-31 */
+         info->si_tile_mode_array[reg - 0x2644] = v;
+      else if (reg >= 0x2664 && reg < 0x2674) /* GB_MACROTILE_MODE0-15 */
+         info->cik_macrotile_mode_array[reg - 0x2664] = v;
+   }
    return true;
 }
 
@@ -446,13 +577,14 @@ paco_init(char *err, size_t errlen)
    if (ready)
       return true;
    glsl_type_singleton_init_or_ref();
-   if (!polaris11_info(&g_info)) {
+   if (!paco_gpu_info(&g_info)) {
       snprintf(err, errlen, "Mesa has no Polaris device description");
       return false;
    }
    ac_nir_set_options(&g_info.compiler_info, false, &g_nir_options);
    mf_air_keep_subgroup_ops(true); /* lower_simd32 */
    mf_air_keep_int64(true);         /* nir_lower_int64 / ACO */
+   mf_air_image_loads(true);        /* lower_textures */
    ready = true;
    return true;
 }
@@ -488,8 +620,8 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel, co
       ralloc_free(s);
       return false;
    }
-   if (air.texture_mask || air.sampler_mask || air.imageblock_pixel_bytes) {
-      snprintf(err, errlen, "%s uses textures, samplers or imageblocks, not supported yet", kernel);
+   if (air.imageblock_pixel_bytes || air.tile_rt_mask) {
+      snprintf(err, errlen, "%s uses imageblocks, not supported yet", kernel);
       ralloc_free(s);
       return false;
    }
@@ -526,7 +658,12 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
 
    struct ac_shader_args args;
    memset(&args, 0, sizeof(args));
-   struct lower_state st = {.args = &args};
+   struct lower_state st = {
+      .args = &args,
+      .air = &air,
+      .layout = {.buffer_mask = air.buffer_mask, .texture_mask = air.texture_mask,
+                 .sampler_mask = air.sampler_mask & BITFIELD_MASK(PACO_SAMPLER_SLOTS)},
+   };
    ac_add_arg(&args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &st.table);
    ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &args.num_work_groups);
    for (int i = 0; i < 3; i++)
@@ -590,6 +727,33 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
                .lower_boolean_reduce = 1,
                .lower_boolean_shuffle = true,
             });
+   if (air.texture_mask) {
+      /* what the image instructions of GFX8 lack, as RADV lowers it */
+      NIR_PASS(_, s, nir_lower_tex,
+               &(nir_lower_tex_options){
+                  .lower_txp = ~0u,
+                  .lower_txf_offset = true,
+                  .lower_tg4_offsets = true,
+                  .lower_txs_cube_array = true,
+                  .lower_lod_zero_width = true,
+                  .lower_invalid_implicit_lod = true,
+               });
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, note_image_stores, nir_metadata_all, &st);
+      NIR_PASS(_, s, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &st);
+      if (st.fail) {
+         snprintf(err, errlen, "%s uses %s, not supported yet", kernel, st.fail);
+         ralloc_free(s);
+         return false;
+      }
+      NIR_PASS(_, s, ac_nir_lower_tex_coords,
+               &(ac_nir_lower_tex_coords_options){
+                  .gfx_level = g_info.gfx_level,
+                  .lower_array_layer_round_even = false, /* Metal's layers are integers */
+               });
+      NIR_PASS(_, s, ac_nir_lower_resinfo, g_info.gfx_level);
+      NIR_PASS(_, s, nir_shader_instructions_pass, lower_descriptor_query, nir_metadata_control_flow, NULL);
+      s->info.num_textures = s->info.num_images = 0; /* no binding table of Mesa's */
+   }
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_buffers, nir_metadata_control_flow, &st);
    nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);
@@ -688,6 +852,9 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       .buffer_mask = air.buffer_mask,
       .write_mask = st.written,
       .lds_bytes = s->info.shared_size,
+      .texture_mask = st.layout.texture_mask,
+      .texture_write_mask = st.layout.texture_write_mask,
+      .sampler_mask = st.layout.sampler_mask,
    };
    struct aco_compiler_options o = {
       .compiler_info = &g_info.compiler_info,

@@ -43,6 +43,10 @@ const struct nir_shader_compiler_options *paco_nir_options(void);
 bool paco_compile_nir(struct nir_shader *s, const unsigned local[3], uint32_t buffer_mask, bool print_nir,
                       bool disasm, struct paco_kernel *out, char *err, size_t errlen);
 
+/* Mesa's description of the GPU (for paco_texture.c); false if it has none. */
+struct radeon_info;
+bool paco_gpu_info(struct radeon_info *info);
+
 #ifdef __cplusplus
 }
 #endif

@@ -20,7 +20,15 @@ libraries from Metal source (Apple's front end, through `_MTLDevice`),
 compute pipeline states, and the compute encoder's buffers, `setBytes:`,
 `dispatchThreadgroups:` and `dispatchThreads:` (partial threadgroups).
 
-Not yet: textures and samplers, threadgroup buffer arguments
+Also, tested on an RX 460 (`polaris-metal-test`, "Textures"): textures
+(1D, 2D, 3D, cube and arrays, with mipmaps; views; on a buffer; from a heap)
+and samplers in kernels, `replaceRegion:` and `getBytes:`, and blits between
+buffers and textures. Placement heaps of private storage are one block of
+VRAM, so resources in them can share memory.
+
+Not yet: compressed and multisample textures, texture buffers, IOSurface
+textures, `generateMipmapsForTexture:`, reading a cube texture without a
+sampler or writing one, rendering, threadgroup buffer arguments
 (`setThreadgroupMemoryLength:atIndex:`; static `threadgroup` arrays work),
 scratch memory (kernels that spill registers or index private arrays),
 indirect dispatch, and argument buffers. A kernel that needs one of these
@@ -48,6 +56,14 @@ threadgroup count times the threadgroup size, also for `dispatchThreads:`.
   ACO for a fixed threadgroup size. A pipeline compiles 64x1x1 when created,
   to report errors and size `maxTotalThreadsPerThreadgroup`, and any other
   size the first time it's dispatched with it.
+- **Textures are linear.** `aco/paco_texture.c` lays a texture out as rows of
+  texels, so the copy kernel can fill and read it, and makes the descriptor the
+  GPU's image instructions use. The pixel format is in the descriptor, so a
+  kernel compiles once for all of them. Descriptors follow the buffers' entries
+  in the binding table (`amdgpu/paco.h`). They name GB_TILE_MODE8, which must
+  be amdgpu's (linear aligned): start the card with
+  `gfx-init --tiling card.rec`. Linear is slower to sample than tiled.
+  `aco/test/test.sh` checks layouts, descriptors and kernels without a GPU.
 - **Blits are Metal kernels.** The fill and copy kernels are Pectin's own
   (`compiler/mfcs_fill_buffer.metal`, `mfcs_copy_bytes.metal`),
   compiled for gfx803 by `pectin-aco` when the bundle is built.

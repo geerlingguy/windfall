@@ -6,7 +6,9 @@
  * Kernel ABI (see aco/pectin_aco.c):
  *   s[0:1]  VRAM address of the binding table: PACO_TABLE_SLOTS entries of
  *           PACO_TABLE_ENTRY_BYTES { address lo, address hi, size, 0 },
- *           indexed by Metal [[buffer(n)]] slot
+ *           indexed by Metal [[buffer(n)]] slot; a kernel with textures or
+ *           samplers finds their descriptors behind the buffers it uses
+ *           (paco_texture_offset, paco_sampler_offset)
  *   s[2:4]  grid size in threadgroups (x, y, z)
  *   s5..s7  threadgroup id (x, y, z), loaded by the hardware (TGID_*_EN)
  *   v0..v2  thread position in the threadgroup (TIDIG_COMP_CNT 2)
@@ -17,10 +19,16 @@
 #include <stdint.h>
 
 #define PACO_MAGIC 0x4f434150u /* "PACO" */
-#define PACO_VERSION 1u
+#define PACO_VERSION 2u
 #define PACO_USER_SGPRS 5u
 #define PACO_TABLE_SLOTS 32u
 #define PACO_TABLE_ENTRY_BYTES 16u
+#define PACO_TEXTURE_SLOTS 32u
+#define PACO_TEXTURE_BYTES 32u /* a GFX8 image resource descriptor (T#) */
+#define PACO_SAMPLER_SLOTS 16u
+#define PACO_SAMPLER_BYTES 16u /* a sampler descriptor (S#) */
+#define PACO_TABLE_MAX_BYTES (PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES + PACO_TEXTURE_SLOTS * PACO_TEXTURE_BYTES + \
+                              PACO_SAMPLER_SLOTS * PACO_SAMPLER_BYTES)
 
 struct paco_header {
    uint32_t magic;
@@ -36,7 +44,30 @@ struct paco_header {
    uint32_t num_sgprs;
    uint32_t num_vgprs;
    uint32_t write_mask;     /* buffer slots the kernel may store to or atomically update */
-   uint32_t reserved;
+   uint32_t texture_mask;   /* Metal texture slots the kernel uses */
+   uint32_t texture_write_mask; /* ... of those, the ones it stores to */
+   uint32_t sampler_mask;   /* Metal sampler slots the kernel uses (constexpr samplers are in the code) */
 };
+
+/* The binding table holds only what the kernel uses, since the CPU writes it over PCIe for every
+ * dispatch: buffer entries up to the highest slot used, then a descriptor for each texture slot
+ * used, then for each sampler slot used. Byte offsets from the table's start: */
+static inline uint32_t paco_buffer_slots(const struct paco_header *h) {
+   if (h->buffer_mask) return 32u - (uint32_t)__builtin_clz(h->buffer_mask);
+   return h->texture_mask ? 0u : PACO_TABLE_SLOTS; /* 0: not declared, so all of them */
+}
+static inline uint32_t paco_texture_offset(const struct paco_header *h, uint32_t slot) {
+   return ((paco_buffer_slots(h) * PACO_TABLE_ENTRY_BYTES + 31u) & ~31u) +
+          PACO_TEXTURE_BYTES * (uint32_t)__builtin_popcount(h->texture_mask & ((1u << slot) - 1u));
+}
+static inline uint32_t paco_sampler_offset(const struct paco_header *h, uint32_t slot) {
+   return ((paco_buffer_slots(h) * PACO_TABLE_ENTRY_BYTES + 31u) & ~31u) +
+          PACO_TEXTURE_BYTES * (uint32_t)__builtin_popcount(h->texture_mask) +
+          PACO_SAMPLER_BYTES * (uint32_t)__builtin_popcount(h->sampler_mask & ((1u << slot) - 1u));
+}
+static inline uint32_t paco_table_bytes(const struct paco_header *h) {
+   if (!h->texture_mask && !h->sampler_mask) return paco_buffer_slots(h) * PACO_TABLE_ENTRY_BYTES;
+   return paco_sampler_offset(h, 31);
+}
 
 #endif
