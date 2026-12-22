@@ -1774,6 +1774,7 @@ static int private_write(PectinPolarisBuffer *b, uint64_t offset, const void *sr
 }
 static int private_read(PectinPolarisBuffer *b, uint64_t offset, void *dst, uint64_t n) {
     if (b->_high || (gHost.cpu && n >= gHost.minBytes)) return stage_download(dst, b->_offset + offset, n);
+    vram_read_begin();
     vram_read_parallel(dst, b->_offset + offset, n);
     return 1;
 }
