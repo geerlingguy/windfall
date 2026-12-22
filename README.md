@@ -67,14 +67,14 @@ still builds it into its own kernel.
 You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. Both have
 it on their main branch since Dec 22, 2026. On an older one, the installer says so and changes nothing.
 
-Metal compute needs nothing else. The desktop also needs a host that **shares its display** through the slot, which
-neither main branch does yet; for Pectin, use
-[this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6). Without it, `windfall mirror`
-doesn't work, and a desktop drawn by the card is slow, because the CPU copies every frame back: window drags on an
-RX 460 ran at about 17 fps, against 59 fps with that branch.
+Metal compute needs nothing else. The desktop also needs a host that **shares its display** through the slot. Pectin's
+main branch does since `72c8b22`; Malum's doesn't yet. Without it, `windfall mirror` doesn't work, and a desktop drawn
+by the card is slow.
 
-Tested on a Pi 5 with an RX 460, on that branch and on Pectin's main branch (`309dbc9`). Malum's slot has been tested
-on a Pi with a small test driver, but not with Windfall.
+For the desktop, keep a monitor or an HDMI EDID emulator (dummy plug) in the Pi's own HDMI port: macOS stops drawing
+without one.
+
+Tested on a Pi 5 with an RX 460. Malum's slot has been tested on a Pi with a small test driver, but not with Windfall.
 
 Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
 `brew install llvm lld meson ninja`):
@@ -101,7 +101,7 @@ The card starts at every boot and Metal compute apps can use it. Check it with
 | Update Windfall | `install` from the new package, then restart |
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
 | Show the Pi's desktop on the card's HDMI port (needs [display sharing](#raspberry-pi-5-pectin-or-malum), [details](amdgpu/README.md#extending-the-desktop)) | `sudo windfall mirror on` |
-| Let the card draw the desktop | `sudo windfall desktop card.rec pipelines.bin`, then restart |
+| Let the card draw the desktop (use it with the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
 | Go back to the Pi's GPU, with the card for Metal compute only ([details](#switching-the-desktop-off-and-on)) | `sudo windfall desktop off`, then restart |
 | Let the card draw the desktop again | `sudo /usr/local/windfall/windfall-desktop on`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
@@ -117,6 +117,10 @@ interface, and nothing in it is about Windfall.
 
 `mirror on` lets your account run `pectin-amdgpu` as root without a password, because the login item that copies the
 picture can't ask for one. It needs a host that shares its display through the slot (the four `scanout` functions).
+
+Keep the mirror on when the card draws the desktop. The mirror also sends the card's picture to the Pi's screen, and
+without it the CPU copies every frame: window drags on an RX 460 run at 52-60 fps with the mirror and about 18 fps
+without.
 
 **The desktop drawn by the card** (radeonsi; tested on the RX 460) needs `card.rec`, a [recording](#card-recording) of
 the same card model. `pipelines.bin` is optional: it lists the shaders to build at boot, as an earlier run logged them,

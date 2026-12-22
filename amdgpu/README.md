@@ -59,9 +59,11 @@ The agent waits until `gfx-init` has run after each boot, or runs it itself when
 
 Where each part lives: the mirror (`desktop --scanout`, `modeset --crtc`, `desk-auto.sh`, `desk-agent.sh`)
 is Windfall's; keeping the Pi's display alive while the mirror runs is in Pectin's display driver
-(`drivers/display/display_bcm2712.cpp`), because macOS stops drawing a display it is told is gone.
+(`drivers/display/display_bcm2712.cpp`), because macOS stops drawing a display it is told is gone. That last part is
+only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6), not on Pectin's
+main branch, where the Pi's HDMI port needs a monitor or an EDID emulator all the time.
 
-What works on a Pi 5 with Pectin 7603996 or later (`pectin_dual_hdmi=1` too):
+What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
 
 | Pi's HDMI0 | Card ports | Result |
 |---|---|---|
