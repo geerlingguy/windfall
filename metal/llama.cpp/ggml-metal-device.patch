@@ -72,7 +72,7 @@ index 33cc74e..58ee282 100644
              if (dev->mtl_device) {
                  dev->mtl_queue = [dev->mtl_device newCommandQueue];
                  if (dev->mtl_queue == nil) {
-@@ -1169,6 +1186,21 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+@@ -1169,6 +1186,17 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                  dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
  
                  dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
@@ -83,10 +83,6 @@ index 33cc74e..58ee282 100644
 +                    dev->props.has_simdgroup_reduction = atoi(getenv("GGML_METAL_SIMDGROUP_REDUCTION")) != 0;
 +                }
 +
-+                // GGML_METAL_SIMDGROUP_MM=1: the device has 8x8 simdgroup_matrix operations
-+                if (getenv("GGML_METAL_SIMDGROUP_MM") != NULL) {
-+                    dev->props.has_simdgroup_mm = atoi(getenv("GGML_METAL_SIMDGROUP_MM")) != 0;
-+                }
 +                // GGML_METAL_SIMDGROUP_MM=1: the device has 8x8 simdgroup_matrix operations
 +                if (getenv("GGML_METAL_SIMDGROUP_MM") != NULL) {
 +                    dev->props.has_simdgroup_mm = atoi(getenv("GGML_METAL_SIMDGROUP_MM")) != 0;

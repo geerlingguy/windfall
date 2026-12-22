@@ -571,6 +571,19 @@ static int gpu_wait_inner(uint32_t fence) {
     return 1;
 }
 static void gpu_wait_idle(void) { gpu_wait(gSubmitted); }
+/* The CPU reads VRAM through the card's HDP, which caches. Only the kernel can invalidate that cache, and WAIT does;
+ * a fence polled from here (gpu_wait_inner) does not. Without it, a small readback now and then returned what the CPU
+ * had written to the same place before (llama.cpp's test-backend-ops: 1 in 5546 "sentinel mismatch").
+ * PECTIN_POLARIS_HDP=0: off (A/B). */
+static void vram_read_begin(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("PECTIN_POLARIS_HDP") || atoi(getenv("PECTIN_POLARIS_HDP"));
+    if (!on || !gSubmitted) return;
+    const uint64_t w[2] = {gCompleted, 1000};
+    uint64_t last = 0;
+    uint32_t n = 1;
+    IOConnectCallScalarMethod(gPol.conn, WF_SEL_WAIT, w, 2, &last, &n);
+}
 static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
     const uint32_t fence = gpu_submit(ib, dwords);
     return fence && gpu_wait(fence);
@@ -733,6 +746,7 @@ static void ts_batch_start(void) {
 static void ts_batch_done(void) {
     if (!ts_mode() || !gTs.n) return;
     uint64_t t[kTsMax];
+    vram_read_begin();
     vram_read_any(t, gTs.at, 8u * (gTs.n + 1));
     for (uint32_t i = 0; i < gTs.n; ++i)
         if (t[i + 1] >= t[i]) prof_add(gTs.name[i], (double)(t[i + 1] - t[i]) / kTsHz);
@@ -1025,6 +1039,7 @@ static int stage_download(void *dst, uint64_t src, uint64_t n) {
                        batch_flush();
         gCopyTag = NULL;
         if (!ok) return 0;
+        vram_read_begin();
         vram_read_any((uint8_t *)dst + done, stage, len);
         done += len;
     }
@@ -1536,6 +1551,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
         }
     } else {
         const double t0 = now_s();
+        vram_read_begin();
         vram_read_parallel(_host + start, _offset + start, end - start);
         gStats.readT += now_s() - t0;
         gStats.readBytes += end - start;
@@ -2475,6 +2491,7 @@ static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
         if (gWatchAt[w] >= gPol.vramBytes) {
             if (!stage_download(gWatchNow[w], gWatchAt[w], gWatchLen[w])) return;
         } else {
+            vram_read_begin();
             vram_read_any(gWatchNow[w], gWatchAt[w], gWatchLen[w]);
         }
         if (!gWatchHaveSnap) {
@@ -2589,7 +2606,7 @@ static void nan_check_op(const PolarisOp *op) {
         n &= ~7ull;
         const uint64_t at = b->_offset + d->off[s];
         if (!n || (at & 7)) continue;
-        if (b->_high ? !stage_download(tmp, at, n) : (vram_read_any(tmp, at, n), 0)) continue;
+        if (b->_high ? !stage_download(tmp, at, n) : (vram_read_begin(), vram_read_any(tmp, at, n), 0)) continue;
         uint32_t bad = 0, first = 0;
         for (uint32_t i = 0; i < n / 4; ++i)
             if ((tmp[i] & 0x7f800000u) == 0x7f800000u && !bad++) first = i;

@@ -2014,6 +2014,33 @@ int main(int argc, char **argv) {
                     back = nil;
                     munmap(ro, roLen);
                 }
+                /* small uploads, then a small readback at the same place in VRAM, as llama.cpp's set and get tensor */
+                {
+                    enum { kSmall = 4096, kSets = 4, kRounds = 5000 };
+                    id<MTLBuffer> priv = [dev newBufferWithLength:kSmall * kSets options:MTLResourceStorageModePrivate];
+                    uint32_t *w = malloc(kSmall), stale = 0, wrong = 0;
+                    for (uint32_t n = 0; priv && w && n < kRounds; ++n) @autoreleasepool {
+                        for (uint32_t i = 0; i <= kSets; ++i) @autoreleasepool { /* the last one reads the first back */
+                            for (uint32_t j = 0; j < kSmall / 4; ++j) w[j] = i < kSets ? scan_hash(n * 8 + i) + j : 0;
+                            id<MTLBuffer> c = [dev newBufferWithBytesNoCopy:w length:kSmall
+                                                                    options:MTLResourceStorageModeShared deallocator:nil];
+                            run(q, ^(id<MTLBlitCommandEncoder> e) {
+                                if (i < kSets) [e copyFromBuffer:c sourceOffset:0 toBuffer:priv destinationOffset:i * kSmall size:kSmall];
+                                else [e copyFromBuffer:priv sourceOffset:0 toBuffer:c destinationOffset:0 size:kSmall];
+                            });
+                        }
+                        uint32_t bad = 0, old = 0;
+                        for (uint32_t j = 0; j < kSmall / 4; ++j) {
+                            bad += w[j] != scan_hash(n * 8) + j;
+                            old += w[j] == scan_hash(n * 8 + kSets - 1) + j;
+                        }
+                        wrong += bad != 0;
+                        stale += old != 0;
+                    }
+                    if (wrong) printf("  %u of %u readbacks wrong, %u with bytes of the last upload\n", wrong, kRounds, stale);
+                    check(priv && w && !wrong, @"4 KiB readbacks after 4 KiB uploads");
+                    free(w);
+                }
                 /* over 4 GiB in one fill, as llama.cpp clears a large KV cache */
                 [huge removeAllObjects];
                 const NSUInteger over = (4ull << 30) + 4096;
