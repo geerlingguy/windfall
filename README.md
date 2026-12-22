@@ -42,8 +42,8 @@ usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 | RX 540, RX 550 | Polaris 12 | 1002:6980-699f | `polaris12_*` | Untested (new, from amdgpu's tables) | Untested |
 | Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
 
-The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) is being brought up: `pectin-amdgpu` has code to post it and
-run a first compute shader, tested on a simulated card only. Nothing else here supports it yet.
+The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) is being brought up: `pectin-amdgpu` posts it and runs a
+first compute shader on it, so far only under Linux on the Altra. Nothing else here supports it yet.
 
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));

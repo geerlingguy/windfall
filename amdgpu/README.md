@@ -97,7 +97,14 @@ The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/lin
 
 Only `info`, `regs`, `post`, `gfx-status`, `gfx-test` and `fw-check` know this card; the other commands stop with a message. [gfx10.cpp](gfx10.cpp) follows Linux 6.18's amdgpu: it reads the card's IP discovery table, sets up the memory hubs for VMID 0, starts the PSP's own firmware, has the PSP check and load the rest (`navy_flounder_*.bin`: `sos`, `smc`, `sdma`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`), waits for the RLC, then starts the GFX ring. The tests are a register write from the ring, a fence, and a wave32 compute shader whose 4096 threads each store their number. Everything the card touches is in the first 224 MiB of VRAM. There is no power management yet, so the card stays at its boot clocks.
 
-The PSP starts once per reset. After amdgpu or `gfx-test` has run, reset the card (on Linux, `echo 1 > /sys/bus/pci/devices/ADDRESS/reset`), then run `post` and `gfx-test`. **Not yet run on a card**: `ci/gfx10_sim.sh` checks the order of the steps, the addresses and the packets against a simulated one.
+The PSP starts once per reset. After amdgpu or `gfx-test` has run, reset the card (on Linux, `echo 1 > /sys/bus/pci/devices/ADDRESS/reset`), then run `post` and `gfx-test`. If that reset leaves C2PMSG_81 set, reset the bus above the card instead.
+
+It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bus resets out of seven. `ci/gfx10_sim.sh` checks the order of the steps, the addresses and the packets against a simulated card, which also enforces what the real one taught us:
+
+- The graphics ring does nothing while the compute microcontrollers (MEC) are halted, even if they have no work.
+- The constant engine reads address 0 when a ring starts. A fault there halts the command processor, so the VMID 0 page table must map it.
+- Shaders don't work in VMID 0: they fetched `0xffffffff` instead of their code, without a fault. They run in VMID 1, from an indirect buffer.
+- The CPU's VRAM mapping must be plain device memory on the Altra: a write-combined one loses some writes.
 
 ## Metal kernels
 

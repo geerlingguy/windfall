@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -66,6 +67,20 @@ struct Card {
             return &sink;
         }
         return &vram[(mc - kFbMc) / 4];
+    }
+
+    // Dword at a GPU address in a VMID with one flat page table; VMID 0 also sees VRAM directly.
+    uint32_t *virt(uint32_t vmid, uint64_t va) {
+        if (!vmid && va >= kFbMc) return at(va);
+        const uint32_t lo = vmid ? REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32) : REG(GC, GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32);
+        const uint32_t end = vmid ? REG(GC, GCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32) : REG(GC, GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32);
+        const uint32_t cntl = reg[vmid ? REG(GC, GCVM_CONTEXT1_CNTL) : REG(GC, GCVM_CONTEXT0_CNTL)];
+        const uint64_t table = (uint64_t(reg[lo + 1]) << 32 | reg[lo]) & ~0xfffull;
+        if (!(cntl & 1) || va >> 12 > reg[end]) return bad("page fault: no page table here", va), at(kFbMc);
+        const uint32_t *e = at(table - kFbPa + kFbMc + (va >> 12) * 8);
+        const uint64_t pte = uint64_t(e[1]) << 32 | e[0];
+        if ((pte & 0x71) != 0x71) return bad("page fault: a page without all rights", va), at(kFbMc);
+        return at((pte & 0xfffffffff000ull) - kFbPa + kFbMc + (va & 0xfff));
     }
 
     void bootloader(uint32_t cmd) {
@@ -131,34 +146,30 @@ struct Card {
         *at(uint64_t(f.fence_addr_hi) << 32 | f.fence_addr_lo) = f.fence_value;
     }
 
-    void dispatch(uint32_t groups, uint32_t initiator) {
+    void dispatch(uint32_t vmid, uint32_t groups, uint32_t initiator) {
         ++dispatches;
+        if (!vmid) return bad("a shader in VMID 0, where the real card fetches garbage", 0);
         const auto sh = [&](uint32_t r) { return reg[r]; };
         const uint64_t code = uint64_t(sh(REG(GC, COMPUTE_PGM_HI))) << 40 | uint64_t(sh(REG(GC, COMPUTE_PGM_LO))) << 8;
         const uint64_t out = uint64_t(sh(REG(GC, COMPUTE_USER_DATA_1))) << 32 | sh(REG(GC, COMPUTE_USER_DATA_0));
         const uint32_t threads = sh(REG(GC, COMPUTE_NUM_THREAD_X));
-        const uint32_t *p = at(code), *end = p;
-        while (end < p + 256 && *end != 0xbf810000) ++end; // s_endpgm
-        if (end == p + 256) return bad("no shader at COMPUTE_PGM", code);
+        uint32_t i = 0;
+        while (i < 256 && *virt(vmid, code + i * 4) != 0xbf810000) ++i; // s_endpgm
+        if (i == 256) return bad("no shader at COMPUTE_PGM", code);
         if (!(initiator & 1) || !(initiator & COMPUTE_DISPATCH_INITIATOR__CS_W32_EN_MASK)) bad("odd dispatch", initiator);
         if (!sh(REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE0)) || !sh(REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE1)))
             bad("no shader engine may run the shader", 0);
-        for (uint32_t i = 0; i < groups * threads; ++i) *at(out + i * 4) = 0xc0de0000 | i;
-        if (fault == SHADER_WRONG) *at(out + 400) = 0;
+        for (i = 0; i < groups * threads; ++i) *virt(vmid, out + i * 4) = 0xc0de0000 | i;
+        if (fault == SHADER_WRONG) *virt(vmid, out + 400) = 0;
     }
 
-    void command_processor(uint32_t wptr) {
-        if (!autoload || reg[REG(GC, CP_ME_CNTL)] & (CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK)) return;
-        const uint64_t ring =
-            (uint64_t(reg[REG(GC, CP_RB0_BASE_HI)]) << 32 | reg[REG(GC, CP_RB0_BASE)]) << 8;
-        const uint32_t dwords = 2u << (reg[REG(GC, CP_RB0_CNTL)] & CP_RB0_CNTL__RB_BUFSZ_MASK);
-        const auto next = [&] { return *at(ring + (rptr++ % dwords) * 4); };
-        while (rptr < wptr) {
+    void packets(uint32_t vmid, uint64_t &left, const std::function<uint32_t()> &next) {
+        while (left) {
             const uint32_t h = next(), op = h >> 8 & 0xff;
             uint32_t n = (h >> 16 & 0x3fff) + 1;
             if (h >> 30 != 3) return bad("not a type 3 packet", h);
             if (op == PACKET3_NOP && n == 0x4000) continue;
-            if (rptr + n > wptr) return bad("a packet runs past the write pointer", h);
+            if (n > left) return bad("a packet runs past the end of its buffer", h);
             std::vector<uint32_t> b(n);
             for (uint32_t &v : b) v = next();
             const auto set = [&](uint32_t base) {
@@ -168,19 +179,38 @@ struct Card {
             case PACKET3_SET_UCONFIG_REG: set(PACKET3_SET_UCONFIG_REG_START); break;
             case PACKET3_SET_SH_REG: set(PACKET3_SET_SH_REG_START); break;
             case PACKET3_SET_CONTEXT_REG: set(PACKET3_SET_CONTEXT_REG_START); break;
-            case PACKET3_DISPATCH_DIRECT: dispatch(b[0] * b[1] * b[2], b[3]); break;
+            case PACKET3_DISPATCH_DIRECT: dispatch(vmid, b[0] * b[1] * b[2], b[3]); break;
             case PACKET3_RELEASE_MEM:
                 if (n != 7) bad("RELEASE_MEM has the wrong length", n);
-                else *at(uint64_t(b[3]) << 32 | b[2]) = b[4];
+                else *virt(vmid, uint64_t(b[3]) << 32 | b[2]) = b[4];
                 break;
             case PACKET3_ACQUIRE_MEM:
                 if (n != 7) bad("ACQUIRE_MEM has the wrong length", n);
                 break;
+            case PACKET3_INDIRECT_BUFFER: {
+                uint64_t va = uint64_t(b[1]) << 32 | b[0];
+                const uint32_t in = b[2] >> 24 & 0xf;
+                if (vmid) bad("a command buffer inside a command buffer", va);
+                uint64_t rest = b[2] & 0xfffff;
+                packets(in, rest, [&] { --rest; return *virt(in, (va += 4) - 4); });
+                break;
+            }
             case PACKET3_PREAMBLE_CNTL: case PACKET3_CONTEXT_CONTROL: case PACKET3_CLEAR_STATE:
             case PACKET3_SET_BASE: case PACKET3_EVENT_WRITE: break;
             default: bad("unknown packet", h);
             }
         }
+    }
+
+    void command_processor(uint32_t wptr) {
+        if (reg[REG(GC, CP_MEC_CNTL)]) return; // the real PFP waits for the MECs
+        if (!autoload || reg[REG(GC, CP_ME_CNTL)] & (CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK)) return;
+        const uint64_t ring =
+            (uint64_t(reg[REG(GC, CP_RB0_BASE_HI)]) << 32 | reg[REG(GC, CP_RB0_BASE)]) << 8;
+        const uint32_t dwords = 2u << (reg[REG(GC, CP_RB0_CNTL)] & CP_RB0_CNTL__RB_BUFSZ_MASK);
+        virt(0, 0); // the real CE reads address 0 when a ring starts
+        uint64_t left = wptr - rptr;
+        packets(0, left, [&] { --left; return *at(ring + (rptr++ % dwords) * 4); });
     }
 
     uint32_t rd(uint32_t r) {
@@ -234,6 +264,7 @@ struct Card {
         reg[REG(GC, GCMC_VM_FB_LOCATION_BASE)] = uint32_t(kFbMc >> 24);
         reg[REG(GC, GCMC_VM_FB_OFFSET)] = uint32_t(kFbPa >> 24);
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK | CP_ME_CNTL__CE_HALT_MASK;
+        reg[REG(GC, CP_MEC_CNTL)] = CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK;
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();

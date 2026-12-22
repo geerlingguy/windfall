@@ -22,6 +22,7 @@
 #include <ctime>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -81,7 +82,7 @@ constexpr uint64_t kMiB = 1u << 20;
 constexpr uint64_t kPspBuf = 128 * kMiB; // 1 MiB, 1 MiB aligned: images for the PSP's bootloader
 constexpr uint64_t kPspRing = 129 * kMiB, kPspCmd = kPspRing + 0x1000, kPspFence = kPspRing + 0x2000;
 constexpr uint64_t kFaultPage = kPspRing + 0x3000;
-constexpr uint64_t kGartTable = 130 * kMiB; // 64 MiB of GART: 16384 entries of 8 bytes, all invalid
+constexpr uint64_t kGartTable = 130 * kMiB; // 64 MiB of GART: 16384 entries of 8 bytes
 constexpr uint64_t kGartBytes = 64 * kMiB, kGartTableBytes = kGartBytes / 4096 * 8;
 constexpr uint64_t kImages = 136 * kMiB, kImagesEnd = 160 * kMiB;
 constexpr uint64_t kGfxRing = 160 * kMiB;
@@ -89,6 +90,9 @@ constexpr uint32_t kRingBytes = 64u << 10;
 constexpr uint64_t kGfxWb = kGfxRing + kRingBytes; // +0 read pointer, +64 write pointer, +128 fence
 constexpr uint64_t kCsb = kGfxWb + 0x1000;
 constexpr uint64_t kShader = kCsb + 0x4000, kShaderOut = kShader + 0x1000;
+constexpr uint64_t kIb = kShaderOut + 0x8000;
+constexpr uint64_t kGartWork = kMiB; // the MiB at kGfxRing, seen through the page table of VMIDs 0 and 1
+constexpr uint64_t gart(uint64_t off) { return off - kGfxRing + kGartWork; }
 constexpr uint64_t kTmr = 192 * kMiB; // the PSP's own memory; its size comes from the TOC
 constexpr uint64_t kWorkEnd = 224 * kMiB;
 
@@ -506,11 +510,11 @@ bool load_firmware(const char *dir, Firmware &fw) {
         }                                                                                                          \
     } while (0)
 
-// gmc_v10_0_flush_gpu_tlb for VMID 0 on engine 17, without the semaphore (power gating is off).
+// gmc_v10_0_flush_gpu_tlb for VMIDs 0 and 1 on engine 17, without the semaphore (power gating is off).
 #define FLUSH_HUB(g, IP, P, ok)                                                                                    \
     do {                                                                                                           \
         const uint32_t eng = 17 * (mm##P##VM_INVALIDATE_ENG1_REQ - mm##P##VM_INVALIDATE_ENG0_REQ);                 \
-        const uint32_t req = FIELD(P##VM_INVALIDATE_ENG0_REQ, PER_VMID_INVALIDATE_REQ, 1) |                        \
+        const uint32_t req = FIELD(P##VM_INVALIDATE_ENG0_REQ, PER_VMID_INVALIDATE_REQ, 3) |                        \
                              FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PTES, 1) |                             \
                              FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE0, 1) |                             \
                              FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE1, 1) |                             \
@@ -521,7 +525,15 @@ bool load_firmware(const char *dir, Firmware &fw) {
     } while (0)
 
 bool start_memory_hubs(Gpu &g) {
-    g.fill(kGartTable, kGartTableBytes, 0);
+    // The CE reads address 0 when a ring starts, and a fault there halts the CP: every page is one zeroed page of VRAM.
+    // amdgpu_vm.h: AMDGPU_PTE_VALID, EXECUTABLE, READABLE, WRITEABLE; MTYPE_NV10(UC)
+    const uint64_t pte = g.pa(kFaultPage) | 0x71 | uint64_t(kMtypeUc) << 48;
+    for (uint64_t i = 0; i < kGartTableBytes; i += 8) {
+        const uint64_t page = i / 8 - kGartWork / 4096;
+        const uint64_t e = page < 256 ? (pte & ~0xffffff000ull) | g.pa(kGfxRing + page * 4096) : pte;
+        g.vw(kGartTable + i, uint32_t(e));
+        g.vw(kGartTable + i + 4, uint32_t(e >> 32));
+    }
     g.fill(kFaultPage, 0x1000, 0);
     g.wr(REG(NBIO, BIF_FB_EN), BIF_FB_EN__FB_READ_EN_MASK | BIF_FB_EN__FB_WRITE_EN_MASK);
     g.flush();
@@ -530,6 +542,20 @@ bool start_memory_hubs(Gpu &g) {
     uint32_t v = g.rd(REG(HDP, HDP_MISC_CNTL)); // hdp_v5_0_init_registers
     g.wr(REG(HDP, HDP_MISC_CNTL), v | HDP_MISC_CNTL__FLUSH_INVALIDATE_CACHE_MASK);
     g.flush();
+    // Shaders run in VMID 1 (gfxhub_v2_1_setup_vmid_config), here with one flat table: VMID 0's.
+    const uint64_t pt = g.pa(kGartTable) | 1, end = (kGartBytes - 1) >> 12;
+    v = g.rd(REG(GC, GCVM_CONTEXT1_CNTL));
+    SETF(v, GCVM_CONTEXT1_CNTL, ENABLE_CONTEXT, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, PAGE_TABLE_DEPTH, 0);
+    SETF(v, GCVM_CONTEXT1_CNTL, PAGE_TABLE_BLOCK_SIZE, 0);
+    SETF(v, GCVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
+    g.wr(REG(GC, GCVM_CONTEXT1_CNTL), v);
+    g.wr(REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32), uint32_t(pt));
+    g.wr(REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32), uint32_t(pt >> 32));
+    g.wr(REG(GC, GCVM_CONTEXT1_PAGE_TABLE_START_ADDR_LO32), 0);
+    g.wr(REG(GC, GCVM_CONTEXT1_PAGE_TABLE_START_ADDR_HI32), 0);
+    g.wr(REG(GC, GCVM_CONTEXT1_PAGE_TABLE_END_ADDR_LO32), uint32_t(end));
+    g.wr(REG(GC, GCVM_CONTEXT1_PAGE_TABLE_END_ADDR_HI32), uint32_t(end >> 32));
     bool mm = false, gc = false;
     FLUSH_HUB(g, MMHUB, MM, mm);
     FLUSH_HUB(g, GC, GC, gc);
@@ -805,6 +831,34 @@ void submit(Gpu &g, std::vector<uint32_t> p) {
     g.wr(REG(GC, CP_RB0_WPTR_HI), 0);
 }
 
+// Where each microcontroller runs: one address is a wait or a halt, a few are a polling loop.
+void print_microcode(const Gpu &g) {
+    const struct { const char *name; uint32_t reg; } pcs[] = {
+        {"PFP", REG(GC, CP_PFP_INSTR_PNTR)}, {"ME", REG(GC, CP_ME_INSTR_PNTR)}, {"CE", REG(GC, CP_CE_INSTR_PNTR)},
+        {"MEC1", REG(GC, CP_MEC1_INSTR_PNTR)}, {"MEC2", REG(GC, CP_MEC2_INSTR_PNTR)},
+    };
+    for (const auto &p : pcs) {
+        std::map<uint32_t, unsigned> seen;
+        for (int i = 0; i < 2000; ++i) ++seen[g.rd(p.reg)];
+        printf("  %-4s at", p.name);
+        int n = 0;
+        for (const auto &e : seen)
+            if (n++ < 12) printf(" 0x%x (%u)", e.first, e.second);
+        printf("%s\n", n > 12 ? " ..." : "");
+    }
+    const struct { const char *name; uint32_t reg; } regs[] = {
+        {"CP_ME_CNTL", REG(GC, CP_ME_CNTL)}, {"CP_INT_STATUS_RING0", REG(GC, CP_INT_STATUS_RING0)},
+        {"CPG_UTCL1_STATUS", REG(GC, CPG_UTCL1_STATUS)}, {"CPF_UTCL1_STATUS", REG(GC, CPF_UTCL1_STATUS)},
+        {"CPG_UTCL1_ERROR", REG(GC, CPG_UTCL1_ERROR)}, {"CP_FATAL_ERROR", REG(GC, CP_FATAL_ERROR)},
+        {"CP_GFX_ERROR", REG(GC, CP_GFX_ERROR)}, {"CP_RB0_BASE", REG(GC, CP_RB0_BASE)},
+        {"CP_RB0_BASE_HI", REG(GC, CP_RB0_BASE_HI)}, {"CP_RB_ACTIVE", REG(GC, CP_RB_ACTIVE)},
+        {"GCVM fault", REG(GC, GCVM_L2_PROTECTION_FAULT_STATUS)},
+    };
+    for (const auto &r : regs) printf("  %-20s 0x%08x\n", r.name, g.rd(r.reg));
+    printf("  CP_STAT 0x%08x BUSY 0x%08x STALLED 0x%08x 0x%08x 0x%08x\n", g.rd(REG(GC, CP_STAT)), g.rd(REG(GC, CP_BUSY_STAT)),
+           g.rd(REG(GC, CP_STALLED_STAT1)), g.rd(REG(GC, CP_STALLED_STAT2)), g.rd(REG(GC, CP_STALLED_STAT3)));
+}
+
 bool start_gfx(Gpu &g) {
     if (!wait_for([&] {
             return g.rd(REG(GC, CP_STAT)) == 0 &&
@@ -822,7 +876,7 @@ bool start_gfx(Gpu &g) {
     g.wr(REG(GC, RLC_CSIB_LENGTH), uint32_t(cs.size()));
     g.wr(REG(GC, RLC_SRM_CNTL),
          g.rd(REG(GC, RLC_SRM_CNTL)) | RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK | RLC_SRM_CNTL__SRM_ENABLE_MASK);
-    g.wr(REG(GC, CP_MEC_CNTL), CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK);
+    g.wr(REG(GC, CP_MEC_CNTL), 0); // the PFP waits at its start until the MECs run
 
     // gfx_v10_0_cp_gfx_resume, ring 0
     g.fill(kGfxRing, kRingBytes, 0);
@@ -858,9 +912,9 @@ bool start_gfx(Gpu &g) {
     SETF(v, CP_ME_CNTL, PFP_HALT, 0);
     SETF(v, CP_ME_CNTL, CE_HALT, 0);
     g.wr(REG(GC, CP_ME_CNTL), v);
-    if (!wait_reg(g, REG(GC, CP_STAT), ~0u, 0, 1000)) {
+    if (!wait_reg(g, REG(GC, CP_STAT), ~0u, 0, 1000)) { // Linux goes on as well
         printf("The command processor stays busy after starting (CP_STAT 0x%08x)\n", g.rd(REG(GC, CP_STAT)));
-        return false;
+        print_microcode(g);
     }
     std::vector<uint32_t> p = cs;
     p.insert(p.end(), {PACKET3(PACKET3_SET_BASE, 2), PACKET3_BASE_INDEX(CE_PARTITION_BASE), 0x8000, 0x8000});
@@ -906,11 +960,41 @@ constexpr uint32_t kStoreIds[] = { // llvm-mc -arch=amdgcn -mcpu=gfx1031
     0xbf810000,             // s_endpgm
 };
 
+// The shader waves still on the card (gfx_v10_0_read_wave_data).
+void print_waves(const Gpu &g) {
+    auto wave = [&](uint32_t w, uint32_t reg) {
+        g.wr(REG(GC, SQ_IND_INDEX), w | reg << SQ_IND_INDEX__INDEX__SHIFT);
+        return g.rd(REG(GC, SQ_IND_DATA));
+    };
+    unsigned found = 0;
+    for (uint32_t se = 0; se < 2; ++se)
+        for (uint32_t sa = 0; sa < 2; ++sa)
+            for (uint32_t inst = 0; inst < 24; ++inst) { // WGP << 2 | SIMD
+                g.wr(REG(GC, GRBM_GFX_INDEX), se << 16 | sa << 8 | inst);
+                for (uint32_t w = 0; w < 20; ++w) {
+                    const uint32_t status = wave(w, ixSQ_WAVE_STATUS);
+                    if (status == ~0u || !(status & SQ_WAVE_STATUS__VALID_MASK) || found++ >= 8) continue;
+                    printf("  wave SE%u SA%u WGP%u SIMD%u #%u: status 0x%08x pc 0x%x%08x inst 0x%08x trapsts 0x%08x ib_sts 0x%08x\n",
+                           se, sa, inst >> 2, inst & 3, w, status, wave(w, ixSQ_WAVE_PC_HI), wave(w, ixSQ_WAVE_PC_LO),
+                           wave(w, ixSQ_WAVE_INST_DW0), wave(w, ixSQ_WAVE_TRAPSTS), wave(w, ixSQ_WAVE_IB_STS));
+                }
+            }
+    for (uint32_t se = 0; se < 2; ++se) {
+        g.wr(REG(GC, GRBM_GFX_INDEX), 0x60000000 | se << 16);
+        printf("  SE%u: GRBM 0x%08x SPI active 0x%08x count %x %x %x %x dispatch 0x%08x pgm 0x%08x%08x\n", se,
+               g.rd(REG(GC, GRBM_STATUS_SE0) + se), g.rd(REG(GC, SPI_CSQ_WF_ACTIVE_STATUS)), g.rd(REG(GC, SPI_CSQ_WF_ACTIVE_COUNT_0)),
+               g.rd(REG(GC, SPI_CSQ_WF_ACTIVE_COUNT_1)), g.rd(REG(GC, SPI_CSQ_WF_ACTIVE_COUNT_2)), g.rd(REG(GC, SPI_CSQ_WF_ACTIVE_COUNT_3)),
+               g.rd(REG(GC, COMPUTE_DISPATCH_INITIATOR)), g.rd(REG(GC, COMPUTE_PGM_HI)), g.rd(REG(GC, COMPUTE_PGM_LO)));
+    }
+    g.wr(REG(GC, GRBM_GFX_INDEX), 0xe0000000);
+    printf("  %u waves on the card\n", found);
+}
+
 bool shader_test(Gpu &g) {
     g.copy(kShader, kStoreIds, sizeof kStoreIds);
     g.fill(kShader + sizeof kStoreIds, 256, 0xbf9f0000); // s_code_end: the prefetcher reads past the end
     g.fill(kShaderOut, kGroups * kThreads * 4, 0xdeadbeef);
-    const uint64_t code = g.mc(kShader) >> 8, out = g.mc(kShaderOut);
+    const uint64_t code = gart(kShader) >> 8, out = gart(kShaderOut);
     std::vector<uint32_t> p{PACKET3(PACKET3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0xa, // emit_mem_sync
                             PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_WB(1) |
                                 PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_WB(1) |
@@ -935,14 +1019,19 @@ bool shader_test(Gpu &g) {
                            FIELD(COMPUTE_DISPATCH_INITIATOR, ORDER_MODE, 1) |
                            FIELD(COMPUTE_DISPATCH_INITIATOR, CS_W32_EN, 1),
                        PACKET3(PACKET3_EVENT_WRITE, 0), 7u | 4u << 8}); // CS_PARTIAL_FLUSH
-    if (!run(g, "Compute shader", p)) return false;
+    // VMID 0 can't run shaders: the ring calls the packets in VMID 1 (gfx_v10_0_ring_emit_ib_gfx).
+    g.copy(kIb, p.data(), p.size() * 4);
+    p = {PACKET3(PACKET3_INDIRECT_BUFFER, 2), uint32_t(gart(kIb)), uint32_t(gart(kIb) >> 32), uint32_t(p.size()) | 1u << 24};
+    const bool finished = run(g, "Compute shader", p);
+    if (!finished) print_waves(g);
+    g.invalidate();
     unsigned wrong = 0;
     for (uint32_t i = 0; i < kGroups * kThreads; ++i) {
         const uint32_t v = g.vr(kShaderOut + i * 4), want = 0xc0de0000 | i;
         if (v != want && wrong++ < 4) printf("  word %u is 0x%08x, want 0x%08x\n", i, v, want);
     }
     printf("Compute shader: %u of %u words right\n", kGroups * kThreads - wrong, kGroups * kThreads);
-    return !wrong;
+    return finished && !wrong;
 }
 
 } // namespace
@@ -1007,6 +1096,7 @@ int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios) 
         submit(g, {PACKET3(PACKET3_SET_UCONFIG_REG, 1), scratch - PACKET3_SET_UCONFIG_REG_START, 0xdeadbeef});
         const bool ring = wait_reg(g, scratch, ~0u, 0xdeadbeef, 1000);
         printf("Ring test: %s (SCRATCH_REG0 0x%08x)\n", ring ? "passed" : "FAILED", g.rd(scratch));
+        if (!ring) print_microcode(g);
         return ring && run(g, "Fence test", {}) && shader_test(g);
     };
     const bool ok = steps();
