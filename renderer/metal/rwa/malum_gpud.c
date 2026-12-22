@@ -588,9 +588,10 @@ struct pool_buf {
     uint64_t seq; /* the fence of the last published frame that did */
 #endif
 };
-static struct pool_buf pool[64];
+#define POOL_MAX 256 /* buffers one frame can fill: 256 MiB at the smaller POOL_BUF */
+static struct pool_buf pool[POOL_MAX];
 static unsigned npool;
-static struct rwa_buffer *oversize[64];
+static struct rwa_buffer *oversize[POOL_MAX];
 static unsigned noversize;
 #ifdef WINDFALL_MIRROR
 #define POOL_BUF (1u << 20) /* small: on a host without snooping, every buffer a submission uses is flushed whole */
@@ -621,7 +622,7 @@ static int pool_alloc(const void *bytes, size_t len, struct rwa_buffer **out, si
 #else
     if (need > POOL_BUF) {
 #endif
-        if (noversize >= 64) return -1;
+        if (noversize >= POOL_MAX) return -1;
         struct rwa_buffer *b = rwa_buffer_create(dev, need, why, sizeof why);
         if (!b) return -1;
         memcpy(rwa_buffer_map(b), bytes, len);
@@ -636,7 +637,7 @@ static int pool_alloc(const void *bytes, size_t len, struct rwa_buffer **out, si
         if (i == npool && (r = pool_reclaim(0)) >= 0) i = (unsigned)r;
 #endif
         if (i == npool) {
-            struct rwa_buffer *b = npool < 64 ? rwa_buffer_create(dev, POOL_BUF, why, sizeof why) : NULL;
+            struct rwa_buffer *b = npool < POOL_MAX ? rwa_buffer_create(dev, POOL_BUF, why, sizeof why) : NULL;
 #ifdef WINDFALL_MIRROR
             if (!b && (r = pool_reclaim(1)) >= 0) { /* no memory for another: wait for a frame */
                 i = (unsigned)r - 1;
