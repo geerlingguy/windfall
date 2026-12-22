@@ -40,8 +40,9 @@ still builds it into its own kernel.
 ### Raspberry Pi 5 (Pectin or Malum)
 
 You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. The slot
-is new and **not in either upstream yet**: for Pectin it is one commit on
-[this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3ted6p). On a host without it, the
+is new and **not in either upstream yet**: for Pectin it is
+[this commit](https://github.com/geerlingguy/pectin/commit/1b5c812), or
+[this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3ted6p) with display sharing. On a host without it, the
 installer says so and changes nothing.
 
 Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
