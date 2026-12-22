@@ -20,7 +20,7 @@ For the Ampere session. macos-on-ampere `b8e63fc` is the baseline; Windfall's fi
   Linux backend, `post`, `mirror`, `regs`, the chip list and refusal are all kept.
 - **Metal bundle**: `metal/build-zig.sh` (needs `MALUM_METAL` = Malum's malum-metal directory for the arm64e slice).
   `metal/device.m` is now the Pi's newer one (heaps, host ring, async submission, etc.); `metal/sdk/` stubs may need
-  more declarations for it. The Pi-only WindowServer compositor is behind `WINDFALL_COMPOSITOR` and is off for Malum.
+  more declarations for it.
 - **radeonsi/**: winsys, patches and tests copied unmodified; the daemon-specific `build.sh`, `test/app.py` and
   `test/linux_source.py` were left in macos-on-ampere.
 

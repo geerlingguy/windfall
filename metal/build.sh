@@ -14,7 +14,6 @@
 # processes need its CDHashes in the kernel's trust cache, which kernel/build.py
 # adds when this bundle exists (rebuild the kernel after rebuilding it).
 # Without Apple's SDK (Malum, from Linux): metal/build-zig.sh.
-# WINDFALL_COMPOSITOR_INC=DIR (as for aco/build.sh): with the host compositor's kernels.
 # Metal loads it from /Library/GPUBundles/PectinPolaris.bundle.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -23,9 +22,7 @@ OUT="${WINDFALL_METAL_BUILD:-$PROJECT/build/polaris-metal}"
 ACOBUILD="${WINDFALL_ACO_BUILD:-$PROJECT/build/pectin-aco}"
 ACO="$ACOBUILD/pectin-aco"
 PACO="$ACOBUILD/libpaco.a"
-COMPOSITOR="${WINDFALL_COMPOSITOR_INC:-}"
 DEFS=(-I"$PROJECT/include" -I"$PROJECT/amdgpu" -I"$PROJECT/aco")
-[ -z "$COMPOSITOR" ] || DEFS+=(-DWINDFALL_COMPOSITOR=1 -I"$PROJECT/compositor" -I"$COMPOSITOR")
 LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
 BUNDLE="$OUT/PectinPolaris.bundle"
 mkdir -p "$OUT" "$BUNDLE/Contents/MacOS"

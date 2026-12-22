@@ -9,10 +9,6 @@
 # LLVM: LLVM_CONFIG (default Homebrew's on a Mac, llvm-config elsewhere); 21
 # or newer. Linux also needs meson, ninja, python3-mako and libexpat.
 #
-# WINDFALL_COMPOSITOR_INC=DIR adds the host's WindowServer compositor kernels
-# (compositor/: mfws shaders and QuartzCore AIR draws as compute kernels),
-# built from the host's mfws headers in DIR (Pectin: graphics/compositor).
-#
 # Usage: aco/build.sh [--reconfigure]
 #   then build/pectin-aco/pectin-aco --builtin fill_buffer -o fill.paco
 set -euo pipefail
@@ -22,7 +18,6 @@ ROOT="${WINDFALL_ACO_BUILD:-$PROJECT/build/pectin-aco}"
 INPUTS="${PECTIN_INPUTS:-$ROOT/inputs}"
 DEPS="$PROJECT/mesa"
 ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.2.tar.xz}"
-COMPOSITOR="${WINDFALL_COMPOSITOR_INC:-}"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 MESA="$ROOT/mesa"
 BUILD="$ROOT/mesa-build"
@@ -143,31 +138,16 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_compile.c" -o "$OBJ/paco_compile.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_texture.c" -o "$OBJ/paco_texture.o"
-EXTRA=()
-if [ -n "$COMPOSITOR" ]; then
-    # the host compositor's kernels: mfws's fragment shaders as compute kernels (compositor/mfws_polaris.c), and
-    # QuartzCore's AIR vertex/fragment shaders as compute kernels (compositor/air_polaris.c)
-    CFLAGS+=(-DWINDFALL_COMPOSITOR=1 -I"$PROJECT/compositor" -I"$COMPOSITOR")
-    "$CC" "${CFLAGS[@]}" -c "$PROJECT/compositor/mfws_polaris.c" -o "$OBJ/mfws_polaris.o"
-    "$CC" "${CFLAGS[@]}" -c "$PROJECT/compositor/air_polaris.c" -o "$OBJ/air_polaris.o"
-    EXTRA=("$OBJ/mfws_polaris.o" "$OBJ/air_polaris.o")
-fi
 "$CC" "${CFLAGS[@]}" -I"$LLVM_INC" -c "$HERE/pectin_aco.c" -o "$OBJ/pectin_aco.o"
 # libpaco.a: the compiler without its command line, for the PectinPolaris
 # Metal plug-in (metal/build.sh), with the Mesa archives it needs
 # listed in mesa.libs.
 rm -f "$ROOT/libpaco.a"
-"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" ${EXTRA[@]+"${EXTRA[@]}"} "$OBJ/air2nir.o" \
+"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o"
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$ROOT/mesa.libs"
-"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" ${EXTRA[@]+"${EXTRA[@]}"} \
+"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" \
     "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o" "${LIBS[@]/#/$BUILD/}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
 echo "built $ROOT/pectin-aco"
-if [ -n "$COMPOSITOR" ]; then
-    # the compositor kernels for common draw kinds: each must compile without scratch
-    "$ROOT/pectin-aco" --mfws
-    # the AIR draw kernels (QuartzCore-like vertex + fragment shaders): each must compile without scratch
-    "$ROOT/pectin-aco" --airp
-fi

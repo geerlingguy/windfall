@@ -251,7 +251,6 @@ card copies what changed into the hidden one of the Pi's two buffers and shows i
 | `amdgpu/` | `pectin-amdgpu`: posting, firmware, GFX ring bring-up, power management (Linux powerplay, fetched), display, desktop mirror | user space, root |
 | `compiler/`, `aco/` | `pectin-aco` and `libpaco.a`: Metal AIR to NIR to Mesa ACO to GCN code | build host and the bundle |
 | `metal/` | `PectinPolaris.bundle`, the Metal device, and `polaris-metal-test`; llama.cpp patches | Metal apps |
-| `compositor/` | WindowServer compositor kernels (Pectin only; needs Pectin's mfws headers) | WindowServer |
 | `radeonsi/` | Mesa radeonsi winsys for macOS (the all-in-VRAM desktop) | the desktop renderer |
 | `renderer/` | Project Malum's desktop renderer (`malum_gpud`) and its WindowServer plug-in; `desktop/windfall-desktop` runs it on the Pi | its own process, WindowServer |
 | `mesa/` | Patches to the pinned Mesa 26.3.2 | build |
@@ -269,7 +268,7 @@ Each host sets these in its glue header, and the kernel reports them in INFO so 
 | AGP aperture | `pectin-amdgpu gfx-init` | the kernel, at `HANDOFF` |
 | Service | IOGPU when IOGPUFamily is there | IOAccelerator |
 | Posting | the kext, before publish | `pectin-amdgpu post`, after publish |
-| Desktop | radeonsi renderer behind a switch, else compositor kernels; VRAM scanout | radeonsi renderer + cursor and flips |
+| Desktop | radeonsi renderer behind a switch, else the Pi's GPU; VRAM scanout | radeonsi renderer + cursor and flips |
 
 ## Build
 
