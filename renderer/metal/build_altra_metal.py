@@ -214,6 +214,7 @@ exports:
       - _IOSurfaceGetBytesPerRowOfPlane
       - _IOSurfaceGetPixelFormat
       - _IOSurfaceCopyValue
+      - _IOSurfaceRemoveValue
       - _IOSurfaceSetValue
 ...
 """,

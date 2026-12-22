@@ -1,18 +1,8 @@
-/* RavynV3DMetal.bundle v2.0 — Full macOS Metal.framework GPU Plugin for
- * Raspberry Pi 5 Broadcom VideoCore VII (V3D 7.1.7) over IOAccelV3DUserClient.
+/* The Metal plug-in WindowServer loads (RavynV3DMetal.bundle; Pectin links this file into PectinMetal.bundle).
  *
- * Built as a Universal Fat Mach-O (arm64 + arm64e) and installed at:
- *   /Library/GPUBundles/RavynV3DMetal.bundle
- * Loaded automatically by Apple's Metal.framework (+[MTLIOAccelDevice registerDevices])
- * for BOTH arm64e macOS apps and arm64 Apple Silicon apps!
- *
- * Backed by REAL VideoCore VII V3D 7.1.7 hardware:
- *   - MTLBuffer / MTLTexture: real V3D 7.1 MMU BOs + zero-copy IOSurface import
- *   - MTLBlitCommandEncoder: real V3D 7.1 Hardware TFU DMA blitter (up to 5,994 MB/s @ 4K!)
- *   - MTLComputeCommandEncoder: real V3D 7.1 16-QPU SIMD16 CSD (up to 258.2 GFLOPS!)
- *   - MTLRenderCommandEncoder: real V3D 7.1 Hardware RCL TLB clear + depth-buffered
- *     lit 3D triangle rasterizer + hardware-accelerated Liquid Glass frosted blur &
- *     vibrancy compositing + V3D TFU texture presentation!
+ * It started as Malum's plug-in for the Raspberry Pi 5's V3D and keeps that one's class names. Render passes, draws,
+ * compute and textures go to malum_gpud, which draws them on the Radeon; every buffer and texture here is plain memory.
+ * The CPU compositor below draws the passes the renderer doesn't take. Apps get the device in MalumAppMetal.m.
  */
 #include <math.h>
 #include <stddef.h>
@@ -61,18 +51,7 @@ extern void *memset(void *dst, int c, size_t n);
 extern int memcmp(const void *a, const void *b, size_t n);
 extern int printf(const char *fmt, ...);
 
-extern kern_return_t IOServiceOpen(mach_port_t svc, mach_port_t task, uint32_t type, mach_port_t *conn);
-extern kern_return_t IOServiceClose(mach_port_t conn);
 extern kern_return_t IORegistryEntryGetRegistryEntryID(mach_port_t entry, uint64_t *entryID);
-extern kern_return_t IOConnectCallMethod(mach_port_t conn, uint32_t sel,
-    const uint64_t *in, uint32_t inCnt, const void *inStruct, size_t inStructCnt,
-    uint64_t *out, uint32_t *outCnt, void *outStruct, size_t *outStructCnt);
-extern kern_return_t IOConnectCallStructMethod(mach_port_t conn, uint32_t sel,
-    const void *inStruct, size_t inStructCnt, void *outStruct, size_t *outStructCnt);
-extern kern_return_t IOConnectCallScalarMethod(mach_port_t conn, uint32_t sel,
-    const uint64_t *in, uint32_t inCnt, uint64_t *out, uint32_t *outCnt);
-extern kern_return_t IOConnectMapMemory64(mach_port_t conn, uint32_t memType,
-    mach_port_t task, mach_vm_address_t *addr, mach_vm_size_t *sz, uint32_t opts);
 extern uint32_t IOSurfaceGetID(void *surface);
 extern kern_return_t IOSurfaceLock(void *surface, uint32_t options, uint32_t *seed);
 extern kern_return_t IOSurfaceUnlock(void *surface, uint32_t options, uint32_t *seed);
@@ -89,7 +68,6 @@ extern size_t IOSurfaceGetBytesPerRowOfPlane(void *surface, size_t planeIndex);
 extern void *CFRetain(void *cf);
 extern void CFRelease(void *cf);
 
-#include "v3d71_hw_engine.h"
 #include "malum_gpu_proto.h"
 
 @class NSString, NSArray, NSError, Protocol, NSMethodSignature, NSInvocation;
@@ -481,51 +459,7 @@ static id ravyn_stub_signature(SEL sel) {
 - (NSString *)name;
 @end
 
-struct RavynV3dInfoOut {
-    uint32_t hubIdent0, hubIdent1, hubIdent2, hubIdent3;
-    uint32_t coreIdent0, coreIdent1, coreIdent2;
-    uint32_t ver, iprev, totalQpus, vaWidth, paWidth, boardRev;
-    uint32_t armCurHz, armMeasHz, armMaxHz;
-    uint32_t v3dCurHz, v3dMeasHz, v3dMaxHz;
-    uint32_t tempMilliC, throttled;
-    uint32_t selfTestPass, selfTestMBps;
-    uint32_t csdSelfTestPass, csdGflopsX10;
-    uint32_t fbBlitAvgUs;
-    uint64_t fbBlits, tfuJobs, clJobs, csdJobs;
-};
-
-struct V3dTfuJobReq {
-    uint32_t icfg, iia, iis, ica, iua, ioa, ios, ioc;
-    uint32_t coef[4];
-};
-
-struct V3dClJobReq {
-    uint32_t bclStart, bclEnd;
-    uint32_t rclStart, rclEnd;
-    uint32_t qma, qms, qts;
-};
-
-struct V3dCsdJobReq {
-    uint32_t cfg[7];
-    uint32_t cfg7;
-};
-
-/* Standard Metal 3D vertex layout supported natively by RavynV3DMTLRenderCommandEncoder:
- *   pos(x,y,z), normal(nx,ny,nz), color(r,g,b,a) = 10 floats (40 bytes/vertex)
- * Uniform buffer at vertex buffer index 1:
- *   mvp[16] (column-major 4x4), lightDir[4] (lx,ly,lz,ambient) = 20 floats (80 bytes)
- * Liquid Glass overlay descriptor at vertex buffer index 2 (optional, when pipeline == glass):
- *   x, y, w, h, radius, blurRadius, tintR, tintG, tintB, tintA, specStrength, pad = 12 floats */
-typedef struct {
-    float x, y, z;
-    float nx, ny, nz;
-    float r, g, b, a;
-} RavynMtlVertex;
-
-typedef struct {
-    float mvp[16];
-    float lightDir[4];
-} RavynMtlUniforms;
+/* a frosted panel of the CPU compositor, in pixels */
 
 typedef struct {
     float x, y, w, h;
@@ -542,21 +476,17 @@ typedef struct {
 @interface RavynV3DMTLBuffer : NSObject {
 @public
     RavynV3DMTLDevice *_device;
-    mach_port_t _conn;
-    uint32_t _boHandle;
-    uint32_t _gpuVa;
     NSUInteger _length;
     void *_contents;
     BOOL _isNoCopy;
     id _deallocator;
     NSString *_label;
 }
-- (instancetype)initWithDevice:(RavynV3DMTLDevice *)dev conn:(mach_port_t)conn length:(NSUInteger)len;
+- (instancetype)initWithDevice:(RavynV3DMTLDevice *)dev length:(NSUInteger)len;
 - (instancetype)initNoCopyWithDevice:(RavynV3DMTLDevice *)dev bytes:(void *)ptr length:(NSUInteger)len deallocator:(id)dealloc;
 - (void *)contents;
 - (NSUInteger)length;
 - (uint64_t)gpuAddress;
-- (uint32_t)boHandle;
 - (void)didModifyRange:(NSRange)range;
 - (id)device;
 - (NSString *)label;
@@ -566,14 +496,6 @@ typedef struct {
 @interface RavynV3DMTLTexture : NSObject {
 @public
     RavynV3DMTLDevice *_device;
-    mach_port_t _conn;
-    uint32_t _boHandle;
-    uint32_t _gpuVa;
-    uint32_t _uifBoHandle;
-    uint32_t _uifGpuVa;
-    uint32_t _uifLevel0Off;
-    uint32_t _uifMaxLevel;
-    int _uifDirty;
     uint32_t _resSlot;
     uint64_t _resId;
     uint32_t _ioLockOpts;
@@ -585,9 +507,9 @@ typedef struct {
     RavynV3DMTLBuffer *_parentBuf;
     NSUInteger _parentBufOff;
     int _srcKind;
+    uint32_t _writes; /* counts changes of _contents: a large texture is sent again after one */
     float _offX, _offY;
     BOOL _hasOffOrigin;
-    float *_depthBuf;
     NSString *_label;
     uint32_t _swizzle;
     int _isView;
@@ -607,8 +529,6 @@ typedef struct {
 - (NSUInteger)pixelFormat;
 - (NSUInteger)textureType;
 - (void *)contents;
-- (uint32_t)gpuVa;
-- (uint32_t)boHandle;
 - (uint64_t)gpuResourceID;
 - (void)didModifyData;
 - (id)device;
@@ -675,9 +595,6 @@ typedef struct {
 @public
     RavynV3DMTLDevice *_device;
     NSString *_fnName;
-    RavynV3DMTLBuffer *_shaderBo;
-    RavynV3DMTLBuffer *_uniformBo;
-    uint32_t _fmaInsns;
 #if TARGET_ALTRA
     char *_gpuText; /* the MG_PIPE payload */
     uint32_t _gpuSent;
@@ -695,7 +612,6 @@ typedef struct {
     NSString *_label;
     NSString *_vertName;
     NSString *_fragName;
-    int _isGlassMode;
     uint32_t _vstride[16], _vstep[16];
 #if TARGET_ALTRA
     char *_gpuText; /* the MG_PIPE payload */
@@ -798,9 +714,7 @@ typedef struct {
 @public
     RavynV3DMTLDevice *_device;
     id _queue;
-    mach_port_t _conn;
     NSUInteger _status;
-    double _gpuDurationSec;
     NSString *_label;
     id _schedHandlers[8];
     int _schedCount;
@@ -847,8 +761,6 @@ typedef struct {
     RavynV3DMTLComputePipelineState *_pso;
     RavynV3DMTLBuffer *_boundBufs[16];
     RavynV3DMTLTexture *_boundTexs[16];
-    uint8_t _inlineBytes[4][256];
-    NSUInteger _inlineLens[4];
 #if TARGET_ALTRA
     NSUInteger _boundOffs[16];
     void *_bytes[16]; /* of setBytes: */
@@ -893,9 +805,6 @@ typedef struct {
     BOOL _hasVp;
     MTLScissorRect _scissor;
     BOOL _hasScissor;
-    BOOL _cullBack;
-    BOOL _hwPassActive;
-    BOOL _wsHwPassActive;
     uint32_t _gpuEpoch;
 }
 - (void)setRenderPipelineState:(id)pso;
@@ -918,7 +827,6 @@ typedef struct {
 @interface RavynV3DMTLCommandQueue : NSObject {
 @public
     RavynV3DMTLDevice *_device;
-    mach_port_t _conn;
     NSString *_label;
 }
 - (id)commandBuffer;
@@ -930,79 +838,10 @@ typedef struct {
 
 static struct {
     mach_port_t accelPort;
-    mach_port_t conn;
     id accelService;
     uint64_t registryID;
-    uint32_t ver, iprev, totalQpus;
     uint64_t allocatedBytes;
-    /* Persistent V3D 7.1 RCL command-list & tile-alloc BOs for zero-alloc HW clear/render */
-    uint32_t rclClHandle, rclClVa;
-    uint8_t *rclClCpu;
-    uint32_t tileAllocHandle, tileAllocVa;
-    int rclTested, rclWorks;
-    int isWindowServer;
-    int useHwBo;
-    uint8_t *fbCpu;
-    uint32_t fbW, fbH, fbPitch, fbSize;
-    uint32_t fbGpuHandle, fbGpuVa;
-    RavynV3dHwCtx hwCtx;
 } gDev;
-
-static inline uint32_t ravyn_tex_ensure_gpu_va(RavynV3DMTLTexture *tex) {
-    if (!tex) return 0u;
-    if (tex->_gpuVa) return tex->_gpuVa;
-    if (tex->_iosurface && gDev.conn) {
-        uint32_t sid = IOSurfaceGetID(tex->_iosurface);
-        uint32_t h = 0, va = 0;
-        if (sid && ravyn_hw_import_iosurface(gDev.conn, sid, &h, &va, NULL)) {
-            tex->_boHandle = h;
-            tex->_gpuVa = va;
-            return va;
-        }
-    }
-    return 0u;
-}
-
-static inline uint32_t ravyn_tex_ensure_uif_va(RavynV3DMTLTexture *tex) {
-    if (!tex || !gDev.conn || (tex->_pixelFormat != 80u && tex->_pixelFormat != 81u)) return 0u;
-    if (tex->_width < 64 || tex->_height < 64 || (tex->_width & 15u) != 0 || (tex->_height & 7u) != 0) return 0u;
-    uint32_t linVa = ravyn_tex_ensure_gpu_va(tex);
-    if (!linVa) return 0u;
-    if (!tex->_uifGpuVa) {
-        uint32_t w = (uint32_t)tex->_width, h = (uint32_t)tex->_height;
-        uint32_t maxLevel = 0u;
-        /* Generate full hardware TFU mipmap chain (down to 16x16) for power-of-two textures >= 64x64 */
-        if ((w & (w - 1u)) == 0u && (h & (h - 1u)) == 0u && !getenv("RAVYN_NO_MIPS")) {
-            uint32_t m = w < h ? w : h;
-            while (m > 16u && maxLevel < 6u) { m >>= 1; maxLevel++; }
-        }
-        uint32_t level0Off = 0u, totalBytes = 0u;
-        ravyn_hw_uif_mip_layout(w, h, maxLevel, &level0Off, &totalBytes);
-        uint64_t ubytes = totalBytes;
-        uint64_t out3[3] = {0, 0, 0}; uint32_t oc = 3;
-        if (IOConnectCallScalarMethod(gDev.conn, 2 /* CREATE_BO */, &ubytes, 1, out3, &oc) != KERN_SUCCESS)
-            return 0u;
-        tex->_uifBoHandle = (uint32_t)out3[0];
-        tex->_uifGpuVa = (uint32_t)out3[1];
-        tex->_uifLevel0Off = level0Off;
-        tex->_uifMaxLevel = maxLevel;
-        tex->_uifDirty = 1;
-    }
-    if (tex->_uifDirty) {
-        if (tex->_boHandle) {
-            uint64_t sh = tex->_boHandle;
-            IOConnectCallScalarMethod(gDev.conn, 7 /* CACHE_SYNC */, &sh, 1, NULL, NULL);
-        }
-        if (ravyn_hw_tfu_linear_to_uif(gDev.conn, linVa, tex->_uifGpuVa + tex->_uifLevel0Off,
-                                       (uint32_t)tex->_width, (uint32_t)tex->_height,
-                                       (uint32_t)(tex->_pitch >> 2), tex->_uifMaxLevel, NULL)) {
-            tex->_uifDirty = 0;
-        } else {
-            return 0u;
-        }
-    }
-    return tex->_uifGpuVa + tex->_uifLevel0Off;
-}
 
 @interface RavynV3DMTLArchitecture : NSObject
 - (NSString *)name;
@@ -1051,203 +890,8 @@ RAVYN_RESOLVE_FALLBACK
 - (id)newSamplerStateWithDescriptor:(id)desc;
 @end
 
-/* =========================================================================
- * Helper: Real V3D 7.1 Hardware RCL (CT1) Tile-Buffer Clear (BGRA8 RASTER)
- * ========================================================================= */
-static inline void cl_u8(uint8_t **p, uint8_t v)  { *(*p)++ = v; }
-static inline void cl_u24(uint8_t **p, uint32_t v){ *(*p)++=v&0xff; *(*p)++=(v>>8)&0xff; *(*p)++=(v>>16)&0xff; }
-static inline void cl_u32(uint8_t **p, uint32_t v){
-    uint8_t *d = *p;
-    d[0] = (uint8_t)(v); d[1] = (uint8_t)(v >> 8); d[2] = (uint8_t)(v >> 16); d[3] = (uint8_t)(v >> 24);
-    *p = d + 4;
-}
-static inline void cl_u64(uint8_t **p, uint64_t v){
-    uint8_t *d = *p;
-    for (int i = 0; i < 8; ++i) d[i] = (uint8_t)(v >> (i * 8));
-    *p = d + 8;
-}
-
-static void cl_store_general(uint8_t **p, uint32_t buf, uint32_t va, uint32_t h, uint32_t stride, uint32_t fmt) {
-    cl_u8(p, 29);
-    uint64_t lo = (uint64_t)(buf & 0xf) | ((uint64_t)(fmt & 0x3f) << 12) |
-                  ((uint64_t)(stride & 0xfffff) << 28) | ((uint64_t)(h & 0xffff) << 48);
-    cl_u64(p, lo);
-    cl_u32(p, va);
-}
-
-static BOOL v3d_hw_rcl_clear_bgra(mach_port_t conn, RavynV3DMTLTexture *tex, uint32_t bgra, double *outSec) {
-    if (!tex || !tex->_gpuVa || !conn) return NO;
-    if (gDev.rclTested && !gDev.rclWorks) return NO;
-    if (!gDev.rclClCpu) {
-        uint64_t sz1 = 65536, sz2 = 262144, out3[3] = {0};
-        uint32_t oc = 3;
-        if (IOConnectCallScalarMethod(conn, 2, &sz1, 1, out3, &oc) != KERN_SUCCESS) return NO;
-        gDev.rclClHandle = (uint32_t)out3[0]; gDev.rclClVa = (uint32_t)out3[1];
-        mach_vm_address_t a = 0; mach_vm_size_t ms = 0;
-        if (IOConnectMapMemory64(conn, gDev.rclClHandle, mach_task_self(), &a, &ms, kIOMapAnywhere) != KERN_SUCCESS) return NO;
-        gDev.rclClCpu = (uint8_t *)(uintptr_t)a;
-        oc = 3;
-        if (IOConnectCallScalarMethod(conn, 2, &sz2, 1, out3, &oc) != KERN_SUCCESS) return NO;
-        gDev.tileAllocHandle = (uint32_t)out3[0]; gDev.tileAllocVa = (uint32_t)out3[1];
-    }
-
-    uint32_t w = (uint32_t)tex->_width, h = (uint32_t)tex->_height, stride = (uint32_t)tex->_pitch;
-    uint32_t tiles_x = (w + 63u) / 64u, tiles_y = (h + 63u) / 64u;
-    uint32_t st_w = 1, st_h = 1, fw_st, fh_st;
-    for (;;) {
-        fw_st = (tiles_x + st_w - 1) / st_w;
-        fh_st = (tiles_y + st_h - 1) / st_h;
-        if (fw_st < 256 && fh_st < 256 && fw_st * fh_st <= 256) break;
-        if (st_w < st_h) st_w++; else st_h++;
-    }
-
-    uint8_t *sub = gDev.rclClCpu;
-    uint32_t sub_start = gDev.rclClVa;
-    cl_u8(&sub, 125); /* TILE_COORDINATES_IMPLICIT */
-    cl_u8(&sub, 26);  /* END_OF_LOADS */
-    cl_store_general(&sub, 0, tex->_gpuVa, h, stride, 27 /* RGBA8 */);
-    cl_u8(&sub, 25);  /* CLEAR_RENDER_TARGETS */
-    cl_u8(&sub, 27);  /* END_OF_TILE_MARKER */
-    cl_u8(&sub, 18);  /* RETURN_FROM_SUB_LIST */
-    uint32_t sub_end = gDev.rclClVa + (uint32_t)(sub - gDev.rclClCpu);
-
-    uint8_t *rcl = gDev.rclClCpu + 256;
-    uint32_t rcl_start = gDev.rclClVa + 256;
-    cl_u8(&rcl, 121);
-    cl_u64(&rcl, ((uint64_t)w << 8) | ((uint64_t)h << 24) | (1ULL << 44) | (1ULL << 46) | (3ULL << 52) | (3ULL << 55));
-    cl_u8(&rcl, 121);
-    cl_u64(&rcl, 2ULL | (31ULL << 18) | (8ULL << 27) | ((uint64_t)bgra << 32));
-    cl_u8(&rcl, 121);
-    cl_u64(&rcl, 1ULL | (0x3f800000ULL << 16));
-    cl_u8(&rcl, 126); cl_u8(&rcl, 5);
-    cl_u8(&rcl, 123); cl_u32(&rcl, gDev.tileAllocVa & ~0x3fu);
-    cl_u8(&rcl, 122);
-    cl_u64(&rcl, (uint64_t)(st_w - 1) | ((uint64_t)(st_h - 1) << 8) | ((uint64_t)fw_st << 16) |
-                 ((uint64_t)fh_st << 24) | ((uint64_t)tiles_x << 32) | ((uint64_t)tiles_y << 44));
-    for (int i = 0; i < 2; ++i) {
-        cl_u8(&rcl, 124); cl_u24(&rcl, 0);
-        cl_u8(&rcl, 26);
-        cl_store_general(&rcl, 8, 0, 0, 0, 0);
-        if (i == 0) cl_u8(&rcl, 25);
-        cl_u8(&rcl, 27);
-    }
-    cl_u8(&rcl, 19);
-    cl_u8(&rcl, 20); cl_u32(&rcl, sub_start); cl_u32(&rcl, sub_end);
-    for (uint32_t sy = 0; sy < fh_st; ++sy)
-        for (uint32_t sx = 0; sx < fw_st; ++sx) {
-            cl_u8(&rcl, 23); cl_u8(&rcl, (uint8_t)sx); cl_u8(&rcl, (uint8_t)sy);
-        }
-    cl_u8(&rcl, 13);
-    uint32_t rcl_end = gDev.rclClVa + (uint32_t)(rcl - gDev.rclClCpu);
-    uint64_t sh = gDev.rclClHandle;
-    IOConnectCallScalarMethod(conn, 7, &sh, 1, NULL, NULL);
-
-    struct V3dClJobReq job;
-    memset(&job, 0, sizeof(job));
-    job.rclStart = rcl_start; job.rclEnd = rcl_end;
-    uint64_t dtUs = 0; uint32_t oc = 1;
-    kern_return_t kr = IOConnectCallMethod(conn, 5, NULL, 0, &job, sizeof(job), &dtUs, &oc, NULL, NULL);
-    gDev.rclTested = 1;
-    if (kr == KERN_SUCCESS) {
-        gDev.rclWorks = 1;
-        if (outSec) *outSec += (double)dtUs / 1e6;
-        uint64_t th = tex->_boHandle;
-        IOConnectCallScalarMethod(conn, 7, &th, 1, NULL, NULL);
-        return YES;
-    }
-    gDev.rclWorks = 0;
-    return NO;
-}
-
-/* =========================================================================
- * Helper: Fast 3D Depth-Buffered Lit Triangle Rasterizer + Liquid Glass Blur
- * ========================================================================= */
+/* ---- the CPU compositor ---- */
 static inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
-
-static void rasterize_lit_triangle(uint32_t *fb, float *zbuf, int W, int H, int stridePx,
-                                   const RavynMtlVertex *v0, const RavynMtlVertex *v1, const RavynMtlVertex *v2,
-                                   const RavynMtlUniforms *u, BOOL cullBack) {
-    const float *m = u->mvp;
-    float sx[3], sy[3], sz[3], sw[3];
-    float cr[3], cg[3], cb[3], ca[3];
-    const RavynMtlVertex *vs[3] = {v0, v1, v2};
-    float lx = u->lightDir[0], ly = u->lightDir[1], lz = u->lightDir[2], amb = u->lightDir[3];
-
-    for (int i = 0; i < 3; ++i) {
-        float x = vs[i]->x, y = vs[i]->y, z = vs[i]->z;
-        float cx = m[0]*x + m[4]*y + m[8]*z  + m[12];
-        float cy = m[1]*x + m[5]*y + m[9]*z  + m[13];
-        float cz = m[2]*x + m[6]*y + m[10]*z + m[14];
-        float cw = m[3]*x + m[7]*y + m[11]*z + m[15];
-        if (cw < 0.08f) return; /* Simple near-plane reject */
-        float invw = 1.0f / cw;
-        sx[i] = (cx * invw * 0.5f + 0.5f) * (float)W;
-        sy[i] = (0.5f - cy * invw * 0.5f) * (float)H;
-        sz[i] = cz * invw;
-        sw[i] = invw;
-
-        /* Directional diffuse + soft rim specular lighting */
-        float ndl = vs[i]->nx * lx + vs[i]->ny * ly + vs[i]->nz * lz;
-        if (ndl < 0.0f) ndl = 0.0f;
-        float lit = amb + (1.0f - amb) * ndl;
-        float spec = (ndl > 0.65f) ? ((ndl - 0.65f) * 0.55f) : 0.0f;
-        cr[i] = clamp01(vs[i]->r * lit + spec);
-        cg[i] = clamp01(vs[i]->g * lit + spec);
-        cb[i] = clamp01(vs[i]->b * lit + spec);
-        ca[i] = clamp01(vs[i]->a);
-    }
-
-    float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
-    if (cullBack && area >= 0.0f) return;
-    if (area > -1e-4f && area < 1e-4f) return;
-    float invArea = 1.0f / area;
-
-    int minX = (int)fminf(fminf(sx[0], sx[1]), sx[2]);
-    int maxX = (int)fmaxf(fmaxf(sx[0], sx[1]), sx[2]) + 1;
-    int minY = (int)fminf(fminf(sy[0], sy[1]), sy[2]);
-    int maxY = (int)fmaxf(fmaxf(sy[0], sy[1]), sy[2]) + 1;
-    if (minX < 0) minX = 0; if (maxX > W) maxX = W;
-    if (minY < 0) minY = 0; if (maxY > H) maxY = H;
-
-    float e0_dx = sy[1] - sy[2], e0_dy = sx[2] - sx[1];
-    float e1_dx = sy[2] - sy[0], e1_dy = sx[0] - sx[2];
-    float e2_dx = sy[0] - sy[1], e2_dy = sx[1] - sx[0];
-
-    /* Flat-color fast path when all 3 vertices share same color (arena floor/pillars/cubes!) */
-    uint32_t flatPx = ((uint32_t)(ca[0] * 255.0f) << 24) |
-                      ((uint32_t)(cr[0] * 255.0f) << 16) |
-                      ((uint32_t)(cg[0] * 255.0f) << 8)  |
-                      ((uint32_t)(cb[0] * 255.0f));
-    int isFlat = (fabsf(cr[0]-cr[1]) + fabsf(cr[0]-cr[2]) + fabsf(cg[0]-cg[1]) + fabsf(cb[0]-cb[2])) < 0.01f;
-    float px0 = (float)minX + 0.5f;
-
-    for (int y = minY; y < maxY; ++y) {
-        float py = (float)y + 0.5f;
-        float w0 = ((px0 - sx[1]) * e0_dx + (py - sy[1]) * e0_dy) * invArea;
-        float w1 = ((px0 - sx[2]) * e1_dx + (py - sy[2]) * e1_dy) * invArea;
-        float w2 = ((px0 - sx[0]) * e2_dx + (py - sy[0]) * e2_dy) * invArea;
-        float dw0 = e0_dx * invArea, dw1 = e1_dx * invArea, dw2 = e2_dx * invArea;
-        uint32_t *row = fb + y * stridePx;
-        float *zrow = zbuf + y * W;
-        for (int x = minX; x < maxX; ++x) {
-            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                float z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
-                if (z < zrow[x]) {
-                    zrow[x] = z;
-                    if (isFlat) {
-                        row[x] = flatPx;
-                    } else {
-                        uint32_t R = (uint32_t)((w0*cr[0] + w1*cr[1] + w2*cr[2]) * 255.0f);
-                        uint32_t G = (uint32_t)((w0*cg[0] + w1*cg[1] + w2*cg[2]) * 255.0f);
-                        uint32_t B = (uint32_t)((w0*cb[0] + w1*cb[1] + w2*cb[2]) * 255.0f);
-                        row[x] = 0xFF000000u | (R << 16) | (G << 8) | B;
-                    }
-                }
-            }
-            w0 += dw0; w1 += dw1; w2 += dw2;
-        }
-    }
-}
 
 /* Real macOS-27-style Liquid Glass panel: separable multi-pass frosted Gaussian blur
  * + rounded-corner SDF mask + luminous refraction rim + translucent vibrancy blend! */
@@ -1448,25 +1092,6 @@ static inline uint32_t ravyn_fp16_to_u8(uint16_t h) {
     if (v <= 0.0f) return 0u;
     if (v >= 1.0f) return 255u;
     return (uint32_t)(v * 255.0f + 0.5f);
-}
-
-static inline uint32_t ravyn_fp16_linear_to_srgb_u8(uint16_t h) {
-    float v = ravyn_fp16_to_f32(h);
-    if (v <= 0.0f) return 0u;
-    if (v >= 1.0f) return 255u;
-    float s;
-    if (v <= 0.0031308f) {
-        s = v * 12.92f;
-    } else {
-        /* Accurate x^(1/2.4) via nested sqrtf: 0.5 * v^(7/16) + 0.5 * v^(13/32) = v^0.422 ~= v^(1/2.37) */
-        float q4 = sqrtf(sqrtf(v));
-        float q8 = sqrtf(q4);
-        float q16 = sqrtf(q8);
-        s = 1.055f * (0.5f * q4 * q8 * (q16 + sqrtf(q16))) - 0.055f;
-    }
-    if (s <= 0.0f) return 0u;
-    if (s >= 1.0f) return 255u;
-    return (uint32_t)(s * 255.0f + 0.5f);
 }
 
 static inline uint32_t ravyn_xr10_to_u8(uint32_t c10) {
@@ -1802,80 +1427,6 @@ static void ravyn_blit_tex_clipped(uint8_t *dstBase, NSUInteger dstPitch, NSUInt
     }
 }
 
-static void ravyn_blit_tex_scaled(uint8_t *dstBase, NSUInteger dstPitch, NSUInteger dstLen,
-                                  NSUInteger dstW, NSUInteger dstH, NSUInteger dstPf,
-                                  NSUInteger dx, NSUInteger dy, NSUInteger dw, NSUInteger dh,
-                                  const uint8_t *srcBase, NSUInteger srcPitch, NSUInteger srcLen,
-                                  NSUInteger srcW, NSUInteger srcH, NSUInteger srcPf,
-                                  BOOL alphaBlend) {
-    ravyn_blit_tex_clipped(dstBase, dstPitch, dstLen, dstW, dstH, dstPf,
-                           dx, dy, dw, dh, 0, 0, dstW, dstH,
-                           srcBase, srcPitch, srcLen, NULL, 0, 0,
-                           srcW, srcH, srcPf, alphaBlend);
-}
-
-static void ravyn_dump_tex_ppm(const char *path, RavynV3DMTLTexture *tex, uint32_t outW, uint32_t outH) {
-    if (!path || !tex || !tex->_contents || !tex->_width || !tex->_height || !outW || !outH) return;
-    if (outW > 1920u) outW = 1920u;
-    if (outH > 1080u) outH = 1080u;
-    int fd = open(path, 0x0601, 0644);
-    if (fd < 0) return;
-    char hdr[48];
-    int hn = snprintf(hdr, sizeof(hdr), "P6\n%u %u\n255\n", outW, outH);
-    if (hn > 0) (void)write(fd, hdr, (size_t)hn);
-    uint8_t rowRgb[1920 * 3];
-    NSUInteger srcW = tex->_width, srcH = tex->_height;
-    NSUInteger maxRows = tex->_bytesLen / (tex->_pitch ? tex->_pitch : 1);
-    if (srcH > maxRows) srcH = maxRows;
-    const uint8_t *base = (const uint8_t *)tex->_contents;
-    const uint8_t *aBase = (const uint8_t *)tex->_alphaContents;
-    uint64_t stepX16 = ((uint64_t)srcW << 16) / outW;
-    uint64_t stepY16 = ((uint64_t)srcH << 16) / outH;
-    BOOL same = (srcW == outW && srcH == outH);
-    for (uint32_t y = 0; y < outH; ++y) {
-        uint8_t *o = rowRgb;
-        if (same) {
-            const uint8_t *sRow = base + (size_t)y * tex->_pitch;
-            const uint8_t *aRow = (aBase && (size_t)y * tex->_alphaPitch + srcW <= tex->_alphaLen) ? (aBase + (size_t)y * tex->_alphaPitch) : NULL;
-            for (uint32_t x = 0; x < outW; ++x) {
-                uint32_t p = ravyn_read_px_bgra_a(sRow, aRow, x, tex->_pixelFormat);
-                *o++ = (uint8_t)((p >> 16) & 0xffu);
-                *o++ = (uint8_t)((p >> 8) & 0xffu);
-                *o++ = (uint8_t)(p & 0xffu);
-            }
-        } else {
-            int64_t cy16 = (int64_t)((uint64_t)y * stepY16 + (stepY16 >> 1)) - 32768LL;
-            if (cy16 < 0) cy16 = 0;
-            NSUInteger sy0 = (NSUInteger)(cy16 >> 16), sy1 = sy0 + 1;
-            uint32_t fy = (uint32_t)((cy16 >> 8) & 0xffu);
-            if (sy0 >= srcH) { sy0 = srcH - 1; sy1 = sy0; fy = 0; }
-            else if (sy1 >= srcH) { sy1 = srcH - 1; }
-            const uint8_t *sRow0 = base + sy0 * tex->_pitch;
-            const uint8_t *sRow1 = base + sy1 * tex->_pitch;
-            const uint8_t *aRow0 = (aBase && sy0 * tex->_alphaPitch + srcW <= tex->_alphaLen) ? (aBase + sy0 * tex->_alphaPitch) : NULL;
-            const uint8_t *aRow1 = (aBase && sy1 * tex->_alphaPitch + srcW <= tex->_alphaLen) ? (aBase + sy1 * tex->_alphaPitch) : NULL;
-            for (uint32_t x = 0; x < outW; ++x) {
-                int64_t cx16 = (int64_t)((uint64_t)x * stepX16 + (stepX16 >> 1)) - 32768LL;
-                if (cx16 < 0) cx16 = 0;
-                NSUInteger sx0 = (NSUInteger)(cx16 >> 16), sx1 = sx0 + 1;
-                uint32_t fx = (uint32_t)((cx16 >> 8) & 0xffu);
-                if (sx0 >= srcW) { sx0 = srcW - 1; sx1 = sx0; fx = 0; }
-                else if (sx1 >= srcW) { sx1 = srcW - 1; }
-                uint32_t c00 = ravyn_read_px_bgra_a(sRow0, aRow0, sx0, tex->_pixelFormat);
-                uint32_t c10 = ravyn_read_px_bgra_a(sRow0, aRow0, sx1, tex->_pixelFormat);
-                uint32_t c01 = ravyn_read_px_bgra_a(sRow1, aRow1, sx0, tex->_pixelFormat);
-                uint32_t c11 = ravyn_read_px_bgra_a(sRow1, aRow1, sx1, tex->_pixelFormat);
-                uint32_t p = ravyn_bilerp_bgra(c00, c10, c01, c11, fx, fy);
-                *o++ = (uint8_t)((p >> 16) & 0xffu);
-                *o++ = (uint8_t)((p >> 8) & 0xffu);
-                *o++ = (uint8_t)(p & 0xffu);
-            }
-        }
-        (void)write(fd, rowRgb, (size_t)outW * 3u);
-    }
-    close(fd);
-}
-
 static void ravyn_fill_rect_bgra(RavynV3DMTLTexture *dst, NSUInteger dx, NSUInteger dy, NSUInteger dw, NSUInteger dh, uint32_t bgra, BOOL alphaBlend) {
     if (!dst || !dst->_contents || !dst->_pitch || !dst->_bytesLen || !dw || !dh || dst->_ioLockOpts == 1u) return;
     NSUInteger dstBpp = ravyn_bpp(dst->_pixelFormat);
@@ -1915,25 +1466,10 @@ static void ravyn_fill_rect_bgra(RavynV3DMTLTexture *dst, NSUInteger dx, NSUInte
  * ========================================================================= */
 @implementation RavynV3DMTLBuffer
 RAVYN_RESOLVE_FALLBACK
-- (instancetype)initWithDevice:(RavynV3DMTLDevice *)dev conn:(mach_port_t)conn length:(NSUInteger)len {
+- (instancetype)initWithDevice:(RavynV3DMTLDevice *)dev length:(NSUInteger)len {
     self = [super init];
     if (!self) return nil;
-    _device = dev; _conn = conn; _length = len ? len : 4096;
-    if (gDev.useHwBo && _conn) {
-        uint64_t in1 = _length, out3[3] = {0, 0, 0};
-        uint32_t oc = 3;
-        if (IOConnectCallScalarMethod(_conn, 2, &in1, 1, out3, &oc) == KERN_SUCCESS) {
-            _boHandle = (uint32_t)out3[0]; _gpuVa = (uint32_t)out3[1];
-            mach_vm_address_t addr = 0; mach_vm_size_t sz = 0;
-            if (IOConnectMapMemory64(_conn, _boHandle, mach_task_self(), &addr, &sz, kIOMapAnywhere | 0x300u) == KERN_SUCCESS && addr) {
-                _contents = (void *)(uintptr_t)addr;
-                gDev.allocatedBytes += out3[2];
-                return self;
-            }
-            uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL);
-            _boHandle = 0; _gpuVa = 0;
-        }
-    }
+    _device = dev; _length = len ? len : 4096;
     /* Fast cacheable host-coherent RAM (safe for unaligned SIMD/CoreAnimation access) */
     _contents = calloc(1, _length);
     if (!_contents) { [self release]; return nil; }
@@ -1943,7 +1479,7 @@ RAVYN_RESOLVE_FALLBACK
 - (instancetype)initNoCopyWithDevice:(RavynV3DMTLDevice *)dev bytes:(void *)ptr length:(NSUInteger)len deallocator:(id)dealloc {
     self = [super init];
     if (!self) return nil;
-    _device = dev; _conn = 0; _length = len; _contents = ptr; _isNoCopy = YES;
+    _device = dev; _length = len; _contents = ptr; _isNoCopy = YES;
     _deallocator = dealloc ? [dealloc copy] : nil;
     return self;
 }
@@ -1957,8 +1493,6 @@ RAVYN_RESOLVE_FALLBACK
             _deallocator = nil;
         }
         _contents = NULL;
-    } else if (_boHandle && _conn) {
-        uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL);
     } else if (_contents) {
         free(_contents); _contents = NULL;
     }
@@ -1967,12 +1501,8 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (void *)contents { return _contents; }
 - (NSUInteger)length { return _length; }
-- (uint64_t)gpuAddress { return _gpuVa ? (uint64_t)_gpuVa : (uint64_t)(uintptr_t)_contents; }
-- (uint32_t)boHandle { return _boHandle; }
-- (void)didModifyRange:(NSRange)range {
-    (void)range;
-    if (_boHandle && _conn) { uint64_t sh = _boHandle; IOConnectCallScalarMethod(_conn, 7, &sh, 1, NULL, NULL); }
-}
+- (uint64_t)gpuAddress { return (uint64_t)(uintptr_t)_contents; }
+- (void)didModifyRange:(NSRange)range { (void)range; }
 - (id)device { return _device; }
 - (BOOL)conformsToProtocol:(Protocol *)aProtocol {
     const char *pn = aProtocol ? protocol_getName(aProtocol) : "";
@@ -2001,7 +1531,7 @@ RAVYN_RESOLVE_FALLBACK
     NSUInteger bpp = ravyn_bpp(pf);
     NSUInteger pitch = bpr ? bpr : ((w * bpp + 63) & ~63UL);
     RavynV3DMTLTexture *tex = [[RavynV3DMTLTexture alloc] init];
-    tex->_device = _device; tex->_conn = _conn;
+    tex->_device = _device;
     tex->_width = w; tex->_height = h; tex->_pitch = pitch; tex->_pixelFormat = pf;
     tex->_bytesLen = (off < _length) ? (_length - off) : 0;
     if (_contents && off < _length && pitch * h <= tex->_bytesLen) {
@@ -2023,6 +1553,13 @@ static void malum_gpu_tex_release(RavynV3DMTLTexture *tex);
 static void malum_gpu_fetch(RavynV3DMTLTexture *t);
 #endif
 
+/* The CPU changed the texture's memory, which a view shares with its parent. Call it after the change: a draw on another
+ * thread may have sent half of it. */
+static void malum_wrote(RavynV3DMTLTexture *t) {
+    while (t->_isView && t->_viewParent) t = (RavynV3DMTLTexture *)t->_viewParent;
+    __sync_add_and_fetch(&t->_writes, 1);
+}
+
 @implementation RavynV3DMTLTexture
 RAVYN_RESOLVE_FALLBACK
 - (void)dealloc {
@@ -2034,13 +1571,9 @@ RAVYN_RESOLVE_FALLBACK
         [super dealloc];
         return;
     }
-    if (_depthBuf) { free(_depthBuf); _depthBuf = NULL; }
-    int hadBo = (_boHandle != 0);
-    if (_uifBoHandle && _conn) { uint64_t fh = _uifBoHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL); _uifBoHandle = 0; _uifGpuVa = 0; }
-    if (_boHandle && _conn) { uint64_t fh = _boHandle; IOConnectCallScalarMethod(_conn, 3, &fh, 1, NULL, NULL); _boHandle = 0; _gpuVa = 0; }
     if (_iosurface) { IOSurfaceUnlock(_iosurface, _ioLockOpts, NULL); CFRelease(_iosurface); _iosurface = NULL; }
     else if (_parentBuf) { [_parentBuf release]; _parentBuf = nil; _contents = NULL; }
-    else if (_contents && !hadBo) { free(_contents); _contents = NULL; }
+    else if (_contents) { free(_contents); _contents = NULL; }
     if (_label) [_label release];
     [super dealloc];
 }
@@ -2076,7 +1609,6 @@ RAVYN_RESOLVE_FALLBACK
     if (!level || level >= root->_mips) return [self retain];
     RavynV3DMTLTexture *v = [[RavynV3DMTLTexture alloc] init];
     v->_device = _device;
-    v->_conn = _conn;
     v->_width = root->_width >> level ? root->_width >> level : 1;
     v->_height = root->_height >> level ? root->_height >> level : 1;
     v->_pixelFormat = root->_pixelFormat; /* the view's own format is not supported */
@@ -2104,7 +1636,6 @@ RAVYN_RESOLVE_FALLBACK
     /* A swizzled view shares this texture's memory and remembers the swizzle: CoreAnimation reads an RG8 mask through (r,r,r,g) */
     RavynV3DMTLTexture *v = [[RavynV3DMTLTexture alloc] init];
     v->_device = _device;
-    v->_conn = _conn;
     v->_width = _width;
     v->_height = _height;
     v->_pitch = _pitch;
@@ -2132,8 +1663,6 @@ RAVYN_RESOLVE_FALLBACK
 - (NSUInteger)pixelFormat { return _pixelFormat; }
 - (NSUInteger)textureType { return 2; /* MTLTextureType2D */ }
 - (void *)contents { return _contents; }
-- (uint32_t)gpuVa { return _gpuVa; }
-- (uint32_t)boHandle { return _boHandle; }
 - (id)device { return _device; }
 - (BOOL)conformsToProtocol:(Protocol *)aProtocol {
     const char *pn = aProtocol ? protocol_getName(aProtocol) : "";
@@ -2174,8 +1703,7 @@ RAVYN_RESOLVE_FALLBACK
         const uint8_t *src = (const uint8_t *)bytes + y * (bpr ? bpr : n);
         memcpy(dst, src, n);
     }
-    _uifDirty = 1;
-    if (_boHandle && _conn) { uint64_t sh = _boHandle; IOConnectCallScalarMethod(_conn, 7, &sh, 1, NULL, NULL); }
+    malum_wrote(self);
 }
 - (void)getBytes:(void *)dst bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
     (void)bpi; (void)slice;
@@ -2187,7 +1715,6 @@ RAVYN_RESOLVE_FALLBACK
 #if TARGET_ALTRA
     if (gRavynIsWS) malum_gpu_fetch(self);
 #endif
-    if (_boHandle && _conn) { uint64_t sh = _boHandle; IOConnectCallScalarMethod(_conn, 7, &sh, 1, NULL, NULL); }
     NSUInteger bpp = ravyn_bpp(_pixelFormat);
     NSUInteger xOff = region.origin.x * bpp;
     if (xOff >= _pitch) return;
@@ -2830,8 +2357,6 @@ RAVYN_RESOLVE_FALLBACK
 @implementation RavynV3DMTLComputePipelineState
 RAVYN_RESOLVE_FALLBACK
 - (void)dealloc {
-    if (_shaderBo) [_shaderBo release];
-    if (_uniformBo) [_uniformBo release];
 #if TARGET_ALTRA
     free(_gpuText);
 #endif
@@ -3004,39 +2529,11 @@ RAVYN_RESOLVE_FALLBACK
               toBuffer:(RavynV3DMTLBuffer *)dst destinationOffset:(NSUInteger)dstOff
                   size:(NSUInteger)size {
     if (!src || !dst || !size || !_cb) return;
-    if (src->_boHandle && dst->_boHandle && src->_gpuVa && dst->_gpuVa) {
-        uint64_t sh1 = src->_boHandle, sh2 = dst->_boHandle;
-        IOConnectCallScalarMethod(_cb->_conn, 7, &sh1, 1, NULL, NULL);
-        IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
-        if ((srcOff & 3u) == 0 && (dstOff & 3u) == 0 && (size & 3u) == 0 && size >= 1024) {
-            uint32_t pixels = (uint32_t)(size >> 2);
-            uint32_t w = (pixels >= 1024 && (pixels % 1024) == 0) ? 1024u :
-                         (pixels >= 256  && (pixels % 256)  == 0) ? 256u : 64u;
-            uint32_t h = pixels / w;
-            if (h > 0 && h <= 16384 && (uint64_t)w * h == pixels) {
-                struct V3dTfuJobReq tfu;
-                memset(&tfu, 0, sizeof(tfu));
-                tfu.iia  = src->_gpuVa + (uint32_t)srcOff;
-                tfu.iis  = w;
-                tfu.ioa  = dst->_gpuVa + (uint32_t)dstOff;
-                tfu.ios  = (h << 16) | w;
-                tfu.ioc  = (w << 16);
-                tfu.icfg = (101u << 16);
-                uint64_t dtUs = 0; uint32_t oc = 1;
-                if (IOConnectCallMethod(_cb->_conn, 4, NULL, 0, &tfu, sizeof(tfu), &dtUs, &oc, NULL, NULL) == KERN_SUCCESS) {
-                    _cb->_gpuDurationSec += (double)dtUs / 1e6;
-                    IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
-                    return;
-                }
-            }
-        }
-    }
     if (src->_contents && dst->_contents && srcOff < src->_length && dstOff < dst->_length) {
         NSUInteger n = size;
         if (srcOff + n > src->_length) n = src->_length - srcOff;
         if (dstOff + n > dst->_length) n = dst->_length - dstOff;
         memcpy((uint8_t *)dst->_contents + dstOff, (const uint8_t *)src->_contents + srcOff, n);
-        if (dst->_boHandle) { uint64_t sh2 = dst->_boHandle; IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL); }
     }
 }
 - (void)copyFromTexture:(RavynV3DMTLTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
@@ -3051,23 +2548,6 @@ RAVYN_RESOLVE_FALLBACK
     if (!src || !dst || !_cb) return;
     NSUInteger w = sz.width ? sz.width : src->_width;
     NSUInteger h = sz.height ? sz.height : src->_height;
-    if (src->_boHandle && dst->_boHandle && src->_gpuVa && dst->_gpuVa && so.x == 0 && so.y == 0 && do_.x == 0 && do_.y == 0 && ravyn_bpp(src->_pixelFormat) == 4 && ravyn_bpp(dst->_pixelFormat) == 4) {
-        uint64_t sh1 = src->_boHandle, sh2 = dst->_boHandle;
-        IOConnectCallScalarMethod(_cb->_conn, 7, &sh1, 1, NULL, NULL);
-        IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
-        struct V3dTfuJobReq tfu;
-        memset(&tfu, 0, sizeof(tfu));
-        tfu.iia = src->_gpuVa; tfu.iis = (uint32_t)(src->_pitch >> 2);
-        tfu.ioa = dst->_gpuVa; tfu.ios = ((uint32_t)h << 16) | (uint32_t)w;
-        tfu.ioc = ((uint32_t)(dst->_pitch >> 2)) << 16;
-        tfu.icfg = (101u << 16);
-        uint64_t dtUs = 0; uint32_t oc = 1;
-        if (IOConnectCallMethod(_cb->_conn, 4, NULL, 0, &tfu, sizeof(tfu), &dtUs, &oc, NULL, NULL) == KERN_SUCCESS) {
-            _cb->_gpuDurationSec += (double)dtUs / 1e6;
-            IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL);
-            return;
-        }
-    }
     if (gRavynIsWS && dst->_width == 128 && dst->_height == 128 && dst->_pixelFormat == 115u) {
         RAVYN_P115_LOG("copyTex dst=%p dl=%lu src=%p(%lux%lu,p%lu,io=%p) so=(%lu,%lu) sz=(%lu,%lu) do=(%lu,%lu)",
                        dst, (unsigned long)dl, src, (unsigned long)src->_width, (unsigned long)src->_height,
@@ -3089,7 +2569,7 @@ RAVYN_RESOLVE_FALLBACK
         if (sOff + rowBytes > src->_bytesLen || dOff + rowBytes > dst->_bytesLen) break;
         memcpy((uint8_t *)dst->_contents + dOff, (const uint8_t *)src->_contents + sOff, rowBytes);
     }
-    if (dst->_boHandle) { uint64_t sh2 = dst->_boHandle; IOConnectCallScalarMethod(_cb->_conn, 7, &sh2, 1, NULL, NULL); }
+    malum_wrote(dst);
     if (dst->_iosurface && dst->_width >= 640 && dst->_height >= 400 &&
         (ravyn_bpp(dst->_pixelFormat) == 4 || ravyn_bpp(dst->_pixelFormat) == 8) && !_cb->_presentTex) {
         _cb->_presentTex = [dst retain];
@@ -3132,6 +2612,7 @@ RAVYN_RESOLVE_FALLBACK
         if (sOff + rowBytes > src->_length || dOff + rowBytes > dst->_bytesLen) break;
         memcpy((uint8_t *)dst->_contents + dOff, (const uint8_t *)src->_contents + sOff, rowBytes);
     }
+    malum_wrote(dst);
 }
 - (void)copyFromBuffer:(RavynV3DMTLBuffer *)src sourceOffset:(NSUInteger)srcOff
      sourceBytesPerRow:(NSUInteger)sbpr sourceBytesPerImage:(NSUInteger)sbpi
@@ -3229,7 +2710,6 @@ RAVYN_RESOLVE_FALLBACK
         [self setBuffer:(b ? b[i] : nil) offset:(o ? o[i] : 0) atIndex:r.location + i];
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)idx {
-    if (idx < 4 && bytes && len <= 256) { memcpy(_inlineBytes[idx], bytes, len); _inlineLens[idx] = len; }
 #if TARGET_ALTRA
     void *copy = idx < 16 && bytes && len && len <= 65536 ? malloc(len) : NULL;
     if (copy) {
@@ -3278,87 +2758,7 @@ RAVYN_RESOLVE_FALLBACK
 - (NSString *)label { return nil; }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
     if (!_cb || !_pso) return;
-#if TARGET_ALTRA
-    if (gRavynIsWS) {
-        malum_gpu_compute(self, grid, tg);
-        return;
-    }
-#endif
-    /* Real V3D 7.1.7 16-QPU Hardware Compute Dispatch (CSD Selector 6) for Mesa-compiled CS kernels! */
-    if (gDev.hwCtx.initialized && _pso->_fnName) {
-        const char *fn = [_pso->_fnName UTF8String];
-        int isSaxpy = (fn && (strcmp(fn, "cs_saxpy_f32") == 0 || strcmp(fn, "ravyn_cs_saxpy") == 0 || strcmp(fn, "malum_cs_saxpy") == 0 || strcmp(fn, "saxpy") == 0));
-        int isFill  = (fn && (strcmp(fn, "cs_fill_u32") == 0 || strcmp(fn, "ravyn_cs_fill") == 0 || strcmp(fn, "malum_cs_fill") == 0 || strcmp(fn, "fill_u32") == 0));
-        if (isSaxpy || isFill) {
-            RavynV3DMTLBuffer *b0 = _boundBufs[0];
-            RavynV3DMTLBuffer *b1 = _boundBufs[1];
-            RavynV3DMTLBuffer *b2 = _boundBufs[2];
-            if (b0 && b0->_gpuVa && (!isSaxpy || (b1 && b1->_gpuVa && b2 && b2->_gpuVa))) {
-                uint32_t ubo[4] = {0, 0, 0, 0};
-                if (_inlineLens[3] >= 8) memcpy(ubo, _inlineBytes[3], _inlineLens[3] < 16 ? _inlineLens[3] : 16);
-                else if (_inlineLens[1] >= 8 && !isSaxpy) memcpy(ubo, _inlineBytes[1], _inlineLens[1] < 16 ? _inlineLens[1] : 16);
-                else if (_inlineLens[0] >= 8) memcpy(ubo, _inlineBytes[0], _inlineLens[0] < 16 ? _inlineLens[0] : 16);
-                uint32_t numWgs = (uint32_t)(grid.width ? grid.width : 1);
-                if (ubo[0] > 0) {
-                    uint32_t needWgs = (ubo[0] + 63u) / 64u;
-                    if (needWgs > numWgs) numWgs = needWgs;
-                }
-                uint32_t pre[3] = { b0->_boHandle, isSaxpy ? b1->_boHandle : 0u, isSaxpy ? b2->_boHandle : 0u };
-                uint64_t dtUs = 0;
-                if (ravyn_hw_dispatch_csd(&gDev.hwCtx,
-                                          isSaxpy ? gDev.hwCtx.csSaxpyVa : gDev.hwCtx.csFillVa,
-                                          isSaxpy ? &kSh_cs_saxpy_f32 : &kSh_cs_fill_u32,
-                                          ubo,
-                                          b0->_gpuVa, isSaxpy ? b1->_gpuVa : 0u, isSaxpy ? b2->_gpuVa : 0u,
-                                          numWgs, pre, isSaxpy ? 3u : 1u, b0->_boHandle, &dtUs)) {
-                    _cb->_gpuDurationSec += (double)dtUs / 1e6;
-                    return;
-                }
-            }
-        }
-    }
-    /* In CPU-coherent GUI mode (WindowServer/MPS/CoreImage), pass-through input texture ->
-     * output texture so MPSImage blur/effects preserve live wallpaper/glass visual content! */
-    if (!gDev.useHwBo || !_pso->_shaderBo || !_pso->_uniformBo || !_pso->_shaderBo->_gpuVa) {
-        RavynV3DMTLTexture *src = NULL, *dst = NULL;
-        for (int i = 0; i < 8; ++i) {
-            RavynV3DMTLTexture *t = _boundTexs[i];
-            if (!t || !t->_contents || t->_width < 2 || t->_height < 2) continue;
-            if (!src && ravyn_sample_nz(t) > 0) src = t;
-            else if (t != src && t->_ioLockOpts != 1u) { dst = t; break; }
-        }
-        if (src && dst && src != dst) {
-            ravyn_blit_tex_scaled((uint8_t *)dst->_contents, dst->_pitch, dst->_bytesLen,
-                                  dst->_width, dst->_height, dst->_pixelFormat,
-                                  0, 0, dst->_width, dst->_height,
-                                  (const uint8_t *)src->_contents, src->_pitch, src->_bytesLen,
-                                  src->_width, src->_height, src->_pixelFormat, NO);
-        }
-        return;
-    }
-    uint32_t wgSize = (uint32_t)(tg.width * tg.height * tg.depth);
-    if (wgSize == 0) wgSize = 256;
-    if (wgSize > 256) wgSize = 256;
-    uint32_t batchesPerWg = (wgSize + 15u) / 16u;
-    uint32_t gx = (uint32_t)(grid.width ? grid.width : 1);
-    uint32_t gy = (uint32_t)(grid.height ? grid.height : 1);
-    uint32_t gz = (uint32_t)(grid.depth ? grid.depth : 1);
-    uint32_t totalBatches = gx * gy * gz * batchesPerWg;
-
-    struct V3dCsdJobReq csd;
-    memset(&csd, 0, sizeof(csd));
-    csd.cfg[0] = (gx << 16);
-    csd.cfg[1] = (gy << 16);
-    csd.cfg[2] = (gz << 16);
-    csd.cfg[3] = (1u << 26) | (15u << 20) | ((batchesPerWg - 1u) << 12) | (1u << 8) | (wgSize & 0xffu);
-    csd.cfg[4] = (gDev.iprev >= 6u) ? totalBatches : (totalBatches - 1u);
-    csd.cfg[5] = _pso->_shaderBo->_gpuVa | 0x6u;
-    csd.cfg[6] = _pso->_uniformBo->_gpuVa;
-
-    uint64_t dtUs = 0; uint32_t oc = 1;
-    if (IOConnectCallMethod(_cb->_conn, 6, NULL, 0, &csd, sizeof(csd), &dtUs, &oc, NULL, NULL) == KERN_SUCCESS) {
-        _cb->_gpuDurationSec += (double)dtUs / 1e6;
-    }
+    malum_gpu_compute(self, grid, tg);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
     MTLSize grid = {
@@ -3399,13 +2799,8 @@ RAVYN_RESOLVE_FALLBACK
 - (void)setRenderPipelineState:(id)pso { ravyn_assign_retained((id *)&_pso, pso, "RavynV3DMTLRenderPipelineState"); }
 - (void)setDepthStencilState:(id)dss { ravyn_assign_retained((id *)&_dss, dss, "RavynV3DMTLDepthStencilState"); }
 - (void)setViewport:(MTLViewport)vp { _vp = vp; _hasVp = YES; }
-- (void)setScissorRect:(MTLScissorRect)rc {
-    _scissor = rc; _hasScissor = YES;
-    if (_hwPassActive && gDev.hwCtx.inPass) {
-        ravyn_hw_set_scissor(&gDev.hwCtx, (uint32_t)rc.x, (uint32_t)rc.y, (uint32_t)rc.width, (uint32_t)rc.height);
-    }
-}
-- (void)setCullMode:(NSUInteger)mode { _cullBack = (mode == 2); }
+- (void)setScissorRect:(MTLScissorRect)rc { _scissor = rc; _hasScissor = YES; }
+- (void)setCullMode:(NSUInteger)mode { (void)mode; }
 - (void)setFrontFacingWinding:(NSUInteger)winding { (void)winding; }
 - (void)setVertexBuffer:(RavynV3DMTLBuffer *)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     if (idx < 16) {
@@ -3571,26 +2966,6 @@ static BOOL ravyn_try_extract_quad_rect(const uint8_t *p, NSUInteger len, NSUInt
     }
     return NO;
 }
-
-/* Last-frame desktop draw recorder (flushed to /private/tmp/ravyn_ws_desk.log on desktop FB_PRESENT) */
-static char gRavynFrameBuf[49152];
-static size_t gRavynFrameLen = 0;
-static int gRavynPresentSeq = 0;
-static int gRavynDesktopActive = 0;
-static int gRavynMenuBarSeen = 0;
-static int gRavynDumpedWall = 0;
-static int gRavynDumpedIcon = 0;
-
-#define RAVYN_FRAME_APPEND(...) do { \
-    if (gRavynIsWS && gRavynFrameLen + 256 < sizeof(gRavynFrameBuf)) { \
-        int _rn = snprintf(gRavynFrameBuf + gRavynFrameLen, sizeof(gRavynFrameBuf) - gRavynFrameLen, __VA_ARGS__); \
-        if (_rn > 0) { \
-            size_t _ra = (size_t)_rn; \
-            if (gRavynFrameLen + _ra >= sizeof(gRavynFrameBuf)) _ra = sizeof(gRavynFrameBuf) - 1 - gRavynFrameLen; \
-            gRavynFrameLen += _ra; \
-        } \
-    } \
-} while (0)
 
 - (void)_ravynComposite2D:(BOOL)isIndexed count:(NSUInteger)cnt {
     if (!_colorTex || !_colorTex->_contents || _colorTex->_ioLockOpts == 1u) return;
@@ -3758,12 +3133,6 @@ static int gRavynDumpedIcon = 0;
         v1Ptr = (const uint8_t *)_vbufs[1]->_contents + _voffs[1];
         v1Len = _vbufs[1]->_length - _voffs[1];
     }
-    const uint8_t *v2Ptr = NULL; NSUInteger v2Len = 0;
-    if (_hasVbytes[2]) { v2Ptr = _vbytes[2]; v2Len = _vlen[2]; }
-    else if (_vbufs[2] && _vbufs[2]->_contents && _voffs[2] < _vbufs[2]->_length) {
-        v2Ptr = (const uint8_t *)_vbufs[2]->_contents + _voffs[2];
-        v2Len = _vbufs[2]->_length - _voffs[2];
-    }
 
     BOOL gotOrigin = NO;
     NSUInteger origX = 0, origY = 0;
@@ -3790,12 +3159,6 @@ static int gRavynDumpedIcon = 0;
         }
     }
 
-    const uint8_t *v3Ptr = NULL; NSUInteger v3Len = 0;
-    if (_hasVbytes[3]) { v3Ptr = _vbytes[3]; v3Len = _vlen[3]; }
-    else if (_vbufs[3] && _vbufs[3]->_contents && _voffs[3] < _vbufs[3]->_length) {
-        v3Ptr = (const uint8_t *)_vbufs[3]->_contents + _voffs[3];
-        v3Len = _vbufs[3]->_length - _voffs[3];
-    }
 
     if (gotQuad) {
         dx = qx; dy = qy; dw = qw; dh = qh;
@@ -3852,16 +3215,6 @@ static int gRavynDumpedIcon = 0;
                    src ? (unsigned long)src->_pixelFormat : 0UL, (unsigned long)srcNz, via,
                    (unsigned long)dx, (unsigned long)dy, (unsigned long)dw, (unsigned long)dh);
     if (gRavynIsWS) {
-        static int gP115Dumps = 0;
-        if (src && src->_pixelFormat == 115u && src->_width == 128 && src->_height == 128 && gP115Dumps < 3) {
-            ++gP115Dumps;
-            const uint16_t *p0 = (const uint16_t *)src->_contents;
-            const uint16_t *pMid = (const uint16_t *)((const uint8_t *)src->_contents + 64 * src->_pitch + 64 * 8);
-            const uint16_t *pBot = (const uint16_t *)((const uint8_t *)src->_contents + 110 * src->_pitch + 64 * 8);
-            RAVYN_FRAME_APPEND("P115_HEX #%d pit=%lu len=%lu io=%p px0=(%04x,%04x,%04x,%04x) mid=(%04x,%04x,%04x,%04x) bot=(%04x,%04x,%04x,%04x)\n",
-                               gP115Dumps, (unsigned long)src->_pitch, (unsigned long)src->_bytesLen, src->_iosurface,
-                               p0[0], p0[1], p0[2], p0[3], pMid[0], pMid[1], pMid[2], pMid[3], pBot[0], pBot[1], pBot[2], pBot[3]);
-        }
         RAVYN_TRACE("%s c=%lu fn=%.18s dst=%lux%lu src=%lux%lu(p%lu,nz=%lu,%s) m=0x%x vb=0x%x fb=0x%x r=(%lu,%lu,%lu,%lu) q=%u o=%u v=(%d,%d,%d,%d) f=(%d,%d,%d,%d)",
                     isIndexed ? "drawIdx" : "drawPri", (unsigned long)cnt, fn ? fn : "-",
                     (unsigned long)_colorTex->_width, (unsigned long)_colorTex->_height,
@@ -3882,30 +3235,6 @@ static int gRavynDumpedIcon = 0;
                            (unsigned long)dx, (unsigned long)dy, (unsigned long)dw, (unsigned long)dh,
                            (unsigned long)clipX0, (unsigned long)clipY0, (unsigned long)(clipX1 - clipX0), (unsigned long)(clipY1 - clipY0),
                            gotQuad ? 1u : 0u, gotOrigin ? 1u : 0u, vi[0], vi[1], vi[2], vi[3]);
-        }
-        /* Accumulate desktop-phase draws (seq >= 2, ignoring boot logo 84x103 & progress bar 234x18) */
-        BOOL isBootDraw = (src && ((src->_width == 84 && src->_height == 103) || (src->_width == 234 && src->_height == 18)));
-        if (gRavynPresentSeq >= 2 && _colorTex->_width >= 1024 && _colorTex->_height >= 700 && !isBootDraw) {
-            int v1a[12] = {0}, v3a[8] = {0};
-            if (v1Ptr) {
-                const float *p = (const float *)v1Ptr;
-                NSUInteger nf = v1Len / 4; if (nf > 12) nf = 12;
-                for (NSUInteger k = 0; k < nf; ++k) v1a[k] = (int)(p[k] * 100.0f);
-            }
-            if (v3Ptr) {
-                const float *p = (const float *)v3Ptr;
-                NSUInteger nf = v3Len / 4; if (nf > 8) nf = 8;
-                for (NSUInteger k = 0; k < nf; ++k) v3a[k] = (int)(p[k] * 1000.0f);
-            }
-            RAVYN_FRAME_APPEND("S%d fn=%.14s src=%lux%lu(p%lu,nz=%lu,%s,sk=%d,io=%u) r=(%lu,%lu,%lu,%lu) sc=(%lu,%lu,%lu,%lu) f=(%d,%d,%d,%d) v1=(%d,%d,%d,%d|%d,%d,%d,%d)\n",
-                               gRavynPresentSeq + 1, fn ? fn : "-",
-                               src ? (unsigned long)src->_width : 0UL, src ? (unsigned long)src->_height : 0UL,
-                               src ? (unsigned long)src->_pixelFormat : 0UL, (unsigned long)srcNz, via,
-                               src ? src->_srcKind : 0, (src && src->_iosurface) ? 1u : 0u,
-                               (unsigned long)dx, (unsigned long)dy, (unsigned long)dw, (unsigned long)dh,
-                               (unsigned long)clipX0, (unsigned long)clipY0, (unsigned long)(clipX1 - clipX0), (unsigned long)(clipY1 - clipY0),
-                               fi[0], fi[1], fi[2], fi[3],
-                               v1a[0], v1a[1], v1a[2], v1a[3], v1a[4], v1a[5], v1a[6], v1a[7]);
         }
     }
 
@@ -3958,117 +3287,12 @@ static int gRavynDumpedIcon = 0;
             render_liquid_glass_panel((uint32_t *)_colorTex->_contents, (int)_colorTex->_width, (int)_colorTex->_height,
                                       (int)(_colorTex->_pitch >> 2), &nr);
         }
-        if (gRavynIsWS && _colorTex->_width >= 1024 && _colorTex->_height >= 700) {
-            if (!((src->_width == 84 && src->_height == 103) || (src->_width == 234 && src->_height == 18))) {
-                if (src->_width == 128 && src->_height == 128) gRavynDesktopActive = 1;
-                if (dy <= 14 && dh <= 32 && dw <= 200 && (src->_pixelFormat == 1u || src->_width <= 48)) {
-                    gRavynDesktopActive = 1;
-                    gRavynMenuBarSeen = 1;
-                }
-            }
-            /* Dump raw full-screen wallpaper texture and first 128x128 Dock icon texture for empirical inspection */
-            if (!gRavynDumpedWall && src->_width >= 1920 && src->_height >= 1080 && src->_pixelFormat == 80u && srcNz >= 200) {
-                gRavynDumpedWall = 1;
-                ravyn_dump_tex_ppm("/private/tmp/ravyn_dbg_wall.ppm", src, 640u, 360u);
-            }
-            if (!gRavynDumpedIcon && src->_width == 128 && src->_height == 128 && srcNz >= 20 &&
-                dy >= 900) {
-                gRavynDumpedIcon = 1;
-                ravyn_dump_tex_ppm("/private/tmp/ravyn_dbg_icon.ppm", src, 128u, 128u);
-            }
-        }
-        /* Batched Hardware VideoCore VII 16-QPU Single-Pass 2D Compositor (WindowServer + Wallpaper/CoreImage)!
-         * Accelerates BGRA8 (pf=80/81), RGBA16Float+sRGB (pf=115), 2-Plane RGB10A8_2P_XR10 (pf=550/551),
-         * BGR10_XR (pf=554/555), and A8/R8 Menu Bar & Finder Glyphs (pf=1/10/11) in ONE batched pass! */
-        int hwDidBlit = 0;
-        if (gDev.hwCtx.initialized && !getenv("RAVYN_WS_NO_HW") &&
-            _colorTex->_pixelFormat == 80u && (_colorTex->_pitch & 3u) == 0 && dw >= 4 && dh >= 4) {
-            NSUInteger spf = src->_pixelFormat;
-            int pipeId = -1;
-            uint32_t ssbo1Off = 0u;
-            uint32_t xrFlags = 0u;
-            if ((spf == 80u || spf == 81u) && (src->_pitch & 3u) == 0) {
-                pipeId = RV_PIPE_2D_TEX_BGRA;
-            } else if (spf == 115u && (src->_pitch & 7u) == 0) {
-                pipeId = RV_PIPE_2D_TEX_RGBA16F;
-            } else if (spf == 1u || spf == 10u || spf == 11u) {
-                pipeId = RV_PIPE_2D_TEX_A8;
-            } else if ((spf == 550u || spf == 551u || spf == 554u || spf == 555u) && (src->_pitch & 3u) == 0) {
-                pipeId = RV_PIPE_2D_TEX_XR10_2P;
-                if ((spf == 550u || spf == 551u) && src->_alphaContents &&
-                    (uintptr_t)src->_alphaContents > (uintptr_t)src->_contents) {
-                    uintptr_t diff = (uintptr_t)src->_alphaContents - (uintptr_t)src->_contents;
-                    if (diff < (64u * 1024u * 1024u)) {
-                        ssbo1Off = (uint32_t)diff;
-                        xrFlags = 1u;
-                    }
-                } else if (spf == 550u || spf == 551u) {
-                    pipeId = -1; /* fallback to CPU if Plane 1 alpha isn't contiguous inside IOSurface */
-                }
-            }
-            if (pipeId >= 0) {
-                uint32_t dstVa = ravyn_tex_ensure_gpu_va(_colorTex);
-                uint32_t srcVa = ravyn_tex_ensure_gpu_va(src);
-                if (dstVa && srcVa) {
-                    /* Flush open pass if target changed or pre-sync table is nearly full */
-                    if (_wsHwPassActive && gDev.hwCtx.inPass &&
-                        (gDev.hwCtx.dstGpuVa != dstVa || gDev.hwCtx.extraPreSyncCount >= 24u)) {
-                        uint64_t fUs = 0;
-                        if (ravyn_hw_end_pass(&gDev.hwCtx, &fUs) && _cb) _cb->_gpuDurationSec += (double)fUs / 1e6;
-                        _wsHwPassActive = NO;
-                    }
-                    int fullCover = (dx == 0 && dy == 0 && dw == _colorTex->_width && dh == _colorTex->_height &&
-                                     clipX0 == 0 && clipY0 == 0 && clipX1 >= _colorTex->_width && clipY1 >= _colorTex->_height);
-                    if (!_wsHwPassActive || !gDev.hwCtx.inPass) {
-                        if (ravyn_hw_begin_pass(&gDev.hwCtx, dstVa, _colorTex->_boHandle,
-                                                (uint32_t)_colorTex->_width, (uint32_t)_colorTex->_height,
-                                                (uint32_t)_colorTex->_pitch, 0xFF000000u,
-                                                fullCover ? 0 : 1 /* loadExisting */, 0 /* no depth */)) {
-                            _wsHwPassActive = YES;
-                        }
-                    }
-                    if (_wsHwPassActive && gDev.hwCtx.inPass) {
-                        if (clipX1 > clipX0 && clipY1 > clipY0) {
-                            ravyn_hw_set_scissor(&gDev.hwCtx, (uint32_t)clipX0, (uint32_t)clipY0,
-                                                 (uint32_t)(clipX1 - clipX0), (uint32_t)(clipY1 - clipY0));
-                        }
-                        RavynHw2DUbo u2;
-                        memset(&u2, 0, sizeof(u2));
-                        u2.w = (uint32_t)src->_width;
-                        u2.h = (uint32_t)src->_height;
-                        u2.pitchU32 = (pipeId == RV_PIPE_2D_TEX_A8)
-                                          ? (uint32_t)src->_pitch
-                                          : ((pipeId == RV_PIPE_2D_TEX_RGBA16F)
-                                                 ? (uint32_t)(src->_pitch >> 3)
-                                                 : (uint32_t)(src->_pitch >> 2));
-                        u2.flags = xrFlags;
-                        u2.pitch1Bytes = (uint32_t)src->_alphaPitch;
-                        int blend = (fullCover && gDev.hwCtx.drawCount == 0) ? 0 : 1; /* premul-over */
-                        if (ravyn_hw_draw_2d_quad_ex(&gDev.hwCtx, pipeId,
-                                                     (float)dx, (float)dy, (float)dw, (float)dh,
-                                                     0.0f, 0.0f, 1.0f, 1.0f,
-                                                     1.0f, 1.0f, 1.0f, 1.0f,
-                                                     &u2, srcVa, xrFlags ? (srcVa + ssbo1Off) : 0u,
-                                                     src->_boHandle, blend)) {
-                            hwDidBlit = 1;
-                        }
-                    }
-                }
-            }
-        }
-        if (!hwDidBlit) {
-            if (_wsHwPassActive && gDev.hwCtx.inPass) {
-                uint64_t fUs = 0;
-                if (ravyn_hw_end_pass(&gDev.hwCtx, &fUs) && _cb) _cb->_gpuDurationSec += (double)fUs / 1e6;
-                _wsHwPassActive = NO;
-            }
-            ravyn_blit_tex_clipped((uint8_t *)_colorTex->_contents, _colorTex->_pitch, _colorTex->_bytesLen,
-                                   _colorTex->_width, _colorTex->_height, _colorTex->_pixelFormat,
-                                   dx, dy, dw, dh, clipX0, clipY0, clipX1, clipY1,
-                                   (const uint8_t *)src->_contents, src->_pitch, src->_bytesLen,
-                                   (const uint8_t *)src->_alphaContents, src->_alphaPitch, src->_alphaLen,
-                                   src->_width, src->_height, src->_pixelFormat, YES);
-        }
+        ravyn_blit_tex_clipped((uint8_t *)_colorTex->_contents, _colorTex->_pitch, _colorTex->_bytesLen,
+                               _colorTex->_width, _colorTex->_height, _colorTex->_pixelFormat,
+                               dx, dy, dw, dh, clipX0, clipY0, clipX1, clipY1,
+                               (const uint8_t *)src->_contents, src->_pitch, src->_bytesLen,
+                               (const uint8_t *)src->_alphaContents, src->_alphaPitch, src->_alphaLen,
+                               src->_width, src->_height, src->_pixelFormat, YES);
     } else if (!src && fn && (strcmp(fn, "Xhfc") == 0 || strcmp(fn, "Xhfcx") == 0) &&
                _colorTex->_width >= 1024 && _colorTex->_height >= 700 &&
                dw == _colorTex->_width && dh == _colorTex->_height &&
@@ -4081,219 +3305,11 @@ static int gRavynDumpedIcon = 0;
         NSUInteger fx1 = (dx + dw) < clipX1 ? (dx + dw) : clipX1;
         NSUInteger fy1 = (dy + dh) < clipY1 ? (dy + dh) : clipY1;
         if (fx0 < fx1 && fy0 < fy1) {
-            if (_wsHwPassActive && gDev.hwCtx.inPass) {
-                float fr = (float)((fillBgra >> 16) & 0xffu) / 255.0f;
-                float fg = (float)((fillBgra >> 8) & 0xffu) / 255.0f;
-                float fb = (float)(fillBgra & 0xffu) / 255.0f;
-                float fa = (float)((fillBgra >> 24) & 0xffu) / 255.0f;
-                ravyn_hw_set_scissor(&gDev.hwCtx, (uint32_t)fx0, (uint32_t)fy0,
-                                     (uint32_t)(fx1 - fx0), (uint32_t)(fy1 - fy0));
-                ravyn_hw_draw_2d_quad(&gDev.hwCtx, RV_PIPE_2D_SOLID,
-                                      (float)fx0, (float)fy0, (float)(fx1 - fx0), (float)(fy1 - fy0),
-                                      0.0f, 0.0f, 1.0f, 1.0f, fr, fg, fb, fa, NULL, 0u, 0u, 0);
-            } else {
-                ravyn_fill_rect_bgra(_colorTex, fx0, fy0, fx1 - fx0, fy1 - fy0, fillBgra, NO);
-            }
+            ravyn_fill_rect_bgra(_colorTex, fx0, fy0, fx1 - fx0, fy1 - fy0, fillBgra, NO);
         }
     }
     if (srcRetained && src) [src release];
 }
-
-/* ---- Project Malum: one WindowServer frame, recorded for replay through the Metal-over-Gallium library ------------------
- * While the present counter is MALUM_CAP_SEQ, every render pass and draw goes to /private/tmp/malum_frame/frame.txt, with the
- * bytes they read (vertex streams, constant buffers, textures, index data) as content-addressed blobs b<hash>_<len>.bin.
- * rwa_smoke replays it: the same command stream is what a GPU daemon will be sent. Lines:
- *   PASS <rt> <w> <h> <fmt> <pitch> <load 0/1/2> <r> <g> <b> <a>      then RTINIT <blob> when the load action is Load
- *   DRAW <label> <prim> <start> <count> <indexed 0/1> <index type> <index blob> <instances>
- *   VP x y w h znear zfar / SC x y w h / VB|FB <index> <blob> <len> / FT <index> RT <rt> / FT <index> TX <id> w h fmt pitch blob alphablob
- *   END
- */
-#define MALUM_CAP_DIR "/private/tmp/malum_frame"
-static const int kCapSeqs[] = {40, 75, 95, 130};
-extern int vsnprintf(char *, size_t, const char *, __builtin_va_list);
-static NSUInteger gCapInst = 1, gCapBI;
-static int gCapLock;
-static int gCapFd = -1;
-static int gCapCur = -1;
-static uint64_t gCapRT[96];
-static unsigned gCapNRT;
-static uint64_t gCapTXid[96];
-static char gCapTXname[96][64], gCapTXalpha[96][64];
-static unsigned gCapNTX;
-
-static int malum_cap_on(void) {
-    if (!gRavynIsWS) return 0;
-    int want = -1;
-    for (unsigned i = 0; i < sizeof(kCapSeqs) / sizeof(kCapSeqs[0]); i++)
-        if (kCapSeqs[i] == gRavynPresentSeq) want = (int)i;
-    if (want != gCapCur) {
-        if (gCapFd >= 0) {
-            close(gCapFd);
-            gCapFd = -1;
-        }
-        gCapCur = want;
-        gCapNRT = 0;
-        gCapNTX = 0;
-        if (want >= 0) {
-            char path[96];
-            (void)mkdir(MALUM_CAP_DIR, 0777);
-            (void)chmod(MALUM_CAP_DIR, 0777);
-            snprintf(path, sizeof(path), MALUM_CAP_DIR "/frame_%d.txt", kCapSeqs[want]);
-            gCapFd = open(path, 0x0601 /* O_WRONLY|O_CREAT|O_TRUNC */, 0666);
-            if (gCapFd >= 0) (void)fchmod(gCapFd, 0666);
-        }
-    }
-    return gCapFd >= 0;
-}
-
-static void malum_cap_lock(void) {
-    while (__sync_lock_test_and_set(&gCapLock, 1)) {
-    }
-}
-static void malum_cap_unlock(void) {
-    __sync_lock_release(&gCapLock);
-}
-
-static void malum_cap_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void malum_cap_line(const char *fmt, ...) {
-    char b[512];
-    __builtin_va_list ap;
-    __builtin_va_start(ap, fmt);
-    int n = vsnprintf(b, sizeof(b) - 1, fmt, ap);
-    __builtin_va_end(ap);
-    if (n <= 0) return;
-    if ((size_t)n > sizeof(b) - 2) n = (int)(sizeof(b) - 2);
-    b[n++] = '\n';
-    (void)write(gCapFd, b, (size_t)n);
-}
-
-/* bytes -> blob file named by their FNV-1a hash and length; the name is written to out */
-static void malum_cap_blob(const void *p, size_t n, char *out, size_t outsz) {
-    if (!p || !n) {
-        snprintf(out, outsz, "-");
-        return;
-    }
-    uint64_t h = malum_fnv64((const uint8_t *)p, n);
-    snprintf(out, outsz, "b%016llx_%zu.bin", (unsigned long long)h, n);
-    char path[160];
-    snprintf(path, sizeof(path), MALUM_CAP_DIR "/%s", out);
-    int fd = open(path, 0x0A01 /* O_WRONLY|O_CREAT|O_EXCL */, 0666);
-    if (fd < 0) return; /* already there */
-    (void)fchmod(fd, 0666);
-    const uint8_t *q = (const uint8_t *)p;
-    size_t left = n;
-    while (left) {
-        long w = write(fd, q, left > (1u << 20) ? (1u << 20) : left);
-        if (w <= 0) break;
-        q += w;
-        left -= (size_t)w;
-    }
-    close(fd);
-}
-
-static uint64_t malum_cap_texid(RavynV3DMTLTexture *t) {
-    return t->_resId ? t->_resId : (uint64_t)(uintptr_t)t;
-}
-static int malum_cap_has(const uint64_t *tab, unsigned n, uint64_t id) {
-    for (unsigned i = 0; i < n; i++)
-        if (tab[i] == id) return 1;
-    return 0;
-}
-
-static void malum_cap_pass(RavynV3DMTLTexture *tex, NSUInteger load, double r, double g, double b, double a) {
-    if (!tex || !malum_cap_on()) return;
-    malum_cap_lock();
-    uint64_t id = malum_cap_texid(tex);
-    malum_cap_line("PASS %llu %lu %lu %lu %lu %lu %g %g %g %g", (unsigned long long)id,
-                   (unsigned long)tex->_width, (unsigned long)tex->_height, (unsigned long)tex->_pixelFormat,
-                   (unsigned long)tex->_pitch, (unsigned long)load, r, g, b, a);
-    if (load == 1 && tex->_contents && tex->_bytesLen && tex->_bytesLen <= (24u << 20) &&
-        !malum_cap_has(gCapRT, gCapNRT, id)) {
-        char bl[64];
-        malum_cap_blob(tex->_contents, tex->_bytesLen, bl, sizeof(bl));
-        malum_cap_line("RTINIT %s", bl);
-    }
-    if (!malum_cap_has(gCapRT, gCapNRT, id) && gCapNRT < 96) gCapRT[gCapNRT++] = id;
-    malum_cap_unlock();
-}
-
-static void malum_cap_bufs(const char *tag, RavynV3DMTLBuffer *const *bufs, const NSUInteger *offs,
-                           const uint8_t (*bytes)[512], const NSUInteger *blen, const BOOL *hasBytes) {
-    for (int i = 0; i < 16; i++) {
-        char bl[64];
-        if (i < 8 && hasBytes[i] && blen[i]) {
-            malum_cap_blob(bytes[i], blen[i], bl, sizeof(bl));
-            malum_cap_line("%s %d %s %lu 0", tag, i, bl, (unsigned long)blen[i]);
-        } else if (bufs[i] && bufs[i]->_contents && bufs[i]->_length > offs[i]) {
-            size_t len = bufs[i]->_length - offs[i];
-            if (len > (256u << 10)) len = 256u << 10;
-            malum_cap_blob((const uint8_t *)bufs[i]->_contents + offs[i], len, bl, sizeof(bl));
-            malum_cap_line("%s %d %s %lu %lu", tag, i, bl, (unsigned long)len, (unsigned long)offs[i]);
-        }
-    }
-}
-
-static void malum_cap_draw(RavynV3DMTLRenderCommandEncoder *e, NSUInteger prim, NSUInteger start,
-                           NSUInteger count, int indexed, NSUInteger itype, RavynV3DMTLBuffer *ib,
-                           NSUInteger ibo, NSUInteger inst, long bv, NSUInteger bi) {
-    if (!e || !e->_colorTex || !malum_cap_on()) return;
-    malum_cap_lock();
-    const char *label = e->_pso && e->_pso->_label ? [e->_pso->_label UTF8String] : "-";
-    char ibl[64] = "-";
-    if (indexed && ib && ib->_contents) {
-        size_t isz = itype == 0 ? 2 : 4, len = count * isz;
-        if (ibo + len <= ib->_length)
-            malum_cap_blob((const uint8_t *)ib->_contents + ibo, len, ibl, sizeof(ibl));
-    }
-    malum_cap_line("DRAW %s %lu %lu %lu %d %lu %s %lu %ld %lu", label, (unsigned long)prim,
-                   (unsigned long)start, (unsigned long)count, indexed, (unsigned long)itype, ibl,
-                   (unsigned long)(inst ? inst : 1), bv, (unsigned long)bi);
-    if (e->_hasVp)
-        malum_cap_line("VP %g %g %g %g %g %g", e->_vp.originX, e->_vp.originY, e->_vp.width, e->_vp.height,
-                       e->_vp.znear, e->_vp.zfar);
-    if (e->_hasScissor)
-        malum_cap_line("SC %lu %lu %lu %lu", (unsigned long)e->_scissor.x, (unsigned long)e->_scissor.y,
-                       (unsigned long)e->_scissor.width, (unsigned long)e->_scissor.height);
-    malum_cap_bufs("VB", e->_vbufs, e->_voffs, e->_vbytes, e->_vlen, e->_hasVbytes);
-    malum_cap_bufs("FB", e->_fbufs, e->_foffs, e->_fbytes, e->_flen, e->_hasFbytes);
-    for (int i = 0; i < 32; i++) {
-        RavynV3DMTLTexture *t = e->_fragTex[i];
-        if (!t) continue;
-        uint64_t id = malum_cap_texid(t);
-        if (malum_cap_has(gCapRT, gCapNRT, id)) {
-            malum_cap_line("FT %d RT %llu", i, (unsigned long long)id);
-        } else if (t->_contents && t->_bytesLen && t->_bytesLen <= (24u << 20)) {
-            char bl[64], al[64] = "-";
-            unsigned k = 0;
-            while (k < gCapNTX && gCapTXid[k] != id)
-                k++;
-            if (k < gCapNTX) {
-                snprintf(bl, sizeof(bl), "%s", gCapTXname[k]);
-                snprintf(al, sizeof(al), "%s", gCapTXalpha[k]);
-            } else {
-                malum_cap_blob(t->_contents, t->_bytesLen, bl, sizeof(bl));
-                if (t->_alphaContents && t->_alphaLen && t->_alphaLen <= (8u << 20))
-                    malum_cap_blob(t->_alphaContents, t->_alphaLen, al, sizeof(al));
-                if (gCapNTX < 96) {
-                    gCapTXid[gCapNTX] = id;
-                    snprintf(gCapTXname[gCapNTX], 64, "%s", bl);
-                    snprintf(gCapTXalpha[gCapNTX], 64, "%s", al);
-                    gCapNTX++;
-                }
-            }
-            malum_cap_line("FT %d TX %llu %lu %lu %lu %lu %s %s %u", i, (unsigned long long)id,
-                           (unsigned long)t->_width, (unsigned long)t->_height,
-                           (unsigned long)t->_pixelFormat, (unsigned long)t->_pitch, bl, al,
-                           (unsigned)t->_swizzle);
-        } else {
-            malum_cap_line("FT %d NONE %llu %lu %lu %lu", i, (unsigned long long)id, (unsigned long)t->_width,
-                           (unsigned long)t->_height, (unsigned long)t->_pixelFormat);
-        }
-    }
-    malum_cap_line("END");
-    malum_cap_unlock();
-}
-/* ---- end frame capture ---- */
 
 /* ---- Project Malum: GPU daemon client -------------------------------------------------------------------------------
  * Render passes, draws and sampled textures go to malum_gpud over two FIFOs. The daemon returns damaged pixels at present.
@@ -4732,13 +3748,15 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
 #else
     if (!t->_contents || !t->_bytesLen || t->_bytesLen > (48u << 20)) return 0;
 #endif
+    RavynV3DMTLTexture *root = t; /* a view reads its parent's memory */
+    while (root->_isView && root->_viewParent) root = (RavynV3DMTLTexture *)root->_viewParent;
     uint64_t tok;
     if (t->_iosurface)
         tok = (uint64_t)IOSurfaceGetSeed(t->_iosurface) | (1ull << 40);
-    else if (t->_bytesLen <= (1u << 20))
+    else if (t->_bytesLen <= (1u << 20) || root->_parentBuf) /* a buffer changes without a call to the texture */
         tok = malum_gpu_hash(t->_contents, t->_bytesLen & ~7ull);
     else
-        tok = (uint64_t)gRavynPresentSeq | (2ull << 40);
+        tok = (uint64_t)root->_writes | (2ull << 40);
     if (t->_gpuTX == gGpuEpoch && t->_gpuTok == tok) return 2;
     struct mg_tex m;
     memset(&m, 0, sizeof m);
@@ -5181,13 +4199,18 @@ static int malum_gpu_copy(RavynV3DMTLTexture *src, NSUInteger sl, MTLOrigin so, 
 /* the frame is done: the daemon finishes, and the pixels that changed are copied to the scanout framebuffer; 1 when that happened */
 #if TARGET_ALTRA
 extern void IOSurfaceSetValue(void *surface, void *key, void *value);
+extern void IOSurfaceRemoveValue(void *surface, void *key);
 /* Which of WindowServer's two display framebuffers this is. The renderer copies each of its frames into an RX 460
  * scanout buffer neither framebuffer holds (MALUM_GPU_SCANOUT) and says which; the tag tells the display driver
  * which buffer to show when it swaps this framebuffer to the screen. */
 static uint32_t gScanoutTag[2] = {~0u, ~0u};
 static void malum_scanout_tag(RavynV3DMTLTexture *tex, uint32_t fb, uint32_t slot) {
-    if (!fb || !slot || fb > 2 || slot > 3 || gScanoutTag[fb - 1] == slot - 1) return;
+    if (!fb || fb > 2 || slot > 3 || gScanoutTag[fb - 1] == slot - 1) return;
     gScanoutTag[fb - 1] = slot - 1;
+    if (!slot) { /* this renderer has no scanout buffers: the driver shows the framebuffer itself */
+        IOSurfaceRemoveValue(tex->_iosurface, (void *)[NSString stringWithUTF8String:"MalumScanoutSlot"]);
+        return;
+    }
     char v[2] = {(char)('0' + slot - 1), 0};
     IOSurfaceSetValue(tex->_iosurface, (void *)[NSString stringWithUTF8String:"MalumScanoutSlot"],
                       (void *)[NSString stringWithUTF8String:v]);
@@ -5297,316 +4320,38 @@ static int malum_gpu_present(RavynV3DMTLTexture *tex, uint32_t epoch) {
 /* ---- end GPU daemon client ---- */
 
 - (void)drawPrimitives:(NSUInteger)primType vertexStart:(NSUInteger)vstart vertexCount:(NSUInteger)vcount {
-    (void)primType;
-    malum_cap_draw(self, primType, vstart, vcount, 0, 0, nil, 0, gCapInst, 0, gCapBI);
-    {
-        NSUInteger gi_ = gCapInst;
-        gCapInst = 1;
-        gCapBI = 0;
-        if (malum_gpu_draw(self, primType, vstart, vcount, 0, 0, nil, 0, gi_, 0)) return;
-    }
-    if (!_colorTex || !_colorTex->_contents) return;
-    int W = (int)_colorTex->_width, H = (int)_colorTex->_height;
-    int stridePx = (int)(_colorTex->_pitch >> 2);
-    uint32_t *fb = (uint32_t *)_colorTex->_contents;
-
-    /* =========================================================================
-     * REAL HARDWARE VIDEOCORE VII (V3D 7.1.7) 16-QPU RENDERING PATH
-     * ========================================================================= */
-    if (!gRavynIsWS && _hwPassActive && gDev.hwCtx.inPass) {
-        if (_pso && _pso->_isGlassMode) {
-            const RavynGlassRect *gr = _hasVbytes[2] ? (const RavynGlassRect *)_vbytes[2] :
-                (_vbufs[2] ? (const RavynGlassRect *)((const uint8_t *)_vbufs[2]->_contents + _voffs[2]) : NULL);
-            if (gr) {
-                /* Flush existing 3D pass first so glass shader samples the rendered 3D framebuffer! */
-                uint64_t hwUs = 0;
-                if (ravyn_hw_end_pass(&gDev.hwCtx, &hwUs) && _cb) _cb->_gpuDurationSec += (double)hwUs / 1e6;
-                uint32_t dstVa = ravyn_tex_ensure_gpu_va(_colorTex);
-                if (dstVa && ravyn_hw_begin_pass(&gDev.hwCtx, dstVa, _colorTex->_boHandle,
-                                                 (uint32_t)W, (uint32_t)H, (uint32_t)_colorTex->_pitch,
-                                                 0u, 1 /* loadExisting */, 0 /* no depth */)) {
-                    NSUInteger count = vcount ? vcount : 1;
-                    for (NSUInteger i = 0; i < count; ++i) {
-                        RavynHw2DUbo u2;
-                        memset(&u2, 0, sizeof(u2));
-                        u2.w = (uint32_t)W; u2.h = (uint32_t)H; u2.pitchU32 = (uint32_t)stridePx;
-                        u2.radiusPx = gr[i].blurRadius > 1.0f ? gr[i].blurRadius : 6.0f;
-                        u2.tint[0] = gr[i].tintR; u2.tint[1] = gr[i].tintG;
-                        u2.tint[2] = gr[i].tintB; u2.tint[3] = gr[i].tintA;
-                        ravyn_hw_draw_2d_quad(&gDev.hwCtx, RV_PIPE_2D_GLASS,
-                                              gr[i].x, gr[i].y, gr[i].w, gr[i].h,
-                                              gr[i].x / (float)W, gr[i].y / (float)H,
-                                              (gr[i].x + gr[i].w) / (float)W, (gr[i].y + gr[i].h) / (float)H,
-                                              1.0f, 1.0f, 1.0f, 1.0f,
-                                              &u2, dstVa, _colorTex->_boHandle, 0);
-                    }
-                }
-            }
-            return;
-        }
-        if (!_vbufs[0] || !_vbufs[0]->_contents || vcount < 3) return;
-
-        /* Detect 48-byte RavynHw3DVert + RavynHw3DUbo vs legacy 40-byte RavynMtlVertex + RavynMtlUniforms */
-        RavynHw3DUbo u3;
-        memset(&u3, 0, sizeof(u3));
-        u3.mvp[0] = u3.mvp[5] = u3.mvp[10] = u3.mvp[15] = 1.0f;
-        u3.model[0] = u3.model[5] = u3.model[10] = u3.model[15] = 1.0f;
-        u3.lightDir[1] = 1.0f; u3.lightDir[3] = 0.25f;
-        u3.camPos[2] = 5.0f; u3.camPos[3] = 0.45f;
-
-        const void *uPtr = _hasVbytes[1] ? (const void *)_vbytes[1] :
-            (_vbufs[1] && _vbufs[1]->_contents ? (const void *)((const uint8_t *)_vbufs[1]->_contents + _voffs[1]) : NULL);
-        NSUInteger uLen = _hasVbytes[1] ? _vlen[1] :
-            (_vbufs[1] && _vbufs[1]->_length > _voffs[1] ? (_vbufs[1]->_length - _voffs[1]) : 0);
-
-        int isHw48 = 0;
-        if (uPtr && uLen >= sizeof(RavynHw3DUbo)) {
-            memcpy(&u3, uPtr, sizeof(RavynHw3DUbo));
-            isHw48 = 1;
-        } else if (uPtr && uLen >= sizeof(RavynMtlUniforms)) {
-            const RavynMtlUniforms *lu = (const RavynMtlUniforms *)uPtr;
-            memcpy(u3.mvp, lu->mvp, sizeof(u3.mvp));
-            memcpy(u3.lightDir, lu->lightDir, sizeof(u3.lightDir));
-        }
-
-        uint32_t texVa = 0u, texHandle = 0u, tmuTexStateVa = 0u, tmuSampStateVa = 0u;
-        if (_fragTex[0]) {
-            uint32_t uifVa = (!getenv("RAVYN_NO_TMU")) ? ravyn_tex_ensure_uif_va(_fragTex[0]) : 0u;
-            if (uifVa && ravyn_hw_write_tmu_state(&gDev.hwCtx, uifVa,
-                                                  (uint32_t)_fragTex[0]->_width, (uint32_t)_fragTex[0]->_height,
-                                                  _fragTex[0]->_uifMaxLevel, 1 /* BGRA r_b_swap */,
-                                                  1 /* hardware bilinear/trilinear + 16x aniso */, 0 /* repeat */,
-                                                  &tmuTexStateVa, &tmuSampStateVa)) {
-                /* 67-insn Hardware TMU UIF Trilinear + 16x Anisotropic 3D Pipeline! */
-            } else {
-                texVa = ravyn_tex_ensure_gpu_va(_fragTex[0]);
-                if (texVa) {
-                    texHandle = _fragTex[0]->_boHandle;
-                    u3.texW = (uint32_t)_fragTex[0]->_width;
-                    u3.texH = (uint32_t)_fragTex[0]->_height;
-                    u3.texPitchU32 = (uint32_t)(_fragTex[0]->_pitch >> 2);
-                }
-            }
-        }
-
-        if (isHw48 && _vbufs[0]->_gpuVa) {
-            /* Zero-copy VBO directly from MTLBuffer GPU VA! */
-            if (tmuTexStateVa) {
-                if (_vbufs[0]->_boHandle) ravyn_hw_add_presync(&gDev.hwCtx, _vbufs[0]->_boHandle);
-                static const uint32_t offs4[4] = { 0u, 12u, 24u, 40u };
-                static const uint32_t vecs4[4] = { 3u, 3u, 4u, 2u };
-                ravyn_hw_emit_draw_ex(&gDev.hwCtx, RV_PIPE_3D_TMU, _vbufs[0]->_gpuVa + (uint32_t)_voffs[0],
-                                      sizeof(RavynHw3DVert), (uint32_t)(vstart + vcount),
-                                      offs4, vecs4, 4u, (uint32_t)vstart, (uint32_t)vcount,
-                                      (const uint32_t *)&u3, tmuTexStateVa, tmuSampStateVa,
-                                      _cullBack ? 1 : 0, 1, 1, 0);
-            } else {
-                ravyn_hw_draw_3d_mesh(&gDev.hwCtx, _vbufs[0]->_gpuVa, _vbufs[0]->_boHandle,
-                                      (uint32_t)_voffs[0], (uint32_t)vstart, (uint32_t)vcount,
-                                      &u3, texVa, texHandle, _cullBack ? 1 : 0, 1, 1, 0);
-            }
-            return;
-        }
-        /* Up-pack 40-byte legacy RavynMtlVertex (or non-BO VBO) into resident dynVbo for 100% HW QPU execution */
-        gDev.hwCtx.dynVboOff = (gDev.hwCtx.dynVboOff + 15u) & ~15u;
-        uint32_t needBytes = (uint32_t)(vcount * sizeof(RavynHw3DVert));
-        if (gDev.hwCtx.dynVboOff + needBytes <= (uint32_t)gDev.hwCtx.dynVbo.size) {
-            RavynHw3DVert *dst = (RavynHw3DVert *)(gDev.hwCtx.dynVbo.cpu + gDev.hwCtx.dynVboOff);
-            if (isHw48) {
-                const RavynHw3DVert *src = (const RavynHw3DVert *)((const uint8_t *)_vbufs[0]->_contents + _voffs[0]);
-                memcpy(dst, src + vstart, needBytes);
-            } else {
-                const RavynMtlVertex *src = (const RavynMtlVertex *)((const uint8_t *)_vbufs[0]->_contents + _voffs[0]);
-                for (NSUInteger i = 0; i < vcount; ++i) {
-                    const RavynMtlVertex *sv = &src[vstart + i];
-                    dst[i] = (RavynHw3DVert){ sv->x, sv->y, sv->z, sv->nx, sv->ny, sv->nz, sv->r, sv->g, sv->b, sv->a, 0.0f, 0.0f };
-                }
-            }
-            uint32_t vboVa = gDev.hwCtx.dynVbo.gpuVa + gDev.hwCtx.dynVboOff;
-            gDev.hwCtx.dynVboOff += needBytes;
-            ravyn_hw_draw_3d_mesh(&gDev.hwCtx, vboVa, 0u, 0u, 0u, (uint32_t)vcount,
-                                  &u3, texVa, texHandle, _cullBack ? 1 : 0, 1, 1, 0);
-            return;
-        }
-    }
-
-    /* Liquid Glass overlay draw call (pipeline labeled "glass" or vertex bytes at slot 2) */
-    if ((_pso && _pso->_isGlassMode)) {
-        const RavynGlassRect *gr = _hasVbytes[2] ? (const RavynGlassRect *)_vbytes[2] :
-            (_vbufs[2] ? (const RavynGlassRect *)((const uint8_t *)_vbufs[2]->_contents + _voffs[2]) : NULL);
-        if (gr) {
-            NSUInteger count = vcount ? vcount : 1;
-            for (NSUInteger i = 0; i < count; ++i)
-                render_liquid_glass_panel(fb, W, H, stridePx, &gr[i]);
-        }
-        return;
-    }
-
-    /* WindowServer / CoreAnimation / UI 2D compositor path */
-    if (gRavynIsWS || !gDev.useHwBo) {
-        [self _ravynComposite2D:NO count:vcount];
-        return;
-    }
-
-    if (!_vbufs[0] || !_vbufs[0]->_contents) return;
-    if (!_colorTex->_depthBuf) {
-        _colorTex->_depthBuf = (float *)malloc((size_t)W * (size_t)H * sizeof(float));
-        if (!_colorTex->_depthBuf) return;
-        for (int i = 0; i < W * H; ++i) _colorTex->_depthBuf[i] = 1e9f;
-    }
-
-    const RavynMtlUniforms *u = _hasVbytes[1] ? (const RavynMtlUniforms *)_vbytes[1] :
-        (_vbufs[1] ? (const RavynMtlUniforms *)((const uint8_t *)_vbufs[1]->_contents + _voffs[1]) : NULL);
-    RavynMtlUniforms ident;
-    if (!u) {
-        memset(&ident, 0, sizeof(ident));
-        ident.mvp[0] = ident.mvp[5] = ident.mvp[10] = ident.mvp[15] = 1.0f;
-        ident.lightDir[1] = 1.0f; ident.lightDir[3] = 0.35f;
-        u = &ident;
-    }
-
-    const RavynMtlVertex *verts = (const RavynMtlVertex *)((const uint8_t *)_vbufs[0]->_contents + _voffs[0]);
-    for (NSUInteger i = vstart; i + 2 < vstart + vcount; i += 3) {
-        rasterize_lit_triangle(fb, _colorTex->_depthBuf, W, H, stridePx,
-                               &verts[i], &verts[i+1], &verts[i+2], u, _cullBack);
-    }
+    [self drawPrimitives:primType vertexStart:vstart vertexCount:vcount instanceCount:1];
 }
 - (void)drawPrimitives:(NSUInteger)primType vertexStart:(NSUInteger)vstart vertexCount:(NSUInteger)vcount instanceCount:(NSUInteger)icount {
-    gCapInst = icount;
-    [self drawPrimitives:primType vertexStart:vstart vertexCount:vcount];
+    if (malum_gpu_draw(self, primType, vstart, vcount, 0, 0, nil, 0, icount, 0)) return;
+    [self _ravynComposite2D:NO count:vcount];
 }
 - (void)drawPrimitives:(NSUInteger)primType vertexStart:(NSUInteger)vstart vertexCount:(NSUInteger)vcount instanceCount:(NSUInteger)icount baseInstance:(NSUInteger)bi {
-    gCapInst = icount;
-    gCapBI = bi;
-    [self drawPrimitives:primType vertexStart:vstart vertexCount:vcount];
+    (void)bi;
+    [self drawPrimitives:primType vertexStart:vstart vertexCount:vcount instanceCount:icount];
 }
 - (void)drawIndexedPrimitives:(NSUInteger)pt indexCount:(NSUInteger)ic indexType:(NSUInteger)it indexBuffer:(id)ib indexBufferOffset:(NSUInteger)ibo {
     (void)pt;
-    malum_cap_draw(self, pt, 0, ic, 1, it,
-                   (ib && ravyn_is_cls(ib, "RavynV3DMTLBuffer") ? (RavynV3DMTLBuffer *)ib : nil), ibo, 1, 0,
-                   0);
     if (malum_gpu_draw(self, pt, 0, ic, 1, it,
                        (ib && ravyn_is_cls(ib, "RavynV3DMTLBuffer") ? (RavynV3DMTLBuffer *)ib : nil), ibo, 1,
                        0))
         return;
-    if (!gRavynIsWS && _hwPassActive && gDev.hwCtx.inPass && _vbufs[0] && _vbufs[0]->_contents &&
-        ravyn_is_cls(ib, "RavynV3DMTLBuffer") && ic >= 3) {
-        RavynV3DMTLBuffer *idxBuf = (RavynV3DMTLBuffer *)ib;
-        if (idxBuf->_contents && ibo < idxBuf->_length) {
-            const void *uPtr = _hasVbytes[1] ? (const void *)_vbytes[1] :
-                (_vbufs[1] && _vbufs[1]->_contents ? (const void *)((const uint8_t *)_vbufs[1]->_contents + _voffs[1]) : NULL);
-            NSUInteger uLen = _hasVbytes[1] ? _vlen[1] :
-                (_vbufs[1] && _vbufs[1]->_length > _voffs[1] ? (_vbufs[1]->_length - _voffs[1]) : 0);
-            RavynHw3DUbo u3;
-            memset(&u3, 0, sizeof(u3));
-            u3.mvp[0] = u3.mvp[5] = u3.mvp[10] = u3.mvp[15] = 1.0f;
-            u3.model[0] = u3.model[5] = u3.model[10] = u3.model[15] = 1.0f;
-            u3.lightDir[1] = 1.0f; u3.lightDir[3] = 0.25f;
-            u3.camPos[2] = 5.0f; u3.camPos[3] = 0.45f;
-            int isHw48 = (uPtr && uLen >= sizeof(RavynHw3DUbo));
-            if (isHw48) memcpy(&u3, uPtr, sizeof(RavynHw3DUbo));
-            else if (uPtr && uLen >= sizeof(RavynMtlUniforms)) {
-                const RavynMtlUniforms *lu = (const RavynMtlUniforms *)uPtr;
-                memcpy(u3.mvp, lu->mvp, sizeof(u3.mvp));
-                memcpy(u3.lightDir, lu->lightDir, sizeof(u3.lightDir));
-            }
-            uint32_t texVa = 0u, texHandle = 0u, tmuTexStateVa = 0u, tmuSampStateVa = 0u;
-            if (_fragTex[0]) {
-                uint32_t uifVa = (!getenv("RAVYN_NO_TMU")) ? ravyn_tex_ensure_uif_va(_fragTex[0]) : 0u;
-                if (uifVa && ravyn_hw_write_tmu_state(&gDev.hwCtx, uifVa,
-                                                      (uint32_t)_fragTex[0]->_width, (uint32_t)_fragTex[0]->_height,
-                                                      _fragTex[0]->_uifMaxLevel, 1 /* BGRA r_b_swap */,
-                                                      1 /* trilinear + 16x aniso */, 0 /* repeat */,
-                                                      &tmuTexStateVa, &tmuSampStateVa)) {
-                    /* Hardware TMU UIF Trilinear + 16x Anisotropic! */
-                } else {
-                    texVa = ravyn_tex_ensure_gpu_va(_fragTex[0]);
-                    if (texVa) {
-                        texHandle = _fragTex[0]->_boHandle;
-                        u3.texW = (uint32_t)_fragTex[0]->_width;
-                        u3.texH = (uint32_t)_fragTex[0]->_height;
-                        u3.texPitchU32 = (uint32_t)(_fragTex[0]->_pitch >> 2);
-                    }
-                }
-            }
-            /* Zero-copy Hardware INDEX_BUFFER_SETUP + INDEXED_PRIM_LIST with VCM post-transform vertex cache! */
-            if (isHw48 && _vbufs[0]->_gpuVa && idxBuf->_gpuVa) {
-                if (_vbufs[0]->_boHandle) ravyn_hw_add_presync(&gDev.hwCtx, _vbufs[0]->_boHandle);
-                if (idxBuf->_boHandle) ravyn_hw_add_presync(&gDev.hwCtx, idxBuf->_boHandle);
-                if (texHandle) ravyn_hw_add_presync(&gDev.hwCtx, texHandle);
-                static const uint32_t offs4[4] = { 0u, 12u, 24u, 40u };
-                static const uint32_t vecs4[4] = { 3u, 3u, 4u, 2u };
-                uint32_t vRem = (_vbufs[0]->_length > _voffs[0]) ? (uint32_t)(_vbufs[0]->_length - _voffs[0]) : 0u;
-                uint32_t maxIdx = vRem / (uint32_t)sizeof(RavynHw3DVert);
-                if (!maxIdx) maxIdx = 65535u;
-                int pipeId = tmuTexStateVa ? RV_PIPE_3D_TMU : (texVa ? RV_PIPE_3D_TEX : RV_PIPE_3D_LIT);
-                uint32_t ssbo0 = tmuTexStateVa ? tmuTexStateVa : texVa;
-                uint32_t ssbo1 = tmuTexStateVa ? tmuSampStateVa : 0u;
-                ravyn_hw_emit_draw_indexed_ex(&gDev.hwCtx, pipeId,
-                                              _vbufs[0]->_gpuVa + (uint32_t)_voffs[0],
-                                              sizeof(RavynHw3DVert), maxIdx,
-                                              offs4, vecs4, 4u,
-                                              idxBuf->_gpuVa + (uint32_t)ibo,
-                                              (uint32_t)(idxBuf->_length - ibo),
-                                              (it == 1) ? 1 : 0, (uint32_t)ic,
-                                              (const uint32_t *)&u3, ssbo0, ssbo1,
-                                              _cullBack ? 1 : 0, 1, 1, 0);
-                return;
-            }
-            gDev.hwCtx.dynVboOff = (gDev.hwCtx.dynVboOff + 15u) & ~15u;
-            uint32_t needBytes = (uint32_t)(ic * sizeof(RavynHw3DVert));
-            if (gDev.hwCtx.dynVboOff + needBytes <= (uint32_t)gDev.hwCtx.dynVbo.size) {
-                RavynHw3DVert *dst = (RavynHw3DVert *)(gDev.hwCtx.dynVbo.cpu + gDev.hwCtx.dynVboOff);
-                const uint16_t *i16 = (const uint16_t *)((const uint8_t *)idxBuf->_contents + ibo);
-                const uint32_t *i32 = (const uint32_t *)((const uint8_t *)idxBuf->_contents + ibo);
-                if (isHw48) {
-                    const RavynHw3DVert *src = (const RavynHw3DVert *)((const uint8_t *)_vbufs[0]->_contents + _voffs[0]);
-                    for (NSUInteger k = 0; k < ic; ++k) dst[k] = src[(it == 1) ? i32[k] : (uint32_t)i16[k]];
-                } else {
-                    const RavynMtlVertex *src = (const RavynMtlVertex *)((const uint8_t *)_vbufs[0]->_contents + _voffs[0]);
-                    for (NSUInteger k = 0; k < ic; ++k) {
-                        const RavynMtlVertex *sv = &src[(it == 1) ? i32[k] : (uint32_t)i16[k]];
-                        dst[k] = (RavynHw3DVert){ sv->x, sv->y, sv->z, sv->nx, sv->ny, sv->nz, sv->r, sv->g, sv->b, sv->a, 0.0f, 0.0f };
-                    }
-                }
-                uint32_t vboVa = gDev.hwCtx.dynVbo.gpuVa + gDev.hwCtx.dynVboOff;
-                gDev.hwCtx.dynVboOff += needBytes;
-                ravyn_hw_draw_3d_mesh(&gDev.hwCtx, vboVa, 0u, 0u, 0u, (uint32_t)ic,
-                                      &u3, texVa, texHandle, _cullBack ? 1 : 0, 1, 1, 0);
-                return;
-            }
-        }
-    }
     [self _ravynComposite2D:YES count:ic];
 }
 - (void)drawIndexedPrimitives:(NSUInteger)pt indexCount:(NSUInteger)ic indexType:(NSUInteger)it indexBuffer:(id)ib indexBufferOffset:(NSUInteger)ibo instanceCount:(NSUInteger)inst {
     (void)inst;
-    malum_cap_draw(self, pt, 0, ic, 1, it,
-                   (ib && ravyn_is_cls(ib, "RavynV3DMTLBuffer") ? (RavynV3DMTLBuffer *)ib : nil), ibo, inst,
-                   0, 0);
     if (malum_gpu_draw(self, pt, 0, ic, 1, it,
                        (ib && ravyn_is_cls(ib, "RavynV3DMTLBuffer") ? (RavynV3DMTLBuffer *)ib : nil), ibo,
                        inst, 0))
         return;
-    if (!gRavynIsWS && _hwPassActive && gDev.hwCtx.inPass) {
-        [self drawIndexedPrimitives:pt indexCount:ic indexType:it indexBuffer:ib indexBufferOffset:ibo];
-        return;
-    }
     [self _ravynComposite2D:YES count:ic];
 }
 - (void)drawIndexedPrimitives:(NSUInteger)pt indexCount:(NSUInteger)ic indexType:(NSUInteger)it indexBuffer:(id)ib indexBufferOffset:(NSUInteger)ibo instanceCount:(NSUInteger)inst baseVertex:(NSInteger)bv baseInstance:(NSUInteger)bi {
     (void)inst; (void)bv; (void)bi;
-    malum_cap_draw(self, pt, 0, ic, 1, it,
-                   (ib && ravyn_is_cls(ib, "RavynV3DMTLBuffer") ? (RavynV3DMTLBuffer *)ib : nil), ibo, inst,
-                   (long)bv, bi);
     if (malum_gpu_draw(self, pt, 0, ic, 1, it,
                        (ib && ravyn_is_cls(ib, "RavynV3DMTLBuffer") ? (RavynV3DMTLBuffer *)ib : nil), ibo,
                        inst, (long)bv))
         return;
-    if (!gRavynIsWS && _hwPassActive && gDev.hwCtx.inPass) {
-        [self drawIndexedPrimitives:pt indexCount:ic indexType:it indexBuffer:ib indexBufferOffset:ibo];
-        return;
-    }
     [self _ravynComposite2D:YES count:ic];
 }
 - (void)setLabel:(NSString *)lbl { (void)lbl; }
@@ -5680,20 +4425,8 @@ static void malum_multi_log(const char *what, NSUInteger c) {
 - (void)popDebugGroup { }
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
 - (void)endEncoding {
-    RAVYN_TRACE("endEnc tex=%p bo=%u hw=%d wsHw=%d", _colorTex, _colorTex ? _colorTex->_boHandle : 0u, (int)_hwPassActive, (int)_wsHwPassActive);
-    if ((_hwPassActive || _wsHwPassActive) && gDev.hwCtx.inPass) {
-        uint64_t hwUs = 0;
-        if (ravyn_hw_end_pass(&gDev.hwCtx, &hwUs) && _cb) {
-            _cb->_gpuDurationSec += (double)hwUs / 1e6;
-        }
-        _hwPassActive = NO;
-        _wsHwPassActive = NO;
-        return;
-    }
-    if (_colorTex && _cb && _colorTex->_boHandle) {
-        uint64_t sh = _colorTex->_boHandle;
-        IOConnectCallScalarMethod(_cb->_conn, 7, &sh, 1, NULL, NULL);
-    }
+    RAVYN_TRACE("endEnc tex=%p", _colorTex);
+    if (_colorTex && !_gpuEpoch) malum_wrote(_colorTex); /* the CPU drew it */
 }
 @end
 
@@ -5747,7 +4480,6 @@ static int gRavynCommitLog = 0;
                 MTLClearColor cc_ = [att0 respondsToSelector:@selector(clearColor)]
                                         ? [att0 clearColor]
                                         : (MTLClearColor){0, 0, 0, 0};
-                malum_cap_pass(tex, la_, cc_.red, cc_.green, cc_.blue, cc_.alpha);
                 if (gRavynIsWS)
                     e->_gpuEpoch = malum_gpu_pass(tex, la_, cc_.red, cc_.green, cc_.blue, cc_.alpha);
             }
@@ -5756,15 +4488,6 @@ static int gRavynCommitLog = 0;
                 if (_presentTex) [_presentTex release];
                 _presentTex = [tex retain];
                 _gpuPresentEpoch = e->_gpuEpoch;
-                if (gRavynIsWS && gRavynPresentSeq >= 2 && tex->_width >= 1024 && tex->_height >= 700) {
-                    if (gRavynPresentSeq >= 55 && gRavynFrameLen > 32768) {
-                        gRavynFrameLen = 0; /* Keep rolling window of latest desktop frames! */
-                    }
-                    NSUInteger la = [att0 respondsToSelector:@selector(loadAction)] ? [att0 loadAction] : 2;
-                    RAVYN_FRAME_APPEND("=== FRAME seq=%d tex=%lux%lu pf=%lu load=%lu ===\n",
-                                       gRavynPresentSeq + 1, (unsigned long)tex->_width, (unsigned long)tex->_height,
-                                       (unsigned long)tex->_pixelFormat, (unsigned long)la);
-                }
             }
             if (gRavynIsWS && tex && tex->_width == 128 && tex->_height == 128 && tex->_pixelFormat == 115u) {
                 NSUInteger la = [att0 respondsToSelector:@selector(loadAction)] ? [att0 loadAction] : 2;
@@ -5785,28 +4508,14 @@ static int gRavynCommitLog = 0;
                                 ((uint32_t)(clamp01((float)cc.green) * 255.0f) << 8)  |
                                 ((uint32_t)(clamp01((float)cc.blue)  * 255.0f));
                 NSUInteger bpp = ravyn_bpp(tex->_pixelFormat);
-                /* Client 3D Metal apps (RAVYN_METAL_APP / MALUM_METAL_APP): open a real batched Hardware V3D 7.1.7 3D pass! */
-                if (!gRavynIsWS && (getenv("RAVYN_METAL_APP") || getenv("MALUM_METAL_APP")) &&
-                    gDev.hwCtx.initialized && bpp == 4 && (tex->_pitch & 3u) == 0) {
-                    uint32_t dstVa = ravyn_tex_ensure_gpu_va(tex);
-                    if (dstVa && ravyn_hw_begin_pass(&gDev.hwCtx, dstVa, tex->_boHandle,
-                                                     (uint32_t)tex->_width, (uint32_t)tex->_height,
-                                                     (uint32_t)tex->_pitch, bgra,
-                                                     (loadAct == 1 /* MTLLoadActionLoad */) ? 1 : 0,
-                                                     1 /* enable hardware 32F Z-buffer! */)) {
-                        e->_hwPassActive = YES;
-                    }
-                }
-                if (!e->_gpuEpoch && !e->_hwPassActive && loadAct == 2 /* MTLLoadActionClear */) {
+                if (!e->_gpuEpoch && loadAct == 2 /* MTLLoadActionClear */) {
                     RAVYN_TRACE("renderEnc clear bpp=%lu bgra=0x%x", (unsigned long)bpp, bgra);
                     RAVYN_DW_TRACE("renderEnc clear %lux%lu(p%lu,io=%p) bgra=0x%08x",
                                    (unsigned long)tex->_width, (unsigned long)tex->_height,
                                    (unsigned long)tex->_pixelFormat, tex->_iosurface, bgra);
-                    if (bpp == 4 && (!gDev.useHwBo || !v3d_hw_rcl_clear_bgra(_conn, tex, bgra, &_gpuDurationSec))) {
+                    if (bpp == 4 || bpp == 8) {
                         ravyn_fill_rect_bgra(tex, 0, 0, tex->_width, tex->_height, bgra, NO);
-                    } else if (bpp == 8) {
-                        ravyn_fill_rect_bgra(tex, 0, 0, tex->_width, tex->_height, bgra, NO);
-                    } else if (bpp != 4) {
+                    } else {
                         NSUInteger clen = tex->_height * tex->_pitch;
                         if (clen > tex->_bytesLen) clen = tex->_bytesLen;
                         memset(tex->_contents, 0, clen);
@@ -5859,80 +4568,13 @@ static int gRavynCommitLog = 0;
         snprintf(tmp, sizeof(tmp), "commit #%d start sched=%d done=%d", logIdx, nSched, nDone);
         ravyn_public_log(tmp);
     }
-    static NSUInteger gLastPresentNz = (NSUInteger)-1;
-    static int gPresentLogs = 0;
-#if TARGET_ALTRA
     /* No framebuffer of our own: the display driver scans out the texture, so the daemon's pixels must land there. */
-    if (!gDev.fbCpu && gRavynIsWS && _presentTex) {
+    if (gRavynIsWS && _presentTex) {
         malum_gpu_present(_presentTex, _gpuPresentEpoch);
         /* a new unlock seed tells the display driver this surface has a new frame; it skips swaps of an unchanged one */
         if (_presentTex->_iosurface && _presentTex->_ioLockOpts == 0u) {
             IOSurfaceUnlock(_presentTex->_iosurface, 0u, NULL);
             IOSurfaceLock(_presentTex->_iosurface, 0u, NULL);
-        }
-    }
-#endif
-    if (gDev.fbCpu && _presentTex && _presentTex->_contents && _presentTex->_width && _presentTex->_height) {
-        NSUInteger pNz = ravyn_sample_nz(_presentTex);
-        ++gRavynPresentSeq;
-        int tfuPresented = 0;
-        int gpuPresented = (gRavynIsWS && malum_gpu_present(_presentTex, _gpuPresentEpoch)) ? 1 : 0;
-        if (!gpuPresented && gDev.fbGpuVa && _presentTex->_pixelFormat == 80u &&
-            _presentTex->_width == gDev.fbW && _presentTex->_height == gDev.fbH &&
-            (_presentTex->_pitch & 3u) == 0 && (gDev.fbPitch & 3u) == 0) {
-            uint32_t srcVa = ravyn_tex_ensure_gpu_va(_presentTex);
-            if (srcVa) {
-                if (_presentTex->_boHandle) {
-                    uint64_t sh = _presentTex->_boHandle;
-                    IOConnectCallScalarMethod(gDev.conn, 7, &sh, 1, NULL, NULL);
-                }
-                struct V3dTfuJobReq tfu;
-                memset(&tfu, 0, sizeof(tfu));
-                tfu.iia  = srcVa;
-                tfu.iis  = (uint32_t)(_presentTex->_pitch >> 2);
-                tfu.ioa  = gDev.fbGpuVa;
-                tfu.ios  = (gDev.fbH << 16) | gDev.fbW;
-                tfu.ioc  = (gDev.fbPitch >> 2) << 16;
-                tfu.icfg = (101u << 16);
-                uint64_t dtUs = 0; uint32_t oc = 1;
-                if (IOConnectCallMethod(gDev.conn, 4, NULL, 0, &tfu, sizeof(tfu), &dtUs, &oc, NULL, NULL) == KERN_SUCCESS) {
-                    _gpuDurationSec += (double)dtUs / 1e6;
-                    tfuPresented = 1;
-                }
-            }
-        }
-        if (!tfuPresented && !gpuPresented) {
-            ravyn_blit_tex_clipped(gDev.fbCpu, gDev.fbPitch, gDev.fbSize,
-                                   gDev.fbW, gDev.fbH, 80u,
-                                   0, 0, gDev.fbW, gDev.fbH, 0, 0, gDev.fbW, gDev.fbH,
-                                   (const uint8_t *)_presentTex->_contents, _presentTex->_pitch, _presentTex->_bytesLen,
-                                   (const uint8_t *)_presentTex->_alphaContents, _presentTex->_alphaPitch, _presentTex->_alphaLen,
-                                   _presentTex->_width, _presentTex->_height, _presentTex->_pixelFormat, NO);
-        }
-        if (gRavynIsWS && gRavynPresentSeq >= 2 && gRavynFrameLen > 0 &&
-            (gRavynPresentSeq <= 30 || (gRavynPresentSeq % 5) == 0)) {
-            int dfd = open("/private/tmp/ravyn_ws_desk.log", 0x0601, 0644);
-            if (dfd >= 0) {
-                (void)write(dfd, gRavynFrameBuf, gRavynFrameLen);
-                close(dfd);
-            }
-        }
-        if (gRavynIsWS && ((gRavynPresentSeq >= 5 && (gRavynPresentSeq % 5) == 0) ||
-                           (gRavynDesktopActive && (gRavynPresentSeq % 3) == 0))) {
-            /* Capture exact 16:9 1280x720 bilinear-filtered screenshot from native 1920x1080 _presentTex */
-            uint32_t outW = (_presentTex->_width >= 1280) ? 1280u : (uint32_t)_presentTex->_width;
-            uint32_t outH = (_presentTex->_height >= 720) ? 720u  : (uint32_t)_presentTex->_height;
-            ravyn_dump_tex_ppm("/private/tmp/ravyn_fb.ppm", _presentTex, outW, outH);
-        }
-        if (gPresentLogs < 24 && (logIdx || pNz != gLastPresentNz)) {
-            gLastPresentNz = pNz;
-            ++gPresentLogs;
-            char tmp[144];
-            snprintf(tmp, sizeof(tmp), "FB_PRESENT #%d %lux%lu(pf=%lu,nz=%lu) -> %ux%u",
-                     gPresentLogs, (unsigned long)_presentTex->_width, (unsigned long)_presentTex->_height,
-                     (unsigned long)_presentTex->_pixelFormat, (unsigned long)pNz,
-                     gDev.fbW, gDev.fbH);
-            ravyn_public_log(tmp);
         }
     }
     _status = 3;
@@ -5962,9 +4604,9 @@ static int gRavynCommitLog = 0;
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (double)kernelStartTime { return 0.0; }
-- (double)kernelEndTime { return _gpuDurationSec; }
+- (double)kernelEndTime { return 0.0; }
 - (double)GPUStartTime { return 0.0; }
-- (double)GPUEndTime { return _gpuDurationSec; }
+- (double)GPUEndTime { return 0.0; }
 - (id)device { return _device; }
 - (BOOL)conformsToProtocol:(Protocol *)aProtocol {
     const char *pn = aProtocol ? protocol_getName(aProtocol) : "";
@@ -5983,7 +4625,7 @@ RAVYN_RESOLVE_FALLBACK
 - (void)dealloc { if (_label) [_label release]; [super dealloc]; }
 - (id)commandBuffer {
     RavynV3DMTLCommandBuffer *cb = [[RavynV3DMTLCommandBuffer alloc] init];
-    cb->_device = _device; cb->_queue = self; cb->_conn = _conn; cb->_status = 0;
+    cb->_device = _device; cb->_queue = self; cb->_status = 0;
     return [cb autorelease];
 }
 - (id)commandBufferWithDescriptor:(id)desc { (void)desc; return [self commandBuffer]; }
@@ -6022,7 +4664,6 @@ RAVYN_RESOLVE_FALLBACK
     const char *prog = getprogname();
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("RAVYN_NO_METAL_WS")) { return nil; }
-        gDev.isWindowServer = 1;
         gRavynIsWS = 1;
         malum_install_fc_hooks();
 #if TARGET_ALTRA
@@ -6036,54 +4677,10 @@ RAVYN_RESOLVE_FALLBACK
         return nil;
     }
 #endif
-    gDev.useHwBo = (!gDev.isWindowServer && !getenv("RAVYN_CPU_ONLY")) ? 1 : 0;
     self = [super init];
     if (!self) return nil;
     gDev.accelPort = port;
-#ifdef WINDFALL_HOST_PECTIN
-    /* The accelerator is the Pi's V3D, which draws nothing here: without a connection every texture and buffer is plain
-     * memory, and a present goes to the renderer only. */
     IORegistryEntryGetRegistryEntryID(port, &gDev.registryID);
-    gDev.ver = 71; gDev.iprev = 7; gDev.totalQpus = 16;
-    return self;
-#endif
-    if (!gDev.conn) {
-        if (IOServiceOpen(port, mach_task_self(), 0, &gDev.conn) != KERN_SUCCESS) { [self release]; return nil; }
-    }
-    IORegistryEntryGetRegistryEntryID(port, &gDev.registryID);
-    struct RavynV3dInfoOut info;
-    size_t sz = sizeof(info);
-    memset(&info, 0, sz);
-    if (IOConnectCallStructMethod(gDev.conn, 0, NULL, 0, &info, &sz) == KERN_SUCCESS && info.iprev) {
-        gDev.ver = info.ver; gDev.iprev = info.iprev; gDev.totalQpus = info.totalQpus;
-    } else {
-        gDev.ver = 71; gDev.iprev = 7; gDev.totalQpus = 16;
-    }
-    /* Initialize persistent Hardware VideoCore VII V3D 7.1.7 16-QPU 3D/2D/Liquid Glass Engine! */
-    if (!gDev.hwCtx.initialized && !getenv("RAVYN_CPU_ONLY")) {
-        if (ravyn_hw_ctx_init(&gDev.hwCtx, gDev.conn)) {
-            ravyn_public_log("V3D 7.1.7 HW 16-QPU 3D/2D ENGINE ONLINE!");
-        }
-    }
-    if (gDev.isWindowServer && !gDev.fbCpu && gDev.conn) {
-        uint64_t fbOut[5] = {0}; uint32_t fbOc = 5;
-        if (IOConnectCallScalarMethod(gDev.conn, 9, NULL, 0, fbOut, &fbOc) == KERN_SUCCESS && fbOut[1] && fbOut[2]) {
-            mach_vm_address_t fbAddr = 0; mach_vm_size_t fbSz = 0;
-            if (IOConnectMapMemory64(gDev.conn, 0xFB00u, mach_task_self(), &fbAddr, &fbSz, kIOMapAnywhere) == KERN_SUCCESS && fbAddr) {
-                gDev.fbCpu = (uint8_t *)(uintptr_t)fbAddr;
-                gDev.fbW = (uint32_t)fbOut[1];
-                gDev.fbH = (uint32_t)fbOut[2];
-                gDev.fbPitch = (uint32_t)fbOut[3];
-                gDev.fbSize = (uint32_t)fbOut[4];
-                uint64_t fbgOut[3] = {0}; uint32_t fbgOc = 3;
-                if (IOConnectCallScalarMethod(gDev.conn, 10 /* GET_FB_GPU_VA */, NULL, 0, fbgOut, &fbgOc) == KERN_SUCCESS) {
-                    gDev.fbGpuHandle = (uint32_t)fbgOut[0];
-                    gDev.fbGpuVa = (uint32_t)fbgOut[1];
-                }
-                RAVYN_TRACE("Mapped live FB %ux%u pitch=%u sz=%u gpuVa=0x%x", gDev.fbW, gDev.fbH, gDev.fbPitch, gDev.fbSize, gDev.fbGpuVa);
-            }
-        }
-    }
     return self;
 }
 - (void)_setAcceleratorService:(id)svc { gDev.accelService = svc; }
@@ -6156,12 +4753,12 @@ RAVYN_RESOLVE_FALLBACK
 - (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
     (void)maxCount;
     RavynV3DMTLCommandQueue *q = [[RavynV3DMTLCommandQueue alloc] init];
-    q->_device = self; q->_conn = gDev.conn;
+    q->_device = self;
     return q;
 }
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options {
     (void)options;
-    return [[RavynV3DMTLBuffer alloc] initWithDevice:self conn:gDev.conn length:length];
+    return [[RavynV3DMTLBuffer alloc] initWithDevice:self length:length];
 }
 - (id)newBufferWithBytes:(const void *)ptr length:(NSUInteger)length options:(NSUInteger)options {
     RavynV3DMTLBuffer *b = [self newBufferWithLength:length options:options];
@@ -6185,7 +4782,7 @@ RAVYN_RESOLVE_FALLBACK
     NSUInteger bytes = pitch * h;
     RAVYN_TRACE("newTex %lux%lu pf=%lu bpp=%lu", (unsigned long)w, (unsigned long)h, (unsigned long)pf, (unsigned long)bpp);
     RavynV3DMTLTexture *tex = [[RavynV3DMTLTexture alloc] init];
-    tex->_device = self; tex->_conn = gDev.conn;
+    tex->_device = self;
     tex->_width = w; tex->_height = h; tex->_pitch = pitch; tex->_pixelFormat = pf; tex->_bytesLen = bytes;
 #if TARGET_ALTRA
     NSUInteger full = 1;
@@ -6194,24 +4791,6 @@ RAVYN_RESOLVE_FALLBACK
     if (tex->_mips > full) tex->_mips = (uint32_t)full;
     if (tex->_mips > MG_LEVELS) tex->_mips = MG_LEVELS;
 #endif
-    int wantHwBo = gDev.useHwBo ||
-        (gRavynIsWS &&
-         (((pf == 80u || pf == 81u || pf == 115u) && w >= 64 && h >= 64 && bytes <= 40u * 1024u * 1024u) ||
-          ((pf == 1u || pf == 10u || pf == 11u) && w >= 8 && h >= 8 && bytes <= 4u * 1024u * 1024u)));
-    if (wantHwBo && gDev.conn) {
-        uint64_t in1 = bytes, out3[3] = {0, 0, 0}; uint32_t oc = 3;
-        if (IOConnectCallScalarMethod(gDev.conn, 2, &in1, 1, out3, &oc) == KERN_SUCCESS) {
-            tex->_boHandle = (uint32_t)out3[0]; tex->_gpuVa = (uint32_t)out3[1];
-            mach_vm_address_t addr = 0; mach_vm_size_t sz = 0;
-            if (IOConnectMapMemory64(gDev.conn, tex->_boHandle, mach_task_self(), &addr, &sz, kIOMapAnywhere | 0x300u) == KERN_SUCCESS && addr) {
-                tex->_contents = (void *)(uintptr_t)addr;
-                ravyn_tex_register(tex);
-                return tex;
-            }
-            uint64_t fh = tex->_boHandle; IOConnectCallScalarMethod(gDev.conn, 3, &fh, 1, NULL, NULL);
-            tex->_boHandle = 0; tex->_gpuVa = 0;
-        }
-    }
     tex->_contents = calloc(1, bytes ? bytes : 4096);
     if (!tex->_contents) { [tex release]; return nil; }
     ravyn_tex_register(tex);
@@ -6255,7 +4834,7 @@ RAVYN_RESOLVE_FALLBACK
         return [self newTextureWithDescriptor:desc];
     }
     RavynV3DMTLTexture *tex = [[RavynV3DMTLTexture alloc] init];
-    tex->_device = self; tex->_conn = gDev.conn;
+    tex->_device = self;
     tex->_iosurface = iosurface;
     tex->_ioLockOpts = lockOpts;
     tex->_contents = base;
@@ -6333,7 +4912,7 @@ static RavynV3DMTLLibrary *malum_tag_library(RavynV3DMTLLibrary *lib, uint32_t i
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err {
     if (err) *err = nil;
     RavynV3DMTLComputePipelineState *pso = [[RavynV3DMTLComputePipelineState alloc] init];
-    pso->_device = self; pso->_fmaInsns = 512;
+    pso->_device = self;
     if (fn && [fn respondsToSelector:@selector(name)]) {
         NSString *nm = [fn name];
         if (nm) pso->_fnName = [nm retain];
@@ -6348,26 +4927,6 @@ static RavynV3DMTLLibrary *malum_tag_library(RavynV3DMTLLibrary *lib, uint32_t i
         }
 #endif
     }
-    pso->_shaderBo = [self newBufferWithLength:16384 options:0];
-    pso->_uniformBo = [self newBufferWithLength:4096 options:0];
-    if (pso->_shaderBo && pso->_shaderBo->_contents) {
-        uint64_t *code = (uint64_t *)pso->_shaderBo->_contents;
-        uint32_t n = 0;
-        for (uint32_t i = 0; i < pso->_fmaInsns; ++i) {
-            uint64_t b = (i & 3u) * 4u;
-            uint64_t ra = b, rb = b + 1, rc = b + 2, rd = b + 3;
-            code[n++] = (21ULL << 58) | (rc << 38) | (ra << 32) | (5ULL << 24) |
-                        (rc << 18) | (rd << 12) | (ra << 6) | rb;
-        }
-        code[n++] = 0x38200000bb03f000ULL;
-        code[n++] = 0x38200000bb03f000ULL;
-        code[n++] = 0x38000000bb03f000ULL;
-        code[n++] = 0x38000000bb03f000ULL;
-        code[n++] = 0x38000000bb03f000ULL;
-        code[n++] = 0x38000000bb03f000ULL;
-        NSRange r = {0, n * sizeof(uint64_t)};
-        [pso->_shaderBo didModifyRange:r];
-    }
     return pso;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)desc error:(NSError **)err {
@@ -6377,11 +4936,7 @@ static RavynV3DMTLLibrary *malum_tag_library(RavynV3DMTLLibrary *lib, uint32_t i
     if (desc) {
         if ([desc respondsToSelector:@selector(label)]) {
             NSString *lbl = [desc performSelector:@selector(label)];
-            if (lbl) {
-                pso->_label = [lbl retain];
-                const char *s = [lbl UTF8String];
-                if (s && strcmp(s, "glass") == 0) pso->_isGlassMode = 1;
-            }
+            if (lbl) pso->_label = [lbl retain];
         }
         if ([desc respondsToSelector:@selector(vertexFunction)]) {
             id vf = [desc vertexFunction];
