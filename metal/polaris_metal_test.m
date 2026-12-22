@@ -615,6 +615,17 @@ static void texture_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             wrong += g[i] != want || c[i] != want;
         }
         check(ran && !wrong, [NSString stringWithFormat:@"they share memory, on the GPU and the CPU (%lu wrong)", (unsigned long)wrong]);
+        /* the CPU writes the same input again after the GPU overwrote it through the other buffer */
+        for (int pass = 0; pass < 2; ++pass) {
+            memset(h1.contents, 0x33, 65536);
+            ran = run(q, ^(id<MTLBlitCommandEncoder> e) {
+                [e copyFromBuffer:h1 sourceOffset:0 toBuffer:back destinationOffset:0 size:65536];
+            }) && ran;
+            wrong = pass ? wrong : 0;
+            for (int i = 0; i < 65536; ++i) wrong += g[i] != 0x33;
+            ran = run(q, ^(id<MTLBlitCommandEncoder> e) { [e fillBuffer:h2 range:NSMakeRange(0, 32768) value:0x44]; }) && ran;
+        }
+        check(ran && !wrong, [NSString stringWithFormat:@"the same input written again reaches the GPU (%lu wrong)", (unsigned long)wrong]);
     }
 }
 
