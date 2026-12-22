@@ -73,7 +73,8 @@ The card starts at every boot and Metal compute apps can use it. Check it with
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
 | Show the Pi's desktop on the card's HDMI port (Pectin only, [details](amdgpu/README.md#extending-the-desktop)) | `sudo windfall mirror on` |
 | Let the card draw the desktop | `sudo windfall desktop card.rec pipelines.bin`, then restart |
-| Go back to the Pi's GPU | `sudo windfall desktop off`, then restart |
+| Go back to the Pi's GPU, with the card for Metal compute only ([details](#switching-the-desktop-off-and-on)) | `sudo windfall desktop off`, then restart |
+| Let the card draw the desktop again | `sudo /usr/local/windfall/windfall-desktop on`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
 
 If macOS doesn't start with Windfall in, add `windfall=0` to `cmdline.txt` on the BOOT volume from another computer.
@@ -92,6 +93,50 @@ picture can't ask for one. It needs a host that shares its display through the s
 the same card model. `pipelines.bin` is optional: it lists the shaders to build at boot, as an earlier run logged them,
 and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
 such line without `pipelines.bin`).
+
+#### Switching the desktop off and on
+
+To let the Pi's own GPU (V3D) draw the desktop and keep the card for Metal compute:
+
+```sh
+sudo windfall desktop off
+sudo reboot
+```
+
+To let the card draw it again, with the recording and pipelines already installed:
+
+```sh
+sudo /usr/local/windfall/windfall-desktop on
+sudo reboot
+```
+
+Until the restart, the desktop stays on the GPU it started with. Both commands work over SSH. `sudo windfall status`
+shows the switch and whether the card is running.
+
+| | Desktop on | Desktop off |
+|---|---|---|
+| Desktop drawn by | the card | the Pi's GPU |
+| Metal compute on the card | yes | yes |
+| Pi's HDMI | the card's picture, copied over | the Pi's own picture |
+| Card's HDMI, with `mirror on` | the card's picture | a copy of the Pi's picture |
+
+Unplugging the monitor from the card doesn't switch anything: the card keeps drawing, and its picture goes to the Pi's
+HDMI.
+
+#### Starting the Pi with the card powered off
+
+This is how the code handles it; it has not been tested on a Pi yet. Nothing needs to be uninstalled or switched off
+first:
+
+- **Desktop on:** WindowServer waits up to 45 seconds for the renderer, then uses the Pi's GPU. Expect the login screen
+  that much later. The switch stays on, and the renderer keeps retrying in the background and logging to
+  `/var/log/windfall-desktop.log`. If the card will stay off, run `sudo windfall desktop off` to end both.
+- **Desktop off:** the Pi's GPU draws the desktop without that wait.
+- **Either way:** Metal compute on the card isn't available, and its HDMI shows nothing.
+
+The card is only looked for while macOS starts, so after powering it on, restart the Pi. With the desktop on, the card
+then draws it again. Shut the Pi down before cutting the card's power: Windfall can't handle a card that disappears
+while macOS runs. Some eGPU docks power on together with the Pi, so check that the card really is off when testing this.
 
 ### Ampere Altra (Malum)
 
