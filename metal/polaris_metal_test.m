@@ -229,15 +229,15 @@ static NSString *const kLinkedInner = @
 static id<MTLFunction> stitched_outer(id<MTLDevice> dev, NSArray *functions, NSError **err) {
     MTLFunctionStitchingInputNode *in = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:0];
     MTLFunctionStitchingFunctionNode *twice =
-        [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"twice" arguments:@[ in ] controlDependencies:@[]];
+        [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"twice" arguments:@[ in ] controlDependencies:[NSArray array]];
     MTLFunctionStitchingFunctionNode *plus4 =
-        [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"plus4" arguments:@[ twice ] controlDependencies:@[]];
+        [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"plus4" arguments:@[ twice ] controlDependencies:[NSArray array]];
     MTLStitchedLibraryDescriptor *desc = [MTLStitchedLibraryDescriptor new];
     desc.functions = functions;
     desc.functionGraphs = @[ [[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"outer"
                                                                               nodes:@[ twice ]
                                                                          outputNode:plus4
-                                                                         attributes:@[]] ];
+                                                                         attributes:[NSArray array]] ];
     return [[dev newLibraryWithStitchedDescriptor:desc error:err] newFunctionWithName:@"outer"];
 }
 
