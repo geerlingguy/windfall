@@ -10,7 +10,8 @@
  *           samplers finds their descriptors behind the buffers it uses
  *           (paco_texture_offset, paco_sampler_offset)
  *   s[2:4]  grid size in threadgroups (x, y, z)
- *   s5..s7  threadgroup id (x, y, z), loaded by the hardware (TGID_*_EN)
+ *   s[5:7]  grid size in threads (x, y, z): less than whole threadgroups when the last ones are partial
+ *   s8..s10 threadgroup id (x, y, z), loaded by the hardware (TGID_*_EN)
  *   v0..v2  thread position in the threadgroup (TIDIG_COMP_CNT 2)
  */
 #ifndef PECTIN_PACO_H
@@ -19,8 +20,8 @@
 #include <stdint.h>
 
 #define PACO_MAGIC 0x4f434150u /* "PACO" */
-#define PACO_VERSION 2u
-#define PACO_USER_SGPRS 5u
+#define PACO_VERSION 3u
+#define PACO_USER_SGPRS 8u
 #define PACO_TABLE_SLOTS 32u
 #define PACO_TABLE_ENTRY_BYTES 16u
 #define PACO_TEXTURE_SLOTS 32u

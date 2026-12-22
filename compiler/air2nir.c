@@ -272,6 +272,7 @@ static _Thread_local bool t_int64;
 static bool g_keep_int64; /* see mf_air_keep_int64 */
 static bool g_keep_subgroup_ops; /* see mf_air_keep_subgroup_ops */
 static bool g_image_loads; /* see mf_air_image_loads */
+static bool g_global_size; /* see mf_air_global_size */
 static bool g_no_matrix_unroll; /* see mf_air_matrix_unroll */
 
 static bool
@@ -1117,7 +1118,8 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
       } else if (!strcmp(kind, "air.threadgroups_per_grid")) {
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_num_workgroups(b), ty);
       } else if (!strcmp(kind, "air.threads_per_grid")) {
-         nir_def *tpg = nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b));
+         nir_def *tpg = g_global_size ? nir_load_global_size(b, 32)
+                                      : nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b));
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, tpg, ty);
       } else if (!c->simd32 && !strcmp(kind, "air.thread_index_in_threadgroup")) {
          new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_local_invocation_index(b), ty);
@@ -6339,6 +6341,12 @@ void
 mf_air_image_loads(bool on)
 {
    g_image_loads = on;
+}
+
+void
+mf_air_global_size(bool on)
+{
+   g_global_size = on;
 }
 
 struct nir_shader *
