@@ -53,7 +53,9 @@ boot_partition() {
 
 mounted=''
 work=''
+staged=''
 cleanup() {
+    [ -z "$staged" ] || rm -f "${staged:?}"
     [ -z "$work" ] || rm -rf "${work:?}"
     [ -z "$mounted" ] || diskutil unmount "$mounted" >/dev/null || echo "windfall: $mounted is still mounted" >&2
 }
@@ -75,16 +77,18 @@ mount_boot() { # sets BOOT; unmounts it at the end if it wasn't mounted
     [ -f "$KERNEL" ] || die "no kernel_2712.img in $BOOT"
 }
 
-replace_kernel() { # NEW: whole and checked before the old one goes
+stage_kernel() { # NEW: put on BOOT, whole and checked, next to the one in use
     local free size
     size=$(($(wc -c <"$1") / 1024 + 1))
     free=$(df -Pk "$BOOT" | awk 'NR == 2 { print $4 }')
     [ "$free" -gt "$size" ] || die "BOOT needs $((size / 1024)) MB of free space for the new kernel"
-    if ! { cp "$1" "$KERNEL.new" && sync && cmp -s "$1" "$KERNEL.new"; }; then
-        rm -f "${KERNEL:?}.new"
-        die "could not write to BOOT; the old kernel is still there"
-    fi
-    mv -f "$KERNEL.new" "$KERNEL"
+    staged=$KERNEL.new
+    { cp "$1" "$staged" && sync && cmp -s "$1" "$staged"; } || die "could not write to BOOT; the old kernel is still there"
+}
+
+switch_kernel() {
+    mv -f "$staged" "$KERNEL"
+    staged=''
     sync
 }
 
@@ -118,6 +122,7 @@ install_all() {
     # Everything that can fail comes before the first change to what runs now.
     "$HERE/windfall-image" install "$KERNEL" "$work/kernel" "$HERE/windfall-kernel.so" "$(cat "$HERE/VERSION")" \
         "$HERE/PectinPolaris.bundle/Contents/MacOS/PectinPolaris" "$HERE/AddonDesktop.bundle/Contents/MacOS/AddonDesktop"
+    stage_kernel "$work/kernel"
     mkdir -p "$ROOT" "$BUNDLES" "$DAEMONS" "$(dirname "$COMMAND")"
     chown root:wheel "$ROOT"
     chmod 755 "$ROOT"
@@ -142,7 +147,7 @@ EOF
     chmod 644 "$DAEMONS/$LABEL.plist"
     ln -sf /usr/local/windfall/windfall "$COMMAND"
     for f in PectinPolaris AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
-    replace_kernel "$work/kernel"
+    switch_kernel
     echo "Restart to use it. If macOS then doesn't start, add windfall=0 to cmdline.txt on BOOT."
 }
 
@@ -151,7 +156,8 @@ uninstall_all() {
     work=$(mktemp -d)
     if "$HERE/windfall-image" status "$KERNEL" >/dev/null; then
         "$HERE/windfall-image" remove "$KERNEL" "$work/kernel"
-        replace_kernel "$work/kernel"
+        stage_kernel "$work/kernel"
+        switch_kernel
     fi
     [ ! -f "$SUDOERS" ] || mirror off
     # What runs now keeps its open files until the restart; stopping it here would freeze a desktop the card draws.

@@ -67,8 +67,16 @@ cp "$t/boot/kernel_2712.img" "$t/before.img"
 ! "$t/pkg/windfall" install >/dev/null 2>&1 || fail "installed a broken module"
 cmp -s "$t/boot/kernel_2712.img" "$t/before.img" || fail "a failed install changed the kernel"
 
+mkdir "$t/full"
+printf '#!/bin/sh\necho header\necho "disk 1 1 10 99%% /"\n' >"$t/full/df"
+chmod +x "$t/full/df"
+! PATH="$t/full:$PATH" "$inst/windfall" install >"$t/out" 2>&1 || fail "installed on a full BOOT"
+grep -q "free space" "$t/out" || fail "full BOOT: $(cat "$t/out")"
+cmp -s "$t/boot/kernel_2712.img" "$t/before.img" || fail "a full BOOT changed the kernel"
+[ ! -e "$t/boot/kernel_2712.img.new" ] || fail "a new kernel was left on BOOT"
+
 "$inst/windfall" uninstall >/dev/null || fail uninstall
 cmp "$t/boot/kernel_2712.img" "$t/host.img" || fail "uninstall must give back the host's kernel"
 left=$(find "$t/dest" "$t/boot" \( -type f -o -type l \) | grep -v kernel_2712.img || true)
 [ -z "$left" ] || fail "left behind: $left"
-echo "PASS: install, settings, start, update, host update, mirror, failed install, uninstall"
+echo "PASS: install, settings, start, update, host update, mirror, failed install, full BOOT, uninstall"
