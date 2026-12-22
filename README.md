@@ -8,31 +8,21 @@ Malum on the Ampere Altra today, and any other macOS environment that can publis
 
 - Polaris (GCN 4th gen, "Arctic Islands"): RX 400 and RX 500 series
 
-**Not yet supported:**
-
-- Vega (GCN 5th gen)
-- Navi 1x (RDNA)
-- Navi 2x (RDNA 2)
-- Navi 3x (RDNA 3)
-- Navi 4x (RDNA 4)
-- GCN 1st to 3rd gen (Southern, Sea and Volcanic Islands): HD 7000, R7/R9 200 and 300, Fury
-
 ## Benchmark results
 
-The two machines had different cards, so this doesn't compare the hosts. "Build" is the Windfall commit or pull
-request the number was measured on. Higher is better.
+The two machines had different cards, so this doesn't compare the hosts. Higher is better.
 
-| Benchmark | Pi 5, RX 460 (4 GB) | Build | Ampere Altra, RX 580 (8 GB) | Build |
-|---|---:|---|---:|---|
-| Geekbench 7 Metal GPU | Not run yet | | [4682](https://browser.geekbench.com/v7/gpu/533753) | `19ae058` |
-| Llama 3.2 3B prompt processing (tokens/s) | 192.8 | `ed6dccc` | 424.7 | `19ae058` |
-| Llama 3.2 3B token generation (tokens/s) | 30.0 | `ed6dccc` | 62.4 | `19ae058` |
-| Desktop frames while a window moves (fps, 60 at most) | 59 | [#18](https://github.com/geerlingguy/windfall/pull/18) | 57-58 | `a318e68` |
+| Benchmark | Pi 5, RX 460 (4 GB) | Ampere Altra, RX 580 (8 GB) |
+|---|---:|---:|
+| Geekbench 7 Metal GPU | Not run yet | [4682](https://browser.geekbench.com/v7/gpu/533753) |
+| Llama 3.2 3B prompt processing (tokens/s) | 192.8 | 424.7 |
+| Llama 3.2 3B token generation (tokens/s) | 30.0 | 62.4 |
+| Desktop frames while a window moves (capped at 60 fps) | 59 | 57-58 |
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp).
-- **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script, and the display
-  runs at 60 Hz. The Pi's own HDMI port shows about 28 of those frames a second.
+- **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
+  HDMI port shows about 28 of those frames a second.
 - **More results:** the Altra's runs, settings and logs are in macos-on-ampere's
   [BENCHMARKS.md](https://github.com/geerlingguy/macos-on-ampere/blob/master/docs/BENCHMARKS.md).
 
@@ -99,7 +89,7 @@ The card starts at every boot and Metal compute apps can use it. Check it with
 `/usr/local/windfall/polaris-metal-test --system`.
 
 | To | Run |
-|---|---|
+|:---|:---|
 | See what is installed | `sudo windfall status` |
 | Update Windfall | `install` from the new package, then restart |
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
@@ -203,41 +193,15 @@ recorded once on Linux with the same card model: `harness/astra-polaris record` 
 `build/polaris/DEVICE-REV.rec`, for example `67ef-cf.rec` for an RX 460. The same file works on both hosts.
 Don't commit recordings, firmware or VBIOS dumps.
 
-## Roadmap: one desktop path
+## Architecture
 
-The goal is one desktop path on Mesa's radeonsi for both hosts. Malum's desktop has always used it; Pectin's runs on it
-since December 2026 (RX 460), next to its older path, WindowServer's common draws as compute kernels (`compositor/`).
-Metal compute (`PectinPolaris.bundle`) is already shared. The steps:
+The desktop is drawn by [radeonsi](radeonsi/), Mesa's OpenGL driver for AMD cards, on both the Pi 5 and the Altra.
+WindowServer's drawing goes to a renderer process ([renderer/](renderer/)) that runs radeonsi on Windfall's kernel driver,
+and finished frames go from the card's memory straight to its outputs. On the Pi, the card also copies what changed to the
+Pi's own display, at most 30 times a second.
 
-1. radeonsi's connector (`radeonsi/ac_pectin_drm.c`) works on either host: ABI caps, HOSTALLOC, cache
-   maintenance when not coherent, its heap in GPU-only VRAM.
-2. Card facts (chip, CUs, tiling, VRAM) read from the card and VBIOS instead of a Linux recording.
-3. Proven on the Altra (RX 460, then RX 580: done), then brought to the Pi (RX 460: done; RX 580 still to test).
-4. Measured against the Pi's compositor (drag bench moves/s, p95/p99, gaps over 50 ms).
-5. The card becomes a real macOS display on the Pi (its own IOMobileFramebuffer with the monitor's EDID
-   modes), so the Pi's HDMI and the mirror are no longer involved. Until then the card mirrors the Pi's
-   display (see [amdgpu/README.md](amdgpu/README.md#mirroring-the-pis-desktop)).
-
-On the Pi, PectinMetal hands WindowServer to the renderer when `/Library/GPUBundles/windfall-desktop.on` is there;
-`renderer/desktop/windfall-desktop` ([install](#raspberry-pi-5-pectin-or-malum)) starts the renderer at boot and flips that
-switch, also over SSH. WindowServer goes back to PectinMetal's own drawing when the renderer doesn't start in 45 seconds, or after three
-starts in a row that each lasted under five minutes. Frames go from the card's memory straight to its outputs; the
-card copies what changed into the hidden one of the Pi's two buffers and shows it once whole, at most 30 times a second.
-
-**Backing out stays possible at every step:**
-
-- The current paths stay in the tree and keep building in CI until the new one has beaten them on hardware.
-  `compositor/` is removed only in its own PR after that, so reverting that one PR brings it back.
-- The new path is opt-in per host while it is tested: a run-time switch that works over SSH (the
-  screen may be blank), off by default, so a machine goes back with a reboot, no rebuild. If the new path can't start, the
-  host falls back to its current one and logs why.
-- A host that fails a step keeps its current path; the other host can still move on.
-- Before each install, the kernel image, bundles and tools are saved together; on the Pi they are restored
-  together, because the kernel trusts specific bundle builds.
-- Each step is its own PR with the hardware result in it; master is tagged before the switch flips on a
-  host (`pre-radeonsi-pectin`, `pre-radeonsi-malum`), and hosts pin Windfall by commit, so a host goes back
-  by moving its submodule to the tag.
-- Kernel ABI changes only add selectors and caps (ABI version goes up); old user space keeps working.
+Metal compute, for apps such as llama.cpp, is a separate Metal device (`PectinPolaris.bundle`, [metal/](metal/)). It
+compiles Metal kernels with ACO, the shader compiler from the same Mesa release.
 
 ## Layout
 
@@ -304,6 +268,11 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 | AIR front end (DarwinTV's, MIT) as `src/compiler/air`, for the desktop renderer | `build.sh` with `WINDFALL_AIR=1`, `radeonsi/air.patch`, `radeonsi/air-textures.patch`, `radeonsi/air-submit.patch` | No: not part of Mesa |
 
 Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list.
+
+## Why "Windfall"
+
+Windfall apples are apples that fell out of a tree. Since this driver might let people use their older, unused GPUs and
+Pis together to run cleanly on Apple's OS, I thought that was a fun name.
 
 ## Licensing
 

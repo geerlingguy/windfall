@@ -75,7 +75,7 @@ All card displays show one picture at CRTC 0's size; a clone whose monitor prefe
 
 Known gaps: a 1080p headless screen without the emulator (Pectin: its own framebuffer in RAM when the
 firmware gives none), the Pi following the card monitor's resolution, and separate desktops per monitor.
-The real fix is step 5 of the [roadmap](../README.md#roadmap-one-desktop-path): the card as a native
+The real fix is to make the card a native
 display, an IOMobileFramebuffer service with mode setting in the kernel.
 
 ## Graphics engine
