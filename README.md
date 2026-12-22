@@ -30,83 +30,68 @@ Metal compute does not. The desktop renderer has run on the RX 460 on both hosts
 
 Windfall grew out of two projects that wrote the same driver twice: the RX 460 and RX 580 work in
 [geerlingguy/pectin](https://github.com/geerlingguy/pectin) and the RX 460 work in
-[geerlingguy/macos-on-ampere](https://github.com/geerlingguy/macos-on-ampere). Neither host loads kexts
-at run time, so the kernel half is compiled into each host's kernel image from this tree.
+[geerlingguy/macos-on-ampere](https://github.com/geerlingguy/macos-on-ampere).
 
 ## Install
 
-Windfall is not standalone yet ([#13](https://github.com/geerlingguy/windfall/issues/13)). macOS on these machines
-loads no kexts at run time and runs system plug-ins only when the kernel's trust cache lists them, so two parts are
-built into the host:
+On a Raspberry Pi 5, Windfall is a package with one command that installs, updates and removes it. The Ampere Altra
+still builds it into its own kernel.
 
-| Part | Needs the host's build? |
+### Raspberry Pi 5 (Pectin or Malum)
+
+You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. The slot
+is new and **not in either upstream yet**: for Pectin it is
+[this commit](https://github.com/geerlingguy/pectin/commit/1b5c812), or
+[this branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3ted6p) with display sharing. On a host without it, the
+installer says so and changes nothing.
+
+Tested on a Pi 5 with Pectin and an RX 460. The Malum side builds, but has not been started on a Pi yet.
+
+Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
+`brew install llvm lld meson ninja`):
+
+```sh
+package/build.sh        # build/windfall-pi5.tar.gz
+scp build/windfall-pi5.tar.gz PI:
+```
+
+On the Pi, with internet for the card's firmware (from linux-firmware, checksums checked):
+
+```sh
+tar xf windfall-pi5.tar.gz
+sudo windfall-pi5/windfall install    # RX 580: add --gfx-init "--power-limit 110 --sclk-max 1100"
+sudo reboot
+```
+
+The card starts at every boot and Metal compute apps can use it. Check it with
+`/usr/local/windfall/polaris-metal-test --system`.
+
+| To | Run |
 |---|---|
-| Kernel module (`kernel/`) | Yes: compiled into the host's kernel |
-| Metal bundle and WindowServer plug-in | Built here, but the kernel must be rebuilt after every change so that it trusts them |
-| `pectin-amdgpu`, `malum_gpud`, firmware | No: copy them to the machine and run them |
+| See what is installed | `sudo windfall status` |
+| Update Windfall | `install` from the new package, then restart |
+| Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
+| Show the Pi's desktop on the card's HDMI port (Pectin only, [details](amdgpu/README.md#extending-the-desktop)) | `sudo windfall mirror on` |
+| Let the card draw the desktop | `sudo windfall desktop card.rec pipelines.bin`, then restart |
+| Go back to the Pi's GPU | `sudo windfall desktop off`, then restart |
+| Remove everything | `sudo windfall uninstall`, then restart |
 
-The host has Windfall as a submodule; there is nothing else to patch. You need the card's firmware on the machine:
-the nine `polaris10_*` or `polaris11_*` files `rlc`, `pfp`, `ce`, `me`, `mec`, `smc`, `smc_sk`, `k_smc` and `k2_smc`
-(`.bin`) from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdgpu), in one folder.
-The table above says which family a card uses.
+If macOS doesn't start with Windfall in, add `windfall=0` to `cmdline.txt` on the BOOT volume from another computer.
+Uninstalling gives back the host's `kernel_2712.img` byte for byte.
 
-### Raspberry Pi 5 (Pectin)
+**How it works.** macOS on the Pi loads no kexts at run time and runs system plug-ins only when the kernel's trust
+cache lists them. The host therefore leaves an empty 64 KiB slot and 32 spare trust cache entries in its
+`kernel_2712.img`. The installer links the driver to that kernel's own functions, writes it into the slot, and gives
+the spare entries to Windfall's two Metal bundles. [include/addon_slot.h](include/addon_slot.h) is the whole
+interface, and nothing in it is about Windfall.
 
-Start from a Pi that already boots Pectin. Upstream Pectin doesn't have the Windfall hooks yet: use the
-[geerlingguy/pectin](https://github.com/geerlingguy/pectin) branch that carries this submodule, with the build
-prerequisites and inputs of its `docs/runtime.md` in place. On an Apple silicon Mac, in that checkout:
+`mirror on` lets your account run `pectin-amdgpu` as root without a password, because the login item that copies the
+picture can't ask for one. It needs a host that shares its display through the slot (the four `scanout` functions).
 
-```sh
-git submodule update --init windfall
-tools/graphics/amdgpu/build.sh        # build/pectin-amdgpu
-tools/graphics/amdgpu/aco/build.sh    # the shader compiler (a few minutes the first time)
-graphics/polaris/build.sh             # build/polaris-metal/PectinPolaris.bundle
-make                                  # build/output: the kernel, which trusts both bundles, and PectinMetal.bundle
-scp -r build/pectin-amdgpu build/polaris-metal/PectinPolaris.bundle build/polaris-metal/polaris-metal-test \
-    build/output/Library/GPUBundles/PectinMetal.bundle build/output/BOOT/kernel_2712.img polaris-fw PI:
-```
-
-On the Pi, keep the old kernel and bundles, install the new ones together and reboot (`pectin-boot` comes from
-Pectin's `tools/storage/boot/setup.sh`; the kernel refuses a bundle from another build):
-
-```sh
-sudo pectin-boot mount
-cp /Volumes/BOOT/kernel_2712.img ~/kernel_2712.img.old
-cp -R /Library/GPUBundles ~/GPUBundles.old
-sudo ditto ~/PectinMetal.bundle /Library/GPUBundles/PectinMetal.bundle
-sudo ditto ~/PectinPolaris.bundle /Library/GPUBundles/PectinPolaris.bundle
-sudo cp ~/kernel_2712.img /Volumes/BOOT/kernel_2712.img
-sudo pectin-boot unmount && sudo reboot
-```
-
-After each boot, start the card and check Metal on it:
-
-```sh
-sudo ./pectin-amdgpu gfx-init --fw polaris-fw   # RX 580: add --power-limit 110 --sclk-max 1100
-./polaris-metal-test --system
-```
-
-Metal compute apps can use the card from here on. To see the Pi's desktop on the card's own HDMI port as well, see
-[amdgpu/README.md](amdgpu/README.md#extending-the-desktop).
-
-**The desktop drawn by the card** (radeonsi; tested on the RX 460) is off until you switch it on. Build the renderer
-on the Mac (needs Homebrew's LLVM, meson, ninja and mako), and put its five files in one folder on the Pi, with
-`windfall/renderer/desktop/windfall-desktop` next to it:
-
-| File | From |
-|---|---|
-| `malum_gpud` | `windfall/renderer/build.sh mac`, then `windfall/build/renderer/malum_gpud` |
-| `pectin-amdgpu`, `polaris-fw/` | as above |
-| `card.rec` | a [recording](#card-recording) of the same card model |
-| `pipelines.bin` | the shaders to build at boot, as an earlier run logged them. To start without one, use an empty file (`touch`, not tested yet): the renderer logs what macOS asks for as it runs, so the first session stutters |
-
-```sh
-sudo ./windfall-desktop install .
-sudo /usr/local/windfall/windfall-desktop on
-sudo reboot    # first let /var/log/windfall-desktop.log reach "warmed" (no such line with an empty pipelines.bin)
-```
-
-`sudo /usr/local/windfall/windfall-desktop off` and a reboot go back to Pectin's own drawing.
+**The desktop drawn by the card** (radeonsi; tested on the RX 460) needs `card.rec`, a [recording](#card-recording) of
+the same card model. `pipelines.bin` is optional: it lists the shaders to build at boot, as an earlier run logged them,
+and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
+such line without `pipelines.bin`).
 
 ### Ampere Altra (Malum)
 
@@ -158,7 +143,7 @@ Metal compute (`PectinPolaris.bundle`) is already shared. The steps:
    display (see [amdgpu/README.md](amdgpu/README.md#mirroring-the-pis-desktop)).
 
 On the Pi, PectinMetal hands WindowServer to the renderer when `/Library/GPUBundles/windfall-desktop.on` is there;
-`renderer/desktop/windfall-desktop` ([install](#raspberry-pi-5-pectin)) starts the renderer at boot and flips that
+`renderer/desktop/windfall-desktop` ([install](#raspberry-pi-5-pectin-or-malum)) starts the renderer at boot and flips that
 switch, also over SSH. WindowServer goes back to PectinMetal's own drawing when the renderer doesn't start in 45 seconds, or after three
 starts in a row that each lasted under five minutes. Frames go from the card's memory straight to its outputs; the
 card copies what changed into the hidden one of the Pi's two buffers and shows it once whole, at most 30 times a second.
@@ -184,7 +169,9 @@ card copies what changed into the hidden one of the Pi's two buffers and shows i
 |---|---|---|
 | `include/windfall_abi.h` | The user-client interface: selectors, caps, map types (ABI 1) | everywhere |
 | `kernel/` | `PectinPolarisAccelerator`: GFX ring, fences, VRAM and host memory allocation, ATOM BIOS interpreter | host kernel |
-| `hosts/NAME/windfall_host_impl.hpp` | One glue header per host (see `kernel/windfall_host.hpp`) | host kernel |
+| `hosts/pi5/` | The Pi 5 kernel module for the add-on slot, one build for Pectin and Malum | host kernel |
+| `hosts/malum/windfall_host_impl.hpp` | Glue header for a host that compiles Windfall in: Malum on the Altra (see `kernel/windfall_host.hpp`) | host kernel |
+| `package/` | The Pi 5 package: `windfall` (install, update, remove) and `windfall-image`, which edits the kernel image | user space, root |
 | `amdgpu/` | `pectin-amdgpu`: posting, firmware, GFX ring bring-up, power management (Linux powerplay, fetched), display, desktop mirror | user space, root |
 | `compiler/`, `aco/` | `pectin-aco` and `libpaco.a`: Metal AIR to NIR to Mesa ACO to GCN code | build host and the bundle |
 | `metal/` | `PectinPolaris.bundle`, the Metal device, and `polaris-metal-test`; llama.cpp patches | Metal apps |
@@ -213,12 +200,13 @@ Each host sets these in its glue header, and the kernel reports them in INFO so 
 ```sh
 amdgpu/build.sh            # pectin-amdgpu (macos on a Mac, linux elsewhere, malum with ZIG=zig)
 aco/build.sh               # pectin-aco and libpaco.a; needs LLVM 21+, meson, ninja, mako
+package/build.sh           # the Pi 5 package on a Mac: everything here and the kernel module
 metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh without Apple's SDK)
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
 ```
 
-A host builds `kernel/windfall_accel.cpp` and `kernel/atom_bios.cpp` with `kernel/`, `include/` and its
+A host without the slot builds `kernel/windfall_accel.cpp` and `kernel/atom_bios.cpp` with `kernel/`, `include/` and its
 glue header on the include path, then calls `windfall::publish()` from its PCI driver.
 
 GPU firmware, VBIOS dumps and recordings are downloaded or captured on the machine and never committed.

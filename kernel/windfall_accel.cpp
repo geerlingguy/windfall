@@ -60,7 +60,8 @@ struct Accel {
     uint64_t ringOffset, fenceOffset;
     uint32_t vramMiB, ringMask, wptr, seq;
     bool ready;
-    uint32_t blockCount;
+    uint32_t blockCount, caps;
+    const void *hostCtx;
     Block *blocks; // kMaxBlocks
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     Host *hosts; // kMaxHosts
@@ -178,7 +179,7 @@ IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out)
 IOReturn client_close(void *self) {
     Accel *a = owner(self);
 #if WF_HOST_CAPS & WF_CAP_SCANOUT_FLIP
-    host::scanout_release(reinterpret_cast<uintptr_t>(self));
+    host::scanout_release(a->hostCtx, reinterpret_cast<uintptr_t>(self));
 #endif
     kpi_IOLockLock(a->lock);
     release(a, self, 0, true);
@@ -365,11 +366,11 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         if (args->scalarInputCount) { // a mirror that writes back: the host's hidden buffer
             const auto client = reinterpret_cast<uintptr_t>(self);
             if (in[0] == WF_SCANOUT_RELEASE) {
-                host::scanout_release(client);
+                host::scanout_release(a->hostCtx, client);
             } else if (in[0] == WF_SCANOUT_FLIP && args->scalarInputCount > 1 && in[1] < 2) {
-                if (!host::scanout_flip(client, uint32_t(in[1]))) return kIOReturnError;
+                if (!host::scanout_flip(a->hostCtx, client, uint32_t(in[1]))) return kIOReturnError;
             } else if (in[0] == WF_SCANOUT_TARGET) {
-                if (const IOReturn r = host::scanout_target(client, v)) return r;
+                if (const IOReturn r = host::scanout_target(a->hostCtx, client, v)) return r;
             } else {
                 return kIOReturnBadArgument;
             }
@@ -379,7 +380,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
             return kIOReturnSuccess;
         }
 #endif
-        if (!host::scanout_view(v)) return kIOReturnNotReady;
+        if (!host::scanout_view(a->hostCtx, v)) return kIOReturnNotReady;
         out[0] = host::bus_addr(v.phys), out[1] = v.width | uint64_t(v.height) << 32, out[2] = v.pitch, out[3] = v.flip;
         if (args->scalarOutputCount >= 7) { // and the hardware cursor
             out[4] = v.cursor ? host::bus_addr(v.cursor) : 0;
@@ -438,7 +439,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     IOReturn r = kIOReturnSuccess;
     if (selector == WF_SEL_INFO) {
         const uint64_t info[9] = {a->ready, a->vramBytes, a->vramMiB, a->fbMc, a->clientOffset, a->clientBytes,
-                                  a->ready ? fence_value(a) : 0, WF_ABI_VERSION, WF_HOST_CAPS};
+                                  a->ready ? fence_value(a) : 0, WF_ABI_VERSION, a->caps};
         const unsigned n = outCapacity >= 9 ? 9 : 7;
         for (unsigned i = 0; i < n; ++i) out[i] = info[i];
         args->scalarOutputCount = n;
@@ -508,9 +509,15 @@ void model_name(char *out, uint16_t device, uint8_t revision) {
     while ((*out++ = *suffix++)) {}
 }
 
+// A host whose lock comes at run time takes it from Card::hostCtx.
+template <class G> G register_guard([[maybe_unused]] const void *ctx) {
+    if constexpr (__is_constructible(G, const void *)) return G(ctx);
+    else return G();
+}
+
 bool prepare(Accel *a, bool gpu) {
     if (!host::before_register()) return false;
-    [[maybe_unused]] host::RegisterGuard guard;
+    [[maybe_unused]] auto guard = register_guard<host::RegisterGuard>(a->hostCtx);
     auto *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     if (!mod) return false;
     const bool ok = a->svc.init(WF_SERVICE_CLASS, gpu ? &kpi_gMetaClass_IOGPU : &kpi_gMetaClass_IOAccelerator,
@@ -607,7 +614,8 @@ void publish(const Card &card) noexcept {
     mem_zero(a, sizeof(Accel));
 #if WF_HOST_IOGPU
     // Like PectinV3DAccelerator: an IOGPU when IOGPUFamily is available.
-    const bool gpu = !kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily") &&
+    const bool gpu = !card.acceleratorOnly &&
+                     !kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily") &&
                      *reinterpret_cast<const volatile uint64_t *>(&kpi_gMetaClass_IOGPU);
 #else
     // An IOAccelerator, never an IOGPU: the host's own IOGPU drives WindowServer (Malum).
@@ -638,6 +646,8 @@ void publish(const Card &card) noexcept {
 #if WF_HOST_LATE_POST
     a->nub = card.nub;
 #endif
+    a->hostCtx = card.hostCtx;
+    a->caps = WF_HOST_CAPS & ~card.capsOff;
     a->vramCpu = card.vramCpu;
     a->vramBytes = card.vramBytes;
     a->vramMiB = card.vramMiB;

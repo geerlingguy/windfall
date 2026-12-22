@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Builds the Universal (arm64 + arm64e USERLAND24) RavynV3DMetal.bundle Metal plugin."""
+"""Builds the Universal (arm64 + arm64e USERLAND24) RavynV3DMetal.bundle Metal plugin.
+
+--addon: AddonDesktop.bundle instead, for a host with the add-on slot (include/addon_slot.h): the host's own plug-in
+loads it and asks addon_desktop_device() for a device. Its classes get other names, because Malum's plug-in has the same.
+"""
 import glob
 import os
 import hashlib
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 SRC_M = Path(__file__).resolve().parent / "MalumAltraMetal.m"
+ADDON = "--addon" in sys.argv[1:]
+NAME = "AddonDesktop" if ADDON else "RavynV3DMetal"
 SCRATCH = Path(os.environ.get("MALUM_OUT_DIR", "build/malum-metal"))
 WORK = Path("/tmp/m27_metal_v3")
 INC = WORK / "inc"
 TBD = WORK / "tbd"
-BUNDLE = SCRATCH / "RavynV3DMetal.bundle"
+BUNDLE = SCRATCH / f"{NAME}.bundle"
 # Debian/Pi OS ship ld64.lld only under /usr/lib/llvm-N/bin
 LD64 = shutil.which("ld64.lld") or next(iter(sorted(glob.glob("/usr/lib/llvm-*/bin/ld64.lld"), reverse=True)), "ld64.lld")
 INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -347,6 +354,14 @@ def make_universal(arm64_path: Path, arm64e_path: Path, out_path: Path) -> None:
     out_path.write_bytes(hdr)
 
 
+def plain_calls() -> list[str]:
+    """Plain objc_msgSend calls, as PectinMetal has them, where clang is new enough to make stubs of them."""
+    flags = ("-fno-objc-msgsend-selector-stubs", "-fno-objc-msgsend-class-selector-stubs")
+    return [f for f in flags if subprocess.run(
+        ["clang", "-target", "arm64-apple-macos15.0", f, "-x", "objective-c", "-fsyntax-only", "/dev/null"],
+        stderr=subprocess.DEVNULL).returncode == 0]
+
+
 def main() -> None:
     INC.mkdir(parents=True, exist_ok=True)
     TBD.mkdir(parents=True, exist_ok=True)
@@ -370,18 +385,26 @@ size_t strlen(const char *s);
     new_guard = 'if (prog && strcmp(prog, "WindowServer") == 0 && getenv("RAVYN_NO_METAL_WS")) {'
     if old_guard in src:
         src = src.replace(old_guard, new_guard, 1)
-    patched_m = WORK / "RavynV3DMetal_m27.m"
+    info = INFO_PLIST
+    if ADDON:
+        src = src.replace('#include "windfall_desktop.h"', (SRC_M.parent / "windfall_desktop.h").read_text())
+        for name in ("RavynV3DMTL", "RavynV3DMetal"):
+            src = src.replace(name, name.replace("RavynV3D", "WindfallDesktop"))
+        info = info.replace("com.ravynos.RavynV3DMetal", "org.windfall.AddonDesktop").replace(
+            "RavynV3DMetal", NAME).replace("RavynV3DMTLDevice", "WindfallDesktopMTLDevice")
+    patched_m = WORK / f"{NAME}_m27.m"
     patched_m.write_text(src)
 
-    obj = WORK / "RavynV3DMetal.arm64.o"
-    arm64_bin = WORK / "RavynV3DMetal.arm64"
-    arm64e_bin = WORK / "RavynV3DMetal.arm64e"
+    obj = WORK / f"{NAME}.arm64.o"
+    arm64_bin = WORK / f"{NAME}.arm64"
+    arm64e_bin = WORK / f"{NAME}.arm64e"
 
     subprocess.run([
         "clang", "-target", "arm64-apple-macos15.0", "-x", "objective-c",
         "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-isystem", res_inc,
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-fobjc-runtime=macosx-15.0", "-fno-objc-arc",
+        *(["-DTARGET_ALTRA=1", "-DWINDFALL_ADDON=1", "-fvisibility=hidden", *plain_calls()] if ADDON else []),
         *os.environ.get("MALUM_CFLAGS", "").split(),
         "-c", str(patched_m), "-o", str(obj),
     ], check=True)
@@ -406,8 +429,8 @@ size_t strlen(const char *s);
     if BUNDLE.exists():
         shutil.rmtree(BUNDLE)
     (BUNDLE / "Contents/MacOS").mkdir(parents=True)
-    (BUNDLE / "Contents/Info.plist").write_text(INFO_PLIST)
-    binary = BUNDLE / "Contents/MacOS/RavynV3DMetal"
+    (BUNDLE / "Contents/Info.plist").write_text(info)
+    binary = BUNDLE / f"Contents/MacOS/{NAME}"
     make_universal(arm64_bin, arm64e_bin, binary)
     binary.chmod(0o755)
 

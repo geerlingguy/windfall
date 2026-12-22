@@ -25,9 +25,19 @@ jobs:
           sudo bash /tmp/llvm.sh 21
           pip install --user meson mako pyyaml packaging
       - name: shellcheck
-        run: shellcheck -S error $(git ls-files '*.sh' | grep -v pi-round.sh)
+        run: shellcheck -S error $(git ls-files '*.sh' package/windfall renderer/desktop/windfall-desktop | grep -v pi-round.sh)
       - name: Kernel module (every host configuration)
         run: ci/kernel/build.sh
+      - name: Pi 5 package tools (stand-in kernel image, emulated module)
+        run: |
+          pip install --user unicorn==2.1.4
+          hosts/pi5/build.sh build/pi5-module
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude package/windfall-image.c -o build/windfall-image
+          python3 ci/package/test_image.py build/windfall-image build/pi5-module/windfall-kernel.so
+          python3 ci/package/test_module.py build/windfall-image build/pi5-module/windfall-kernel.so
+          ci/package/test_install.sh build/windfall-image build/pi5-module/windfall-kernel.so
+      - name: Desktop plug-in for the add-on slot
+        run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: Video pixel conversion
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats
@@ -88,8 +98,12 @@ jobs:
         run: amdgpu/build.sh macos
       - name: pectin-aco
         run: aco/build.sh
-      - name: PectinPolaris.bundle and polaris-metal-test
-        run: metal/build.sh
+      - name: The Pi 5 package, without the desktop renderer
+        run: package/build.sh --no-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windfall-pi5
+          path: build/windfall-pi5.tar.gz
 
   radeonsi:
     # Mesa's radeonsi for macOS over Windfall's kernel interface, cross-built like the malum job

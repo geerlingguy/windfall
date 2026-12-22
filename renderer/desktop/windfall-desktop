@@ -44,7 +44,7 @@ install)
     chmod 755 "$ROOT"
     chown _windowserver "$ROOT/cache"
     take "$dir"
-    install -o root -g wheel -m 755 "$0" "$ROOT/windfall-desktop"
+    [ "$0" -ef "$ROOT/windfall-desktop" ] || install -o root -g wheel -m 755 "$0" "$ROOT/windfall-desktop"
     cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -75,7 +75,9 @@ run) # launchd's job
     [ -e "$FLAG" ] || { echo "off"; exit 0; }
     cd "$ROOT"
     echo "$(date '+%F %T') starting"
-    if ! ./pectin-amdgpu gfx-ready; then
+    if [ -x ./windfall ]; then # the package's command, which also starts the card at boot without this renderer
+        ./windfall start || { sleep 5; exit 1; }
+    elif ! ./pectin-amdgpu gfx-ready; then
         ./pectin-amdgpu gfx-init --fw polaris-fw --tiling card.rec || { sleep 5; exit 1; }
     fi
     rm -f /private/tmp/malum-gpu.* /private/tmp/pectin_rx_scanout # another user's would be in the way
@@ -107,7 +109,12 @@ status)
 uninstall)
     [ ! -e "$FLAG" ] || die "switch it off and reboot first"
     launchctl bootout "system/$LABEL" 2>/dev/null || true
-    rm -rf "$PLIST" "${ROOT:?}"
+    rm -rf "${PLIST:?}" "${ROOT:?}/cache"
+    if [ -x "$ROOT/windfall" ]; then # the package's files stay
+        rm -f "${ROOT:?}/card.rec" "${ROOT:?}/pipelines.bin"
+    else
+        rm -rf "${ROOT:?}"
+    fi
     echo "removed"
     ;;
 *) die "unknown command $1" ;;

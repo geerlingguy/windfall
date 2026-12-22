@@ -1,0 +1,82 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The windfall command from start to end in a scratch folder, on a stand-in kernel image. macOS's own tools are stood
+# in for. Usage: test_install.sh WINDFALL_IMAGE MODULE
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+t=$(mktemp -d)
+trap 'rm -rf "${t:?}"' EXIT
+mkdir -p "$t/bin" "$t/boot" "$t/dest/var/run" "$t/pkg/PectinPolaris.bundle/Contents/MacOS" "$t/pkg/AddonDesktop.bundle/Contents/MacOS"
+fail() { echo "FAIL $*" >&2; exit 1; }
+# id: root; the rest: only note that they ran
+printf '#!/bin/sh\n[ "$1" = -u ] && echo 0\n' >"$t/bin/id"
+printf '#!/bin/sh\nexit 0\n' | tee "$t/bin/chown" "$t/bin/visudo" "$t/bin/launchctl" >/dev/null
+printf '#!/bin/sh\necho "sudo $*" >>"%s/calls"\n' "$t" >"$t/bin/sudo"
+printf '#!/bin/sh\nshift 2\nexec sha256sum "$@"\n' >"$t/bin/shasum"
+# curl -fsSL --retry 3 -o FILE URL: a stand-in firmware file
+printf '#!/bin/sh\necho "fetched ${6##*/}" >"$5"\necho fetch >>"%s/fetches"\n' "$t" >"$t/bin/curl"
+chmod +x "$t"/bin/*
+python3 - "$here" "$t" <<'EOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import fake_image as fi
+t = Path(sys.argv[2])
+(t / "boot/kernel_2712.img").write_bytes(fi.build()[0])
+for n in ("PectinPolaris", "AddonDesktop"):
+    (t / f"pkg/{n}.bundle/Contents/MacOS/{n}").write_bytes(fi.macho(n.encode(), fat=True)[0])
+EOF
+cp "$t/boot/kernel_2712.img" "$t/host.img"
+cp "$1" "$t/pkg/windfall-image"
+cp "$2" "$t/pkg/windfall-kernel.so"
+cp "$root/package/windfall" "$root/renderer/desktop/windfall-desktop" "$root"/amdgpu/desk-a*.sh "$t/pkg/"
+for n in a b; do printf '%s  %s\n' "$(echo "fetched $n.bin" | sha256sum | cut -d' ' -f1)" "$n.bin"; done >"$t/pkg/firmware.sha256"
+printf '#!/bin/sh\n[ "$1" != gfx-ready ] || exit 1\necho "tool $*" >>"%s/calls"\n' "$t" >"$t/pkg/pectin-amdgpu"
+cp "$t/pkg/pectin-amdgpu" "$t/pkg/polaris-metal-test"
+chmod +x "$t/pkg/pectin-amdgpu" "$t/pkg/windfall"
+echo 1.0 >"$t/pkg/VERSION"
+export PATH="$t/bin:$PATH" WINDFALL_DESTDIR="$t/dest" WINDFALL_BOOT="$t/boot" SUDO_USER=tester
+inst=$t/dest/usr/local/windfall
+says() { grep -q "$1" <<<"$("$inst/windfall" status)"; }
+
+"$t/pkg/windfall" install --gfx-init "--power-limit 110" >/dev/null || fail install
+cmp -s "$t/boot/kernel_2712.img" "$t/host.img" && fail "the kernel did not change"
+[ -f "$t/dest/Library/GPUBundles/AddonDesktop.bundle/Contents/MacOS/AddonDesktop" ] || fail "no bundle"
+says "Windfall 1.0 is installed" || fail status
+"$inst/windfall" start >/dev/null
+grep -q -- "tool gfx-init --fw polaris-fw --power-limit 110" "$t/calls" || fail "start: $(cat "$t/calls")"
+[ ! -e "$t/dest/var/run/windfall-start.lock" ] || fail "lock left behind"
+
+echo 1.1 >"$t/pkg/VERSION"
+"$t/pkg/windfall" install >/dev/null || fail update
+says "Windfall 1.1 is installed" || fail "status after the update"
+[ -f "$inst/gfx-init.args" ] || fail "the update lost the settings"
+[ "$(wc -l <"$t/fetches")" = 2 ] || fail "the update fetched the firmware again"
+
+cp "$t/host.img" "$t/boot/kernel_2712.img" # as a host update leaves it
+says "run sudo windfall install" || fail "no hint after a host update"
+"$inst/windfall" install >/dev/null || fail "install again from the installed copy"
+says "Windfall 1.1 is installed" || fail "status after a host update"
+
+"$inst/windfall" mirror on >/dev/null || fail "mirror on"
+grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/pectin-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
+
+head -c 2000000 /dev/zero >"$t/pkg/windfall-kernel.so" # a bad package changes nothing
+cp "$t/boot/kernel_2712.img" "$t/before.img"
+! "$t/pkg/windfall" install >/dev/null 2>&1 || fail "installed a broken module"
+cmp -s "$t/boot/kernel_2712.img" "$t/before.img" || fail "a failed install changed the kernel"
+
+mkdir "$t/full"
+printf '#!/bin/sh\necho header\necho "disk 1 1 10 99%% /"\n' >"$t/full/df"
+chmod +x "$t/full/df"
+! PATH="$t/full:$PATH" "$inst/windfall" install >"$t/out" 2>&1 || fail "installed on a full BOOT"
+grep -q "free space" "$t/out" || fail "full BOOT: $(cat "$t/out")"
+cmp -s "$t/boot/kernel_2712.img" "$t/before.img" || fail "a full BOOT changed the kernel"
+[ ! -e "$t/boot/kernel_2712.img.new" ] || fail "a new kernel was left on BOOT"
+
+"$inst/windfall" uninstall >/dev/null || fail uninstall
+cmp "$t/boot/kernel_2712.img" "$t/host.img" || fail "uninstall must give back the host's kernel"
+left=$(find "$t/dest" "$t/boot" \( -type f -o -type l \) | grep -v kernel_2712.img || true)
+[ -z "$left" ] || fail "left behind: $left"
+echo "PASS: install, settings, start, update, host update, mirror, failed install, full BOOT, uninstall"
