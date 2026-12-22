@@ -10,11 +10,11 @@ trap 'rm -rf "$out"' EXIT
 flags="--target=aarch64-none-elf -std=c++20 -ffreestanding -nostdinc++ -nostdlib -Oz -fno-unroll-loops
   -ffunction-sections -fdata-sections -mgeneral-regs-only -ffixed-x18 -fno-pic -fno-exceptions -fno-rtti
   -fno-stack-protector -fno-threadsafe-statics -fno-use-cxa-atexit -fno-builtin -Wall -Wextra -Werror"
-for cfg in all none malum; do
+for cfg in all none malum ravyn; do
     mkdir -p "$out/$cfg"
-    if [ "$cfg" = malum ]; then
-        # Malum's glue, against the stub KPI and a stand-in for its kext lock
-        printf '%s\n' '#pragma once' '#include "kpi_stub.hpp"' 'namespace ravyn { using namespace wfci; }' > "$out/$cfg/vma2_kpi.hpp"
+    if [ "$cfg" = malum ] || [ "$cfg" = ravyn ]; then
+        # Malum's glue with its new and its old namespace, against the stub KPI and a stand-in for its kext lock
+        printf '%s\n' '#pragma once' '#include "kpi_stub.hpp"' "namespace $cfg { using namespace wfci; }" > "$out/$cfg/vma2_kpi.hpp"
         printf '%s\n' '#pragma once' 'namespace altra { struct KextLock { KextLock(); ~KextLock(); }; }' \
             > "$out/$cfg/kext_lock_altra.hpp"
         cp "$root/hosts/malum/windfall_host_impl.hpp" "$out/$cfg/"

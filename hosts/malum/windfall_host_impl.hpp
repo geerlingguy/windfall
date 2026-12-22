@@ -22,8 +22,13 @@ bool mirror(uint64_t phys, uint32_t width, uint32_t height, uint32_t pitch, void
             void *ctx) noexcept;
 } // namespace altra::display
 
+// Malum renamed ravyn to malum in Dec 2026; this takes either.
+namespace ravyn {}
+namespace malum {}
+
 namespace windfall {
 using namespace ::ravyn;
+using namespace ::malum;
 
 namespace host {
 // The Altra's PCIe root complexes map host RAM 1:1.

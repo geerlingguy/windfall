@@ -21,7 +21,8 @@
 
 #include <stdint.h>
 
-#define ADDON_SLOT_MAGIC "PI5 ADDON SLOT 1" /* 16 bytes, no terminator; the digit is the version of all of this */
+/* 16 bytes, no terminator; the digit is the version of all of this */
+#define ADDON_SLOT_MAGIC "PI5 ADDON SLOT 1"
 #define ADDON_SLOT_BYTES 0x10000u
 
 struct addon_slot {
@@ -29,13 +30,14 @@ struct addon_slot {
     uint32_t bytes;       /* of the whole slot, this header included */
     uint32_t entry;       /* offset of the entry from the slot's start; 0: empty */
     uint32_t reserved[2]; /* 0 */
-};                        /* the rest is 0 in an empty slot and belongs to the tool */
+}; /* the rest is 0 in an empty slot and belongs to the tool */
 
 /* One screen's picture in RAM, as the display controller reads it, and its cursor. */
 struct addon_scanout {
     uint64_t phys; /* 32-bit XRGB */
-    uint32_t width, height, pitch, flip; /* flip: counts the host's flips; for scanout_target, the buffer's index */
-    uint64_t cursor;                     /* 0: none */
+    uint32_t width, height, pitch;
+    uint32_t flip;   /* counts the host's flips; for scanout_target, the buffer's index */
+    uint64_t cursor; /* 0: none */
     int32_t cursor_x, cursor_y;
     uint32_t cursor_w, cursor_h, cursor_pitch, reserved;
     uint64_t swap; /* IOSurface ID of WindowServer's newest swap | swap count << 32; 0: unknown */
@@ -45,7 +47,7 @@ struct addon_scanout {
 struct addon_host {
     uint32_t bytes; /* sizeof(struct addon_host) in the host's build */
     uint32_t reserved;
-    const char *name; /* "pectin", "malum" */
+    const char *name;       /* "pectin", "malum" */
     void *const *kext_lock; /* OSKext::sKextLock, to hold while classes register */
 
     /* The host's display, for a driver that mirrors it. All four or none (null). */
@@ -62,7 +64,10 @@ typedef void (*addon_entry_t)(const struct addon_host *host);
 #define ADDON_TRUST_SPARES 32u
 
 /* WindowServer's Metal plug-in asks this bundle, if installed, for a device before it makes its own:
- *     id addon_desktop_device(uint32_t accelerator_port)   (0 or nil: the host uses its own) */
+ *     id addon_desktop_device(uint32_t accelerator_port)   (0 or nil: the host uses its own)
+ * The device comes back retained: the reference is the host's, which hands it to WindowServer without another retain.
+ * Don't create the host's own device in WindowServer, directly or by asking Metal for one: the host would ask the
+ * add-on again, without end. */
 #define ADDON_DESKTOP_BUNDLE "/Library/GPUBundles/AddonDesktop.bundle/Contents/MacOS/AddonDesktop"
 #define ADDON_DESKTOP_SYMBOL "addon_desktop_device"
 
