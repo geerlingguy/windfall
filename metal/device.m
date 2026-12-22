@@ -571,6 +571,19 @@ static int gpu_wait_inner(uint32_t fence) {
     return 1;
 }
 static void gpu_wait_idle(void) { gpu_wait(gSubmitted); }
+/* The CPU reads VRAM through the card's HDP, which caches. Only the kernel can invalidate that cache, and WAIT does;
+ * a fence polled from here (gpu_wait_inner) does not. Without it, a small readback now and then returned what the CPU
+ * had written to the same place before (llama.cpp's test-backend-ops: 1 in 5546 "sentinel mismatch").
+ * PECTIN_POLARIS_HDP=0: off (A/B). */
+static void vram_read_begin(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("PECTIN_POLARIS_HDP") || atoi(getenv("PECTIN_POLARIS_HDP"));
+    if (!on || !gSubmitted) return;
+    const uint64_t w[2] = {gCompleted, 1000};
+    uint64_t last = 0;
+    uint32_t n = 1;
+    IOConnectCallScalarMethod(gPol.conn, WF_SEL_WAIT, w, 2, &last, &n);
+}
 static int gpu_submit_and_wait(const uint32_t *ib, uint32_t dwords) {
     const uint32_t fence = gpu_submit(ib, dwords);
     return fence && gpu_wait(fence);
@@ -733,6 +746,7 @@ static void ts_batch_start(void) {
 static void ts_batch_done(void) {
     if (!ts_mode() || !gTs.n) return;
     uint64_t t[kTsMax];
+    vram_read_begin();
     vram_read_any(t, gTs.at, 8u * (gTs.n + 1));
     for (uint32_t i = 0; i < gTs.n; ++i)
         if (t[i + 1] >= t[i]) prof_add(gTs.name[i], (double)(t[i + 1] - t[i]) / kTsHz);
@@ -1025,6 +1039,7 @@ static int stage_download(void *dst, uint64_t src, uint64_t n) {
                        batch_flush();
         gCopyTag = NULL;
         if (!ok) return 0;
+        vram_read_begin();
         vram_read_any((uint8_t *)dst + done, stage, len);
         done += len;
     }
@@ -1536,6 +1551,7 @@ static void verify_forget(PectinPolarisBuffer *b) {
         }
     } else {
         const double t0 = now_s();
+        vram_read_begin();
         vram_read_parallel(_host + start, _offset + start, end - start);
         gStats.readT += now_s() - t0;
         gStats.readBytes += end - start;
@@ -1748,18 +1764,23 @@ static CFTimeInterval host_seconds(void) {
     [_label release];
     _label = [label copy];
 }
+/* The blit kernels take 32-bit lengths: longer fills and copies go in pieces. llama.cpp clears its KV cache with one fill,
+ * 4 GiB for a 131072-token context, which cleared nothing. */
+enum { kBlitPiece = 1u << 30 };
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
     PectinPolarisBuffer *b = buffer;
     if (!b || !range.length || range.location + range.length > b->_length) return;
-    [_cb addOp:(PolarisOp){.kind = OpFill, .dst = [b retain], .dstOffset = range.location, .length = range.length,
-                           .value = value}];
+    for (NSUInteger at = 0; at < range.length; at += kBlitPiece)
+        [_cb addOp:(PolarisOp){.kind = OpFill, .dst = [b retain], .dstOffset = range.location + at,
+                               .length = range.length - at < kBlitPiece ? range.length - at : kBlitPiece, .value = value}];
 }
 - (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so toBuffer:(id)dst destinationOffset:(NSUInteger)dO
                   size:(NSUInteger)size {
     PectinPolarisBuffer *s = src, *d = dst;
     if (!s || !d || !size || so + size > s->_length || dO + size > d->_length) return;
-    [_cb addOp:(PolarisOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO, .srcOffset = so,
-                           .length = size}];
+    for (NSUInteger at = 0; at < size; at += kBlitPiece)
+        [_cb addOp:(PolarisOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO + at, .srcOffset = so + at,
+                               .length = size - at < kBlitPiece ? size - at : kBlitPiece}];
 }
 - (void)synchronizeResource:(id)resource { (void)resource; }
 - (void)optimizeContentsForGPUAccess:(id)resource { (void)resource; }
@@ -1876,8 +1897,18 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     const unsigned l[3] = {local[0], local[1], local[2]};
     /* PECTIN_POLARIS_DUMP=substring (debug): prints the code of matching kernels as hex words */
     const char *dump = getenv("PECTIN_POLARIS_DUMP");
-    if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, false, false, &k, err, errlen)) {
+    /* PECTIN_POLARIS_DUMP_IR=1 with it: also NIR and ACO's code, on stdout */
+    const bool ir = dump && strstr(p->_name, dump) && getenv("PECTIN_POLARIS_DUMP_IR");
+    if (paco_compile([p->_air bytes], [p->_air length], p->_name, l, tgLen, ir, ir, &k, err, errlen)) {
         if (dump && strstr(p->_name, dump)) {
+            /* and its AIR, for pectin-aco: PECTIN_POLARIS_DUMP_AIR=directory */
+            const char *dir = getenv("PECTIN_POLARIS_DUMP_AIR");
+            if (dir) {
+                char path[512];
+                snprintf(path, sizeof path, "%s/%s-%ux%ux%u-tg%u.air", dir, p->_name, l[0], l[1], l[2], tgLen ? tgLen[0] : 0);
+                FILE *f = fopen(path, "wb");
+                if (f) fwrite([p->_air bytes], 1, [p->_air length], f), fclose(f);
+            }
             fprintf(stderr, "[PectinPolaris] DUMP %s %ux%ux%u rsrc1 0x%08x rsrc2 0x%08x, %u dwords\n", p->_name, l[0], l[1],
                     l[2], k.h.rsrc1, k.h.rsrc2, k.h.code_dw);
             for (uint32_t i = 0; i < k.h.code_dw; i += 8) {
@@ -2460,6 +2491,7 @@ static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
         if (gWatchAt[w] >= gPol.vramBytes) {
             if (!stage_download(gWatchNow[w], gWatchAt[w], gWatchLen[w])) return;
         } else {
+            vram_read_begin();
             vram_read_any(gWatchNow[w], gWatchAt[w], gWatchLen[w]);
         }
         if (!gWatchHaveSnap) {
@@ -2574,7 +2606,7 @@ static void nan_check_op(const PolarisOp *op) {
         n &= ~7ull;
         const uint64_t at = b->_offset + d->off[s];
         if (!n || (at & 7)) continue;
-        if (b->_high ? !stage_download(tmp, at, n) : (vram_read_any(tmp, at, n), 0)) continue;
+        if (b->_high ? !stage_download(tmp, at, n) : (vram_read_begin(), vram_read_any(tmp, at, n), 0)) continue;
         uint32_t bad = 0, first = 0;
         for (uint32_t i = 0; i < n / 4; ++i)
             if ((tmp[i] & 0x7f800000u) == 0x7f800000u && !bad++) first = i;
