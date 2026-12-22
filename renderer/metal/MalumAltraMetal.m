@@ -44,6 +44,7 @@ static inline int ravyn_has_prefix(const char *s, const char *p) {
     return 1;
 }
 extern void *malloc(size_t n);
+extern void *realloc(void *p, size_t n);
 extern void *calloc(size_t n, size_t sz);
 extern void free(void *p);
 extern void *memcpy(void *dst, const void *src, size_t n);
@@ -710,16 +711,40 @@ typedef struct {
 /* =========================================================================
  * Encoders, CommandBuffer, CommandQueue
  * ========================================================================= */
+/* The handlers of a command buffer, copied, in the order they came. None may be dropped: QuartzCore gives each surface of a
+ * frame back in a completed handler of its own, so a frame of many windows has dozens, and a lost one leaks its textures. */
+struct malum_blocks {
+    id *list;
+    int n, room;
+};
+static void malum_blocks_add(struct malum_blocks *b, id block) {
+    if (b->n == b->room) {
+        const int room = b->room ? b->room * 2 : 16;
+        id *list = (id *)realloc(b->list, (size_t)room * sizeof(id));
+        if (!list) __builtin_trap();
+        b->list = list;
+        b->room = room;
+    }
+    b->list[b->n++] = [block copy];
+}
+/* empties b, calling each with cb unless that is nil */
+static void malum_blocks_drain(struct malum_blocks *b, id cb) {
+    struct malum_blocks all = *b;
+    memset(b, 0, sizeof *b);
+    for (int i = 0; i < all.n; ++i) {
+        if (cb) ravyn_invoke_block1(all.list[i], cb);
+        [all.list[i] release];
+    }
+    free(all.list);
+}
+
 @interface RavynV3DMTLCommandBuffer : NSObject {
 @public
     RavynV3DMTLDevice *_device;
     id _queue;
     NSUInteger _status;
     NSString *_label;
-    id _schedHandlers[8];
-    int _schedCount;
-    id _doneHandlers[8];
-    int _doneCount;
+    struct malum_blocks _scheduled, _completed;
     RavynV3DMTLTexture *_presentTex;
     uint32_t _gpuPresentEpoch;
     id _userDict;
@@ -4215,12 +4240,22 @@ static void malum_scanout_tag(RavynV3DMTLTexture *tex, uint32_t fb, uint32_t slo
     IOSurfaceSetValue(tex->_iosurface, (void *)[NSString stringWithUTF8String:"MalumScanoutSlot"],
                       (void *)[NSString stringWithUTF8String:v]);
 }
+/* QuartzCore names its display surfaces "CA Framebuffer", or "CA Transient Framebuffer" while a display reconfigures */
+static int malum_is_framebuffer(void *io) {
+    id v = (id)IOSurfaceCopyValue(io, (void *)[NSString stringWithUTF8String:"IOSurfaceName"]);
+    const char *n = (v && [v respondsToSelector:@selector(UTF8String)]) ? [(NSString *)v UTF8String] : NULL;
+    const int yes = n && (strcmp(n, "CA Framebuffer") == 0 || strcmp(n, "CA Transient Framebuffer") == 0);
+    if (v) CFRelease((void *)v);
+    return yes;
+}
 static uint32_t malum_scanout_slot(RavynV3DMTLTexture *tex) {
     static uint32_t ids[2], last;
-    /* the display framebuffers ("CA Framebuffer") are half-float; screen-sized BGRA targets (backdrops) are not */
-    if (!tex->_iosurface || tex->_pixelFormat != 115u || tex->_width < 1024 || tex->_height < 700 ||
+    if (!tex->_iosurface || tex->_width < 1024 || tex->_height < 700 ||
         (uint64_t)tex->_width * tex->_height * 4u > (8u << 20)) /* each buffer is 8 MiB */
         return 0;
+    /* A virtual display's framebuffers are half-float, and no other screen-sized target is. A real display's (Pectin
+     * reports one to WindowServer) are BGRA8, as backdrops are: those go by name. */
+    if (tex->_pixelFormat != 115u && (tex->_pixelFormat != 80u || !malum_is_framebuffer(tex->_iosurface))) return 0;
     const uint32_t sid = IOSurfaceGetID(tex->_iosurface);
     uint32_t s;
     if (ids[0] == sid) {
@@ -4433,8 +4468,8 @@ static void malum_multi_log(const char *what, NSUInteger c) {
 @implementation RavynV3DMTLCommandBuffer
 RAVYN_RESOLVE_FALLBACK
 - (void)dealloc {
-    for (int i = 0; i < _schedCount; ++i) if (_schedHandlers[i]) [_schedHandlers[i] release];
-    for (int i = 0; i < _doneCount; ++i) if (_doneHandlers[i]) [_doneHandlers[i] release];
+    malum_blocks_drain(&_scheduled, nil);
+    malum_blocks_drain(&_completed, nil);
     if (_label) [_label release];
     if (_presentTex) { [_presentTex release]; _presentTex = nil; }
     if (_userDict) { [_userDict release]; _userDict = nil; }
@@ -4532,13 +4567,13 @@ static int gRavynCommitLog = 0;
     RAVYN_TRACE("cb addSched blk=%p st=%lu", block, (unsigned long)_status);
     if (!block) return;
     if (_status >= 3) { ravyn_invoke_block1((id)block, self); return; }
-    if (_schedCount < 8) _schedHandlers[_schedCount++] = [(id)block copy];
+    malum_blocks_add(&_scheduled, (id)block);
 }
 - (void)addCompletedHandler:(void (^)(id))block {
     RAVYN_TRACE("cb addDone blk=%p st=%lu", block, (unsigned long)_status);
     if (!block) return;
     if (_status >= 4) { ravyn_invoke_block1((id)block, self); return; }
-    if (_doneCount < 8) _doneHandlers[_doneCount++] = [(id)block copy];
+    malum_blocks_add(&_completed, (id)block);
 }
 - (void)addCommittedHandler:(void (^)(id))block { [self addCompletedHandler:block]; }
 - (void)encodeSignalEvent:(id)ev value:(uint64_t)val {
@@ -4555,17 +4590,9 @@ static int gRavynCommitLog = 0;
 - (void)commit {
     [self retain];
     int logIdx = (gRavynCommitLog < 8) ? ++gRavynCommitLog : 0;
-    id localSched[8];
-    int nSched = _schedCount;
-    for (int i = 0; i < nSched; ++i) { localSched[i] = _schedHandlers[i]; _schedHandlers[i] = nil; }
-    _schedCount = 0;
-    id localDone[8];
-    int nDone = _doneCount;
-    for (int i = 0; i < nDone; ++i) { localDone[i] = _doneHandlers[i]; _doneHandlers[i] = nil; }
-    _doneCount = 0;
     if (logIdx) {
         char tmp[128];
-        snprintf(tmp, sizeof(tmp), "commit #%d start sched=%d done=%d", logIdx, nSched, nDone);
+        snprintf(tmp, sizeof(tmp), "commit #%d start sched=%d done=%d", logIdx, _scheduled.n, _completed.n);
         ravyn_public_log(tmp);
     }
     /* No framebuffer of our own: the display driver scans out the texture, so the daemon's pixels must land there. */
@@ -4578,19 +4605,9 @@ static int gRavynCommitLog = 0;
         }
     }
     _status = 3;
-    for (int i = 0; i < nSched; ++i) {
-        if (localSched[i]) {
-            ravyn_invoke_block1(localSched[i], self);
-            [localSched[i] release];
-        }
-    }
+    malum_blocks_drain(&_scheduled, self);
     _status = 4;
-    for (int i = 0; i < nDone; ++i) {
-        if (localDone[i]) {
-            ravyn_invoke_block1(localDone[i], self);
-            [localDone[i] release];
-        }
-    }
+    malum_blocks_drain(&_completed, self);
     if (logIdx) {
         char tmp[96];
         snprintf(tmp, sizeof(tmp), "commit #%d OK", logIdx);
@@ -4602,6 +4619,7 @@ static int gRavynCommitLog = 0;
 - (void)waitUntilCompleted { }
 - (NSUInteger)status { return _status; }
 - (NSUInteger)protectionOptions { return 0; }
+- (void)setProtectionOptions:(NSUInteger)o { (void)o; } /* set on every one: too often for the fallback */
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (double)kernelStartTime { return 0.0; }
 - (double)kernelEndTime { return 0.0; }
