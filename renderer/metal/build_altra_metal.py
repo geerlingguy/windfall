@@ -354,6 +354,14 @@ def make_universal(arm64_path: Path, arm64e_path: Path, out_path: Path) -> None:
     out_path.write_bytes(hdr)
 
 
+def plain_calls() -> list[str]:
+    """Plain objc_msgSend calls, as PectinMetal has them, where clang is new enough to make stubs of them."""
+    flags = ("-fno-objc-msgsend-selector-stubs", "-fno-objc-msgsend-class-selector-stubs")
+    return [f for f in flags if subprocess.run(
+        ["clang", "-target", "arm64-apple-macos15.0", f, "-x", "objective-c", "-fsyntax-only", "/dev/null"],
+        stderr=subprocess.DEVNULL).returncode == 0]
+
+
 def main() -> None:
     INC.mkdir(parents=True, exist_ok=True)
     TBD.mkdir(parents=True, exist_ok=True)
@@ -396,7 +404,7 @@ size_t strlen(const char *s);
         "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-isystem", res_inc,
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-fobjc-runtime=macosx-15.0", "-fno-objc-arc",
-        *(["-DTARGET_ALTRA=1", "-DWINDFALL_ADDON=1", "-fvisibility=hidden"] if ADDON else []),
+        *(["-DTARGET_ALTRA=1", "-DWINDFALL_ADDON=1", "-fvisibility=hidden", *plain_calls()] if ADDON else []),
         *os.environ.get("MALUM_CFLAGS", "").split(),
         "-c", str(patched_m), "-o", str(obj),
     ], check=True)
