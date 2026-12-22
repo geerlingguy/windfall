@@ -63,4 +63,14 @@ else
     echo "$CODE"
     FAILED=1
 fi
+# GFX8's 64- and 128-bit LDS stores need the alignment the AIR only claims
+"$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel unaligned_tg --local 8,8,1 --tg 0=1296 -o "$OUT/k.paco" > /dev/null
+CODE="$(disassemble)"
+if grep -q 'ds_write' <<< "$CODE" && ! grep -qE 'ds_write_b(64|128)' <<< "$CODE"; then
+    echo "unaligned_tg: PASS"
+else
+    echo "unaligned_tg: FAIL"
+    echo "$CODE"
+    FAILED=1
+fi
 exit "$FAILED"

@@ -308,7 +308,6 @@ paco_sampler_descriptor(const struct paco_sampler *s, uint32_t desc[4])
    ac_build_sampler_descriptor(GFX8, &st, desc);
 }
 
-/* The bits as decoded for the compositor (compositor/air_polaris.c) */
 void
 paco_inline_sampler_descriptor(uint64_t bits, uint32_t desc[4])
 {

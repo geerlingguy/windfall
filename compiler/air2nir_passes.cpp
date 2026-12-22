@@ -43,6 +43,7 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Constants.h"
@@ -117,6 +118,36 @@ module_uses_simdgroup_matrix(const Module &m)
    return false;
 }
 
+/* MPS's AMD convolutions keep their sums in float[32][32][4][4][4] in thread memory (256 KiB per thread) and use a few
+ * words of it, all at constant indices once the small loops around them are unrolled. Arrays larger than air2nir takes
+ * (16 KiB) get that here, and SROA turns the words used into values. */
+static const AllocaInst *
+large_array(const Instruction &i)
+{
+   auto *gep = dyn_cast<GetElementPtrInst>(&i);
+   auto *a = gep && !gep->hasAllConstantIndices() ? dyn_cast<AllocaInst>(getUnderlyingObject(gep)) : nullptr;
+   if (!a)
+      return nullptr;
+   auto size = a->getAllocationSize(a->getDataLayout());
+   return size && size->getFixedValue() > 16384 ? a : nullptr;
+}
+
+static bool
+module_indexes_large_array(const Module &m)
+{
+   for (const Function &f : m)
+      for (const Instruction &i : instructions(f))
+         if (large_array(i))
+            return true;
+   return false;
+}
+
+static bool
+wants_unrolling(const Instruction &i)
+{
+   return is_matrix_call(i) || large_array(i);
+}
+
 struct MarkMatrixLoopsForUnroll : PassInfoMixin<MarkMatrixLoopsForUnroll> {
    PreservedAnalyses run(Function &f, FunctionAnalysisManager &fam)
    {
@@ -132,7 +163,7 @@ struct MarkMatrixLoopsForUnroll : PassInfoMixin<MarkMatrixLoopsForUnroll> {
          bool has = false;
          for (BasicBlock *bb : l->blocks()) {
             for (Instruction &i : *bb)
-               if (is_matrix_call(i)) {
+               if (wants_unrolling(i)) {
                   has = true;
                   break;
                }
@@ -332,7 +363,7 @@ mf_air_run_cleanup_passes(LLVMModuleRef mod)
    fpm.addPass(DSEPass());
    fpm.addPass(LowerSwitchPass());
    fpm.addPass(SimplifyCFGPass());
-   if (module_uses_simdgroup_matrix(*m) && mf_air_matrix_unroll_enabled() && !getenv("MFCS_NO_MATRIX_UNROLL")) {
+   if ((module_uses_simdgroup_matrix(*m) || module_indexes_large_array(*m)) && mf_air_matrix_unroll_enabled() && !getenv("MFCS_NO_MATRIX_UNROLL")) {
       fpm.addPass(LoopSimplifyPass());   /* preheaders/dedicated exits for trip counts */
       fpm.addPass(MarkMatrixLoopsForUnroll());
       fpm.addPass(LoopUnrollPass(LoopUnrollOptions(2, /*OnlyWhenForced=*/true, /*ForgetSCEV=*/false)));

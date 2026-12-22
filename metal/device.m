@@ -59,10 +59,6 @@
 #include "paco_compile.h"
 #include "paco_texture.h"
 #include "windfall_abi.h"
-#if WINDFALL_COMPOSITOR /* the host's WindowServer compositor kernels (compositor/) */
-#include "mfws_polaris.h"
-#include "air_polaris.h"
-#endif
 
 @interface _MTLDevice : NSObject
 @end
@@ -1437,12 +1433,53 @@ static int polaris_open(io_service_t service) {
     uint64_t _readGen, _writeOnlyGen; /* a commit that reads it / that only writes it (no upload) */
     uint64_t _writtenStart, _writtenEnd;
     id _heapOwner;       /* the heap it was made from (retained): its usedSize counts this buffer */
-    BOOL _placed;        /* a part of that heap's own VRAM block, at _heapOffset */
+    BOOL _placed;        /* a part of that heap's own VRAM block (and its host copy), at _heapOffset */
+    PectinPolarisBuffer *_block; /* that block, if it has a host copy; not retained: the heap keeps it */
+    uint64_t *_chunkHash; /* of a shared heap's block, per kChunk: the host copy's hash when it last matched VRAM, */
+    uint8_t *_chunkSynced; /* and whether it did. Its buffers may overlap, so they can't keep their own */
     BOOL _aliasable;     /* makeAliasable: no longer counted */
     uint64_t _heapOffset;
 }
 @end
 static void heap_owner_uncount(id heap, uint64_t bytes);
+enum { kChunk = 65536 };
+
+/* The CPU's n bytes to VRAM, once the GPU is idle. */
+static int upload_bytes(uint64_t offset, BOOL high, const uint8_t *host, uint64_t n) {
+    if (high || (gHost.cpu && n >= gHost.minBytes)) {
+        if (!stage_upload(offset, host, n)) {
+            polaris_log("staged upload of %llu bytes failed", (unsigned long long)n);
+            return 0;
+        }
+    } else {
+        watch_note_upload(offset, n);
+        vram_write_any(offset, host, n);
+        vram_barrier();
+    }
+    gStats.uploaded += n;
+    return 1;
+}
+/* Uploads the chunks of a shared heap's block that [start, end) touches and the CPU changed. */
+static void block_upload(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+    BOOL idle = NO;
+    for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
+        const uint64_t at = c * kChunk, n = MIN((uint64_t)kChunk, b->_hostBytes - at);
+        const uint64_t h = hash_bytes_timed(b->_host + at, n);
+        if (b->_chunkSynced[c] && h == b->_chunkHash[c]) continue;
+        if (!idle) gpu_wait_idle(); /* a command buffer still running may read the old contents */
+        idle = YES;
+        b->_chunkSynced[c] = (uint8_t)upload_bytes(b->_offset + at, b->_high, b->_host + at, n);
+        b->_chunkHash[c] = h;
+    }
+}
+/* [start, end) of the block was read back after the GPU wrote it (ok: whether that worked). */
+static void block_read_back(PectinPolarisBuffer *b, uint64_t start, uint64_t end, BOOL ok) {
+    for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
+        const uint64_t at = c * kChunk;
+        if (ok) b->_chunkHash[c] = hash_bytes_timed(b->_host + at, MIN((uint64_t)kChunk, b->_hostBytes - at));
+        else b->_chunkSynced[c] = 0;
+    }
+}
 
 /* Read-only client memory above the aperture (a mmap'd model), for
  * PECTIN_POLARIS_VERIFY. Holds gpuLock or is set up before any commit. */
@@ -1469,9 +1506,11 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (_deallocator) {
         ((void (*)(id, void *, NSUInteger))block_invoke(_deallocator))(_deallocator, _host, (NSUInteger)_length);
         [_deallocator release];
-    } else if (!_clientHost) {
+    } else if (!_clientHost && !_placed) {
         free(_host);
     }
+    free(_chunkHash);
+    free(_chunkSynced);
     if (_heapOwner && !_aliasable) heap_owner_uncount(_heapOwner, _allocLength);
     [_heapOwner release];
     [_label release];
@@ -1521,6 +1560,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (!_host || _preparedGen == gPol.commitGen) return;
     const BOOL fresh = !_preparedGen; /* no command buffer has used it yet */
     _preparedGen = gPol.commitGen;
+    if (_block) {
+        block_upload(_block, _heapOffset, _heapOffset + _hostBytes);
+        return;
+    }
     if (_readGen != gPol.commitGen) {
         /* only written (whole 8-byte words, by blits): nothing of the host
          * copy is needed in VRAM; the written range is read back after */
@@ -1535,22 +1578,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (ringOk < 0) ringOk = !getenv("PECTIN_POLARIS_RING") || atoi(getenv("PECTIN_POLARIS_RING"));
     if (fresh && ringOk && gHost.cpu && (_high || _hostBytes >= gHost.minBytes) && ring_upload(_offset, _host, _hostBytes)) {
         /* queued: copied by the GPU just before this commit's work */
-    } else if (_high) {
-        if (!stage_upload(_offset, _host, _hostBytes)) {
-            polaris_log("staged upload of %llu bytes failed", (unsigned long long)_hostBytes);
-            return;
-        }
-    } else if (gHost.cpu && _hostBytes >= gHost.minBytes) {
-        if (!stage_upload(_offset, _host, _hostBytes)) {
-            polaris_log("upload of %llu bytes through host memory failed", (unsigned long long)_hostBytes);
-            return;
-        }
-    } else {
-        watch_note_upload(_offset, _hostBytes);
-        vram_write_any(_offset, _host, _hostBytes);
-        vram_barrier();
+        gStats.uploaded += _hostBytes;
+    } else if (!upload_bytes(_offset, _high, _host, _hostBytes)) {
+        return;
     }
-    gStats.uploaded += _hostBytes;
     _syncedHash = h;
     _synced = YES;
 }
@@ -1583,6 +1614,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         if (!stage_download(_host + start, _offset + start, end - start)) {
             polaris_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
             _synced = NO;
+            if (_block) block_read_back(_block, _heapOffset + start, _heapOffset + end, NO);
             return;
         }
     } else {
@@ -1591,6 +1623,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         vram_read_parallel(_host + start, _offset + start, end - start);
         gStats.readT += now_s() - t0;
         gStats.readBytes += end - start;
+    }
+    if (_block) {
+        block_read_back(_block, _heapOffset + start, _heapOffset + end, YES);
+        return;
     }
     if (_writeOnlyGen == gPol.commitGen) {
         /* VRAM outside the written range never got the host copy */
@@ -1967,7 +2003,7 @@ POLARIS_FORWARDING("MTLSamplerState")
     NSUInteger _options; /* storage and CPU cache mode, as resource options */
     MTLHazardTrackingMode _hazard;
     MTLHeapType _type;
-    PectinPolarisBuffer *_block; /* the VRAM of a private placement heap, else nil */
+    PectinPolarisBuffer *_block; /* the memory of a placement heap, else nil: buffers that overlap share it */
 }
 @end
 static void heap_owner_uncount(id heap, uint64_t bytes) {
@@ -1976,7 +2012,7 @@ static void heap_owner_uncount(id heap, uint64_t bytes) {
 }
 /* length bytes of a heap; offset: where in a placement heap, or NSUIntegerMax. hostCopy: whether shared memory needs
  * its host copy (buffers do, textures don't). */
-static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+static PectinPolarisBuffer *heap_take_quiet(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
     const uint64_t alloc = (length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
     const BOOL placed = offset != NSUIntegerMax;
     if (!length || length > h->_size) return nil;
@@ -1987,7 +2023,8 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
     const NSUInteger kMode = (NSUInteger)0xf << MTLResourceStorageModeShift;
     const NSUInteger opts = (options & ~kMode) | (h->_options & kMode);
     PectinPolarisBuffer *b;
-    if (placed && h->_block) {
+    /* a texture has no host copy to keep in step with the block's, so in a shared heap it gets memory of its own */
+    if (placed && h->_block && (hostCopy || !h->_block->_host)) {
         b = [[PectinPolarisBuffer alloc] init];
         b->_device = [h->_device retain];
         b->_length = length;
@@ -1995,6 +2032,11 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
         b->_offset = h->_block->_offset + offset;
         b->_high = h->_block->_high;
         b->_placed = YES;
+        if (h->_block->_host) {
+            b->_host = h->_block->_host + offset;
+            b->_hostBytes = b->_allocLength;
+            b->_block = h->_block;
+        }
     } else {
         const BOOL host = hostCopy && (opts & kMode) != MTLResourceStorageModePrivate;
         b = new_buffer(h->_device, (NSUInteger)length, host ? opts : MTLResourceStorageModePrivate,
@@ -2005,6 +2047,15 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
     b->_heapOffset = placed ? offset : 0;
     b->_heapOwner = [h retain];
     __atomic_fetch_add(&h->_used, b->_allocLength, __ATOMIC_RELAXED);
+    return b;
+}
+static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+    PectinPolarisBuffer *b = heap_take_quiet(h, length, options, offset, hostCopy);
+    if (!b)
+        fprintf(stderr, "PectinPolaris: heap of %llu bytes (type %ld, options 0x%lx, %llu used): no room for %llu at %lld\n",
+                (unsigned long long)h->_size, (long)h->_type, (unsigned long)h->_options,
+                (unsigned long long)__atomic_load_n(&h->_used, __ATOMIC_RELAXED), (unsigned long long)length,
+                offset == NSUIntegerMax ? -1ll : (long long)offset);
     return b;
 }
 /* A texture of the device (heap nil) or of a heap. */
@@ -2530,120 +2581,6 @@ static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, id l
     p->_lds = v->h.lds_bytes;
     return p;
 }
-
-#if WINDFALL_COMPOSITOR
-/* A pipeline for one of the RX 580 compositor's kernels (mfws_polaris.h): mfws's fragment shader for the
- * pipeline key, as a compute kernel for MFWSP_LOCAL x 1 x 1 threads, bound as mfws_polaris.h says. */
-static PectinPolarisComputePipeline *new_compositor_pipeline(id device, uint64_t key, int dstFormat, NSError **error) {
-    char err[400] = "", name[48];
-    snprintf(name, sizeof name, "mfws_cs_%016llx_%d", (unsigned long long)key, dstFormat);
-    PectinPolarisComputePipeline *p = [[PectinPolarisComputePipeline alloc] init];
-    p->_device = [device retain];
-    p->_name = strdup(name);
-    pthread_mutex_lock(&gCompileLock);
-    struct paco_kernel k = {0};
-    const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-    const PolarisVariant *v = NULL;
-    if (mfwsp_compile(key, dstFormat, false, false, &k, err, sizeof err))
-        v = install_variant(p, &k, NULL, t0, err, sizeof err);
-    paco_kernel_free(&k);
-    pthread_mutex_unlock(&gCompileLock);
-    if (!v) {
-        fprintf(stderr, "PectinPolaris: %s\n", err);
-        if (error) *error = library_error(err);
-        [p release];
-        return nil;
-    }
-    p->_maxThreads = MFWSP_LOCAL;
-    p->_lds = v->h.lds_bytes;
-    return p;
-}
-
-/* A WindowServer render pipeline (QuartzCore AIR vertex + fragment function) as RX 580 compute kernels
- * (air_polaris.h): translated once, then one vertex + fragment kernel pair per draw kind (struct airp_key). */
-enum { kAirVariants = 24 };
-@interface PectinPolarisAirPipeline : NSObject {
-@public
-    struct airp_pipeline *_p;
-    struct airp_info _info;
-    uint32_t _n;
-    struct { struct airp_key key; PectinPolarisComputePipeline *vs, *fs; char err[200]; } _v[kAirVariants];
-}
-@end
-@implementation PectinPolarisAirPipeline
-- (void)dealloc {
-    for (uint32_t i = 0; i < _n; ++i) {
-        [_v[i].vs release];
-        [_v[i].fs release];
-    }
-    pthread_mutex_lock(&gCompileLock);
-    airp_destroy(_p);
-    pthread_mutex_unlock(&gCompileLock);
-    [super dealloc];
-}
-@end
-
-static PectinPolarisComputePipeline *air_kernel(id device, const char *name, const struct paco_kernel *k,
-                                                CFTimeInterval t0, char *err, size_t errlen) {
-    PectinPolarisComputePipeline *p = [[PectinPolarisComputePipeline alloc] init];
-    p->_device = [device retain];
-    p->_name = strdup(name);
-    const PolarisVariant *v = install_variant(p, k, NULL, t0, err, errlen);
-    if (!v) {
-        [p release];
-        return nil;
-    }
-    p->_maxThreads = AIRP_LOCAL;
-    p->_lds = v->h.lds_bytes;
-    return p;
-}
-
-/* The kernels of 'air' for 'key' (compiled on first use, under gCompileLock: seconds for a cold uber shader,
- * so the caller asks off its drawing thread). NO + reason when this kind of draw can't run here (remembered). */
-static BOOL air_kernels(id device, PectinPolarisAirPipeline *air, const struct airp_key *key, id *vs, id *fs,
-                        char *err, size_t errlen) {
-    pthread_mutex_lock(&gCompileLock);
-    for (uint32_t i = 0; i < air->_n; ++i) {
-        if (memcmp(&air->_v[i].key, key, sizeof(*key))) continue;
-        *vs = air->_v[i].vs;
-        *fs = air->_v[i].fs;
-        if (!*vs) snprintf(err, errlen, "%s", air->_v[i].err);
-        pthread_mutex_unlock(&gCompileLock);
-        return *vs != nil;
-    }
-    struct paco_kernel kv = {0}, kf = {0};
-    const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-    PectinPolarisComputePipeline *pv = nil, *pf = nil;
-    char name[64];
-    if (airp_compile(air->_p, key, getenv("PECTIN_POLARIS_AIR_NIR") != NULL, &kv, &kf, err, errlen)) {
-        snprintf(name, sizeof name, "air_vs_%u", air->_n);
-        pv = air_kernel(device, name, &kv, t0, err, errlen);
-        snprintf(name, sizeof name, "air_fs_%u", air->_n);
-        pf = pv ? air_kernel(device, name, &kf, t0, err, errlen) : nil;
-        if (!pf) {
-            [pv release];
-            pv = nil;
-        }
-    }
-    paco_kernel_free(&kv);
-    paco_kernel_free(&kf);
-    if (air->_n < kAirVariants) {
-        air->_v[air->_n].key = *key;
-        air->_v[air->_n].vs = pv;
-        air->_v[air->_n].fs = pf;
-        snprintf(air->_v[air->_n].err, sizeof air->_v[0].err, "%s", pv ? "" : err);
-        air->_n++;
-    } else {
-        [pv autorelease];
-        [pf autorelease];
-    }
-    *vs = pv;
-    *fs = pf;
-    pthread_mutex_unlock(&gCompileLock);
-    return pv != nil;
-}
-
-#endif /* WINDFALL_COMPOSITOR */
 
 /* A dispatch as encoded: the pipeline variant, grid, and what each Metal
  * buffer slot held. */
@@ -3514,9 +3451,6 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 }
 - (void)waitUntilScheduled { }
 - (void)waitUntilCompleted { [self settle]; }
-/* Pectin private (polaris_rx.inc rx_scanout): the ring fence the card writes once this command buffer is done,
- * for another process to wait on (the accelerator's WAIT); 0 when it is done already. */
-- (uint32_t)pectinFence { return _pending && !gpu_fence_done(_fence) ? _fence : 0u; }
 POLARIS_FORWARDING("MTLCommandBuffer")
 @end
 
@@ -3609,11 +3543,9 @@ static int polaris_for_this_process(void) {
     /* Not before [super init]: -[_MTLDevice dealloc] expects its ivars set up. */
     self = [super init];
     if (!self) return nil;
-    /* WindowServer composites with the host's own Metal device; it gets no device here, except the one Pectin's
-     * RX 580 compositing hook asks for by name (pectin graphics/metal/polaris_rx.inc, RX_DEVICE_OPTS). */
-    const BOOL compositor = opts == 0x5043525843ull; /* "PCRXC" */
-    if ((!strcmp(getprogname(), "WindowServer") && !compositor) || (!compositor && !polaris_for_this_process()) ||
-        !polaris_open(port)) {
+    (void)opts;
+    /* WindowServer draws through the renderer's Metal device (renderer/metal), never this one. */
+    if (!strcmp(getprogname(), "WindowServer") || !polaris_for_this_process() || !polaris_open(port)) {
         [self release];
         return nil;
     }
@@ -3699,44 +3631,6 @@ static int polaris_for_this_process(void) {
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err {
     return new_compute_pipeline(self, fn, nil, nil, 0, err);
 }
-#if WINDFALL_COMPOSITOR
-/* Pectin private: the RX 580 compositor's kernel for an mfws pipeline key and destination format
- * (compositor/mfws_polaris.h), as a compute pipeline state for 64-thread threadgroups. */
-- (id)newPectinCompositorPipelineWithKey:(uint64_t)key format:(int)dstFormat error:(NSError **)err {
-    return new_compositor_pipeline(self, key, dstFormat, err);
-}
-/* Pectin private (air_polaris.h): a render pipeline described as mfrp does (struct mfrp_pipeline_desc,
- * pectin's graphics/compiler/mfcs.h) as RX 580 compute kernels. Translates its AIR: slow, call off the drawing thread. */
-- (id)newPectinAirPipeline:(const void *)desc error:(NSError **)err {
-    char e[400] = "";
-    pthread_mutex_lock(&gCompileLock);
-    struct airp_pipeline *p = airp_create((const struct mfrp_pipeline_desc *)desc, e, sizeof e);
-    pthread_mutex_unlock(&gCompileLock);
-    if (!p) {
-        if (err) *err = library_error(e);
-        return nil;
-    }
-    PectinPolarisAirPipeline *a = [[PectinPolarisAirPipeline alloc] init];
-    a->_p = p;
-    a->_info = *airp_info(p);
-    return a;
-}
-/* struct airp_info of a pipeline from newPectinAirPipeline:error: */
-- (const void *)pectinAirInfo:(id)air {
-    return air ? &((PectinPolarisAirPipeline *)air)->_info : NULL;
-}
-/* Its vertex and fragment kernels for a draw kind (struct airp_key), compiled on first use (slow). Not retained:
- * they live as long as the pipeline. */
-- (BOOL)pectinAirKernels:(id)air key:(const void *)key vertex:(id *)vs fragment:(id *)fs error:(NSError **)err {
-    char e[400] = "";
-    id v = nil, f = nil;
-    const BOOL ok = air && air_kernels(self, air, key, &v, &f, e, sizeof e);
-    if (vs) *vs = v;
-    if (fs) *fs = f;
-    if (!ok && err) *err = library_error(air ? e : "no AIR pipeline");
-    return ok;
-}
-#endif /* WINDFALL_COMPOSITOR */
 - (id)newComputePipelineStateWithFunction:(id)fn options:(MTLPipelineOption)opts reflection:(id *)refl
                                     error:(NSError **)err {
     (void)opts;
@@ -3850,9 +3744,16 @@ static int is_private(NSUInteger options) {
     h->_hazard = [desc respondsToSelector:@selector(hazardTrackingMode)] ? [desc hazardTrackingMode]
                                                                          : MTLHazardTrackingModeTracked;
     h->_type = [desc respondsToSelector:@selector(type)] ? [desc type] : MTLHeapTypeAutomatic;
-    if (h->_type == MTLHeapTypePlacement && [desc storageMode] == MTLStorageModePrivate) {
-        h->_block = new_buffer(self, (NSUInteger)h->_size, MTLResourceStorageModePrivate, 1);
-        if (!h->_block) {
+    if (h->_type == MTLHeapTypePlacement) {
+        const BOOL priv = [desc storageMode] == MTLStorageModePrivate;
+        h->_block = new_buffer(self, (NSUInteger)h->_size, h->_options, priv || h->_size > kDirectMaxBytes);
+        if (h->_block && h->_block->_host) {
+            const size_t chunks = (size_t)((h->_block->_hostBytes + kChunk - 1) / kChunk);
+            h->_block->_chunkHash = calloc(chunks, sizeof *h->_block->_chunkHash);
+            h->_block->_chunkSynced = calloc(chunks, 1);
+        }
+        if (!h->_block || (h->_block->_host && (!h->_block->_chunkHash || !h->_block->_chunkSynced))) {
+            fprintf(stderr, "PectinPolaris: no memory for a heap of %llu bytes\n", (unsigned long long)h->_size);
             [h release];
             return nil;
         }

@@ -21,6 +21,7 @@
 
 #include "atom_bios.hpp"
 #include "desktop_mac.hpp"
+#include "gfx10.hpp"
 #include "gfx8.hpp"
 #include "pm/pectin_pm.h"
 #include "windfall_abi.h"
@@ -217,11 +218,17 @@ struct Device {
     uint16_t deviceId = 0, subsystemVendor = 0, subsystemId = 0;
     uint8_t revision = 0;
     bool offline = false; // --rom: no hardware, registers read as zero
+    bool soc15 = false;   // Navi: registers past the BAR go through PCIE_INDEX2 and PCIE_DATA2, not MM_INDEX
 
     uint32_t rd(uint32_t reg) const {
         if (offline) return 0;
         const uint64_t off = uint64_t(reg) * 4;
         if (off + 4 <= regsSize) return regs[reg];
+        if (soc15) { // amdgpu_device_indirect_rreg, nbio_2_3_offset.h
+            regs[0xe] = uint32_t(off);
+            (void)regs[0xe];
+            return regs[0xf];
+        }
         regs[0] = uint32_t(off); // mmMM_INDEX
         return regs[1];          // mmMM_DATA
     }
@@ -230,6 +237,13 @@ struct Device {
         const uint64_t off = uint64_t(reg) * 4;
         if (off + 4 <= regsSize) {
             regs[reg] = value;
+            return;
+        }
+        if (soc15) {
+            regs[0xe] = uint32_t(off);
+            (void)regs[0xe];
+            regs[0xf] = value;
+            (void)regs[0xf];
             return;
         }
         regs[0] = uint32_t(off);
@@ -1603,6 +1617,9 @@ void load_rom(Device &dev, const char *path) {
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) dev.rom.insert(dev.rom.end(), buf, buf + n);
     fclose(f);
     dev.offline = true;
+    const auto u16 = [&](size_t at) { return at + 1 < dev.rom.size() ? uint16_t(dev.rom[at] | dev.rom[at + 1] << 8) : uint16_t(0); };
+    const size_t pcir = u16(0x18); // the PCI data structure names the card
+    if (u16(pcir) == 0x4350 && u16(pcir + 2) == 0x5249) dev.deviceId = u16(pcir + 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -2450,6 +2467,7 @@ void usage() {
             "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
             "       sudo pectin-amdgpu clocks --mclk-level N|max   (DPM running: memory clock level N only)\n"
             "       pectin-amdgpu --rom FILE info\n"
+            "       pectin-amdgpu fw-check --fw DIR   (no card; list Navi 22's firmware images)\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
@@ -2531,6 +2549,46 @@ uint32_t vram_width(const Device &dev) {
     return numchan * chansize;
 }
 
+// Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
+int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir) {
+    const pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
+                                  dev.revision};
+    const Rom rom{dev.rom};
+    pectin::amdgpu::Gfx10Vbios vbios{};
+    uint16_t at = 0;
+    uint8_t frev = 0, crev = 0;
+    if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3)
+        die("the VBIOS has no firmware information table of version 3");
+    vbios.capability = rom.u32(at + 16u);                 // atomfirmware.h atom_firmware_info_v3_1 and later
+    if (crev >= 4) vbios.reservedKb = rom.u32(at + 84u);  // v3_4 fw_reserved_size_in_kb
+    if (cmd == "info") {
+        uint8_t f = 0, c = 0;
+        atom::command_revision(ctx, 0, &f, &c);
+        printf("Navi 22 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, "
+               "%u KiB reserved; ASIC_Init %u.%u\n",
+               frev, crev, rom.u32(at + 8u) / 100, rom.u32(at + 12u) / 100, vbios.capability, vbios.reservedKb, f, c);
+        return dev.offline ? 0 : pectin::amdgpu::gfx10_status(bus);
+    }
+    if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
+    if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios);
+    if (cmd != "post") die("'%s' does not support Navi 22 yet (only info, regs, post, gfx-status and gfx-test)", cmd.c_str());
+    // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
+    // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
+    const uint32_t scratch7 = rom.u32(at + 24u) + 7, posted = dev.rd(scratch7);
+    printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
+    if (posted == 0xffffffffu) die("the card does not answer");
+    if (posted & 0x200) {
+        printf("The card is already posted\n");
+        return 0;
+    }
+    if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
+    const int r = atom::asic_init(ctx);
+    printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
+           r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
+           dev.rd(scratch7));
+    return r;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2604,11 +2662,12 @@ int main(int argc, char **argv) {
     if (cmd != "info" && cmd != "modeset" && cmd != "pattern" && cmd != "off" && cmd != "play" &&
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
-        cmd != "post" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready")
+        cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready")
         usage();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
+    if (cmd == "fw-check") return pectin::amdgpu::gfx10_firmware_check(fwDir);
     if (cmd == "client-run") return client_run_kernel(video.path, check);
 
     Device dev;
@@ -2618,6 +2677,8 @@ int main(int argc, char **argv) {
     } else {
         open_hardware(dev);
     }
+    const bool navi22 = pectin::amdgpu::is_navi22(dev.deviceId);
+    dev.soc15 = navi22;
     if (cmd == "regs") {
         // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
         // shader engine for per-SE registers, then goes back to broadcast.
@@ -2646,6 +2707,11 @@ int main(int argc, char **argv) {
     atom::Card card{&dev, card_rd, card_wr};
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
+    if (navi22) {
+        const int r = run_navi22(dev, ctx, cmd, fwDir);
+        atom::destroy(ctx);
+        return r;
+    }
 
     if (cmd == "post") { // ASIC_Init, for a card the firmware left unposted (the Astra's UEFI does)
         printf("CONFIG_MEMSIZE before 0x%x\n", dev.rd(0x150a));
