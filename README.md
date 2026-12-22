@@ -305,6 +305,11 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 
 Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list.
 
+## Why "Windfall"
+
+Windfall apples are apples that fell out of a tree. Since this driver might let people use their older, unused GPUs and
+Pis together to run cleanly on Apple's OS, I thought that was a fun name.
+
 ## Licensing
 
 The repository is GPL-3.0-or-later (`LICENSE`). Code that is linked into Apple's kernel or processes
