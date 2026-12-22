@@ -364,6 +364,21 @@ scan32(nir_builder *b, nir_def *v, nir_op op, bool exclusive)
    return nir_bcsel(b, nir_uge_imm(b, l, 1), y, ident);
 }
 
+/* MPS's convolutions store float4s 20 bytes apart in threadgroup memory and call them 16-byte aligned; GFX8's 64- and
+ * 128-bit LDS instructions drop the low address bits. Only the element's own alignment is taken from the AIR;
+ * nir_opt_load_store_update_alignments finds more where the offsets show it. */
+static bool
+distrust_shared_align(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_shared && in->intrinsic != nir_intrinsic_store_shared)
+      return false;
+   const unsigned bits = in->intrinsic == nir_intrinsic_store_shared ? in->src[0].ssa->bit_size : in->def.bit_size;
+   if (nir_intrinsic_align_mul(in) <= bits / 8)
+      return false;
+   nir_intrinsic_set_align(in, bits / 8, 0);
+   return true;
+}
+
 static bool
 lower_simd32(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
@@ -723,6 +738,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       ralloc_free(s);
       return false;
    }
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, distrust_shared_align, nir_metadata_all, NULL);
    struct simd32_state ss = {.wg = wg};
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_simd32, nir_metadata_control_flow, &ss);
    NIR_PASS(_, s, nir_lower_subgroups,

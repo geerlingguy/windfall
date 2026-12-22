@@ -1437,12 +1437,53 @@ static int polaris_open(io_service_t service) {
     uint64_t _readGen, _writeOnlyGen; /* a commit that reads it / that only writes it (no upload) */
     uint64_t _writtenStart, _writtenEnd;
     id _heapOwner;       /* the heap it was made from (retained): its usedSize counts this buffer */
-    BOOL _placed;        /* a part of that heap's own VRAM block, at _heapOffset */
+    BOOL _placed;        /* a part of that heap's own VRAM block (and its host copy), at _heapOffset */
+    PectinPolarisBuffer *_block; /* that block, if it has a host copy; not retained: the heap keeps it */
+    uint64_t *_chunkHash; /* of a shared heap's block, per kChunk: the host copy's hash when it last matched VRAM, */
+    uint8_t *_chunkSynced; /* and whether it did. Its buffers may overlap, so they can't keep their own */
     BOOL _aliasable;     /* makeAliasable: no longer counted */
     uint64_t _heapOffset;
 }
 @end
 static void heap_owner_uncount(id heap, uint64_t bytes);
+enum { kChunk = 65536 };
+
+/* The CPU's n bytes to VRAM, once the GPU is idle. */
+static int upload_bytes(uint64_t offset, BOOL high, const uint8_t *host, uint64_t n) {
+    if (high || (gHost.cpu && n >= gHost.minBytes)) {
+        if (!stage_upload(offset, host, n)) {
+            polaris_log("staged upload of %llu bytes failed", (unsigned long long)n);
+            return 0;
+        }
+    } else {
+        watch_note_upload(offset, n);
+        vram_write_any(offset, host, n);
+        vram_barrier();
+    }
+    gStats.uploaded += n;
+    return 1;
+}
+/* Uploads the chunks of a shared heap's block that [start, end) touches and the CPU changed. */
+static void block_upload(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+    BOOL idle = NO;
+    for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
+        const uint64_t at = c * kChunk, n = MIN((uint64_t)kChunk, b->_hostBytes - at);
+        const uint64_t h = hash_bytes_timed(b->_host + at, n);
+        if (b->_chunkSynced[c] && h == b->_chunkHash[c]) continue;
+        if (!idle) gpu_wait_idle(); /* a command buffer still running may read the old contents */
+        idle = YES;
+        b->_chunkSynced[c] = (uint8_t)upload_bytes(b->_offset + at, b->_high, b->_host + at, n);
+        b->_chunkHash[c] = h;
+    }
+}
+/* [start, end) of the block was read back after the GPU wrote it (ok: whether that worked). */
+static void block_read_back(PectinPolarisBuffer *b, uint64_t start, uint64_t end, BOOL ok) {
+    for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
+        const uint64_t at = c * kChunk;
+        if (ok) b->_chunkHash[c] = hash_bytes_timed(b->_host + at, MIN((uint64_t)kChunk, b->_hostBytes - at));
+        else b->_chunkSynced[c] = 0;
+    }
+}
 
 /* Read-only client memory above the aperture (a mmap'd model), for
  * PECTIN_POLARIS_VERIFY. Holds gpuLock or is set up before any commit. */
@@ -1469,9 +1510,11 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (_deallocator) {
         ((void (*)(id, void *, NSUInteger))block_invoke(_deallocator))(_deallocator, _host, (NSUInteger)_length);
         [_deallocator release];
-    } else if (!_clientHost) {
+    } else if (!_clientHost && !_placed) {
         free(_host);
     }
+    free(_chunkHash);
+    free(_chunkSynced);
     if (_heapOwner && !_aliasable) heap_owner_uncount(_heapOwner, _allocLength);
     [_heapOwner release];
     [_label release];
@@ -1521,6 +1564,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (!_host || _preparedGen == gPol.commitGen) return;
     const BOOL fresh = !_preparedGen; /* no command buffer has used it yet */
     _preparedGen = gPol.commitGen;
+    if (_block) {
+        block_upload(_block, _heapOffset, _heapOffset + _hostBytes);
+        return;
+    }
     if (_readGen != gPol.commitGen) {
         /* only written (whole 8-byte words, by blits): nothing of the host
          * copy is needed in VRAM; the written range is read back after */
@@ -1535,22 +1582,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (ringOk < 0) ringOk = !getenv("PECTIN_POLARIS_RING") || atoi(getenv("PECTIN_POLARIS_RING"));
     if (fresh && ringOk && gHost.cpu && (_high || _hostBytes >= gHost.minBytes) && ring_upload(_offset, _host, _hostBytes)) {
         /* queued: copied by the GPU just before this commit's work */
-    } else if (_high) {
-        if (!stage_upload(_offset, _host, _hostBytes)) {
-            polaris_log("staged upload of %llu bytes failed", (unsigned long long)_hostBytes);
-            return;
-        }
-    } else if (gHost.cpu && _hostBytes >= gHost.minBytes) {
-        if (!stage_upload(_offset, _host, _hostBytes)) {
-            polaris_log("upload of %llu bytes through host memory failed", (unsigned long long)_hostBytes);
-            return;
-        }
-    } else {
-        watch_note_upload(_offset, _hostBytes);
-        vram_write_any(_offset, _host, _hostBytes);
-        vram_barrier();
+        gStats.uploaded += _hostBytes;
+    } else if (!upload_bytes(_offset, _high, _host, _hostBytes)) {
+        return;
     }
-    gStats.uploaded += _hostBytes;
     _syncedHash = h;
     _synced = YES;
 }
@@ -1583,6 +1618,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         if (!stage_download(_host + start, _offset + start, end - start)) {
             polaris_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
             _synced = NO;
+            if (_block) block_read_back(_block, _heapOffset + start, _heapOffset + end, NO);
             return;
         }
     } else {
@@ -1591,6 +1627,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         vram_read_parallel(_host + start, _offset + start, end - start);
         gStats.readT += now_s() - t0;
         gStats.readBytes += end - start;
+    }
+    if (_block) {
+        block_read_back(_block, _heapOffset + start, _heapOffset + end, YES);
+        return;
     }
     if (_writeOnlyGen == gPol.commitGen) {
         /* VRAM outside the written range never got the host copy */
@@ -1967,7 +2007,7 @@ POLARIS_FORWARDING("MTLSamplerState")
     NSUInteger _options; /* storage and CPU cache mode, as resource options */
     MTLHazardTrackingMode _hazard;
     MTLHeapType _type;
-    PectinPolarisBuffer *_block; /* the VRAM of a private placement heap, else nil */
+    PectinPolarisBuffer *_block; /* the memory of a placement heap, else nil: buffers that overlap share it */
 }
 @end
 static void heap_owner_uncount(id heap, uint64_t bytes) {
@@ -1976,7 +2016,7 @@ static void heap_owner_uncount(id heap, uint64_t bytes) {
 }
 /* length bytes of a heap; offset: where in a placement heap, or NSUIntegerMax. hostCopy: whether shared memory needs
  * its host copy (buffers do, textures don't). */
-static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+static PectinPolarisBuffer *heap_take_quiet(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
     const uint64_t alloc = (length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
     const BOOL placed = offset != NSUIntegerMax;
     if (!length || length > h->_size) return nil;
@@ -1987,7 +2027,8 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
     const NSUInteger kMode = (NSUInteger)0xf << MTLResourceStorageModeShift;
     const NSUInteger opts = (options & ~kMode) | (h->_options & kMode);
     PectinPolarisBuffer *b;
-    if (placed && h->_block) {
+    /* a texture has no host copy to keep in step with the block's, so in a shared heap it gets memory of its own */
+    if (placed && h->_block && (hostCopy || !h->_block->_host)) {
         b = [[PectinPolarisBuffer alloc] init];
         b->_device = [h->_device retain];
         b->_length = length;
@@ -1995,6 +2036,11 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
         b->_offset = h->_block->_offset + offset;
         b->_high = h->_block->_high;
         b->_placed = YES;
+        if (h->_block->_host) {
+            b->_host = h->_block->_host + offset;
+            b->_hostBytes = b->_allocLength;
+            b->_block = h->_block;
+        }
     } else {
         const BOOL host = hostCopy && (opts & kMode) != MTLResourceStorageModePrivate;
         b = new_buffer(h->_device, (NSUInteger)length, host ? opts : MTLResourceStorageModePrivate,
@@ -2005,6 +2051,15 @@ static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSU
     b->_heapOffset = placed ? offset : 0;
     b->_heapOwner = [h retain];
     __atomic_fetch_add(&h->_used, b->_allocLength, __ATOMIC_RELAXED);
+    return b;
+}
+static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+    PectinPolarisBuffer *b = heap_take_quiet(h, length, options, offset, hostCopy);
+    if (!b)
+        fprintf(stderr, "PectinPolaris: heap of %llu bytes (type %ld, options 0x%lx, %llu used): no room for %llu at %lld\n",
+                (unsigned long long)h->_size, (long)h->_type, (unsigned long)h->_options,
+                (unsigned long long)__atomic_load_n(&h->_used, __ATOMIC_RELAXED), (unsigned long long)length,
+                offset == NSUIntegerMax ? -1ll : (long long)offset);
     return b;
 }
 /* A texture of the device (heap nil) or of a heap. */
@@ -3850,9 +3905,16 @@ static int is_private(NSUInteger options) {
     h->_hazard = [desc respondsToSelector:@selector(hazardTrackingMode)] ? [desc hazardTrackingMode]
                                                                          : MTLHazardTrackingModeTracked;
     h->_type = [desc respondsToSelector:@selector(type)] ? [desc type] : MTLHeapTypeAutomatic;
-    if (h->_type == MTLHeapTypePlacement && [desc storageMode] == MTLStorageModePrivate) {
-        h->_block = new_buffer(self, (NSUInteger)h->_size, MTLResourceStorageModePrivate, 1);
-        if (!h->_block) {
+    if (h->_type == MTLHeapTypePlacement) {
+        const BOOL priv = [desc storageMode] == MTLStorageModePrivate;
+        h->_block = new_buffer(self, (NSUInteger)h->_size, h->_options, priv || h->_size > kDirectMaxBytes);
+        if (h->_block && h->_block->_host) {
+            const size_t chunks = (size_t)((h->_block->_hostBytes + kChunk - 1) / kChunk);
+            h->_block->_chunkHash = calloc(chunks, sizeof *h->_block->_chunkHash);
+            h->_block->_chunkSynced = calloc(chunks, 1);
+        }
+        if (!h->_block || (h->_block->_host && (!h->_block->_chunkHash || !h->_block->_chunkSynced))) {
+            fprintf(stderr, "PectinPolaris: no memory for a heap of %llu bytes\n", (unsigned long long)h->_size);
             [h release];
             return nil;
         }
