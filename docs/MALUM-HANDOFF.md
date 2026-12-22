@@ -62,7 +62,7 @@ Jeff chose one copy of Malum's renderer for both hosts. `renderer/metal/` is mac
 - `renderer/build.sh [mac|zig] [--no-llvm]` builds `malum_gpud` and `rec_replay` on Windfall's own Mesa (26.3.2,
   radeonsi + ACO, no llvmpipe) with DarwinTV's AIR front end plus `radeonsi/air.patch`. Two compat edits for 26.3.2
   live in `radeonsi/build.sh` (`nir_parameter_out` -> `is_return`; no software winsys).
-- `radeonsi/air-submit.patch` is only for `WINDFALL_MIRROR` builds: the llvmpipe build doesn't need it.
+- `radeonsi/air-submit.patch` and `radeonsi/air-index.patch` are only for `WINDFALL_MIRROR` builds: the llvmpipe build doesn't need them.
 - Mesa fixes Windfall carries are listed in the README ("Changes to Mesa we carry"). The barrier fix (exit freeze
   with an empty shader cache) likely applies to the Astra's Mesa too.
 - `si_probe.c` now needs Mesa 25.2+ (`pipe_framebuffer_state` embeds `pipe_surface`); `a2ca0acb` should be newer.

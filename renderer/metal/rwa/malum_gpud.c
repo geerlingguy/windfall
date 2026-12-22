@@ -1240,12 +1240,18 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
     }
     struct rwa_buffer *ib = NULL;
     size_t ibo = 0;
+#ifdef WINDFALL_MIRROR
+    const void *indices = NULL;
+#endif
     if (m->indexed) {
         if (!m->ib_len || pool_alloc(p, m->ib_len, &ib, &ibo)) {
             n_refused++;
             note(m->label, "index data missing");
             return;
         }
+#ifdef WINDFALL_MIRROR
+        if (m->ib_len >= (uint64_t)m->count * (m->itype ? 4 : 2)) indices = p; /* the pool may be the card's memory: slow to read */
+#endif
         p += m->ib_len;
     }
     struct rwa_texture *ftex[32] = {0};
@@ -1310,6 +1316,9 @@ static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex 
         d.index_type = m->itype;
         d.index_buffer_offset = ibo;
         d.base_vertex = m->base_vertex;
+#ifdef WINDFALL_MIRROR
+        d.index_data = indices;
+#endif
     }
     if (m->has_vp) d.viewport = m->vp;
     if (m->has_sc) d.scissor = m->sc;

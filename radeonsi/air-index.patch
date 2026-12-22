@@ -1,0 +1,30 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -10032,9 +10032,11 @@
+          return -1;
+       }
+       index_start = (unsigned)(draw->index_buffer_offset / index_size);
+-      index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
+-                  draw->index_buffer_offset, draw->vertex_count, index_size, &min_index,
+-                  &max_index);
++      /* The buffer may be the card's memory, uncached over PCIe: the caller's own copy, when it has one */
++      index_range(draw->index_data ? (const uint8_t *)draw->index_data
++                                   : (const uint8_t *)rwa_buffer_map(draw->index_buffer) +
++                                        draw->index_buffer_offset,
++                  draw->vertex_count, index_size, &min_index, &max_index);
+       /* The generated vertex stage's own quad has four corners and this library owns the
+        * buffer they are in, so an index past it is not the application's mistake to make
+        * -- it is a fetch outside a resource of ours, and both back ends answer one with
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -1493,6 +1493,10 @@
+ 	unsigned fill_mode;
+ 	unsigned depth_clamp;
+ 	float depth_bias, depth_slope_scale, depth_bias_clamp;
++
++	/* NULL, or the draw's vertex_count indices in ordinary memory: the same bytes as at index_buffer_offset. Their
++	 * range is then read from here, since index_buffer may be slow to read back. */
++	const void *index_data;
+ };
+ 
+ /* The pipeline on another device, sharing all but its shaders; refused for one that writes memory.
