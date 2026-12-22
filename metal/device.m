@@ -1748,18 +1748,23 @@ static CFTimeInterval host_seconds(void) {
     [_label release];
     _label = [label copy];
 }
+/* The blit kernels take 32-bit lengths: longer fills and copies go in pieces. llama.cpp clears its KV cache with one fill,
+ * 4 GiB for a 131072-token context, which cleared nothing. */
+enum { kBlitPiece = 1u << 30 };
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
     PectinPolarisBuffer *b = buffer;
     if (!b || !range.length || range.location + range.length > b->_length) return;
-    [_cb addOp:(PolarisOp){.kind = OpFill, .dst = [b retain], .dstOffset = range.location, .length = range.length,
-                           .value = value}];
+    for (NSUInteger at = 0; at < range.length; at += kBlitPiece)
+        [_cb addOp:(PolarisOp){.kind = OpFill, .dst = [b retain], .dstOffset = range.location + at,
+                               .length = range.length - at < kBlitPiece ? range.length - at : kBlitPiece, .value = value}];
 }
 - (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so toBuffer:(id)dst destinationOffset:(NSUInteger)dO
                   size:(NSUInteger)size {
     PectinPolarisBuffer *s = src, *d = dst;
     if (!s || !d || !size || so + size > s->_length || dO + size > d->_length) return;
-    [_cb addOp:(PolarisOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO, .srcOffset = so,
-                           .length = size}];
+    for (NSUInteger at = 0; at < size; at += kBlitPiece)
+        [_cb addOp:(PolarisOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO + at, .srcOffset = so + at,
+                               .length = size - at < kBlitPiece ? size - at : kBlitPiece}];
 }
 - (void)synchronizeResource:(id)resource { (void)resource; }
 - (void)optimizeContentsForGPUAccess:(id)resource { (void)resource; }

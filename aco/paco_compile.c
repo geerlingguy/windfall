@@ -374,38 +374,6 @@ assume_dword_aligned(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-/* PACO_CHECK=1 (debug): after every pass, an ALU instruction whose opcode is 0 (alignbyte_amd, which nothing here makes)
- * names the pass that broke it. */
-static void
-check_ops(nir_shader *s, const char *pass)
-{
-   static int on = -1;
-   static bool said;
-   if (on < 0)
-      on = getenv("PACO_CHECK") != NULL;
-   if (!on || said)
-      return;
-   nir_foreach_function_impl(impl, s)
-      nir_foreach_block(block, impl)
-         nir_foreach_instr(in, block)
-            if (in->type == nir_instr_type_alu && nir_instr_as_alu(in)->op == 0) {
-               fprintf(stderr, "PACO_CHECK: opcode 0 after %s: ", pass);
-               nir_print_instr(in, stderr);
-               fprintf(stderr, "\n");
-               said = true;
-               return;
-            }
-}
-#undef NIR_PASS
-#define NIR_PASS(progress, nir, pass, ...) \
-   do { \
-      if (pass(nir, ##__VA_ARGS__)) { \
-         UNUSED bool _; \
-         progress = true; \
-      } \
-      check_ops(nir, #pass); \
-   } while (0)
-
 static void
 optimize(nir_shader *s)
 {
@@ -701,8 +669,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       .allow_offset_wrap_cb = ac_nir_allow_offset_wrap_cb,
       .cb_data = &g_info.gfx_level,
    };
-   if (!getenv("PACO_NO_OFFSETS"))
-      NIR_PASS(_, s, nir_opt_offsets, &offsets);
+   NIR_PASS(_, s, nir_opt_offsets, &offsets);
    NIR_PASS(_, s, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &g_info.gfx_level);
    NIR_PASS(_, s, nir_lower_load_const_to_scalar);
    NIR_PASS(_, s, nir_opt_copy_prop);

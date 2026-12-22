@@ -2014,6 +2014,26 @@ int main(int argc, char **argv) {
                     back = nil;
                     munmap(ro, roLen);
                 }
+                /* over 4 GiB in one fill, as llama.cpp clears a large KV cache */
+                [huge removeAllObjects];
+                const NSUInteger over = (4ull << 30) + 4096;
+                id<MTLBuffer> vast = dev.recommendedMaxWorkingSetSize > over + (1ull << 30)
+                                         ? [dev newBufferWithLength:over options:MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> probe = [dev newBufferWithLength:12 options:MTLResourceStorageModeShared];
+                if (vast && probe) {
+                    const BOOL ran = run(q, ^(id<MTLBlitCommandEncoder> e) {
+                        [e fillBuffer:vast range:NSMakeRange(0, over) value:0x6b];
+                        [e fillBuffer:vast range:NSMakeRange(0, over) value:0x3c];
+                        [e copyFromBuffer:vast sourceOffset:0 toBuffer:probe destinationOffset:0 size:4];
+                        [e copyFromBuffer:vast sourceOffset:over / 2 toBuffer:probe destinationOffset:4 size:4];
+                        [e copyFromBuffer:vast sourceOffset:over - 4 toBuffer:probe destinationOffset:8 size:4];
+                    });
+                    const uint32_t *w = probe.contents;
+                    check(ran && w[0] == 0x3c3c3c3c && w[1] == 0x3c3c3c3c && w[2] == 0x3c3c3c3c,
+                          @"fill 4 GiB + 4 KiB of a private buffer in one call");
+                } else {
+                    printf("  fill over 4 GiB: skipped, not enough VRAM\n");
+                }
             }
             if (pso[@"vadd"]) {
                 /* shared buffers larger than 32 MiB live above the aperture too */
