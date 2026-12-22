@@ -31,6 +31,7 @@
 #include "nir_air.h"
 #include "util/ralloc.h"
 #include "malum_gpu_proto.h"
+#include "malum_xr.h"
 #if TARGET_ALTRA
 /* MALUM_GPU_FIFO=PREFIX: other FIFOs and frame file, so that a second daemon can replay a recording beside
  * WindowServer's (windfall/radeonsi/test/rec_replay.c) */
@@ -413,6 +414,7 @@ struct tex {
     unsigned mips;
 #endif
     int rt;
+    unsigned next; /* 1 + the next one in its bucket */
     uint64_t last_use;
     unsigned dx0, dy0, dx1, dy1;
 };
@@ -441,26 +443,62 @@ static void dirty_add(struct tex *t, long x, long y, long w, long h) {
     if ((unsigned)x1 > t->dx1) t->dx1 = (unsigned)x1;
     if ((unsigned)y1 > t->dy1) t->dy1 = (unsigned)y1;
 }
-static struct tex texs[1024];
-static unsigned ntex;
+/* A texture stays until the client releases it. Core Animation keeps many small ones: a desktop with a few windows passed
+ * 1024 (52 MB). The buckets hold 1 + an index in texs[]. */
+#define MAX_TEXS 16384u
+#define TEX_BUCKETS 4096u
+static struct tex texs[MAX_TEXS];
+static unsigned ntex, tex_bucket[TEX_BUCKETS];
 static uint64_t frame_no;
 static uint32_t client_caps;
 static uint64_t textures_released;
 static int dirty_since_finish;
 static int inflight; /* a published frame may still be on the GPU, though nothing new was recorded (WINDFALL_MIRROR) */
 
+static unsigned *tex_head(uint64_t id) {
+    return &tex_bucket[id * 0x9e3779b97f4a7c15ull >> 52]; /* 12 bits: TEX_BUCKETS */
+}
+static struct tex *tex_add(uint64_t id) {
+    struct tex *e = &texs[ntex++];
+    memset(e, 0, sizeof *e);
+    unsigned *head = tex_head(id);
+    e->id = id;
+    e->next = *head;
+    *head = ntex;
+    return e;
+}
+/* what points at texs[i] */
+static unsigned *tex_link(unsigned i) {
+    unsigned *l = tex_head(texs[i].id);
+    while (*l != i + 1)
+        l = &texs[*l - 1].next;
+    return l;
+}
+/* takes e out of the table; the last one moves to its place */
+static void tex_remove(struct tex *e) {
+    const unsigned i = (unsigned)(e - texs), last = ntex - 1;
+    *tex_link(i) = e->next;
+    if (i != last) {
+        *tex_link(last) = i + 1;
+        *e = texs[last];
+    }
+    ntex--;
+}
+
 static struct tex *tex_find(uint64_t id) {
-    for (unsigned i = 0; i < ntex; i++)
-        if (texs[i].id == id) return &texs[i];
+    for (unsigned i = *tex_head(id); i; i = texs[i - 1].next)
+        if (texs[i - 1].id == id) return &texs[i - 1];
 #if TARGET_ALTRA
     if (id & MG_LEVELS) { /* a level not used before */
         char why[200];
         struct tex *of = tex_find(id & ~(uint64_t)MG_LEVELS);
-        struct rwa_texture *v = of && ntex < 1024 ? rwa_texture_view_level(of->t, id & MG_LEVELS, why, sizeof why) : NULL;
+        struct rwa_texture *v = of && ntex < MAX_TEXS ? rwa_texture_view_level(of->t, id & MG_LEVELS, why, sizeof why) : NULL;
         if (!v) return NULL;
-        struct tex *e = &texs[ntex++];
+        struct tex *e = tex_add(id);
+        const unsigned next = e->next;
         *e = *of;
         e->id = id;
+        e->next = next;
         e->t = v;
         e->w = of->w >> (id & MG_LEVELS) ? of->w >> (id & MG_LEVELS) : 1;
         e->h = of->h >> (id & MG_LEVELS) ? of->h >> (id & MG_LEVELS) : 1;
@@ -496,6 +534,18 @@ static unsigned fmt_bpp(unsigned fmt) {
     }
 }
 
+/* what the GPU keeps a texture of the client's format as */
+static unsigned store_fmt(unsigned fmt) { return malum_xr(fmt) ? 115 : fmt; }
+
+/* The client's bytes for an extended-range texture as half floats, malloc'd; NULL when they are too few. */
+static uint8_t *xr_upload(const uint8_t *bytes, size_t len, unsigned fmt, unsigned w, unsigned h, unsigned pitch) {
+    const size_t row = (size_t)w * malum_xr_bpp(fmt);
+    if (!w || !h || pitch < row || (size_t)pitch * (h - 1) + row > len) return NULL;
+    uint16_t *px = malloc((size_t)w * h * 8);
+    if (px) malum_xr_to_half(px, (size_t)w * 8, bytes, pitch, fmt, w, h);
+    return (uint8_t *)px;
+}
+
 static void finish(void) {
     char why[300] = "";
     if ((dirty_since_finish || inflight) && rwa_finish(dev, why, sizeof why)) printf("finish: %s\n", why);
@@ -506,16 +556,18 @@ static void tex_drop(struct tex *e) {
     if (dirty_since_finish) finish(); /* a published frame is submitted: the driver keeps its memory until its fence */
     rwa_texture_destroy(e->t);
 #if TARGET_ALTRA
-    uint64_t id = e->id;
+    const uint64_t id = e->id;
+    const unsigned mips = id & MG_LEVELS ? 1 : e->mips;
 #endif
-    *e = texs[--ntex];
+    tex_remove(e);
 #if TARGET_ALTRA
-    for (unsigned i = 0; !(id & MG_LEVELS) && i < ntex;) /* and its levels */
-        if ((texs[i].id & ~(uint64_t)MG_LEVELS) == id) {
-            rwa_texture_destroy(texs[i].t);
-            texs[i] = texs[--ntex];
-        } else
-            i++;
+    for (unsigned lv = 1; lv < mips; lv++) /* and its levels */
+        for (unsigned i = *tex_head(id | lv); i; i = texs[i - 1].next)
+            if (texs[i - 1].id == (id | lv)) {
+                rwa_texture_destroy(texs[i - 1].t);
+                tex_remove(&texs[i - 1]);
+                break;
+            }
 #endif
 }
 
@@ -523,12 +575,12 @@ static void tex_drop(struct tex *e) {
 static unsigned want_mips = 1; /* for the next tex_make() */
 #endif
 static struct tex *tex_make(uint64_t id, unsigned w, unsigned h, unsigned fmt, int rt, char *why, size_t ws) {
-    if (ntex >= 1024) {
+    if (ntex >= MAX_TEXS) {
         snprintf(why, ws, "texture table full");
         return NULL;
     }
     struct rwa_texture_shape sh = {
-        .pixel_format = fmt,
+        .pixel_format = store_fmt(fmt),
         .type = 2,
         .width = w,
         .height = h,
@@ -543,8 +595,7 @@ static struct tex *tex_make(uint64_t id, unsigned w, unsigned h, unsigned fmt, i
 #endif
     struct rwa_texture *t = rwa_texture_create(dev, &sh, why, ws);
     if (!t) return NULL;
-    struct tex *e = &texs[ntex++];
-    e->id = id;
+    struct tex *e = tex_add(id);
     e->t = t;
     e->w = w;
     e->h = h;
@@ -552,7 +603,7 @@ static struct tex *tex_make(uint64_t id, unsigned w, unsigned h, unsigned fmt, i
 #if TARGET_ALTRA
     e->mips = want_mips;
 #endif
-    e->bpp = fmt_bpp(fmt);
+    e->bpp = fmt_bpp(store_fmt(fmt));
     e->rt = rt;
     e->last_use = frame_no;
     return e;
@@ -815,14 +866,23 @@ static void on_pass(const struct mg_pass *m, const uint8_t *init) {
     if (fresh || m->load != 1) dirty_full(e);
     struct rwa_texture *const col[1] = {e->t};
     float c4[1][4] = {{m->clear[0], m->clear[1], m->clear[2], m->clear[3]}};
+    uint8_t *half = NULL;
     if (m->load == 2 || (fresh && !(m->load == 1 && m->init_len))) {
         if (m->load != 2) memset(c4, 0, sizeof c4);
+        if (malum_xr_opaque(m->fmt)) c4[0][3] = 1;
         if (rwa_clear_pass(col, 1, 1, c4, NULL, NULL, NULL, why, sizeof why)) printf("pass clear: %s\n", why);
         dirty_since_finish = 1;
     } else if (init && m->init_len >= (size_t)m->pitch * m->h) {
-        unsigned o3[3] = {0, 0, 0}, s3[3] = {m->w, m->h, 1};
-        if (rwa_texture_write(e->t, 0, 0, o3, s3, init, m->pitch, why, sizeof why))
+        unsigned o3[3] = {0, 0, 0}, s3[3] = {m->w, m->h, 1}, pitch = m->pitch;
+        if (malum_xr(m->fmt)) {
+            init = half = xr_upload(init, m->init_len, m->fmt, m->w, m->h, pitch);
+            pitch = m->w * 8;
+        }
+        if (!init)
+            printf("pass init: %u bytes for %ux%u fmt %u\n", m->init_len, m->w, m->h, m->fmt);
+        else if (rwa_texture_write(e->t, 0, 0, o3, s3, init, pitch, why, sizeof why))
             printf("pass init: %s\n", why);
+        free(half);
     }
 }
 
@@ -840,6 +900,14 @@ static void on_tex(const struct mg_tex *m, const uint8_t *bytes) {
             src = baked;
             fmt = 70;
             pitch = m->w * 4;
+        }
+    }
+    if (malum_xr(fmt)) {
+        src = baked = xr_upload(bytes, m->len, fmt, m->w, m->h, pitch);
+        pitch = m->w * 8;
+        if (!src) {
+            note("texture create", "too few bytes for its extended-range format");
+            return;
         }
     }
     struct tex *e = tex_find(m->id);
@@ -969,7 +1037,14 @@ static void build_pipeline(struct rcache *rc) {
     const struct pipe_ent *pe = rc->pipeline;
     const char *label = pe->label;
     struct rwa_render_shape shape = pe->shape;
-    shape.color_format[0] = rc->fmt;
+    shape.color_format[0] = store_fmt(rc->fmt);
+    if (malum_xr_opaque(rc->fmt)) { /* the stored alpha stays 1, which is what reading a format without one gives */
+        if (!shape.color_blend_count) {
+            shape.color_blend_count = 1;
+            shape.color_blend[0] = (struct rwa_color_blend){.write_mask = 15};
+        }
+        shape.color_blend[0].write_mask &= ~1u; /* MTLColorWriteMaskAlpha */
+    }
     double t0 = now_ms();
     rc->r = rwa_render_create(dev, pe->v->bc, pe->v->bcsize, pe->v->base, pe->fs->bc, pe->fs->bcsize,
                               pe->fs->base, &shape, &rc->info, rc->why, sizeof rc->why);
@@ -1495,7 +1570,7 @@ static void dump_textures(void) {
                 if (lv) snprintf(path, sizeof path, "%s/%llx-lv%u.bin", dir, (unsigned long long)t->id, lv);
                 else snprintf(path, sizeof path, "%s/%llx.bin", dir, (unsigned long long)t->id);
                 FILE *f = fopen(path, "wb");
-                uint32_t hdr[4] = {w, h, t->bpp, t->fmt};
+                uint32_t hdr[4] = {w, h, t->bpp, store_fmt(t->fmt)};
                 if (f) {
                     fwrite(hdr, sizeof hdr, 1, f);
                     fwrite(px, size, 1, f);
@@ -1705,7 +1780,18 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep, int *sh
     tm_pscan = t3 - t2;
     /* straight into the shared frame: a 16 MB half-float screen is a copy saved per frame */
     unsigned f3[3] = {x, y, 0}, fs3[3] = {w, h, 1};
-    if (to_cpu && rwa_texture_read(e->t, 0, 0, f3, fs3, fb_map + (size_t)y * MG_FB_STRIDE + (size_t)x * e->bpp,
+    if (to_cpu && malum_xr(e->fmt)) { /* the client expects its own format's texels */
+        const unsigned cb = malum_xr_bpp(e->fmt);
+        uint16_t *px = malloc((size_t)w * h * 8);
+        if (!px || rwa_texture_read(e->t, 0, 0, f3, fs3, px, w * 8, why, sizeof why)) {
+            printf("present read: %s\n", px ? why : "no memory");
+            free(px);
+            rep->status = 6;
+            return;
+        }
+        malum_xr_from_half(fb_map + (size_t)y * MG_FB_STRIDE + (size_t)x * cb, MG_FB_STRIDE, px, (size_t)w * 8, e->fmt, w, h);
+        free(px);
+    } else if (to_cpu && rwa_texture_read(e->t, 0, 0, f3, fs3, fb_map + (size_t)y * MG_FB_STRIDE + (size_t)x * e->bpp,
                                    MG_FB_STRIDE, why, sizeof why)) {
         printf("present read: %s\n", why);
         rep->status = 6;
@@ -1798,7 +1884,7 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep, int *sh
 static void reset_state(void) {
     finish();
     while (ntex) {
-        rwa_texture_destroy(texs[--ntex].t);
+        tex_drop(&texs[ntex - 1]);
     }
     pool_reset();
     textures_released = 0;
