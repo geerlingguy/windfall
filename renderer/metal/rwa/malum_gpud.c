@@ -1108,8 +1108,8 @@ static void *pipeline_worker(void *unused) {
     return NULL;
 }
 
-static int start_pipeline_worker(void) {
-    for (unsigned i = 0; i < npipes; i++) {
+static int start_pipeline_worker(int ahead) {
+    for (unsigned i = 0; ahead && i < npipes; i++) {
         const struct pipe_ent *pe = find_pipeline(pipes[i].label);
         unsigned fmt = pipes[i].shape.color_format[0] ? pipes[i].shape.color_format[0] : 80;
         pipeline_slot(pe, fmt)->warm = 1; /* at most npipes entries, fewer than the cache capacity */
@@ -1180,6 +1180,84 @@ static struct rwa_texture *dummy_tex(unsigned type, unsigned element) {
         printf("dummy texture write: %s\n", why);
     return cache[ti][ei] = t;
 }
+
+#if TARGET_ALTRA
+/* ---- the draw states seen, so that their shaders can be compiled ahead ------------------------------------------- */
+/* llvmpipe compiles a shader again for each new state it is drawn with, up to 6 s for the largest, at the draw. What it
+ * looks at, without any contents: `malum_gpud --warm` draws each of these once into a fresh shader cache, before a
+ * renderer that changed the shaders draws the screen. */
+struct draw_state {
+    char label[160];
+    uint32_t rt_fmt, prim;
+    uint32_t sampler[16]; /* MG_SAMPLER() */
+    struct {
+        uint16_t fmt; /* 0: nothing the daemon has */
+        uint8_t mips, pot; /* bit 0: the width is a power of two, bit 1: the height is */
+    } tex[32];
+};
+#define MAX_STATES 8192
+static struct draw_state *states;
+static unsigned nstates;
+static uint64_t state_key[MAX_STATES];
+static int state_log = -1;
+
+static uint64_t state_hash(const struct draw_state *s) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const uint8_t *b = (const uint8_t *)s;
+    for (size_t i = 0; i < sizeof *s; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h | 1;
+}
+
+/* 1 if it is new */
+static int state_add(const struct draw_state *s) {
+    const uint64_t h = state_hash(s);
+    unsigned i = h % MAX_STATES;
+    while (state_key[i] && state_key[i] != h) i = (i + 1) % MAX_STATES;
+    if (state_key[i] || nstates >= MAX_STATES / 2) return 0;
+    if (!states && !(states = malloc(MAX_STATES / 2 * sizeof *states))) return 0;
+    state_key[i] = h;
+    states[nstates++] = *s;
+    return 1;
+}
+
+static void state_note(const struct mg_draw *m, const struct tex *rt) {
+    struct draw_state s;
+    if (state_log < 0) return;
+    memset(&s, 0, sizeof s);
+    snprintf(s.label, sizeof s.label, "%s", m->label);
+    s.rt_fmt = rt->fmt;
+    s.prim = m->prim;
+    memcpy(s.sampler, m->fs_state, sizeof s.sampler);
+    for (unsigned i = 0; i < 32; i++) {
+        const struct tex *t = m->ft_kind[i] ? tex_find(m->ft_id[i]) : NULL;
+        if (!t) continue;
+        s.tex[i].fmt = (uint16_t)t->fmt;
+        s.tex[i].mips = (uint8_t)t->mips;
+        s.tex[i].pot = (uint8_t)(!(t->w & (t->w - 1)) | !(t->h & (t->h - 1)) << 1);
+    }
+    if (state_add(&s) && write(state_log, &s, sizeof s) != (ssize_t)sizeof s) perror("draw states");
+}
+
+/* draws.bin beside the pipelines' log */
+static void state_open(const char *pipelines) {
+    char path[1024];
+    struct draw_state s;
+    const char *slash = strrchr(pipelines, '/');
+    snprintf(path, sizeof path, "%.*sdraws.bin", slash ? (int)(slash + 1 - pipelines) : 0, pipelines);
+    state_log = open(path, O_RDWR | O_CREAT | O_APPEND, 0644);
+    if (state_log < 0) {
+        perror(path);
+        return;
+    }
+    while (read(state_log, &s, sizeof s) == (ssize_t)sizeof s) {
+        s.label[sizeof s.label - 1] = 0;
+        state_add(&s);
+    }
+    /* a write cut short would shift every later entry */
+    if (ftruncate(state_log, (off_t)(lseek(state_log, 0, SEEK_END) / (off_t)sizeof s * (off_t)sizeof s))) perror(path);
+    printf("draw states from earlier runs: %u\n", nstates);
+}
+#endif
 
 static void draw_ready(const struct mg_draw *m, const uint8_t *data, struct tex *rt, struct rcache *rc) {
     char why[1024] = "";
@@ -1430,6 +1508,9 @@ static void on_draw(const struct mg_draw *m, const uint8_t *data) {
         return;
     }
     pipe_enter();
+#if TARGET_ALTRA
+    state_note(m, rt);
+#endif
     draw_ready(m, data, rt, rc);
     pipe_leave();
 #if TARGET_ALTRA
@@ -1449,6 +1530,63 @@ static void on_draw(const struct mg_draw *m, const uint8_t *data) {
 }
 
 #if TARGET_ALTRA
+/* Draws one state's triangle with zeros for every buffer: enough for the driver to compile what it needs */
+static int warm_state(const struct draw_state *s) {
+    struct {
+        struct mg_draw m;
+        uint8_t data[];
+    } *d = NULL;
+    const uint32_t each = 65536; /* more than a shader's buffers declare, but QuartzCore's largest table */
+    char why[400] = "";
+    const struct pipe_ent *pe = find_pipeline(s->label);
+    const char *no = "no such pipeline";
+    struct rcache *rc = pe ? render_for(pe, s->rt_fmt, &no) : NULL;
+    if (!rc) {
+        note(s->label, no);
+        return -1;
+    }
+    if (!(d = calloc(1, sizeof d->m + 32 * (size_t)each))) return -1;
+    snprintf(d->m.label, sizeof d->m.label, "%s", s->label);
+    d->m.prim = s->prim;
+    d->m.count = 3;
+    d->m.inst = 1;
+    for (unsigned i = 0; i < 16; i++) d->m.vb_len[i] = d->m.fb_len[i] = each;
+    memcpy(d->m.fs_state, s->sampler, sizeof s->sampler);
+    pipe_enter();
+    int bad = 0;
+    for (unsigned i = 0; i < 32 && !bad; i++) {
+        if (!s->tex[i].fmt) continue;
+        const unsigned mips = s->tex[i].mips ? s->tex[i].mips : 1, least = 1u << (mips - 1);
+        want_mips = mips;
+        bad = !tex_make((i + 2) << 4, s->tex[i].pot & 1 ? least : 3 * least, s->tex[i].pot & 2 ? least : 3 * least,
+                        s->tex[i].fmt, 0, why, sizeof why);
+        want_mips = 1;
+        d->m.ft_kind[i] = 2;
+        d->m.ft_id[i] = (i + 2) << 4;
+    }
+    d->m.rt_id = 1 << 4;
+    struct tex *rt = bad ? NULL : tex_make(1 << 4, 64, 64, s->rt_fmt, 1, why, sizeof why);
+    const unsigned refused = n_refused;
+    if (rt) draw_ready(&d->m, d->data, rt, rc);
+    else note(s->label, why);
+    finish();
+    pool_reset();
+    while (ntex) tex_drop(&texs[ntex - 1]);
+    pipe_leave();
+    free(d);
+    return rt && n_refused == refused ? 0 : -1;
+}
+
+/* malum_gpud --warm PART OF, then the usual arguments: every OF-th draw state, from PART */
+static int warm_states(unsigned part, unsigned of) {
+    unsigned ok = 0, bad = 0;
+    const double t0 = now_ms();
+    for (unsigned i = part; i < nstates; i += of) warm_state(&states[i]) ? bad++ : ok++;
+    printf("warmed %u draw states (%u refused) in %.1f s\n", ok, bad, (now_ms() - t0) / 1e3);
+    rwa_device_close(dev); /* the shader cache writes on a thread, and this waits for it */
+    return 0;
+}
+
 static void on_compute(const struct mg_compute *m, const uint8_t *data) {
     char why[600] = "";
     n_draws++;
@@ -2417,6 +2555,13 @@ int malum_appd(int argc, char **argv);
 #endif
 int main(int argc, char **argv) {
 #if TARGET_ALTRA
+    unsigned warm_part = 0, warm_of = 0;
+    if (argc > 4 && !strcmp(argv[1], "--warm")) {
+        warm_part = (unsigned)atoi(argv[2]);
+        warm_of = (unsigned)atoi(argv[3]);
+        argc -= 3;
+        argv += 3;
+    }
     if (argc > 1 && argv[1][0] == '-') return malum_appd(argc, argv);
     mg_paths();
 #endif
@@ -2436,10 +2581,18 @@ int main(int argc, char **argv) {
 
     unlink(MG_SOCK);
 #if TARGET_ALTRA
-    unlink(mg_ready);
+    if (!warm_of) unlink(mg_ready); /* the renderer that draws the screen meanwhile keeps its files */
 #endif
-    int keeper = open_listener();
+    int keeper = -1;
+#if TARGET_ALTRA
+    if (!warm_of)
+#endif
+        keeper = open_listener();
+#if TARGET_ALTRA
+    if (keeper < 0 && !warm_of) return 1;
+#else
     if (keeper < 0) return 1;
+#endif
 
     char why[512] = "";
     dev = rwa_device_open(why, sizeof why);
@@ -2458,6 +2611,12 @@ int main(int argc, char **argv) {
     if (load_manifest(argv[1], argv[2])) return 1;
 
 #if TARGET_ALTRA
+    state_open(argv[2]);
+    if (warm_of) {
+        rwa_set_pipe_lock(pipe_enter, pipe_leave);
+        if (start_pipeline_worker(0)) return 1;
+        return warm_states(warm_part, warm_of);
+    }
     map_sizes();
     if (map_fb()) return 1;
 #else
@@ -2479,7 +2638,7 @@ int main(int argc, char **argv) {
 #if TARGET_ALTRA
     rwa_draw_wait(getenv("MALUM_GPU_SYNC") != NULL); /* finish() waits, once for all draws */
 #endif
-    if (start_pipeline_worker()) return 1;
+    if (start_pipeline_worker(1)) return 1;
 #if TARGET_ALTRA
     int ready = open(mg_ready, O_WRONLY | O_CREAT, 0644);
     if (ready >= 0) close(ready);

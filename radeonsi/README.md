@@ -11,6 +11,8 @@ WindowServer → Metal plug-in (renderer/metal/MalumAltraMetal.m) → shared rin
 
 ## Testing the renderer
 
+The daemon also logs each new draw state it sees (pipeline, formats, samplers; no contents) in `draws.bin` beside its `pipelines.bin`. On the CPU (llvmpipe) a shader is compiled again for each state, up to 6 s for the largest. `malum_gpud --warm PART OF` and the usual arguments compiles every OF-th logged state into the shader cache and exits, so an installer can do that before a new build draws the screen.
+
 `MALUM_GPU_RECORD=FILE` in the daemon's environment makes it record everything the plug-in sends (up to 8 GB). `rec_replay FILE /private/tmp/rr 45` replays that into a second daemon started with `MALUM_GPU_FIFO=/private/tmp/rr`, so it runs beside WindowServer's own.
 
 Recordings show the screen's contents, and the shader libraries are Apple's: never commit either.
