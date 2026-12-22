@@ -193,41 +193,15 @@ recorded once on Linux with the same card model: `harness/astra-polaris record` 
 `build/polaris/DEVICE-REV.rec`, for example `67ef-cf.rec` for an RX 460. The same file works on both hosts.
 Don't commit recordings, firmware or VBIOS dumps.
 
-## Roadmap: one desktop path
+## Architecture
 
-The goal is one desktop path on Mesa's radeonsi for both hosts. Malum's desktop has always used it; Pectin's runs on it
-since December 2026 (RX 460), next to its older path, WindowServer's common draws as compute kernels (`compositor/`).
-Metal compute (`PectinPolaris.bundle`) is already shared. The steps:
+The desktop is drawn by [radeonsi](radeonsi/), Mesa's OpenGL driver for AMD cards, on both the Pi 5 and the Altra.
+WindowServer's drawing goes to a renderer process ([renderer/](renderer/)) that runs radeonsi on Windfall's kernel driver,
+and finished frames go from the card's memory straight to its outputs. On the Pi, the card also copies what changed to the
+Pi's own display, at most 30 times a second.
 
-1. radeonsi's connector (`radeonsi/ac_pectin_drm.c`) works on either host: ABI caps, HOSTALLOC, cache
-   maintenance when not coherent, its heap in GPU-only VRAM.
-2. Card facts (chip, CUs, tiling, VRAM) read from the card and VBIOS instead of a Linux recording.
-3. Proven on the Altra (RX 460, then RX 580: done), then brought to the Pi (RX 460: done; RX 580 still to test).
-4. Measured against the Pi's compositor (drag bench moves/s, p95/p99, gaps over 50 ms).
-5. The card becomes a real macOS display on the Pi (its own IOMobileFramebuffer with the monitor's EDID
-   modes), so the Pi's HDMI and the mirror are no longer involved. Until then the card mirrors the Pi's
-   display (see [amdgpu/README.md](amdgpu/README.md#mirroring-the-pis-desktop)).
-
-On the Pi, PectinMetal hands WindowServer to the renderer when `/Library/GPUBundles/windfall-desktop.on` is there;
-`renderer/desktop/windfall-desktop` ([install](#raspberry-pi-5-pectin-or-malum)) starts the renderer at boot and flips that
-switch, also over SSH. WindowServer goes back to PectinMetal's own drawing when the renderer doesn't start in 45 seconds, or after three
-starts in a row that each lasted under five minutes. Frames go from the card's memory straight to its outputs; the
-card copies what changed into the hidden one of the Pi's two buffers and shows it once whole, at most 30 times a second.
-
-**Backing out stays possible at every step:**
-
-- The current paths stay in the tree and keep building in CI until the new one has beaten them on hardware.
-  `compositor/` is removed only in its own PR after that, so reverting that one PR brings it back.
-- The new path is opt-in per host while it is tested: a run-time switch that works over SSH (the
-  screen may be blank), off by default, so a machine goes back with a reboot, no rebuild. If the new path can't start, the
-  host falls back to its current one and logs why.
-- A host that fails a step keeps its current path; the other host can still move on.
-- Before each install, the kernel image, bundles and tools are saved together; on the Pi they are restored
-  together, because the kernel trusts specific bundle builds.
-- Each step is its own PR with the hardware result in it; master is tagged before the switch flips on a
-  host (`pre-radeonsi-pectin`, `pre-radeonsi-malum`), and hosts pin Windfall by commit, so a host goes back
-  by moving its submodule to the tag.
-- Kernel ABI changes only add selectors and caps (ABI version goes up); old user space keeps working.
+Metal compute, for apps such as llama.cpp, is a separate Metal device (`PectinPolaris.bundle`, [metal/](metal/)). It
+compiles Metal kernels with ACO, the shader compiler from the same Mesa release.
 
 ## Layout
 
