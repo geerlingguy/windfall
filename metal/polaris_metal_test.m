@@ -211,12 +211,12 @@ static NSString *const kComputeSource = @
 static NSString *const kLinkedKernel = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "extern [[visible]] float outer(float x);\n"
+    "[[visible]] float outer(float x);\n"
     "kernel void apply(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = outer(b[i]); }\n";
 static NSString *const kLinkedOuter = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "extern [[visible]] float inner(float x);\n"
+    "[[visible]] float inner(float x);\n"
     "[[visible]] float outer(float x) { return inner(x) + 4.0f; }\n";
 static NSString *const kLinkedInner = @
     "#include <metal_stdlib>\n"
