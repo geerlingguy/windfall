@@ -72,6 +72,7 @@ def refuses(what, image, says, programs=(), module=MODULE):
 
 refuses("a host without the hook", fi.build(slot=False)[0], "no add-on slot")
 refuses("a kernel without a symbol", fi.build(drop="_ml_io_map")[0], "no _ml_io_map")
+refuses("two global symbols of one name", fi.build(clash="_ml_io_map")[0], "two _ml_io_map")
 refuses("a changed method table", fi.build(break_slot=("__ZTV12IOUserClient", 272))[0], "at slot 272")
 refuses("not a kernel", b"x" * 100000, "no macOS kernel")
 refuses("an unsigned program", host, "not a 64-bit Mach-O", [Path(__file__)])

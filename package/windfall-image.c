@@ -179,30 +179,61 @@ static uint64_t kc_address(const struct image *im, uint64_t file) {
     return 0;
 }
 
-/* Kernel addresses of the n names; 0 where the kernel has none. */
+/* Looks the names up in the symbol table of the Mach-O at `header`. A file set has one for the kernel and one for each
+ * driver, whose offsets all count from the file set's start. strength: 2 for a global symbol, 1 for a local one. */
+static uint32_t member_symbols(const struct image *im, uint64_t header, const char *const *names, uint64_t *out,
+                               uint8_t *strength, uint32_t n) {
+    const uint32_t ncmds = le32(at(im->kc, im->kcBytes, header, 32, "a driver in the kernel") + 16);
+    uint64_t off = header + 32;
+    uint32_t tables = 0;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        const uint8_t *c = at(im->kc, im->kcBytes, off, 8, "the kernel's load commands");
+        const uint32_t size = le32(c + 4);
+        if (size < 8) die("the kernel's load commands are damaged");
+        at(im->kc, im->kcBytes, off, size, "the kernel's load commands");
+        off += size;
+        if (le32(c) != 2 || size < 24) continue; /* LC_SYMTAB */
+        const uint32_t count = le32(c + 12), strBytes = le32(c + 20);
+        if (!count) continue;
+        const uint8_t *sym = at(im->kc, im->kcBytes, le32(c + 8), (uint64_t)count * 16, "the kernel's symbol table");
+        const char *str = (const char *)at(im->kc, im->kcBytes, le32(c + 16), strBytes, "the kernel's symbol names");
+        if (!strBytes || str[strBytes - 1]) die("the kernel's symbol names are damaged");
+        ++tables;
+        for (uint32_t s = 0; s < count; ++s) {
+            const uint8_t *e = sym + 16ull * s;
+            /* N_STAB none, N_SECT or N_ABS */
+            if (le32(e) >= strBytes || (e[4] & 0xe0) || ((e[4] & 0x0e) != 0x0e && (e[4] & 0x0e) != 0x02)) continue;
+            const char *name = str + le32(e);
+            const uint8_t strong = (e[4] & 1) && !(e[4] & 0x10) ? 2 : 1; /* N_EXT without N_PEXT */
+            for (uint32_t k = 0; k < n; ++k) {
+                if (strong < strength[k] || strength[k] == 3 || name[0] != names[k][0] || strcmp(name, names[k])) continue;
+                if (strong == strength[k] && out[k] != le64(e + 8))
+                    die("this kernel has two %s, at 0x%llx and 0x%llx", names[k], (unsigned long long)out[k],
+                        (unsigned long long)le64(e + 8));
+                out[k] = le64(e + 8);
+                strength[k] = strong;
+            }
+        }
+    }
+    return tables;
+}
+
+/* Kernel addresses of the n names; 0 where the kernel has none. Names with an address already keep it. */
 static void kc_symbols(const struct image *im, const char *const *names, uint64_t *out, uint32_t n) {
+    uint8_t *strength = calloc(n, 1);
+    if (!strength) die("out of memory");
+    for (uint32_t k = 0; k < n; ++k) strength[k] = out[k] ? 3 : 0;
+    uint32_t tables = member_symbols(im, 0, names, out, strength, n);
     const uint32_t ncmds = le32(im->kc + 16);
     uint64_t off = 32;
     for (uint32_t i = 0; i < ncmds; ++i) {
-        const uint8_t *c = at(im->kc, im->kcBytes, off, 8, "the kernel's load commands");
-        if (le32(c) == 2) { /* LC_SYMTAB */
-            const uint32_t count = le32(c + 12), strBytes = le32(c + 20);
-            const uint8_t *sym = at(im->kc, im->kcBytes, le32(c + 8), (uint64_t)count * 16, "the kernel's symbol table");
-            const char *str = (const char *)at(im->kc, im->kcBytes, le32(c + 16), strBytes, "the kernel's symbol names");
-            if (!strBytes || str[strBytes - 1]) die("the kernel's symbol names are damaged");
-            for (uint32_t s = 0; s < count; ++s) {
-                const uint8_t *e = sym + 16ull * s;
-                /* N_STAB none, N_SECT or N_ABS */
-                if (le32(e) >= strBytes || (e[4] & 0xe0) || ((e[4] & 0x0e) != 0x0e && (e[4] & 0x0e) != 0x02)) continue;
-                const char *name = str + le32(e);
-                for (uint32_t k = 0; k < n; ++k)
-                    if (!out[k] && name[0] == names[k][0] && !strcmp(name, names[k])) out[k] = le64(e + 8);
-            }
-            return;
-        }
+        const uint8_t *c = im->kc + off; /* member_symbols has checked these */
+        if (le32(c) == 0x80000035 && le32(c + 4) >= 32) /* LC_FILESET_ENTRY */
+            tables += member_symbols(im, le64(c + 16), names, out, strength, n);
         off += le32(c + 4);
     }
-    die("this kernel has no symbol table");
+    free(strength);
+    if (!tables) die("this kernel has no symbol table");
 }
 
 static int trust_cmp(const void *a, const void *b) { return memcmp(a, b, 20); }

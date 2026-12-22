@@ -39,7 +39,7 @@ def spare(i):
     return PREFIX + struct.pack(">I", i) + bytes([2, 0, 0, 0])
 
 
-def build(break_slot=None, drop=None, slot=True, chained=True):
+def build(break_slot=None, drop=None, slot=True, chained=True, clash=None):
     syms = symbols()
     n = slots()
     kc = bytearray(KC_BYTES)
@@ -74,20 +74,34 @@ def build(break_slot=None, drop=None, slot=True, chained=True):
             struct.pack_into("<Q", kc, syms[cls] - BASE + 16 + 8 * i, word)
     if slot:
         struct.pack_into("<16sII", kc, SLOT, b"PI5 ADDON SLOT 1", 0x10000, 0)
-    # symbol table
-    entries, strings = b"", b"\0"
-    for name, va in syms.items():
-        if name == drop:
-            continue
-        entries += struct.pack("<IBBHQ", len(strings), 0x0F, 1, 0, va)
-        strings += name.encode() + b"\0"
-    kc[SYMTAB:SYMTAB + len(entries)] = entries
-    stroff = SYMTAB + len(entries)
-    kc[stroff:stroff + len(strings)] = strings
+    # As in a real kernel cache, the file set has no symbol table of its own: the kernel and each driver have one,
+    # with offsets from the start of the file set. The IOGPU and IOAccelerator classes are in a driver.
+    def member(header, at, chosen, local=()):
+        entries, strings = b"", b"\0"
+        for kind, name, va in [(0x0F, n, v) for n, v in chosen.items()] + [(0x0E, n, v) for n, v in local]:
+            if name == drop:
+                continue
+            entries += struct.pack("<IBBHQ", len(strings), kind, 1, 0, va)
+            strings += name.encode() + b"\0"
+        kc[at:at + len(entries)] = entries
+        stroff = at + len(entries)
+        kc[stroff:stroff + len(strings)] = strings
+        assert stroff + len(strings) <= at + 0x7000
+        cmd = struct.pack("<IIIIII", 2, 24, at, len(entries) // 16, stroff, len(strings))
+        struct.pack_into("<IIIIIIII", kc, header, 0xFEEDFACF, 0x0100000C, 0, 11, 1, len(cmd), 0, 0)
+        kc[header + 32:header + 32 + len(cmd)] = cmd
+    driver = {k: v for k, v in syms.items() if "IOGPU" in k or "IOAccel" in k}
+    member(0x1000, SYMTAB, {k: v for k, v in syms.items() if k not in driver})
+    # a driver's private symbol of the same name must not win over the kernel's
+    member(0x1800, SYMTAB + 0x7000, driver, [("_IOLog", other)] + ([(clash, other)] if clash else []))
+    if clash:  # a second global one
+        table = struct.unpack_from("<I", kc, 0x1800 + 40)[0]
+        kc[table + 16 * (struct.unpack_from("<I", kc, 0x1800 + 44)[0] - 1) + 4] = 0x0F
     seg = struct.pack("<II16sQQQQiiII", 0x19, 72, b"__TEXT_EXEC", BASE, KC_BYTES, 0, KC_BYTES, 5, 5, 0, 0)
-    symtab = struct.pack("<IIIIII", 2, 24, SYMTAB, len(syms) - (drop in syms), stroff, len(strings))
-    kc[:32] = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 12, 2, len(seg) + len(symtab), 0, 0)
-    kc[32:32 + len(seg) + len(symtab)] = seg + symtab
+    sets = b"".join(struct.pack("<IIQQII8s", 0x80000035, 40, BASE + h, h, 32, 0, name)
+                    for h, name in ((0x1000, b"kernel"), (0x1800, b"iogpu")))
+    kc[:32] = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 12, 3, len(seg) + len(sets), 0, 0)
+    kc[32:32 + len(seg) + len(sets)] = seg + sets
     # trust cache
     hashes = [hashlib.sha256(b"%d" % i).digest()[:20] + bytes([2, 0, 0, 0]) for i in range(500)]
     hashes += [spare(i) for i in range(SPARES)] if slot else []
