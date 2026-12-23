@@ -76,8 +76,7 @@ All card displays show one picture at CRTC 0's size. `--mode edid` picks the lar
 DVI monitor lists at 50 Hz or more, and that none of them has to shrink; each runs it at its own rate nearest to 60 Hz.
 A monitor without a readable EDID counts as 1080p only. The limit is 340 MHz on HDMI (2560x1440 and 3440x1440 at 60 Hz
 fit, 4K at 60 Hz does not) and 165 MHz on DVI. `modeset` then tells the kernel the size of CRTC 0, and Pectin runs the
-desktop at it while HDMI0 is empty, also after `--mode 720p`. A monitor in HDMI0 keeps its own size. Sizes other than
-1080p have not run on a Pi yet.
+desktop at it while HDMI0 is empty, also after `--mode 720p`. A monitor in HDMI0 keeps its own size.
 
 Known gaps: macOS cannot pick another of the card monitor's modes, and there are no separate desktops per monitor.
 The real fix is to make the card a native
