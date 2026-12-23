@@ -34,10 +34,14 @@ uint32_t gfx10_memsize(const Bus &bus);
 bool gfx10_wait_boot(const Bus &bus);
 // Prints the IP discovery table and the PSP, SMU, RLC and CP state. Reads registers and VRAM only.
 int gfx10_status(const Bus &bus);
-// UEFI's mode again, or 1920x1080 if it set none (own: always), with a test pattern 16 MiB into VRAM
-int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own);
+// The requested one of the monitor's modes (hz 0: its fastest rate). Without a request (width 0) UEFI's mode again, or
+// 1920x1080 if it set none (own: always). With a test pattern 16 MiB into VRAM.
+struct ModeRequest {
+    uint32_t width = 0, height = 0, hz = 0;
+};
+int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want = {});
 int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
-int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios); // is a monitor connected, and its EDID
+int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios); // is a monitor connected, its EDID and modes
 // Switches the HDMI link and its pixel clock off, or on again for 1920x1080 at 60 Hz, through the display controller's
 // firmware, which it starts if need be. The pipe behind the link stays as it is.
 int gfx10_display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on);
