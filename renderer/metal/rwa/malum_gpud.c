@@ -1675,6 +1675,16 @@ static void on_copy(const struct mg_copy *m) {
     dirty_full(d);
     dirty_since_finish = 1;
 }
+
+static void on_mips(uint64_t id) {
+    char why[300] = "";
+    struct tex *t = tex_find(id);
+    if (traced(id)) printf("trace #%llu mipmaps of %llx%s\n", (unsigned long long)frame_no, (unsigned long long)id, t ? "" : " (not here)");
+    if (!t) return;
+    if (rwa_texture_generate_mipmaps(t->t, why, sizeof why)) note("mipmaps", why);
+    t->last_use = frame_no;
+    dirty_since_finish = 1;
+}
 #endif
 
 static uint8_t *fb_map;
@@ -2383,6 +2393,13 @@ static int dispatch(const struct mg_hdr *h, uint8_t *buf, struct mg_reply *rep) 
     case MG_COPY:
         if (h->len == sizeof(struct mg_copy)) on_copy((const struct mg_copy *)buf);
         break;
+    case MG_MIPS: {
+        uint64_t id;
+        if (h->len != sizeof id) return -1;
+        memcpy(&id, buf, sizeof id);
+        on_mips(id);
+        break;
+    }
     case MG_COMPUTE:
         if (h->len >= sizeof(struct mg_compute)) {
             const struct mg_compute *c = (const struct mg_compute *)buf;

@@ -57,6 +57,7 @@ enum {
     MG_PIPE = 8, /* also a kernel: "stage k NAME BASE" and its constants, nothing else */
     MG_COMPUTE = 9,
     MG_COPY = 10, /* pixels between two textures that are here */
+    MG_MIPS = 11, /* uint64_t texture ID: its smaller levels from its largest; older renderers ignore it */
 #endif
 };
 

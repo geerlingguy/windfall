@@ -2548,6 +2548,7 @@ RAVYN_RESOLVE_FALLBACK
 #if TARGET_ALTRA
 static int malum_gpu_copy(RavynV3DMTLTexture *src, NSUInteger sl, MTLOrigin so, MTLSize sz, RavynV3DMTLTexture *dst,
                           NSUInteger dl, MTLOrigin d);
+static void malum_gpu_mips(RavynV3DMTLTexture *t);
 #endif
 
 @implementation RavynV3DMTLBlitCommandEncoder
@@ -2563,6 +2564,11 @@ RAVYN_RESOLVE_FALLBACK
         memcpy((uint8_t *)dst->_contents + dstOff, (const uint8_t *)src->_contents + srcOff, n);
     }
 }
+#if TARGET_ALTRA
+- (void)generateMipmapsForTexture:(RavynV3DMTLTexture *)t {
+    if (gRavynIsWS && ravyn_is_cls(t, "RavynV3DMTLTexture") && t->_mips > 1) malum_gpu_mips(t);
+}
+#endif
 - (void)copyFromTexture:(RavynV3DMTLTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
               toTexture:(RavynV3DMTLTexture *)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
@@ -4276,6 +4282,24 @@ static int malum_gpu_copy(RavynV3DMTLTexture *src, NSUInteger sl, MTLOrigin so, 
     [sv release];
     [dv release];
     return ok;
+}
+
+/* the smaller levels from the largest: Core Animation takes the average color behind Contacts' boxes from the last one */
+static void malum_gpu_mips(RavynV3DMTLTexture *t) {
+    int ok = 0;
+    malum_gpu_lock();
+    if (malum_gpu_ready() && malum_gpu_own(t)) {
+        uint64_t id = malum_gpu_id(t);
+        ok = malum_gpu_msg(MG_MIPS, &id, sizeof id, NULL, 0) == 0;
+    }
+    malum_gpu_unlock();
+    static uint32_t count;
+    if (__sync_add_and_fetch(&count, 1) <= 20) {
+        char b[120];
+        snprintf(b, sizeof b, "gpu mipmaps of %lux%lu/%lu, %u levels: %s", (unsigned long)t->_width, (unsigned long)t->_height,
+                 (unsigned long)t->_pixelFormat, t->_mips, ok ? "sent" : "LOST");
+        ravyn_public_log(b);
+    }
 }
 #endif
 
