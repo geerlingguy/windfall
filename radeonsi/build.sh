@@ -230,7 +230,8 @@ R="$PROJECT/renderer/metal"
 RINC=("${INC[@]}" -I"$R/rwa" -I"$R" -I"$PROJECT/compiler" -I"$MESA/src/compiler/air" -I"$MESA/src/compiler"
       -I"$MESA/src/gallium/winsys/sw" -I"$MESA/src/gallium/winsys"
       -I"$MESA/src/compiler/nir" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir" -I"$BUILD/src/gallium/auxiliary")
-# AIR stitching (app Metal) needs LLVM's bitcode reader: Homebrew's, linked statically, on a Mac that has it
+# AIR stitching (app Metal) needs LLVM's bitcode reader: Homebrew's, linked statically, on a Mac that has it, or with zig
+# one built for macOS: its archives in MAC_LLVM_LIB, its headers in the folders MAC_LLVM_INCLUDE names
 LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
 STITCH="$PROJECT/renderer/stitch_stubs.c" LLVM_LINK=()
 if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ] && [ "${2:-}" != --no-llvm ]; then
@@ -246,6 +247,11 @@ if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ] && [ "${2:-}" != --no-llvm ]; then
         if [ -f "$ZSTD_A" ]; then LLVM_LINK=("${LLVM_LINK[@]/#-lzstd/$ZSTD_A}")
         else echo "no static zstd for LLVM: AIR stitching left out (set ZSTD_A)"; STITCH="$PROJECT/renderer/stitch_stubs.c" LLVM_LINK=(); fi
     fi
+fi
+if [ "$mode" = zig ] && [ -n "${MAC_LLVM_LIB:-}" ]; then
+    STITCH="$PROJECT/compiler/air_stitch.c"
+    for d in ${MAC_LLVM_INCLUDE:?the folders with its headers}; do RINC+=(-I"$d"); done
+    LLVM_LINK=("$MAC_LLVM_LIB"/libLLVM*.a)
 fi
 for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$STITCH" \
          "$PROJECT/renderer/sw_stubs.c"; do

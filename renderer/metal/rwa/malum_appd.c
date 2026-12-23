@@ -1,8 +1,13 @@
 /*
  * SPDX-License-Identifier: MIT
  * Metal for apps: `malum_gpud --apps` waits for apps and starts `malum_gpud --serve SURFACE` for each, as nobody.
- * One process per app, so a shader that crashes or hangs the renderer takes only its own app along.
- * The protocol is in malum_app_proto.h.
+ * One process per app, so a shader that crashes the renderer takes only its own app along, and on the CPU also one that
+ * hangs. MALUM_APP_CARD names a build for the graphics card, which goes back to this one if it can't use the card
+ * (malum_app_start.h). The protocol is in malum_app_proto.h.
+ *
+ * The CPU's renderer uses the app's memory in place. The card can't reach it, so there (`copies`) buffers and linear
+ * textures have a copy on the card: what the app changed goes there before a command buffer first uses it, and what the
+ * card wrote comes back at the command buffer's end, or earlier for a command that reads it on the CPU.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -100,8 +105,12 @@ struct obj {
     uint32_t slice;          /* a view's first slice */
     uint8_t *texels;         /* linear: where the app sees them */
     uint32_t stride;
-    unsigned seen;           /* linear: the command buffer it was last read in for */
-    int dirty;
+    unsigned seen;           /* linear or a copied buffer: the command buffer it was last read in for */
+    int dirty;               /* linear: drawn into; a copied buffer: written by the card */
+    uint64_t from;           /* a copied buffer: from this offset on it was read in */
+    uint32_t memory;         /* linear: the buffer the texels are in */
+    uint8_t *last;           /* linear, copied: the texels both sides had when they were last the same */
+    int known;               /* ... if they ever were */
     struct rwa_sampler *smp;
     struct rwa_depth_stencil *ds;
     struct rwa_compute *cs;
@@ -111,6 +120,7 @@ struct obj {
     struct rwa_render_shape rs;
     struct rwa_texture_decl *decl[2];
     unsigned decls[2];
+    uint32_t uses[2], writes[2]; /* a pipeline's buffer indices, by stage */
     char name[128];
     uint8_t *code;           /* kept: the library reads constants and linked code from it later */
 };
@@ -126,6 +136,8 @@ static char why[900];
 static char named[200]; /* what the failing command was about */
 
 static int replaying;
+static int on_card; /* the card draws, not llvmpipe */
+static int copies;  /* the renderer can't use the app's memory in place */
 
 static struct obj *get(uint32_t id, int kind) {
     struct obj *o = id && id < n_objs ? objs[id] : NULL;
@@ -158,10 +170,12 @@ static int settle(void) {
     pending = 0;
     return rwa_finish(dev, why, sizeof why);
 }
+/* before the CPU touches what the renderer may still use; with copies it touches only the app's side */
+static int settle_in_place(void) { return copies ? 0 : settle(); }
 static void drop(uint32_t id) {
     struct obj *o = id < n_objs ? objs[id] : NULL;
     if (!o) return;
-    settle();
+    settle_in_place();
     if (o->buf) rwa_buffer_destroy(o->buf);
     if (o->tex) rwa_texture_destroy(o->tex);
     if (o->smp) rwa_sampler_destroy(o->smp);
@@ -172,16 +186,59 @@ static void drop(uint32_t id) {
     free(o->decl[0]);
     free(o->decl[1]);
     free(o->code);
+    free(o->last);
     free(o);
     objs[id] = NULL;
 }
 
+/* ---- buffers whose bytes live in the app's memory, with a copy on the card ---- */
+static int buf_in(struct obj *o, uint64_t offset) {
+    if (!copies) return 0;
+    uint64_t to = o->seen == cb_no ? o->from : o->size;
+    if (offset >= to) return 0;
+    if (rwa_buffer_in(o->buf, offset, to, why, sizeof why)) return -1;
+    o->from = offset;
+    o->seen = cb_no;
+    pending = 1;
+    return 0;
+}
+/* before the CPU reads or writes it in the middle of a command buffer */
+static int buf_out(struct obj *o) {
+    if (!copies || !o->dirty) return 0;
+    o->dirty = 0;
+    if (settle()) return -1;
+    return rwa_buffer_out(o->buf, why, sizeof why);
+}
+/* after the CPU wrote it */
+static void buf_changed(struct obj *o) { o->seen = 0; }
+
 /* ---- textures whose texels live in the app's memory ---- */
 static const unsigned zero3[3];
+/* with copies: only the rows that changed since both sides were last the same */
+static int tex_in_copied(struct obj *r) {
+    struct obj *b = get(r->memory, K_BUFFER);
+    size_t row = r->stride;
+    if (b && buf_out(b)) return -1;
+    if (!r->last && !(r->last = malloc(row * r->shape.height))) return bad("out of memory");
+    for (unsigned y = 0; y < r->shape.height;) {
+        unsigned n = 0;
+        while (y + n < r->shape.height && (!r->known || memcmp(r->last + (y + n) * row, r->texels + (y + n) * row, row))) n++;
+        if (n) {
+            unsigned at[3] = {0, y, 0}, size[3] = {r->shape.width, n, 1};
+            memcpy(r->last + y * row, r->texels + y * row, n * row);
+            pending = 1;
+            if (rwa_texture_write(r->tex, 0, 0, at, size, r->last + y * row, r->stride, why, sizeof why)) return r->known = 0, -1;
+        }
+        y += n + 1;
+    }
+    r->known = 1;
+    return 0;
+}
 static int tex_in(struct obj *t) {
     struct obj *r = get(t->root, K_TEXTURE);
     if (!r || !r->texels || r->seen == cb_no) return 0;
     r->seen = cb_no;
+    if (copies) return tex_in_copied(r);
     if (settle()) return -1;
     unsigned size[3] = {r->shape.width, r->shape.height, 1};
     return rwa_texture_write(r->tex, 0, 0, zero3, size, r->texels, r->stride, why, sizeof why);
@@ -194,10 +251,15 @@ static int tex_out_all(void) {
     int rc = settle();
     for (uint32_t i = 1; i < n_objs; i++) {
         struct obj *r = objs[i];
+        if (r && r->kind == K_BUFFER && r->dirty && buf_out(r)) rc = -1;
         if (!r || r->kind != K_TEXTURE || !r->dirty) continue;
         r->dirty = 0;
         unsigned size[3] = {r->shape.width, r->shape.height, 1};
-        if (rwa_texture_read(r->tex, 0, 0, zero3, size, r->texels, r->stride, why, sizeof why)) rc = -1;
+        if (rwa_texture_read(r->tex, 0, 0, zero3, size, r->texels, r->stride, why, sizeof why)) rc = -1, r->known = 0;
+        else if (copies && (r->last || (r->last = malloc((size_t)r->stride * r->shape.height)))) {
+            memcpy(r->last, r->texels, (size_t)r->stride * r->shape.height);
+            r->known = 1;
+        }
     }
     return rc;
 }
@@ -237,6 +299,10 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
         struct obj *o = get(s->buf[i].id, K_BUFFER);
         if (!o) continue;
         if (s->buf[i].offset > o->size) return bad("a buffer offset past its end");
+        if (copies && !dry && ((streams | p->uses[stage]) >> i & 1)) {
+            if (buf_in(o, s->buf[i].offset)) return -1;
+            if (p->writes[stage] >> i & 1) o->dirty = 1;
+        }
         if (streams >> i & 1) {
             b->vs[i].buffer = o->buf;
             b->vs[i].offset = s->buf[i].offset;
@@ -348,6 +414,7 @@ static int compute_pipe(const struct ma_compute_pipe *m, const uint8_t *end) {
     snprintf(named, sizeof named, "kernel %s", o->name);
     o->cs = rwa_compute_create(dev, o->code, c.vs_len, entry(c.vs), &o->ci, why, sizeof why);
     if (!o->cs || declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
+    o->uses[0] = rwa_compute_buffers(o->cs, 0), o->writes[0] = rwa_compute_buffers(o->cs, 1);
     printf("kernel %s: %.0f ms, %u buffers, %u textures\n", o->name, now_ms() - t, o->ci.buffers, o->decls[0]);
     struct ma_pipe_info r = {o->ci.max_threads_per_group, o->ci.thread_execution_width, o->ci.static_shared_bytes,
                              o->ci.argbuf_mask};
@@ -385,6 +452,8 @@ static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
     o->rp = rwa_render_create(dev, o->code, c.vs_len, entry(c.vs), fs, c.fs_len, fs ? entry(c.fs) : NULL, s, &o->ri, why, sizeof why);
     if (!o->rp || declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
     if (fs && declare(o, 1, fs, c.fs_len, entry(c.fs))) return -1;
+    for (int st = 0; st < 2; st++)
+        o->uses[st] = rwa_render_buffers(o->rp, st, 0), o->writes[st] = rwa_render_buffers(o->rp, st, 1);
     printf("pipeline %s: %.0f ms\n", o->name, now_ms() - t);
     struct ma_pipe_info r = {0};
     return answer(&r, sizeof r);
@@ -396,9 +465,10 @@ static int dispatch(const struct ma_dispatch *m) {
     if (!p || !p->cs) return bad("a dispatch without its kernel");
     snprintf(named, sizeof named, "dispatch of %s", p->name);
     unsigned groups[3] = {m->groups[0], m->groups[1], m->groups[2]};
-    if (settle()) return -1;
+    if (settle_in_place()) return -1;
     if (m->indirect) {
         struct obj *o = get(m->indirect, K_BUFFER);
+        if (o && buf_out(o)) return -1;
         if (!o || o->size < 12 || m->indirect_offset > o->size - 12) return bad("indirect arguments past their buffer");
         memcpy(groups, o->p + m->indirect_offset, 12);
     }
@@ -426,6 +496,8 @@ static int begin_pass(const struct ma_pass *m) {
         if (lost(pass.color[i].tex)) return bad(NO_TEXTURE);
         if (!t) continue;
         layer[i] = pass.color[i].slice += t->slice;
+        if (copies && t->texels && t->seen != cb_no && pass.color[i].clear && pass.colors == 1 && !pass.depth && !pass.stencil)
+            t->seen = cb_no, t->known = 0; /* all of it is cleared: what the app has there isn't needed */
         if (tex_in(t)) return -1;
         tex_dirty(t);
         color[i] = t->tex;
@@ -470,6 +542,7 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     struct obj *ib = get(m->index, K_BUFFER), *ind = get(m->indirect, K_BUFFER);
     if (m->index_type != ~0u) {
         if (!ib || !ib->buf) return bad("an indexed draw without its indices");
+        if (!dry && (buf_out(ib) || (m->index_offset <= ib->size && buf_in(ib, m->index_offset)))) return -1; /* the CPU reads them too */
         dp->index_buffer = ib->buf;
         dp->index_type = m->index_type;
         dp->index_buffer_offset = m->index_offset;
@@ -479,7 +552,7 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
         size_t n = ib ? 20 : 16;
         if (dry) return 1;
         if (!ind || ind->size < n || m->indirect_offset > ind->size - n) return bad("indirect arguments past their buffer");
-        if (settle()) return -1;
+        if (settle_in_place() || buf_out(ind)) return -1;
         memcpy(a, ind->p + m->indirect_offset, n);
         dp->vertex_count = a[0];
         dp->instance_count = a[1];
@@ -694,7 +767,8 @@ static int warm_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("MALUM_APP_WARM");
-        on = !e || atoi(e) != 0;
+        on = !on_card && (!e || atoi(e) != 0); /* the card's shaders don't depend on so much state */
+        if (!on) return 0;
         /* a helper rasterizes its 1x1 draws itself: no threads of its own */
         char *was = getenv("LP_NUM_THREADS") ? strdup(getenv("LP_NUM_THREADS")) : NULL;
         setenv("LP_NUM_THREADS", "0", 1);
@@ -817,12 +891,15 @@ static void warm_end(void) {
 }
 static int copy(const struct ma_copy *m) {
     snprintf(named, sizeof named, "copy %u", m->h.type - MA_COPY_BB);
-    if (settle()) return -1;
+    if (settle_in_place()) return -1;
     struct obj *sb = get(m->src, K_BUFFER), *db = get(m->dst, K_BUFFER);
     struct obj *st = get(m->src, K_TEXTURE), *dt = get(m->dst, K_TEXTURE);
     if (lost(m->src) || lost(m->dst)) return bad(NO_TEXTURE);
     if ((st && tex_in(st)) || (dt && tex_in(dt))) return -1;
     if (dt) tex_dirty(dt);
+    if ((sb && buf_out(sb)) || (db && buf_out(db))) return -1;
+    if (db) buf_changed(db);
+    if (copies) pending = 1;
     switch (m->h.type) {
     case MA_COPY_BB:
         if (!sb || !db || m->bytes > sb->size || m->src_offset > sb->size - m->bytes || m->bytes > db->size ||
@@ -854,7 +931,7 @@ static int copy(const struct ma_copy *m) {
 static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
     struct obj *t = get(m->tex, K_TEXTURE);
     if (!t) return bad("no such texture");
-    if (settle() || tex_in(t)) return -1;
+    if ((m->h.type == MA_TEX_READ ? settle() : settle_in_place()) || tex_in(t)) return -1;
     if (m->h.type == MA_TEX_READ) {
         static uint8_t *tmp;
         size_t n = (size_t)m->stride * m->size[1] * m->size[2];
@@ -866,6 +943,7 @@ static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
     }
     if ((size_t)(end - (const uint8_t *)(m + 1)) < (size_t)m->stride * (m->size[1] - 1)) return bad("cut-off texels");
     tex_dirty(t);
+    if (copies) pending = 1;
     return rwa_texture_write(t->tex, m->level, m->slice + t->slice, m->origin, m->size, m + 1, m->stride, why, sizeof why);
 }
 static int make_texture(const struct ma_texture *m) {
@@ -882,6 +960,7 @@ static int make_texture(const struct ma_texture *m) {
         if (!b || m->offset > b->size || (uint64_t)m->stride * m->height > b->size - m->offset)
             return bad("texels past their buffer's end");
         o->texels = b->p + m->offset;
+        o->memory = m->mem;
         o->stride = m->stride;
     }
     return 0;
@@ -951,7 +1030,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         if (!(o = put(m->id, K_BUFFER))) return bad("a buffer ID in use");
         o->p = a->mem.p + m->offset;
         o->size = m->size;
-        o->buf = rwa_buffer_from_memory(dev, o->p, o->size, why, sizeof why);
+        o->buf = copies ? rwa_buffer_copied(dev, o->p, o->size, why, sizeof why)
+                        : rwa_buffer_from_memory(dev, o->p, o->size, why, sizeof why);
         return o->buf ? 0 : -1;
     }
     case MA_TEXTURE: return make_texture(v);
@@ -1002,14 +1082,23 @@ static void died(int sig) {
     signal(sig, SIG_DFL);
     raise(sig);
 }
+static int open_device(void) {
+    dev = rwa_device_open(why, sizeof why);
+    if (!dev) return -1;
+    on_card = strstr(rwa_device_name(dev), "llvmpipe") == NULL;
+    copies = on_card || getenv("MALUM_APP_COPIES") != NULL; /* the setting: to test the copies on llvmpipe */
+    rwa_draw_wait(0);
+    return 0;
+}
 #include "malum_app_record.h"
+#include "malum_app_start.h"
 static int arena_open(const struct ma_arena *m, struct shm *mem) {
     if (!replaying) return shm_open_id(m->surface, 0, mem);
     struct rep_arena *a = rep_arena(m->id);
     if (a) *mem = a->m;
     return a ? 0 : -1;
 }
-static int serve(uint32_t id, const char *record) {
+static int serve(char **argv, uint32_t id, const char *record) {
     signal(SIGSEGV, died);
     signal(SIGBUS, died);
     struct shm m;
@@ -1018,13 +1107,15 @@ static int serve(uint32_t id, const char *record) {
     data = m.p + MA_DATA;
     uint32_t done = ctl->rep;
     pid_t app = (pid_t)ctl->pid;
-    dev = rwa_device_open(why, sizeof why);
-    if (!dev) return printf("device_open: %s\n", why), 1;
-    rwa_draw_wait(0);
+    if (open_device()) {
+        printf("app %d: device_open: %s\n", (int)app, why);
+        use_software(argv); /* the app hasn't been told of a renderer yet */
+        return 1;
+    }
     ctl->server = (uint32_t)getpid();
     ctl->claimed = 2;
     wake_word(&ctl->claimed);
-    printf("app %d: ready\n", (int)app);
+    printf("app %d: ready on %s\n", (int)app, rwa_device_name(dev));
     if (record) rec_start(atoi(record));
     uint8_t *in = malloc(MA_DATA_SIZE); /* the app can't change a command while it is checked, nor can a reply overwrite it */
     if (!in) return 1;
@@ -1086,7 +1177,6 @@ static int serve(uint32_t id, const char *record) {
 }
 
 #ifdef __APPLE__
-#include "malum_app_start.h"
 static int listen_for_apps(const char *self) {
     int fd, token, ready;
     signal(SIGCHLD, SIG_IGN);
@@ -1121,7 +1211,7 @@ static int listen_for_apps(const char *self) {
 int malum_appd(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--serve"))
-        return serve((uint32_t)strtoul(argv[2], NULL, 0), argc == 4 ? argv[3] : NULL);
+        return serve(argv, (uint32_t)strtoul(argv[2], NULL, 0), argc == 4 ? argv[3] : NULL);
     if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--replay")) return replay(argv[2], argv[3], argc == 5 ? atol(argv[4]) : 0);
 #ifdef __APPLE__
     if (argc == 2 && !strcmp(argv[1], "--apps")) return listen_for_apps(argv[0]);

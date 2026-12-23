@@ -1,0 +1,274 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * The renderer of one app with a copy of the app's memory on its own side (as on the graphics card), against the same
+ * renderer using that memory in place. Both run on llvmpipe on Linux, get the same random command buffers, and must
+ * leave the same bytes in the app's memory after each. Built and run by test_app_copies.sh.
+ *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air and plain.air
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <linux/futex.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "malum_app_proto.h"
+
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS = 31 };
+#define ARENA_BYTES (4u << 20)
+#define W 64u
+#define H 48u
+#define STRIDE 512u /* wider than a row: the padding is the app's */
+/* offsets and sizes in the arena: a big buffer, one of odd size, small ones, and the window's texels */
+static const uint64_t at[BUFS] = {0, 3u << 20, (3u << 20) + 65536, (3u << 20) + 131072, (3u << 20) + 262144};
+static const uint64_t size[BUFS] = {(2u << 20) + 4096, 10007, 65536, 65536, STRIDE * H + 256};
+enum { BIG, ODD, SMALL, POINTS, WINDOW };
+
+struct side {
+    struct ma_ctl *ctl;
+    uint8_t *data, *mem;
+    pid_t pid;
+    int id;
+};
+static uint8_t req[1 << 20];
+static uint32_t len;
+static void *add(uint32_t type, size_t n) {
+    struct ma_cmd *c = memset(req + len, 0, n);
+    *c = (struct ma_cmd){type, (uint32_t)n};
+    len += (uint32_t)((n + 7) & ~7ul);
+    return c;
+}
+static uint8_t *shared(int id, size_t n) {
+    char path[64];
+    snprintf(path, sizeof path, "/dev/shm/malum-app-%d", id);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, (off_t)n)) exit((perror(path), 1));
+    uint8_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void unshare(int id) {
+    char path[64];
+    snprintf(path, sizeof path, "/dev/shm/malum-app-%d", id);
+    unlink(path);
+}
+static void start(struct side *s, const char *gpud, int id, int copies) {
+    s->id = id;
+    s->ctl = (void *)shared(id, MA_DATA + (size_t)MA_DATA_SIZE);
+    s->mem = shared(id + 1, ARENA_BYTES);
+    s->data = (uint8_t *)s->ctl + MA_DATA;
+    s->ctl->pid = (uint32_t)getpid();
+    s->ctl->version = MA_VERSION;
+    s->ctl->magic = MA_MAGIC;
+    if (!(s->pid = fork())) {
+        char name[16];
+        snprintf(name, sizeof name, "%d", id);
+        setenv("RWA_SOFTWARE", "1", 1);
+        setenv("MALUM_APP_WARM", "0", 1);
+        if (copies) setenv("MALUM_APP_COPIES", "1", 1);
+        execl(gpud, gpud, "--serve", name, NULL);
+        _exit(1);
+    }
+}
+static int post(struct side *s) {
+    memcpy(s->data, req, len);
+    s->ctl->len = len;
+    uint32_t was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE), want = s->ctl->req + 1;
+    __atomic_store_n(&s->ctl->req, want, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &s->ctl->req, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    while ((was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE)) != want) {
+        struct timespec t = {0, 100000000};
+        syscall(SYS_futex, &s->ctl->rep, FUTEX_WAIT, was, &t, NULL, 0);
+        int st;
+        if (waitpid(s->pid, &st, WNOHANG) == s->pid) return printf("the renderer died (status %x)\n", st), 2;
+    }
+    return s->ctl->status ? printf("refused: %s\n", s->ctl->err), 1 : 0;
+}
+static uint32_t rnd(uint32_t n) { return (uint32_t)(((uint64_t)rand() * n) / ((uint64_t)RAND_MAX + 1)); }
+
+static void code(struct ma_code *c, const char *vs, uint32_t vl, const char *fs, uint32_t fl) {
+    c->vs_len = vl, c->fs_len = fl;
+    snprintf(c->vs, sizeof c->vs, "%s", vs);
+    if (fs) snprintf(c->fs, sizeof c->fs, "%s", fs);
+}
+static void setup(uint32_t surface, uint8_t (*air)[65536], const uint32_t *n) {
+    len = 0;
+    struct ma_arena *a = add(MA_ARENA, sizeof *a);
+    a->id = ARENA, a->surface = surface, a->size = ARENA_BYTES;
+    for (uint32_t i = 0; i < BUFS; i++) {
+        struct ma_buffer *b = add(MA_BUFFER, sizeof *b);
+        b->id = BUF0 + i, b->arena = ARENA, b->offset = at[i], b->size = size[i];
+    }
+    for (uint32_t i = 0; i < 2; i++) {
+        struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+        *t = (struct ma_texture){t->h, i ? CARD : LINEAR, 80, 2, W, H, 1, 1, 1, 1, 5, i ? 0 : BUF0 + WINDOW, i ? 0 : STRIDE, i ? 0 : 128};
+    }
+    struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n[0]);
+    k->id = KERNEL;
+    code(&k->code, "add", n[0], NULL, 0);
+    memcpy(k + 1, air[0], n[0]);
+    struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[1] + n[2]);
+    r->id = DRAWS, r->colors = 1, r->samples = 1;
+    r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+    code(&r->code, "corner", n[1], "plain", n[2]);
+    memcpy(r + 1, air[1], n[1]);
+    memcpy((uint8_t *)(r + 1) + n[1], air[2], n[2]);
+}
+
+/* ---- random work: offsets are multiples of 4, or 16 where a shader reads vectors ---- */
+static void dispatch(void) {
+    struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+    unsigned b = rnd(4) ? rnd(3) : POINTS + rnd(2), threads = 1 + rnd(b == BIG ? 200000 : 2000);
+    d->pipe = KERNEL;
+    uint64_t room = size[b] / 4 - threads;
+    d->s.buf[0] = (struct ma_bind){BUF0 + b, 0, rnd(2) ? 0 : 4ull * rnd((uint32_t)room)};
+    d->s.buf[1] = (struct ma_bind){BUF0 + (b == SMALL ? POINTS : SMALL), 0, 16ull * rnd(4000)}; /* another buffer: the kernel must not write its own constants */
+    d->s.buf[7] = (struct ma_bind){BUF0 + BIG, 0, 0}; /* bound, but not the kernel's */
+    d->size[0] = 1, d->size[1] = d->size[2] = 1;
+    d->groups[0] = threads, d->groups[1] = d->groups[2] = 1;
+    if (!rnd(4)) { /* the count comes from a buffer, which a kernel may have written: kept small by a copy just before */
+        d->groups[0] = 0;
+        d->indirect = BUF0 + ODD;
+        d->indirect_offset = 4000;
+        struct ma_dispatch keep = *d;
+        len -= (uint32_t)((sizeof *d + 7) & ~7ul);
+        for (unsigned i = 0; i < 3; i++) {
+            struct ma_copy *f = add(MA_FILL, sizeof *f);
+            f->dst = BUF0 + ODD, f->dst_offset = 4000 + 4 * i, f->bytes = 4, f->value = 0;
+            f = add(MA_FILL, sizeof *f);
+            f->dst = BUF0 + ODD, f->dst_offset = 4000 + 4 * i, f->bytes = 1, f->value = i ? 1 : 1 + rnd(200); /* one thread for each word */
+        }
+        *(struct ma_dispatch *)add(MA_DISPATCH, sizeof keep) = keep;
+    }
+}
+static void copy(void) {
+    struct ma_copy *c;
+    unsigned s = rnd(BUFS), d = rnd(BUFS - 1), t = LINEAR + rnd(2);
+    uint32_t w = 1 + rnd(W), h = 1 + rnd(H), x = rnd(W - w + 1), y = rnd(H - h + 1);
+    switch (rnd(5)) {
+    case 0:
+        c = add(MA_COPY_BB, sizeof *c);
+        c->src = BUF0 + s, c->dst = BUF0 + d, c->bytes = 1 + rnd(9000);
+        c->src_offset = rnd((uint32_t)(size[s] - c->bytes)), c->dst_offset = rnd((uint32_t)(size[d] - c->bytes));
+        break;
+    case 1:
+        c = add(MA_FILL, sizeof *c);
+        c->dst = BUF0 + d, c->bytes = 1 + rnd(9000), c->value = rnd(256);
+        c->dst_offset = rnd((uint32_t)(size[d] - c->bytes));
+        break;
+    case 2:
+    case 3:
+        c = add(rnd(2) ? MA_COPY_BT : MA_COPY_TB, sizeof *c);
+        c->src = c->h.type == MA_COPY_BT ? BUF0 + BIG : t, c->dst = c->h.type == MA_COPY_BT ? t : BUF0 + BIG;
+        *(c->h.type == MA_COPY_BT ? &c->src_offset : &c->dst_offset) = 4ull * rnd(100000);
+        c->row = W * 4, c->image = c->row * h;
+        c->size[0] = w, c->size[1] = h, c->size[2] = 1;
+        (c->h.type == MA_COPY_BT ? c->dst_origin : c->src_origin)[0] = x;
+        (c->h.type == MA_COPY_BT ? c->dst_origin : c->src_origin)[1] = y;
+        break;
+    default:
+        c = add(MA_COPY_TT, sizeof *c);
+        c->src = t, c->dst = LINEAR + CARD - t;
+        c->size[0] = w, c->size[1] = h, c->size[2] = 1;
+        c->dst_origin[0] = x, c->dst_origin[1] = y;
+    }
+}
+static void pass(void) {
+    struct ma_pass *p = add(MA_PASS, sizeof *p);
+    p->colors = 1;
+    p->color[0].tex = LINEAR + rnd(2);
+    p->color[0].clear = rnd(2);
+    for (int i = 0; i < 4; i++) p->color[0].color[i] = (float)rnd(5) / 4;
+    for (uint32_t n = rnd(4); n; n--) {
+        struct ma_draw *d = add(MA_DRAW, sizeof *d);
+        d->pipe = DRAWS, d->prim = 3, d->instances = 1, d->index_type = ~0u;
+        d->count = 3;
+        d->v.buf[0] = (struct ma_bind){BUF0 + POINTS, 0, 32768 + 48ull * rnd(600)};
+        d->f.buf[0] = (struct ma_bind){BUF0 + POINTS, 0, 32768 + 16ull * rnd(1800)};
+        if (rnd(2)) {
+            d->index = BUF0 + POINTS, d->index_type = 0, d->index_offset = 61440 + 6ull * rnd(600);
+            d->v.buf[0].offset = 32768;
+        }
+    }
+}
+/* the app writes its memory between command buffers: points and colors that make sense, indices, and noise elsewhere */
+static void app_writes(uint8_t *m, int first) {
+    float *points = (void *)(m + at[POINTS] + 32768);
+    uint16_t *indices = (void *)(m + at[POINTS] + 61440);
+    for (uint32_t i = 0, n = first ? 7168 : rnd(40); i < n; i++) {
+        uint32_t k = first ? i : rnd(7168);
+        points[k] = k % 4 == 3 ? 1.0f : (float)rnd(257) / 128 - 1; /* w is 1 */
+        if (k % 4 == 2) points[k] = 0.5f;
+    }
+    for (uint32_t i = 0, n = first ? 2048 : rnd(20); i < n; i++) indices[first ? i : rnd(2048)] = (uint16_t)rnd(1700);
+    for (uint32_t i = 0, n = first ? 300 : rnd(6); i < n; i++) {
+        unsigned b = rnd(BUFS);
+        uint32_t most = b == POINTS ? 32768 : (uint32_t)size[b], k = rnd(most);
+        m[at[b] + k] = (uint8_t)rnd(256);
+    }
+    if (!rnd(8)) memset(m + at[BIG] + rnd(1 << 20), (int)rnd(256), rnd(1 << 20));
+}
+
+int main(int argc, char **argv) {
+    if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
+    static const char *const names[] = {"add", "corner", "plain"};
+    static uint8_t air[3][65536];
+    uint32_t n[3];
+    for (int i = 0; i < 3; i++) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
+        FILE *f = fopen(path, "rb");
+        n[i] = f ? (uint32_t)fread(air[i], 1, sizeof air[i], f) : 0;
+        if (!n[i]) return perror(path), 1;
+        fclose(f);
+    }
+    int seed = atoi(argv[3]), rounds = atoi(argv[4]), rc = 0;
+    srand((unsigned)seed);
+    struct side s[2];
+    int id = (getpid() % 100000) * 4;
+    for (int i = 0; i < 2; i++) start(&s[i], argv[1], id + 2 * i, i);
+    app_writes(s[0].mem, 1);
+    memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
+    for (int i = 0; i < 2 && !rc; i++) {
+        setup((uint32_t)(id + 2 * i + 1), air, n);
+        rc = post(&s[i]);
+    }
+    unsigned changed = 0;
+    static uint8_t before[ARENA_BYTES];
+    for (int r = 0; r < rounds && !rc; r++) {
+        memcpy(before, s[0].mem, ARENA_BYTES);
+        len = 0;
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        for (uint32_t k = 1 + rnd(8); k; k--) {
+            uint32_t w = rnd(3);
+            w == 0 ? dispatch() : w == 1 ? copy() : pass();
+        }
+        add(MA_END, sizeof(struct ma_cmd));
+        if ((rc = post(&s[0]) | post(&s[1]))) break;
+        changed += memcmp(before, s[0].mem, ARENA_BYTES) != 0;
+        for (uint32_t k = 0; k < ARENA_BYTES; k++)
+            if (s[0].mem[k] != s[1].mem[k]) {
+                printf("seed %d, command buffer %d: byte %u is %02x in place and %02x with copies\n", seed, r, k, s[0].mem[k], s[1].mem[k]);
+                rc = 1;
+                break;
+            }
+        app_writes(s[0].mem, 0);
+        /* the same writes for the other: from the first one's memory, now that both were the same */
+        if (!rc) memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
+    }
+    for (int i = 0; i < 2; i++) {
+        kill(s[i].pid, 9);
+        waitpid(s[i].pid, NULL, 0);
+        unshare(s[i].id);
+        unshare(s[i].id + 1);
+    }
+    if (!rc && changed < (unsigned)rounds / 2) rc = 1, printf("the work changed nothing: a broken test\n");
+    printf("seed %d: %d command buffers, %u changed memory: %s\n", seed, rounds, changed, rc ? "FAIL" : "PASS");
+    return rc;
+}

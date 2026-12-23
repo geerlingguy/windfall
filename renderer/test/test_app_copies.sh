@@ -1,0 +1,61 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# An app's renderer that keeps copies of the app's memory, as on the graphics card, against one that uses it in place:
+# builds both on llvmpipe for Linux in WORKDIR (Malum's Mesa and patches; a few minutes the first time) and runs
+# test_app_copies with a few seeds. Needs clang, meson, ninja, bison, flex, mako and LLVM 21 (LLVM_CONFIG).
+# Usage: LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh WORKDIR [SEED...]
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+wf="$(cd "$here/../.." && pwd)"
+LLVM_CONFIG="$(command -v "${LLVM_CONFIG:-llvm-config}")"
+mkdir -p "${1:?usage: $0 WORKDIR [SEED...]}"
+cd "$1"
+shift
+mesa=a2ca0acb9f3a830e9fb5d7063d753c3e8b71a8d1 air=14c2b4894156ecd74c9a6cb4854db53e2a293688 # as in altra-gpu/build.sh
+patches=("$wf"/radeonsi/{mesa,air,air-textures}.patch)
+sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
+if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
+    rm -rf mesa build
+    mkdir -p mesa
+    curl -fsSL "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$mesa/mesa-$mesa.tar.gz" | tar xz -C mesa --strip-components 1
+    (cd mesa && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply "${patches[0]}")
+    mkdir -p mesa/src/compiler/air
+    for f in air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c \
+             air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h; do
+        curl -fsSL -o "mesa/src/compiler/air/$f" "https://raw.githubusercontent.com/elkir0/darwintv/$air/tools/gpu/air/$f"
+    done
+    for p in "${patches[@]:1}"; do patch -s -d mesa/src/compiler/air -p1 < "$p"; done
+    echo "$sum" > mesa/.sum
+fi
+printf "[binaries]\nllvm-config = '%s'\nc = 'clang'\ncpp = 'clang++'\n" "$LLVM_CONFIG" > native.ini
+[ -f build/build.ninja ] || meson setup build mesa --native-file native.ini -Dbuildtype=release \
+    -Dgallium-drivers=llvmpipe,softpipe -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+    -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=enabled -Dshared-llvm=enabled -Dvideo-codecs= -Dzstd=disabled \
+    -Dvalgrind=disabled -Dlibunwind=disabled > setup.log
+libs=(src/compiler/air/libair.a src/gallium/drivers/{llvmpipe/libllvmpipe,softpipe/libsoftpipe}.a
+      src/gallium/auxiliary/libgallium.a src/gallium/winsys/sw/null/libws_null.a src/compiler/{nir/libnir,libcompiler}.a
+      src/util/{libmesa_util,libmesa_util_simd,blake3/libblake3,libxmlconfig}.a src/c11/impl/libmesa_util_c11.a)
+ninja -C build "${libs[@]}" > build.log || { grep -m20 -E 'error|FAILED' build.log; exit 1; }
+defs="$(ninja -C build -t commands src/gallium/drivers/llvmpipe/libllvmpipe.a | awk '/lp_screen.c.o/ && !n++' |
+        grep -oE "'-D[^']*'|-D[^ ']+" | grep -v PACKAGE_VERSION | sort -u | tr '\n' ' ')"
+inc="-I$wf/renderer/metal/rwa -I$wf/renderer/metal -I$wf/compiler -Imesa/src/compiler/air -I$("$LLVM_CONFIG" --includedir)"
+for d in include src src/gallium/{include,auxiliary,winsys/sw,winsys,drivers} src/compiler src/compiler/nir; do inc+=" -Imesa/$d"; done
+for d in src src/util src/compiler src/compiler/nir src/gallium/auxiliary; do inc+=" -Ibuild/$d"; done
+echo 'int malum_appd(int, char **); int main(int c, char **v) { return malum_appd(c, v); }' > main.c
+for f in main.c mesa/src/compiler/air/air_metal.c "$wf/renderer/metal/rwa/malum_appd.c" "$wf/compiler/air_stitch.c"; do
+    eval "clang $defs -DTARGET_ALTRA=1 -DGALLIUM_LLVMPIPE -DGALLIUM_SOFTPIPE $inc -O2 -g -std=gnu11 -w -c '$f' -o '$(basename "$f" .c).o'"
+done
+llvm="$("$LLVM_CONFIG" --libdir)"
+# shellcheck disable=SC2046
+clang++ main.o air_metal.o malum_appd.o air_stitch.o -Wl,--start-group "${libs[@]/#/build/}" -Wl,--end-group -L"$llvm" \
+    $("$LLVM_CONFIG" --libs) -Wl,-rpath,"$llvm" -lz -lexpat -ldl -lm -lpthread -o gpud
+# the shaders: a module each, from the parts of app_copies.ll
+for n in add corner plain; do
+    { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_copies.ll" | grep -v '^;;;'; } |
+        "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"
+done
+clang -Wall -Wextra -O1 -I"$wf/renderer/metal" "$here/test_app_copies.c" -o test_app_copies
+[ $# -gt 0 ] || set -- 1 2 3 4 5 6 7 8
+rc=0
+for seed in "$@"; do ./test_app_copies ./gpud . "$seed" 150 > run.log 2>&1 || rc=1; grep '^seed' run.log || cat run.log; done
+exit $rc
