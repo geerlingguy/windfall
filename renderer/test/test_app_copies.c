@@ -215,6 +215,54 @@ static void app_writes(uint8_t *m, int first) {
     if (!rnd(8)) memset(m + at[BIG] + rnd(1 << 20), (int)rnd(256), rnd(1 << 20));
 }
 
+/* Kinds of textures that apps make: BC1 with mip levels, whose rows are of blocks, a stencil without depth, and views of
+ * slices. What is written has to come back, and a texture that can't be made must only refuse what uses it. */
+enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD };
+static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, uint32_t level, uint32_t w, uint32_t rows,
+                  uint32_t bytes, uint8_t seed) {
+    len = 0;
+    const uint32_t n = type == MA_TEX_WRITE ? rows * bytes : 0;
+    struct ma_tex_io *m = add(type, sizeof *m + n);
+    m->tex = id, m->slice = slice, m->level = level, m->stride = bytes;
+    m->size[0] = w, m->size[1] = id == BC1 ? w : rows, m->size[2] = 1;
+    for (uint32_t i = 0; i < n; i++) ((uint8_t *)(m + 1))[i] = (uint8_t)(i * 7 + seed);
+    if (post(s)) return 1;
+    if (type == MA_TEX_READ)
+        for (uint32_t i = 0; i < rows * bytes; i++)
+            if (s->data[i] != (uint8_t)(i * 7 + seed)) return printf("texture %u slice %u level %u: byte %u\n", id, slice, level, i), 1;
+    return 0;
+}
+static int kinds(struct side *s) {
+    static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
+        {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1}};
+    static const uint32_t views[][5] = {{ONE, SLICES, 2, 1, 2}, {SOME, SLICES, 2, 2, 3}, {LINE, LINES, 3, 1, 0}}; /* id, of, slice, slices, type */
+    len = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+        const uint32_t *k = made[i];
+        *t = (struct ma_texture){t->h, k[0], k[1], k[2], k[3], k[4], 1, k[5], k[6], 1, k[7], 0, 0, 0};
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        struct ma_view *v = add(MA_VIEW, sizeof *v);
+        const uint32_t *k = views[i];
+        *v = (struct ma_view){v->h, k[0], k[1], 80, 0, 1, k[2], k[3], k[4]};
+    }
+    if (post(s)) return 1;
+    for (uint32_t l = 0; l < 7; l++) {
+        const uint32_t w = 64 >> l, blocks = (w + 3) / 4;
+        if (texels(s, MA_TEX_WRITE, BC1, 0, l, w, blocks, 8 * blocks, (uint8_t)l) ||
+            texels(s, MA_TEX_READ, BC1, 0, l, w, blocks, 8 * blocks, (uint8_t)l)) return 1;
+    }
+    if (texels(s, MA_TEX_WRITE, SLICES, 2, 0, 16, 16, 64, 1) || texels(s, MA_TEX_READ, ONE, 0, 0, 16, 16, 64, 1) ||
+        texels(s, MA_TEX_WRITE, SOME, 1, 0, 16, 16, 64, 2) || texels(s, MA_TEX_READ, SLICES, 3, 0, 16, 16, 64, 2) ||
+        texels(s, MA_TEX_WRITE, LINES, 3, 0, 16, 1, 64, 3) || texels(s, MA_TEX_READ, LINE, 0, 0, 16, 1, 64, 3)) return 1;
+    len = 0;
+    struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+    *t = (struct ma_texture){t->h, BAD, 9999, 2, 4, 4, 1, 1, 1, 1, 1, 0, 0, 0};
+    printf("two refusals follow, as they should: ");
+    return post(s) != 1 || texels(s, MA_TEX_WRITE, BAD, 0, 0, 4, 4, 16, 0) != 1;
+}
+
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
     static const char *const names[] = {"add", "corner", "plain"};
@@ -237,7 +285,7 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        rc = post(&s[i]);
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]))) printf("textures of some kind don't work\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

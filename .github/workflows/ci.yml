@@ -40,6 +40,8 @@ jobs:
         run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: An app's frame is finished before it is presented
         run: sudo apt-get install -y gobjc && renderer/test/test_app_present.sh
+      - name: An app's texels, compressed formats too
+        run: renderer/test/test_app_texels.sh
       - name: Video pixel conversion
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats

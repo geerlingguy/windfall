@@ -931,17 +931,21 @@ static int copy(const struct ma_copy *m) {
 static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
     struct obj *t = get(m->tex, K_TEXTURE);
     if (!t) return bad("no such texture");
+    if (!t->tex) return bad(NO_TEXTURE);
+    struct ma_block b;
+    if (!ma_compressed(t->shape.pixel_format, &b)) b.h = 1;
+    const size_t rows = ((size_t)m->size[1] + b.h - 1) / b.h;
     if ((m->h.type == MA_TEX_READ ? settle() : settle_in_place()) || tex_in(t)) return -1;
     if (m->h.type == MA_TEX_READ) {
         static uint8_t *tmp;
-        size_t n = (size_t)m->stride * m->size[1] * m->size[2];
+        size_t n = (size_t)m->stride * rows * m->size[2];
         if (!n || n > MA_DATA_SIZE) return bad("a read that does not fit");
         if (!tmp && !(tmp = malloc(MA_DATA_SIZE))) return bad("out of memory");
         return rwa_texture_read(t->tex, m->level, m->slice + t->slice, m->origin, m->size, tmp, m->stride, why, sizeof why)
                    ? -1
                    : answer(tmp, n);
     }
-    if ((size_t)(end - (const uint8_t *)(m + 1)) < (size_t)m->stride * (m->size[1] - 1)) return bad("cut-off texels");
+    if ((size_t)(end - (const uint8_t *)(m + 1)) < (size_t)m->stride * rows) return bad("cut-off texels");
     tex_dirty(t);
     if (copies) pending = 1;
     return rwa_texture_write(t->tex, m->level, m->slice + t->slice, m->origin, m->size, m + 1, m->stride, why, sizeof why);
@@ -975,12 +979,19 @@ static int make_view(const struct ma_view *m) {
     o->slice = of->slice + m->slice;
     o->shape = of->shape;
     o->shape.pixel_format = m->format;
-    if (m->slice) return bad("a view that starts at a later slice");
     o->tex = rwa_texture_view(of->tex, m->format, why, sizeof why);
     if (o->tex && (m->level || (m->levels == 1 && of->shape.mip_levels > 1))) {
         struct rwa_texture *whole = o->tex;
         o->tex = rwa_texture_view_level(whole, m->level, why, sizeof why);
         rwa_texture_destroy(whole);
+    }
+    const uint32_t all = of->shape.type == 5 ? 6 : of->shape.type == 6 ? 6 * of->shape.array_length : of->shape.array_length;
+    if (o->tex && (m->slice || m->type != of->shape.type || (all > 1 && m->slices != all))) {
+        struct rwa_texture *whole = o->tex;
+        o->tex = rwa_texture_view_slices(whole, m->type, m->slice, m->slices, why, sizeof why);
+        rwa_texture_destroy(whole);
+        o->shape.type = m->type;
+        o->shape.array_length = m->type == 6 ? m->slices / 6 : m->type == 1 || m->type == 3 ? m->slices : 1;
     }
     return o->tex ? 0 : -1;
 }

@@ -103,16 +103,17 @@ SPDX-License-Identifier: MIT
     /* The encodings an MTLArgumentEncoder recorded into this buffer, and this buffer's
      * place in the device's list of buffers that hold any -- joined when the first member
      * is encoded, so a buffer that is only ever a buffer costs nothing.
-@@ -259,6 +278,8 @@
+@@ -259,6 +278,9 @@
      * lenient one.
      */
     bool shader_read, shader_write;
 +   unsigned view_level;             /* a view of one level (rwa_texture_view_level); else 0 */
 +   bool one_level;
++   unsigned view_slice, view_slices; /* a view of some slices, for shaders (rwa_texture_view_slices); 0 slices: all */
  };
  
  /* the format a texture is read and drawn in: a view's own, or the resource's */
-@@ -351,6 +372,8 @@
+@@ -351,6 +373,8 @@
      */
     void *cso;
     unsigned cso_block[3];
@@ -121,7 +122,7 @@ SPDX-License-Identifier: MIT
     unsigned cso_tg_len[32];       /* the lengths its threadgroup bases were folded from */
     bool cso_guarded;              /* ... and whether it is the partial-group variant */
  
-@@ -956,6 +979,7 @@
+@@ -956,6 +980,7 @@
   * (a cost or a sweep), every buffer then starting where the first does. */
  struct threadgroup_bases {
     unsigned base[32];
@@ -129,7 +130,7 @@ SPDX-License-Identifier: MIT
  };
  
  static bool
-@@ -968,15 +992,16 @@
+@@ -968,15 +993,16 @@
        return false;
     unsigned k = nir_src_as_uint(intr->src[0]) / 4;
     b->cursor = nir_before_instr(&intr->instr);
@@ -150,7 +151,7 @@ SPDX-License-Identifier: MIT
     for (unsigned k = 1; k < 32; k++)
        tb.base[k] = tb.base[k - 1] + ALIGN_POT(len ? len[k - 1] : 0, 16);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_threadgroup_base,
-@@ -1146,6 +1171,70 @@
+@@ -1146,6 +1172,70 @@
     return true;
  }
  
@@ -221,7 +222,7 @@ SPDX-License-Identifier: MIT
  /* which attachments a fragment stage reads with a framebuffer fetch, one bit each */
  static unsigned
  fbfetch_mask(nir_shader *nir)
-@@ -1189,9 +1278,257 @@
+@@ -1189,9 +1279,257 @@
     }
  }
  
@@ -479,7 +480,7 @@ SPDX-License-Identifier: MIT
     /* whether the fragment is a helper (simd_is_helper_thread, quad_active_threads_mask): as the
      * load_helper_invocation every driver here reads and a demote updates. ir3 has no case for
      * is_helper_invocation itself; its own finalize_nir lowers it so, and this library does not
-@@ -1199,7 +1536,7 @@
+@@ -1199,7 +1537,7 @@
     if (nir->info.stage == MESA_SHADER_FRAGMENT)
        NIR_PASS(_, nir, nir_lower_is_helper_invocation);
     /* (a compile that gave no lengths: compute_state_for folds the real ones first) */
@@ -488,7 +489,7 @@ SPDX-License-Identifier: MIT
     fold_grid_threads(nir, -1);
     fold_buffer_ids(nir, NULL);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_tess_level_instr,
-@@ -1317,8 +1654,38 @@
+@@ -1317,8 +1655,38 @@
         strncmp(screen->get_name(screen), "V3D", 3) != 0)
        NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
                 type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
@@ -527,7 +528,7 @@ SPDX-License-Identifier: MIT
        /* llvmpipe compiles the bound samplers' states into the shader variant, for the
         * samplers info.samplers_used names; one it does not name samples with defaults
         * (repeat), which was every constexpr sampler of the frontend's (glassref, 28 Oct).
-@@ -1624,6 +1991,33 @@
+@@ -1624,6 +1992,33 @@
     bool software = debug_get_bool_option("RWA_SOFTWARE", false) || boot_asks_for_software();
     device->software = software;
  
@@ -561,7 +562,7 @@ SPDX-License-Identifier: MIT
  #ifdef GALLIUM_V3D
     if (!software) {
        int fd = dtvdrm_open();
-@@ -1654,7 +2048,7 @@
+@@ -1654,7 +2049,7 @@
        }
     }
  #else
@@ -570,7 +571,7 @@ SPDX-License-Identifier: MIT
        say(why, why_size, "this build of the library has no GPU driver in it, only "
                           "software rasterisation");
        goto fail;
-@@ -1668,6 +2062,10 @@
+@@ -1668,6 +2063,10 @@
        goto fail;
     }
  
@@ -581,7 +582,7 @@ SPDX-License-Identifier: MIT
     device->nir_options = device->screen->nir_options[MESA_SHADER_COMPUTE];
     if (!device->nir_options) {
        say(why, why_size, "%s takes no NIR, so no Metal shader can be given to it",
-@@ -1717,7 +2115,11 @@
+@@ -1717,7 +2116,11 @@
      */
     device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
     device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
@@ -594,7 +595,7 @@ SPDX-License-Identifier: MIT
  
     return device;
  
-@@ -1740,6 +2142,15 @@
+@@ -1740,6 +2143,15 @@
  }
  
  void
@@ -610,7 +611,7 @@ SPDX-License-Identifier: MIT
  rwa_device_close(struct rwa_device *device)
  {
     if (!device)
-@@ -1843,6 +2254,190 @@
+@@ -1843,6 +2255,190 @@
     return buffer;
  }
  
@@ -801,7 +802,7 @@ SPDX-License-Identifier: MIT
  void *
  rwa_buffer_map(struct rwa_buffer *buffer)
  {
-@@ -1867,8 +2462,10 @@
+@@ -1867,8 +2463,10 @@
      */
     argbuf_scrub(buffer->device, buffer, NULL, NULL);
     argbuf_forget_all(buffer);
@@ -813,7 +814,30 @@ SPDX-License-Identifier: MIT
     free(buffer);
  }
  
-@@ -2169,6 +2766,19 @@
+@@ -2042,6 +2640,22 @@
+    { 124, "MTLPixelFormatRGBA32Sint",      PIPE_FORMAT_R32G32B32A32_SINT },
+    { 125, "MTLPixelFormatRGBA32Float",     PIPE_FORMAT_R32G32B32A32_FLOAT },
+ 
++   /* Block-compressed, sampled only. Maps has its road and roof materials in BC1, and asks no one whether that works. */
++   { 130, "MTLPixelFormatBC1_RGBA",        PIPE_FORMAT_DXT1_RGBA },
++   { 131, "MTLPixelFormatBC1_RGBA_sRGB",   PIPE_FORMAT_DXT1_SRGBA },
++   { 132, "MTLPixelFormatBC2_RGBA",        PIPE_FORMAT_DXT3_RGBA },
++   { 133, "MTLPixelFormatBC2_RGBA_sRGB",   PIPE_FORMAT_DXT3_SRGBA },
++   { 134, "MTLPixelFormatBC3_RGBA",        PIPE_FORMAT_DXT5_RGBA },
++   { 135, "MTLPixelFormatBC3_RGBA_sRGB",   PIPE_FORMAT_DXT5_SRGBA },
++   { 140, "MTLPixelFormatBC4_RUnorm",      PIPE_FORMAT_RGTC1_UNORM },
++   { 141, "MTLPixelFormatBC4_RSnorm",      PIPE_FORMAT_RGTC1_SNORM },
++   { 142, "MTLPixelFormatBC5_RGUnorm",     PIPE_FORMAT_RGTC2_UNORM },
++   { 143, "MTLPixelFormatBC5_RGSnorm",     PIPE_FORMAT_RGTC2_SNORM },
++   { 150, "MTLPixelFormatBC6H_RGBFloat",   PIPE_FORMAT_BPTC_RGB_FLOAT },
++   { 151, "MTLPixelFormatBC6H_RGBUfloat",  PIPE_FORMAT_BPTC_RGB_UFLOAT },
++   { 152, "MTLPixelFormatBC7_RGBAUnorm",   PIPE_FORMAT_BPTC_RGBA_UNORM },
++   { 153, "MTLPixelFormatBC7_RGBAUnorm_sRGB", PIPE_FORMAT_BPTC_SRGBA },
++
+    /* Depth and stencil. These are in the same table because a depth texture is a
+     * texture (air_metal.h) and every caller asks for one the same way; what the format
+     * changes is which binding it can have and how its texels are read, and both of
+@@ -2169,6 +2783,19 @@
     return NULL;
  }
  
@@ -833,7 +857,7 @@ SPDX-License-Identifier: MIT
  /* What a format this library declines is, so the refusal can say it instead of
   * printing a number. The ranges are Metal's own enumeration, grouped the way Metal
   * groups them, and each carries the reason it is not in the table above -- the reason
-@@ -2249,7 +2859,7 @@
+@@ -2249,7 +2876,7 @@
        return NULL;
     }
  
@@ -842,7 +866,19 @@ SPDX-License-Identifier: MIT
     if (!fmt) {
        say(why, why_size, "pixel format %u is %s", shape->pixel_format,
            pixel_format_refusal(shape->pixel_format));
-@@ -2745,7 +3355,7 @@
+@@ -2476,6 +3103,11 @@
+    }
+    bool read = usage == 0 || (usage & RWA_USAGE_SHADER_READ);
+    bool write = usage == 0 || (usage & (RWA_USAGE_SHADER_WRITE | RWA_USAGE_SHADER_ATOMIC));
++   if (util_format_is_compressed(fmt->pipe)) { /* sampled only, whatever "anything" (0, or every bit) says */
++      usage = RWA_USAGE_SHADER_READ;
++      read = true;
++      write = false;
++   }
+ 
+    /* A depth or stencil format turns the same usage bits into a different binding, and
+     * the difference is not a convention: Gallium has PIPE_BIND_DEPTH_STENCIL where it
+@@ -2745,7 +3377,7 @@
  struct rwa_texture *
  rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
  {
@@ -851,7 +887,7 @@ SPDX-License-Identifier: MIT
  
     if (!of || !fmt) {
        say(why, why_size, "a view in MTLPixelFormat %u, which this library does not know",
-@@ -2769,6 +3379,24 @@
+@@ -2769,6 +3401,54 @@
     return t;
  }
  
@@ -873,10 +909,50 @@ SPDX-License-Identifier: MIT
 +   return t;
 +}
 +
++struct rwa_texture *
++rwa_texture_view_slices(struct rwa_texture *of, unsigned type, unsigned first, unsigned count, char *why,
++                        size_t why_size)
++{
++   const bool array = type == RWA_TYPE_1D_ARRAY || type == RWA_TYPE_2D_ARRAY || type == RWA_TYPE_CUBE_ARRAY;
++   const bool cube = type == RWA_TYPE_CUBE || type == RWA_TYPE_CUBE_ARRAY;
++   if (!array)
++      count = cube ? 6 : 1;
++   const unsigned from = of ? of->view_slice + first : 0;
++   if (!of || !count || from >= of->layers || count > of->layers - from || (cube && count % 6)) {
++      say(why, why_size, "a view of slices %u to %u, which the texture does not have", first, first + count - 1);
++      return NULL;
++   }
++   const bool one_d = of->res->target == PIPE_TEXTURE_1D || of->res->target == PIPE_TEXTURE_1D_ARRAY;
++   if (of->res->nr_samples > 1 || of->res->target == PIPE_TEXTURE_3D ||
++       one_d != (type == RWA_TYPE_1D || type == RWA_TYPE_1D_ARRAY) ||
++       (type != RWA_TYPE_1D && type != RWA_TYPE_1D_ARRAY && type != RWA_TYPE_2D && type != RWA_TYPE_2D_ARRAY && !cube)) {
++      say(why, why_size, "a view of a %s as another type (%u)", texture_type_name(of->shape.type), type);
++      return NULL;
++   }
++   struct rwa_texture *t = rwa_texture_view(of, of->shape.pixel_format, why, why_size);
++   if (!t)
++      return NULL;
++   t->view_slice = from;
++   t->view_slices = count;
++   t->shape.type = type;
++   t->shape.array_length = cube ? count / 6 : count;
++   return t;
++}
++
  void
  rwa_texture_destroy(struct rwa_texture *texture)
  {
-@@ -2933,6 +3561,7 @@
+@@ -2862,8 +3542,7 @@
+ caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, size_t stride,
+               size_t *out, char *why, size_t why_size)
+ {
+-   unsigned texel = util_format_get_blocksize(texture->res->format);
+-   size_t least = (size_t)box->width * texel;
++   size_t least = util_format_get_stride(texture->res->format, box->width); /* a compressed format's rows are of blocks */
+    if (stride == 0) {
+       *out = least;
+       return true;
+@@ -2933,6 +3612,7 @@
                           "into it", texture->format_name, texture->res->nr_samples);
        return -1;
     }
@@ -884,7 +960,16 @@ SPDX-License-Identifier: MIT
     if (!texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
         !caller_stride(texture, &box, stride, &row, why, why_size))
        return -1;
-@@ -2990,6 +3619,7 @@
+@@ -2944,7 +3624,7 @@
+     */
+    texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
+                                           PIPE_MAP_WRITE, &box, bytes, row,
+-                                          row * box.height);
++                                          row * util_format_get_nblocksy(texture->res->format, box.height));
+    return 0;
+ }
+ 
+@@ -2990,6 +3670,7 @@
            texture->res->nr_samples);
        return -1;
     }
@@ -892,7 +977,23 @@ SPDX-License-Identifier: MIT
     if (!texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
         !caller_stride(texture, &box, stride, &row, why, why_size))
        return -1;
-@@ -4308,6 +4938,7 @@
+@@ -3008,11 +3689,12 @@
+     * that a single memcpy would pass every test here and then tear on the phone, where
+     * freedreno's pitch is aligned and softpipe's is not.
+     */
+-   size_t texel_row = (size_t)box.width * util_format_get_blocksize(texture->res->format);
++   size_t texel_row = util_format_get_stride(texture->res->format, box.width);
++   const int rows = (int)util_format_get_nblocksy(texture->res->format, box.height);
+    uint8_t *dst = bytes;
+    for (int z = 0; z < box.depth; z++)
+-      for (int y = 0; y < box.height; y++)
+-         memcpy(dst + ((size_t)z * box.height + y) * row,
++      for (int y = 0; y < rows; y++)
++         memcpy(dst + ((size_t)z * rows + y) * row,
+                 map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride, texel_row);
+ 
+    pipe->texture_unmap(pipe, xfer);
+@@ -4308,6 +4990,7 @@
     if (compute->cso && compute->cso_block[0] == block[0] &&
         compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
         compute->cso_guarded == guarded &&
@@ -900,7 +1001,7 @@ SPDX-License-Identifier: MIT
         (!compute->info.compares_buffers ||
          !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
         (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
-@@ -4328,8 +4959,8 @@
+@@ -4328,8 +5011,8 @@
     cs->info.workgroup_size[1] = block[1];
     cs->info.workgroup_size[2] = block[2];
     cs->info.workgroup_size_variable = false;
@@ -911,7 +1012,7 @@ SPDX-License-Identifier: MIT
     fold_grid_threads(cs, grid_slot);
     fold_buffer_ids(cs, compute->buffer_ids);
     if (guarded)
-@@ -4375,6 +5006,7 @@
+@@ -4375,6 +5058,7 @@
     compute->cso_block[0] = block[0];
     compute->cso_block[1] = block[1];
     compute->cso_block[2] = block[2];
@@ -919,7 +1020,7 @@ SPDX-License-Identifier: MIT
     memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
     compute->cso_guarded = guarded;
     memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
-@@ -4408,10 +5040,10 @@
+@@ -4408,10 +5092,10 @@
  /*
   * How much of a buffer bound at an offset this GPU cannot fetch from is copied for a draw when the shader's metadata
   * does not say how much it reads: a constant buffer at most 16 KB (Gallium's own limit for one is 64 KB, and the
@@ -932,7 +1033,7 @@ SPDX-License-Identifier: MIT
  
  void
  rwa_draw_wait(int wait)
-@@ -4989,14 +5621,13 @@
+@@ -4989,14 +5673,13 @@
        if (r->level_bias) {
           int64_t at_bias = (int64_t)*level + r->level_bias;
           if (at_bias < 0) {
@@ -950,7 +1051,7 @@ SPDX-License-Identifier: MIT
     if (*level > t->res->last_level) {
        say(why, why_size, "%s writes image %u at mip level %u, and the %s bound there has %u",
            name, r->index, *level, t->format_name, t->res->last_level + 1);
-@@ -5045,7 +5676,7 @@
+@@ -5045,7 +5728,7 @@
        struct pipe_constant_buffer cdata = {
           .user_buffer = info->constant_data, .buffer_size = info->constant_data_size,
        };
@@ -959,7 +1060,7 @@ SPDX-License-Identifier: MIT
     }
  
     for (unsigned i = 0; i < info->num_resources; i++) {
-@@ -5149,7 +5780,7 @@
+@@ -5149,7 +5832,7 @@
              bound->num_back++;
           } else if (!r->write && boffset % device->ssbo_offset_align != 0 && b->map) {
              size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
@@ -968,7 +1069,7 @@ SPDX-License-Identifier: MIT
              struct pipe_resource *copy =
                 pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM,
                                    (unsigned)MAX2(left, 4));
-@@ -5176,10 +5807,11 @@
+@@ -5176,10 +5859,11 @@
           break;
  
        case AIR_RESOURCE_CONSTANT_BUFFER: {
@@ -983,7 +1084,7 @@ SPDX-License-Identifier: MIT
              return -1;
           }
           size_t left = b->size - MIN2(b->size, boffset);
-@@ -5215,7 +5847,7 @@
+@@ -5215,7 +5899,7 @@
              cb.buffer_offset = 0;
              cb.buffer_size = (unsigned)want;
           }
@@ -992,7 +1093,7 @@ SPDX-License-Identifier: MIT
           break;
        }
  
-@@ -5228,17 +5860,22 @@
+@@ -5228,17 +5912,31 @@
           /* The view is made once and kept with the texture: a device has one context,
            * so a view of this texture is a view for every pipeline that will sample it.
            */
@@ -1002,6 +1103,15 @@ SPDX-License-Identifier: MIT
              u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
 +            if (t->one_level)
 +               tmpl.u.tex.first_level = tmpl.u.tex.last_level = t->view_level;
++            if (t->view_slices) {
++               static const enum pipe_texture_target target[] = {
++                  [RWA_TYPE_1D] = PIPE_TEXTURE_1D, [RWA_TYPE_1D_ARRAY] = PIPE_TEXTURE_1D_ARRAY,
++                  [RWA_TYPE_2D] = PIPE_TEXTURE_2D, [RWA_TYPE_2D_ARRAY] = PIPE_TEXTURE_2D_ARRAY,
++                  [RWA_TYPE_CUBE] = PIPE_TEXTURE_CUBE, [RWA_TYPE_CUBE_ARRAY] = PIPE_TEXTURE_CUBE_ARRAY };
++               tmpl.target = target[t->shape.type];
++               tmpl.u.tex.first_layer = t->view_slice;
++               tmpl.u.tex.last_layer = t->view_slice + t->view_slices - 1;
++            }
              t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
              if (!t->view) {
 +               simple_mtx_unlock(&view_lock);
@@ -1015,7 +1125,7 @@ SPDX-License-Identifier: MIT
           views[r->index] = t->view;
           num_views = MAX2(num_views, r->index + 1);
           break;
-@@ -5248,6 +5885,10 @@
+@@ -5248,6 +5946,10 @@
           if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
                                     why_size) != 0)
              return -1;
@@ -1026,7 +1136,19 @@ SPDX-License-Identifier: MIT
           images[r->index] = (struct pipe_image_view){
              .resource = t->res,
              .format = TEXFMT(t),
-@@ -5465,7 +6106,7 @@
+@@ -5259,9 +5961,9 @@
+             .shader_access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
+                              (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
+             .u.tex.level = level,
+-            .u.tex.first_layer = 0,
++            .u.tex.first_layer = t->view_slice,
+             .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? u_minify(t->res->depth0, level)
+-                                                              : t->layers) - 1,
++                                 : t->view_slices ? t->view_slice + t->view_slices : t->layers) - 1,
+          };
+          num_images = MAX2(num_images, r->index + 1);
+          break;
+@@ -5465,7 +6167,7 @@
           continue;
        fb.cbufs[i].texture = color[i]->res;
        fb.cbufs[i].format = TEXFMT(color[i]);
@@ -1035,7 +1157,7 @@ SPDX-License-Identifier: MIT
        fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = color_layer ? color_layer[i] : 0;
     }
     if (depth) {
-@@ -5523,6 +6164,8 @@
+@@ -5523,6 +6225,8 @@
     enum pipe_format sf = src->res->format, df = dst->res->format;
     struct pipe_box box;
  
@@ -1044,15 +1166,19 @@ SPDX-License-Identifier: MIT
     if (src_level > src->res->last_level || dst_level > dst->res->last_level) {
        say(why, why_size, "a copy from level %u of %u to level %u of %u", src_level,
            src->res->last_level + 1, dst_level, dst->res->last_level + 1);
-@@ -5596,6 +6239,7 @@
+@@ -5596,9 +6300,10 @@
     struct pipe_box box;
     unsigned depth = MAX2(size[2], 1u);
  
 +   level += texture->view_level;
     u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], depth,
              &box);
-    if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * size[1] >
-@@ -5656,6 +6300,13 @@
+-   if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * size[1] >
++   if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * util_format_get_nblocksy(texture->res->format, size[1]) >
+                        buffer->size + bytes_per_row) {
+       say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
+       return -1;
+@@ -5656,6 +6361,13 @@
  }
  
  void
@@ -1066,7 +1192,7 @@ SPDX-License-Identifier: MIT
  rwa_threadgroup_memory_at(struct rwa_compute *compute, unsigned index, unsigned bytes)
  {
     if (index < 32)
-@@ -5729,8 +6380,8 @@
+@@ -5729,8 +6441,8 @@
     }
     /* every buffer up to the last the kernel takes, each rounded up as its base was, after
      * an explicit imageblock of a pixel per thread of the group's x by y */
@@ -1077,7 +1203,7 @@ SPDX-License-Identifier: MIT
     for (unsigned k = 0; k < 32; k++)
        if (compute->info.threadgroup_buffers >> k)
           variable_shared += ALIGN_POT(compute->threadgroup_len[k], 16);
-@@ -5767,10 +6418,11 @@
+@@ -5767,10 +6479,11 @@
        for (unsigned r = 0; r < compute->info.num_resources; r++)
           if (compute->info.resources[r].kind == AIR_RESOURCE_CONSTANT_BUFFER)
              slot = MAX2(slot, compute->info.resources[r].index + 1);
@@ -1092,7 +1218,7 @@ SPDX-License-Identifier: MIT
           return -1;
        }
        grid_slot = (int)slot;
-@@ -5819,7 +6471,7 @@
+@@ -5819,7 +6532,7 @@
        struct pipe_constant_buffer cb = {
           .user_buffer = compute->grid_words, .buffer_size = 16,
        };
@@ -1101,7 +1227,7 @@ SPDX-License-Identifier: MIT
                                  &cb);
     }
  
-@@ -5830,11 +6482,23 @@
+@@ -5830,11 +6543,23 @@
        .variable_shared_mem = compute->dynamic_threadgroup || compute->info.imageblock_pixel_bytes
                                  ? variable_shared : 0,
     };
@@ -1125,7 +1251,7 @@ SPDX-License-Identifier: MIT
  
     /* Waited for here, and not left to rwa_finish, because this is the call that can
      * say which dispatch did not come back -- and because the buffers are mapped the
-@@ -5853,6 +6517,12 @@
+@@ -5853,6 +6578,12 @@
     return finish_or_say_why(device, false, "work", why, why_size);
  }
  
@@ -1138,7 +1264,7 @@ SPDX-License-Identifier: MIT
  /*
   * ---------------------------------------------------------------------------------------
   * Drawing.
-@@ -6121,9 +6791,15 @@
+@@ -6121,9 +6852,15 @@
     struct air_constant_value *constants;
     unsigned num_constants =
        module_constants(mem_ctx, bitcode, size, &constants);
@@ -1154,7 +1280,7 @@ SPDX-License-Identifier: MIT
     };
     struct air_shader_info info = { 0 };
     const char *error;
-@@ -6266,9 +6942,15 @@
+@@ -6266,9 +7003,15 @@
     struct air_constant_value *constants;
     unsigned num_constants =
        module_constants(mem_ctx, bitcode, size, &constants);
@@ -1170,7 +1296,7 @@ SPDX-License-Identifier: MIT
     };
     struct air_shader_info info = { 0 };
     const char *error;
-@@ -7271,6 +7953,7 @@
+@@ -7271,6 +8014,7 @@
     } rast_cache[8];
     unsigned rast_cached;
     bool rast_halfz, rast_multisample;   /* what the pipeline's own two were made with */
@@ -1178,7 +1304,7 @@ SPDX-License-Identifier: MIT
     struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
  
     /* What the vertex descriptor was turned into, empty for a stage that fetches no
-@@ -7458,6 +8141,8 @@
+@@ -7458,6 +8202,8 @@
  
     /* (after the lookup: the stage as this library hands it over is the key, and finalising it --
      * a function of that and of the screen alone -- is part of what a hit saves) */
@@ -1187,7 +1313,7 @@ SPDX-License-Identifier: MIT
     finalize_for_gallium(clone, device->screen);
     /* softpipe runs TGSI, whose register numbers are 16 bits: nir_to_tgsi numbers every element
      * of a local array as a register of its own before it allocates them, and past 32767 the
-@@ -7480,6 +8165,9 @@
+@@ -7480,6 +8226,9 @@
           return NULL;
        }
     }
@@ -1197,7 +1323,7 @@ SPDX-License-Identifier: MIT
     struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
     struct pipe_context *pipe = device->pipe;
     void *cso = nir->info.stage == MESA_SHADER_VERTEX
-@@ -7504,9 +8192,14 @@
+@@ -7504,9 +8253,14 @@
           e->refs = 1;
           e->stage = nir->info.stage;
           memcpy(e->sw_pair, pair, sizeof(pair));
@@ -1212,7 +1338,7 @@ SPDX-License-Identifier: MIT
     return cso;
  }
  
-@@ -7522,8 +8215,10 @@
+@@ -7522,8 +8276,10 @@
        struct stage_cache_entry *e = &device->stage_cache[i];
        if (e->cso == cso && e->stage == stage) {
           last = --e->refs == 0;
@@ -1224,7 +1350,7 @@ SPDX-License-Identifier: MIT
           break;
        }
     }
-@@ -8433,6 +9128,15 @@
+@@ -8433,6 +9189,15 @@
   * reverses it, and tools/air/rastcheck.sh, which draws one triangle each way round with each
   * face culled, came back with every case the wrong way round.
   */
@@ -1240,7 +1366,7 @@ SPDX-License-Identifier: MIT
  static void *
  raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *why, size_t why_size)
  {
-@@ -8450,6 +9154,7 @@
+@@ -8450,6 +9215,7 @@
        .depth_clamp = draw->depth_clamp != 0,
        /* Metal clips by every clip distance the vertex shader writes */
        .clip_plane_enable = BITFIELD_MASK(MIN2(render->vinfo.clip_distances, 8)),
@@ -1248,7 +1374,7 @@ SPDX-License-Identifier: MIT
     };
     if (draw->depth_bias != 0.0f || draw->depth_slope_scale != 0.0f) {
        /* Metal's bias is in the depth buffer's smallest steps, as Gallium's offset_units is
-@@ -8483,6 +9188,14 @@
+@@ -8483,6 +9249,14 @@
  }
  
  unsigned
@@ -1263,7 +1389,7 @@ SPDX-License-Identifier: MIT
  rwa_render_patch_vertices(const struct rwa_render *render)
  {
     if (!render || render->generated_vertex)
-@@ -8490,6 +9203,29 @@
+@@ -8490,6 +9264,29 @@
     return air_tess_vertices(render->vinfo.tess_domain, tess_level());
  }
  
@@ -1293,7 +1419,7 @@ SPDX-License-Identifier: MIT
  struct rwa_render *
  rwa_render_create(struct rwa_device *device,
                    const void *vertex_bitcode, size_t vertex_size,
-@@ -8504,7 +9240,17 @@
+@@ -8504,7 +9301,17 @@
        say(why, why_size, "a render pipeline with no attachment description");
        return NULL;
     }
@@ -1312,7 +1438,7 @@ SPDX-License-Identifier: MIT
        say(why, why_size, "%zu bytes is not a fragment shader module", fragment_size);
        return NULL;
     }
-@@ -8563,7 +9309,7 @@
+@@ -8563,7 +9370,7 @@
        return NULL;
     }
     if (zs_format) {
@@ -1321,7 +1447,7 @@ SPDX-License-Identifier: MIT
        if (!fmt) {
           say(why, why_size, "the depth/stencil attachment: pixel format %u is %s", zs_format,
               pixel_format_refusal(zs_format));
-@@ -8662,20 +9408,30 @@
+@@ -8662,20 +9469,30 @@
      * error between the stages cannot surface until the draw, because ir3 compiles and
      * links at draw time (ir3_cache_lookup), so the two belong to two different calls.
      */
@@ -1359,7 +1485,7 @@ SPDX-License-Identifier: MIT
     render->times_ms[0] = cost_now_ms() - t_fs;
     if (!fs) {
        say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
-@@ -8756,6 +9512,8 @@
+@@ -8756,6 +9573,8 @@
           say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
           goto fail;
        }
@@ -1368,7 +1494,7 @@ SPDX-License-Identifier: MIT
        if (render->vinfo.stage != MESA_SHADER_VERTEX) {
           say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
                              "takes a vertex function",
-@@ -8946,12 +9704,12 @@
+@@ -8946,12 +9765,12 @@
        &(struct pipe_rasterizer_state){
           .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
           .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
@@ -1383,7 +1509,7 @@ SPDX-License-Identifier: MIT
     if (!render->blend || !render->dsa || !render->rast) {
        say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
        goto fail;
-@@ -9067,6 +9825,102 @@
+@@ -9067,6 +9886,102 @@
        ms[i] = render ? render->times_ms[i] : 0;
  }
  
@@ -1486,7 +1612,7 @@ SPDX-License-Identifier: MIT
  void
  rwa_render_destroy(struct rwa_render *render)
  {
-@@ -9523,6 +10377,7 @@
+@@ -9523,6 +10438,7 @@
        fb.cbufs[i].texture = draw->color[i]->res;
        fb.cbufs[i].format = TEXFMT(draw->color[i]);
        fb.cbufs[i].level = draw->color_level ? draw->color_level[i] : 0;
@@ -1494,7 +1620,7 @@ SPDX-License-Identifier: MIT
        fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = draw->color_layer ? draw->color_layer[i] : 0;
     }
     if (draw->depth) {
-@@ -9674,6 +10529,7 @@
+@@ -9674,6 +10590,7 @@
           continue;
        struct pipe_resource *src = draw->color[i]->res;
        unsigned level = draw->color_level ? draw->color_level[i] : 0;
@@ -1502,7 +1628,7 @@ SPDX-License-Identifier: MIT
        unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
        struct pipe_resource tmpl = {
           .target = PIPE_TEXTURE_2D, .format = src->format,
-@@ -9766,6 +10622,7 @@
+@@ -9766,6 +10683,7 @@
        if (!fetch_views[i] || !((draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0) & (1u << i)))
           continue;
        unsigned level = draw->color_level ? draw->color_level[i] : 0;
@@ -1510,7 +1636,7 @@ SPDX-License-Identifier: MIT
        pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, 0, 0, 0, draw->color[i]->res, level,
                                   &fetch_boxes[i]);
     }
-@@ -9778,9 +10635,8 @@
+@@ -9778,9 +10696,8 @@
         * buffer's base), and `index_bias` is the base vertex. Nothing below is
         * conditional except what the index buffer itself provides.
         *
@@ -1522,7 +1648,7 @@ SPDX-License-Identifier: MIT
         *
         * take_index_buffer_ownership stays off as well: the reference belongs to the
         * caller's rwa_buffer, which outlives this draw and may be drawn with again.
-@@ -9794,6 +10650,10 @@
+@@ -9794,6 +10711,10 @@
        };
        if (index_size)
           info.index.resource = draw->index_buffer->res;
@@ -1533,7 +1659,7 @@ SPDX-License-Identifier: MIT
        struct pipe_draw_start_count_bias sc = {
           .start = index_size ? index_start : draw->vertex_start,
           .count = draw->vertex_count,
-@@ -9851,7 +10711,9 @@
+@@ -9851,7 +10772,9 @@
      * a context still holding a surface of a freed resource is the same trap as a bound
      * sampler state (rwa_sampler_destroy).
      */
@@ -1581,17 +1707,21 @@ SPDX-License-Identifier: MIT
  void *rwa_buffer_map(struct rwa_buffer *buffer);
  size_t rwa_buffer_size(struct rwa_buffer *buffer);
  void rwa_buffer_destroy(struct rwa_buffer *buffer);
-@@ -223,6 +244,9 @@
+@@ -223,6 +244,13 @@
   */
  struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format, char *why,
                                       size_t why_size);
 +/* One mip level of a texture as a texture of its own (Metal's -newTextureViewWithPixelFormat:textureType:levels:slices:). */
 +struct rwa_texture *rwa_texture_view_level(struct rwa_texture *of, unsigned level, char *why,
 +                                           size_t why_size);
++/* Slices of an array or a cube as a texture of its own type, for shaders. The calls that take a slice still count from the
++ * first texture's. */
++struct rwa_texture *rwa_texture_view_slices(struct rwa_texture *of, unsigned type, unsigned first, unsigned count,
++                                            char *why, size_t why_size);
  struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
  					     const struct rwa_texture_shape *shape,
  					     int surface_id, unsigned offset,
-@@ -615,6 +639,8 @@
+@@ -615,6 +643,8 @@
  /* ... and at any index: a kernel's buffer n starts where buffers 0..n-1 end, each rounded up
   * to 16 bytes, so the lengths of all of them are what its code is compiled with. */
  void rwa_threadgroup_memory_at(struct rwa_compute *compute, unsigned index, unsigned bytes);
@@ -1600,7 +1730,7 @@ SPDX-License-Identifier: MIT
  /* The threads the dispatches that follow ask for, Metal's -dispatchThreads: -- NULL or zeros
   * for whole groups. When the groups given do not divide them, the last groups are partial: the
   * kernel runs behind `thread_position_in_grid < threads`, and [[threads_per_grid]] is the
-@@ -681,7 +707,9 @@
+@@ -681,7 +711,9 @@
  
  /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
  int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
@@ -1611,7 +1741,7 @@ SPDX-License-Identifier: MIT
  void rwa_draw_wait(int wait);
  /* With RWA_PROBE's bit 0 set: the samples the last of the first 256 draws passed (all ones:
   * not counted). Bit 1 draws with an opaque white fragment stage (air_metal.c, the probes). */
-@@ -1197,6 +1225,10 @@
+@@ -1197,6 +1229,10 @@
  				     const struct rwa_render_shape *shape,
  				     struct rwa_render_info *info, char *why, size_t why_size);
  void rwa_render_destroy(struct rwa_render *render);
@@ -1622,7 +1752,7 @@ SPDX-License-Identifier: MIT
  /* How long a pipeline's making took, in milliseconds, by part: translating the fragment stage
   * and the vertex stage, linking their varyings, and the screen's compiling of each (the
   * fragment's, then the vertex's). A driver says them for a pipeline that took long: under QEMU
-@@ -1474,6 +1506,11 @@
+@@ -1474,6 +1510,11 @@
  	float depth_bias, depth_slope_scale, depth_bias_clamp;
  };
  
