@@ -906,6 +906,16 @@ bool queue_region(uint64_t src, uint32_t spitch, uint32_t x0, uint32_t y0, uint3
     return true;
 }
 
+// Paints the card's scanout black, so nothing old shows around a smaller desktop.
+bool clear_scanout() {
+    if (!flush()) return false;
+    std::fill_n(reinterpret_cast<uint32_t *>(g.host), kPiece / 4, 0xff000000u);
+    g.used = kPiece; // submit() cleans that much from the CPU's cache
+    for (uint64_t off = 0, total = uint64_t(g.pitch) * 4 * g.H; off < total; off += kPiece)
+        packet(0, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
+    return flush(); // before the copies that go on top
+}
+
 volatile sig_atomic_t g_quit = 0;
 void on_quit(int) { g_quit = 1; }
 
@@ -1337,6 +1347,8 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     else printf("  no VRAM for a second surface: copying into the shown one\n");
     unsigned shown = 0;
     bool pendingSeen = false;
+    uint32_t seenW = g.W, seenH = g.H; // the Pi's size in the last frame
+    unsigned toClear = 0;              // surfaces with old pixels around a smaller desktop
     uint64_t lateFlips = 0;
     // cells the previous copy wrote (all ones: it was a full copy, or there was none)
     uint32_t prevRows[RV_DMG_ROWS];
@@ -1401,6 +1413,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             pi.release();
             flip_taken(dev);
             lastCopy = lastFull = -10;
+            seenW = g.W, seenH = g.H; // clear around a smaller desktop again
             last[0] = last[1] = ~0ull;
         }
         wasRxs = rxsOn;
@@ -1427,6 +1440,14 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (surf[1]) { // into the hidden surface, once the last flip has been taken
                 if (!flip_taken(dev)) ++lateFlips;
                 g.scanMc = surf[shown ^ 1];
+            }
+            if (sw != seenW || sh != seenH) {
+                seenW = sw, seenH = sh;
+                toClear = sw < g.W || sh < g.H ? (surf[1] ? 2 : 1) : 0;
+            }
+            if (toClear) { // one surface per frame: the hidden one
+                --toClear;
+                if (!clear_scanout()) return 1;
             }
             const double ms0 = g.gpuMs;
             uint64_t bytes = 0;

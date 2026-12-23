@@ -60,7 +60,7 @@ The agent waits until `gfx-init` has run after each boot, or runs it itself when
 Where each part lives: the mirror (`desktop --scanout`, `modeset --crtc`, `desk-auto.sh`, `desk-agent.sh`)
 is Windfall's; keeping the Pi's display alive while the mirror runs is in Pectin's display driver
 (`drivers/display/display_bcm2712.cpp`), because macOS stops drawing a display it is told is gone. That last part is
-only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6), not on Pectin's
+only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-matzh0), not on Pectin's
 main branch, where the Pi's HDMI port needs a monitor or an EDID emulator all the time.
 
 What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
@@ -69,14 +69,14 @@ What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
 |---|---|---|
 | Monitor or EDID emulator | One or more displays | Same desktop on all of them, at the Pi's resolution |
 | Pulled while running | One or more displays | Stays live; the Pi keeps its resolution while the mirror reads it |
-| Empty at boot | One or more displays | Live, but only 1024x768 (the firmware's headless screen) in the corner of the card's mode; plugging a monitor or emulator into HDMI0 later brings 1080p without a reboot |
+| Empty at boot | One or more displays | 1920x1080, with the pointer (not yet tested on a Pi). On Pectin's main branch: 1024x768 in the corner of the card's mode, black around it |
 
-So for a card-only setup today, put an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
+On Pectin's main branch, a card-only setup needs an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
 All card displays show one picture at CRTC 0's size; a clone whose monitor prefers another size gets CRTC
 0's size when it is 1080p, 720p or 1024x768, and no mirror otherwise.
 
-Known gaps: a 1080p headless screen without the emulator (Pectin: its own framebuffer in RAM when the
-firmware gives none), the Pi following the card monitor's resolution, and separate desktops per monitor.
+Known gaps: the Pi following the card monitor's resolution (without a monitor of its own it is always 1080p), and
+separate desktops per monitor.
 The real fix is to make the card a native
 display, an IOMobileFramebuffer service with mode setting in the kernel.
 
