@@ -66,6 +66,9 @@ static void check_shader(const char *what, uint32_t lo, uint32_t hi)
 {
    const uint64_t va = (uint64_t)(hi & 0xff) << 40 | (uint64_t)lo << 8;
    const uint32_t *code = at(va, 4, what);
+   if (dump && code)
+      for (unsigned i = 0; i < 1024 && (!i || code[i - 1] != 0xbf810000); i++)
+         fprintf(dump, "%s %08x", i % 8 ? "" : "\n  code", code[i]);
    for (unsigned i = 0; code && i < 65536; i++)
       if (code[i] == 0xbf810000)
          return;

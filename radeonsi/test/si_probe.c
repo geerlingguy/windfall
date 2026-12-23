@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "compiler/nir/nir_builder.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -158,6 +159,46 @@ static void check(const char *what, bool ok)
 {
    printf("%s: %s\n", what, ok ? "PASS" : "FAIL");
    fails += !ok;
+}
+
+/* A compute shader with scratch memory, as macOS's larger blurs have: each of 512 threads writes 16 words of its own to
+ * scratch and adds them up again, starting at one that the compiler can't know. */
+static void scratch_test(struct pipe_screen *screen, struct pipe_context *ctx)
+{
+   enum { THREADS = 512 };
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, screen->nir_options[MESA_SHADER_COMPUTE], "scratch");
+   b.shader->info.workgroup_size[0] = 64, b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 1;
+   b.shader->scratch_size = 1024;
+   nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0), *sum = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 16; i++)
+      nir_store_scratch(&b, nir_iadd_imm(&b, nir_imul_imm(&b, id, 16), i), nir_imm_int(&b, i * 64), .align_mul = 4);
+   for (unsigned i = 0; i < 16; i++) {
+      nir_def *slot = nir_iand_imm(&b, nir_iadd_imm(&b, id, i), 15);
+      sum = nir_iadd(&b, sum, nir_load_scratch(&b, 1, 32, nir_imul_imm(&b, slot, 64), .align_mul = 4));
+   }
+   nir_store_ssbo(&b, sum, nir_imm_int(&b, 0), nir_imul_imm(&b, id, 4), .align_mul = 4);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   if (screen->finalize_nir)
+      screen->finalize_nir(screen, b.shader, true);
+   void *cs = ctx->create_compute_state(ctx, &(struct pipe_compute_state){.ir_type = PIPE_SHADER_IR_NIR, .prog = b.shader});
+   struct pipe_resource *out = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, THREADS * 4);
+   ctx->bind_compute_state(ctx, cs);
+   ctx->set_shader_buffers(ctx, MESA_SHADER_COMPUTE, 0, 1, &(struct pipe_shader_buffer){.buffer = out, .buffer_size = THREADS * 4}, 1);
+   ctx->launch_grid(ctx, &(struct pipe_grid_info){.work_dim = 1, .block = {64, 1, 1}, .grid = {THREADS / 64, 1, 1}});
+   ctx->memory_barrier(ctx, PIPE_BARRIER_ALL);
+   struct pipe_transfer *t = NULL;
+   const uint32_t *m = pipe_buffer_map(ctx, out, PIPE_MAP_READ, &t);
+   unsigned bad = 0;
+   for (unsigned i = 0; m && i < THREADS; i++)
+      bad += m[i] != i * 256 + 120;
+   printf("compute with scratch: %u of %u words wrong\n", bad, THREADS);
+   check("compute with scratch", m && !bad);
+   if (m)
+      pipe_buffer_unmap(ctx, t);
+   ctx->bind_compute_state(ctx, NULL);
+   ctx->delete_compute_state(ctx, cs);
+   pipe_resource_reference(&out, NULL);
 }
 
 /* A 256x256 BGRA8 texture, cleared by the GPU or written by the CPU, read back; prints which 16x16 blocks are right
@@ -536,6 +577,7 @@ int main(int argc, char **argv)
    texture_test(screen, ctx, "tiled texture upload", 0, true);
    texture_test(screen, ctx, "texture clear", 0, false);
    triangle_test(screen, ctx);
+   scratch_test(screen, ctx);
 
    pipe_resource_reference(&buf, NULL);
    ctx->destroy(ctx);

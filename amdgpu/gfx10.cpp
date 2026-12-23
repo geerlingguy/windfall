@@ -1140,6 +1140,7 @@ int gfx10_status(const Bus &bus) {
     Gpu g(bus);
     if (!open_gpu(g, true)) return 1;
     print_state(g);
+    print_waves(g);
     return 0;
 }
 

@@ -204,7 +204,7 @@ PY
 )
 INC=(-I"$PROJECT/include" -I"$MESA/include" -I"$MESA/src" -I"$MESA/src/gallium/include" -I"$MESA/src/gallium/auxiliary"
      -I"$MESA/src/gallium/drivers" -I"$MESA/src/amd/common" -I"$MESA/src/amd" -I"$MESA/src/util"
-     -I"$MESA/include/drm-uapi" -I"$BUILD/src" -I"$BUILD/src/util" -I"$BUILD/src/amd/common"
+     -I"$MESA/include/drm-uapi" -I"$BUILD/src" -I"$BUILD/src/util" -I"$BUILD/src/amd/common" -I"$MESA/src/compiler" -I"$MESA/src/compiler/nir" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir"
      -I"$BUILD/src/gallium/drivers/radeonsi" -I"$DRM" -I"$DRM/include/drm" -I"$DRM/amdgpu" -I"$ELF")
 FIXUP=vram_fixup
 if [ "$mode" = linux ]; then
