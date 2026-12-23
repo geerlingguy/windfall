@@ -5,6 +5,7 @@
  * The protocol is in malum_app_proto.h.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -57,7 +58,6 @@ static void wait_word(uint32_t *w, uint32_t old) {
 }
 static void wake_word(uint32_t *w) { os_sync_wake_by_address_all(w, 4, 1); }
 #else
-#include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
@@ -125,6 +125,8 @@ static struct ma_pass pass;
 static char why[900];
 static char named[200]; /* what the failing command was about */
 
+static int replaying;
+
 static struct obj *get(uint32_t id, int kind) {
     struct obj *o = id && id < n_objs ? objs[id] : NULL;
     return o && o->kind == kind ? o : NULL;
@@ -163,7 +165,7 @@ static void drop(uint32_t id) {
     if (o->ds) rwa_depth_stencil_destroy(o->ds);
     if (o->cs) rwa_compute_destroy(o->cs);
     if (o->rp) rwa_render_destroy(o->rp);
-    if (o->kind == K_ARENA) shm_close_it(&o->mem);
+    if (o->kind == K_ARENA && !replaying) shm_close_it(&o->mem);
     free(o->decl[0]);
     free(o->decl[1]);
     free(o->code);
@@ -905,6 +907,7 @@ static int stitch(const struct ma_stitch *m, const uint8_t *end) {
     return rc;
 }
 
+static int arena_open(const struct ma_arena *m, struct shm *mem);
 static int run(const struct ma_cmd *c, const uint8_t *end) {
     static const size_t least[] = {
         [MA_ARENA] = sizeof(struct ma_arena), [MA_BUFFER] = sizeof(struct ma_buffer), [MA_TEXTURE] = sizeof(struct ma_texture),
@@ -924,7 +927,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         const struct ma_arena *m = v;
         struct obj *o = put(m->id, K_ARENA);
         if (!o) return bad("an arena ID in use");
-        if (shm_open_id(m->surface, 0, &o->mem)) {
+        if (arena_open(m, &o->mem)) {
             o->kind = K_NONE;
             return bad("shared memory that cannot be opened");
         }
@@ -988,6 +991,13 @@ static void died(int sig) {
     signal(sig, SIG_DFL);
     raise(sig);
 }
+#include "malum_app_record.h"
+static int arena_open(const struct ma_arena *m, struct shm *mem) {
+    if (!replaying) return shm_open_id(m->surface, 0, mem);
+    struct rep_arena *a = rep_arena(m->id);
+    if (a) *mem = a->m;
+    return a ? 0 : -1;
+}
 static int serve(uint32_t id) {
     signal(SIGSEGV, died);
     signal(SIGBUS, died);
@@ -1004,6 +1014,7 @@ static int serve(uint32_t id) {
     ctl->claimed = 2;
     wake_word(&ctl->claimed);
     printf("app %d: ready\n", (int)app);
+    rec_start();
     uint8_t *in = malloc(MA_DATA_SIZE); /* the app can't change a command while it is checked, nor can a reply overwrite it */
     if (!in) return 1;
     for (unsigned logged = 0, lost = 0, slow = 0;;) {
@@ -1024,6 +1035,7 @@ static int serve(uint32_t id) {
         ctl->err[0] = 0;
         if (len > MA_DATA_SIZE) len = 0;
         memcpy(in, data, len);
+        rec_request(in, len);
         warm_scan(in, len);
         for (uint32_t at = 0; at + sizeof(struct ma_cmd) <= len;) {
             const struct ma_cmd *c = (const void *)(in + at);
@@ -1052,6 +1064,21 @@ static int serve(uint32_t id) {
 }
 
 #ifdef __APPLE__
+extern int proc_name(int pid, void *buffer, uint32_t size);
+/* before the renderer gives up root: it may not see the app's name or write to the folder later */
+static void rec_open(int pid) {
+    const char *e = getenv("MALUM_APP_RECORD"), *dir = e ? strchr(e, ':') : NULL;
+    char name[64] = "", path[600];
+    if (!dir || proc_name(pid, name, sizeof name) <= 0 || strlen(name) != (size_t)(dir - e) || strncmp(name, e, strlen(name))) return;
+    snprintf(path, sizeof path, "%s/%s-%d.rec", dir + 1, name, pid);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        printf("app %d: %s: %s\n", pid, path, strerror(errno));
+        return;
+    }
+    snprintf(name, sizeof name, "%d", fd);
+    setenv("MALUM_APP_RECORD_FD", name, 1);
+}
 static int listen_for_apps(const char *self) {
     int fd, token, ready;
     signal(SIGCHLD, SIG_IGN);
@@ -1078,6 +1105,7 @@ static int listen_for_apps(const char *self) {
                 snprintf(arg, sizeof arg, "%u", id);
                 printf("app %u: surface %u\n", c->pid, id);
                 if (!fork()) {
+                    rec_open((int)c->pid);
                     if (setgid((gid_t)-2) || setuid((uid_t)-2)) _exit(1);
                     execl(self, self, "--serve", arg, (char *)NULL);
                     _exit(1);
@@ -1092,9 +1120,10 @@ static int listen_for_apps(const char *self) {
 int malum_appd(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 3 && !strcmp(argv[1], "--serve")) return serve((uint32_t)strtoul(argv[2], NULL, 0));
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--replay")) return replay(argv[2], argv[3], argc == 5 ? atol(argv[4]) : 0);
 #ifdef __APPLE__
     if (argc == 2 && !strcmp(argv[1], "--apps")) return listen_for_apps(argv[0]);
 #endif
-    fprintf(stderr, "usage: malum_gpud --apps | --serve SURFACE\n");
+    fprintf(stderr, "usage: malum_gpud --apps | --serve SURFACE | --replay FILE DIR [REQUEST]\n");
     return 2;
 }
