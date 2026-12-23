@@ -32,7 +32,7 @@ fi
 hash=$(sha256 "$ARCHIVE" | cut -d' ' -f1)
 test "$hash" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d || { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
 # linux-u64.patch only matters on Linux hosts (it is guarded by __linux__).
-patches=("$DEPS"/patches/{render,register-pressure,byte-dot,amd-compiler,linux-u64}.patch)
+patches=("$DEPS"/patches/{render,register-pressure,byte-dot,amd-compiler,linux-u64,lds-reads}.patch)
 revision=$(cat "${patches[@]}" | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
