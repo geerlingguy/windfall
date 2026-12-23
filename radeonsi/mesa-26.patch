@@ -89,3 +89,15 @@ diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdg
     if (r) {
        mesa_loge("amdgpu: Failed to allocate a buffer:\n");
        mesa_loge("amdgpu:    size      : %"PRIu64" bytes\n", size);
+diff --git a/src/gallium/drivers/radeonsi/si_state.h b/src/gallium/drivers/radeonsi/si_state.h
+--- a/src/gallium/drivers/radeonsi/si_state.h
++++ b/src/gallium/drivers/radeonsi/si_state.h
+@@ -21,7 +21,7 @@
+ 
+ #define SI_NUM_VERTEX_BUFFERS SI_MAX_ATTRIBS
+ #define SI_NUM_SAMPLERS       32 /* OpenGL textures units per shader */
+-#define SI_NUM_CONST_BUFFERS  16
++#define SI_NUM_CONST_BUFFERS  32 /* Metal has 31 buffers; with the shader buffers they fill a 64-bit mask */
+ #define SI_NUM_IMAGES         16
+ #define SI_NUM_IMAGE_SLOTS    (SI_NUM_IMAGES * 2) /* the second half are FMASK slots */
+ #define SI_NUM_SHADER_BUFFERS 32
