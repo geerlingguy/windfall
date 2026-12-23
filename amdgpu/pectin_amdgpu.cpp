@@ -2596,14 +2596,16 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (crev >= 4) vbios.reservedKb = rom.u32(at + 84u);  // v3_4 fw_reserved_size_in_kb
     vbios.engineClock = rom.u32(at + 8u);
     vbios.memoryClock = rom.u32(at + 12u);
+    const uint32_t scratch7 = rom.u32(at + 24u) + 7;
     uint16_t smu = 0;
     if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && frev == 3)
         vbios.refClock = rom.u32(smu + 16u); // atom_smu_info_v3_1 and later: core_refclk_10khz
-    uint16_t size = 0;
-    const auto whole = [&] { return size_t(at) + size <= dev.rom.size() && size > 8; };
-    if (atom::data_table(ctx, kPowerPlayInfo, &at, &size, nullptr, nullptr) && whole()) vbios.powerPlay = dev.rom.data() + at;
-    if (atom::data_table(ctx, kSmcDpmInfo, &at, &size, &frev, &crev) && whole() && frev == 4 && crev == 9)
-        vbios.board = dev.rom.data() + at; // atom_smc_dpm_info_v4_9
+    uint16_t table = 0, size = 0;
+    uint8_t tf = 0, tc = 0;
+    const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
+    if (atom::data_table(ctx, kPowerPlayInfo, &table, &size, nullptr, nullptr) && whole()) vbios.powerPlay = dev.rom.data() + table;
+    if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, &tf, &tc) && whole() && tf == 4 && tc == 9)
+        vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_v4_9
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -2637,7 +2639,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
     // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
     // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
-    const uint32_t scratch7 = rom.u32(at + 24u) + 7, posted = dev.rd(scratch7);
+    const uint32_t posted = dev.rd(scratch7);
     printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
     if (posted == 0xffffffffu) die("the card does not answer");
     if (posted & 0x200) {
