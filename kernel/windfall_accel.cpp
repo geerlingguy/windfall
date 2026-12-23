@@ -88,6 +88,8 @@ struct Accel {
     uint64_t cursorSum; // of the glyph in VRAM, so a move alone writes no pixels
     uint32_t dcnPipe;   // GFX10: 1 + the display pipe that is on, 0 until it is known
     uint32_t dcnScale;  // GFX10: display hub clocks per pixel, 16.16
+    uint32_t dcnRate;   // GFX10: the mode's rate in mHz, 0 for 60 Hz
+    volatile bool dcnHeld; // GFX10: pectin-amdgpu is changing the mode
 #endif
 };
 // The Pi kext's RW section is full: state lives on the heap, reached through
@@ -287,7 +289,8 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->blockCount = 0; // a new GPU start: earlier allocations are gone
     a->gfx10 = gfx10;
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
-    a->dcnPipe = 0;
+    a->dcnPipe = a->dcnRate = 0;
+    a->dcnHeld = false;
 #endif
     a->caps = gfx10 ? a->caps | WF_CAP_GFX10 : a->caps & ~WF_CAP_GFX10;
     a->rptrReg = gfx10 ? uint32_t(in[9]) : kRb0Rptr;
@@ -389,18 +392,20 @@ void flush_hdp(void *ctx) {
     wr(a, a->hdpFlushReg, 1);
     (void)rd(a, a->hdpFlushReg);
 }
-// The renderer's three scanout buffers (MALUM_GPU_SCANOUT=16), 8 MiB apart: below the cursor at 60 MiB.
-constexpr uint64_t kScanoutOffset = 16u << 20, kScanoutSlotBytes = 8u << 20;
+// The renderer's three scanout buffers (MALUM_GPU_SCANOUT=16), below the cursor: 8 MiB apart, or 32 for Navi 22's 4K.
+constexpr uint64_t kScanoutOffset = 16u << 20;
+uint64_t scanout_slot_bytes(const Accel *a) { return a->gfx10 ? 32u << 20 : 8u << 20; }
 #endif
 
 // Inputs and outputs per selector (windfall_abi.h); INFO may return 9.
-constexpr uint8_t kIn[WF_SEL_COUNT] = {0, 2, 2, 8, 1, 1, 0, 4, 0, 1, 1, 0};
-constexpr uint8_t kOut[WF_SEL_COUNT] = {7, 1, 1, 0, 1, 0, 7, 0, 2, 2, 0, 4};
+constexpr uint8_t kIn[WF_SEL_COUNT] = {0, 2, 2, 8, 1, 1, 0, 4, 0, 1, 1, 0, 1};
+constexpr uint8_t kOut[WF_SEL_COUNT] = {7, 1, 1, 0, 1, 0, 7, 0, 2, 2, 0, 4, 2};
 constexpr uint32_t kSelMask = 0x3fu | (WF_HOST_CAPS & WF_CAP_IDS ? 1u << WF_SEL_IDS : 0) |
                               (WF_HOST_CAPS & WF_CAP_MIRROR ? 1u << WF_SEL_MIRROR : 0) |
                               (WF_HOST_CAPS & WF_CAP_HOST_WINDOW ? 1u << WF_SEL_HOST : 0) |
                               (WF_HOST_CAPS & WF_CAP_HOSTALLOC ? 3u << WF_SEL_HOSTALLOC : 0) |
-                              (WF_HOST_CAPS & WF_CAP_SCANOUT ? 1u << WF_SEL_SCANOUT : 0);
+                              (WF_HOST_CAPS & WF_CAP_SCANOUT ? 1u << WF_SEL_SCANOUT : 0) |
+                              (WF_HOST_CAPS & WF_CAP_DISPLAY ? 1u << WF_SEL_DISPLAY : 0);
 
 IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                        OSObject *, void *) {
@@ -411,7 +416,8 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         return kIOReturnBadArgument;
     const uint64_t *in = args->scalarInput;
     uint64_t *out = args->scalarOutput;
-    if ((selector == WF_SEL_HANDOFF || selector == WF_SEL_MIRROR || selector == WF_SEL_SCANOUT) && !is_root(self))
+    constexpr uint32_t kRootOnly = 1u << WF_SEL_HANDOFF | 1u << WF_SEL_MIRROR | 1u << WF_SEL_SCANOUT | 1u << WF_SEL_DISPLAY;
+    if (kRootOnly >> selector & 1 && !is_root(self))
         return kIOReturnNotPrivileged;
     if (selector == WF_SEL_MIRROR && !(a->caps & WF_CAP_MIRROR)) return kIOReturnBadArgument;
 #if WF_HOST_CAPS & WF_CAP_SCANOUT
@@ -461,8 +467,8 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         uint64_t offset = in[0];
         const uint64_t width = in[1], height = in[2], pitch = in[3];
         // After GPU direct the CRTC may be on any scanout buffer; mirror() shows the first, so copy there.
-        if (offset > kScanoutOffset && offset < kScanoutOffset + 3 * kScanoutSlotBytes &&
-            (offset - kScanoutOffset) % kScanoutSlotBytes == 0)
+        const uint64_t slot = scanout_slot_bytes(a);
+        if (offset > kScanoutOffset && offset < kScanoutOffset + 3 * slot && (offset - kScanoutOffset) % slot == 0)
             offset = kScanoutOffset;
         if (width && (offset % 8 || pitch % 8 || width > pitch / 4 || height > 4096 ||
                       offset + pitch * height > a->vramBytes))
@@ -471,6 +477,39 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
                             flush_hdp, a)
                    ? kIOReturnSuccess
                    : kIOReturnNoMemory;
+    }
+#endif
+#if WF_HOST_CAPS & WF_CAP_DISPLAY
+    if (selector == WF_SEL_DISPLAY) {
+        out[0] = out[1] = 0;
+        if (in[0] == WF_DISPLAY_MODES) {
+            const auto *d = static_cast<const wf_display *>(args->structureInput);
+            if (!d || args->structureInputSize != sizeof(wf_display) || !d->count || d->count > WF_DISPLAY_MAX_MODES)
+                return kIOReturnBadArgument;
+            for (uint32_t i = 0; i < d->count; ++i) {
+                const wf_mode &m = d->modes[i];
+                if (m.clock < 25000u || m.hdisplay < 640u || m.hdisplay > 4096u || m.vdisplay < 480u || m.vdisplay > 4096u ||
+                    m.htotal <= m.hsync_end || m.hsync_end <= m.hsync_start || m.hsync_start < m.hdisplay ||
+                    m.vtotal <= m.vsync_end || m.vsync_end <= m.vsync_start || m.vsync_start < m.vdisplay)
+                    return kIOReturnBadArgument;
+            }
+            a->dcnHeld = false; // of a pectin-amdgpu that ended in a mode change
+            host::display_modes(*d);
+        } else if (in[0] == WF_DISPLAY_WANTED) {
+            uint32_t index = 0, w = 0, h = 0;
+            out[0] = host::display_wanted(index, w, h);
+            out[1] = (index & 0xffffu) | uint64_t(w & 0xffffu) << 16 | uint64_t(h) << 32;
+        } else if (in[0] == WF_DISPLAY_HOLD) {
+            a->dcnHeld = true;
+        } else if (in[0] == WF_DISPLAY_SHOWN && args->scalarInputCount > 1 && in[1] <= 1000000u) {
+            a->dcnRate = uint32_t(in[1]);
+            a->dcnPipe = 0;
+            a->dcnHeld = false;
+            host::display_shown();
+        } else {
+            return kIOReturnBadArgument;
+        }
+        return kIOReturnSuccess;
     }
 #endif
 #if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
@@ -606,8 +645,8 @@ bool prepare(Accel *a, bool gpu) {
 constexpr uint32_t kGrphEnable = 0x1a00, kCurControl = 0x1a66, kCurSurfaceAddress = 0x1a67, kCurSize = 0x1a68,
                    kCurSurfaceAddressHigh = 0x1a69, kCurPosition = 0x1a6a, kCurHotSpot = 0x1a6b, kCurUpdate = 0x1a6e;
 constexpr uint32_t kCursorEn = 1u, kCursorPremultiplied = 2u << 8, kCursorUpdateLock = 1u << 16;
-// Between pectin-amdgpu's scanout (VRAM +16 MiB, under 38 MiB even at 4096x2304) and the clients (+64 MiB).
-constexpr uint64_t kCursorOffset = 60u << 20;
+// Behind the scanout buffers: before the clients (+64 MiB), and on Navi 22 before the PSP's memory (+128 MiB).
+uint64_t cursor_offset(const Accel *a) { return a->gfx10 ? 112u << 20 : 60u << 20; }
 constexpr uint32_t kCursorSide = 128u; // the largest cursor; always the whole square, so its pitch is never in doubt
 // CRTC0's surface: the address latches at the next vertical blank (GRPH_FLIP_CONTROL's H_RETRACE_EN is 0).
 constexpr uint32_t kGrphPrimarySurfaceAddress = 0x1a04, kGrphPrimarySurfaceAddressHigh = 0x1a07;
@@ -628,13 +667,15 @@ constexpr uint32_t kCnvcCurMode = 7u << 4, kCnvcCurPremultiplied = 2u << 4;
 
 // Finds the pipe pectin-amdgpu's modeset switched on.
 bool dcn_ready(Accel *a) {
+    if (a->dcnHeld) return false;
     for (uint32_t p = 0; !a->dcnPipe && p < kDcnPipes; ++p) {
         if (!(rd(a, kOtgControl + p * kOtgStride) & kOtgCurrentMasterEn) || !rd(a, kHubpViewport + p * kHubpStride))
             continue;
         // The hub's timer runs on the 100 MHz crystal over REFDIV; UEFI's modes are 60 Hz.
         const uint32_t div = rd(a, kGlobalTimer) & 0xfu;
         const uint64_t pixels = uint64_t((rd(a, kOtgHTotal + p * kOtgStride) & 0x7fffu) + 1u) *
-                                ((rd(a, kOtgVTotal + p * kOtgStride) & 0x7fffu) + 1u) * 60u;
+                                ((rd(a, kOtgVTotal + p * kOtgStride) & 0x7fffu) + 1u) *
+                                (a->dcnRate ? a->dcnRate : 60000u) / 1000u;
         a->dcnScale = uint32_t((100000000ull / (div ? div : 1u) << 16) / pixels);
         a->dcnPipe = p + 1u;
     }
@@ -648,7 +689,7 @@ bool dcn_ready(Accel *a) {
 void flip(void *ctx, uint32_t slot) noexcept {
     auto *a = static_cast<Accel *>(ctx);
     if (!a || !a->ready || slot > 2u) return;
-    const uint64_t mc = a->fbMc + kScanoutOffset + slot * kScanoutSlotBytes;
+    const uint64_t mc = a->fbMc + kScanoutOffset + slot * scanout_slot_bytes(a);
     if (a->gfx10) {
         if (!dcn_ready(a)) return;
         const uint32_t hub = (a->dcnPipe - 1u) * kHubpStride;
@@ -678,7 +719,7 @@ void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32
         wr(a, kCurControl, 0);
     } else {
         uint64_t mapped = ~0ull;
-        if (!a->cursor.valid() && !map(a, a->cursor, mapped, kCursorOffset, kCursorSide * kCursorSide * 4u)) {
+        if (!a->cursor.valid() && !map(a, a->cursor, mapped, cursor_offset(a), kCursorSide * kCursorSide * 4u)) {
             if (!a->gfx10) wr(a, kCurUpdate, 0);
             return;
         }
@@ -694,7 +735,7 @@ void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32
             flush_hdp(a);
             a->cursorSum = sum;
         }
-        const uint64_t mc = a->fbMc + kCursorOffset;
+        const uint64_t mc = a->fbMc + cursor_offset(a);
         // The position is unsigned: a cursor past the left or top edge moves its hot spot instead.
         const uint32_t hx = x < 0 ? uint32_t(x < -127 ? 127 : -x) : 0u, hy = y < 0 ? uint32_t(y < -127 ? 127 : -y) : 0u;
         const uint32_t px0 = uint32_t(x < 0 ? 0 : x), py0 = uint32_t(y < 0 ? 0 : y);

@@ -10,7 +10,7 @@
 #include "vma2_kpi.hpp"
 
 #define WF_HOST_CAPS                                                                                              \
-    (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_MIRROR | WF_CAP_CURSOR_FLIP)
+    (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_MIRROR | WF_CAP_CURSOR_FLIP | WF_CAP_DISPLAY)
 #define WF_HOST_IOGPU 0
 #define WF_HOST_PROGRAM_AGP 1
 #define WF_HOST_LATE_POST 1
@@ -20,6 +20,10 @@ namespace altra::display {
 // graphics_altra.cpp: copy the Astra's screen to the card's surface at CPU physical `phys`; phys 0 stops.
 bool mirror(uint64_t phys, uint32_t width, uint32_t height, uint32_t pitch, void (*flush)(void *),
             void *ctx) noexcept;
+// iomfb_pi5.cpp: a new monitor's modes for macOS; what it picked; the card shows it.
+void modes(const wf_display &d) noexcept;
+uint32_t wanted(uint32_t &index, uint32_t &w, uint32_t &h) noexcept;
+void shown() noexcept;
 } // namespace altra::display
 
 // Malum renamed ravyn to malum in Dec 2026; this takes either.
@@ -39,5 +43,8 @@ using RegisterGuard = altra::KextLock;
 inline bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch, void (*flush)(void *), void *ctx) {
     return altra::display::mirror(phys, w, h, pitch, flush, ctx);
 }
+inline void display_modes(const wf_display &d) { altra::display::modes(d); }
+inline uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h) { return altra::display::wanted(index, w, h); }
+inline void display_shown() { altra::display::shown(); }
 } // namespace host
 } // namespace windfall

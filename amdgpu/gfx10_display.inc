@@ -41,37 +41,54 @@ bool find_hdmi(const Gfx10Vbios &vbios, Hdmi &out) {
 }
 bool monitor_there(const Gpu &g, const Hdmi &port) { return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, port.hpd)) >> 1 & 1; }
 
-// One 128-byte EDID block through the display engine's I2C block, in the order Linux uses it on this card.
-bool read_edid(const Gpu &g, const Hdmi &port, uint32_t block, uint8_t *out) {
+// Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
+// the display engine's I2C block, in the order Linux uses it on this card.
+bool ddc_transfer(const Gpu &g, const Hdmi &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want) {
 #define DDC(name1, name2) (REG(DMU, name1) + port.ddc * (mm##name2 - mm##name1))
     const uint32_t arb = REG(DMU, DC_I2C_ARBITRATION), control = REG(DMU, DC_I2C_CONTROL), data = REG(DMU, DC_I2C_DATA);
-    const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), select = port.ddc << 8;
+    const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), select = port.ddc << 8, two = want ? 1u << 20 : 0;
     g.wr(mask, g.rd(mask) | 0x1010);                     // CLK_PD_EN, DATA_PD_EN: the pins belong to the I2C block
     g.wr(arb, (g.rd(arb) & ~(1u << 21)) | 1u << 20);     // SW_USE_I2C_REG_REQ
     if (!wait_reg(g, arb, 3u << 2, 1u << 2, 100)) return printf("The I2C block is busy (0x%x)\n", g.rd(arb)), false;
     g.wr(DDC(DC_I2C_DDC1_SPEED, DC_I2C_DDC2_SPEED), 500u << 16 | 2u << 8 | 2); // 100 kHz
     g.wr(control, select | 1u << 3);                     // SW_STATUS_RESET
     g.wr(DDC(DC_I2C_DDC1_SETUP, DC_I2C_DDC2_SETUP), 3u << 24 | 1u << 6); // TIME_LIMIT, ENABLE
-    g.wr(REG(DMU, DC_I2C_TRANSACTION0), 1u << 16 | 1u << 12 | 1u << 8);  // write one byte: START, STOP_ON_NACK
-    g.wr(data, 1u << 31 | 0xa0u << 8);
-    g.wr(data, (block * 128) << 8);
-    g.wr(REG(DMU, DC_I2C_TRANSACTION1), 128u << 16 | 1u << 13 | 1u << 12 | 1u << 8 | 1); // read 128: STOP, START
-    g.wr(data, 0xa1u << 8);
-    g.wr(control, select | 1u << 20); // two transactions
-    g.wr(control, select | 1u << 20 | 1);
+    g.wr(REG(DMU, DC_I2C_TRANSACTION0), count << 16 | (want ? 0 : 1u << 13) | 1u << 12 | 1u << 8); // STOP, START, STOP_ON_NACK
+    g.wr(data, 1u << 31 | uint32_t(device) << 9);
+    for (uint32_t i = 0; i < count; ++i) g.wr(data, uint32_t(bytes[i]) << 8);
+    if (want) {
+        g.wr(REG(DMU, DC_I2C_TRANSACTION1), want << 16 | 1u << 13 | 1u << 12 | 1u << 8 | 1); // read: STOP, START
+        g.wr(data, (uint32_t(device) << 1 | 1) << 8);
+    }
+    g.wr(control, select | two);
+    g.wr(control, select | two | 1);
     const uint32_t status = REG(DMU, DC_I2C_SW_STATUS);
     const bool done = wait_for([&] { return (g.rd(status) & 3) != 1 && g.rd(status) & 0x1f4; }, 200);
     const uint32_t s = g.rd(status);
     const bool ok = done && s & 4 && !(s & 0x1f0);
-    if (ok) {
-        g.wr(data, 1u << 31 | 3u << 16 | 1); // read from index 3 on, behind the three bytes written
-        for (unsigned i = 0; i < 128; ++i) out[i] = uint8_t(g.rd(data) >> 8);
+    if (ok && want) {
+        g.wr(data, 1u << 31 | (count + 2) << 16 | 1); // read from behind the bytes written
+        for (unsigned i = 0; i < want; ++i) in[i] = uint8_t(g.rd(data) >> 8);
     }
-    g.wr(control, select | 1u << 20 | 1u << 3);
+    g.wr(control, select | two | 1u << 3);
     g.wr(arb, (g.rd(arb) & ~(1u << 20)) | 1u << 21); // SW_DONE_USING_I2C_REG
 #undef DDC
-    if (!ok) printf("No EDID: I2C status 0x%x\n", s);
+    if (!ok) printf("No answer from I2C device 0x%x: status 0x%x\n", device, s);
     return ok;
+}
+bool read_edid(const Gpu &g, const Hdmi &port, uint32_t block, uint8_t *out) {
+    const uint8_t from = uint8_t(block * 128);
+    return ddc_transfer(g, port, 0x50, &from, 1, out, 128);
+}
+// The monitor's EDID (the first two blocks) and what it says.
+bool read_monitor(const Gpu &g, const Hdmi &port, windfall::Monitor &m, std::vector<uint8_t> &e) {
+    e.assign(128, 0);
+    if (!read_edid(g, port, 0, e.data())) return false;
+    if (e[126]) {
+        e.resize(256);
+        if (!read_edid(g, port, 1, e.data() + 128)) e.resize(128);
+    }
+    return windfall::read_monitor(e.data(), e.size(), m) || (printf("The EDID is damaged\n"), false);
 }
 
 // The firmware's memory, in the part of VRAM this code keeps for itself: 64 KiB per window.
@@ -173,73 +190,101 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
 }
 
 constexpr uint32_t kDmubVbios = 128; // DMUB_CMD__VBIOS; its sub types are dmub_cmd_vbios_type
-constexpr uint32_t kDvi = 2;         // ATOM_ENCODER_MODE_DVI, as UEFI drives HDMI monitors: no audio, no info frames
+// ATOM_ENCODER_MODE_DVI, as UEFI drives HDMI monitors at 1920x1080 (no audio, no info frames), and _HDMI, which faster
+// links need
+constexpr uint32_t kDvi = 2, kHdmi = 3;
+constexpr uint32_t kDviMax = 165000, kUnscrambledMax = 340000; // kHz
+constexpr uint32_t encoder_mode(uint32_t khz) { return khz > kDviMax ? kHdmi : kDvi; }
 
 bool set_pixel_clock(const Gpu &g, const Hdmi &port, uint32_t khz) { // set_pixel_clock_v7
     uint8_t p[16] = {};
     const uint32_t clk = khz * 10;
     memcpy(p, &clk, 4);
     p[4] = uint8_t(20 + port.phy); // ATOM_COMBOPHY_PLL0
-    p[5] = port.encoder, p[6] = kDvi;
+    p[5] = port.encoder, p[6] = uint8_t(encoder_mode(khz));
     return dmub_command(g, "pixel clock", kDmubVbios, 2, p, sizeof p); // crtc_id 0, no deep color
 }
 bool set_up_encoder(const Gpu &g, uint32_t khz) { // encoder_control_digx_v1_5
-    uint8_t p[12] = {0, 0x0f, uint8_t(kDvi), 4};  // DIG0, ATOM_ENCODER_CMD_STREAM_SETUP, 4 lanes
+    uint8_t p[12] = {0, 0x0f, uint8_t(encoder_mode(khz)), 4};  // DIG0, ATOM_ENCODER_CMD_STREAM_SETUP, 4 lanes
     const uint32_t clk = khz / 10;
     memcpy(p + 4, &clk, 4);
     p[8] = 2; // PANEL_8BIT_PER_COLOR
     return dmub_command(g, "encoder", kDmubVbios, 0, p, sizeof p);
 }
 bool transmitter(const Gpu &g, const Hdmi &port, bool on, uint32_t khz) { // transmitter_control_v1_6
-    uint8_t p[60] = {uint8_t(port.phy), on, uint8_t(kDvi), 4};
+    uint8_t p[60] = {uint8_t(port.phy), on, uint8_t(encoder_mode(khz)), 4};
     const uint32_t clk = khz / 10;
     memcpy(p + 4, &clk, 4);
     p[8] = uint8_t(port.hpd + 1), p[9] = 1; // front end DIG0
     return dmub_command(g, on ? "transmitter on" : "transmitter off", kDmubVbios, 1, p, sizeof p);
 }
 
-// 1920x1080 at 60 Hz on pipe 0, for a boot whose UEFI set no mode or one this code can't show: the values UEFI
-// writes on a RX 6700 XT when a monitor is connected. What stays at its default (the same on an unused pipe, or
-// after reset_pipe0) is left out. Linux's order: dcn20_enable_stream_timing, then the pipe.
+// Any mode on pipe 0, as a linear 32-bit surface shown 1:1. The values without a formula are UEFI's on a RX 6700 XT at
+// 1920x1080. What stays at its default (the same on an unused pipe, or after reset_pipe0) is left out. Linux's order:
+// dcn20_enable_stream_timing, then the pipe.
+constexpr uint32_t kMaxPixels = 4096 * 2304, kSurfaceBytes = 32 * kMiB; // the scanout buffers are this far apart
+uint32_t pitch_pixels(const windfall::Mode &m) { return (uint32_t(m.hdisplay) + 63) & ~63u; } // 256 bytes
 struct Pipe0Value { uint32_t reg, value; };
 #define P0(name, value) {REG(DMU, name), value}
-void write_pipe0(const Gpu &g) {
+void write_pipe0(const Gpu &g, const windfall::Mode &m) {
+    const uint32_t w = m.hdisplay, h = m.vdisplay, size = h << 16 | w;
+    // The engine counts from the start of the sync pulses
+    const uint32_t hStart = m.htotal - (m.hsync_start - w), hEnd = hStart - w, hBlank = hEnd << 16 | hStart;
+    const uint32_t vStart = m.vtotal - (m.vsync_start - h), vEnd = vStart - h, vBlank = vEnd << 16 | vStart;
+    // The next frame's fetch starts 193 us before its first line, UEFI's 13 lines, and is 44 us shorter
+    const double lineUs = m.htotal * 1000.0 / m.clock;
+    const uint32_t startup = std::min<uint32_t>(uint32_t(std::ceil(192.5 / lineUs)), m.vtotal - h - 1);
+    const uint32_t prefetch = std::min<uint32_t>(startup - std::min<uint32_t>(uint32_t(std::ceil(44 / lineUs)), startup - 1), 63);
+    const uint32_t offset = (m.htotal + 2u) / 4, width = std::min<uint32_t>(uint32_t(uint64_t(320) * m.clock / 148500), 1023);
+    const uint32_t ready = uint32_t(uint64_t(300) * m.clock / 148500);
+    // display_rq_dlg_calc_30.c, in cycles of the hub's timer: the 100 MHz crystal over REFDIV
+    const uint32_t div = std::max(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) & 0xf, 1u);
+    const double ref = 100000.0 / div / m.clock;
+    const uint32_t behindScaler = uint32_t(214 * ref); // the pipe's delay in pixels at a display clock like the mode's
+    const uint32_t vblankTtu = std::min<uint32_t>(0x50aa, uint32_t((m.vtotal - h) * lineUs * 0.6 * 100 / div));
+    const uint32_t lines = std::min<uint32_t>(8, 2744 / ((w + 5) / 6)); // the line buffer holds this many
     const Pipe0Value values[] = {
         P0(HUBP0_HUBP_CLK_CNTL, 0x00f11111), P0(DPP_TOP0_DPP_CONTROL, 0x70000010), P0(OPP_PIPE0_OPP_PIPE_CONTROL, 1),
-        // Timing: 2200 x 1125, borders none, sync at the start of the line and of the frame
+        // Timing: borders none, sync at the start of the line and of the frame
         P0(ODM0_OPTC_INPUT_GLOBAL_CONTROL, 1u << 12), // OPTC_UNDERFLOW_CLEAR
-        P0(OTG0_OTG_H_TOTAL, 2199), P0(OTG0_OTG_H_BLANK_START_END, 0x00c00840), P0(OTG0_OTG_H_SYNC_A, 0x002c0000),
-        P0(OTG0_OTG_V_TOTAL, 1124), P0(OTG0_OTG_V_BLANK_START_END, 0x00290461), P0(OTG0_OTG_V_SYNC_A, 0x00050000),
-        P0(OTG0_OTG_VSTARTUP_PARAM, 0x0000000d), P0(OTG0_OTG_VUPDATE_PARAM, 0x01400226),
-        P0(OTG0_OTG_VREADY_PARAM, 0x0000012c), P0(OTG0_OTG_GLOBAL_CONTROL2, 0),
-        P0(OTG0_OTG_STATIC_SCREEN_CONTROL, 0x02010000), P0(OTG0_OTG_DRR_CONTROL, 0x04650000),
-        P0(VTG0_CONTROL, 0x84610000),
+        P0(OTG0_OTG_H_TOTAL, m.htotal - 1u), P0(OTG0_OTG_H_BLANK_START_END, hBlank),
+        P0(OTG0_OTG_H_SYNC_A, uint32_t(m.hsync_end - m.hsync_start) << 16), P0(OTG0_OTG_H_SYNC_A_CNTL, m.nhsync),
+        P0(OTG0_OTG_V_TOTAL, m.vtotal - 1u), P0(OTG0_OTG_V_BLANK_START_END, vBlank),
+        P0(OTG0_OTG_V_SYNC_A, uint32_t(m.vsync_end - m.vsync_start) << 16), P0(OTG0_OTG_V_SYNC_A_CNTL, m.nvsync),
+        P0(OTG0_OTG_VSTARTUP_PARAM, startup), P0(OTG0_OTG_VUPDATE_PARAM, width << 16 | offset),
+        P0(OTG0_OTG_VREADY_PARAM, ready), P0(OTG0_OTG_GLOBAL_CONTROL2, 0),
+        P0(OTG0_OTG_STATIC_SCREEN_CONTROL, 0x02010000), P0(OTG0_OTG_DRR_CONTROL, uint32_t(m.vtotal) << 16),
+        P0(VTG0_CONTROL, 1u << 31 | vStart << 16 | (startup > vEnd + 1 ? startup - vEnd - 1 : 0)), // ENABLE, VCOUNT_INIT, FP2
         // Formatter, blender: pipe 0 alone, no dithering
-        P0(FMT0_FMT_BIT_DEPTH_CONTROL, 0), P0(DPG0_DPG_CONTROL, 0x30), P0(DPG0_DPG_DIMENSIONS, 0x07800438),
+        P0(FMT0_FMT_BIT_DEPTH_CONTROL, 0), P0(DPG0_DPG_CONTROL, 0x30), P0(DPG0_DPG_DIMENSIONS, w << 16 | h),
         P0(MPCC0_MPCC_TOP_SEL, 0), P0(MPCC0_MPCC_BOT_SEL, 0), P0(MPCC0_MPCC_OPP_ID, 0), P0(MPC_OUT0_MUX, 0x4000),
         // Scaler: 1:1
         P0(DSCL0_SCL_MODE, 1), P0(DSCL0_DSCL_CONTROL, 1), P0(DSCL0_DSCL_2TAP_CONTROL, 0x01110111),
         P0(DSCL0_SCL_HORZ_FILTER_SCALE_RATIO, 1u << 24), P0(DSCL0_SCL_VERT_FILTER_SCALE_RATIO, 1u << 24),
-        P0(DSCL0_SCL_BLACK_COLOR, 0), P0(DSCL0_DSCL_AUTOCAL, 0x100), P0(DSCL0_OTG_H_BLANK, 0x00c00840),
-        P0(DSCL0_OTG_V_BLANK, 0x00290461), P0(DSCL0_RECOUT_SIZE, 0x04380780), P0(DSCL0_MPC_SIZE, 0x04380780),
-        P0(DSCL0_LB_MEMORY_CTRL, 0x08083f00), P0(CM0_CM_CONTROL, 1), // CM_BYPASS
-        // Surface: 1920x1080, linear, 32 bits
-        P0(HUBP0_DCSURF_SURFACE_CONFIG, 8), P0(HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION, 0x04380780),
-        P0(HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION, 0x04380780), P0(HUBP0_DCHUBP_REQ_SIZE_CONFIG, 0x055d0300),
-        P0(HUBPREQ0_DCSURF_SURFACE_PITCH, 1920), P0(HUBPREQ0_DCN_SURF0_TTU_CNTL0, 0x08000000),
-        P0(HUBPREQ0_PREFETCH_SETTINGS, 0x28080000), P0(HUBPREQ0_PREFETCH_SETTINGS_C, 0x00080000),
+        P0(DSCL0_SCL_BLACK_COLOR, 0), P0(DSCL0_DSCL_AUTOCAL, 0x100), P0(DSCL0_OTG_H_BLANK, hBlank),
+        P0(DSCL0_OTG_V_BLANK, vBlank), P0(DSCL0_RECOUT_SIZE, size), P0(DSCL0_MPC_SIZE, size),
+        P0(DSCL0_LB_MEMORY_CTRL, lines << 24 | lines << 16 | 0x3f00), P0(CM0_CM_CONTROL, 1), // CM_BYPASS
+        // Surface: linear, 32 bits
+        P0(HUBP0_DCSURF_SURFACE_CONFIG, 8), P0(HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION, size),
+        P0(HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION, size), P0(HUBP0_DCHUBP_REQ_SIZE_CONFIG, 0x055d0300),
+        P0(HUBPREQ0_DCSURF_SURFACE_PITCH, pitch_pixels(m)), P0(HUBPREQ0_DCN_SURF0_TTU_CNTL0, 0x08000000),
+        P0(HUBPREQ0_PREFETCH_SETTINGS, prefetch << 26 | 1u << 19), P0(HUBPREQ0_PREFETCH_SETTINGS_C, 1u << 19), // 1 line a line
         P0(HUBPREQ0_VBLANK_PARAMETERS_0, 0x301),
         // When it asks for memory, and how urgently
-        P0(HUBPREQ0_DCN_TTU_QOS_WM, 0x06920000), P0(HUBPREQ0_DCN_GLOBAL_TTU_CNTL, 0xe00050aa),
-        P0(HUBPREQ0_BLANK_OFFSET_0, 0x00130035), P0(HUBPREQ0_BLANK_OFFSET_1, 0x1136),
-        P0(HUBPREQ0_DST_DIMENSIONS, 0x0001e641), P0(HUBPREQ0_VBLANK_PARAMETERS_1, 0x1a4),
-        P0(HUBPREQ0_VBLANK_PARAMETERS_3, 0x1a4), P0(HUBPREQ0_NOM_PARAMETERS_0, 0x200),
-        P0(HUBPREQ0_NOM_PARAMETERS_1, 0xd249), P0(HUBPREQ0_NOM_PARAMETERS_4, 0x20),
-        P0(HUBPREQ0_NOM_PARAMETERS_5, 0xd24), P0(HUBPREQ0_REF_FREQ_TO_PIX_FREQ, 0x00014e5e),
+        P0(HUBPREQ0_DCN_TTU_QOS_WM, std::min<uint32_t>(uint32_t(4 * m.htotal * ref), 0x3fff) << 16),
+        P0(HUBPREQ0_DCN_GLOBAL_TTU_CNTL, 0xe0000000 | vblankTtu),
+        P0(HUBPREQ0_BLANK_OFFSET_0, vEnd << 16 | uint32_t(hEnd * ref)), P0(HUBPREQ0_BLANK_OFFSET_1, vStart * 4),
+        P0(HUBPREQ0_DST_DIMENSIONS, uint32_t(ref * m.htotal * 256)), P0(HUBPREQ0_DST_AFTER_SCALER, behindScaler),
+        P0(HUBPREQ0_VBLANK_PARAMETERS_1, 0x1a4), P0(HUBPREQ0_VBLANK_PARAMETERS_3, 0x1a4),
+        P0(HUBPREQ0_NOM_PARAMETERS_0, 0x200), P0(HUBPREQ0_NOM_PARAMETERS_1, 0xd249), P0(HUBPREQ0_NOM_PARAMETERS_4, 0x20),
+        P0(HUBPREQ0_NOM_PARAMETERS_5, 0xd24), P0(HUBPREQ0_REF_FREQ_TO_PIX_FREQ, uint32_t(ref * (1u << 19))),
         P0(HUBPREQ0_CURSOR_SETTINGS, 0x300), P0(HUBPRET0_HUBPRET_MEM_PWR_CTRL, 0x00100020),
         P0(CURSOR0_0_CURSOR_MEM_PWR_CTRL, 0x20),
     };
     for (const Pipe0Value &v : values) g.wr(v.reg, v.value);
+    const uint32_t hub = REG(DMU, HUBP0_DCHUBP_CNTL);
+    const bool late = startup - double(ready + width + offset) / m.htotal <= vEnd; // VREADY_AT_OR_AFTER_VSYNC
+    g.wr(hub, (g.rd(hub) & ~(1u << 8)) | uint32_t(late) << 8);
 }
 #undef P0
 
@@ -259,11 +304,75 @@ bool reset_pipe0(const Gpu &g) {
     return ok;
 }
 
-bool set_1080p(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
-    constexpr uint32_t kHz = 148500; // CEA-861 1920x1080 at 60 Hz
+// The display and pixel pipe clocks are one PLL's, divided (dcn20_update_clocks_update_dentist). The firmware leaves
+// 166 MHz. DIDs count from 8 in steps of 1/4 from 2, and from 64 in steps of 1/2 from 16.
+constexpr uint32_t kDisplayPllMHz = 3650, kBootDid = 76;
+constexpr uint32_t did_quarters(uint32_t did) { return did < 64 ? 8 + (did - 8) : 64 + (did - 64) * 2; }
+bool set_display_clocks(const Gpu &g, uint32_t khz) {
+    const uint32_t want = khz / 1000 * 103 / 100 + 1; // the link's spread and the clock's own ramp
+    uint32_t did = kBootDid;
+    while (did > 8 && kDisplayPllMHz * 4 / did_quarters(did) < want) --did;
+    const uint32_t mhz = kDisplayPllMHz * 4 / did_quarters(did), r = REG(DMU, DENTIST_DISPCLK_CNTL), before = g.rd(r) & 0x7f;
+    // More than the boot voltage is sure to carry (dcn3_02_soc's lowest state) has to be asked for
+    if (did < kBootDid && !display_power(g, mhz)) return false;
+    bool ok = true;
+    if (before != did) {
+        g.wr(r, (g.rd(r) & ~0x7fu) | did);
+        ok = wait_reg(g, r, 1u << 19, 1u << 19, 100); // DISPCLK_CHG_DONE
+    }
+    if ((g.rd(r) >> 24 & 0x7f) != did) {
+        g.wr(r, (g.rd(r) & ~(0x7fu << 24)) | did << 24);
+        ok &= wait_reg(g, r, 1u << 20, 1u << 20, 100); // DPPCLK_CHG_DONE
+    }
+    printf("Display clock %u MHz%s\n", mhz, ok ? "" : ": NOT reached");
+    return ok;
+}
+
+// HDMI mode's own packets, and scrambling above 340 MHz (enc3_stream_encoder_hdmi_set_stream_attribute, vpg3).
+void set_up_hdmi(const Gpu &g, const windfall::Mode &m) {
+    const uint32_t control = REG(DMU, DIG0_HDMI_CONTROL), vbi = REG(DMU, DIG0_HDMI_VBI_PACKET_CONTROL);
+    const uint32_t generic = REG(DMU, DIG0_HDMI_GENERIC_PACKET_CONTROL0), gc = REG(DMU, DIG0_HDMI_GC);
+    const bool hdmi = encoder_mode(m.clock) == kHdmi, fast = m.clock > kUnscrambledMax;
+    // KEEPOUT_MODE, NO_EXTRA_NULL_PACKET_FILLED, PACKET_GEN_VERSION; DATA_SCRAMBLE_EN, CLOCK_CHANNEL_RATE
+    g.wr(control, (g.rd(control) & ~0x31000006u) | 0x19 | (fast ? 6 : 0));
+    g.wr(generic, g.rd(generic) & ~3u);
+    if (!hdmi) return;
+    g.wr(vbi, g.rd(vbi) | 0x31); // NULL_SEND, GC_SEND, GC_CONT
+    g.wr(gc, g.rd(gc) & ~1u);    // AVMUTE
+    // The AVI info frame (CTA-861): RGB with the full range of values. The code of a 4K mode up to 30 Hz stays 0, as HDMI
+    // wants.
+    uint8_t p[36] = {0x82, 2, 13, 0, 0, 0x02, 0x08, 0x08};
+    for (const windfall::CtaMode &c : windfall::kCta)
+        if (c.mode.clock == m.clock && c.mode.hdisplay == m.hdisplay && c.mode.vdisplay == m.vdisplay &&
+            c.mode.htotal == m.htotal && !(m.vdisplay == 2160 && m.clock <= 297000))
+            p[8] = c.vic;
+    uint8_t sum = 0;
+    for (const uint8_t v : p) sum = uint8_t(sum + v);
+    p[4] = uint8_t(-sum);
+    g.wr(REG(DMU, VPG0_VPG_GENERIC_PACKET_ACCESS_CTRL), 0);
+    for (unsigned i = 0; i < 9; ++i) {
+        uint32_t v;
+        memcpy(&v, p + 4 * i, 4);
+        g.wr(REG(DMU, VPG0_VPG_GENERIC_PACKET_DATA), v);
+    }
+    g.wr(REG(DMU, VPG0_VPG_GSP_IMMEDIATE_UPDATE_CTRL), 1);
+    const uint32_t line = REG(DMU, DIG0_HDMI_GENERIC_PACKET_CONTROL1);
+    g.wr(line, (g.rd(line) & 0xffff0000u) | 2);
+    g.wr(generic, g.rd(generic) | 3); // GENERIC0_SEND, _CONT
+}
+
+// Scrambling is on both ends or on neither (link_ddc.c write_scdc_data).
+constexpr uint8_t kScdc = 0x54;
+bool set_monitor_scrambling(const Gpu &g, const Hdmi &port, bool on) {
+    const uint8_t source[] = {0x02, 1}, config[] = {0x20, uint8_t(on ? 3 : 0)}; // SCRAMBLING_ENABLE, a clock of 1/40
+    return ddc_transfer(g, port, kScdc, source, 2, nullptr, 0) && ddc_transfer(g, port, kScdc, config, 2, nullptr, 0);
+}
+
+bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall::Mode &m, const windfall::Monitor *monitor) {
     Hdmi port{};
     if (!find_hdmi(vbios, port) || !start_dmub(g, fwDir, vbios)) return false;
-    printf("Setting 1920x1080 at 60 Hz, %s\n", monitor_there(g, port) ? "for the connected monitor" : "without a monitor");
+    printf("Setting %ux%u at %.2f Hz, %.2f MHz, %s\n", m.hdisplay, m.vdisplay, m.millihertz() / 1000.0, m.clock / 1000.0,
+           monitor_there(g, port) ? "for the connected monitor" : "without a monitor");
     const uint32_t hub = REG(DMU, HUBP0_DCHUBP_CNTL), otg = REG(DMU, OTG0_OTG_CONTROL), clock = REG(DMU, OTG0_OTG_CLOCK_CONTROL);
     if (g.rd(otg) & 1) {
         g.wr(hub, g.rd(hub) | 1u); // HUBP_BLANK_EN
@@ -272,13 +381,66 @@ bool set_1080p(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
         g.wr(otg, g.rd(otg) & ~1u);
         sleep_us(40000);
     }
-    if (!reset_pipe0(g)) return false;
+    if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
+    const bool fast = m.clock > kUnscrambledMax;
+    if (monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
     g.wr(REG(DMU, OTG0_PIXEL_RATE_CNTL), 0); // from the PHY's PLL
-    if (!set_pixel_clock(g, port, kHz)) return false;
+    if (!set_pixel_clock(g, port, m.clock)) return false;
     g.wr(REG(DMU, ODM0_OPTC_INPUT_CLOCK_CONTROL), 2); // OPTC_INPUT_CLK_EN
     g.wr(clock, 1);                                    // OTG_CLOCK_EN
     if (!wait_reg(g, clock, 1u << 8, 1u << 8, 10)) return printf("The timing generator's clock does not start\n"), false;
-    write_pipe0(g);
+    write_pipe0(g, m);
     g.wr(otg, 0x301); // OTG_MASTER_EN
-    return set_up_encoder(g, kHz) && transmitter(g, port, true, kHz);
+    if (!set_up_encoder(g, m.clock)) return false;
+    set_up_hdmi(g, m);
+    if (!transmitter(g, port, true, m.clock)) return false;
+    if (fast) {
+        sleep_us(200000);
+        const uint8_t at = 0x21; // SCRAMBLER_STATUS
+        uint8_t status = 0;
+        if (!ddc_transfer(g, port, kScdc, &at, 1, &status, 1) || !(status & 1))
+            printf("The monitor does NOT report a scrambled signal\n");
+        else printf("The monitor reports a scrambled signal\n");
+    }
+    return true;
+}
+
+// The pipe reads frames of w x h and enlarges them to fit the mode, with black bars if the shapes differ: between two
+// pixels each way (dcn10_dpp_dscl.c, and dc_resource.c's calculate_init_and_vp).
+bool set_frame(const Gpu &g, const windfall::Mode &m, uint32_t w, uint32_t h) {
+    const uint32_t mw = m.hdisplay, mh = m.vdisplay;
+    if (w < 320 || h < 200 || w > mw || h > mh) return printf("Frames of %ux%u can't be shown at %ux%u\n", w, h, mw, mh), false;
+    const bool wide = w * mh >= h * mw;
+    const uint32_t ow = wide ? mw : w * mh / h & ~1u, oh = wide ? h * mw / w & ~1u : mh;
+    const auto ratio = [](uint32_t from, uint32_t to) { return uint32_t((uint64_t(from) << 19) / to); };
+    const uint32_t rh = ratio(w, ow), rv = ratio(h, oh), ih = (rh + (3u << 19)) / 2, iv = (rv + (3u << 19)) / 2; // two taps
+    const uint32_t lock = REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK);
+    g.wr(lock, 1); // all of it in one vertical blank
+    const bool held = wait_reg(g, lock, 1u << 8, 1u << 8, 40);
+    const Pipe0Value values[] = {
+        {REG(DMU, DSCL0_SCL_HORZ_FILTER_SCALE_RATIO), rh << 5}, {REG(DMU, DSCL0_SCL_HORZ_FILTER_SCALE_RATIO_C), rh << 5},
+        {REG(DMU, DSCL0_SCL_VERT_FILTER_SCALE_RATIO), rv << 5}, {REG(DMU, DSCL0_SCL_VERT_FILTER_SCALE_RATIO_C), rv << 5},
+        {REG(DMU, DSCL0_SCL_HORZ_FILTER_INIT), ih << 5}, {REG(DMU, DSCL0_SCL_HORZ_FILTER_INIT_C), ih << 5},
+        {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT), iv << 5}, {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT_C), iv << 5},
+        {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT_BOT), (iv + rv) << 5}, {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT_BOT_C), (iv + rv) << 5},
+        {REG(DMU, DSCL0_SCL_TAP_CONTROL), 0x1111}, // two taps
+        {REG(DMU, DSCL0_DSCL_2TAP_CONTROL), w == ow && h == oh ? 0x01110111u : 0x00010001u}, // UEFI's; no sharpening
+        {REG(DMU, DSCL0_RECOUT_START), (mh - oh) / 2 << 16 | (mw - ow) / 2}, {REG(DMU, DSCL0_RECOUT_SIZE), oh << 16 | ow},
+        {REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), h << 16 | w}, {REG(DMU, HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION), h << 16 | w},
+        {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), (w + 63) & ~63u},
+    };
+    for (const Pipe0Value &v : values) g.wr(v.reg, v.value);
+    g.wr(lock, 0);
+    printf("Frames of %ux%u, shown at %ux%u%s\n", w, h, ow, oh, held ? "" : " (without the lock)");
+    return true;
+}
+
+// The modes this code can show, of those the monitor lists.
+std::vector<windfall::Mode> usable_modes(const windfall::Monitor &m) {
+    std::vector<windfall::Mode> out;
+    for (const windfall::Mode &a : m.modes)
+        if (a.hdisplay >= 1024 && a.vdisplay >= 720 && a.hdisplay % 2 == 0 && a.clock <= 600000 &&
+            uint32_t(a.hdisplay) * a.vdisplay <= kMaxPixels && uint64_t(pitch_pixels(a)) * a.vdisplay * 4 <= kSurfaceBytes)
+            out.push_back(a);
+    return out;
 }

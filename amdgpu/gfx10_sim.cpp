@@ -4,12 +4,14 @@
 // addresses and the packets; it can't tell whether real hardware agrees. The firmware files are made up.
 // Usage: gfx10_sim DIR   (DIR receives the firmware files)
 #include "gfx10.hpp"
+#include "modes.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <string>
 #include <string>
 #include <vector>
 
@@ -45,11 +47,12 @@ const Block kBlocks[kIps] = {
 };
 #define REG(ip, name) (kBlocks[ip].base[mm##name##_BASE_IDX] + mm##name)
 
-enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN, REFUSE_POWER, kFaults };
+enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN, REFUSE_POWER, REFUSE_FETCH, kFaults };
 const char *const kFaultNames[] = {"a good card", "a card that is not posted", "a PSP that already runs",
                                    "no discovery table", "a refused image", "an RLC that never finishes",
-                                   "a shader with one wrong result", "a fan control that stays off", "a refused power table"};
-bool goes_on(Fault f) { return f == NONE || f == NO_FAN || f == REFUSE_POWER; } // without power management, if need be
+                                   "a shader with one wrong result", "a fan control that stays off", "a refused power table",
+                                   "a refused display clock"};
+bool goes_on(Fault f) { return f == NONE || f == NO_FAN || f == REFUSE_POWER || f == REFUSE_FETCH; } // without power management, if need be
 
 struct Card {
     Fault fault = NONE;
@@ -64,6 +67,7 @@ struct Card {
     DpmActivityMonitorCoeffInt_t burst{};
     static constexpr uint32_t kBurstTable = TABLE_ACTIVITY_MONITOR_COEFF | WORKLOAD_PPLIB_CUSTOM_BIT << 16;
     uint32_t memory = 0; // MHz it is held at
+    uint32_t held[PPCLK_COUNT] = {}; // the display's clocks
     std::vector<uint8_t> i2c; // the I2C block's buffer
     uint32_t i2cAt = 0, i2cWritten = 0;
     std::vector<uint32_t> display; // the display firmware's commands: sub type, then the first payload dwords
@@ -257,37 +261,57 @@ struct Card {
         if (r == REG(NBIO, PCIE_DATA2)) return reg[REG(NBIO, PCIE_INDEX2)] == (0x03b00000 | 0x3010024) ? smu : 0;
         return reg[r];
     }
-    // One monitor with a two-block EDID on DDC4, whose bytes are their own index, with right checksums.
-    static uint8_t edid(uint32_t i) {
-        const uint32_t k = i % 128;
-        if (k == 126) return i < 128;
-        if (k < 127) return uint8_t(i);
-        uint8_t sum = 0;
-        for (uint32_t n = i - 127; n < i; ++n) sum = uint8_t(sum + edid(n));
-        return uint8_t(-sum);
+    // One 4K monitor with HDMI 2.0 on DDC4: 3840x2160 at 60 Hz preferred, and 2560x1440, 1920x1080 and 1280x720
+    static std::vector<uint8_t> edid() {
+        std::vector<uint8_t> e(256);
+        const auto put = [&](size_t at, std::initializer_list<int> v) { for (const int x : v) e[at++] = uint8_t(x); };
+        put(0, {0, 255, 255, 255, 255, 255, 255, 0, 0x5c, 0x85, 1, 0});
+        for (unsigned i = 38; i < 54; ++i) e[i] = 1;
+        put(38, {0xa9, 0xc0});                                                                 // 1600x900 at 60 Hz
+        put(54, {0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0, 0, 0, 0, 0, 0, 0x1e});
+        put(72, {0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0, 0, 0, 0, 0, 0, 0x1a});
+        put(90, {0, 0, 0, 0xfc, 0, 'S', 'i', 'm', ' ', '4', 'K', '\n', ' ', ' ', ' ', ' ', ' ', ' '});
+        put(126, {1});
+        put(128, {2, 3, 4 + 6 + 8 + 8, 0, 0x45, 97, 95, 0x90, 4, 107, 0x67, 0x03, 0x0c, 0, 0x10, 0, 0, 0x3c,
+                  0x67, 0xd8, 0x5d, 0xc4, 1, 0x78, 0x80, 0});
+        for (const size_t b : {0, 128}) {
+            uint8_t sum = 0;
+            for (unsigned i = 0; i < 127; ++i) sum = uint8_t(sum + e[b + i]);
+            e[b + 127] = uint8_t(-sum);
+        }
+        return e;
+    }
+    uint8_t scdc[256] = {}; // the monitor's scrambling registers
+    void i2c_transfer(uint32_t control) {
+        const uint32_t setup = reg[REG(DMU, DC_I2C_DDC4_SETUP)], first = reg[REG(DMU, DC_I2C_TRANSACTION0)];
+        const uint32_t second = reg[REG(DMU, DC_I2C_TRANSACTION1)], count = first >> 16;
+        const bool reads = control >> 20 & 3;
+        if ((control >> 8 & 7) != 3 || !(setup >> 6 & 1)) bad("I2C on a line without a monitor", control);
+        if ((first & 0xffff) != (reads ? 0x1100u : 0x3100u) || !count || i2cWritten != count + 1 + reads) bad("odd I2C transactions", first);
+        i2cWritten = 0;
+        const uint8_t to = i2c[0] >> 1, at = i2c[1];
+        reg[REG(DMU, DC_I2C_SW_STATUS)] = to == 0x50 || to == 0x54 ? 4 : 0x100;
+        if (to == 0x54 && !reads) scdc[at] = i2c[2];
+        scdc[0x21] = scdc[0x20] == 3 && reg[REG(DMU, DIG0_HDMI_CONTROL)] >> 1 & 1; // the signal has to be scrambled too
+        if (!reads) return;
+        if ((second & 0xffff) != 0x3101 || i2c[count + 1] != (i2c[0] | 1)) bad("odd I2C read", second);
+        for (uint32_t i = 0; i < second >> 16; ++i) i2c[count + 2 + i] = to == 0x54 ? scdc[uint8_t(at + i)] : edid()[(at + i) % 256];
     }
     void display_engine(uint32_t r, uint32_t v) {
         if (r == REG(DMU, DC_I2C_ARBITRATION)) reg[r] = v >> 21 & 1 ? 1 : v >> 20 & 1 ? 5 : reg[r];
         if (r == REG(DMU, DC_I2C_DATA)) {
             if (v >> 31) i2cAt = v >> 16 & 0x3ff;
             if (v & 1) return;
-            i2c.resize(259), i2c[i2cAt++] = uint8_t(v >> 8), ++i2cWritten;
+            i2c.resize(300), i2c[i2cAt++] = uint8_t(v >> 8), ++i2cWritten;
         }
-        if (r == REG(DMU, DC_I2C_CONTROL) && v & 1) {
-            const uint32_t setup = reg[REG(DMU, DC_I2C_DDC4_SETUP)];
-            if ((v >> 8 & 7) != 3 || !(setup >> 6 & 1)) bad("I2C on a line without a monitor", v);
-            if (i2cWritten != 3 || i2c[0] != 0xa0 || i2c[2] != 0xa1) bad("odd I2C transactions", i2cWritten);
-            if (reg[REG(DMU, DC_I2C_TRANSACTION0)] != 0x11100 || reg[REG(DMU, DC_I2C_TRANSACTION1)] != 0x803101) bad("odd I2C lengths", v);
-            for (uint32_t i = 0; i < 128; ++i) i2c[3 + i] = edid(i2c[1] + i);
-            i2cWritten = 0;
-            reg[REG(DMU, DC_I2C_SW_STATUS)] = 4;
-        }
+        if (r == REG(DMU, DC_I2C_CONTROL) && v & 1) i2c_transfer(v);
         for (const auto &[gate, state] : {std::pair{REG(DMU, DOMAIN0_PG_CONFIG), REG(DMU, DOMAIN0_PG_STATUS)},
                                           std::pair{REG(DMU, DOMAIN1_PG_CONFIG), REG(DMU, DOMAIN1_PG_STATUS)}})
             if (r == gate) {
                 if (!(reg[REG(DMU, DC_IP_REQUEST_CNTL)] & 1)) bad("a pipe's power switched without asking", v);
                 reg[state] = v >> 8 & 1 ? 2u << 30 : 0;
             }
+        if (r == REG(DMU, DENTIST_DISPCLK_CNTL)) reg[r] = v | 3u << 19;
         if (r == REG(DMU, OTG0_OTG_CLOCK_CONTROL)) reg[r] = v | (v & 1) << 8;
         if (r == REG(DMU, OTG0_OTG_CONTROL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
         if (r == REG(DMU, DMCUB_GPINT_DATAIN1) && v == 0x10020000) reg[REG(DMU, DMCUB_SCRATCH7)] = 0xdeaddead;
@@ -319,6 +343,15 @@ struct Card {
         if (r == REG(MP1, MP1_SMN_C2PMSG_66)) {
             const uint32_t result = smu_message(v, reg[REG(MP1, MP1_SMN_C2PMSG_82)], reg[REG(MP1, MP1_SMN_C2PMSG_82)]);
             reg[REG(MP1, MP1_SMN_C2PMSG_90)] = result;
+        }
+        if (r == REG(MP1, MP1_SMN_C2PMSG_74)) { // the display driver's mailbox
+            uint32_t &arg = reg[REG(MP1, MP1_SMN_C2PMSG_51)];
+            const uint32_t clk = arg >> 16;
+            const bool display = clk == PPCLK_DCEFCLK || clk == PPCLK_DISPCLK || clk == PPCLK_PIXCLK;
+            if (v != 9 || !display) bad("odd display clock message", v << 24 | clk);
+            const bool ok = smu && fault != REFUSE_FETCH && display && features >> FEATURE_DPM_DCEFCLK_BIT & 1;
+            arg = ok ? held[clk] = arg & 0xffff : 0;
+            reg[REG(MP1, MP1_SMN_C2PMSG_52)] = ok ? 1 : 0xff;
         }
         if (r == REG(GC, CP_RB0_WPTR) && v) command_processor(v);
     }
@@ -359,13 +392,14 @@ struct Card {
             features = fault == NO_FAN ? allowed & ~(1ull << FEATURE_FAN_CONTROL_BIT) : allowed;
             break;
         case PPSMC_MSG_DisableAllSmuFeatures: features = 0; break;
+        case PPSMC_MSG_DisableSmuFeaturesLow: features &= ~uint64_t(arg); break;
         case PPSMC_MSG_GetRunningSmuFeaturesLow: answer = uint32_t(features); break;
         case PPSMC_MSG_GetRunningSmuFeaturesHigh: answer = uint32_t(features >> 32); break;
         case PPSMC_MSG_GetMinDpmFreq: answer = 500; break;
         case PPSMC_MSG_GetMaxDpmFreq: answer = arg >> 16 == PPCLK_UCLK ? 1000 : 2854; break;
         case PPSMC_MSG_SetHardMinByFreq:
-            if (arg >> 16 != PPCLK_UCLK || !(features & 1ull << FEATURE_DPM_UCLK_BIT)) bad("odd clock to hold", arg);
-            memory = arg & 0xffff;
+            if (arg >> 16 == PPCLK_UCLK && features >> FEATURE_DPM_UCLK_BIT & 1) memory = arg & 0xffff;
+            else return PPSMC_Result_Failed; // as the real card answers for the display's clocks
             break;
         case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
             if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
@@ -516,12 +550,85 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
                                      0, 12, 0x04020f00, 14850, 2,          // DIG0, 4 lanes, 8 bits
                                      1, 60, 0x04020100, 14850, 0x104};     // transmitter on
     if (c.display != want) return false;
-    // No mode of UEFI's: 1920x1080 with the same commands, but nothing to switch off first
+    // No mode of UEFI's: 1920x1080 with the same commands, but nothing to switch off first, and UEFI's timing
+    const auto is = [&](std::initializer_list<std::pair<uint32_t, uint32_t>> values) {
+        bool ok = true;
+        for (const auto &[r, v] : values)
+            if (c.reg[r] != v) printf("  register 0x%x holds 0x%x, not 0x%x\n", r, c.reg[r], v), ok = false;
+        return ok;
+    };
     c.display.clear();
-    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0;
-    return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) &&
-           c.display == std::vector<uint32_t>(want.begin() + 5, want.end()) && c.reg[REG(DMU, OTG0_OTG_H_TOTAL)] == 2199 &&
-           c.reg[REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS)] == uint32_t(kFbMc + (16u << 20));
+    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
+    c.reg[REG(DMU, DENTIST_DISPCLK_CNTL)] = 0x4c194c4c, c.reg[REG(DMU, DIG0_HDMI_CONTROL)] = 0x00010011;
+    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) || c.display != std::vector<uint32_t>(want.begin() + 5, want.end()) ||
+        !is({{REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0x00c00840},
+             {REG(DMU, OTG0_OTG_H_SYNC_A), 0x002c0000}, {REG(DMU, OTG0_OTG_V_TOTAL), 1124},
+             {REG(DMU, OTG0_OTG_V_BLANK_START_END), 0x00290461}, {REG(DMU, OTG0_OTG_V_SYNC_A), 0x00050000},
+             {REG(DMU, OTG0_OTG_VSTARTUP_PARAM), 13}, {REG(DMU, OTG0_OTG_VUPDATE_PARAM), 0x01400226},
+             {REG(DMU, OTG0_OTG_VREADY_PARAM), 300}, {REG(DMU, VTG0_CONTROL), 0x84610000},
+             {REG(DMU, OTG0_OTG_DRR_CONTROL), 0x04650000}, {REG(DMU, DSCL0_LB_MEMORY_CTRL), 0x08083f00},
+             {REG(DMU, HUBPREQ0_PREFETCH_SETTINGS), 0x28080000}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1920},
+             {REG(DMU, DPG0_DPG_DIMENSIONS), 0x07800438}, {REG(DMU, DSCL0_RECOUT_SIZE), 0x04380780},
+             {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
+        return false;
+    // 4K at 60 Hz: 594 MHz, HDMI mode, scrambled at both ends, the display clocks raised with the SMU's consent
+    c.display.clear();
+    const std::vector<uint32_t> fast{1, 60, 0x04020000, 0, 0x104, 2, 16, 5940000, 0x00031e14, 0,
+                                     0, 12, 0x04030f00, 59400, 2, 1, 60, 0x04030100, 59400, 0x104};
+    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {3840, 2160, 0}) || c.display != fast ||
+        !is({{REG(DMU, OTG0_OTG_H_TOTAL), 4399}, {REG(DMU, OTG0_OTG_V_TOTAL), 2249},
+             {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 3840}, {REG(DMU, DSCL0_LB_MEMORY_CTRL), 0x04043f00},
+             {REG(DMU, DIG0_HDMI_CONTROL), 0x0001001f}, {REG(DMU, DENTIST_DISPCLK_CNTL), 0x17194c17 | 3u << 19}}) ||
+        c.scdc[0x20] != 3 || c.held[PPCLK_DISPCLK] < 594 || c.held[PPCLK_PIXCLK] != c.held[PPCLK_DISPCLK])
+        return false;
+    // macOS picks the modes: the one that is there already, one without scrambling, the first again; then a replug
+    unsigned offered = 0, held = 0, asked = 0;
+    std::vector<uint32_t> rates;
+    pectin::amdgpu::DisplayHost host;
+    host.modes = [&](const wf_display &d) {
+        ++offered;
+        return d.count == 6 && d.modes[0].clock == 594000 && d.modes[1].negative == 2 && d.edid[0] == 0 && d.edid[1] == 0xff;
+    };
+    host.wanted = [&]() -> pectin::amdgpu::DisplayPick {
+        ++asked;
+        if (asked == 7) c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0, c.scdc[0x20] = 0;
+        if (asked == 9) c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
+        if (asked < 3) return {1, 0, 3840, 2160};
+        if (asked < 5) return {2, 1, 2560, 1440};
+        return {3, 0, asked > 11 ? 1280u : 3840u, asked > 11 ? 1024u : 2160u}; // at last smaller frames of another shape
+    };
+    host.hold = [&] { ++held; };
+    host.shown = [&](uint32_t mhz) { rates.push_back(mhz); };
+    if (pectin::amdgpu::gfx10_display_watch(bus, dir, vbios, host, 14) || offered != 1 || held != 3 || c.scdc[0x20] != 3 ||
+        rates.size() != 3 || rates[0] < 59900 || rates[0] >= 60000 || rates[1] != 60000 || rates[2] != 60000)
+        return printf("SIM: display-watch offered %u times, set %u modes\n", offered, held), false;
+    if (!is({{REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), 1024u << 16 | 1280}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1280},
+             {REG(DMU, DSCL0_RECOUT_SIZE), 2160u << 16 | 2700}, {REG(DMU, DSCL0_RECOUT_START), 570},
+             {REG(DMU, DSCL0_SCL_HORZ_FILTER_SCALE_RATIO), uint32_t((1280ull << 19) / 2700) << 5},
+             {REG(DMU, DSCL0_SCL_TAP_CONTROL), 0x1111}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0}}))
+        return false;
+    // 1440p, whose vertical sync is negative, unscrambled again; then a mode the monitor doesn't list
+    return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
+           is({{REG(DMU, OTG0_OTG_H_SYNC_A_CNTL), 0}, {REG(DMU, OTG0_OTG_V_SYNC_A_CNTL), 1},
+               {REG(DMU, DIG0_HDMI_CONTROL), 0x00010019}}) &&
+           pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1200, 0});
+}
+
+bool check_modes() {
+    windfall::Monitor m;
+    const std::vector<uint8_t> e = Card::edid();
+    if (!windfall::read_monitor(e.data(), e.size(), m) || strcmp(m.name, "Sim 4K") || !m.hdmi || !m.scdc || m.maxClock != 600000)
+        return false;
+    std::string list;
+    for (const windfall::Mode &a : m.modes)
+        list += std::to_string(a.hdisplay) + "x" + std::to_string(a.vdisplay) + "@" + std::to_string((a.millihertz() + 500) / 1000) + " ";
+    printf("%s\n", list.c_str());
+    if (list != "3840x2160@60 2560x1440@60 3840x2160@30 1920x1080@60 1280x720@60 1600x900@60 ") return false;
+    std::vector<uint8_t> old = e; // the same monitor without its HDMI Forum block: 300 MHz, no 4K at 60 Hz
+    old[128 + 18] = 0x07, old[255] = uint8_t(old[255] + 0x60);
+    if (!windfall::read_monitor(old.data(), old.size(), m) || m.scdc || m.maxClock != 300000 || m.modes[0].hdisplay != 2560) return false;
+    old[20] ^= 1; // a damaged first block
+    return !windfall::read_monitor(old.data(), old.size(), m);
 }
 
 int main(int argc, char **argv) {
@@ -537,6 +644,7 @@ int main(int argc, char **argv) {
     board[0] = 296 & 0xff, board[1] = 296 >> 8;
     board[4 + offsetof(PPTable_t, GpioScl) - offsetof(PPTable_t, I2cControllers)] = 0x5c;
     unsigned failed = 0;
+    if (!check_modes()) printf("SIM FAIL: the modes of an EDID\n"), ++failed;
     for (int f = 0; f < kFaults; ++f) {
         printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);
         Card c{Fault(f)};
@@ -546,9 +654,12 @@ int main(int argc, char **argv) {
         pectin::amdgpu::Gfx10Vbios vbios{};
         vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
-        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, f == NONE ? 5 : -1) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, f == NONE ? 5 : -1) != (f == NONE || f == REFUSE_FETCH ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
         if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
         if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
+        if (f == REFUSE_FETCH && (!c.features || c.features >> FEATURE_DPM_DCEFCLK_BIT & 1))
+            c.bad("a refused display clock takes the wrong features with it", c.features);
+        if (f == NONE && !c.held[PPCLK_DCEFCLK]) c.bad("the fetch clock is not held", 0);
         if (f == NONE && c.memory != 1000) c.bad("the memory clock is not held at its highest", c.memory);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_display(c, bus, argv[1], vbios)) c.bad("the display controller got the wrong commands", c.display.size());
