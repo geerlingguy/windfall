@@ -1357,23 +1357,30 @@ int gfx10_display_status(const Bus &bus) {
 }
 
 // Shows the surface 16 MiB into VRAM in the mode UEFI set. The PSP's start only switches the timing generator off;
-// UEFI's timing, HDMI link and scaler setup all stay (macos-on-ampere navi-si-10).
-int gfx10_modeset(const Bus &bus) {
+// UEFI's timing, HDMI link and scaler setup all stay (macos-on-ampere navi-si-10). Without a mode of UEFI's (no monitor
+// at power-on), or with one this code can't show, or if own is true, it sets 1920x1080 itself: a monitor connected later
+// then just shows the desktop.
+int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
     int pipe = -1;
     for (unsigned i = 0; i < 6 && pipe < 0; ++i)
         if (g.rd(DCN_REG(OTG, OTG_H_TOTAL, i)) && g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, i))) pipe = int(i);
-    if (pipe < 0) {
-        printf("UEFI set no display mode on this card: connect the monitor before power-on\n");
-        return 1;
-    }
-    const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
-    const uint32_t w = size & 0xffff, h = size >> 16, pitch = g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff;
-    if (g.rd(DCN_REG(HUBP, DCSURF_SURFACE_CONFIG, pipe)) != 8 || uint64_t(pitch) * h * 4 > 8 * kMiB || pitch < w) {
-        printf("UEFI's surface is %ux%u, pitch %u, format 0x%x: not one this code shows\n", w, h, pitch,
-               g.rd(DCN_REG(HUBP, DCSURF_SURFACE_CONFIG, pipe)));
-        return 1;
+    uint32_t w = 0, h = 0, pitch = 0;
+    const auto shown = [&] {
+        const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
+        w = size & 0xffff, h = size >> 16, pitch = g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff;
+        const uint32_t format = g.rd(DCN_REG(HUBP, DCSURF_SURFACE_CONFIG, pipe));
+        if (format == 8 && uint64_t(pitch) * h * 4 <= 8 * kMiB && pitch >= w) return true;
+        printf("UEFI's surface is %ux%u, pitch %u, format 0x%x: not one this code shows\n", w, h, pitch, format);
+        return false;
+    };
+    if (pipe < 0) printf("UEFI set no display mode on this card\n");
+    if (own || pipe < 0 || !shown()) {
+        if (pipe > 0) return printf("UEFI's mode runs on pipe %d, not pipe 0\n", pipe), 1;
+        if (!set_1080p(g, fwDir, vbios)) return 1;
+        pipe = 0;
+        if (!shown()) return 1;
     }
     constexpr uint64_t kScanout = 16 * kMiB;
     const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
@@ -1389,7 +1396,7 @@ int gfx10_modeset(const Bus &bus) {
     g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe), uint32_t(mc >> 32)); // the low half latches both
     g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe), uint32_t(mc));
     const uint32_t hub = DCN_REG(HUBP, DCHUBP_CNTL, pipe), otg = DCN_REG(OTG, OTG_CONTROL, pipe);
-    g.wr(hub, g.rd(hub) & ~5u); // HUBP_BLANK_EN, HUBP_DISABLE
+    g.wr(hub, g.rd(hub) & ~0x1005u); // HUBP_BLANK_EN, HUBP_DISABLE, HUBP_TTU_DISABLE
     g.wr(otg, g.rd(otg) | 1u);  // OTG_MASTER_EN
     sleep_us(100000);
     print_display(g, "after the mode");

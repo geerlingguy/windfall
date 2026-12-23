@@ -197,3 +197,88 @@ bool transmitter(const Gpu &g, const Hdmi &port, bool on, uint32_t khz) { // tra
     p[8] = uint8_t(port.hpd + 1), p[9] = 1; // front end DIG0
     return dmub_command(g, on ? "transmitter on" : "transmitter off", kDmubVbios, 1, p, sizeof p);
 }
+
+// 1920x1080 at 60 Hz on pipe 0, for a boot whose UEFI set no mode or one this code can't show: the values UEFI
+// writes on a RX 6700 XT when a monitor is connected. What stays at its default (the same on an unused pipe, or
+// after reset_pipe0) is left out. Linux's order: dcn20_enable_stream_timing, then the pipe.
+struct Pipe0Value { uint32_t reg, value; };
+#define P0(name, value) {REG(DMU, name), value}
+void write_pipe0(const Gpu &g) {
+    const Pipe0Value values[] = {
+        P0(HUBP0_HUBP_CLK_CNTL, 0x00f11111), P0(DPP_TOP0_DPP_CONTROL, 0x70000010), P0(OPP_PIPE0_OPP_PIPE_CONTROL, 1),
+        // Timing: 2200 x 1125, borders none, sync at the start of the line and of the frame
+        P0(ODM0_OPTC_INPUT_GLOBAL_CONTROL, 1u << 12), // OPTC_UNDERFLOW_CLEAR
+        P0(OTG0_OTG_H_TOTAL, 2199), P0(OTG0_OTG_H_BLANK_START_END, 0x00c00840), P0(OTG0_OTG_H_SYNC_A, 0x002c0000),
+        P0(OTG0_OTG_V_TOTAL, 1124), P0(OTG0_OTG_V_BLANK_START_END, 0x00290461), P0(OTG0_OTG_V_SYNC_A, 0x00050000),
+        P0(OTG0_OTG_VSTARTUP_PARAM, 0x0000000d), P0(OTG0_OTG_VUPDATE_PARAM, 0x01400226),
+        P0(OTG0_OTG_VREADY_PARAM, 0x0000012c), P0(OTG0_OTG_GLOBAL_CONTROL2, 0),
+        P0(OTG0_OTG_STATIC_SCREEN_CONTROL, 0x02010000), P0(OTG0_OTG_DRR_CONTROL, 0x04650000),
+        P0(VTG0_CONTROL, 0x84610000),
+        // Formatter, blender: pipe 0 alone, no dithering
+        P0(FMT0_FMT_BIT_DEPTH_CONTROL, 0), P0(DPG0_DPG_CONTROL, 0x30), P0(DPG0_DPG_DIMENSIONS, 0x07800438),
+        P0(MPCC0_MPCC_TOP_SEL, 0), P0(MPCC0_MPCC_BOT_SEL, 0), P0(MPCC0_MPCC_OPP_ID, 0), P0(MPC_OUT0_MUX, 0x4000),
+        // Scaler: 1:1
+        P0(DSCL0_SCL_MODE, 1), P0(DSCL0_DSCL_CONTROL, 1), P0(DSCL0_DSCL_2TAP_CONTROL, 0x01110111),
+        P0(DSCL0_SCL_HORZ_FILTER_SCALE_RATIO, 1u << 24), P0(DSCL0_SCL_VERT_FILTER_SCALE_RATIO, 1u << 24),
+        P0(DSCL0_SCL_BLACK_COLOR, 0), P0(DSCL0_DSCL_AUTOCAL, 0x100), P0(DSCL0_OTG_H_BLANK, 0x00c00840),
+        P0(DSCL0_OTG_V_BLANK, 0x00290461), P0(DSCL0_RECOUT_SIZE, 0x04380780), P0(DSCL0_MPC_SIZE, 0x04380780),
+        P0(DSCL0_LB_MEMORY_CTRL, 0x08083f00), P0(CM0_CM_CONTROL, 1), // CM_BYPASS
+        // Surface: 1920x1080, linear, 32 bits
+        P0(HUBP0_DCSURF_SURFACE_CONFIG, 8), P0(HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION, 0x04380780),
+        P0(HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION, 0x04380780), P0(HUBP0_DCHUBP_REQ_SIZE_CONFIG, 0x055d0300),
+        P0(HUBPREQ0_DCSURF_SURFACE_PITCH, 1920), P0(HUBPREQ0_DCN_SURF0_TTU_CNTL0, 0x08000000),
+        P0(HUBPREQ0_PREFETCH_SETTINGS, 0x28080000), P0(HUBPREQ0_PREFETCH_SETTINGS_C, 0x00080000),
+        P0(HUBPREQ0_VBLANK_PARAMETERS_0, 0x301),
+        // When it asks for memory, and how urgently
+        P0(HUBPREQ0_DCN_TTU_QOS_WM, 0x06920000), P0(HUBPREQ0_DCN_GLOBAL_TTU_CNTL, 0xe00050aa),
+        P0(HUBPREQ0_BLANK_OFFSET_0, 0x00130035), P0(HUBPREQ0_BLANK_OFFSET_1, 0x1136),
+        P0(HUBPREQ0_DST_DIMENSIONS, 0x0001e641), P0(HUBPREQ0_VBLANK_PARAMETERS_1, 0x1a4),
+        P0(HUBPREQ0_VBLANK_PARAMETERS_3, 0x1a4), P0(HUBPREQ0_NOM_PARAMETERS_0, 0x200),
+        P0(HUBPREQ0_NOM_PARAMETERS_1, 0xd249), P0(HUBPREQ0_NOM_PARAMETERS_4, 0x20),
+        P0(HUBPREQ0_NOM_PARAMETERS_5, 0xd24), P0(HUBPREQ0_REF_FREQ_TO_PIX_FREQ, 0x00014e5e),
+        P0(HUBPREQ0_CURSOR_SETTINGS, 0x300), P0(HUBPRET0_HUBPRET_MEM_PWR_CTRL, 0x00100020),
+        P0(CURSOR0_0_CURSOR_MEM_PWR_CTRL, 0x20),
+    };
+    for (const Pipe0Value &v : values) g.wr(v.reg, v.value);
+}
+#undef P0
+
+// Switches the pipe's hub and scaler off and on again, which resets their registers (dcn20_hubp_pg_control).
+bool reset_pipe0(const Gpu &g) {
+    const uint32_t request = REG(DMU, DC_IP_REQUEST_CNTL), before = g.rd(request);
+    g.wr(request, 1); // IP_REQUEST_EN
+    bool ok = true;
+    for (const uint32_t gate : {1u << 8, 0u}) // DOMAIN_POWER_GATE
+        for (const auto &d : {Pipe0Value{REG(DMU, DOMAIN1_PG_CONFIG), REG(DMU, DOMAIN1_PG_STATUS)},
+                              Pipe0Value{REG(DMU, DOMAIN0_PG_CONFIG), REG(DMU, DOMAIN0_PG_STATUS)}}) {
+            g.wr(d.reg, gate);
+            ok &= wait_reg(g, d.value, 3u << 30, gate ? 2u << 30 : 0, 10); // DOMAIN_PGFSM_PWR_STATUS
+        }
+    g.wr(request, before);
+    if (!ok) printf("The display pipe does not switch off and on\n");
+    return ok;
+}
+
+bool set_1080p(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
+    constexpr uint32_t kHz = 148500; // CEA-861 1920x1080 at 60 Hz
+    Hdmi port{};
+    if (!find_hdmi(vbios, port) || !start_dmub(g, fwDir, vbios)) return false;
+    printf("Setting 1920x1080 at 60 Hz, %s\n", monitor_there(g, port) ? "for the connected monitor" : "without a monitor");
+    const uint32_t hub = REG(DMU, HUBP0_DCHUBP_CNTL), otg = REG(DMU, OTG0_OTG_CONTROL), clock = REG(DMU, OTG0_OTG_CLOCK_CONTROL);
+    if (g.rd(otg) & 1) {
+        g.wr(hub, g.rd(hub) | 1u); // HUBP_BLANK_EN
+        sleep_us(40000);
+        if (!transmitter(g, port, false, 0)) return false;
+        g.wr(otg, g.rd(otg) & ~1u);
+        sleep_us(40000);
+    }
+    if (!reset_pipe0(g)) return false;
+    g.wr(REG(DMU, OTG0_PIXEL_RATE_CNTL), 0); // from the PHY's PLL
+    if (!set_pixel_clock(g, port, kHz)) return false;
+    g.wr(REG(DMU, ODM0_OPTC_INPUT_CLOCK_CONTROL), 2); // OPTC_INPUT_CLK_EN
+    g.wr(clock, 1);                                    // OTG_CLOCK_EN
+    if (!wait_reg(g, clock, 1u << 8, 1u << 8, 10)) return printf("The timing generator's clock does not start\n"), false;
+    write_pipe0(g);
+    g.wr(otg, 0x301); // OTG_MASTER_EN
+    return set_up_encoder(g, kHz) && transmitter(g, port, true, kHz);
+}

@@ -2482,6 +2482,7 @@ void usage() {
             "       sudo pectin-amdgpu mirror | mirror-off   (the Astra, after modeset: show its screen on the card)\n"
             "       sudo pectin-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
             "       sudo pectin-amdgpu display-status | display-edid (Navi 22, read only)\n"
+            "       sudo pectin-amdgpu [--fw DIR] [--own-mode] modeset (Navi 22: UEFI's mode; 1920x1080 without one or with --own-mode)\n"
             "       sudo pectin-amdgpu [--fw DIR] display-link-off | display-link-on (Navi 22, HDMI at 1920x1080)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
@@ -2584,7 +2585,8 @@ uint32_t vram_width(const Device &dev) {
 
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile) {
+               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile,
+               bool ownMode) {
     pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                             dev.revision};
     const Rom rom{dev.rom};
@@ -2621,7 +2623,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         return dev.offline ? 0 : pectin::amdgpu::gfx10_status(bus);
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
-    if (cmd == "modeset") return pectin::amdgpu::gfx10_modeset(bus);
+    if (cmd == "modeset") return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode);
 #ifdef PECTIN_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
 #endif
@@ -2672,7 +2674,7 @@ int main(int argc, char **argv) {
     bool directLoad = false;
     int connectorIndex = -1;
     int crtcIndex = 0;
-    bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false, fullFrames = false;
+    bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false, fullFrames = false, ownMode = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     bool sclkSet = false;
     int profile = -1;
@@ -2735,6 +2737,7 @@ int main(int argc, char **argv) {
         else if (a == "--capture-main") captureMain = true;
         else if (a == "--scanout") scanout = true;
         else if (a == "--full-frames") fullFrames = true;
+        else if (a == "--own-mode") ownMode = true;
         else if ((a[0] != '-' || a == "-") && command && !video.path) video.path = argv[i];
         else if (a[0] != '-' && !command) command = argv[i];
         else usage();
@@ -2793,7 +2796,7 @@ int main(int argc, char **argv) {
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
-                                 sclkSet ? int(sclkMHz) : -1, profile);
+                                 sclkSet ? int(sclkMHz) : -1, profile, ownMode);
         atom::destroy(ctx);
         return r;
     }

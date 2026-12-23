@@ -34,7 +34,8 @@ uint32_t gfx10_memsize(const Bus &bus);
 bool gfx10_wait_boot(const Bus &bus);
 // Prints the IP discovery table and the PSP, SMU, RLC and CP state. Reads registers and VRAM only.
 int gfx10_status(const Bus &bus);
-int gfx10_modeset(const Bus &bus);         // UEFI's mode again, with a test pattern 16 MiB into VRAM
+// UEFI's mode again, or 1920x1080 if it set none (own: always), with a test pattern 16 MiB into VRAM
+int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own);
 int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios); // is a monitor connected, and its EDID
 // Switches the HDMI link and its pixel clock off, or on again for 1920x1080 at 60 Hz, through the display controller's
