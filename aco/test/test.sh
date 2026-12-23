@@ -91,6 +91,17 @@ else
     echo "$CODE"
     FAILED=1
 fi
+# A constant offset of -1 on a vector loaded in pieces: the next pieces' must not wrap to 0 and lose the carry
+"$ROOT/pectin-aco" --gfx 10 --air "$OUT/textures.air" --kernel bytes_below --local 64,1,1 -o "$OUT/k.paco" > /dev/null
+GFX=10
+CODE="$(disassemble)"
+if [ "$(grep -c 'global_load_ubyte' <<< "$CODE")" -ge 2 ] && ! grep -qE 's_add_u32 s[0-9]+, s[0-9]+, 0$' <<< "$CODE"; then
+    echo "bytes_below: PASS"
+else
+    echo "bytes_below: FAIL"
+    echo "$CODE"
+    FAILED=1
+fi
 # mix() and dot() need lowering before ACO, which only prints an error for what it can't select and goes on
 for GFX in 8 10; do
     for kernel in mix_floats dot_floats; do

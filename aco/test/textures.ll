@@ -12,6 +12,7 @@
 ;   grid_size:   b[0] = n.xyzz, n [[threads_per_grid]]
 ;   mix_floats:  b[0] = mix(b[0], b[1], b[2])                                     float4
 ;   dot_floats:  b[0].xy = dot(b[0], b[1]), dot(b[1], b[1]), fast and exact       float4
+;   bytes_below: d[i] = max(s[i - 1], s[i], s[i + 1])                             uchar buffers
 ;   size_level:  b[0] = uint4(t.get_width(), t.get_height(), t.get_num_mip_levels(), t.get_width(1))
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
@@ -193,7 +194,29 @@ define void @dot_floats(ptr addrspace(1) %b) {
   ret void
 }
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10, !36, !47, !51, !54}
+; three bytes from one below the index: read as one vector, in pieces
+define void @bytes_below(ptr addrspace(1) %s, ptr addrspace(1) %d, i32 %i) {
+  %i0 = sext i32 %i to i64
+  %im = add nsw i32 %i, -1
+  %i1 = sext i32 %im to i64
+  %ip = add nsw i32 %i, 1
+  %i2 = sext i32 %ip to i64
+  %p0 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 %i0
+  %p1 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 %i1
+  %p2 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 %i2
+  %a = load i8, ptr addrspace(1) %p1, align 1
+  %b = load i8, ptr addrspace(1) %p0, align 1
+  %c = load i8, ptr addrspace(1) %p2, align 1
+  %ab = icmp ugt i8 %a, %b
+  %m = select i1 %ab, i8 %a, i8 %b
+  %mc = icmp ugt i8 %m, %c
+  %r = select i1 %mc, i8 %m, i8 %c
+  %q = getelementptr inbounds i8, ptr addrspace(1) %d, i64 %i0
+  store i8 %r, ptr addrspace(1) %q, align 1
+  ret void
+}
+
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10, !36, !47, !51, !54, !91}
 !54 = !{ptr @dot_floats, !0, !52}
 !51 = !{ptr @mix_floats, !0, !52}
 !52 = !{!53}
@@ -242,3 +265,8 @@ define void @dot_floats(ptr addrspace(1) %b) {
 !48 = !{!49, !50}
 !49 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"t"}
 !50 = !{i32 1, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"p"}
+!91 = !{ptr @bytes_below, !0, !92}
+!92 = !{!93, !94, !95}
+!93 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"s"}
+!94 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"d"}
+!95 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
