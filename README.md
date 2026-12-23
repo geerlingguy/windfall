@@ -20,7 +20,7 @@ The Pi's RX 580 was capped at 110 W and 1100 MHz; the other cards had no added l
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp).
-- **RX 6700 XT:** measured with power management on. Geekbench 7 Metal stops in its first workload, on a shader
+- **RX 6700 XT:** the Llama runs used its power management. Geekbench 7 Metal stops in its first workload, on a shader
   instruction (`ffma_weak`) Windfall can't compile for this card yet.
 - **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
   HDMI port shows about 28 of those frames a second.
@@ -38,7 +38,7 @@ Tested cards:
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p, no hot-plug ([#47](https://github.com/geerlingguy/windfall/pull/47)) |
 | Metal compute | ✅ | ✅ | ✅ ([#42](https://github.com/geerlingguy/windfall/pull/42)) |
 | Metal textures | ✅ | ✅ | ❌ |
-| Power management | ✅ | ✅ | ❌ ([#50](https://github.com/geerlingguy/windfall/pull/50)) |
+| Power management | ✅ | ✅ | ✅ ([#50](https://github.com/geerlingguy/windfall/pull/50)) |
 
 Other cards, all untested. The PCI ID decides, not the name on the box.
 
