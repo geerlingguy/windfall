@@ -55,4 +55,9 @@ void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32
 void flip(void *ctx, uint32_t slot) noexcept;
 #endif
 
+#if WF_HOST_CAPS & WF_CAP_VGA
+// Waits until the GPU has reached fence seq: for the host's thread that copies out what vga_frame() brought.
+bool frame_done(void *ctx, uint32_t seq, uint32_t timeoutUs) noexcept;
+#endif
+
 } // namespace windfall
