@@ -47,6 +47,11 @@ fails at pipeline creation with an error.
   uses a buffer, the copy goes to VRAM with aligned stores if its hash changed
   since the two last matched. After the GPU writes a range, that range is read
   back. Stage 5 (GART, system-memory buffers) removes the copies.
+- **Shared buffers stay on the card until the app looks.** Until something calls
+  a shared buffer's `-contents`, the CPU can't see its memory, so what the GPU
+  writes isn't read back. The first call copies it, and from then on the buffer
+  is kept in step as above. `PECTIN_POLARIS_UNREAD=0` turns this off.
+  `PECTIN_POLARIS_STATS=1` lists what is still read back, by kernel and size.
 - **Managed buffers copy only what the app asks for.** With
   `MTLStorageModeManaged`, `didModifyRange:` says what goes to VRAM and
   `synchronizeResource:` what comes back, so nothing is hashed or read back

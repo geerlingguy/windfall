@@ -273,6 +273,74 @@ static void managed_checks(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCompu
     }
 }
 
+/* Shared buffers stay on the card until the app asks for their -contents, whenever that is. */
+static void unread_checks(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> vadd) {
+    const uint32_t sizes[2] = {1000, 12u << 20}; /* in the aperture, and above it (48 MiB) */
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t n = sizes[i];
+        float *init = malloc(n * 4);
+        for (uint32_t k = 0; k < n; ++k) init[k] = (float)(k & 0xffff);
+        id<MTLBuffer> a = [dev newBufferWithBytes:init length:n * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> c = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> d = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> part = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+        free(init);
+        if (!a || !c || !d || !part) {
+            check(NO, [NSString stringWithFormat:@"allocate four shared buffers of %u floats", n]);
+            return;
+        }
+        void (^add)(id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>) = ^(id<MTLBuffer> x, id<MTLBuffer> y, id<MTLBuffer> z) {
+            run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:vadd];
+                [e setBuffer:x offset:0 atIndex:0];
+                [e setBuffer:y offset:0 atIndex:1];
+                [e setBuffer:z offset:0 atIndex:2];
+                [e setBytes:&n length:4 atIndex:3];
+                [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(100, 1, 1)];
+            });
+        };
+        add(a, a, c); /* c = 2a */
+        add(c, a, d); /* d = 3a, from a c nobody has read */
+        const float *w = d.contents;
+        NSUInteger wrong = 0;
+        for (uint32_t k = 0; k < n; ++k) wrong += w[k] != 3.0f * (float)(k & 0xffff);
+        check(!wrong, [NSString stringWithFormat:@"shared buffers, %u floats, first read two command buffers later (%lu wrong)", n,
+                                                 (unsigned long)wrong]);
+        float *z = c.contents;
+        wrong = 0;
+        for (uint32_t k = 0; k < n; ++k) wrong += z[k] != 2.0f * (float)(k & 0xffff);
+        z[7] = 1000.0f; /* once asked for, both directions work through the old pointer */
+        add(c, a, d);
+        for (uint32_t k = 0; k < n; ++k) wrong += w[k] != (k == 7 ? 1007.0f : 3.0f * (float)(k & 0xffff));
+        check(!wrong, [NSString stringWithFormat:@"shared buffers, %u floats, in step once read (%lu wrong)", n, (unsigned long)wrong]);
+        /* the rest of a buffer the GPU wrote part of is still zeros */
+        run(q, ^(id<MTLBlitCommandEncoder> e) { [e fillBuffer:part range:NSMakeRange(400, 800) value:0x55]; });
+        const uint8_t *g = part.contents;
+        wrong = 0;
+        for (uint32_t k = 0; k < n * 4; ++k) wrong += g[k] != (k >= 400 && k < 1200 ? 0x55 : 0);
+        check(!wrong, [NSString stringWithFormat:@"shared buffer of %u floats, partly written before it is read (%lu wrong)", n,
+                                                 (unsigned long)wrong]);
+    }
+    /* a shared placement heap: the -contents of one buffer show what the GPU wrote through another */
+    MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+    hd.type = MTLHeapTypePlacement;
+    hd.storageMode = MTLStorageModeShared;
+    hd.size = 4u << 20;
+    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+    id<MTLBuffer> h1 = [heap newBufferWithLength:262144 options:MTLResourceStorageModeShared offset:65536];
+    id<MTLBuffer> h2 = [heap newBufferWithLength:65536 options:MTLResourceStorageModeShared offset:131072];
+    if (!h1 || !h2) {
+        check(NO, @"two buffers of a shared placement heap");
+        return;
+    }
+    run(q, ^(id<MTLBlitCommandEncoder> e) { [e fillBuffer:h1 range:NSMakeRange(0, 100000) value:0x11]; });
+    run(q, ^(id<MTLBlitCommandEncoder> e) { [e fillBuffer:h2 range:NSMakeRange(0, 1000) value:0x22]; });
+    const uint8_t *g = h1.contents;
+    NSUInteger wrong = 0;
+    for (uint32_t k = 0; k < 262144; ++k) wrong += g[k] != (k >= 65536 && k < 66536 ? 0x22 : k < 100000 ? 0x11 : 0);
+    check(!wrong, [NSString stringWithFormat:@"a shared heap's buffers, first read after the GPU wrote both (%lu wrong)", (unsigned long)wrong]);
+}
+
 static NSString *const kLinkedKernel = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -1680,6 +1748,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (pso[@"vadd"]) managed_checks(dev, q, pso[@"vadd"]);
+            if (pso[@"vadd"]) unread_checks(dev, q, pso[@"vadd"]);
             id<MTLFunction> tex = [lib newFunctionWithName:@"uses_multisample"];
             NSError *perr = nil;
             id<MTLComputePipelineState> bad = tex ? [dev newComputePipelineStateWithFunction:tex error:&perr] : nil;
