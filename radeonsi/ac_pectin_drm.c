@@ -259,6 +259,7 @@ struct ac_drm_device {
                            * without one a HOSTALLOC region (write-combined, so no cache maintenance) */
    uint64_t host_mc;      /* its GPU address, which is its physical (Altra) or PCIe bus (Pi 5) address */
    uint64_t gtt_size;
+   bool plain_map;        /* the CPU mapping of VRAM is uncached, not write-combined */
    uint64_t low_vram;     /* Navi 22: VRAM below this is also at its offset, a 32-bit address */
    uint64_t aperture_size; /* VRAM the CPU reaches; offsets from here on are GPU-only (the high heap) */
    uint64_t high_offset, high_size; /* this process's GPU-only VRAM, above the aperture (WF_ALLOC_HIGH) */
@@ -756,8 +757,11 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    d->caps = n >= 9 ? (uint32_t)info[8] : CAP_HOST_WINDOW | CAP_COHERENT; /* before ABI 1: the Altra's kext */
    LOG("kernel: INFO gave %u values, ABI %llu, capabilities 0x%x\n", n, (unsigned long long)(n >= 9 ? info[7] : 0),
        d->caps);
-   /* write-combined: still Device memory, but writes gather (1.3 GB/s memcpy against 0.1 uncached) */
-   uint32_t map_opt = getenv("AC_PECTIN_MAP") ? strtoul(getenv("AC_PECTIN_MAP"), NULL, 0) : 0x400;
+   /* Altra (coherent host): a gathered write with a gap in it puts 0x01010101 in the gap and loses the word after it
+    * (test/vram_store.c), so a plain mapping, 456 MB/s. Elsewhere write-combined. */
+   uint32_t map_opt = getenv("AC_PECTIN_MAP") ? strtoul(getenv("AC_PECTIN_MAP"), NULL, 0)
+                      : d->caps & CAP_COHERENT ? 0 : 0x400;
+   d->plain_map = !map_opt;
    uint64_t addr = 0, size = 0;
    if (IOConnectMapMemory64(d->conn, 0, mach_task_self_, &addr, &size, 1 | map_opt)) {
       LOG("cannot map VRAM\n");
@@ -1153,8 +1157,15 @@ static void set_heap(struct drm_amdgpu_heap_info *h, uint64_t size)
 int ac_drm_query_info(ac_drm_device *dev, unsigned id, unsigned size, void *value)
 {
    int r = replay("query_info", id, size, 0, value, size);
-   if (!own_memory_sizes(dev))
+   if (!own_memory_sizes(dev)) {
+      /* A plain mapping is slow: with less than all of VRAM CPU-visible, radeonsi writes large buffers and shaders to
+       * GTT and has the card copy them. */
+      if (!r && dev->plain_map && id == AMDGPU_INFO_MEMORY && size >= sizeof(struct drm_amdgpu_memory_info))
+         set_heap(&((struct drm_amdgpu_memory_info *)value)->cpu_accessible_vram, dev->heap_size / 2);
+      if (!r && dev->plain_map && id == AMDGPU_INFO_VRAM_GTT && size >= sizeof(struct drm_amdgpu_info_vram_gtt))
+         ((struct drm_amdgpu_info_vram_gtt *)value)->vram_cpu_accessible_size = dev->heap_size / 2;
       return r;
+   }
    if (id == AMDGPU_INFO_MEMORY && size >= sizeof(struct drm_amdgpu_memory_info)) {
       struct drm_amdgpu_memory_info *m = value;
       set_heap(&m->vram, dev->heap_size + dev->high_size);
