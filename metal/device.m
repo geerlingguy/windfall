@@ -3976,6 +3976,8 @@ static int polaris_for_this_process(void) {
 - (NSString *)familyName { return @"Polaris"; }
 - (NSString *)productName { return [self name]; }
 - (uint64_t)registryID { return gPol.registryID; }
+/* MTLCopyDeviceForRegistryID returns this; VFX (Weather, Memoji) crashes when it is nil. */
+- (id)_deviceWrapper { return self; }
 - (BOOL)hasUnifiedMemory { return NO; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return YES; }

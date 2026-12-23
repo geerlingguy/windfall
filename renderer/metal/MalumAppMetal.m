@@ -1515,6 +1515,8 @@ RAVYN_RESOLVE_FALLBACK
 - (NSString *)familyName { return app_str("llvmpipe"); }
 - (uint64_t)registryID { return _reg; }
 - (id)deviceWrapper { return self; }
+/* MTLCopyDeviceForRegistryID returns this; VFX (Weather, Memoji) crashes when it is nil. */
+- (id)_deviceWrapper { return self; }
 - (id)originalObject { return self; }
 - (BOOL)hasUnifiedMemory { return YES; }
 - (BOOL)isLowPower { return NO; }
