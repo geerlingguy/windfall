@@ -33,6 +33,38 @@ GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_R
 steps there; its `llama-mm` step adds the `GGML_METAL_SIMDGROUP_MM` change to
 an already patched checkout and rebuilds it.
 
+## Chat in a browser
+
+`llama-server` comes with a chat page that shows each reply as it's generated, with a live tokens per second counter.
+In a llama.cpp checkout with the patch and kernel above, build it (this also downloads the page) and get a model, here
+Llama 3.2 3B (2 GB):
+
+```
+cd ~/llama.cpp && cmake --build build -j4 --target llama-server && \
+curl -L --create-dirs -o models/Llama-3.2-3B-Instruct-Q4_K_M.gguf \
+  https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+```
+
+Start the server:
+
+```
+cd ~/llama.cpp && \
+GGML_METAL_DEVICE_NAME="Radeon" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_SIMDGROUP_MM=1 \
+GGML_METAL_NO_RESIDENCY=1 GGML_METAL_MUL_MM_GCN=1 \
+  ./build/bin/llama-server -m models/Llama-3.2-3B-Instruct-Q4_K_M.gguf \
+  -ngl 99 -lm none -fa on -c 8192 -np 1 --alias "Llama 3.2 3B" --host 0.0.0.0 --port 8080
+```
+
+After about 12 seconds, open `http://localhost:8080` on the same machine, or `http://<its address>:8080` on another
+computer. Ctrl-C stops the server. For another model, change `-m` and `--alias`. `-c` is the context size in tokens; a
+larger one uses more of the card's memory.
+
+`--host 0.0.0.0` lets everyone on the network use the chat, without a password. Leave it out to allow only the machine
+itself, or add `--api-key <key>`.
+
+On a Pi 5 with an RX 580, replies run at about 57 tokens per second, or 25-29 with the page open in Safari on the Pi
+itself. For the fastest demo, open the page on another computer.
+
 ## Finding kernels the compiler can't translate yet
 
 `sweep.sh` compiles every ggml Metal kernel on the Mac and lists the failures
