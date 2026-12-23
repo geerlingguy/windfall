@@ -270,6 +270,22 @@ static void managed_checks(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCompu
         }
         check(ran && !wrong, [NSString stringWithFormat:@"managed buffers, %u floats, changes by the CPU and the GPU in turn "
                                                         @"(%lu wrong)", n, (unsigned long)wrong]);
+
+        /* a result buffer nobody wrote: the GPU writes part of it, the rest is zeros */
+        id<MTLBuffer> r = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeManaged];
+        ran = run(q, ^(id<MTLBlitCommandEncoder> e) {
+            [e fillBuffer:r range:NSMakeRange(400, 800) value:0x55];
+            [e copyFromBuffer:r sourceOffset:0 toBuffer:d destinationOffset:0 size:n * 4];
+            [e synchronizeResource:r];
+        });
+        const uint8_t *g = r.contents, *h = d.contents;
+        wrong = 0;
+        for (uint32_t k = 0; k < n * 4; ++k) {
+            const uint8_t want = k >= 400 && k < 1200 ? 0x55 : 0;
+            wrong += g[k] != want || h[k] != want;
+        }
+        check(ran && r && !wrong, [NSString stringWithFormat:@"managed buffer of %u floats, partly written by the GPU, never by the "
+                                                             @"CPU (%lu wrong)", n, (unsigned long)wrong]);
     }
 }
 
