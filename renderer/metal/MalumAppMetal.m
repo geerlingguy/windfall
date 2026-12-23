@@ -1004,7 +1004,10 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 - (void)setStencilReferenceValue:(uint32_t)v { _d.stencil_ref[0] = _d.stencil_ref[1] = v; }
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { _d.stencil_ref[0] = f; _d.stencil_ref[1] = b; }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
-    if (r || g || b || a) app_log("app: a blend color is not supported");
+    /* harmless unless a pipeline blends with it, and the renderer refuses those by name */
+    static int logged;
+    if ((r || g || b || a) && !__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        app_log("app: a blend color is not supported: %g %g %g %g (logged once)", r, g, b, a);
 }
 - (void)setVisibilityResultMode:(NSUInteger)m offset:(NSUInteger)o { (void)o; if (m) app_log("app: visibility results are not supported"); }
 - (void)setColorStoreAction:(NSUInteger)a atIndex:(NSUInteger)i { (void)a; (void)i; }
