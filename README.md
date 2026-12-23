@@ -14,17 +14,19 @@ Malum on the Ampere Altra today, and any other macOS environment that can publis
 
 ## Benchmark results
 
-The Pi's RX 580 was capped at 110 W and 1100 MHz; the other two cards had no added limit. Higher is better.
+The Pi's RX 580 was capped at 110 W and 1100 MHz; the other cards had no added limit. Higher is better.
 
-| Benchmark | Pi 5, RX 580 8 GB (110 W cap) | Pi 5, RX 460 4 GB | Ampere Altra, RX 580 8 GB |
-|---|---:|---:|---:|
-| Geekbench 7 Metal GPU | [1951](https://browser.geekbench.com/v7/gpu/534265) | No score yet | [4682](https://browser.geekbench.com/v7/gpu/533753) |
-| Llama 3.2 3B prompt processing (tokens/s) | 369.4 | 191.1 | 423.9 |
-| Llama 3.2 3B token generation (tokens/s) | 54.3 | 30.0 | 62.7 |
-| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 |
+| Benchmark | Pi 5, RX 580 8 GB (110 W cap) | Pi 5, RX 460 4 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
+|---|---:|---:|---:|---:|
+| Geekbench 7 Metal GPU | [1951](https://browser.geekbench.com/v7/gpu/534265) | No score yet | [4682](https://browser.geekbench.com/v7/gpu/533753) | No score yet |
+| Llama 3.2 3B prompt processing (tokens/s) | 369.4 | 191.1 | 423.9 | 1047.5 |
+| Llama 3.2 3B token generation (tokens/s) | 54.3 | 30.0 | 62.7 | 115.9 |
+| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 | 57-59 |
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp).
+- **RX 6700 XT:** measured with power management on. Geekbench 7 Metal stops in its first workload, on a shader
+  instruction (`ffma_weak`) Windfall can't compile for this card yet.
 - **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
   HDMI port shows about 28 of those frames a second.
 - **More results:** the Altra's runs, settings and logs are in macos-on-ampere's
