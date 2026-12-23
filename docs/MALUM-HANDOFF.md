@@ -63,7 +63,7 @@ Jeff chose one copy of Malum's renderer for both hosts. `renderer/metal/` is mac
   radeonsi + ACO, no llvmpipe) with DarwinTV's AIR front end plus `radeonsi/air.patch`. Two compat edits for 26.3.2
   live in `radeonsi/build.sh` (`nir_parameter_out` -> `is_return`; no software winsys).
 - `radeonsi/air-submit.patch` and `radeonsi/air-index.patch` are only for `WINDFALL_MIRROR` builds: the llvmpipe build doesn't need them.
-- Mesa fixes Windfall carries are listed in the README ("Changes to Mesa we carry"). The barrier fix (exit freeze
+- Mesa fixes Windfall carries are listed in `radeonsi/README.md` ("Changes to Mesa we carry"). The barrier fix (exit freeze
   with an empty shader cache) likely applies to the Astra's Mesa too.
 - `si_probe.c` now needs Mesa 25.2+ (`pipe_framebuffer_state` embeds `pipe_surface`); `a2ca0acb` should be newer.
 - Pi status: `renderer/` draws the Pi's desktop on the RX 460.
