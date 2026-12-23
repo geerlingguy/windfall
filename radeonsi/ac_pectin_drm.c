@@ -366,6 +366,7 @@ struct amdgpu_bo {
    uint32_t handle;
    bool has_va;
    bool imported; /* VRAM outside the heap (a scanout surface): never given back to it */
+   bool spilled;  /* asked for GTT, got VRAM */
 };
 struct amdgpu_va {
    uint64_t offset, size; /* backing it owns, when no buffer came with it */
@@ -1326,7 +1327,20 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    const bool high = high_free_list && !(req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) &&
                      ((req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) ||
                       (!(req->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) && req->alloc_size >= (4u << 20)));
-   if (!(gtt && vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset)) &&
+   const bool in_gtt = gtt && vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset);
+   if (gtt && !in_gtt && req->alloc_size <= dev->gtt_size) {
+      /* Mesa's cache may hold the rest of GTT in idle buffers: it empties the cache after -EAGAIN and asks again. Once
+       * in 100 ms is enough, also when GTT is too small for what is in use (a race only empties it once more). */
+      static uint64_t emptied;
+      struct timespec t;
+      clock_gettime(CLOCK_MONOTONIC, &t);
+      const uint64_t now_ms = (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+      if (now_ms - emptied > 100) {
+         emptied = now_ms;
+         return -EAGAIN;
+      }
+   }
+   if (!in_gtt &&
        !(high && vram_alloc(dev, HEAP_HIGH, req->alloc_size, req->phys_alignment, &offset)) &&
        !vram_alloc(dev, HEAP_VRAM, req->alloc_size, req->phys_alignment, &offset)) {
       LOG("out of VRAM for %llu bytes (AC_PECTIN_HEAP_MB is %llu)\n", (unsigned long long)req->alloc_size,
@@ -1336,10 +1350,18 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    static bool spilled; /* a racing thread only logs it twice */
    if (gtt && offset < HOST_OFFSET && !spilled) {
       spilled = true;
-      LOG("GTT is full: buffers of host RAM go to VRAM from here on, slow to read back\n");
+      LOG("GTT is full: some buffers of host RAM go to VRAM, slow to read back (told once)\n");
    }
-   bo->abo = new_bo(dev, offset, req->alloc_size, req->phys_alignment, false);
+   struct amdgpu_bo *b = new_bo(dev, offset, req->alloc_size, req->phys_alignment, false);
+   b->spilled = gtt && offset < HOST_OFFSET;
+   bo->abo = b;
    return 0;
+}
+/* Mesa asks before it keeps a buffer for reuse: a spilled one it kept stayed slow for as long as it was in use, 0.8 s
+ * for each desktop frame read back (navi-si-18) */
+bool ac_pectin_bo_spilled(ac_drm_bo bo)
+{
+   return bo.abo && ((struct amdgpu_bo *)bo.abo)->spilled;
 }
 static struct amdgpu_bo *new_bo(ac_drm_device *dev, uint64_t offset, uint64_t size, uint64_t align, bool imported)
 {

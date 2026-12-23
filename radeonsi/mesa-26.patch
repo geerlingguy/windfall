@@ -59,3 +59,33 @@ diff --git a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_l
     Operand scratch_addr_lo(scratch_addr.physReg(), s1);
     Operand scratch_addr_hi(scratch_addr_lo.physReg().advance(4), s1);
  
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -318,6 +318,8 @@
+    FREE(bo);
+ }
+ 
++bool ac_pectin_bo_spilled(ac_drm_bo bo); /* Windfall's ac_pectin_drm.c: a GTT buffer that landed in VRAM */
++
+ static void amdgpu_bo_destroy_or_cache(struct radeon_winsys *rws, struct pb_buffer_lean *_buf)
+ {
+    struct amdgpu_winsys *aws = amdgpu_winsys(rws);
+@@ -325,7 +327,7 @@
+ 
+    assert(is_real_bo(bo)); /* slab buffers have a separate vtbl */
+ 
+-   if (bo->type >= AMDGPU_BO_REAL_REUSABLE)
++   if (bo->type >= AMDGPU_BO_REAL_REUSABLE && !ac_pectin_bo_spilled(get_real_bo(bo)->bo))
+       pb_cache_add_buffer(&aws->bo_cache, &((struct amdgpu_bo_real_reusable*)bo)->cache_entry);
+    else
+       amdgpu_bo_destroy(aws, _buf);
+@@ -672,6 +674,8 @@
+       request.flags |= AMDGPU_GEM_CREATE_VIRTIO_SHARED;
+ 
+    r = ac_drm_bo_alloc(aws->dev, &request, &buf_handle);
++   if (r == -EAGAIN) /* GTT is full: the caller empties the cache and asks again */
++      goto error_bo_alloc;
+    if (r) {
+       mesa_loge("amdgpu: Failed to allocate a buffer:\n");
+       mesa_loge("amdgpu:    size      : %"PRIu64" bytes\n", size);
