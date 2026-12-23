@@ -105,14 +105,25 @@ static void rep_save(const char *dir, unsigned req, unsigned n, const char *what
     size_t row = (size_t)size[0] * 16; /* no format is wider; rows are padded */
     uint8_t *px = calloc(size[1], row);
     char path[600];
+    struct rwa_texture *from = t->tex, *one = NULL;
+    unsigned from_level = level, from_slice = slice + t->slice;
     pending = 1;
-    if (px && !settle() && !tex_in(t) &&
-        !rwa_texture_read(t->tex, level, slice + t->slice, zero3, size, px, (unsigned)row, why, sizeof why)) {
+    int ok = px && !settle() && !tex_in(t);
+    if (ok && t->shape.sample_count > 1) { /* only its average can be read */
+        struct rwa_texture_shape s = t->shape;
+        s.type = 2, s.sample_count = s.mip_levels = s.array_length = 1, s.usage = 5;
+        one = rwa_texture_create(dev, &s, why, sizeof why);
+        ok = one && !rwa_texture_copy(from, from_slice, 0, zero3, size, one, 0, 0, zero3, why, sizeof why) &&
+             !rwa_finish(dev, why, sizeof why);
+        from = one, from_level = from_slice = 0;
+    }
+    if (ok && !rwa_texture_read(from, from_level, from_slice, zero3, size, px, (unsigned)row, why, sizeof why)) {
         snprintf(path, sizeof path, "%s/%05u-%04u-%s-id%u-fmt%u-%ux%u.bin", dir, req, n, what, id, t->shape.pixel_format, size[0],
                  size[1]);
         FILE *f = fopen(path, "wb");
         if (f) fwrite(px, row, size[1], f), fclose(f);
     } else printf("request %u: texture %u is not saved: %s\n", req, id, why);
+    if (one) rwa_texture_destroy(one);
     free(px);
 }
 static int replay(const char *file, const char *dir, long only) {
@@ -151,6 +162,7 @@ static int replay(const char *file, const char *dir, long only) {
         if (fread(in, 1, h.len, f) != h.len) break;
         uint32_t len = (uint32_t)h.len;
         unsigned draws = 0, passes = 0;
+        struct ma_target last = {0};
         if (!req++) first = h.ms;
         for (uint32_t at = 0; at + sizeof(struct ma_cmd) <= len;) {
             const struct ma_cmd *c = (const void *)(in + at);
@@ -158,6 +170,11 @@ static int replay(const char *file, const char *dir, long only) {
             why[0] = 0;
             if (run(c, in + at + c->len) && refused++ < 300) printf("request %u: %s: %s\n", req, named, why);
             passes += c->type == MA_PASS;
+            if (c->type == MA_PASS) last = pass.color[0];
+            if (c->type == MA_COPY_TT) { /* what a multisample target is resolved into */
+                const struct ma_copy *m = (const void *)c;
+                last = (struct ma_target){.tex = m->dst, .level = m->dst_level, .slice = m->dst_slice};
+            }
             if (c->type == MA_DRAW) {
                 const struct ma_draw *m = (const void *)c;
                 struct obj *p = get(m->pipe, K_RENDER);
@@ -174,7 +191,7 @@ static int replay(const char *file, const char *dir, long only) {
         }
         if (passes) {
             printf("request %u at %.3f s: %u passes, %u draws\n", req, (h.ms - first) / 1e3, passes, draws);
-            rep_save(dir, req, 0, "last", pass.color[0].tex, pass.color[0].level, pass.color[0].slice);
+            rep_save(dir, req, 0, "last", last.tex, last.level, last.slice);
         }
     }
     printf("%u requests, %u commands refused\n", req, refused);
