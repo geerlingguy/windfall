@@ -30,7 +30,8 @@ Metal names textures, samplers and images by index and radeonsi by variable, as 
 - The GPU runs without page tables (VMID 0), so a buffer's GPU address is its VRAM's MC address. Each process takes one block of VRAM (1 GiB, `AC_PECTIN_HEAP_MB`) and places buffers in it. A freed buffer's memory waits for the GPU to pass the last submission, as Linux's does.
 - Command buffers go to the kernel's one GFX ring in order; fences and syncobjs are its sequence numbers. There are no SDMA, compute or video rings.
 - radeonsi's start-up queries replay amdgpu's own answers, which `test/si_probe.c` records on the Astra's Linux (`AC_DRM_RECORD`, via `astra-polaris record`). A few answers that describe Linux's memory or rings are replaced.
-- XNU maps the VRAM aperture as Device memory even when asked to write-combine. Aligned access works (1.3 GB/s for 64-byte stores; reads at most 78 MB/s), but an unaligned access or `DC ZVA` raises SIGBUS. `vram_fixup.c` catches those inside the aperture and performs them one byte at a time. `mesa.patch` keeps SIGBUS unblocked in Mesa's threads, since a blocked synchronous SIGBUS re-faults forever on XNU.
+- On the Altra the CPU's mapping of VRAM is plain, not write-combined: a write-combined one corrupts gathered writes that have a gap (0x01010101 in the gap, the word after it lost), such as a shader with two words patched after the copy. `test/vram_store.c` shows it on an RX 6700 XT. A plain mapping copies 456 MB/s instead of 6.7 GB/s, so the shim reports less than all of VRAM as CPU-visible, and radeonsi then writes large buffers and shaders to GTT and has the card copy them. `AC_PECTIN_MAP=0x400` gives the old mapping. Polaris cards ran with it until December 2026 and are not retested with the plain one. The Pi 5 keeps write-combining.
+- XNU maps the VRAM aperture as Device memory either way. Aligned access works, but an unaligned access or `DC ZVA` raises SIGBUS. `vram_fixup.c` catches those inside the aperture and performs them one byte at a time. `mesa.patch` keeps SIGBUS unblocked in Mesa's threads, since a blocked synchronous SIGBUS re-faults forever on XNU.
 - GTT is a block of the kext's host window: RAM below 4 GiB that the GPU reaches through its MC's AGP aperture (GPU address = physical address), mapped cached since the GPU's DMA snoops the CPU's caches. The kext clears the GPU's PCIe Enable No Snoop: with VMID 0 nothing marks a page snooped, and No-Snoop reads miss the CPU's writes. Buffers that need a 32-bit address could stay in VRAM; by default they live in the window instead (`address32_hi` 0), since in VRAM the desktop hangs (boots 30-34, 38); `AC_PECTIN_LOW32=0` puts them back. `test/host_dma.c` checks the window without Mesa.
 - The shim writes the whole tile-mode table at start-up (as root), even entries that already read right: until they are written again, the CB writes 1D-tiled render targets linearly (boot 38).
 - CPU stores to the VRAM aperture are posted; the shim reads the aperture back before each submission so the GPU sees them.
@@ -50,6 +51,17 @@ Metal names textures, samplers and images by index and radeonsi by variable, as 
 - `mac_stubs.c` fails the libelf, legacy radeon and dma-buf calls radeonsi links against but never makes here.
 
 `test/si_probe.c` is the check. Built for Linux (macos-on-ampere does), it also records a card. DCC and 2D tiling are off by default because they still fail on macOS but not on Linux; see the bring-up log, boots 17-21.
+
+## Navi 22 (RX 6700 XT)
+
+The desktop runs on it on the Altra under macOS, copied to VGA: Windfall doesn't drive this card's display engine yet. Window moves run at 58 fps and Safari's `test/scroll.html` at 60 (December 2026). What differs from Polaris:
+
+- No recording: `pectin-amdgpu gfx-init --card FILE` writes what radeonsi has to know about the card, and `AC_PECTIN_CARD` or `gpu.card` names that file.
+- Everything runs in VMID 1. VRAM is at its MC address and the host window at its bus address, both as on Polaris. VRAM's first 2 GiB also answer at their offset, for buffers that need a 32-bit address.
+- The kernel invalidates the card's L2 before each command buffer, as Linux does; without that the card runs old commands from a reused address.
+- ACO assumes that GPU addresses are in the upper half of the address space, as on Linux. Ours are in the lower half, so `mesa-26.patch` changes the constant it adds to scratch addresses.
+
+`radeonsi/build.sh linux` builds radeonsi for Linux and runs it against a made-up card that checks every command buffer (CI does). No shader runs there, so its pixel checks fail and don't count.
 
 ## On the Pi 5 (Pectin)
 

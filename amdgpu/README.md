@@ -97,7 +97,7 @@ The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/lin
 
 ### Navi 22 (RX 6700 XT)
 
-`info`, `regs`, `post`, `gfx-status`, `gfx-test`, `fw-check`, `run-kernel`, `gfx-init` and `client-run` know this card; the other commands stop with a message. Kernels for it come from `pectin-aco --gfx 10`; a `.paco` file for the wrong generation is refused. [gfx10.cpp](gfx10.cpp) follows Linux 6.18's amdgpu: it reads the card's IP discovery table, sets up the memory hubs for VMID 0, starts the PSP's own firmware, has the PSP check and load the rest (`navy_flounder_*.bin`: `sos`, `smc`, `sdma`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`), waits for the RLC, then starts the GFX ring. The tests are a register write from the ring, a fence, and a wave32 compute shader whose 4096 threads each store their number. The tests stay in the first 224 MiB of VRAM, except for a second shader run 64 MiB below its end. Shaders reach all of VRAM through a page table for VMID 1, one level of 2 MiB pages, and nothing outside it. `gfx-init` then hands the ring to the kernel driver, as on Polaris. There is no power management yet, so the card stays at its boot clocks.
+`info`, `regs`, `post`, `gfx-status`, `gfx-test`, `fw-check`, `run-kernel`, `gfx-init` and `client-run` know this card; the other commands stop with a message. Kernels for it come from `pectin-aco --gfx 10`; a `.paco` file for the wrong generation is refused. [gfx10.cpp](gfx10.cpp) follows Linux 6.18's amdgpu: it reads the card's IP discovery table, sets up the memory hubs for VMID 0, starts the PSP's own firmware, has the PSP check and load the rest (`navy_flounder_*.bin`: `sos`, `smc`, `sdma`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`), waits for the RLC, then starts the GFX ring. The tests are a register write from the ring, a fence, and a wave32 compute shader whose 4096 threads each store their number. The tests stay in the first 224 MiB of VRAM, except for a second shader run 64 MiB below its end. Shaders reach all of VRAM through a page table for VMID 1, one level of 2 MiB pages, and nothing outside it. `gfx-init` then hands the ring to the kernel driver, as on Polaris. There is no power management yet, so the card stays at its boot clocks. The page table also maps the host window at its bus address (snooped) and VRAM's first 2 GiB at their offset, for 32-bit addresses; address 0 stays unmapped. `gfx-init --card FILE` writes what radeonsi has to know about the card.
 
 The PSP starts once per reset. After amdgpu or `gfx-test` has run, reset the card (on Linux, `echo 1 > /sys/bus/pci/devices/ADDRESS/reset`), then run `post` and `gfx-test`. If that reset leaves C2PMSG_81 set, reset the bus above the card instead.
 
@@ -106,7 +106,7 @@ It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bu
 - The graphics ring does nothing while the compute microcontrollers (MEC) are halted, even if they have no work.
 - The constant engine reads address 0 when a ring starts. A fault there halts the command processor, so the VMID 0 page table must map it.
 - Shaders don't work in VMID 0: they fetched `0xffffffff` instead of their code, without a fault. They run in VMID 1, from an indirect buffer.
-- The CPU's VRAM mapping must be plain device memory on the Altra: a write-combined one loses some writes.
+- The CPU's VRAM mapping must be plain device memory on the Altra: a write-combined one corrupts writes with gaps (`radeonsi/test/vram_store.c`).
 
 ## Metal kernels
 
