@@ -82,6 +82,23 @@ static uint32_t app_bpp(NSUInteger pf) {
     if (pf == 250 || pf == 240 || pf == 241) return 2;
     return (uint32_t)ravyn_bpp(pf);
 }
+/* a format's blocks, 1x1 for one that isn't compressed; false for a format we don't know the size of */
+static int app_block(NSUInteger pf, struct ma_block *b) {
+    if (ma_compressed((uint32_t)pf, b)) return 1;
+    *b = (struct ma_block){1, 1, app_bpp(pf)};
+    if (b->bytes != 4) return 1;
+    switch (pf) { /* ravyn_bpp says 4 for every format it doesn't know */
+    case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65: case 70: case 71: case 72: case 73: case 74:
+    case 80: case 81: case 90: case 91: case 92: case 93: case 94: case 252: case 255: case 262: case 554: case 555:
+        return 1;
+    }
+    return 0;
+}
+static NSUInteger app_texel_bytes(NSUInteger pf, NSUInteger w, NSUInteger h) {
+    struct ma_block b;
+    app_block(pf, &b);
+    return (w + b.w - 1) / b.w * ((h + b.h - 1) / b.h) * b.bytes;
+}
 
 /* ---- the renderer ---- */
 struct app_span { size_t at, len; int used; };
@@ -428,7 +445,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     t->_usage = app_u(desc, "usage", 1);
     t->_options = app_u(desc, "resourceOptions", 0);
     NSUInteger cubes = t->_type == 5 || t->_type == 6 ? 6 : 1;
-    t->_bytes = t->_w * t->_h * t->_d * t->_layers * t->_samples * cubes * app_bpp(t->_pf);
+    t->_bytes = app_texel_bytes(t->_pf, t->_w, t->_h) * t->_d * t->_layers * t->_samples * cubes;
     if (t->_levels > 1) t->_bytes += t->_bytes / 3;
     t->_linear = [linear retain];
     t->_offset = offset;
@@ -557,8 +574,17 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 /* texels between the app's memory and the texture; write: from src, else to dst */
 - (void)texels:(const uint8_t *)src to:(uint8_t *)dst row:(NSUInteger)row image:(NSUInteger)image region:(MTLRegion)r
          level:(NSUInteger)level slice:(NSUInteger)slice {
-    NSUInteger line = r.size.width * app_bpp(_pf), depth = r.size.depth ? r.size.depth : 1, rows = r.size.height;
+    struct ma_block b;
+    int known = app_block(_pf, &b);
+    NSUInteger line = (r.size.width + b.w - 1) / b.w * b.bytes, depth = r.size.depth ? r.size.depth : 1;
+    NSUInteger rows = (r.size.height + b.h - 1) / b.h; /* of blocks, as the caller's row and image are */
     if (!line || !rows || (!src && !dst)) return;
+    if (!known || (rows > 1 && row < line)) { /* copying would pass the end of the caller's memory */
+        static int told;
+        if (!told++) app_log("app: no texel copy of %lux%lu in format %lu, %lu bytes a row (logged once)", r.size.width,
+                             r.size.height, _pf, row);
+        return;
+    }
     if (!image) image = row * rows;
     if (_surface || _buffer) { /* the memory itself is at hand */
         uint8_t *base = _buffer ? (_buffer->_user ? _buffer->_user : _buffer->_mem) + _offset : NULL;
@@ -568,7 +594,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
                                                     : IOSurfaceGetBaseAddress(_surface);
         }
         for (NSUInteger y = 0; base && y < rows; y++) {
-            uint8_t *p = base + (r.origin.y + y) * _stride + r.origin.x * app_bpp(_pf);
+            uint8_t *p = base + (r.origin.y / b.h + y) * _stride + r.origin.x / b.w * b.bytes;
             if (src) memcpy(p, src + y * row, line);
             else memcpy(dst + y * row, p, line);
         }
@@ -579,11 +605,11 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     struct ma_tex_io *m = calloc(1, sizeof *m + (src ? line * (rows < most ? rows : most) : 0) + 7); /* app_run rounds up */
     for (NSUInteger z = 0; z < depth; z++)
         for (NSUInteger y = 0; y < rows;) {
-            NSUInteger n = rows - y < most ? rows - y : most;
+            NSUInteger n = rows - y < most ? rows - y : most, top = y * b.h;
             *m = (struct ma_tex_io){{src ? MA_TEX_WRITE : MA_TEX_READ, (uint32_t)(sizeof *m + (src ? line * n : 0))},
                                     _id, (uint32_t)level, (uint32_t)slice, (uint32_t)line,
-                                    {(uint32_t)r.origin.x, (uint32_t)(r.origin.y + y), (uint32_t)(r.origin.z + z)},
-                                    {(uint32_t)r.size.width, (uint32_t)n, 1}};
+                                    {(uint32_t)r.origin.x, (uint32_t)(r.origin.y + top), (uint32_t)(r.origin.z + z)},
+                                    {(uint32_t)r.size.width, (uint32_t)(y + n == rows ? r.size.height - top : n * b.h), 1}};
             char err[300];
             if (src) {
                 for (NSUInteger i = 0; i < n; i++)
@@ -1683,8 +1709,8 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)d {
     NSUInteger cubes = app_u(d, "textureType", 2) - 5 < 2 ? 6 : 1;
-    NSUInteger n = app_u(d, "width", 1) * app_u(d, "height", 1) * app_u(d, "depth", 1) * app_u(d, "arrayLength", 1) *
-                   app_u(d, "sampleCount", 1) * cubes * app_bpp(app_u(d, "pixelFormat", 70));
+    NSUInteger n = app_texel_bytes(app_u(d, "pixelFormat", 70), app_u(d, "width", 1), app_u(d, "height", 1)) *
+                   app_u(d, "depth", 1) * app_u(d, "arrayLength", 1) * app_u(d, "sampleCount", 1) * cubes;
     if (app_u(d, "mipmapLevelCount", 1) > 1) n += n / 3;
     return (MTLSizeAndAlign){(n + 255) & ~255ul, 256};
 }
