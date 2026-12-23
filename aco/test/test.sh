@@ -13,18 +13,23 @@ trap 'rm -rf "$OUT"' EXIT
 
 mapfile -t LIBS < "$ROOT/mesa.libs"
 LLVM_LIB="$("$LLVM_CONFIG" --libdir)"
-cc -std=gnu11 -O1 -Wall -Wextra -I"$HERE/.." -c "$HERE/texture_test.c" -o "$OUT/texture_test.o"
+cc -std=gnu11 -O1 -Wall -Wextra -I"$HERE/.." -I"$HERE/../../amdgpu" -c "$HERE/texture_test.c" -o "$OUT/texture_test.o"
 # shellcheck disable=SC2046
 c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
-"$OUT/texture_test"
+"$OUT/texture_test" 8
+"$OUT/texture_test" 10
 
 "$BIN/llvm-as" "$HERE/textures.ll" -o "$OUT/textures.air"
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --all
+"$ROOT/pectin-aco" --gfx 10 --air "$OUT/textures.air" --all
+GFX=8
 # Each kernel's image instructions, in order. "glc" on the reads of accumulate and fenced: they must see its own writes.
 # No "d16" anywhere: Polaris returns 16-bit texels unpacked, which this ACO doesn't expect.
 disassemble() { # $OUT/k.paco
-    python3 -I - "$OUT/k.paco" <<'PY' | "$BIN/llvm-mc" -arch=amdgcn -mcpu=gfx803 -disassemble 2>/dev/null
+    local cpu=gfx803 wave=()
+    [ "$GFX" = 8 ] || { cpu=gfx1031; wave=(-mattr=+wavefrontsize64); }
+    python3 -I - "$OUT/k.paco" <<'PY' | "$BIN/llvm-mc" -arch=amdgcn -mcpu="$cpu" ${wave[@]+"${wave[@]}"} -disassemble 2>/dev/null
 import struct, sys
 d = open(sys.argv[1], "rb").read()
 print(" ".join(f"0x{b:02x}" for b in d[76:76 + 4 * struct.unpack_from("<I", d, 16)[0]]))
@@ -32,12 +37,12 @@ PY
 }
 expect() {
     local kernel="$1" want="$2" got
-    "$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > /dev/null
-    got="$(disassemble | awk '/image_/ { s = $1; if (/ glc/) s = s "+glc"; if (/ da/) s = s "+da"; if (/ d16/) s = s "+d16"; printf "%s%s", sep, s; sep = " " }')"
+    "$ROOT/pectin-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > /dev/null
+    got="$(disassemble | awk '/image_/ { s = $1; if (/ glc/) s = s "+glc"; if (/ da/) s = s "+da"; if (/ d16/) s = s "+d16"; if (match($0, /SQ_RSRC_IMG_[A-Z0-9_]+/)) s = s "+" substr($0, RSTART + 12, RLENGTH - 12); printf "%s%s", sep, s; sep = " " }')"
     if [ "$got" = "$want" ]; then
-        echo "$kernel: PASS"
+        echo "$kernel (GFX$GFX): PASS"
     else
-        echo "$kernel: FAIL, image instructions: $got (want: $want)"
+        echo "$kernel (GFX$GFX): FAIL, image instructions: $got (want: $want)"
         FAILED=1
     fi
 }
@@ -52,6 +57,19 @@ expect size_uint ""
 expect size_level ""
 expect accumulate "image_load+glc image_store image_load+glc image_store"
 expect fenced "image_load+glc image_store image_load+glc image_store"
+# GFX10 names the dimension in the instruction instead of "da"
+GFX=10
+expect copy_2d "image_load+2D image_store+2D"
+expect copy_half "image_load+2D image_store+2D"
+expect copy_array "image_load+2D_ARRAY image_store+2D_ARRAY"
+expect sample_arg "image_sample_lz+2D image_store+2D"
+expect sample_expr "image_sample_lz+2D image_store+2D"
+expect sample_3d "image_sample_lz+3D image_store+2D"
+expect size_uint ""
+expect size_level ""
+expect accumulate "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
+expect fenced "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
+GFX=8
 # threads_per_grid is s[5:7] (amdgpu/paco.h), stored as it is
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel grid_size --local 8,8,1 -o "$OUT/k.paco" > /dev/null
 CODE="$(disassemble)"
@@ -73,13 +91,29 @@ else
     echo "$CODE"
     FAILED=1
 fi
-# mix() needs lowering before ACO, which only prints an error for what it can't select and goes on
-"$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel mix_floats --local 8,8,1 -o "$OUT/k.paco" > "$OUT/mix.log" 2>&1 || true
-if [ -s "$OUT/k.paco" ] && ! grep -q 'ACO ERROR' "$OUT/mix.log" && grep -qE 'v_(ma[cd]|mul)_f32' <<< "$(disassemble)"; then
-    echo "mix_floats: PASS"
+# A constant offset of -1 on a vector loaded in pieces: the next pieces' must not wrap to 0 and lose the carry
+"$ROOT/pectin-aco" --gfx 10 --air "$OUT/textures.air" --kernel bytes_below --local 64,1,1 -o "$OUT/k.paco" > /dev/null
+GFX=10
+CODE="$(disassemble)"
+if [ "$(grep -c 'global_load_ubyte' <<< "$CODE")" -ge 2 ] && ! grep -qE 's_add_u32 s[0-9]+, s[0-9]+, 0$' <<< "$CODE"; then
+    echo "bytes_below: PASS"
 else
-    echo "mix_floats: FAIL"
-    cat "$OUT/mix.log"
+    echo "bytes_below: FAIL"
+    echo "$CODE"
     FAILED=1
 fi
+# mix() and dot() need lowering before ACO, which only prints an error for what it can't select and goes on
+for GFX in 8 10; do
+    for kernel in mix_floats dot_floats; do
+        rm -f "$OUT/k.paco"
+        "$ROOT/pectin-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > "$OUT/alu.log" 2>&1 || true
+        if [ -s "$OUT/k.paco" ] && ! grep -q 'ACO ERROR' "$OUT/alu.log" && grep -qE 'v_(ma[cd]|mul|fma|fmac)(_legacy)?_f32' <<< "$(disassemble)"; then
+            echo "$kernel (GFX$GFX): PASS"
+        else
+            echo "$kernel (GFX$GFX): FAIL"
+            cat "$OUT/alu.log"
+            FAILED=1
+        fi
+    done
+done
 exit "$FAILED"

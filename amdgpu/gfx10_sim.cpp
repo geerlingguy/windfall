@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "asic_reg/dcn/dcn_3_0_0_offset.h"
 #include "asic_reg/gc/gc_10_3_0_offset.h"
 #include "asic_reg/gc/gc_10_3_0_sh_mask.h"
 #include "asic_reg/hdp/hdp_5_0_0_offset.h"
@@ -60,7 +61,12 @@ struct Card {
     unsigned problems = 0, dispatches = 0;
     bool toc = false, tmr = false, smu = false, autoload = false, table = false, btc = false;
     uint64_t allowed = 0, features = 0, driver = 0;
+    DpmActivityMonitorCoeffInt_t burst{};
+    static constexpr uint32_t kBurstTable = TABLE_ACTIVITY_MONITOR_COEFF | WORKLOAD_PPLIB_CUSTOM_BIT << 16;
     uint32_t memory = 0; // MHz it is held at
+    std::vector<uint8_t> i2c; // the I2C block's buffer
+    uint32_t i2cAt = 0, i2cWritten = 0;
+    std::vector<uint32_t> display; // the display firmware's commands: sub type, then the first payload dwords
 
     void bad(const char *what, uint64_t v) {
         ++problems;
@@ -247,11 +253,61 @@ struct Card {
         if (r == REG(GC, CC_GC_SHADER_ARRAY_CONFIG) && reg[REG(GC, GRBM_GFX_INDEX)] == 0x40000100) return 8u << 16;
         if (r == REG(GC, CC_RB_BACKEND_DISABLE) && reg[REG(GC, GRBM_GFX_INDEX)] == 0x40000100) return 2u << 16;
         if (r == REG(GC, CGTS_TCC_DISABLE)) return 2u << 8;
+        if (r == REG(DMU, DC_I2C_DATA)) return i2cAt < i2c.size() ? uint32_t(i2c[i2cAt++]) << 8 : 0;
         if (r == REG(NBIO, PCIE_DATA2)) return reg[REG(NBIO, PCIE_INDEX2)] == (0x03b00000 | 0x3010024) ? smu : 0;
         return reg[r];
     }
+    // One monitor with a two-block EDID on DDC4, whose bytes are their own index, with right checksums.
+    static uint8_t edid(uint32_t i) {
+        const uint32_t k = i % 128;
+        if (k == 126) return i < 128;
+        if (k < 127) return uint8_t(i);
+        uint8_t sum = 0;
+        for (uint32_t n = i - 127; n < i; ++n) sum = uint8_t(sum + edid(n));
+        return uint8_t(-sum);
+    }
+    void display_engine(uint32_t r, uint32_t v) {
+        if (r == REG(DMU, DC_I2C_ARBITRATION)) reg[r] = v >> 21 & 1 ? 1 : v >> 20 & 1 ? 5 : reg[r];
+        if (r == REG(DMU, DC_I2C_DATA)) {
+            if (v >> 31) i2cAt = v >> 16 & 0x3ff;
+            if (v & 1) return;
+            i2c.resize(259), i2c[i2cAt++] = uint8_t(v >> 8), ++i2cWritten;
+        }
+        if (r == REG(DMU, DC_I2C_CONTROL) && v & 1) {
+            const uint32_t setup = reg[REG(DMU, DC_I2C_DDC4_SETUP)];
+            if ((v >> 8 & 7) != 3 || !(setup >> 6 & 1)) bad("I2C on a line without a monitor", v);
+            if (i2cWritten != 3 || i2c[0] != 0xa0 || i2c[2] != 0xa1) bad("odd I2C transactions", i2cWritten);
+            if (reg[REG(DMU, DC_I2C_TRANSACTION0)] != 0x11100 || reg[REG(DMU, DC_I2C_TRANSACTION1)] != 0x803101) bad("odd I2C lengths", v);
+            for (uint32_t i = 0; i < 128; ++i) i2c[3 + i] = edid(i2c[1] + i);
+            i2cWritten = 0;
+            reg[REG(DMU, DC_I2C_SW_STATUS)] = 4;
+        }
+        for (const auto &[gate, state] : {std::pair{REG(DMU, DOMAIN0_PG_CONFIG), REG(DMU, DOMAIN0_PG_STATUS)},
+                                          std::pair{REG(DMU, DOMAIN1_PG_CONFIG), REG(DMU, DOMAIN1_PG_STATUS)}})
+            if (r == gate) {
+                if (!(reg[REG(DMU, DC_IP_REQUEST_CNTL)] & 1)) bad("a pipe's power switched without asking", v);
+                reg[state] = v >> 8 & 1 ? 2u << 30 : 0;
+            }
+        if (r == REG(DMU, OTG0_OTG_CLOCK_CONTROL)) reg[r] = v | (v & 1) << 8;
+        if (r == REG(DMU, OTG0_OTG_CONTROL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
+        if (r == REG(DMU, DMCUB_GPINT_DATAIN1) && v == 0x10020000) reg[REG(DMU, DMCUB_SCRATCH7)] = 0xdeaddead;
+        if (r == REG(DMU, DMCUB_CNTL) && v & 1u << 16 && !(v & 1u << 17)) {
+            if (loaded.empty() || loaded.back() != GFX_FW_TYPE_DMUB) bad("the display controller starts without its firmware", v);
+            if (reg[REG(DMU, MMHUBBUB_SOFT_RESET)] & 1u << 8) bad("the display controller's memory is in reset", v);
+            reg[REG(DMU, DMCUB_SCRATCH0)] = 3;
+        }
+        if (r == REG(DMU, DMCUB_INBOX1_WPTR) && v) {
+            const uint64_t box = uint64_t(reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET_HIGH)]) << 32 | reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET)];
+            const uint32_t *c = at(box + v - 64);
+            if (reg[REG(DMU, DMCUB_SCRATCH0)] != 3 || (c[0] & 0xff) != 128) bad("odd display command", c[0]);
+            for (const uint32_t d : {c[0] >> 8 & 0xff, c[0] >> 24, c[1], c[2], c[3]}) display.push_back(d);
+            reg[REG(DMU, DMCUB_INBOX1_RPTR)] = v;
+        }
+    }
+
     void wr(uint32_t r, uint32_t v) {
         reg[r] = v;
+        display_engine(r, v);
         const uint32_t gcEng = mmGCVM_INVALIDATE_ENG1_REQ - mmGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = mmMMVM_INVALIDATE_ENG1_REQ - mmMMVM_INVALIDATE_ENG0_REQ;
         if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
@@ -277,6 +333,13 @@ struct Card {
         case PPSMC_MSG_SetDriverDramAddrLow: half(driver, false); break;
         case PPSMC_MSG_SetToolsDramAddrHigh: case PPSMC_MSG_SetToolsDramAddrLow: break;
         case PPSMC_MSG_TransferTableDram2Smu: {
+            if (arg == kBurstTable) {
+                memcpy(&burst, at(driver), sizeof burst);
+                if (!features || burst.Gfx_PD_Data_limit_c != 10u << 16 || burst.Gfx_PD_Data_error_coeff != 0xfffc0000 ||
+                    burst.Fclk_PD_Data_limit_c != 0x1234)
+                    bad("odd burst profile", burst.Gfx_PD_Data_limit_c);
+                break;
+            }
             const auto *t = reinterpret_cast<const PPTable_t *>(at(driver));
             if (arg != TABLE_PPTABLE || features) bad("a table the SMU does not expect", arg);
             if (t->FreqTableGfx[1] != 2854 || t->GpioScl != 0x5c) bad("the power table's SKU or board part is wrong", t->GpioScl);
@@ -307,10 +370,19 @@ struct Card {
         case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
             if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
             break;
+        case PPSMC_MSG_SetWorkloadMask:
+            if (arg != 1u << 5 && (arg != 1u << WORKLOAD_PPLIB_CUSTOM_BIT || !burst.Gfx_PD_Data_limit_c)) bad("odd workload profile", arg);
+            break;
         case PPSMC_MSG_SetPptLimit:
             if (arg != 150) bad("odd power limit", arg);
             break;
         case PPSMC_MSG_TransferTableSmu2Dram: {
+            if (arg == kBurstTable) { // only the engine's part may change
+                DpmActivityMonitorCoeffInt_t c{};
+                c.Fclk_PD_Data_limit_c = 0x1234;
+                memcpy(at(driver), &c, sizeof c);
+                break;
+            }
             if (arg != TABLE_SMU_METRICS) bad("a table the SMU does not have", arg);
             auto *m = reinterpret_cast<SmuMetrics_V2_t *>(at(driver));
             memset(m, 0, sizeof *m);
@@ -354,6 +426,7 @@ struct Card {
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK | CP_ME_CNTL__CE_HALT_MASK;
         reg[REG(GC, CP_MEC_CNTL)] = CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK;
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
+        reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12, reg[REG(DMU, DC_I2C_ARBITRATION)] = 1, reg[REG(DMU, DMCUB_CNTL)] = 0x1900c6;
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
     }
@@ -384,10 +457,11 @@ void make_firmware(const std::string &dir) {
     const auto put = [&](uint32_t at, uint32_t image, uint32_t bytes) { s.w[at / 4 + 1] = image - base, s.w[at / 4 + 2] = bytes; };
     put(32, os, 4096), put(44, toc, 512), put(56, kdb, 4096), put(68, spl, 512);
     s.save(dir, "sos", 1, 3);
-    for (const char *name : {"smc", "sdma", "ce", "pfp", "me", "mec", "mec2"}) {
+    for (const char *name : {"smc", "sdma", "ce", "pfp", "me", "mec", "mec2", "dmcub"}) {
         File f;
         f.w[6] = f.image(16, 8192), f.w[5] = 8192;
         if (!strncmp(name, "mec", 3)) f.w[10] = 64;
+        if (!strcmp(name, "dmcub")) f.w[8] = 8192; // inst_const_bytes
         f.save(dir, name, !strcmp(name, "smc") ? 2 : 1, 0);
     }
     File r;
@@ -421,6 +495,35 @@ bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
     return true;
 }
 
+// The HDMI port as this card's VBIOS lists it, then the display firmware and its commands.
+bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pectin::amdgpu::Gfx10Vbios vbios) {
+    std::vector<uint8_t> objects(37), pins(4 + 3 * 8);
+    objects[0] = 37, objects[2] = 1, objects[3] = 4, objects[6] = 1;
+    const uint16_t path[] = {0x310c, 24, 0x211e, 0, 0, 0, 0x400, 0};
+    const uint8_t records[] = {1, 4, 0x93, 0, 2, 4, 4, 0, 0xff};
+    memcpy(&objects[8], path, sizeof path), memcpy(&objects[24], records, sizeof records);
+    const auto pin = [&](unsigned i, uint32_t reg, uint8_t shift, uint8_t id) {
+        memcpy(&pins[4 + 8 * i], &reg, 4), pins[8 + 8 * i] = shift, pins[10 + 8 * i] = id;
+    };
+    pins[0] = uint8_t(pins.size());
+    pin(0, REG(DMU, DC_GPIO_HPD_A), 0, 1), pin(1, REG(DMU, DC_GPIO_HPD_A), 24, 4), pin(2, REG(DMU, DC_GPIO_DDC4_A), 8, 0x93);
+    vbios.connectors = objects.data(), vbios.gpioPins = pins.data(), vbios.rom = objects.data(), vbios.romBytes = 37;
+    if (pectin::amdgpu::gfx10_display_edid(bus, vbios) || pectin::amdgpu::gfx10_display_link(bus, dir, vbios, false) ||
+        pectin::amdgpu::gfx10_display_link(bus, dir, vbios, true))
+        return false;
+    const std::vector<uint32_t> want{1, 60, 0x04020000, 0, 0x104,          // transmitter off on link A, HPD4, DIG0
+                                     2, 16, 1485000, 0x00021e14, 0,        // 148.5 MHz from PHY PLL A, UNIPHY, DVI
+                                     0, 12, 0x04020f00, 14850, 2,          // DIG0, 4 lanes, 8 bits
+                                     1, 60, 0x04020100, 14850, 0x104};     // transmitter on
+    if (c.display != want) return false;
+    // No mode of UEFI's: 1920x1080 with the same commands, but nothing to switch off first
+    c.display.clear();
+    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0;
+    return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) &&
+           c.display == std::vector<uint32_t>(want.begin() + 5, want.end()) && c.reg[REG(DMU, OTG0_OTG_H_TOTAL)] == 2199 &&
+           c.reg[REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS)] == uint32_t(kFbMc + (16u << 20));
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
     make_firmware(argv[1]);
@@ -443,11 +546,12 @@ int main(int argc, char **argv) {
         pectin::amdgpu::Gfx10Vbios vbios{};
         vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
-        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, f == NONE ? 5 : -1) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
         if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
         if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
         if (f == NONE && c.memory != 1000) c.bad("the memory clock is not held at its highest", c.memory);
         if (f == NONE) c.check_host();
+        if (f == NONE && !check_display(c, bus, argv[1], vbios)) c.bad("the display controller got the wrong commands", c.display.size());
         if (f == NONE && !check_card(bus, argv[1])) c.bad("the card's description is wrong", 0);
         const bool ok = !c.problems && (goes_on(Fault(f)) ? r == 0 && c.dispatches == 2 : r != 0);
         printf("SIM %s: %s\n", ok ? "PASS" : "FAIL", kFaultNames[f]);

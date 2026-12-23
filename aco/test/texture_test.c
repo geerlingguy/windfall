@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 /* Checks aco/paco_texture.c on the host: layouts that the plug-in's row copies rely on, and the fields of the
- * descriptors as the GPU decodes them (SQ_IMG_RSRC_WORD*, SQ_IMG_SAMP_WORD* of GFX8). Run by test.sh. */
+ * descriptors as the GPU decodes them (SQ_IMG_RSRC_WORD*, SQ_IMG_SAMP_WORD* of GFX8, or GFX10.3 with argument 10).
+ * Run by test.sh. */
 #include <stdio.h>
 #include <string.h>
 
+#include "paco_compile.h"
 #include "paco_texture.h"
 
 static int failures, checks;
+static bool navi;
 #define CHECK(c, ...)                                                                                                  \
    do {                                                                                                                \
       checks++;                                                                                                        \
@@ -37,7 +40,19 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
    if (!t.size) return;
    const uint32_t slices0 = type == PACO_TEX_3D ? d : layers;
    uint64_t end = 0;
-   for (uint32_t l = 0; l < levels; ++l) {
+   if (navi) { /* a slice holds every level, without overlaps */
+      for (uint32_t l = 0; l < levels; ++l) {
+         const uint64_t from = t.level[l].offset, to = from + (uint64_t)t.level[l].pitch * mip(h, l);
+         CHECK(from % 256 == 0 && t.level[l].pitch % 256 == 0 && t.level[l].pitch >= mip(w, l) * t.bpp, "%s: level %u at %llu, pitch %u",
+               what, l, (unsigned long long)from, t.level[l].pitch);
+         CHECK(to <= t.level[l].slice_bytes && t.level[l].slice_bytes == t.level[0].slice_bytes, "%s: level %u ends at %llu", what, l,
+               (unsigned long long)to);
+         for (uint32_t m = 0; m < l; ++m)
+            CHECK(to <= t.level[m].offset || from >= t.level[m].offset + (uint64_t)t.level[m].pitch * mip(h, m),
+                  "%s: levels %u and %u overlap", what, m, l);
+      }
+      end = slices0 * t.level[0].slice_bytes;
+   } else for (uint32_t l = 0; l < levels; ++l) {
       const uint32_t slices = type == PACO_TEX_3D ? mip(slices0, l) : slices0;
       CHECK(t.level[l].offset >= end, "%s: level %u overlaps the one before", what, l);
       CHECK(t.level[l].offset % 256 == 0 && t.level[l].pitch % 8 == 0, "%s: level %u alignment", what, l);
@@ -60,18 +75,28 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
    struct paco_texture_view v = {.format = format, .type = type, .levels = levels, .layers = layers, .swizzle = {2, 3, 4, 5}};
    CHECK(paco_texture_descriptor(&t, &v, va, r), "%s", what);
    CHECK((bits(r, 0, 0, 32) | (uint64_t)bits(r, 1, 0, 8) << 32) == va >> 8, "%s: base", what);
+   static const uint8_t hw[8] = {8, 12, 9, 13, 0, 11, 11, 10}; /* SQ_RSRC_IMG_* */
+   CHECK(bits(r, 3, 28, 4) == hw[type], "%s: type %u", what, bits(r, 3, 28, 4));
+   CHECK(bits(r, 6, 21, 1) == 0, "%s: DCC on", what);
+   if (navi) {
+      CHECK((bits(r, 1, 30, 2) | bits(r, 2, 0, 12) << 2) == w - 1 && bits(r, 2, 14, 14) == h - 1, "%s: size", what);
+      CHECK(bits(r, 1, 20, 9), "%s: no hardware format", what);
+      CHECK(bits(r, 3, 12, 4) == 0 && bits(r, 3, 16, 4) == levels - 1 && bits(r, 5, 4, 4) == levels - 1, "%s: levels", what);
+      CHECK(bits(r, 3, 20, 5) == 0, "%s: swizzle mode %u, not linear", what, bits(r, 3, 20, 5));
+      CHECK(bits(r, 4, 0, 13) == (type == PACO_TEX_3D ? d : layers) - 1 && bits(r, 4, 16, 13) == 0, "%s: slices", what);
+      return;
+   }
    CHECK(bits(r, 2, 0, 14) == w - 1 && bits(r, 2, 14, 14) == h - 1, "%s: size", what);
    CHECK(bits(r, 3, 12, 4) == 0 && bits(r, 3, 16, 4) == levels - 1, "%s: levels", what);
    CHECK(bits(r, 3, 20, 5) == 8, "%s: tiling index %u, not linear", what, bits(r, 3, 20, 5));
    CHECK((bits(r, 4, 13, 14) + 1) * t.bpp == t.level[0].pitch, "%s: pitch", what);
-   CHECK(bits(r, 6, 21, 1) == 0, "%s: DCC on", what);
-   static const uint8_t hw[8] = {8, 12, 9, 13, 0, 11, 11, 10}; /* SQ_RSRC_IMG_* */
-   CHECK(bits(r, 3, 28, 4) == hw[type], "%s: type %u", what, bits(r, 3, 28, 4));
    if (type == PACO_TEX_3D) CHECK(bits(r, 4, 0, 13) == d - 1, "%s: depth", what);
    else CHECK(bits(r, 5, 0, 13) == 0 && bits(r, 5, 13, 13) == layers - 1, "%s: layers", what);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+   navi = argc > 1 && !strcmp(argv[1], "10");
+   paco_set_gfx(navi ? PACO_GFX10 : PACO_GFX8);
    for (unsigned i = 0; i < sizeof formats / sizeof *formats; ++i) {
       const uint32_t f = formats[i];
       CHECK(paco_format_bytes(f), "format %u", f);
@@ -92,7 +117,7 @@ int main(void) {
    uint32_t r[8];
    struct paco_texture_view v = {.format = 125, .type = PACO_TEX_2D, .levels = 1, .layers = 1, .swizzle = {2, 3, 4, 5}};
    CHECK(paco_texture_layout(&t, 4096, err, sizeof err) && t.size == 9 * 4096 + 1600, "%s", err);
-   CHECK(paco_texture_descriptor(&t, &v, 0x100000, r) && bits(r, 4, 13, 14) == 255, "pitch %u", bits(r, 4, 13, 14));
+   CHECK(paco_texture_descriptor(&t, &v, 0x100000, r) && (navi ? bits(r, 4, 0, 14) : bits(r, 4, 13, 14)) == 255, "pitch");
    CHECK(!paco_texture_layout(&t, 1600, err, sizeof err), "a pitch the GPU can't use");
 
    /* a view: levels 2-3 of layer 4 as 2D, another format of the same size, channels swapped, alpha one */
@@ -102,12 +127,24 @@ int main(void) {
                                   .swizzle = {2, 3, 4, 5}};
    CHECK(paco_texture_layout(&t, 0, err, sizeof err), "%s", err);
    CHECK(paco_texture_descriptor(&t, &v, 0, r), "view");
-   CHECK(bits(r, 3, 12, 4) == 0 && bits(r, 3, 16, 4) == 1, "view levels, counted from its first");
-   CHECK(bits(r, 0, 0, 32) == t.level[2].offset >> 8 && bits(r, 2, 0, 14) == 63 && bits(r, 2, 14, 14) == 31 &&
-            (bits(r, 4, 13, 14) + 1) * 4 == t.level[2].pitch && bits(r, 3, 25, 1) == 1 && bits(r, 3, 20, 5) == 8,
-         "a view starts at its first level");
-   CHECK(bits(r, 5, 0, 13) == 4 && bits(r, 5, 13, 13) == 4, "view layers");
-   CHECK(bits(r, 1, 20, 6) == 4 && bits(r, 1, 26, 4) == 7, "R32F is DATA_FORMAT_32, NUM_FORMAT_FLOAT");
+   if (navi) {
+      CHECK(bits(r, 3, 12, 4) == 2 && bits(r, 3, 16, 4) == 3 && bits(r, 5, 4, 4) == 4, "view levels");
+      CHECK(bits(r, 0, 0, 32) == 4 * t.level[0].slice_bytes >> 8 && (bits(r, 1, 30, 2) | bits(r, 2, 0, 12) << 2) == 255 &&
+               bits(r, 2, 14, 14) == 127 && bits(r, 4, 0, 14) == 0 && bits(r, 4, 16, 13) == 0,
+            "a 2D view starts at its slice and has the size of level 0");
+      CHECK(bits(r, 1, 20, 9) == 22, "R32F is GFX10_FORMAT_32_FLOAT, not %u", bits(r, 1, 20, 9));
+      v.type = PACO_TEX_2D_ARRAY, v.first_layer = 3, v.layers = 2;
+      CHECK(paco_texture_descriptor(&t, &v, 0, r) && !bits(r, 0, 0, 32) && bits(r, 4, 0, 13) == 4 && bits(r, 4, 16, 13) == 3,
+            "an array view keeps the address, and names its first and last layer");
+      v.type = PACO_TEX_2D, v.first_layer = 4, v.layers = 1;
+   } else {
+      CHECK(bits(r, 3, 12, 4) == 0 && bits(r, 3, 16, 4) == 1, "view levels, counted from its first");
+      CHECK(bits(r, 0, 0, 32) == t.level[2].offset >> 8 && bits(r, 2, 0, 14) == 63 && bits(r, 2, 14, 14) == 31 &&
+               (bits(r, 4, 13, 14) + 1) * 4 == t.level[2].pitch && bits(r, 3, 25, 1) == 1 && bits(r, 3, 20, 5) == 8,
+            "a view starts at its first level");
+      CHECK(bits(r, 5, 0, 13) == 4 && bits(r, 5, 13, 13) == 4, "view layers");
+      CHECK(bits(r, 1, 20, 6) == 4 && bits(r, 1, 26, 4) == 7, "R32F is DATA_FORMAT_32, NUM_FORMAT_FLOAT");
+   }
    CHECK(bits(r, 3, 0, 12) == (4u | 0u << 3 | 0u << 6 | 1u << 9), "R32F reads (r, 0, 0, 1): 0x%x", bits(r, 3, 0, 12));
    v.format = 70;
    v.swizzle[0] = 4, v.swizzle[2] = 2, v.swizzle[3] = 1;

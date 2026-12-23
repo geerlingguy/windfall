@@ -521,6 +521,34 @@ assume_dword_aligned(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* ACO loads a badly aligned vector in pieces and adds their offsets to the constant one in 32 bits: a constant of -1
+ * (UINT32_MAX here, its upper half in the address) became 0 for the second byte, 4 GiB below the buffer. Constants
+ * that close to 4 GiB go into the 64-bit address. */
+static bool
+keep_offsets_low(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   unsigned addr = 0;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_global_amd:
+      addr = 1;
+      break;
+   case nir_intrinsic_load_global_amd:
+   case nir_intrinsic_global_atomic_amd:
+   case nir_intrinsic_global_atomic_swap_amd:
+      break;
+   default:
+      return false;
+   }
+   const uint32_t base = nir_intrinsic_base(intr);
+   if (base <= UINT32_MAX - 256)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[addr], nir_iadd_imm(b, intr->src[addr].ssa, base));
+   nir_intrinsic_set_base(intr, 0);
+   return true;
+}
+
 static void
 optimize(nir_shader *s)
 {
@@ -831,10 +859,14 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
             });
    NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, g_info.gfx_level, false);
    NIR_PASS(_, s, ac_nir_lower_global_access, g_info.gfx_level);
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, keep_offsets_low, nir_metadata_control_flow, NULL);
    NIR_PASS(_, s, nir_lower_int64);
    NIR_PASS(_, s, nir_normalize_sin_cos); /* ACO selects fsin/fcos_normalized_2_pi */
    if (ac_nir_might_lower_bit_size(s))
       NIR_PASS(_, s, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &g_info.gfx_level);
+   /* without MAD (GFX10.3), dot products become ffma_weak, which only optimize() turns into what ACO selects */
+   if (!nir_prefers_fmad(s, 32))
+      NIR_PASS(_, s, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &g_info.gfx_level);
    optimize(s);
    /* the late rules turn what the driver options lower (ineg, isub, ...) into
     * instructions ACO selects (radv_optimize_nir_algebraic) */
