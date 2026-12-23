@@ -47,9 +47,10 @@ usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 | Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
 
 The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) runs Metal compute under macOS on the Altra (Dec 2026): buffers,
-kernels and blits, on all 12 GB, without textures. It also draws the macOS desktop there through radeonsi, copied to the
-Altra's VGA output, and needs no recording. It has no power management (it stays at its boot clocks) and no display
-output of its own yet, and hasn't been tried on the Pi 5.
+kernels and blits, on all 12 GB, without textures. It also draws the macOS desktop there through radeonsi, straight
+to the card's own HDMI port at 60 fps or copied to the Altra's VGA output, and needs no recording. HDMI keeps the mode
+UEFI set, so the monitor must be connected at power-on. It has no power management (it stays at its boot clocks) and
+hasn't been tried on the Pi 5.
 
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));

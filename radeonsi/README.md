@@ -54,10 +54,11 @@ Metal names textures, samplers and images by index and radeonsi by variable, as 
 
 ## Navi 22 (RX 6700 XT)
 
-The desktop runs on it on the Altra under macOS, copied to VGA: Windfall doesn't drive this card's display engine yet. Window moves run at 58 fps and Safari's `test/scroll.html` at 60 (December 2026). What differs from Polaris:
+The desktop runs on it on the Altra under macOS, copied to VGA or straight to its HDMI port as on Polaris (`modeset`, `mirror-off`, `MALUM_GPU_SCANOUT=16`). Straight to HDMI, window moves run at 57 to 59 fps and Safari's `test/scroll.html` at 60 (December 2026). What differs from Polaris:
 
 - No recording: `pectin-amdgpu gfx-init --card FILE` writes what radeonsi has to know about the card, and `AC_PECTIN_CARD` or `gpu.card` names that file.
 - Everything runs in VMID 1. VRAM is at its MC address and the host window at its bus address, both as on Polaris. VRAM's first 2 GiB also answer at their offset, for buffers that need a 32-bit address.
+- The kernel flips the surface of the display pipe that is on, and uses that pipe's cursor (DCN 3.0), where Polaris has CRTC0's. After a flip the new buffer shows from the next vertical blank.
 - The kernel invalidates the card's L2 before each command buffer, as Linux does; without that the card runs old commands from a reused address.
 - ACO assumes that GPU addresses are in the upper half of the address space, as on Linux. Ours are in the lower half, so `mesa-26.patch` changes the constant it adds to scratch addresses.
 
