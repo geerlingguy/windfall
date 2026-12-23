@@ -1269,19 +1269,32 @@ APP_STAGE(Fragment, f)
     free(b);
     if (rc && !_error) _error = [app_error("MTLCommandBufferErrorDomain", 1, err) retain];
 }
+- (void)schedule {
+    __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
+    for (int i = 0; i < _nsched; i++) ravyn_invoke_block1(_scheduled[i], self);
+}
 - (void)execute {
     _thread = pthread_self();
     _start = app_now();
-    _status = 3;
-    for (int i = 0; i < _nsched; i++) ravyn_invoke_block1(_scheduled[i], self);
+    /* An app may present its drawable itself once this is scheduled. Metal's window server then waits for the GPU;
+     * ours reads the surface at once, so the pixels have to be there first */
+    int late = 0;
+    for (unsigned i = 0; i < _nrefs && !late; i++)
+        late = _wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface;
+    if (!late) [self schedule];
     size_t at = 0;
     for (unsigned i = 0; i < _nacts; i++) {
         [self runFrom:at to:_acts[i].at];
         at = _acts[i].at;
         if (_acts[i].kind) [_acts[i].event setSignaledValue:_acts[i].value];
-        else if (![_acts[i].event wait:_acts[i].value ms:10000]) app_log("app: gave up waiting for an event");
+        else {
+            /* the app may signal it only once this is scheduled */
+            if (late && ![_acts[i].event wait:_acts[i].value ms:500]) late = 0, [self schedule];
+            if (![_acts[i].event wait:_acts[i].value ms:10000]) app_log("app: gave up waiting for an event");
+        }
     }
     [self runFrom:at to:_n];
+    if (late) [self schedule];
     for (int i = 0; i < _npresent; i++) [_present[i] present];
     _end = app_now();
     __atomic_store_n(&_status, _error ? 5 : 4, __ATOMIC_RELEASE);

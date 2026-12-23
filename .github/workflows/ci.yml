@@ -42,6 +42,8 @@ jobs:
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_xr.c -lm -o /tmp/xr && /tmp/xr
+      - name: An app's frame is finished before it is presented
+        run: sudo apt-get install -y gobjc && renderer/test/test_app_present.sh
       - uses: actions/cache@v4
         with:
           path: build/linux-pm-v6.18
