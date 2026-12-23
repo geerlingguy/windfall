@@ -54,10 +54,21 @@ boot_partition() {
 mounted=''
 work=''
 staged=''
+unmount_boot() { # Spotlight can hold a volume for a few seconds after it is mounted
+    local tries=0 why
+    until why=$(diskutil unmount "$mounted" 2>&1); do
+        tries=$((tries + 1))
+        if [ $tries = 10 ]; then
+            echo "windfall: $mounted is still mounted: $why" >&2
+            return
+        fi
+        sleep 1
+    done
+}
 cleanup() {
     [ -z "$staged" ] || rm -f "${staged:?}"
     [ -z "$work" ] || rm -rf "${work:?}"
-    [ -z "$mounted" ] || diskutil unmount "$mounted" >/dev/null || echo "windfall: $mounted is still mounted" >&2
+    [ -z "$mounted" ] || unmount_boot
 }
 trap cleanup EXIT
 

@@ -59,6 +59,15 @@
  *               rate in mHz: it is over. A host without CURSOR_FLIP has
  *               only WF_DISPLAY_MODES, and takes the size of the EDID's
  *               first timing when it has no monitor of its own
+ *  13 VGA       (WF_CAP_VGA) root: a finished frame for the host's second
+ *               screen, which the GPU copied to the host window: in[0] its
+ *               offset there (from WF_HOST_OFFSET), [1] width | height << 32
+ *               in BGRA8 pixels, [2] bytes per row, [3] the fence it is
+ *               ready at. The host copies it out by itself, and only the
+ *               newest. out[0] the offset of the one it may still read, 0
+ *               for none: that and the one just given stay as they are until
+ *               the next call. Width 0 stops it: the host shows
+ *               WindowServer's surfaces again
  *
  * clientMemoryForType: WF_MAP_* below. A new HANDOFF forgets all VRAM and
  * host-window allocations.
@@ -85,7 +94,8 @@ enum {
     WF_SEL_HOSTFREE = 10,
     WF_SEL_SCANOUT = 11,
     WF_SEL_DISPLAY = 12,
-    WF_SEL_COUNT = 13,
+    WF_SEL_VGA = 13,
+    WF_SEL_COUNT = 14,
 };
 enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
 enum { WF_DISPLAY_MODES = 1, WF_DISPLAY_WANTED = 2, WF_DISPLAY_HOLD = 3, WF_DISPLAY_SHOWN = 4 };
@@ -115,6 +125,7 @@ struct wf_display {
 #define WF_CAP_SCANOUT_FLIP (1u << 7)  /* SCANOUT's inputs */
 #define WF_CAP_GFX10 (1u << 8)         /* after HANDOFF: a GFX10.3 card (windfall_gfx10_pm4.h); IBs run in VMID 1 */
 #define WF_CAP_DISPLAY (1u << 9)       /* DISPLAY */
+#define WF_CAP_VGA (1u << 10)          /* VGA */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */

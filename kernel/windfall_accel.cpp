@@ -80,6 +80,9 @@ struct Accel {
 #if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
     uint64_t hostPa, hostBytes;
 #endif
+#if WF_HOST_CAPS & WF_CAP_VGA
+    const void *vgaClient; // whose frames the host's second screen shows
+#endif
 #if WF_HOST_LATE_POST
     IOService *service, *nub;
 #endif
@@ -196,6 +199,13 @@ IOReturn client_close(void *self) {
         if (a->hosts[i].owner == self) host_free(a->hosts[i]);
 #endif
     kpi_IOLockUnlock(a->lock);
+#if WF_HOST_CAPS & WF_CAP_VGA
+    if (a->vgaClient == self) { // its frames' memory goes to others now
+        uint64_t held;
+        a->vgaClient = nullptr;
+        host::vga_frame(a->hostPa, a->hostBytes, 0, 0, 0, 0, 0, a, held);
+    }
+#endif
     kpi_IOService_terminate(static_cast<IOService *>(self), 0);
     return kIOReturnSuccess;
 }
@@ -398,14 +408,15 @@ uint64_t scanout_slot_bytes(const Accel *a) { return a->gfx10 ? 32u << 20 : 8u <
 #endif
 
 // Inputs and outputs per selector (windfall_abi.h); INFO may return 9.
-constexpr uint8_t kIn[WF_SEL_COUNT] = {0, 2, 2, 8, 1, 1, 0, 4, 0, 1, 1, 0, 1};
-constexpr uint8_t kOut[WF_SEL_COUNT] = {7, 1, 1, 0, 1, 0, 7, 0, 2, 2, 0, 4, 2};
+constexpr uint8_t kIn[WF_SEL_COUNT] = {0, 2, 2, 8, 1, 1, 0, 4, 0, 1, 1, 0, 1, 4};
+constexpr uint8_t kOut[WF_SEL_COUNT] = {7, 1, 1, 0, 1, 0, 7, 0, 2, 2, 0, 4, 2, 1};
 constexpr uint32_t kSelMask = 0x3fu | (WF_HOST_CAPS & WF_CAP_IDS ? 1u << WF_SEL_IDS : 0) |
                               (WF_HOST_CAPS & WF_CAP_MIRROR ? 1u << WF_SEL_MIRROR : 0) |
                               (WF_HOST_CAPS & WF_CAP_HOST_WINDOW ? 1u << WF_SEL_HOST : 0) |
                               (WF_HOST_CAPS & WF_CAP_HOSTALLOC ? 3u << WF_SEL_HOSTALLOC : 0) |
                               (WF_HOST_CAPS & WF_CAP_SCANOUT ? 1u << WF_SEL_SCANOUT : 0) |
-                              (WF_HOST_CAPS & WF_CAP_DISPLAY ? 1u << WF_SEL_DISPLAY : 0);
+                              (WF_HOST_CAPS & WF_CAP_DISPLAY ? 1u << WF_SEL_DISPLAY : 0) |
+                              (WF_HOST_CAPS & WF_CAP_VGA ? 1u << WF_SEL_VGA : 0);
 
 IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                        OSObject *, void *) {
@@ -416,7 +427,8 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         return kIOReturnBadArgument;
     const uint64_t *in = args->scalarInput;
     uint64_t *out = args->scalarOutput;
-    constexpr uint32_t kRootOnly = 1u << WF_SEL_HANDOFF | 1u << WF_SEL_MIRROR | 1u << WF_SEL_SCANOUT | 1u << WF_SEL_DISPLAY;
+    constexpr uint32_t kRootOnly = 1u << WF_SEL_HANDOFF | 1u << WF_SEL_MIRROR | 1u << WF_SEL_SCANOUT | 1u << WF_SEL_DISPLAY |
+                                   1u << WF_SEL_VGA;
     if (kRootOnly >> selector & 1 && !is_root(self))
         return kIOReturnNotPrivileged;
     if (selector == WF_SEL_MIRROR && !(a->caps & WF_CAP_MIRROR)) return kIOReturnBadArgument;
@@ -522,6 +534,27 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         out[0] = host::bus_addr(a->hostPa);
         out[1] = a->hostBytes;
         return kIOReturnSuccess;
+    }
+#endif
+#if WF_HOST_CAPS & WF_CAP_VGA
+    if (selector == WF_SEL_VGA) {
+        const uint64_t width = uint32_t(in[1]), height = in[1] >> 32, pitch = in[2];
+        uint64_t held = 0;
+        out[0] = 0;
+        if (!a->hostBytes) return kIOReturnNotReady;
+        if (!width) {
+            a->vgaClient = nullptr;
+            return host::vga_frame(a->hostPa, a->hostBytes, 0, 0, 0, 0, 0, a, held);
+        }
+        const uint64_t offset = in[0] - WF_HOST_OFFSET;
+        if (in[0] < WF_HOST_OFFSET || offset % 8 || pitch % 8 || width > 8192 || height > 8192 || !height ||
+            width > pitch / 4 || pitch > 65536 || offset > a->hostBytes || pitch * height > a->hostBytes - offset)
+            return kIOReturnBadArgument;
+        const IOReturn r = host::vga_frame(a->hostPa, a->hostBytes, offset, uint32_t(width), uint32_t(height),
+                                           uint32_t(pitch), uint32_t(in[3]), a, held);
+        if (!r) a->vgaClient = self;
+        if (!r && held != ~uint64_t(0)) out[0] = WF_HOST_OFFSET + held;
+        return r;
     }
 #endif
 #if WF_HOST_CAPS & WF_CAP_IDS
@@ -857,5 +890,12 @@ void publish(const Card &card) noexcept {
     kpi_IOService_registerService(svc, 0);
     klog(WF_HOST_LOG "PectinPolarisAccelerator published (%s)\n", gpu ? "IOGPU" : "IOAccelerator");
 }
+
+#if WF_HOST_CAPS & WF_CAP_VGA
+bool frame_done(void *ctx, uint32_t seq, uint32_t timeoutUs) noexcept {
+    uint64_t last;
+    return wait(static_cast<Accel *>(ctx), seq, timeoutUs, &last) == kIOReturnSuccess;
+}
+#endif
 
 } // namespace windfall
