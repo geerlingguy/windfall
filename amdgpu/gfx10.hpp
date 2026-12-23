@@ -23,6 +23,7 @@ uint32_t gfx10_memsize(const Bus &bus);
 bool gfx10_wait_boot(const Bus &bus);
 // Prints the IP discovery table and the PSP, SMU, RLC and CP state. Reads registers and VRAM only.
 int gfx10_status(const Bus &bus);
+int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
 // Writes what radeonsi has to know about the card to a text file. Selects shader arrays: only while nothing draws.
 bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
 // Parses and lists the firmware images in fwDir. No hardware.

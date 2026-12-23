@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "asic_reg/dcn/dcn_3_0_0_offset.h"
 #include "asic_reg/gc/gc_10_3_0_offset.h"
 #include "asic_reg/gc/gc_10_3_0_sh_mask.h"
 #include "asic_reg/gc/gc_10_3_0_default.h"
@@ -106,7 +107,7 @@ constexpr uint32_t kMtypeUc = 3;                 // navi10_enum.h MTYPE_UC
 // ---------------------------------------------------------------------------
 // Register bases: per IP block and segment, replaced by the card's own discovery table
 // ---------------------------------------------------------------------------
-enum Ip { GC, MMHUB, HDP, NBIO, MP0, MP1, kIps };
+enum Ip { GC, MMHUB, HDP, NBIO, MP0, MP1, DMU, kIps };
 struct IpInfo {
     const char *name;
     uint16_t hwid; // soc15_hw_ip.h
@@ -121,6 +122,7 @@ IpInfo g_ip[kIps] = {
     {"NBIO", 108, {0, 0x14, 0xd20, 0x10400, 0x241b000}, 0, 0, 0},
     {"MP0", 255, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}, 0, 0, 0},
     {"MP1", 1, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}, 0, 0, 0},
+    {"DMU", 271, {0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00}, 0, 0, 0}, // the display engine (DCN)
 };
 
 #define REG(ip, name) (g_ip[ip].base[mm##name##_BASE_IDX] + mm##name)
@@ -534,6 +536,24 @@ uint64_t low_vram(const Gpu &g) {
     return most < g.memBytes ? most : g.memBytes;
 }
 
+// The display engine, read only: which timing generators run, and what the hubs scan out. dcn_3_0_0_offset.h;
+// instances 0 to 5 are evenly spaced.
+#define DCN_REG(block, name, i) (REG(DMU, block##0_##name) + (i) * (mm##block##1_##name - mm##block##0_##name))
+void print_display(const Gpu &g, const char *when) {
+    uint32_t running = 0, before[6], after[6];
+    for (unsigned i = 0; i < 6; ++i) {
+        running |= (g.rd(DCN_REG(OTG, OTG_CONTROL, i)) >> 16 & 1) << i; // OTG_CURRENT_MASTER_EN_STATE
+        before[i] = g.rd(DCN_REG(OTG, OTG_STATUS_FRAME_COUNT, i));
+    }
+    if (running) sleep_us(50000);
+    printf("Display %s: %s", when, running ? "" : "no timing generator runs\n");
+    for (unsigned i = 0; i < 6; ++i) {
+        if (!(running >> i & 1)) continue;
+        after[i] = g.rd(DCN_REG(OTG, OTG_STATUS_FRAME_COUNT, i));
+        printf("OTG%u %u frames in 50 ms, ", i, after[i] - before[i]);
+    }
+    if (running) printf("VM fault 0x%x\n", g.rd(REG(DMU, DCN_VM_FAULT_STATUS)));
+}
 bool start_memory_hubs(Gpu &g) {
     // The CE reads address 0 when a ring starts, and a fault there halts the CP: every page is one zeroed page of VRAM.
     // amdgpu_vm.h: AMDGPU_PTE_VALID, EXECUTABLE, READABLE, WRITEABLE; MTYPE_NV10(UC)
@@ -1136,6 +1156,61 @@ bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     return ok;
 }
 
+int gfx10_display_status(const Bus &bus) {
+    Gpu g(bus);
+    if (!open_gpu(g, false)) return 1;
+    print_display(g, "now");
+    const struct { const char *name; uint32_t reg; } one[] = {
+        {"FB_LOCATION_BASE", REG(DMU, DCN_VM_FB_LOCATION_BASE)}, {"FB_LOCATION_TOP", REG(DMU, DCN_VM_FB_LOCATION_TOP)},
+        {"FB_OFFSET", REG(DMU, DCN_VM_FB_OFFSET)}, {"AGP_BASE", REG(DMU, DCN_VM_AGP_BASE)},
+        {"AGP_BOT", REG(DMU, DCN_VM_AGP_BOT)}, {"AGP_TOP", REG(DMU, DCN_VM_AGP_TOP)},
+        {"CONTEXT0_CNTL", REG(DMU, DCN_VM_CONTEXT0_CNTL)}, {"FAULT_STATUS", REG(DMU, DCN_VM_FAULT_STATUS)},
+        {"FAULT_ADDR_MSB", REG(DMU, DCN_VM_FAULT_ADDR_MSB)}, {"FAULT_ADDR_LSB", REG(DMU, DCN_VM_FAULT_ADDR_LSB)},
+        {"GLOBAL_TIMER", REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)}, {"SOFT_RESET", REG(DMU, DCHUBBUB_SOFT_RESET)},
+        {"DMCUB_CNTL", REG(DMU, DMCUB_CNTL)}, {"DMCUB_SCRATCH0", REG(DMU, DMCUB_SCRATCH0)},
+    };
+    for (const auto &r : one) printf("  %-18s [0x%05x] 0x%08x\n", r.name, r.reg, g.rd(r.reg));
+#define ROW(block, name) \
+    do { \
+        printf("  %-40s", #block " " #name); \
+        for (unsigned i = 0; i < 6; ++i) printf(" %08x", g.rd(DCN_REG(block, name, i))); \
+        printf("\n"); \
+    } while (0)
+    ROW(OTG, OTG_CONTROL);
+    ROW(OTG, OTG_CLOCK_CONTROL);
+    ROW(OTG, OTG_BLANK_CONTROL);
+    ROW(OTG, OTG_H_TOTAL);
+    ROW(OTG, OTG_H_BLANK_START_END);
+    ROW(OTG, OTG_H_SYNC_A);
+    ROW(OTG, OTG_V_TOTAL);
+    ROW(OTG, OTG_V_BLANK_START_END);
+    ROW(OTG, OTG_V_SYNC_A);
+    ROW(HUBP, DCHUBP_CNTL);
+    ROW(HUBP, HUBP_CLK_CNTL);
+    ROW(HUBP, DCSURF_SURFACE_CONFIG);
+    ROW(HUBP, DCSURF_ADDR_CONFIG);
+    ROW(HUBP, DCSURF_TILING_CONFIG);
+    ROW(HUBP, DCSURF_PRI_VIEWPORT_START);
+    ROW(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION);
+    ROW(HUBPREQ, DCSURF_SURFACE_PITCH);
+    ROW(HUBPREQ, VMID_SETTINGS_0);
+    ROW(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH);
+    ROW(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS);
+    ROW(HUBPREQ, DCSURF_SURFACE_INUSE_HIGH);
+    ROW(HUBPREQ, DCSURF_SURFACE_INUSE);
+    ROW(HUBPREQ, DCSURF_SURFACE_CONTROL);
+    ROW(HUBPREQ, DCSURF_FLIP_CONTROL);
+    ROW(HUBPREQ, DCN_VM_SYSTEM_APERTURE_LOW_ADDR);
+    ROW(HUBPREQ, DCN_VM_SYSTEM_APERTURE_HIGH_ADDR);
+    ROW(HUBPREQ, DCN_VM_MX_L1_TLB_CNTL);
+    ROW(DIG, DIG_FE_CNTL);
+    ROW(DIG, DIG_BE_CNTL);
+    ROW(DIG, DIG_BE_EN_CNTL);
+    ROW(DIG, HDMI_CONTROL);
+#undef ROW
+    return 0;
+}
+
 int gfx10_status(const Bus &bus) {
     Gpu g(bus);
     if (!open_gpu(g, true)) return 1;
@@ -1184,9 +1259,13 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
         printf("The PSP already runs (C2PMSG_81 0x%08x): reset the card and post it first\n", sol);
         return false;
     }
-    if (!start_memory_hubs(g) || !train_memory(g, vbios) || !start_psp_os(g, fw) || !create_psp_ring(g) ||
-        !load_all_firmware(g, fw))
-        return false;
+    print_display(g, "as found");
+    if (!start_memory_hubs(g)) return false;
+    print_display(g, "after the memory hubs");
+    if (!train_memory(g, vbios) || !start_psp_os(g, fw)) return false;
+    print_display(g, "after the PSP's start");
+    if (!create_psp_ring(g) || !load_all_firmware(g, fw)) return false;
+    print_display(g, "after the firmware");
     golden_settings(g);
     remap_grbm_cam(g);
     set_constants(g);
