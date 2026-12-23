@@ -2709,8 +2709,8 @@ int main(int argc, char **argv) {
         else if (a == "--no-pcie-retrain") pcieGen = -1;
         else if (a == "--profile" && i + 1 < argc) {
             const std::string name = argv[++i];
-            profile = name == "default" ? 0 : name == "3d" ? 1 : name == "compute" ? 5 : -1;
-            if (profile < 0) die("--profile takes default, 3d or compute");
+            profile = name == "default" ? 0 : name == "3d" ? 1 : name == "compute" ? 5 : name == "list" ? -2 : -1;
+            if (profile == -1) die("--profile takes default, 3d, compute or list");
         } else if (a == "--sclk" && i + 1 < argc) sclkSet = true, sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk-level" && i + 1 < argc) {

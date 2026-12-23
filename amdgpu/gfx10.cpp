@@ -1569,6 +1569,31 @@ int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power
     return start_power(g, vbios, power) && smu_features(g, on) && on && print_metrics(g) ? 0 : 1;
 }
 
+// The SMU's settings per workload, for the engine clock (sienna_cichlid_get_power_profile_mode).
+bool read_profile(const Gpu &g, unsigned workload, DpmActivityMonitorCoeffInt_t &c) {
+    if (!smu_call(g, "read a workload profile", PPSMC_MSG_TransferTableSmu2Dram, TABLE_ACTIVITY_MONITOR_COEFF | workload << 16))
+        return false;
+    g.invalidate();
+    for (size_t i = 0; i < sizeof c; i += 4) {
+        const uint32_t v = g.vr(kSmuTable + i);
+        memcpy(reinterpret_cast<uint8_t *>(&c) + i, &v, 4);
+    }
+    return true;
+}
+void print_profiles(const Gpu &g) {
+    const char *const names[] = {"default", "3d", "power saving", "video", "VR", "compute", "custom", "W3D"};
+    for (unsigned i = 0; i < WORKLOAD_PPLIB_COUNT; ++i) {
+        DpmActivityMonitorCoeffInt_t c;
+        if (!read_profile(g, i, c)) continue;
+        printf("%-12s hysteresis %u up %u down, %u fps, step %u, active at least %u (type %u), booster %u (type %u), "
+               "PD %u ms, limits %x %x %x, error %x, rate %x\n",
+               names[i], c.Gfx_ActiveHystLimit, c.Gfx_IdleHystLimit, c.Gfx_FPS, c.Gfx_MinFreqStep, c.Gfx_MinActiveFreq,
+               c.Gfx_MinActiveFreqType, c.Gfx_BoosterFreq, c.Gfx_BoosterFreqType, c.Gfx_PD_Data_time_constant,
+               c.Gfx_PD_Data_limit_a, c.Gfx_PD_Data_limit_b, c.Gfx_PD_Data_limit_c, c.Gfx_PD_Data_error_coeff,
+               c.Gfx_PD_Data_error_rate_coeff);
+    }
+}
+
 int gfx10_clocks(const Bus &bus, int sclkMHz, int profile) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
@@ -1578,6 +1603,7 @@ int gfx10_clocks(const Bus &bus, int sclkMHz, int profile) {
         return 1;
     }
     printf("SMU features 0x%llx\n", (unsigned long long)on);
+    if (profile == -2) print_profiles(g);
     // WORKLOAD_PPLIB_*_BIT: how eagerly the SMU raises the clocks (sienna_cichlid_set_power_profile_mode)
     if (profile >= 0 && !smu_call(g, "set the workload profile", PPSMC_MSG_SetWorkloadMask, 1u << profile)) return 1;
     if (sclkMHz >= 0) {
