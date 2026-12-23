@@ -29,7 +29,7 @@ constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that m
 constexpr uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the host window
 
 // The card's own bases. HDP is not where Linux's header has it, to show that the discovery table is used.
-enum { GC, MMHUB, HDP, NBIO, MP0, MP1, kIps };
+enum { GC, MMHUB, HDP, NBIO, MP0, MP1, DMU, kIps };
 struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; };
 const Block kBlocks[kIps] = {
     {11, 10, 3, 2, {0x1260, 0xa000, 0x1c000, 0x2402c00}},
@@ -38,6 +38,7 @@ const Block kBlocks[kIps] = {
     {108, 3, 3, 1, {0, 0x14, 0xd20, 0x10400, 0x241b000}},
     {255, 11, 0, 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
     {1, 11, 0, 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+    {271, 3, 0, 0, {0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00}},
 };
 #define REG(ip, name) (kBlocks[ip].base[mm##name##_BASE_IDX] + mm##name)
 

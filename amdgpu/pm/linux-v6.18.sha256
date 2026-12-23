@@ -82,3 +82,4 @@ ad22bc29e81be169bd6c775311c6087ae89dcc148e69c47ef854496a71204c51  drivers/gpu/dr
 085538cc9ae20027564682395fd3958dab2553fdf739c101d294f42fd4b63df7  drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_offset.h
 20157d63ad73607543c62b63245671dd76658c31acfa1036ab01efe96cdb6e1c  drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_2_3_offset.h
 1a7ba6c5f821be95fe0ba4396f2c366ddc072b2e949b91154e48b706cc5dc0ba  drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_2_3_sh_mask.h
+c96259553f1223a5c77948e4237f4a716de48a77f7906f50b1bbb35f6072d3ff  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_0_offset.h
