@@ -439,7 +439,13 @@ bool gpu_running() {
 
 // The host window (HOST), or nothing. A GFX10 page table must map it before the kernel lets the card use it.
 void host_window(pectin::amdgpu::Bus &bus) {
-    if (!(kernel_caps() & WF_CAP_HOST_WINDOW)) return;
+    const uint32_t caps = kernel_caps();
+    if (caps & WF_CAP_HOSTALLOC) { // regions anywhere in RAM: all of it, as gfx8.cpp's AGP aperture has it
+        bus.hostBus = uint64_t(1) << 36;
+        bus.hostBytes = uint64_t(16) << 30;
+        return;
+    }
+    if (!(caps & WF_CAP_HOST_WINDOW)) return;
     const io_connect_t conn = open_accelerator();
     uint64_t out[2] = {};
     uint32_t n = 2;
@@ -2653,7 +2659,25 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz, profile);
     if (cmd == "power") return pectin::amdgpu::gfx10_power(bus, vbios, power);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
+    const auto post = [&]() -> int {
+        // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
+        // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
+        const uint32_t posted = dev.rd(scratch7);
+        printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
+        if (posted == 0xffffffffu) die("the card does not answer");
+        if (posted & 0x200) {
+            printf("The card is already posted\n");
+            return 0;
+        }
+        if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
+        const int r = atom::asic_init(ctx);
+        printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
+               r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
+               dev.rd(scratch7));
+        return r;
+    };
     if (cmd == "gfx-init") {
+        if (const int r = post()) return r; // nothing else does it on the Pi
         host_window(bus);
         pectin::amdgpu::Handoff h{};
         if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, power, h)) return r;
@@ -2666,21 +2690,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     }
     if (cmd != "post")
         die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
-    // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
-    // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
-    const uint32_t posted = dev.rd(scratch7);
-    printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
-    if (posted == 0xffffffffu) die("the card does not answer");
-    if (posted & 0x200) {
-        printf("The card is already posted\n");
-        return 0;
-    }
-    if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
-    const int r = atom::asic_init(ctx);
-    printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
-           r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
-           dev.rd(scratch7));
-    return r;
+    return post();
 }
 
 } // namespace

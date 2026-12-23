@@ -11,7 +11,7 @@
 #define WF_HOST_CAPS (WF_CAP_HOSTALLOC | WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP)
 #define WF_HOST_IOGPU 1
 #define WF_HOST_PROGRAM_AGP 0
-#define WF_HOST_LATE_POST 0
+#define WF_HOST_LATE_POST 1
 #define WF_HOST_LOG "[windfall] "
 
 namespace windfall {

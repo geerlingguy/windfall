@@ -31,7 +31,7 @@ namespace {
 
 constexpr uint64_t kBar = 256u << 20, kMem = 12272ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
-constexpr uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the host window
+uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the Altra's host window; "pi": the Pi 5's whole RAM
 
 // The card's own bases. HDP is not where Linux's header has it, to show that the discovery table is used.
 enum { GC, MMHUB, HDP, NBIO, MP0, MP1, DMU, kIps };
@@ -94,7 +94,7 @@ struct Card {
             const uint32_t *e = at(table + (va >> 21) * 8);
             const uint64_t pte = uint64_t(e[1]) << 32 | e[0];
             const bool in = va >= kHost && va < kHost + kHostBytes;
-            const bool low = va && va < kHost;
+            const bool low = va && va < std::min<uint64_t>(kHost, 4ull << 30);
             if (in || low ? (pte & 0xfffffffff077ull) != (in ? va | 0x77 : (va + kFbPa) | 0x71) || !(pte >> 54 & 1) : pte != 0)
                 return bad("wrong page table entry below VRAM", va);
         }
@@ -517,12 +517,13 @@ int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; }
 bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
     const std::string path = std::string(dir) + "/card";
     if (!pectin::amdgpu::gfx10_write_card(bus, dir, {0x400, 0, 10000, 50000, 80000}, path.c_str())) return false;
+    const std::string low = "\nvram_mib 12272\nlow_vram_mib " + std::to_string(std::min<uint64_t>(kHost >> 20, 4096)) + "\n";
     std::string text;
     char line[256];
     FILE *f = fopen(path.c_str(), "r");
     while (f && fgets(line, sizeof line, f)) text += line;
     if (f) fclose(f);
-    for (const char *want : {"\ngc_version 10 3 2\n", "\ndevice 0x73df 0xc1 0\n", "\nvram_mib 12272\nlow_vram_mib 2892\n", "\nnum_gl2c 12\n",
+    for (const char *want : {"\ngc_version 10 3 2\n", "\ndevice 0x73df 0xc1 0\n", low.c_str(), "\nnum_gl2c 12\n",
                              "\nnum_sa_per_se 2\n", "\nwgps 0 0 0x1f\n", "\nwgps 0 1 0x17\n", "\nwgps 1 1 0x1f\n",
                              "\nrb_mask 0xffdf\n", "\ntcc_disabled 0x20000\n", "\nclocks_10khz 10000 50000 80000\n"})
         if (text.find(want) == std::string::npos) return printf("SIM: the description lacks%s%s", want, text.c_str()), false;
@@ -632,7 +633,7 @@ bool check_modes() {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
+    if (argc < 2 || argc > 3) return fprintf(stderr, "usage: gfx10_sim DIR [pi]\n"), 2;
     make_firmware(argv[1]);
     if (pectin::amdgpu::gfx10_firmware_check(argv[1])) return 1;
     // The VBIOS's power tables with one value each to look for: sizes as on a RX 6700 XT, the rest made up
@@ -643,6 +644,7 @@ int main(int argc, char **argv) {
     memcpy(&sku[802 + offsetof(PPTable_t, SocketPowerLimitAc)], &watts, sizeof watts);
     board[0] = 296 & 0xff, board[1] = 296 >> 8;
     board[4 + offsetof(PPTable_t, GpioScl) - offsetof(PPTable_t, I2cControllers)] = 0x5c;
+    if (argc > 2 && !strcmp(argv[2], "pi")) kHost = 1ull << 36, kHostBytes = 16ull << 30;
     unsigned failed = 0;
     if (!check_modes()) printf("SIM FAIL: the modes of an EDID\n"), ++failed;
     for (int f = 0; f < kFaults; ++f) {

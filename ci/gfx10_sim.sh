@@ -12,3 +12,4 @@ mkdir -p "$root/build"
 ${CXX:-clang++} -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I"$root/amdgpu" -I"$root/include" \
     -isystem "$amd/include" -isystem "$amd" "$root/amdgpu/gfx10.cpp" "$root/amdgpu/gfx10_sim.cpp" -o "$root/build/gfx10_sim"
 "$root/build/gfx10_sim" "$fw"
+"$root/build/gfx10_sim" "$fw" pi

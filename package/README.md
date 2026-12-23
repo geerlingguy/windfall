@@ -17,6 +17,10 @@ Malum's slot has only been tested there with a small test driver.
 The desktop needs a host that shares its display through the slot: Pectin since `72c8b22`, Malum since `d4f64e3`. Without
 that, `windfall mirror` doesn't work, and a desktop drawn by the card is slow.
 
+The RX 6700 XT is new on the Pi. The kernel module numbers the buses of the switch on its board, enlarges its VRAM
+window to 1 GiB and publishes it; `windfall start` then posts it and loads its firmware. The mirror and a desktop drawn by
+the card don't support it on the Pi yet.
+
 ## The mirror
 
 `mirror on` lets your account run `pectin-amdgpu` as root without a password, because the login item that copies the

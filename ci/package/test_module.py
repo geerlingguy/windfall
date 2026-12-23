@@ -100,6 +100,51 @@ class Card:
         raise AssertionError(f"no BAR at {pci:#x}")
 
 
+class Navi(Card):
+    """An RX 6700 XT, not posted, behind the switch on its board: ports on buses 1 and 2, the card on bus 3."""
+
+    def __init__(self):
+        super().__init__(device=0x73DF)
+        self.regs = {}
+        self.cfg[0][8] = 0x030000 << 8 | 0xC1
+        self.bars[0][5] = (1 << 20, 0)
+        # extended capabilities: something else, then Resizable BAR for BAR0, 256 MiB of up to 16 GiB
+        self.cfg[0].update({0x100: 0x200 << 20 | 1 << 16 | 0xB, 0x200: 1 << 16 | 0x15, 0x204: 0x7F00 << 4, 0x208: 1 << 5 | 8 << 8})
+        self.ports = {bus: {0: (0x1478 + bus - 1) << 16 | 0x1002, 8: 0x060400 << 8, 0xC: 0x010000} for bus in (1, 2)}
+
+    def route(self, bus, off, value):
+        """Which device a configuration cycle reaches, by the bus numbers written so far."""
+        at, numbers = 0, self.rc.get(0x18, 1 << 16 | 1 << 8)  # as the host leaves the root port
+        while True:
+            assert numbers >> 16 & 0xFF >= bus, f"bus {bus} is not behind port {at}"
+            if numbers >> 8 & 0xFF == bus:
+                return at + 1
+            at += 1
+            numbers = self.ports[at].get(0x18, 0)
+
+    def config(self, fn, off, value=None):
+        index = self.rc.get(0x9000, 0)
+        place = self.route(index >> 20, off, value)
+        if place == 3:
+            if off == 0x208 and value is not None:
+                assert not self.cfg[0].get(4, 0) & 2, "a BAR resized while it decodes"
+                self.bars[0][0] = (1 << 20 + (value >> 8 & 0x3F), 0xC)
+            return super().config(fn, off, value)
+        assert fn == 0, "only function 0 of a port"
+        if value is None:
+            return self.ports[place].get(off, 0)
+        self.ports[place][off] = value & ~0x3FFF if off == 0x10 else value
+
+    def decode(self, phys):
+        pci = phys - WIN_CPU + WIN_PCI
+        for port in self.ports.values():
+            assert port[4] & 6 == 6, "a port passes nothing on"
+            base, limit = (port[0x20] & 0xFFF0) << 16, port[0x20] & 0xFFF00000 | 0xFFFFF
+            assert base <= pci <= limit, f"{pci:#x} is outside a port's window"
+            assert port[0x10] > limit, "a port's own registers are in the window or at 0"
+        return super().decode(phys)
+
+
 class Kernel:
     def __init__(self, image, kc, name=b"pectin", display=True, card=None):
         self.card = card or Card()
@@ -384,6 +429,24 @@ def main():
     k, accel = m, find(m, "PectinPolarisAccelerator")
     assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
     client = k.u64(out)
+
+    # Behind a switch and not posted: published without a VRAM size, which HANDOFF brings.
+    v = Kernel(image, kc, card=Navi())
+    v.start()
+    print("\n".join("  " + x.rstrip() for x in v.log if "function 0" in x or "switch" in x))
+    k, accel = v, find(v, "PectinPolarisAccelerator")
+    assert accel in k.published and k.props[accel]["model"] == "AMD Radeon RX 6700 XT" and "VRAM,totalMB" not in k.props[accel]
+    assert not k.card.regs, "a register of a card that is not posted was written"
+    assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
+    client = k.u64(out)
+    r, _ = method(3, [1 << 20, 1024, 0, (1 << 20) + 4096, 7, 0x8000000000, 224 << 20, 800 << 20, 10, 0x2000, 0x2001, 0x2002,
+                      0x2003, 12272], 0)
+    assert r == 0, hex(r)
+    r, got = method(0, [], 9)
+    assert r == 0 and got[0] == 1 and got[1] == 1 << 30 and got[2] == 12272 and got[8] == 0x1A4, got
+    assert k.props[accel]["VRAM,totalMB"] == 12272
+    assert k.run(k.method(client, n["kSlotUCClientMemoryForType"]), client, 0, mem, mem + 8) == 0
+    assert k.phys[k.u64(mem + 8)] == (WIN_CPU, 1 << 30), "VRAM mapping"
 
     # No card, and a card that is not ours: nothing is written to it.
     for card in (Card(link=False), Card(vendor=0x144D, device=0xA808, cls=0x010802), Card(vendor=0x10DE)):

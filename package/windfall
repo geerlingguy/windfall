@@ -193,7 +193,8 @@ start_card() {
     [ ! -f card.rec ] || args=(--tiling card.rec)
     echo "$(date '+%F %T') starting the card"
     # shellcheck disable=SC2046 # the file holds several arguments
-    ./pectin-amdgpu gfx-init --fw polaris-fw ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
+    # card.txt: what the desktop's renderer has to know about a Navi card, which needs no recording
+    ./pectin-amdgpu gfx-init --fw polaris-fw --card card.txt ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
 }
 
 mirror() { # on|off, for the user who ran sudo
