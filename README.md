@@ -1,8 +1,8 @@
 # Windfall
 
-A Metal driver for old AMD Polaris GPUs (GCN 4, gfx8: RX 400 and RX 500 series) under macOS on
-hardware Apple never shipped them with. It is one tree for every host: Pectin on the Raspberry Pi 5 and
-Malum on the Ampere Altra today, and any other macOS environment that can publish a PCI device.
+A Metal driver for AMD Polaris GPUs (GCN 4, gfx8: RX 400 and RX 500 series), and now the first RDNA2 card (gfx10.3:
+RX 6700 XT), under macOS on hardware Apple never shipped them with. It is one tree for every host: Pectin on the
+Raspberry Pi 5 and Malum on the Ampere Altra today, and any other macOS environment that can publish a PCI device.
 
 <p align="center">
   <img src="docs/images/amd-gpu-raspberry-pi.jpg" alt="A Raspberry Pi 5 next to a Sapphire AMD Radeon graphics card" width="600">
@@ -11,6 +11,8 @@ Malum on the Ampere Altra today, and any other macOS environment that can publis
 **Supported:**
 
 - Polaris (GCN 4th gen, "Arctic Islands"): RX 400 and RX 500 series
+- RDNA2 ("Navi 2x"): RX 6700 XT, on the Ampere Altra. Other RX 6000 cards are untested, and most need
+  [small driver changes](#rdna2-rx-6000-series) first
 
 ## Benchmark results
 
@@ -32,6 +34,8 @@ The Pi's RX 580 was capped at 110 W and 1100 MHz; the other two cards had no add
 
 ## Compatibility
 
+### Polaris (RX 400 and RX 500 series)
+
 The PCI ID decides, not the name on the box: some RX 550s and RX 560s use a different chip than the
 usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 
@@ -46,16 +50,42 @@ usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 | RX 540, RX 550 | Polaris 12 | 1002:6980-699f | `polaris12_*` | Untested (new, from amdgpu's tables) | Untested |
 | Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
 
-The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) runs Metal compute under macOS on the Altra (Dec 2026): buffers,
-kernels and blits, on all 12 GB, without textures. It also draws the macOS desktop there through radeonsi, straight
-to the card's own HDMI port at 60 fps or copied to the Altra's VGA output, and needs no recording. HDMI keeps the mode
-UEFI set, so the monitor must be connected at power-on. Its power management sets the engine clock
-(500 to about 2600 MHz), the fan and the card's own power limit; the memory stays at full speed. It
-hasn't been tried on the Pi 5.
-
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));
 Metal compute does not. The desktop renderer has run on the RX 460 and the RX 580 on both hosts.
+
+### RDNA2 (RX 6000 series)
+
+One card has been tested, the RX 6700 XT, and only on the Altra. The other rows are estimates from reading the code, not
+results.
+
+| Card | Chip | PCI IDs | Firmware | Ampere Altra (Malum) | What it would take |
+|---|---|---|---|---|---|
+| RX 6700 XT | Navi 22 | 1002:73df (rev c1) | `navy_flounder_*` | Tested (12 GB, Dec 2026) | Works, with the limits below |
+| RX 6700, RX 6750 XT, RX 6750 GRE 12GB | Navi 22 | 1002:73df (other revs) | `navy_flounder_*` | Untested | Probably nothing: same chip and PCI ID, so the driver accepts it |
+| RX 6600, RX 6600 XT, RX 6650 XT, RX 6750 GRE 10GB, Pro W6600 | Navi 23 | 1002:73ff, 73ef, 73e3 | `dimgrey_cavefish_*` | Not accepted yet | Small changes, good chances |
+| RX 6800, RX 6800 XT, RX 6900 XT, RX 6950 XT, Pro W6800 | Navi 21 | 1002:73bf, 73af, 73a5, 73a3 | `sienna_cichlid_*` | Not accepted yet | Small changes, good chances |
+| RX 6400, RX 6500 XT, Pro W6400 | Navi 24 | 1002:743f, 7422 | `beige_goby_*` | Not accepted yet | Small changes, less certain: the most cut-down chip |
+
+What the RX 6700 XT does on the Altra:
+
+| Feature | State |
+|---|---|
+| Metal compute | Buffers, kernels and blits, on all 12 GB. Metal textures don't work yet |
+| macOS desktop (radeonsi) | On the card's own HDMI port at 1080p, 60 fps, or copied to the Altra's VGA output. Needs no recording |
+| Connecting a monitor | Before power-on only: HDMI keeps the mode UEFI set. No hot-plug or resolution changes yet |
+| Power management | None yet: the card stays at its slow boot clocks |
+| Raspberry Pi 5 | Not tried. The Pi package only brings Polaris firmware |
+
+**Why the other chips have good chances.** The driver reads the register bases, shader engine layout and memory size
+from the card itself. AMD's firmware files for all four chips use the header versions it can read, and the display
+registers it uses for page flips and the cursor have the same offsets in AMD's headers for Navi 21 to 24. Metal
+kernels are compiled for GFX10.3, which all four chips share.
+
+**What stops them today.** `pectin-amdgpu` accepts only PCI ID 73df and graphics version 10.3.2, loads only the
+`navy_flounder_*` files, and sets Navi 22's own tuning registers ("golden settings", which differ per chip). radeonsi's
+card description is also fixed to Navi 22. Each chip needs its own entry in those places, and then a test on a real card.
+Power management will need a check per chip too, because each has its own power firmware.
 
 Windfall grew out of two projects that wrote the same driver twice: the RX 460 and RX 580 work in
 [geerlingguy/pectin](https://github.com/geerlingguy/pectin) and the RX 460 work in
@@ -67,6 +97,8 @@ On a Raspberry Pi 5, Windfall is a package with one command that installs, updat
 still builds it into its own kernel.
 
 ### Raspberry Pi 5 (Pectin or Malum)
+
+The package supports Polaris cards only for now.
 
 You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. Both have
 it on their main branch since Dec 22, 2026. On an older one, the installer says so and changes nothing.
@@ -186,7 +218,7 @@ Windfall as `malum/windfall`, and its scripts do the rest. From the control mach
 git submodule update --init malum/windfall
 harness/astra-machine NAME SERIAL USB GPU    # adds the card's PCI address and BARs to the machine's config
 harness/astra-gpu                            # the renderer without the card (llvmpipe) and the toolchain
-harness/astra-polaris record                 # the card's recording, once per card
+harness/astra-polaris record                 # the card's recording, once per card (not for the RX 6700 XT)
 harness/astra-polaris build                  # everything from Windfall, and the firmware from linux-firmware
 harness/astra-pack --macos --desktop         # a boot payload that trusts the new Metal bundle
 ```
@@ -205,7 +237,8 @@ all come from Windfall (checked at `a318e68`, RX 580, 1080p60, with 8-bit video)
 ### Card recording
 
 radeonsi asks Linux's amdgpu about the card when it starts. macOS has no amdgpu, so the renderer replays answers
-recorded once on Linux with the same card model: `harness/astra-polaris record` in macos-on-ampere writes
+recorded once on Linux with the same card model (the RX 6700 XT needs none: `pectin-amdgpu` describes that card):
+`harness/astra-polaris record` in macos-on-ampere writes
 `build/polaris/DEVICE-REV.rec`, for example `67ef-cf.rec` for an RX 460. The same file works on both hosts.
 Don't commit recordings, firmware or VBIOS dumps.
 
