@@ -328,6 +328,11 @@ IOReturn submit(Accel *a, uint64_t ib, uint64_t dwords, uint64_t *seq) {
     const uint32_t used = uint32_t(a->wptr - rd(a, a->rptrReg)) & a->ringMask;
     if (a->ringMask - used < 32) return kIOReturnBusy;
     auto emit = [a](uint32_t v) { a->ring.wr32(uint32_t(a->wptr++ & a->ringMask) * 4, v); };
+    if (a->gfx10) { // the CP reads IBs through L2, which may hold what was at this address before (navi-si-2)
+        uint32_t acquire[WF10_PACKET_DWORDS];
+        const unsigned n = wf10_acquire(acquire, 1);
+        for (unsigned i = 0; i < n; ++i) emit(acquire[i]);
+    }
     emit(packet3(kIndirectBuffer, 2));
     emit(uint32_t(ib));
     emit(uint32_t(ib >> 32) & 0xffff);
