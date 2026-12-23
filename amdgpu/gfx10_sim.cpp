@@ -60,6 +60,7 @@ struct Card {
     unsigned problems = 0, dispatches = 0;
     bool toc = false, tmr = false, smu = false, autoload = false, table = false, btc = false;
     uint64_t allowed = 0, features = 0, driver = 0;
+    uint32_t memory = 0; // MHz it is held at
 
     void bad(const char *what, uint64_t v) {
         ++problems;
@@ -291,14 +292,18 @@ struct Card {
         case PPSMC_MSG_SetAllowedFeaturesMaskLow: half(allowed, false); break;
         case PPSMC_MSG_EnableAllSmuFeatures:
             if (!table || !btc) bad("features before the power table", allowed);
-            if (allowed & (1ull << FEATURE_GFXOFF_BIT | 1ull << FEATURE_DPM_UCLK_BIT)) bad("a feature nothing here supports", allowed);
+            if (allowed & 1ull << FEATURE_GFXOFF_BIT) bad("a feature nothing here supports", allowed);
             features = fault == NO_FAN ? allowed & ~(1ull << FEATURE_FAN_CONTROL_BIT) : allowed;
             break;
         case PPSMC_MSG_DisableAllSmuFeatures: features = 0; break;
         case PPSMC_MSG_GetRunningSmuFeaturesLow: answer = uint32_t(features); break;
         case PPSMC_MSG_GetRunningSmuFeaturesHigh: answer = uint32_t(features >> 32); break;
         case PPSMC_MSG_GetMinDpmFreq: answer = 500; break;
-        case PPSMC_MSG_GetMaxDpmFreq: answer = 2854; break;
+        case PPSMC_MSG_GetMaxDpmFreq: answer = arg >> 16 == PPCLK_UCLK ? 1000 : 2854; break;
+        case PPSMC_MSG_SetHardMinByFreq:
+            if (arg >> 16 != PPCLK_UCLK || !(features & 1ull << FEATURE_DPM_UCLK_BIT)) bad("odd clock to hold", arg);
+            memory = arg & 0xffff;
+            break;
         case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
             if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
             break;
@@ -441,6 +446,7 @@ int main(int argc, char **argv) {
         if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
         if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
         if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
+        if (f == NONE && c.memory != 1000) c.bad("the memory clock is not held at its highest", c.memory);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_card(bus, argv[1])) c.bad("the card's description is wrong", 0);
         const bool ok = !c.problems && (goes_on(Fault(f)) ? r == 0 && c.dispatches == 2 : r != 0);

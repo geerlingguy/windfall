@@ -794,12 +794,12 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
 // ---------------------------------------------------------------------------
 constexpr uint64_t f(unsigned bit) { return 1ull << bit; }
 // Linux's set without what this start can't support yet:
-// - memory clock, display clock and data fabric or display sleep: nothing here gives the display engine watermarks
-//   for them. The memory clock boots at its highest level anyway.
+// - display clock and data fabric or display sleep: nothing here gives the display engine watermarks for them.
 // - GFXOFF and deep sleep: the kernel driver writes the ring's registers without waking the engine first.
 // - PCIe link levels, video and BACO: unused.
 constexpr uint64_t kSmuFeatures =
-    f(FEATURE_DPM_PREFETCHER_BIT) | f(FEATURE_DPM_GFXCLK_BIT) | f(FEATURE_DPM_GFX_GPO_BIT) | f(FEATURE_DPM_FCLK_BIT) |
+    f(FEATURE_DPM_PREFETCHER_BIT) | f(FEATURE_DPM_GFXCLK_BIT) | f(FEATURE_DPM_GFX_GPO_BIT) | f(FEATURE_DPM_UCLK_BIT) |
+    f(FEATURE_MEM_VDDCI_SCALING_BIT) | f(FEATURE_MEM_MVDD_SCALING_BIT) | f(FEATURE_DPM_FCLK_BIT) |
     f(FEATURE_DPM_SOCCLK_BIT) | f(FEATURE_DPM_MP0CLK_BIT) | f(FEATURE_PPT_BIT) | f(FEATURE_TDC_BIT) |
     f(FEATURE_VR0HOT_BIT) | f(FEATURE_FW_CTF_BIT) | f(FEATURE_FAN_CONTROL_BIT) | f(FEATURE_THERMAL_BIT) |
     f(FEATURE_GFX_SS_BIT) | f(FEATURE_APCC_DFLL_BIT);
@@ -876,6 +876,14 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
         printf("  a power, temperature or fan limit did not come on\n");
         ok = false;
     }
+    // The memory stays at its highest clock: a change without display watermarks can disturb the picture. Without this
+    // feature the SMU leaves the memory at a low clock (measured: a fifth of the copy speed at boot).
+    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) {
+        const uint32_t clk = uint32_t(PPCLK_UCLK) << 16;
+        ok = smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, clk, &v) &&
+             smu_call(g, "hold the memory clock", PPSMC_MSG_SetHardMinByFreq, clk | (v & 0xffff));
+        if (ok) printf("  memory held at %u MHz\n", v);
+    }
     // PPT0 on mains power (smu_v11_0_set_power_limit); the card's own limit is the most this asks for
     if (ok && power.limitW)
         ok = smu_call(g, "power limit", PPSMC_MSG_SetPptLimit, std::min<uint32_t>(power.limitW, t.SocketPowerLimitAc[0]));
@@ -898,11 +906,13 @@ bool print_metrics(const Gpu &g) {
     printf("engine %u MHz (average %u), memory %u, fabric %u, SoC %u; load %u%%, memory %u%%\n", m.CurrClock[PPCLK_GFXCLK],
            m.AverageGfxclkFrequencyPreDs, m.CurrClock[PPCLK_UCLK], m.CurrClock[PPCLK_FCLK], m.CurrClock[PPCLK_SOCCLK],
            m.AverageGfxActivity, m.AverageUclkActivity);
-    printf("%u W; edge %u C, hotspot %u C, memory %u C, regulator %u C; fan %u rpm (%u%%); PCIe Gen%u x%u\n",
-           m.AverageSocketPower, m.TemperatureEdge, m.TemperatureHotspot, m.TemperatureMem, m.TemperatureVrGfx, m.CurrFanSpeed,
-           m.CurrFanPwm, m.PcieRate + 1u, m.PcieWidth ? 1u << (m.PcieWidth - 1u) : 0u);
-    for (unsigned i = 0; i < THROTTLER_COUNT; ++i)
-        if (m.ThrottlingPercentage[i]) printf("  held back by limit %u: %u%%\n", i, m.ThrottlingPercentage[i]);
+    printf("%u W; edge %u C, hotspot %u C, memory %u C, regulator %u C; fan %u rpm (%u%%)\n", m.AverageSocketPower,
+           m.TemperatureEdge, m.TemperatureHotspot, m.TemperatureMem, m.TemperatureVrGfx, m.CurrFanSpeed, m.CurrFanPwm);
+    for (unsigned i = 0; i < THROTTLER_COUNT; ++i) {
+        const char *what = i == THROTTLER_PPT0_BIT ? "power" : i == THROTTLER_TDC_GFX_BIT ? "engine current" :
+                           i == THROTTLER_TEMP_HOTSPOT_BIT ? "hotspot temperature" : "THROTTLER bit";
+        if (m.ThrottlingPercentage[i]) printf("  held back by its limit: %s (%u), %u%%\n", what, i, m.ThrottlingPercentage[i]);
+    }
     return true;
 }
 
