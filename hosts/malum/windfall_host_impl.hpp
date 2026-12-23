@@ -10,7 +10,8 @@
 #include "vma2_kpi.hpp"
 
 #define WF_HOST_CAPS                                                                                              \
-    (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_MIRROR | WF_CAP_CURSOR_FLIP | WF_CAP_DISPLAY)
+    (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_MIRROR | WF_CAP_CURSOR_FLIP | WF_CAP_DISPLAY |   \
+     WF_CAP_VGA)
 #define WF_HOST_IOGPU 0
 #define WF_HOST_PROGRAM_AGP 1
 #define WF_HOST_LATE_POST 1
@@ -24,6 +25,9 @@ bool mirror(uint64_t phys, uint32_t width, uint32_t height, uint32_t pitch, void
 void modes(const wf_display &d) noexcept;
 uint32_t wanted(uint32_t &index, uint32_t &w, uint32_t &h) noexcept;
 void shown() noexcept;
+// graphics_altra.cpp: the VGA shows this frame of the host window from now on (windfall_host.hpp's vga_frame).
+bool vga_frame(uint64_t window, uint64_t bytes, uint64_t offset, uint32_t w, uint32_t h, uint32_t pitch, uint32_t fence,
+               void *ctx, uint64_t &held) noexcept;
 } // namespace altra::display
 
 // Malum renamed ravyn to malum in Dec 2026; this takes either.
@@ -46,5 +50,10 @@ inline bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch, void (
 inline void display_modes(const wf_display &d) { altra::display::modes(d); }
 inline uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h) { return altra::display::wanted(index, w, h); }
 inline void display_shown() { altra::display::shown(); }
+inline IOReturn vga_frame(uint64_t window, uint64_t bytes, uint64_t offset, uint32_t w, uint32_t h, uint32_t pitch,
+                          uint32_t fence, void *ctx, uint64_t &held) {
+    return altra::display::vga_frame(window, bytes, offset, w, h, pitch, fence, ctx, held) ? kIOReturnSuccess
+                                                                                         : kIOReturnNoMemory;
+}
 } // namespace host
 } // namespace windfall

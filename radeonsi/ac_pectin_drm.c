@@ -48,9 +48,10 @@ int IOObjectRelease(io_object_t object);
 
 void vram_fixup_install(void *base, uint64_t size); /* vram_fixup.c */
 
-enum { SEL_INFO = 0, SEL_SUBMIT = 1, SEL_WAIT = 2, SEL_ALLOC = 4, SEL_FREE = 5, SEL_HOST = 8, SEL_HOSTALLOC = 9 };
+enum { SEL_INFO = 0, SEL_SUBMIT = 1, SEL_WAIT = 2, SEL_ALLOC = 4, SEL_FREE = 5, SEL_HOST = 8, SEL_HOSTALLOC = 9,
+       SEL_VGA = 13 };
 /* windfall_abi.h: INFO's capability bits and ALLOC's flags */
-enum { CAP_HOST_WINDOW = 1u << 0, CAP_COHERENT = 1u << 1, CAP_HOSTALLOC = 1u << 2, CAP_GFX10 = 1u << 8 };
+enum { CAP_HOST_WINDOW = 1u << 0, CAP_COHERENT = 1u << 1, CAP_HOSTALLOC = 1u << 2, CAP_GFX10 = 1u << 8, CAP_VGA = 1u << 10 };
 enum { ALLOC_HIGH = 1, ALLOC_HOST = 2 };
 enum { MAP_HOSTALLOC = 0x10 };
 #define IO_TIMEOUT 0xe00002d6 /* kIOReturnTimeout */
@@ -1476,11 +1477,54 @@ unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
    *mc = the_dev->fb_mc + scan_offset;
    return (unsigned)(scan_offset >> 20);
 }
+/* Frames for the host's second screen (WF_SEL_VGA): a block of the kext's host window beside GTT, in place of the last
+ * one. Returns the name an import takes, 0 for none; the next MiB is the next name. */
+#define IMPORT_HOST (1u << 30)
+static uint64_t vga_offset, vga_size, vga_block;
+unsigned ac_pectin_vga_alloc(uint64_t bytes)
+{
+   if (!the_dev || !(the_dev->caps & CAP_VGA) || geteuid() != 0)
+      return 0;
+   uint32_t n = 0;
+   if (vga_size)
+      IOConnectCallScalarMethod(the_dev->conn, SEL_FREE, &vga_block, 1, NULL, &n);
+   vga_size = 0;
+   const uint64_t mib = 1ull << 20, size = (bytes + 2 * mib - 1) & ~(mib - 1);
+   uint64_t in[2] = {size, ALLOC_HOST};
+   n = 1;
+   if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &vga_block, &n))
+      return 0;
+   vga_offset = (vga_block + mib - 1) & ~(mib - 1);
+   vga_size = vga_block + size - vga_offset;
+   return IMPORT_HOST | (unsigned)((vga_offset - HOST_OFFSET) >> 20);
+}
+/* Hands the frame in buffer `name` to the kernel, ready at the newest submission's fence; width 0 ends it. *held: the
+ * name of the one the kernel may still read, 0 for none. 0 when that worked. */
+int ac_pectin_vga_show(unsigned name, unsigned w, unsigned h, unsigned pitch, unsigned *held)
+{
+   if (!the_dev || !(the_dev->caps & CAP_VGA))
+      return -1;
+   const uint64_t in[4] = {HOST_OFFSET + ((uint64_t)(name & ~IMPORT_HOST) << 20), w | (uint64_t)h << 32, pitch,
+                           ac_pectin_submitted()};
+   uint64_t out = 0;
+   uint32_t n = 1;
+   const int r = IOConnectCallScalarMethod(the_dev->conn, SEL_VGA, in, 4, &out, &n);
+   *held = out ? IMPORT_HOST | (unsigned)((out - HOST_OFFSET) >> 20) : 0;
+   return r;
+}
 int ac_drm_bo_import(ac_drm_device *dev, enum amdgpu_bo_handle_type type, uint32_t shared,
                      struct ac_drm_bo_import_result *out)
 {
    const uint64_t offset = (uint64_t)shared << 20;
    uint64_t bytes = IMPORT_BYTES;
+   if (type == amdgpu_bo_handle_type_dma_buf_fd && shared & IMPORT_HOST) {
+      const uint64_t at = HOST_OFFSET + ((uint64_t)(shared & ~IMPORT_HOST) << 20);
+      if (!vga_size || at < vga_offset || at >= vga_offset + vga_size)
+         return -EINVAL;
+      out->alloc_size = vga_offset + vga_size - at;
+      out->bo.abo = new_bo(dev, at, out->alloc_size, 1ull << 16, true);
+      return 0;
+   }
    const bool own = scan_size && offset >= scan_offset && offset < scan_offset + scan_size;
    if (own && bytes > scan_offset + scan_size - offset)
       bytes = scan_offset + scan_size - offset;
