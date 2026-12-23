@@ -844,6 +844,39 @@ bool power_table(const Gfx10Vbios &vbios, PPTable_t &t) {
     return true;
 }
 
+// The SMU's settings per workload, for the engine clock (sienna_cichlid_get_power_profile_mode).
+bool read_profile(const Gpu &g, unsigned workload, DpmActivityMonitorCoeffInt_t &c) {
+    if (!smu_call(g, "read a workload profile", PPSMC_MSG_TransferTableSmu2Dram, TABLE_ACTIVITY_MONITOR_COEFF | workload << 16))
+        return false;
+    g.invalidate();
+    for (size_t i = 0; i < sizeof c; i += 4) {
+        const uint32_t v = g.vr(kSmuTable + i);
+        memcpy(reinterpret_cast<uint8_t *>(&c) + i, &v, 4);
+    }
+    return true;
+}
+// Short bursts of compute (Geekbench, llama.cpp with layers on the CPU) never pass the default profile's target of 70%
+// load, so the engine stays at 500 MHz; the SMU's compute profile holds it high when idle too, 107 W. This one aims for
+// 10% and reacts four times as strongly: full clocks for the bursts, 35 W at rest.
+bool burst_profile(const Gpu &g) {
+    DpmActivityMonitorCoeffInt_t c;
+    if (!read_profile(g, WORKLOAD_PPLIB_CUSTOM_BIT, c)) return false;
+    c.Gfx_IdleHystLimit = 1;
+    c.Gfx_BoosterFreq = 1000;
+    c.Gfx_PD_Data_time_constant = 10;
+    c.Gfx_PD_Data_limit_c = 10u << 16;
+    c.Gfx_PD_Data_error_coeff = uint32_t(-4) << 16;
+    for (size_t i = 0; i < sizeof c; i += 4) {
+        uint32_t v;
+        memcpy(&v, reinterpret_cast<uint8_t *>(&c) + i, 4);
+        g.vw(kSmuTable + i, v);
+    }
+    g.flush();
+    return smu_call(g, "write the burst profile", PPSMC_MSG_TransferTableDram2Smu,
+                    TABLE_ACTIVITY_MONITOR_COEFF | WORKLOAD_PPLIB_CUSTOM_BIT << 16) &&
+           smu_call(g, "set the burst profile", PPSMC_MSG_SetWorkloadMask, 1u << WORKLOAD_PPLIB_CUSTOM_BIT);
+}
+
 // False only when the SMU has stopped answering: without power management the card runs on at its boot clocks.
 bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power) {
     PPTable_t t;
@@ -892,6 +925,7 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
     if (ok && power.maxMHz)
         ok = smu_call(g, "highest engine clock", PPSMC_MSG_SetSoftMaxByFreq,
                       uint32_t(PPCLK_GFXCLK) << 16 | std::min<uint32_t>(power.maxMHz, t.FreqTableGfx[1]));
+    if (ok && !burst_profile(g)) printf("  no burst profile: short jobs will run at low clocks\n");
     if (ok) return true;
     printf("  power management FAILED: back to the boot clocks\n");
     return smu_call(g, "disable features", PPSMC_MSG_DisableAllSmuFeatures, 0, &v);
@@ -1569,17 +1603,6 @@ int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power
     return start_power(g, vbios, power) && smu_features(g, on) && on && print_metrics(g) ? 0 : 1;
 }
 
-// The SMU's settings per workload, for the engine clock (sienna_cichlid_get_power_profile_mode).
-bool read_profile(const Gpu &g, unsigned workload, DpmActivityMonitorCoeffInt_t &c) {
-    if (!smu_call(g, "read a workload profile", PPSMC_MSG_TransferTableSmu2Dram, TABLE_ACTIVITY_MONITOR_COEFF | workload << 16))
-        return false;
-    g.invalidate();
-    for (size_t i = 0; i < sizeof c; i += 4) {
-        const uint32_t v = g.vr(kSmuTable + i);
-        memcpy(reinterpret_cast<uint8_t *>(&c) + i, &v, 4);
-    }
-    return true;
-}
 void print_profiles(const Gpu &g) {
     const char *const names[] = {"default", "3d", "power saving", "video", "VR", "compute", "custom", "W3D"};
     for (unsigned i = 0; i < WORKLOAD_PPLIB_COUNT; ++i) {
@@ -1605,7 +1628,9 @@ int gfx10_clocks(const Bus &bus, int sclkMHz, int profile) {
     printf("SMU features 0x%llx\n", (unsigned long long)on);
     if (profile == -2) print_profiles(g);
     // WORKLOAD_PPLIB_*_BIT: how eagerly the SMU raises the clocks (sienna_cichlid_set_power_profile_mode)
-    if (profile >= 0 && !smu_call(g, "set the workload profile", PPSMC_MSG_SetWorkloadMask, 1u << profile)) return 1;
+    if (profile == WORKLOAD_PPLIB_CUSTOM_BIT ? !burst_profile(g)
+                                             : profile >= 0 && !smu_call(g, "set the workload profile", PPSMC_MSG_SetWorkloadMask, 1u << profile))
+        return 1;
     if (sclkMHz >= 0) {
         uint32_t lo = 0, hi = 0;
         const uint32_t clk = uint32_t(PPCLK_GFXCLK) << 16;
