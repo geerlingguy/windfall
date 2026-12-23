@@ -40,10 +40,14 @@ jobs:
         run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: An app's frame is finished before it is presented
         run: sudo apt-get install -y gobjc && renderer/test/test_app_present.sh
+      - name: An app's texels, compressed formats too
+        run: renderer/test/test_app_texels.sh
       - name: Video pixel conversion
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_xr.c -lm -o /tmp/xr && /tmp/xr
+      - name: Seeing that a texture changed
+        run: cc -O2 -Wall -Wextra -Irenderer/metal renderer/test/test_texel_hash.c -o /tmp/texel-hash && /tmp/texel-hash
       - name: Starting an app's renderer
         run: cc -Wall -Wextra -Irenderer/metal/rwa renderer/test/test_app_start.c -o /tmp/app-start && /tmp/app-start
       - uses: actions/cache@v4
@@ -66,6 +70,12 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/test.sh
       - name: Linked visible functions
         run: LLVM_CONFIG=llvm-config-21 aco/test/linked.sh
+      - uses: actions/cache@v4
+        with:
+          path: build/app-copies/mesa-*.tar.gz
+          key: app-copies-mesa-a2ca0acb
+      - name: An app's memory copied to the renderer and back
+        run: LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh build/app-copies
       - name: Compile the built-in kernels
         run: |
           build/pectin-aco/pectin-aco --builtin fill_buffer -o build/fill.paco
@@ -131,6 +141,10 @@ jobs:
         with:
           path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          key: libdrm-cb4669af
       - name: radeonsi and si_probe
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" radeonsi/build.sh zig
 
@@ -148,6 +162,10 @@ jobs:
         with:
           path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          key: libdrm-cb4669af
       - name: radeonsi against the stand-in card
         run: radeonsi/build.sh linux
 
@@ -165,5 +183,9 @@ jobs:
         with:
           path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          key: libdrm-cb4669af
       - name: malum_gpud
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" renderer/build.sh zig

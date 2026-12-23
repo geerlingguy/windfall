@@ -1,0 +1,156 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -50,6 +50,7 @@
+ #include "pipe/p_state.h"
+ #include "frontend/winsys_handle.h"
+ #include "util/u_upload_mgr.h"
++#include "util/u_upload_mgr.h"
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/blend.h"
+ #include "util/blob.h"
+@@ -1234,6 +1235,57 @@
+       v = nir_f2fN(b, v, intr->def.bit_size);
+    nir_def_replace(&intr->def, v);
+    return true;
++}
++
++/* A strip as separate triangles of the same winding and vertex numbers; how many, with *tris NULL when it stays whole */
++static unsigned
++strip_triangles(struct pipe_context *pipe, const struct rwa_draw *draw, unsigned index_size,
++                struct pipe_resource **tris, struct pipe_draw_start_count_bias *sc)
++{
++   const unsigned n = draw->vertex_count;
++   const uint8_t *in = NULL;
++   if (index_size) {
++      in = draw->index_data ? draw->index_data : rwa_buffer_map(draw->index_buffer);
++      if (!in)
++         return 1;
++      in += draw->index_data ? 0 : draw->index_buffer_offset;
++   }
++   uint32_t *out = n < (1u << 20) ? malloc((size_t)n * 3 * sizeof(*out)) : NULL;
++   if (!out)
++      return 1;
++   unsigned count = 0, run = 0;
++   uint32_t v[3] = { 0 };
++   for (unsigned i = 0; i < n; i++) {
++      uint32_t at = draw->vertex_start + i;
++      if (index_size) {
++         uint16_t half;
++         if (index_size == 2)
++            memcpy(&half, in + 2 * (size_t)i, 2), at = half;
++         else
++            memcpy(&at, in + 4 * (size_t)i, 4);
++         if (at == (index_size == 2 ? 0xffffu : 0xffffffffu)) {
++            run = 0;
++            continue;
++         }
++      }
++      v[0] = v[1], v[1] = v[2], v[2] = at;
++      if (++run < 3)
++         continue;
++      const unsigned odd = !(run & 1);
++      out[3 * count] = v[odd];
++      out[3 * count + 1] = v[!odd];
++      out[3 * count++ + 2] = v[2];
++   }
++   unsigned offset = 0;
++   if (count)
++      u_upload_data_ref(pipe->stream_uploader, 0, count * 3 * sizeof(*out), 4, out, &offset, tris);
++   free(out);
++   if (!*tris)
++      return count ? 1 : 0;
++   u_upload_unmap(pipe->stream_uploader);
++   sc->start = offset / 4;
++   sc->count = 3;
++   return count;
+ }
+ 
+ /* which attachments a fragment stage reads with a framebuffer fetch, one bit each */
+@@ -1661,6 +1713,17 @@
+     * attribute 0 and fetched no position: the binner had two primitives a draw and the
+     * rasterizer not one sample (logs/uart_20261208-164151.log, V3D_DEBUG=cl, the attribute
+     * records). Its fragment IO it lowers itself as well, in v3d_program.c.) */
++#ifdef GALLIUM_RADEONSI
++   /* ACO's fragment epilog takes the values of the last store it saw, whichever branch that was in: RenderBox's uber shader
++    * returns from branches, and widgets had boxes for letters. One store at the end instead. */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && strstr(screen->get_name(screen), "radeonsi")) {
++      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir), nir_var_shader_out);
++      NIR_PASS(_, nir, nir_split_var_copies);
++      NIR_PASS(_, nir, nir_lower_var_copies);
++      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   }
++#endif
+    if (strncmp(screen->get_name(screen), "llvmpipe", 8) != 0 &&
+        strncmp(screen->get_name(screen), "V3D", 3) != 0)
+       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+@@ -3347,7 +3410,20 @@
+           fmt->name);
+       free(texture);
+       return NULL;
++   }
++#ifdef GALLIUM_RADEONSI
++   /* Metal's new textures read as zero, and RenderBox adds coverage to one it never cleared: pectin's memory holds what
++    * its last owner left. Compressed ones can't be drawn into, and are always uploaded. */
++   if (strstr(device->screen->get_name(device->screen), "radeonsi") && !util_format_is_compressed(templ.format)) {
++      static const uint8_t zero[16];
++      for (unsigned l = 0; l <= templ.last_level; l++) {
++         struct pipe_box box = {
++            .width = u_minify(templ.width0, l), .height = u_minify(templ.height0, l),
++            .depth = templ.target == PIPE_TEXTURE_3D ? u_minify(templ.depth0, l) : templ.array_size };
++         device->pipe->clear_texture(device->pipe, texture->res, l, &box, zero);
++      }
+    }
++#endif
+    return texture;
+ }
+ 
+@@ -8027,6 +8103,7 @@
+    /* SOFTPIPE ONLY: the attachments the fragment stage reads with a framebuffer fetch, copied
+     * before each draw for it to read (sw_fbfetch_instr) */
+    unsigned sw_fbfetch;
++   bool si_fbfetch; /* radeonsi: a draw reads what the last one drew only after a barrier */
+ 
+    /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
+     * compute state there is no threadgroup size to recompile for
+@@ -9707,6 +9784,7 @@
+    double t_cso = cost_now_ms();
+    if (device->software)
+       render->sw_fbfetch = fbfetch_mask(fs);
++   render->si_fbfetch = strstr(device->screen->get_name(device->screen), "radeonsi") && fbfetch_mask(fs);
+    render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
+    render->times_ms[3] = cost_now_ms() - t_cso;
+    if (!render->fs_cso)
+@@ -10766,7 +10844,31 @@
+          pipe->begin_query(pipe, probe_q);
+       if (probe_p)
+          pipe->begin_query(pipe, probe_p);
+-      pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
++      if (!render->si_fbfetch)
++         pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
++      else {
++         /* One instance, and one triangle of an outline, at a time: they overlap, and each reads what the last one drew */
++         struct pipe_resource *tris = NULL;
++         unsigned parts = prim == MESA_PRIM_TRIANGLE_STRIP && draw->vertex_count > 4
++                             ? strip_triangles(pipe, draw, index_size, &tris, &sc) : 1;
++         if (tris) {
++            info.mode = MESA_PRIM_TRIANGLES;
++            info.index_size = 4;
++            info.primitive_restart = false;
++            info.index.resource = tris;
++         }
++         const unsigned first = sc.start;
++         for (unsigned i = 0; i < instances; i++) {
++            info.start_instance = draw->base_instance + i;
++            info.instance_count = 1;
++            for (unsigned t = 0; t < parts; t++) {
++               sc.start = first + (tris ? 3 * t : 0);
++               pipe->texture_barrier(pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
++               pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
++            }
++         }
++         pipe_resource_reference(&tris, NULL);
++      }
+       if (probe_p) {
+          union pipe_query_result r;
+          pipe->end_query(pipe, probe_p);

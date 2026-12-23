@@ -36,12 +36,14 @@ MESA="$ROOT/mesa"
 AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
-revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-3 barrier-1
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch"; }) | sha256 | cut -d' ' -f1)
+revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch"; echo clear-state-3 barrier-1
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-26.patch")
+    # A second render target for shaders that read the framebuffer (RenderBox collects text there)
+    (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-fbfetch.patch")
     # radeonsi writes the context defaults itself instead of trusting CLEAR_STATE, whose table gfx-init doesn't load:
     # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_PECTIN_CLEAR_STATE=1 trusts CLEAR_STATE again.
     # GFX10 keeps it: gfx-init loads its table, and radeonsi has no other source for some registers there.
@@ -72,6 +74,10 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-submit.patch")
         # A draw's index range read from the caller's copy, not back from the card
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-index.patch")
+        # Fragment outputs stored once at the end, new textures zero (letters in widgets)
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-outputs.patch")
+        # Linked functions called with more arguments than they take (Contacts' background)
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-linked-args.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \
@@ -87,15 +93,20 @@ fi
 DRM="$ROOT/libdrm"
 DRM_COMMIT=cb4669afe87470752643f46c81bddb45b0db48e4
 if [ "$(cat "$DRM/.revision" 2>/dev/null)" != "$DRM_COMMIT" ]; then
-    curl -fsSL --retry 3 -o "$ROOT/libdrm.tar.gz" \
-        "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
-    gzip -dc "$ROOT/libdrm.tar.gz" > "$ROOT/libdrm.tar"
+    DRM_ARCHIVE="$INPUTS/libdrm-$DRM_COMMIT.tar.gz" # kept: GitLab refuses CI's machines now and then (429)
+    if [ ! -f "$DRM_ARCHIVE" ]; then
+        mkdir -p "$INPUTS"
+        curl -fsSL --retry 6 --retry-delay 10 -o "$DRM_ARCHIVE.tmp" \
+            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
+        mv "$DRM_ARCHIVE.tmp" "$DRM_ARCHIVE"
+    fi
+    gzip -dc "$DRM_ARCHIVE" > "$ROOT/libdrm.tar"
     test "$(git get-tar-commit-id < "$ROOT/libdrm.tar")" = "$DRM_COMMIT" || { echo "Unexpected libdrm archive" >&2; exit 1; }
     rm -rf "$DRM"
     mkdir "$DRM"
     tar -xf "$ROOT/libdrm.tar" -C "$DRM" --strip-components 1
     echo "$DRM_COMMIT" > "$DRM/.revision"
-    rm -f "$ROOT/libdrm.tar" "$ROOT/libdrm.tar.gz"
+    rm -f "$ROOT/libdrm.tar"
 fi
 PC="$ROOT/pc"
 ELF="$ROOT/elf"
@@ -230,7 +241,8 @@ R="$PROJECT/renderer/metal"
 RINC=("${INC[@]}" -I"$R/rwa" -I"$R" -I"$PROJECT/compiler" -I"$MESA/src/compiler/air" -I"$MESA/src/compiler"
       -I"$MESA/src/gallium/winsys/sw" -I"$MESA/src/gallium/winsys"
       -I"$MESA/src/compiler/nir" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir" -I"$BUILD/src/gallium/auxiliary")
-# AIR stitching (app Metal) needs LLVM's bitcode reader: Homebrew's, linked statically, on a Mac that has it
+# AIR stitching (app Metal) needs LLVM's bitcode reader: Homebrew's, linked statically, on a Mac that has it, or with zig
+# one built for macOS: its archives in MAC_LLVM_LIB, its headers in the folders MAC_LLVM_INCLUDE names
 LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
 STITCH="$PROJECT/renderer/stitch_stubs.c" LLVM_LINK=()
 if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ] && [ "${2:-}" != --no-llvm ]; then
@@ -246,6 +258,11 @@ if [ "$mode" = mac ] && [ -x "$LLVM_CONFIG" ] && [ "${2:-}" != --no-llvm ]; then
         if [ -f "$ZSTD_A" ]; then LLVM_LINK=("${LLVM_LINK[@]/#-lzstd/$ZSTD_A}")
         else echo "no static zstd for LLVM: AIR stitching left out (set ZSTD_A)"; STITCH="$PROJECT/renderer/stitch_stubs.c" LLVM_LINK=(); fi
     fi
+fi
+if [ "$mode" = zig ] && [ -n "${MAC_LLVM_LIB:-}" ]; then
+    STITCH="$PROJECT/compiler/air_stitch.c"
+    for d in ${MAC_LLVM_INCLUDE:?the folders with its headers}; do RINC+=(-I"$d"); done
+    LLVM_LINK=("$MAC_LLVM_LIB"/libLLVM*.a)
 fi
 for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$STITCH" \
          "$PROJECT/renderer/sw_stubs.c"; do

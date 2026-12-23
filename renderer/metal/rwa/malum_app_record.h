@@ -134,9 +134,8 @@ static int replay(const char *file, const char *dir, long only) {
     replaying = 1;
     data = malloc(MA_DATA_SIZE);
     uint8_t *in = malloc(MA_DATA_SIZE);
-    dev = rwa_device_open(why, sizeof why);
-    if (!dev || !in || !data) return printf("device_open: %s\n", why), 1;
-    rwa_draw_wait(0);
+    if (open_device() || !in || !data) return printf("device_open: %s\n", why), 1;
+    printf("replaying on %s\n", rwa_device_name(dev));
     struct rec_head h;
     double first = 0;
     unsigned req = 0, refused = 0;
