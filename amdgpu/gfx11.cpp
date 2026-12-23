@@ -701,14 +701,11 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
 // Power management (smu_v13_0_0_ppt.c, smu_smc_hw_setup)
 // ---------------------------------------------------------------------------
 constexpr uint64_t f(unsigned bit) { return 1ull << bit; }
-// All of them but the ones smu_v13_0_0_get_allowed_feature_mask can leave out and that nothing here handles
-constexpr uint64_t kSmuFeatures = ~(f(FEATURE_GFXOFF_BIT) | f(FEATURE_DS_GFXCLK_BIT) | f(FEATURE_DPM_LINK_BIT) |
-                                    f(FEATURE_DS_LCLK_BIT) | f(FEATURE_GFX_ULV_BIT) | f(FEATURE_ATHUB_MMHUB_PG_BIT));
 // Without these the card must not leave its boot clocks: they limit power and heat, and run the fan.
 constexpr uint64_t kSmuGuards = f(FEATURE_THROTTLERS_BIT) | f(FEATURE_FW_CTF_BIT) | f(FEATURE_FAN_CONTROL_BIT);
 constexpr uint32_t kSmuToolBytes = 0x19000; // SMU13_TOOL_SIZE
 constexpr size_t kPowerTableHeader = 832;   // offsetof(smu_13_0_0_powerplay_table, smc_pptable)
-static_assert(sizeof(PPTable_t) == 3972 && sizeof(BoardTable_t) == 488);
+static_assert(sizeof(PPTable_t) == 3972);
 static_assert(kPowerTableHeader + sizeof(PPTable_t) <= kSmuTools - kSmuTable);
 
 bool smu_call(const Gpu &g, const char *what, uint32_t msg, uint32_t arg, uint32_t *out = nullptr) {
@@ -739,7 +736,7 @@ bool table_address(const Gpu &g) {
            smu_call(g, "table address", PPSMC_MSG_SetDriverDramAddrLow, uint32_t(g.mc(kSmuTable)));
 }
 
-// With SCPM on, only the PSP may give the SMU its power table (psp_get_runtime_db_entry).
+// With SCPM on, the PSP gives the SMU its power table, signed, and the driver may not (psp_get_runtime_db_entry).
 bool scpm_enabled(const Gpu &g) {
     const uint64_t db = g.memBytes - 0x100000; // PSP_RUNTIME_DB_OFFSET
     if ((g.fresh(db) & 0xffff) != 0x0ed5) return false;
@@ -749,54 +746,29 @@ bool scpm_enabled(const Gpu &g) {
     return false;
 }
 
-// The SMU knows the SKU part; the board part comes from the VBIOS's smc_dpm_info (smu_v13_0_0_setup_pptable).
-bool power_table(const Gpu &g, const Gfx10Vbios &vbios, PPTable_t &t) {
-    if (!vbios.board || uint32_t(vbios.board[0] | vbios.board[1] << 8) != 4 + sizeof(BoardTable_t))
-        return printf("  the VBIOS has no board table this code knows\n"), false;
-    if (!smu_call(g, "read the power table", PPSMC_MSG_TransferTableSmu2Dram, TABLE_COMBO_PPTABLE)) return false;
-    const uint32_t bytes = g.fresh(kSmuTable) & 0xffff; // atom_common_table_header.structuresize
-    if (bytes != kPowerTableHeader + sizeof t) return printf("  the SMU's power table has an unknown size (%u bytes)\n", bytes), false;
-    read_table(g, kSmuTable + kPowerTableHeader, t);
-    memcpy(&t.BoardTable, vbios.board + 4, sizeof t.BoardTable);
-    return true;
-}
-
-// False only when the SMU has stopped answering: without power management the card runs on at its boot clocks.
-bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power) {
-    if (power.off) {
-        printf("Power management is off: the card stays at its boot clocks\n");
-        return true;
-    }
-    if (scpm_enabled(g)) { // the first card will tell whether this is needed
-        printf("Power management is off: this card's power table is for the PSP to load, which this code doesn't do yet\n");
-        return true;
-    }
-    const uint64_t want = power.features ? power.features : kSmuFeatures;
-    if ((want & kSmuGuards) != kSmuGuards) {
-        printf("Refused: SMU features 0x%llx lack a power, temperature or fan limit (0x%llx)\n", (unsigned long long)want,
-               (unsigned long long)kSmuGuards);
-        return true;
-    }
+// smu_smc_hw_setup with SCPM on. The SMU also powers the graphics engine up here: without its features the RLC never
+// finishes its autoload, so there is no start without power management.
+bool start_power(const Gpu &g, const Gfx10Power &power) {
+    if (power.off || power.features)
+        return printf("Navi 32 can't start without all of its power management: --no-pm and --pp-feature don't work here\n"), false;
+    if (!scpm_enabled(g)) return printf("This card wants its power table from the driver, which this code can't give\n"), false;
     g.fill(kSmuTools, kSmuToolBytes, 0);
     g.flush();
     PPTable_t t;
     uint64_t on = 0;
     uint32_t v = 0;
     if (!table_address(g) || !smu_call(g, "tools address", PPSMC_MSG_SetToolsDramAddrHigh, uint32_t(g.mc(kSmuTools) >> 32)) ||
-        !smu_call(g, "tools address", PPSMC_MSG_SetToolsDramAddrLow, uint32_t(g.mc(kSmuTools))) || !power_table(g, vbios, t)) {
-        printf("Power management is off: the card stays at its boot clocks\n");
-        return true;
-    }
+        !smu_call(g, "tools address", PPSMC_MSG_SetToolsDramAddrLow, uint32_t(g.mc(kSmuTools))) ||
+        !smu_call(g, "read the power table", PPSMC_MSG_TransferTableSmu2Dram, TABLE_COMBO_PPTABLE))
+        return false;
+    const uint32_t bytes = g.fresh(kSmuTable) & 0xffff; // atom_common_table_header.structuresize
+    if (bytes != kPowerTableHeader + sizeof t) return printf("  the SMU's power table has an unknown size (%u bytes)\n", bytes), false;
+    read_table(g, kSmuTable + kPowerTableHeader, t);
     const uint32_t watts = t.SkuTable.SocketPowerLimitAc[PPT_THROTTLER_PPT0];
     printf("Power management: %u W, %u C hotspot\n", watts, t.SkuTable.TemperatureLimit[TEMP_HOTSPOT]);
-    g.copy(kSmuTable, &t, sizeof t);
-    g.flush();
-    bool ok = smu_call(g, "power table", PPSMC_MSG_TransferTableDram2Smu, TABLE_PPTABLE) &&
-              smu_call(g, "voltage calibration", PPSMC_MSG_RunDcBtc, 0) &&
-              smu_call(g, "allowed features", PPSMC_MSG_SetAllowedFeaturesMaskHigh, uint32_t(want >> 32)) &&
-              smu_call(g, "allowed features", PPSMC_MSG_SetAllowedFeaturesMaskLow, uint32_t(want)) &&
+    bool ok = smu_call(g, "voltage calibration", PPSMC_MSG_RunDcBtc, 0) &&
               smu_call(g, "enable features", PPSMC_MSG_EnableAllSmuFeatures, 0) && smu_features(g, on);
-    if (ok) printf("  features on: 0x%llx of 0x%llx\n", (unsigned long long)on, (unsigned long long)want);
+    if (ok) printf("  features on: 0x%llx\n", (unsigned long long)on);
     if (ok && (on & kSmuGuards) != kSmuGuards) {
         printf("  a power, temperature or fan limit did not come on\n");
         ok = false;
@@ -817,8 +789,9 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
              smu_call(g, "limit the engine clock", PPSMC_MSG_SetSoftMaxByFreq, clk | std::min(power.maxMHz, v & 0xffff));
     }
     if (ok) return true;
-    printf("  power management FAILED: back to the boot clocks\n");
-    return smu_call(g, "disable features", PPSMC_MSG_DisableAllSmuFeatures, 0, &v);
+    printf("  power management FAILED\n");
+    smu_call(g, "disable features", PPSMC_MSG_DisableAllSmuFeatures, 0, &v);
+    return false;
 }
 
 bool print_metrics(const Gpu &g) {
@@ -1096,7 +1069,7 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
         return false;
     }
     if (!start_mmhub(g) || !train_memory(g, vbios) || !start_psp_os(g, fw) || !create_psp_ring(g) || !load_all_firmware(g, fw) ||
-        !start_power(g, vbios, power))
+        !start_power(g, power))
         return false;
     gfx = true;
     if (!wait_autoload(g)) return false;

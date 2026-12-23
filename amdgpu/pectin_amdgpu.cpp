@@ -2496,7 +2496,7 @@ void usage() {
             "           with --own-mode; or one that display-edid lists)\n"
             "       sudo pectin-amdgpu [--fw DIR] display-link-off | display-link-on (Navi 22, HDMI at 1920x1080)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
-            "                                         (Navi 32: --no-pm, --power-limit, --sclk-max, --pp-feature)\n"
+            "                                         (Navi 32: --power-limit, --sclk-max)\n"
             "       sudo pectin-amdgpu gfx-reset   (Navi 32: stop everything on the card; then scan its PCI bus again and post it)\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
@@ -2700,21 +2700,18 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     const pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
-    uint16_t at = 0, size = 0;
+    uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
     if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3 || crev < 4)
         die("the VBIOS has no firmware information table of version 3.4 or later");
     vbios.capability = rom.u32(at + 16u); // the same places in atom_firmware_info_v3_4 and v3_5
     vbios.reservedKb = rom.u32(at + 84u);
     const uint32_t scratch7 = rom.u32(at + 24u) + 7;
-    uint16_t table = 0;
-    if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, nullptr, nullptr) && size > 8 && size_t(table) + size <= dev.rom.size())
-        vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_table_13_0_0; gfx11.cpp checks its size
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
-        printf("Navi 32 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved, board table %u bytes; ASIC_Init %u.%u\n",
-               frev, crev, vbios.capability, vbios.reservedKb, vbios.board ? size : 0u, f, c);
+        printf("Navi 32 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved; ASIC_Init %u.%u\n",
+               frev, crev, vbios.capability, vbios.reservedKb, f, c);
         return dev.offline ? 0 : pectin::amdgpu::gfx11_status(bus);
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx11_status(bus);

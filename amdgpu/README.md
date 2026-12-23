@@ -114,7 +114,13 @@ It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bu
 
 ### Navi 32 (RX 7700 XT, RX 7800 XT, Radeon PRO W7700)
 
-Not yet run on a card, only against the simulated one in `ci/gfx11_sim.sh`. The tool accepts the W7700 alone (PCI ID 7470) and knows `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test` and `fw-check --chip navi32`. There is no display output or macOS desktop.
+The tool accepts the W7700 alone (PCI ID 7470) and knows `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test` and `fw-check --chip navi32`. There is no display output or macOS desktop.
+
+What the first card showed:
+
+- The security processor wants 167 MiB of VRAM for itself, and loads the power table: the driver may not.
+- The graphics engine gets its power only when the SMU's features are on, so there is no start without power management.
+- A bus reset doesn't stop the security processor. `gfx-reset` does (a mode 1 reset through the SMU); scan the PCI bus again afterwards.
 
 `--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc` (each `.bin`).
 

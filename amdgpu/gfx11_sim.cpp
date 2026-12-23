@@ -41,13 +41,12 @@ const Block kBlocks[kIps] = {
 #define REG(ip, name) (kBlocks[ip].base[reg##name##_BASE_IDX] + reg##name)
 
 enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, OTHER_HUB, REFUSE_DRIVER, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN,
-             REFUSE_POWER, SCPM, OTHER_TABLE, kFaults };
+             REFUSE_POWER, NO_SCPM, OTHER_TABLE, kFaults };
 const char *const kFaultNames[] = {"a good card", "a card that is not posted", "a PSP that already runs", "no discovery table",
                                    "an unknown memory hub", "a refused PSP driver", "a refused image",
                                    "an RLC that never finishes", "a shader with one wrong result",
-                                   "a fan control that stays off", "a refused power table", "a power table only the PSP may load",
+                                   "a fan control that stays off", "a refused start of the SMU's features", "a card that wants its power table from the driver",
                                    "a power table of another size"};
-bool goes_on(Fault f) { return f == NONE || f == NO_FAN || f == REFUSE_POWER || f == SCPM || f == OTHER_TABLE; }
 constexpr uint32_t kPfpStart = 0x3000, kMeStart = 0x4000, kMecStart = 0x5000, kStartHi = 5;
 
 struct Card {
@@ -58,8 +57,8 @@ struct Card {
     std::vector<uint32_t> boot, loaded; // bootloader commands and firmware types, in order
     uint64_t rptr = 0;
     unsigned problems = 0, dispatches = 0;
-    bool toc = false, tmr = false, smu = false, autoload = false, table = false, btc = false, reset = false;
-    uint64_t allowed = 0, features = 0, driver = 0;
+    bool toc = false, tmr = false, smu = false, autoload = false, tables = false, btc = false, powered = false, reset = false;
+    uint64_t features = 0, driver = 0;
     uint32_t memory = 0, watts = 0; // the clock it is held at, the power limit
     uint32_t started[3] = {};       // where PFP, ME and MEC begin, latched by a reset
 
@@ -154,7 +153,6 @@ struct Card {
                 GFX_FW_TYPE_RLC_DRAM_BOOT, GFX_FW_TYPE_RLC_P, GFX_FW_TYPE_RLC_V, GFX_FW_TYPE_RLC_G};
             if (loaded != want) bad("firmware missing or out of order", loaded.size());
             autoload = true;
-            if (fault != RLC_STUCK) reg[REG(GC, RLC_RLCS_BOOTLOAD_STATUS)] = RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK;
             break;
         }
         default: bad("unknown PSP command", cmd->cmd_id);
@@ -222,7 +220,7 @@ struct Card {
     void command_processor(uint32_t wptr) {
         const uint32_t mec = reg[REG(GC, CP_MEC_RS64_CNTL)];
         if (mec & CP_MEC_RS64_CNTL__MEC_HALT_MASK || !(mec & CP_MEC_RS64_CNTL__MEC_PIPE0_ACTIVE_MASK)) return;
-        if (!autoload || reg[REG(GC, CP_ME_CNTL)] & (CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK)) return;
+        if (!powered || reg[REG(GC, CP_ME_CNTL)] & (CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK)) return;
         const uint32_t want[3] = {kStartHi << 30 | kPfpStart >> 2, kStartHi << 30 | kMeStart >> 2, kStartHi << 30 | kMecStart >> 2};
         for (int i = 0; i < 3; ++i)
             if (started[i] != want[i]) return bad("a core of the command processor starts at the wrong address", started[i]);
@@ -235,7 +233,7 @@ struct Card {
 
     // On the real card a register of an engine that is off may never answer.
     void check_gfx(uint32_t r) {
-        if (!autoload && ((r >= kBlocks[GC].base[0] && r < 0x3200) || (r >= kBlocks[GC].base[1] && r < 0x10000)))
+        if (!powered && ((r >= kBlocks[GC].base[0] && r < 0x3200) || (r >= kBlocks[GC].base[1] && r < 0x10000)))
             bad("a graphics register before the graphics engine runs", r);
     }
     uint32_t rd(uint32_t r) {
@@ -276,23 +274,19 @@ struct Card {
     uint32_t smu_message(uint32_t msg, uint32_t arg, uint32_t &answer) { // smu_v13_0_0_ppt.c's side of it
         if (!smu) return PPSMC_Result_Failed;
         const auto half = [arg](uint64_t &v, bool high) { v = high ? (v & 0xffffffff) | uint64_t(arg) << 32 : v >> 32 << 32 | arg; };
-        if (fault == SCPM && msg != PPSMC_MSG_GetSmuVersion && msg != PPSMC_MSG_GetDriverIfVersion &&
-            msg != PPSMC_MSG_GetRunningSmuFeaturesLow && msg != PPSMC_MSG_GetRunningSmuFeaturesHigh &&
-            msg != PPSMC_MSG_SetDriverDramAddrHigh && msg != PPSMC_MSG_SetDriverDramAddrLow && msg != PPSMC_MSG_TransferTableSmu2Dram)
-            bad("a message the PSP's power table forbids", msg);
         switch (msg) {
         case PPSMC_MSG_GetSmuVersion: answer = 0x00505500; break;
         case PPSMC_MSG_GetDriverIfVersion: answer = SMU13_0_0_DRIVER_IF_VERSION; break;
         case PPSMC_MSG_SetDriverDramAddrHigh: half(driver, true); break;
         case PPSMC_MSG_SetDriverDramAddrLow: half(driver, false); break;
-        case PPSMC_MSG_SetToolsDramAddrHigh: case PPSMC_MSG_SetToolsDramAddrLow: break;
+        case PPSMC_MSG_SetToolsDramAddrHigh: case PPSMC_MSG_SetToolsDramAddrLow: tables = true; break;
         case PPSMC_MSG_TransferTableSmu2Dram: {
             uint32_t *to = at(driver);
             if (arg == TABLE_COMBO_PPTABLE) {
                 memset(to, 0, 832 + sizeof(PPTable_t));
                 to[0] = uint32_t(832 + sizeof(PPTable_t)) + (fault == OTHER_TABLE ? 4 : 0);
                 auto *t = reinterpret_cast<PPTable_t *>(to + 832 / 4);
-                t->SkuTable.SocketPowerLimitAc[0] = 190, t->BoardTable.Version = 1;
+                t->SkuTable.SocketPowerLimitAc[0] = 190;
             } else if (arg == TABLE_SMU_METRICS) {
                 auto *m = reinterpret_cast<SmuMetricsExternal_t *>(to);
                 memset(m, 0, sizeof *m);
@@ -300,25 +294,14 @@ struct Card {
             } else bad("a table the SMU does not have", arg);
             break;
         }
-        case PPSMC_MSG_TransferTableDram2Smu: {
-            const auto *t = reinterpret_cast<const PPTable_t *>(at(driver));
-            if (arg != TABLE_PPTABLE || features) bad("a table the SMU does not expect", arg);
-            if (t->SkuTable.SocketPowerLimitAc[0] != 190 || t->BoardTable.Version != 0x5c)
-                bad("the power table's SKU or board part is wrong", t->BoardTable.Version);
-            if (fault == REFUSE_POWER) return PPSMC_Result_Failed;
-            table = true;
-            break;
-        }
-        case PPSMC_MSG_RunDcBtc:
-            if (!table) bad("calibration without a power table", 0);
-            btc = true;
-            break;
-        case PPSMC_MSG_SetAllowedFeaturesMaskHigh: half(allowed, true); break;
-        case PPSMC_MSG_SetAllowedFeaturesMaskLow: half(allowed, false); break;
+        case PPSMC_MSG_RunDcBtc: btc = true; break;
         case PPSMC_MSG_EnableAllSmuFeatures:
-            if (!table || !btc) bad("features before the power table", allowed);
-            if (allowed & 1ull << FEATURE_GFXOFF_BIT) bad("a feature nothing here supports", allowed);
-            features = fault == NO_FAN ? allowed & ~(1ull << FEATURE_FAN_CONTROL_BIT) : allowed;
+            if (!btc || !tables) bad("features before calibration or the tables' address", btc);
+            if (fault == REFUSE_POWER) return PPSMC_Result_Failed;
+            features = ~0ull;
+            if (fault == NO_FAN) features &= ~(1ull << FEATURE_FAN_CONTROL_BIT);
+            powered = true; // the graphics engine gets its power only now
+            if (autoload && fault != RLC_STUCK) reg[REG(GC, RLC_RLCS_BOOTLOAD_STATUS)] = RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK;
             break;
         case PPSMC_MSG_DisableAllSmuFeatures: features = 0; break;
         case PPSMC_MSG_GetRunningSmuFeaturesLow: answer = uint32_t(features); break;
@@ -376,7 +359,7 @@ struct Card {
         // PSP_RUNTIME_DB: a boot configuration entry, then the SCPM one
         const uint64_t db = kMem - 0x100000;
         high[db] = 0x01000ed5, high[db + 4] = 2, high[db + 8] = 5, high[db + 12] = 8u << 16 | 0x100;
-        high[db + 16] = 6, high[db + 20] = 4u << 16 | 0x200, high[db + 0x200] = f == SCPM;
+        high[db + 16] = 6, high[db + 20] = 4u << 16 | 0x200, high[db + 0x200] = f != NO_SCPM;
     }
 };
 
@@ -451,10 +434,8 @@ int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx11_sim DIR\n"), 2;
     make_firmware(argv[1]);
     if (pectin::amdgpu::gfx11_firmware_check(argv[1])) return printf("SIM FAIL: the firmware files\n"), 1;
-    std::vector<uint8_t> board(4 + sizeof(BoardTable_t));
-    board[0] = uint8_t(board.size()), board[1] = uint8_t(board.size() >> 8), board[2] = 5, board[4] = 0x5c; // BoardTable.Version
     pectin::amdgpu::Gfx10Vbios vbios{};
-    vbios.capability = 0x400, vbios.board = board.data();
+    vbios.capability = 0x400;
     int failed = 0;
     const auto check = [&](const char *name, bool pass) {
         printf("SIM %s: %s\n\n", pass ? "PASS" : "FAIL", name);
@@ -465,8 +446,8 @@ int main(int argc, char **argv) {
         const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
         printf("--- %s\n", kFaultNames[f]);
         const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
-        bool pass = !card.problems && (r == 0) == goes_on(Fault(f));
-        if (goes_on(Fault(f))) pass = pass && card.dispatches == 2;
+        bool pass = !card.problems && (r == 0) == (f == NONE);
+        if ((f == NONE)) pass = pass && card.dispatches == 2;
         if (f == NONE)
             pass = pass && card.memory == 1124 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
                    !pectin::amdgpu::gfx11_clocks(bus) && !card.problems &&
@@ -479,7 +460,7 @@ int main(int argc, char **argv) {
         const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
         check("the state of a card that is only posted", !pectin::amdgpu::gfx11_status(bus) && !card.problems);
         const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {true, 0, 0, 0});
-        check("a start without power management", !r && !card.problems && !card.table && !card.features && card.dispatches == 2);
+        check("a refused start without power management", r && !card.problems && !card.features && !card.dispatches);
     }
     printf("%s\n", failed ? "SIMULATION FAILED" : "all simulated cards behaved as expected");
     return failed ? 1 : 0;
