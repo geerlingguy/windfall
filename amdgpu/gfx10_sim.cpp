@@ -61,6 +61,8 @@ struct Card {
     unsigned problems = 0, dispatches = 0;
     bool toc = false, tmr = false, smu = false, autoload = false, table = false, btc = false;
     uint64_t allowed = 0, features = 0, driver = 0;
+    DpmActivityMonitorCoeffInt_t burst{};
+    static constexpr uint32_t kBurstTable = TABLE_ACTIVITY_MONITOR_COEFF | WORKLOAD_PPLIB_CUSTOM_BIT << 16;
     uint32_t memory = 0; // MHz it is held at
     std::vector<uint8_t> i2c; // the I2C block's buffer
     uint32_t i2cAt = 0, i2cWritten = 0;
@@ -280,6 +282,14 @@ struct Card {
             i2cWritten = 0;
             reg[REG(DMU, DC_I2C_SW_STATUS)] = 4;
         }
+        for (const auto &[gate, state] : {std::pair{REG(DMU, DOMAIN0_PG_CONFIG), REG(DMU, DOMAIN0_PG_STATUS)},
+                                          std::pair{REG(DMU, DOMAIN1_PG_CONFIG), REG(DMU, DOMAIN1_PG_STATUS)}})
+            if (r == gate) {
+                if (!(reg[REG(DMU, DC_IP_REQUEST_CNTL)] & 1)) bad("a pipe's power switched without asking", v);
+                reg[state] = v >> 8 & 1 ? 2u << 30 : 0;
+            }
+        if (r == REG(DMU, OTG0_OTG_CLOCK_CONTROL)) reg[r] = v | (v & 1) << 8;
+        if (r == REG(DMU, OTG0_OTG_CONTROL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
         if (r == REG(DMU, DMCUB_GPINT_DATAIN1) && v == 0x10020000) reg[REG(DMU, DMCUB_SCRATCH7)] = 0xdeaddead;
         if (r == REG(DMU, DMCUB_CNTL) && v & 1u << 16 && !(v & 1u << 17)) {
             if (loaded.empty() || loaded.back() != GFX_FW_TYPE_DMUB) bad("the display controller starts without its firmware", v);
@@ -323,6 +333,13 @@ struct Card {
         case PPSMC_MSG_SetDriverDramAddrLow: half(driver, false); break;
         case PPSMC_MSG_SetToolsDramAddrHigh: case PPSMC_MSG_SetToolsDramAddrLow: break;
         case PPSMC_MSG_TransferTableDram2Smu: {
+            if (arg == kBurstTable) {
+                memcpy(&burst, at(driver), sizeof burst);
+                if (!features || burst.Gfx_PD_Data_limit_c != 10u << 16 || burst.Gfx_PD_Data_error_coeff != 0xfffc0000 ||
+                    burst.Fclk_PD_Data_limit_c != 0x1234)
+                    bad("odd burst profile", burst.Gfx_PD_Data_limit_c);
+                break;
+            }
             const auto *t = reinterpret_cast<const PPTable_t *>(at(driver));
             if (arg != TABLE_PPTABLE || features) bad("a table the SMU does not expect", arg);
             if (t->FreqTableGfx[1] != 2854 || t->GpioScl != 0x5c) bad("the power table's SKU or board part is wrong", t->GpioScl);
@@ -354,12 +371,18 @@ struct Card {
             if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
             break;
         case PPSMC_MSG_SetWorkloadMask:
-            if (arg != 1u << 5) bad("odd workload profile", arg);
+            if (arg != 1u << 5 && (arg != 1u << WORKLOAD_PPLIB_CUSTOM_BIT || !burst.Gfx_PD_Data_limit_c)) bad("odd workload profile", arg);
             break;
         case PPSMC_MSG_SetPptLimit:
             if (arg != 150) bad("odd power limit", arg);
             break;
         case PPSMC_MSG_TransferTableSmu2Dram: {
+            if (arg == kBurstTable) { // only the engine's part may change
+                DpmActivityMonitorCoeffInt_t c{};
+                c.Fclk_PD_Data_limit_c = 0x1234;
+                memcpy(at(driver), &c, sizeof c);
+                break;
+            }
             if (arg != TABLE_SMU_METRICS) bad("a table the SMU does not have", arg);
             auto *m = reinterpret_cast<SmuMetrics_V2_t *>(at(driver));
             memset(m, 0, sizeof *m);
@@ -492,7 +515,13 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
                                      2, 16, 1485000, 0x00021e14, 0,        // 148.5 MHz from PHY PLL A, UNIPHY, DVI
                                      0, 12, 0x04020f00, 14850, 2,          // DIG0, 4 lanes, 8 bits
                                      1, 60, 0x04020100, 14850, 0x104};     // transmitter on
-    return c.display == want;
+    if (c.display != want) return false;
+    // No mode of UEFI's: 1920x1080 with the same commands, but nothing to switch off first
+    c.display.clear();
+    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0;
+    return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) &&
+           c.display == std::vector<uint32_t>(want.begin() + 5, want.end()) && c.reg[REG(DMU, OTG0_OTG_H_TOTAL)] == 2199 &&
+           c.reg[REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS)] == uint32_t(kFbMc + (16u << 20));
 }
 
 int main(int argc, char **argv) {
