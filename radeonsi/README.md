@@ -80,3 +80,22 @@ AC_PECTIN_GTT_MB=16 AC_DRM_REPLAY=$HOME/windfall-rx460.rec ./si_probe /dev/null
 
 - A texture view with another pixel format keeps the original's.
 - Kernels that write buffers don't return them to the CPU.
+
+## Changes to Mesa we carry
+
+`radeonsi/build.sh` downloads the Mesa 26.3.2 release (checksum checked) and changes it in two places:
+`radeonsi/mesa-26.patch` (a diff) and a few pattern-matched edits in `build.sh` itself, which survive line
+shifts between Mesa versions. Drop each one once a Mesa release we use has it.
+
+| Change | Where | Upstream |
+|---|---|---|
+| Barrier fallback (no pthread barriers, e.g. macOS): `util_barrier_wait()` returned true in every thread, so a thread could destroy the barrier while another was still waking; processes froze on exit with an empty shader cache | `build.sh` edit of `src/util/u_thread.[ch]` | Fixed on main (99c1fd045, MR !45829), not in 26.3 |
+| radeonsi writes its own context defaults (`has_clear_state` off; `AC_PECTIN_CLEAR_STATE=1` undoes it) | `build.sh` edit of `src/amd/common/ac_gpu_info.c` | No: our `gfx-init` doesn't load a clear-state table yet |
+| Graphics/compute code built without OpenGL or Vulkan (`with_gfx_compute`) | `mesa-26.patch`, `meson.build` | No: build-config only |
+| GFX8 16-bit texels: Polaris returns them a dword per channel, and 26.3's ACO reads them packed, so half-float textures came out red-only. The renderer samples at 32 bits instead | `radeonsi/air-gfx8.patch` (renderer builds only) | Fixed on main by MR !45522 (Oct 2026), not in 26.3 |
+| `streaming-load-memcpy` asm labels that Apple's assembler rejects | `mesa-26.patch` | Maybe |
+| Threads keep SIGBUS unblocked (device memory faults on unaligned access) | `mesa-26.patch`, `u_thread.c` | No: specific to our setup |
+| AIR front end (DarwinTV's, MIT) as `src/compiler/air`, for the desktop renderer | `build.sh` with `WINDFALL_AIR=1`, `radeonsi/air.patch`, `radeonsi/air-textures.patch`, `radeonsi/air-submit.patch`, `radeonsi/air-index.patch` | No: not part of Mesa |
+| ACO's scratch addresses in the lower half of the address space, where our buffers are (GFX10) | `mesa-26.patch`, `aco_lower_to_hw_instr.cpp` | No: Linux's are in the upper half |
+
+Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list.

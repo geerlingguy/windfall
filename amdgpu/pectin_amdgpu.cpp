@@ -88,7 +88,7 @@ enum Command : int {
     kProcessI2cChannelTransaction = 54,
     kDIG1TransmitterControl = 76,
 };
-enum Data : int { kFirmwareInfo = 4, kSmuInfo = 8, kGPIO_Pin_LUT = 12, kObject_Header = 22 };
+enum Data : int { kSmcDpmInfo = 2, kFirmwareInfo = 4, kSmuInfo = 8, kGPIO_Pin_LUT = 12, kPowerPlayInfo = 15, kObject_Header = 22 };
 
 constexpr uint8_t ATOM_DISABLE = 0, ATOM_ENABLE = 1, ATOM_INIT = 7;
 [[maybe_unused]] constexpr uint8_t ATOM_ENCODER_MODE_DP = 0;
@@ -2486,6 +2486,7 @@ void usage() {
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
+            "                                         (Navi 22: --no-pm, --power-limit, --sclk-max; --pp-feature takes SMU feature bits)\n"
             "                                         [--card FILE]    (Navi 22: writes the card's description, for radeonsi)\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
@@ -2494,6 +2495,8 @@ void usage() {
             "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
+            "       sudo pectin-amdgpu power [--power-limit W] [--sclk-max MHZ]   (Navi 22: start power management after gfx-init --no-pm)\n"
+            "       sudo pectin-amdgpu clocks [--sclk MHZ|0]   (Navi 22: show them; hold the engine clock, or 0: free it)\n"
             "       sudo pectin-amdgpu clocks --mclk-level N|max   (DPM running: memory clock level N only)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "       pectin-amdgpu fw-check --fw DIR   (no card; list Navi 22's firmware images)\n"
@@ -2580,7 +2583,7 @@ uint32_t vram_width(const Device &dev) {
 
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check, const char *card) {
+               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz) {
     pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                             dev.revision};
     const Rom rom{dev.rom};
@@ -2593,9 +2596,16 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (crev >= 4) vbios.reservedKb = rom.u32(at + 84u);  // v3_4 fw_reserved_size_in_kb
     vbios.engineClock = rom.u32(at + 8u);
     vbios.memoryClock = rom.u32(at + 12u);
+    const uint32_t scratch7 = rom.u32(at + 24u) + 7;
     uint16_t smu = 0;
     if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && frev == 3)
         vbios.refClock = rom.u32(smu + 16u); // atom_smu_info_v3_1 and later: core_refclk_10khz
+    uint16_t table = 0, size = 0;
+    uint8_t tf = 0, tc = 0;
+    const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
+    if (atom::data_table(ctx, kPowerPlayInfo, &table, &size, nullptr, nullptr) && whole()) vbios.powerPlay = dev.rom.data() + table;
+    if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, &tf, &tc) && whole() && tf == 4 && tc == 9)
+        vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_v4_9
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -2610,12 +2620,14 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "mirror-off") return mirror(dev, false);
 #endif
     if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
-    if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios);
+    if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios, power);
+    if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz);
+    if (cmd == "power") return pectin::amdgpu::gfx10_power(bus, vbios, power);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
         host_window(bus);
         pectin::amdgpu::Handoff h{};
-        if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, h)) return r;
+        if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, power, h)) return r;
         // Without it only radeonsi is missing: Metal still works
         const bool described = !card || pectin::amdgpu::gfx10_write_card(bus, fwDir, vbios, card);
         hand_off(h);
@@ -2624,10 +2636,10 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         return described ? 0 : 1;
     }
     if (cmd != "post")
-        die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
+        die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
     // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
     // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
-    const uint32_t scratch7 = rom.u32(at + 24u) + 7, posted = dev.rd(scratch7);
+    const uint32_t posted = dev.rd(scratch7);
     printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
     if (posted == 0xffffffffu) die("the card does not answer");
     if (posted & 0x200) {
@@ -2653,10 +2665,12 @@ int main(int argc, char **argv) {
     int crtcIndex = 0;
     bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false, fullFrames = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
+    bool sclkSet = false;
     int pcieGen = 0;
     int fanPct = -1;
     bool noPm = false, mclkHigh = false;
-    uint32_t powerLimitW = 0, sclkMaxMHz = 0, mclkMaxMHz = 0, ppFeature = 0;
+    uint32_t powerLimitW = 0, sclkMaxMHz = 0, mclkMaxMHz = 0;
+    uint64_t ppFeature = 0; // Polaris: amdgpu's PP_FEATURE_MASK; Navi 22: SMU feature bits
     int mclkLevel = -1;
     const char *regList = nullptr, *regWrites = nullptr, *tilingRec = nullptr, *cardFile = nullptr;
     int regSe = -1;
@@ -2681,7 +2695,7 @@ int main(int argc, char **argv) {
         else if (a == "--gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--pcie-gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--no-pcie-retrain") pcieGen = -1;
-        else if (a == "--sclk" && i + 1 < argc) sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
+        else if (a == "--sclk" && i + 1 < argc) sclkSet = true, sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk-level" && i + 1 < argc) {
             const std::string v = argv[++i];
@@ -2693,7 +2707,7 @@ int main(int argc, char **argv) {
         else if (a == "--power-limit" && i + 1 < argc) powerLimitW = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--sclk-max" && i + 1 < argc) sclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk-max" && i + 1 < argc) mclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
-        else if (a == "--pp-feature" && i + 1 < argc) ppFeature = uint32_t(strtoul(argv[++i], nullptr, 0));
+        else if (a == "--pp-feature" && i + 1 < argc) ppFeature = strtoull(argv[++i], nullptr, 0);
         else if (a == "--fan" && i + 1 < argc) fanPct = int(strtol(argv[++i], nullptr, 10));
         else if (a == "-v") verbose = g_atom_trace = true;
         else if (a == "--size" && i + 1 < argc) {
@@ -2717,7 +2731,7 @@ int main(int argc, char **argv) {
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
         cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready" &&
-        cmd != "display-status")
+        cmd != "display-status" && cmd != "power")
         usage();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
@@ -2763,7 +2777,8 @@ int main(int argc, char **argv) {
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
     if (navi22) {
-        const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile);
+        const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
+                                 sclkSet ? int(sclkMHz) : -1);
         atom::destroy(ctx);
         return r;
     }
@@ -2812,7 +2827,7 @@ int main(int argc, char **argv) {
         pm.power_limit_w = powerLimitW;
         pm.sclk_max_mhz = sclkMaxMHz;
         pm.mclk_max_mhz = mclkMaxMHz;
-        pm.pp_feature = ppFeature;
+        pm.pp_feature = uint32_t(ppFeature);
         pm.mclk_high = mclkHigh;
         if (!noPm && !directLoad) bus.pm = &pm;
         pectin::amdgpu::Handoff h{};
