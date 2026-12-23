@@ -39,8 +39,11 @@ Tested cards:
 | Ampere Altra | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p only ([#54](https://github.com/geerlingguy/windfall/issues/54)) |
 | Metal compute | ✅ | ✅ | ✅ ([#42](https://github.com/geerlingguy/windfall/pull/42)) |
-| Metal textures | ✅ | ✅ | ✅ |
+| Metal textures | ✅ | ✅ | ✅ ([#58](https://github.com/geerlingguy/windfall/pull/58)) |
+| Metal graphics in apps | ❌ | ❌ | ❌ |
 | Power management | ✅ | ✅ | ✅ ([#50](https://github.com/geerlingguy/windfall/pull/50)) |
+
+The card draws the desktop, but not the graphics apps make with Metal: on the Altra, the CPU draws those.
 
 Other cards, all untested. The PCI ID decides, not the name on the box.
 
@@ -75,7 +78,7 @@ On the Pi, with internet for the card's firmware:
 
 ```sh
 tar xf windfall-pi5.tar.gz
-sudo windfall-pi5/windfall install    # RX 580: add --gfx-init "--power-limit 110 --sclk-max 1100"
+sudo windfall-pi5/windfall install    # if an RX 580 drops out under load: add --gfx-init "--power-limit 110 --sclk-max 1100"
 sudo reboot
 ```
 
@@ -114,11 +117,11 @@ Boot that payload, then with macOS running:
 
 ```sh
 harness/astra-polaris install
-harness/astra-polaris start                                                # once per boot: post and start the card
-harness/astra-polaris boot MALUM_GPU_SCANOUT=16 MALUM_GPU_SCANOUT_ONLY=1   # or: at every boot, with the desktop on its HDMI
+harness/astra-polaris start                       # once per boot: post and start the card
+harness/astra-polaris boot MALUM_GPU_SCANOUT=16   # or: at every boot, with the desktop on its HDMI and the VGA
 ```
 
-`harness/astra-polaris boot-off` goes back to drawing with the CPU.
+Add `MALUM_GPU_SCANOUT_ONLY=1` to `boot` for HDMI only. `harness/astra-polaris boot-off` goes back to drawing with the CPU.
 
 ### Card recording
 
