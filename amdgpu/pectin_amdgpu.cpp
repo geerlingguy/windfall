@@ -1144,6 +1144,7 @@ struct RxsFollower {
 // While the card shows WindowServer's frames from VRAM, nothing draws into the Pi's framebuffer: the card's copy
 // engine writes the changed area there, at most 30 times a second and in pieces the flips never wait for. It goes into
 // the Pi's hidden buffer, shown once whole (WF_CAP_SCANOUT_FLIP); without one, into the shown buffer, which tears.
+// Not while WindowServer flips that display itself: the copies would land in its pictures.
 struct PiCopy {
     struct Area { // x0, y0, x1, y1
         uint32_t v[4] = {};
@@ -1165,6 +1166,8 @@ struct PiCopy {
     uint64_t single = 0;         // the shown buffer written last, without flips
     uint64_t flips = 0, lost = 0;
     bool canFlip = (kernel_caps() & WF_CAP_SCANOUT_FLIP) != 0, owner = false, off = false, idle = false;
+    bool refused = false, taken = false; // no hidden buffer; and because someone else flips the display
+    uint32_t refusedAt = 0;              // the host's flip count then
     bool redo = false;           // copy again although nothing has changed
     double next = 0, askAt = 0, flagAt = -1;
 
@@ -1187,7 +1190,9 @@ struct PiCopy {
     }
 
     // 'spare': a hidden surface of the card, as large as its scanout.
-    bool step(RxsFollower &rxs, double now, uint64_t piAddr, uint32_t pw, uint32_t ph, uint32_t ppitch, uint64_t spare) {
+    // 'piFlips': the host's flip count.
+    bool step(RxsFollower &rxs, double now, uint64_t piAddr, uint32_t pw, uint32_t ph, uint32_t ppitch, uint32_t piFlips,
+              uint64_t spare) {
         if (now - flagAt >= 0.5) {
             flagAt = now;
             const bool want = access("/private/tmp/pectin_rx_scanout_nopi", F_OK) == 0;
@@ -1205,7 +1210,7 @@ struct PiCopy {
         if (y >= job.v[3]) {
             uint64_t t[4] = {};
             if (index >= 0) { // the last piece has landed
-                if (call(WF_SCANOUT_FLIP, uint64_t(index), t) == KERN_SUCCESS) ++flips;
+                if (call(WF_SCANOUT_FLIP, uint64_t(index), t) == KERN_SUCCESS) ++flips, ++piFlips;
                 else addr[0] = addr[1] = 0, redo = true, ++lost; // the display changed meanwhile
                 index = -1;
             }
@@ -1216,14 +1221,19 @@ struct PiCopy {
             askAt = now + 0.5; // also when nothing changes: the monitor may have gone, or be another one
             const kern_return_t kr = canFlip ? call(WF_SCANOUT_TARGET, 0, t) : KERN_FAILURE;
             if (kr == kIOReturnBusy) return true; // the last flip waits for the Pi's vertical blank
-            if ((kr == kIOReturnNotReady) != idle) {
+            const bool gone = kr == kIOReturnNotReady, no = canFlip && kr != KERN_SUCCESS && !gone;
+            taken = no && (taken || (refused && piFlips != refusedAt));
+            refused = no;
+            refusedAt = piFlips;
+            if ((gone || taken) != idle) {
                 idle = !idle;
-                printf("  %s\n", idle ? "no monitor on the Pi: nothing is copied to its display"
-                                      : "copying to the Pi's display");
+                printf("  %s\n", !idle  ? "copying to the Pi's display"
+                                 : taken ? "WindowServer draws the Pi's display itself: nothing is copied to it"
+                                         : "no monitor on the Pi: nothing is copied to its display");
             }
             if (idle) { // rxs.dmg keeps what it misses
                 next = now + 0.1;
-                addr[0] = addr[1] = 0; // a new monitor may bring new buffers
+                addr[0] = addr[1] = single = 0; // a new monitor may bring new buffers
                 return true;
             }
             if (quiet && kr == KERN_SUCCESS && addr[t[3] & 1] == t[0]) return true;
@@ -1379,7 +1389,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         }
         wasRxs = rxsOn;
         if (rxsOn && !pi.step(rxs, t, v[0], uint32_t(v[1]), uint32_t(v[1] >> 32), uint32_t(v[2]),
-                              surf[shown ^ 1])) return 1;
+                              uint32_t(v[3]), surf[shown ^ 1])) return 1;
         // A flipping desktop shows each new picture once; a single buffer is redrawn in place.
         if (!rxsOn && (flipped || t - lastCopy >= (flips ? 1.0 : period))) {
             const uint64_t src = v[0];
