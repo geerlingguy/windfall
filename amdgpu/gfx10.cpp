@@ -537,7 +537,8 @@ bool load_firmware(const char *dir, Firmware &fw) {
 
 // The start of VRAM is also at its offset, for radeonsi's buffers with 32-bit addresses; address 0 stays a fault.
 uint64_t low_vram(const Gpu &g) {
-    const uint64_t most = g.bus.hostBytes && g.bus.hostBus < 2048 * kMiB ? g.bus.hostBus : 2048 * kMiB;
+    // As far as the host window: every app's renderer needs a piece, and with ten apps open 2 GiB was too little.
+    const uint64_t most = !g.bus.hostBytes ? 2048 * kMiB : g.bus.hostBus < 4096 * kMiB ? g.bus.hostBus : 4096 * kMiB;
     return most < g.memBytes ? most : g.memBytes;
 }
 
