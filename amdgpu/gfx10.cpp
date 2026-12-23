@@ -528,6 +528,12 @@ bool load_firmware(const char *dir, Firmware &fw) {
         ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 1, 1, 100);                                     \
     } while (0)
 
+// The start of VRAM is also at its offset, for radeonsi's buffers with 32-bit addresses; address 0 stays a fault.
+uint64_t low_vram(const Gpu &g) {
+    const uint64_t most = g.bus.hostBytes && g.bus.hostBus < 2048 * kMiB ? g.bus.hostBus : 2048 * kMiB;
+    return most < g.memBytes ? most : g.memBytes;
+}
+
 bool start_memory_hubs(Gpu &g) {
     // The CE reads address 0 when a ring starts, and a fault there halts the CP: every page is one zeroed page of VRAM.
     // amdgpu_vm.h: AMDGPU_PTE_VALID, EXECUTABLE, READABLE, WRITEABLE; MTYPE_NV10(UC)
@@ -550,10 +556,12 @@ bool start_memory_hubs(Gpu &g) {
                (unsigned long long)g.bus.hostBytes);
         return false;
     }
+    const uint64_t low = low_vram(g);
     for (uint64_t va = 0; va < vmEnd; va += kHugePage) {
         constexpr uint64_t bits = 0x71 | 9u << 7 | 1ull << 54;
-        const uint64_t e = va >= g.fbMc                ? g.pa(va - g.fbMc) | bits
+        const uint64_t e = va >= g.fbMc                 ? g.pa(va - g.fbMc) | bits
                            : va >= host && va < hostEnd ? va | bits | 6
+                           : va && va < low             ? g.pa(va) | bits
                                                         : 0;
         g.vw(kVmTable + va / kHugePage * 8, uint32_t(e));
         g.vw(kVmTable + va / kHugePage * 8 + 4, uint32_t(e >> 32));
@@ -1088,7 +1096,8 @@ bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     fprintf(f, "gc_version %u %u %u\n", g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev);
     fprintf(f, "device 0x%x 0x%x %u\n", bus.deviceId, bus.revision,
             uint32_t(strap & RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0_MASK) >> RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0__SHIFT);
-    fprintf(f, "vram_mib %llu\n", (unsigned long long)g.memBytes >> 20);
+    fprintf(f, "vram_mib %llu\nlow_vram_mib %llu\n", (unsigned long long)g.memBytes >> 20,
+            (unsigned long long)low_vram(g) >> 20);
     fprintf(f, "gb_addr_config 0x%x\n", g.rd(REG(GC, GB_ADDR_CONFIG)));
     const char *const names[] = {"num_se", "num_wgp0_per_sa", "num_wgp1_per_sa", "num_rb_per_se", "num_gl2c", "num_gprs",
                                  "num_max_gs_thds", "gs_table_depth", "gsprim_buff_depth", "parameter_cache_depth",

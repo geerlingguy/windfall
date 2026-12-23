@@ -70,7 +70,7 @@ struct Card {
         return mc - kFbMc < kBar ? &vram[(mc - kFbMc) / 4] : &high[mc - kFbMc];
     }
 
-    // VMID 1 reaches exactly the host window's pages, snooped, and only through the page table.
+    // Below VRAM's own address, VMID 1 reaches exactly the host window's pages, snooped, and the first 2 GiB of VRAM.
     void check_host() {
         const uint32_t lo = REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32);
         const uint64_t table = ((uint64_t(reg[lo + 1]) << 32 | reg[lo]) & ~0xfffull) - kFbPa + kFbMc;
@@ -78,7 +78,8 @@ struct Card {
             const uint32_t *e = at(table + (va >> 21) * 8);
             const uint64_t pte = uint64_t(e[1]) << 32 | e[0];
             const bool in = va >= kHost && va < kHost + kHostBytes;
-            if (in ? (pte & 0xfffffffff077ull) != (va | 0x77) || !(pte >> 54 & 1) : pte != 0)
+            const bool low = va && va < 2048ull << 20;
+            if (in || low ? (pte & 0xfffffffff077ull) != (in ? va | 0x77 : (va + kFbPa) | 0x71) || !(pte >> 54 & 1) : pte != 0)
                 return bad("wrong page table entry below VRAM", va);
         }
     }
@@ -352,7 +353,7 @@ bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
     FILE *f = fopen(path.c_str(), "r");
     while (f && fgets(line, sizeof line, f)) text += line;
     if (f) fclose(f);
-    for (const char *want : {"\ngc_version 10 3 2\n", "\ndevice 0x73df 0xc1 0\n", "\nvram_mib 12272\n", "\nnum_gl2c 12\n",
+    for (const char *want : {"\ngc_version 10 3 2\n", "\ndevice 0x73df 0xc1 0\n", "\nvram_mib 12272\nlow_vram_mib 2048\n", "\nnum_gl2c 12\n",
                              "\nnum_sa_per_se 2\n", "\nwgps 0 0 0x1f\n", "\nwgps 0 1 0x17\n", "\nwgps 1 1 0x1f\n",
                              "\nrb_mask 0xffdf\n", "\ntcc_disabled 0x20000\n", "\nclocks_10khz 10000 50000 80000\n"})
         if (text.find(want) == std::string::npos) return printf("SIM: the description lacks%s%s", want, text.c_str()), false;

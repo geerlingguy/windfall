@@ -4,8 +4,7 @@
  * physical address there. Checks a CP WRITE_DATA, CP DMA copies both ways and their speed, CPU reads of the window,
  * and whether the GPU's DMA and the CPU's caches agree. Packet fields from Mesa's sid.h and registers/pkt3.json
  * (MIT).
- * On Navi 22 the copies go through L2, as radeonsi's do: one that bypasses it (SRC_SEL and DST_SEL 0) never ends there
- * (navi-si-1). */
+ * On Navi 22 the copies go through L2, as radeonsi's do. */
 #include "windfall_gfx10_pm4.h"
 #include <stdbool.h>
 #include <stdint.h>

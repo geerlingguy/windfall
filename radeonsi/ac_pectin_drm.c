@@ -130,7 +130,7 @@ static uint32_t card_value(const char *text, const char *name, unsigned value)
 
 /* Replies for Navi 22, filled in as amdgpu_kms.c, gfx_v10_0.c, nv.c and libdrm's amdgpu_gpu_info.c do. False without a
  * whole description. */
-static bool describe_navi22(uint64_t gtt_size)
+static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
 {
    const char *path = getenv("AC_PECTIN_CARD");
    if (!path)
@@ -218,6 +218,7 @@ static bool describe_navi22(uint64_t gtt_size)
    answer("query_has_vm_always_valid", 0, 0, 0, &always_valid, 1);
    static const char name[] = "AMD Radeon RX 6700 XT";
    answer("get_marketing_name", 0, 0, 0, name, sizeof(name));
+   *low_vram = (uint64_t)V("low_vram_mib") << 20;
    LOG("Navi 22 as %s describes it: %u CUs, %u MiB\n", path, d.cu_active_number, V("vram_mib"));
 #undef V
    return true;
@@ -258,6 +259,7 @@ struct ac_drm_device {
                            * without one a HOSTALLOC region (write-combined, so no cache maintenance) */
    uint64_t host_mc;      /* its GPU address, which is its physical (Altra) or PCIe bus (Pi 5) address */
    uint64_t gtt_size;
+   uint64_t low_vram;     /* Navi 22: VRAM below this is also at its offset, a 32-bit address */
    uint64_t aperture_size; /* VRAM the CPU reaches; offsets from here on are GPU-only (the high heap) */
    uint64_t high_offset, high_size; /* this process's GPU-only VRAM, above the aperture (WF_ALLOC_HIGH) */
    uint32_t caps;         /* INFO's WF_CAP_* bits; 0 before ABI 1 */
@@ -367,6 +369,7 @@ struct amdgpu_bo {
 struct amdgpu_va {
    uint64_t offset, size; /* backing it owns, when no buffer came with it */
    bool owns;
+   uint64_t address;
 };
 static struct amdgpu_bo **bos; /* by handle */
 static uint32_t nbos;
@@ -842,7 +845,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    };
    the_dev = d;
    if (d->caps & CAP_GFX10) {
-      if (!describe_navi22(d->gtt_size))
+      if (!describe_navi22(d->gtt_size, &d->low_vram))
          return -ENODEV;
    } else {
       load_replies();
@@ -895,8 +898,9 @@ int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t h, uint64_t offset, uint64_
                         uint64_t flags, uint32_t ops)
 {
    (void)size, (void)flags;
-   /* No page tables: a buffer can only be "mapped" at its own VRAM's address. */
-   if (ops == AMDGPU_VA_OP_MAP && h < nbos && bos[h] && mc_of(dev, bos[h]->offset) + offset != addr) {
+   /* No page tables of its own: a buffer can only be "mapped" at its VRAM's address, or at its low one on Navi 22. */
+   if (ops == AMDGPU_VA_OP_MAP && h < nbos && bos[h] && mc_of(dev, bos[h]->offset) + offset != addr &&
+       !(addr < dev->low_vram && bos[h]->offset + offset == addr)) {
       LOG("buffer %u is at 0x%llx, not at 0x%llx\n", h, (unsigned long long)mc_of(dev, bos[h]->offset),
           (unsigned long long)addr);
       return -EINVAL;
@@ -1258,19 +1262,20 @@ const char *ac_drm_get_marketing_name(ac_drm_device *dev)
       return NULL;
    return name;
 }
-/* 32-bit buffers (descriptors, constants) live in GTT (the host window, or the Pi's HOSTALLOC region): in VRAM the
+/* On Navi 22 those that ask for VRAM stay there: its start has 32-bit addresses too (low_vram). Others:
+ * 32-bit buffers (descriptors, constants) live in GTT (the host window, or the Pi's HOSTALLOC region): in VRAM the
  * GPU read stale descriptors and the desktop hung (Altra boots 30-34, 38; the Pi's first draws hang the same way).
  * AC_PECTIN_LOW32=0 puts them back in VRAM. */
 static bool low32(const struct ac_drm_device *d)
 {
    const char *e = getenv("AC_PECTIN_LOW32");
-   return d->host && !(e && e[0] == '0');
+   return d->low_vram || (d->host && !(e && e[0] == '0'));
 }
 
 int ac_drm_query_sw_info(ac_drm_device *dev, enum amdgpu_sw_info what, void *value)
 {
    if (what == amdgpu_sw_info_address32_hi && low32(dev)) {
-      *(uint32_t *)value = (uint32_t)(dev->host_mc >> 32);
+      *(uint32_t *)value = dev->low_vram ? 0 : (uint32_t)(dev->host_mc >> 32);
       return 0;
    }
    if (what == amdgpu_sw_info_address32_hi) {
@@ -1445,7 +1450,8 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
        * has no contents yet */
       uint64_t offset;
       const bool want_host = low32(dev);
-      if ((flags & AMDGPU_VA_RANGE_32_BIT) && (pending->offset >= HOST_OFFSET) != want_host) {
+      const bool low = (flags & AMDGPU_VA_RANGE_32_BIT) && pending->offset + pending->size <= dev->low_vram;
+      if ((flags & AMDGPU_VA_RANGE_32_BIT) && !low && (pending->offset >= HOST_OFFSET) != want_host) {
          if (vram_alloc(dev, want_host ? HEAP_GTT : HEAP_VRAM, pending->size, pending->align, &offset)) {
             heap_free(dev, pending->offset, pending->size);
             pending->offset = offset;
@@ -1457,8 +1463,8 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
             return -ENOMEM;
          }
       }
-      *va = (struct amdgpu_va){pending->offset, size, false};
-      *va_out = mc_of(dev, pending->offset);
+      *va = (struct amdgpu_va){pending->offset, size, false, 0};
+      *va_out = low ? pending->offset : mc_of(dev, pending->offset);
       pending = NULL;
    } else {
       /* an address range without a buffer behind it: give it VRAM of its own */
@@ -1474,9 +1480,10 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
          free(va);
          return -EINVAL;
       }
-      *va = (struct amdgpu_va){offset, size, true};
+      *va = (struct amdgpu_va){offset, size, true, 0};
       *va_out = dev->fb_mc + offset;
    }
+   va->address = *va_out;
    *handle = va;
    return 0;
 }
@@ -1576,7 +1583,6 @@ void drmFreeDevice(drmDevicePtr *device)
 /* libdrm_amdgpu calls the winsys makes directly */
 uint64_t amdgpu_va_get_start_addr(amdgpu_va_handle handle)
 {
-   struct amdgpu_va *va = handle;
-   return mc_of(the_dev, va->offset);
+   return ((struct amdgpu_va *)handle)->address;
 }
 int amdgpu_va_range_free(amdgpu_va_handle handle) { return ac_drm_va_range_free(handle); }

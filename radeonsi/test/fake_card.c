@@ -50,6 +50,8 @@ static void *at(uint64_t va, uint64_t size, const char *what)
 {
    if (va >= FB_MC && va + size <= FB_MC + VRAM_BYTES)
       return vram + (va - FB_MC);
+   if (va >= 2ull << 20 && va + size <= 2048ull << 20) /* low_vram_mib */
+      return vram + va;
    if (va >= HOST_PA && va + size <= HOST_PA + HOST_BYTES)
       return host + (va - HOST_PA);
    bad(what, va);
