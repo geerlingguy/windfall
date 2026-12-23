@@ -36,7 +36,7 @@ int gfx10_display_status(const Bus &bus); // what the display engine shows; read
 // Starts power management on a card gfx10_init started without it.
 int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power);
 // Prints clocks, load, temperatures, power and fan. sclkMHz above 0 holds the engine clock there, 0 frees it.
-int gfx10_clocks(const Bus &bus, int sclkMHz);
+int gfx10_clocks(const Bus &bus, int sclkMHz, int profile);
 // Writes what radeonsi has to know about the card to a text file. Selects shader arrays: only while nothing draws.
 bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
 // Parses and lists the firmware images in fwDir. No hardware.

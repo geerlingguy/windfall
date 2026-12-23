@@ -1301,6 +1301,11 @@ int gfx10_display_status(const Bus &bus) {
         {"FAULT_ADDR_MSB", REG(DMU, DCN_VM_FAULT_ADDR_MSB)}, {"FAULT_ADDR_LSB", REG(DMU, DCN_VM_FAULT_ADDR_LSB)},
         {"GLOBAL_TIMER", REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)}, {"SOFT_RESET", REG(DMU, DCHUBBUB_SOFT_RESET)},
         {"DMCUB_CNTL", REG(DMU, DMCUB_CNTL)}, {"DMCUB_SCRATCH0", REG(DMU, DMCUB_SCRATCH0)},
+        {"DMCUB_INBOX1_BASE", REG(DMU, DMCUB_INBOX1_BASE_ADDRESS)}, {"DMCUB_INBOX1_SIZE", REG(DMU, DMCUB_INBOX1_SIZE)},
+        {"DMCUB_INBOX1_RPTR", REG(DMU, DMCUB_INBOX1_RPTR)}, {"DMCUB_INBOX1_WPTR", REG(DMU, DMCUB_INBOX1_WPTR)},
+        {"DMCUB_CW4_OFFSET", REG(DMU, DMCUB_REGION3_CW4_OFFSET)}, {"DMCUB_CW4_HIGH", REG(DMU, DMCUB_REGION3_CW4_OFFSET_HIGH)},
+        {"DMCUB_CW4_BASE", REG(DMU, DMCUB_REGION3_CW4_BASE_ADDRESS)}, {"DMCUB_CW4_TOP", REG(DMU, DMCUB_REGION3_CW4_TOP_ADDRESS)},
+        {"DMCUB_FAULT_ADDR", REG(DMU, DMCUB_INST_FETCH_FAULT_ADDR)},
     };
     for (const auto &r : one) printf("  %-18s [0x%05x] 0x%08x\n", r.name, r.reg, g.rd(r.reg));
 #define ROW(block, name) \
@@ -1309,6 +1314,11 @@ int gfx10_display_status(const Bus &bus) {
         for (unsigned i = 0; i < 6; ++i) printf(" %08x", g.rd(DCN_REG(block, name, i))); \
         printf("\n"); \
     } while (0)
+    // DC_HPD_SENSE: a monitor (or anything that pulls hot-plug detect up) is connected to this pin
+    for (unsigned i = 0; i < 6; ++i)
+        if (g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, i)) >> 1 & 1) printf("  A monitor is connected to HPD pin %u\n", i + 1);
+    ROW(HPD, DC_HPD_INT_STATUS);
+    ROW(HPD, DC_HPD_CONTROL);
     ROW(OTG, OTG_CONTROL);
     ROW(OTG, OTG_CLOCK_CONTROL);
     ROW(OTG, OTG_BLANK_CONTROL);
@@ -1507,7 +1517,7 @@ int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power
     return start_power(g, vbios, power) && smu_features(g, on) && on && print_metrics(g) ? 0 : 1;
 }
 
-int gfx10_clocks(const Bus &bus, int sclkMHz) {
+int gfx10_clocks(const Bus &bus, int sclkMHz, int profile) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
     uint64_t on = 0;
@@ -1516,6 +1526,8 @@ int gfx10_clocks(const Bus &bus, int sclkMHz) {
         return 1;
     }
     printf("SMU features 0x%llx\n", (unsigned long long)on);
+    // WORKLOAD_PPLIB_*_BIT: how eagerly the SMU raises the clocks (sienna_cichlid_set_power_profile_mode)
+    if (profile >= 0 && !smu_call(g, "set the workload profile", PPSMC_MSG_SetWorkloadMask, 1u << profile)) return 1;
     if (sclkMHz >= 0) {
         uint32_t lo = 0, hi = 0;
         const uint32_t clk = uint32_t(PPCLK_GFXCLK) << 16;

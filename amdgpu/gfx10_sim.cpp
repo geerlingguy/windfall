@@ -307,6 +307,9 @@ struct Card {
         case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
             if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
             break;
+        case PPSMC_MSG_SetWorkloadMask:
+            if (arg != 1u << 5) bad("odd workload profile", arg);
+            break;
         case PPSMC_MSG_SetPptLimit:
             if (arg != 150) bad("odd power limit", arg);
             break;
@@ -443,7 +446,7 @@ int main(int argc, char **argv) {
         pectin::amdgpu::Gfx10Vbios vbios{};
         vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
-        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, f == NONE ? 5 : -1) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
         if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
         if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
         if (f == NONE && c.memory != 1000) c.bad("the memory clock is not held at its highest", c.memory);

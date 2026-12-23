@@ -2496,7 +2496,7 @@ void usage() {
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
             "       sudo pectin-amdgpu power [--power-limit W] [--sclk-max MHZ]   (Navi 22: start power management after gfx-init --no-pm)\n"
-            "       sudo pectin-amdgpu clocks [--sclk MHZ|0]   (Navi 22: show them; hold the engine clock, or 0: free it)\n"
+            "       sudo pectin-amdgpu clocks [--sclk MHZ|0] [--profile default|3d|compute]   (Navi 22: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
             "       sudo pectin-amdgpu clocks --mclk-level N|max   (DPM running: memory clock level N only)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "       pectin-amdgpu fw-check --fw DIR   (no card; list Navi 22's firmware images)\n"
@@ -2583,7 +2583,7 @@ uint32_t vram_width(const Device &dev) {
 
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz) {
+               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile) {
     pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                             dev.revision};
     const Rom rom{dev.rom};
@@ -2621,7 +2621,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 #endif
     if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
     if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios, power);
-    if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz);
+    if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz, profile);
     if (cmd == "power") return pectin::amdgpu::gfx10_power(bus, vbios, power);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
@@ -2666,6 +2666,7 @@ int main(int argc, char **argv) {
     bool hdmi = false, left = false, cpuCopy = false, captureMain = false, scanout = false, fullFrames = false;
     uint32_t sclkMHz = 0, mclkMHz = 0;
     bool sclkSet = false;
+    int profile = -1;
     int pcieGen = 0;
     int fanPct = -1;
     bool noPm = false, mclkHigh = false;
@@ -2695,7 +2696,11 @@ int main(int argc, char **argv) {
         else if (a == "--gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--pcie-gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
         else if (a == "--no-pcie-retrain") pcieGen = -1;
-        else if (a == "--sclk" && i + 1 < argc) sclkSet = true, sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
+        else if (a == "--profile" && i + 1 < argc) {
+            const std::string name = argv[++i];
+            profile = name == "default" ? 0 : name == "3d" ? 1 : name == "compute" ? 5 : -1;
+            if (profile < 0) die("--profile takes default, 3d or compute");
+        } else if (a == "--sclk" && i + 1 < argc) sclkSet = true, sclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk" && i + 1 < argc) mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk-level" && i + 1 < argc) {
             const std::string v = argv[++i];
@@ -2778,7 +2783,7 @@ int main(int argc, char **argv) {
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
-                                 sclkSet ? int(sclkMHz) : -1);
+                                 sclkSet ? int(sclkMHz) : -1, profile);
         atom::destroy(ctx);
         return r;
     }
