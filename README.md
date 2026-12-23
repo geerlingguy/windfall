@@ -13,7 +13,7 @@ No card had an added power limit. Higher is better.
 
 | Benchmark | Pi 5, RX 580 8 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
 |---|---:|---:|---:|
-| Geekbench 7 Metal GPU | [23811](https://browser.geekbench.com/v7/gpu/534961) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
 | Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 423.9 | 1179.5 |
 | Llama 3.2 3B token generation (tokens/s) | 59.0 | 62.7 | 123.8 |
 | Desktop frames while a window moves (capped at 60 fps) | About 60 | 57-58 | 57-59 |
@@ -37,10 +37,11 @@ Tested cards:
 |---|:---:|:---:|:---:|
 | Raspberry Pi 5 | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p only ([#54](https://github.com/geerlingguy/windfall/issues/54)) |
-| Metal compute | ✅ | ✅ | ✅ ([#42](https://github.com/geerlingguy/windfall/pull/42)) |
+| Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p only |
+| Metal compute | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ |
-| Power management | ✅ | ✅ | ✅ ([#50](https://github.com/geerlingguy/windfall/pull/50)) |
+| Metal graphics in apps | Untested | Untested | ✅ |
+| Power management | ✅ | ✅ | ✅ |
 
 Other cards, all untested. The PCI ID decides, not the name on the box.
 
@@ -48,11 +49,11 @@ Other cards, all untested. The PCI ID decides, not the name on the box.
 |---|---|---|---|
 | RX 470, 480, 570, 590 | Polaris 10, 20, 30 | 67df | Should work |
 | RX 560 | Polaris 21 | 67ef, 67ff | Should work |
-| RX 540, 550 | Polaris 12 | 6980-699f | Might work ([#3](https://github.com/geerlingguy/windfall/pull/3)) |
+| RX 540, 550 | Polaris 12 | 6980-699f | Might work |
 | RX 6700, 6750 XT | Navi 22 | 73df | Should work |
-| RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes ([#49](https://github.com/geerlingguy/windfall/pull/49)) |
-| RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes ([#49](https://github.com/geerlingguy/windfall/pull/49)) |
-| RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes ([#49](https://github.com/geerlingguy/windfall/pull/49)) |
+| RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes |
+| RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
+| RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
 
 ## Install
 
@@ -75,7 +76,7 @@ On the Pi, with internet for the card's firmware:
 
 ```sh
 tar xf windfall-pi5.tar.gz
-sudo windfall-pi5/windfall install    # RX 580: add --gfx-init "--power-limit 110 --sclk-max 1100"
+sudo windfall-pi5/windfall install    # if an RX 580 drops out under load: add --gfx-init "--power-limit 110 --sclk-max 1100"
 sudo reboot
 ```
 
@@ -114,11 +115,11 @@ Boot that payload, then with macOS running:
 
 ```sh
 harness/astra-polaris install
-harness/astra-polaris start                                                # once per boot: post and start the card
-harness/astra-polaris boot MALUM_GPU_SCANOUT=16 MALUM_GPU_SCANOUT_ONLY=1   # or: at every boot, with the desktop on its HDMI
+harness/astra-polaris start                       # once per boot: post and start the card
+harness/astra-polaris boot MALUM_GPU_SCANOUT=16   # or: at every boot, with the desktop on its HDMI and the VGA
 ```
 
-`harness/astra-polaris boot-off` goes back to drawing with the CPU.
+Add `MALUM_GPU_SCANOUT_ONLY=1` to `boot` for HDMI only. `harness/astra-polaris boot-off` goes back to drawing with the CPU.
 
 ### Card recording
 
