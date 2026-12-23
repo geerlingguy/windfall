@@ -27,7 +27,14 @@ static int open_files(void) {
     return n;
 }
 /* the renderer: exits with 10 + its open files, + 50 if it could write to its recording */
+static int is(const char *name, const char *value) { return getenv(name) && !strcmp(getenv(name), value); }
 static int renderer(int argc, char **argv) {
+    if (getenv("RWA_RADEONSI")) { /* the card's renderer: 90 if its settings are right */
+        if (getenv("TEST_NO_CARD")) use_software(argv);
+        return is("TEST_CACHE", "card") && is("TEST_HEAP", "4") && !getenv("RWA_SOFTWARE") ? 90 : 91;
+    }
+    if (getenv("TEST_NO_CARD")) /* the CPU's, after the card's gave up: 95 */
+        return is("TEST_CACHE", "cpu") && is("RWA_SOFTWARE", "1") && !getenv("MALUM_APP_SOFTWARE") && !strcmp(argv[2], "77") ? 95 : 96;
     int files = open_files(), wrote = argc == 4 && write(atoi(argv[3]), argv[2], strlen(argv[2])) == (ssize_t)strlen(argv[2]);
     return strcmp(argv[2], "77") ? 1 : 10 + files + (wrote ? 50 : 0);
 }
@@ -69,6 +76,16 @@ int main(int argc, char **argv) {
     expect("an open recording doesn't reach another app's renderer", start(surface) == 10);
     close(other);
     expect("the daemon keeps no recording open", open_files() == before);
+    unsetenv("MALUM_APP_RECORD");
+    setenv("RWA_SOFTWARE", "1", 1);
+    setenv("TEST_CACHE", "cpu", 1);
+    setenv("MALUM_APP_CARD_ENV", "TEST_CACHE=card,TEST_HEAP=4", 1);
+    setenv("MALUM_APP_CARD", "/nowhere", 1);
+    expect("the card's build is missing: the CPU's renderer", start(surface) == 10);
+    setenv("MALUM_APP_CARD", "/proc/self/exe", 1);
+    expect("the card's renderer has its own settings", start(surface) == 90);
+    setenv("TEST_NO_CARD", "1", 1);
+    expect("no usable card: the CPU's renderer, with its settings back", start(surface) == 95);
     printf("%s\n", fails ? "FAILED" : "all pass");
     return fails != 0;
 }

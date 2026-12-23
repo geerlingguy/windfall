@@ -17,10 +17,10 @@
         * -- it is a fetch outside a resource of ours, and both back ends answer one with
 --- a/air_metal.h
 +++ b/air_metal.h
-@@ -1493,6 +1493,10 @@
- 	unsigned fill_mode;
- 	unsigned depth_clamp;
- 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+@@ -1494,6 +1494,10 @@
+ 
+ 	/* -setBlendColorRed:green:blue:alpha:, which Metal keeps on the encoder. */
+ 	float blend_color[4];
 +
 +	/* NULL, or the draw's vertex_count indices in ordinary memory: the same bytes as at index_buffer_offset. Their
 +	 * range is then read from here, since index_buffer may be slow to read back. */

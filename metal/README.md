@@ -51,11 +51,12 @@ fails at pipeline creation with an error.
   a shared buffer's `-contents`, the CPU can't see its memory, so what the GPU
   writes isn't read back. The first call copies it, and from then on the buffer
   is kept in step as above. `PECTIN_POLARIS_UNREAD=0` turns this off.
-  `PECTIN_POLARIS_STATS=1` lists what is still read back, by kernel and size.
+  `PECTIN_POLARIS_STATS=1` lists what still crosses PCIe, by kind and size.
 - **Managed buffers copy only what the app asks for.** With
   `MTLStorageModeManaged`, `didModifyRange:` says what goes to VRAM and
   `synchronizeResource:` what comes back, so nothing is hashed or read back
-  in between. `PECTIN_POLARIS_MANAGED=0` treats them as shared, for
+  in between. A new one that nobody has written gets its zeros from a GPU fill.
+  `PECTIN_POLARIS_MANAGED=0` treats them as shared, for
   comparisons, and `PECTIN_POLARIS_STATS=1` prints how much was read back for
   each kind when the app exits.
 - **All of VRAM, not just the aperture.** The CPU sees only the first

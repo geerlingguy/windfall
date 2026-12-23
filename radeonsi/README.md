@@ -27,7 +27,8 @@ Metal names textures, samplers and images by index and radeonsi by variable, as 
 
 `ac_pectin_drm.c` takes the place of libdrm and Linux's amdgpu: it implements Mesa's `ac_linux_drm.h` over the kernel module's user client (`include/windfall_abi.h`):
 
-- The GPU runs without page tables (VMID 0), so a buffer's GPU address is its VRAM's MC address. Each process takes one block of VRAM (1 GiB, `AC_PECTIN_HEAP_MB`) and places buffers in it. A freed buffer's memory waits for the GPU to pass the last submission, as Linux's does.
+- The GPU runs without page tables (VMID 0), so a buffer's GPU address is its VRAM's MC address. Each process takes one block of VRAM (1 GiB, `AC_PECTIN_HEAP_MB`) and places buffers in it. A freed buffer's memory waits for the GPU to pass the last submission, as Linux's does. With `AC_PECTIN_STEP_MB` (VRAM) and `AC_PECTIN_GTT_STEP_MB` (host memory), a process on a coherent host starts with that much and grows by it up to its limit, so that many can share the card.
+- Apps' renderers use the card with `MALUM_APP_CARD=PATH` in the app daemon's environment (`renderer/metal/rwa/malum_app_start.h`). They keep copies of the app's buffers on the card, since it can't reach the app's memory. Without a usable card an app gets the CPU's renderer. All processes share the card's one graphics ring, so a shader that hangs in one app stops the desktop too.
 - Command buffers go to the kernel's one GFX ring in order; fences and syncobjs are its sequence numbers. There are no SDMA, compute or video rings.
 - radeonsi's start-up queries replay amdgpu's own answers, which `test/si_probe.c` records on the Astra's Linux (`AC_DRM_RECORD`, via `astra-polaris record`). A few answers that describe Linux's memory or rings are replaced.
 - On the Altra the CPU's mapping of VRAM is plain, not write-combined: a write-combined one corrupts gathered writes that have a gap (0x01010101 in the gap, the word after it lost), such as a shader with two words patched after the copy. `test/vram_store.c` shows it on an RX 6700 XT. A plain mapping copies 456 MB/s instead of 6.7 GB/s, so the shim reports less than all of VRAM as CPU-visible, and radeonsi then writes large buffers and shaders to GTT and has the card copy them. `AC_PECTIN_MAP=0x400` gives the old mapping. Polaris cards ran with it until December 2026 and are not retested with the plain one. The Pi 5 keeps write-combining.
@@ -96,6 +97,7 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 | `streaming-load-memcpy` asm labels that Apple's assembler rejects | `mesa-26.patch` | Maybe |
 | Threads keep SIGBUS unblocked (device memory faults on unaligned access) | `mesa-26.patch`, `u_thread.c` | No: specific to our setup |
 | AIR front end (DarwinTV's, MIT) as `src/compiler/air`, for the desktop renderer | `build.sh` with `WINDFALL_AIR=1`, `radeonsi/air.patch`, `radeonsi/air-textures.patch`, `radeonsi/air-submit.patch`, `radeonsi/air-index.patch` | No: not part of Mesa |
+| 32 constant buffers per shader instead of 16: Metal has 31, and Maps uses number 20, which crashed radeonsi | `mesa-26.patch`, `si_state.h` | Maybe |
 | ACO's scratch addresses in the lower half of the address space, where our buffers are (GFX10) | `mesa-26.patch`, `aco_lower_to_hw_instr.cpp` | No: Linux's are in the upper half |
 
 Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list. It also lets shaders write RGBA8 and BGRA8 sRGB textures on llvmpipe, which Maps asks for.

@@ -685,32 +685,31 @@ static struct {
     uint64_t commits, submits, asyncSubmits, dispatches, uploaded, staged;
     double hashT, readT, hostT;
     uint64_t hashed, readBytes, hostUp, hostDown;
-    uint64_t sharedBack, sharedSame, managedBack, managedWritten, unreadWritten;
+    uint64_t sharedBack, sharedSame, managedBack, managedWritten, unreadWritten, zeroFilled;
 } gStats;
-/* Which shared buffers are read back: by the kernel that wrote them and their size. Holds gpuLock. */
-static struct ReadBackStat {
+/* What crosses PCIe: by kind (shared readbacks: by the kernel that wrote them) and buffer size. Holds gpuLock. */
+static struct CopyStat {
     char name[56];
     uint64_t length, bytes, count;
-} gReadBacks[256];
-static uint32_t gReadBackCount;
+} gCopyStats[256];
+static uint32_t gCopyStatCount;
 static const char *gFinishName; /* the operation being finished */
 static int gStatsOn;
-static void note_read_back(uint64_t length, uint64_t bytes) {
+static void note_copy(const char *name, uint64_t length, uint64_t bytes) {
     if (!gStatsOn) return;
-    const char *name = gFinishName ? gFinishName : "(-contents)";
     uint32_t i = 0;
-    while (i < gReadBackCount && (gReadBacks[i].length != length || strncmp(gReadBacks[i].name, name, sizeof gReadBacks[i].name - 1))) ++i;
-    if (i == gReadBackCount) {
-        if (i == sizeof gReadBacks / sizeof gReadBacks[0]) return;
-        snprintf(gReadBacks[i].name, sizeof gReadBacks[i].name, "%s", name);
-        gReadBacks[i].length = length;
-        ++gReadBackCount;
+    while (i < gCopyStatCount && (gCopyStats[i].length != length || strncmp(gCopyStats[i].name, name, sizeof gCopyStats[i].name - 1))) ++i;
+    if (i == gCopyStatCount) {
+        if (i == sizeof gCopyStats / sizeof gCopyStats[0]) return;
+        snprintf(gCopyStats[i].name, sizeof gCopyStats[i].name, "%s", name);
+        gCopyStats[i].length = length;
+        ++gCopyStatCount;
     }
-    gReadBacks[i].bytes += bytes;
-    ++gReadBacks[i].count;
+    gCopyStats[i].bytes += bytes;
+    ++gCopyStats[i].count;
 }
-static int read_back_order(const void *a, const void *b) {
-    const struct ReadBackStat *x = a, *y = b;
+static int copy_stat_order(const void *a, const void *b) {
+    const struct CopyStat *x = a, *y = b;
     return x->bytes < y->bytes ? 1 : x->bytes > y->bytes ? -1 : 0;
 }
 static void print_stats(void) {
@@ -732,11 +731,13 @@ static void print_stats(void) {
             gStats.managedWritten / 1048576.0);
     fprintf(stderr, "[PectinPolaris] shared buffers the app never asked for: %.1f MiB written, not read back\n",
             gStats.unreadWritten / 1048576.0);
-    qsort(gReadBacks, gReadBackCount, sizeof gReadBacks[0], read_back_order);
-    for (uint32_t i = 0; i < gReadBackCount && i < 24; ++i)
-        fprintf(stderr, "[PectinPolaris]  read back %9.1f MiB in %6llu, buffers of %llu bytes, written by %s\n",
-                gReadBacks[i].bytes / 1048576.0, (unsigned long long)gReadBacks[i].count,
-                (unsigned long long)gReadBacks[i].length, gReadBacks[i].name);
+    fprintf(stderr, "[PectinPolaris] new managed buffers nobody wrote: %.1f MiB of zeros not uploaded\n",
+            gStats.zeroFilled / 1048576.0);
+    qsort(gCopyStats, gCopyStatCount, sizeof gCopyStats[0], copy_stat_order);
+    for (uint32_t i = 0; i < gCopyStatCount && i < 24; ++i)
+        fprintf(stderr, "[PectinPolaris]  copied %9.1f MiB in %6llu, buffers of %llu bytes: %s\n",
+                gCopyStats[i].bytes / 1048576.0, (unsigned long long)gCopyStats[i].count,
+                (unsigned long long)gCopyStats[i].length, gCopyStats[i].name);
 }
 static double now_s(void) {
     struct timespec ts;
@@ -1623,6 +1624,7 @@ static int polaris_open(io_service_t service) {
      * (synchronizeResource:), so nothing is hashed, and nothing is read back unasked. */
     BOOL _managed;
     BOOL _managedNew;    /* not uploaded yet: all of it goes */
+    BOOL _asked;         /* its -contents were asked for; under gDirtyLock */
     struct { uint64_t start, end; } *_dirty; /* the CPU's changes since the last upload; under gDirtyLock */
     uint32_t _dirtyCount, _dirtyCap;
     uint64_t _gpuStart, _gpuEnd; /* what the GPU wrote since the last readback */
@@ -1741,8 +1743,14 @@ static void managed_upload(PectinPolarisBuffer *b, BOOL fresh) {
     __typeof__(b->_dirty) ranges = b->_dirty;
     b->_dirty = NULL;
     b->_dirtyCount = b->_dirtyCap = 0;
+    const BOOL zeros = fresh && b->_managedNew && !b->_asked && !b->_hostSet && !b->_clientHost && !count;
     os_unfair_lock_unlock(&gDirtyLock);
-    if (b->_managedNew) {
+    if (zeros) {
+        /* nobody can have written the host copy (MPSGraph's result buffers): no need to send its zeros over PCIe */
+        b->_managedNew = !batch_fill(vram_mc(b->_offset), vram_mc(b->_offset + b->_allocLength), b->_allocLength, 0);
+        gStats.zeroFilled += b->_allocLength;
+    } else if (b->_managedNew) {
+        note_copy("up, managed, new", b->_length, b->_hostBytes);
         if (fresh && gHost.cpu && (b->_high || b->_hostBytes >= gHost.minBytes) &&
             ring_upload(b->_offset, b->_host, b->_hostBytes)) {
             gStats.uploaded += b->_hostBytes;
@@ -1753,8 +1761,10 @@ static void managed_upload(PectinPolarisBuffer *b, BOOL fresh) {
         }
     } else if (count) {
         gpu_wait_idle(); /* a command buffer still running may read the old contents */
-        for (uint32_t i = 0; i < count; ++i)
+        for (uint32_t i = 0; i < count; ++i) {
+            note_copy("up, managed, changed", b->_length, ranges[i].end - ranges[i].start);
             if (!managed_upload_range(b, ranges[i].start, ranges[i].end)) managed_dirty(b, ranges[i].start, ranges[i].end);
+        }
     }
     free(ranges);
 }
@@ -1854,6 +1864,12 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
 }
 - (void *)contents {
     if (!_host) return NULL;
+    if (_managed) {
+        os_unfair_lock_lock(&gDirtyLock);
+        _asked = YES;
+        os_unfair_lock_unlock(&gDirtyLock);
+        return _host;
+    }
     PectinPolarisBuffer *root = unread_root(self);
     if (!__atomic_load_n(&root->_unread, __ATOMIC_ACQUIRE)) return _host;
     os_unfair_lock_lock(&gDirtyLock);
@@ -1938,6 +1954,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     } else if (!upload_bytes(_offset, _high, _host, _hostBytes)) {
         return;
     }
+    note_copy("up, shared", _length, _hostBytes);
     _syncedHash = h;
     _synced = YES;
 }
@@ -1999,10 +2016,11 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     }
     if (_managed) {
         gStats.managedBack += end - start;
+        note_copy("back, managed", _length, end - start);
         return;
     }
     gStats.sharedBack += end - start;
-    note_read_back(_length, end - start);
+    note_copy(gFinishName ? gFinishName : "back, shared, first -contents", _length, end - start);
     if (block) {
         block_read_back(block, blockAt + start, blockAt + end, YES);
         return;

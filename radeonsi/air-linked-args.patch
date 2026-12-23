@@ -1,0 +1,21 @@
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -5869,7 +5869,8 @@
+       const struct air_function *h = m2->functions[i];
+       init |= !h->is_declaration && h->section && !strcmp(h->section, "air.static_init");
+    }
+-   if (g->num_args != f->num_args) {
++   /* RenderBox's fill calls every custom_fn with undefined arguments after those it takes */
++   if (g->num_args > f->num_args) {
+       air_error(c, "intrinsic: %s takes %u arguments and the call of %.*s passes %u",
+                 g->base.name ? g->base.name : "the linked function", g->num_args, (int)len,
+                 name, f->num_args);
+@@ -5992,6 +5993,8 @@
+       const struct air_function *g = link_visible(c, f, &saved);
+       if (g) {
+          nir_function *fn = translate_callee(c, g, argv, is_param, off_param);
++         for (unsigned i = g->num_args; i < f->num_args; i++)
++            is_param[i] = off_param[i] = false;
+          unlink_visible(c, &saved);
+          return fn;
+       }

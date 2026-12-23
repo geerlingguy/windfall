@@ -517,6 +517,8 @@ typedef struct {
     id _viewParent;
     uint32_t _gpuRT, _gpuTX;
     uint64_t _gpuTok;
+    uint64_t _gpuCheck; /* gGpuCheckCb or gGpuCheckPass when _contents was last hashed */
+    uint32_t _gpuWrites; /* and _writes of the memory's owner */
 #if TARGET_ALTRA
     uint32_t _mips, _level; /* _level: a view of that level of _viewParent */
 #endif
@@ -2546,6 +2548,7 @@ RAVYN_RESOLVE_FALLBACK
 #if TARGET_ALTRA
 static int malum_gpu_copy(RavynV3DMTLTexture *src, NSUInteger sl, MTLOrigin so, MTLSize sz, RavynV3DMTLTexture *dst,
                           NSUInteger dl, MTLOrigin d);
+static void malum_gpu_mips(RavynV3DMTLTexture *t);
 #endif
 
 @implementation RavynV3DMTLBlitCommandEncoder
@@ -2561,6 +2564,11 @@ RAVYN_RESOLVE_FALLBACK
         memcpy((uint8_t *)dst->_contents + dstOff, (const uint8_t *)src->_contents + srcOff, n);
     }
 }
+#if TARGET_ALTRA
+- (void)generateMipmapsForTexture:(RavynV3DMTLTexture *)t {
+    if (gRavynIsWS && ravyn_is_cls(t, "RavynV3DMTLTexture") && t->_mips > 1) malum_gpu_mips(t);
+}
+#endif
 - (void)copyFromTexture:(RavynV3DMTLTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
               toTexture:(RavynV3DMTLTexture *)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
@@ -3718,6 +3726,10 @@ static int malum_gpu_ready(void) {
     return 1;
 }
 
+/* counts command buffers begun and ended; on buffers' textures also render passes */
+static uint64_t gGpuCheckCb = 1, gGpuCheckPass = 1;
+static void malum_gpu_check_again(uint64_t *which) { __atomic_add_fetch(which, 1, __ATOMIC_RELAXED); }
+
 static uint64_t malum_gpu_hash(const void *p, size_t n) {
     const uint64_t *w = (const uint64_t *)p;
     uint64_t h = 0x9e3779b97f4a7c15ull;
@@ -3728,6 +3740,7 @@ static uint64_t malum_gpu_hash(const void *p, size_t n) {
     }
     return h;
 }
+#include "malum_texel_hash.h"
 
 /* make sure the daemon has t, either as a target it rendered or as texture contents of the moment; 1 target, 2 texture, 0 no */
 #if TARGET_ALTRA
@@ -3810,13 +3823,22 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
     RavynV3DMTLTexture *root = t; /* a view reads its parent's memory */
     while (root->_isView && root->_viewParent) root = (RavynV3DMTLTexture *)root->_viewParent;
     uint64_t tok;
+    /* Hashed once per command buffer: the wallpaper's texture in every draw took 94% of WindowServer's time. An app may
+     * write to a buffer without a call, and to another part of it for the next pass: once per pass. */
+    const uint64_t check = __atomic_load_n(root->_parentBuf ? &gGpuCheckPass : &gGpuCheckCb, __ATOMIC_RELAXED);
+    const uint32_t writes = __atomic_load_n(&root->_writes, __ATOMIC_ACQUIRE);
     if (t->_iosurface)
         tok = (uint64_t)IOSurfaceGetSeed(t->_iosurface) | (1ull << 40);
-    else if (t->_bytesLen <= (1u << 20) || root->_parentBuf) /* a buffer changes without a call to the texture */
-        tok = malum_gpu_hash(t->_contents, t->_bytesLen & ~7ull);
-    else
-        tok = (uint64_t)root->_writes | (2ull << 40);
-    if (t->_gpuTX == gGpuEpoch && t->_gpuTok == tok) return 2;
+    else if (t->_bytesLen <= (1u << 20) || root->_parentBuf) { /* a buffer changes without a call to the texture */
+        if (t->_gpuTX == gGpuEpoch && t->_gpuCheck == check && t->_gpuWrites == writes) return 2;
+        tok = malum_texel_hash(t->_contents, t->_bytesLen);
+    } else
+        tok = (uint64_t)writes | (2ull << 40);
+    if (t->_gpuTX == gGpuEpoch && t->_gpuTok == tok) {
+        t->_gpuCheck = check;
+        t->_gpuWrites = writes;
+        return 2;
+    }
     struct mg_tex m;
     memset(&m, 0, sizeof m);
     m.id = malum_gpu_id(t);
@@ -3841,6 +3863,8 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
 #endif
     t->_gpuTX = gGpuEpoch;
     t->_gpuTok = tok;
+    t->_gpuCheck = check;
+    t->_gpuWrites = writes;
     ++gGpuStat[0];
     return 2;
 }
@@ -3849,6 +3873,7 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
 static uint32_t malum_gpu_pass(RavynV3DMTLTexture *tex, NSUInteger load, double r, double g, double b,
                                double a) {
     if (!tex) return 0;
+    malum_gpu_check_again(&gGpuCheckPass);
     malum_gpu_lock();
     if (!malum_gpu_ready()) {
         malum_gpu_unlock();
@@ -4015,6 +4040,11 @@ static int malum_gpu_draw(RavynV3DMTLRenderCommandEncoder *e, NSUInteger prim, N
             fb[i].p = (const uint8_t *)e->_fbufs[i]->_contents + e->_foffs[i];
 #if TARGET_ALTRA
             size_t cap = i == 7 && malum_has_suffix(label, "_Xghfc") ? MG_TABLE_MAX : 4096;
+            /* the 77% filter of scaled iPad apps (Home) reads 16 x 16 x 12 half weights; cut off, it draws black dots.
+             * The generic shader has every filter and draws until the filter's own pipeline is ready. */
+            if (i == 8 && malum_has_suffix(label, "_Xghfc")) cap = 6144;
+            for (const char *l = label; i == 8 && l && *l; l++)
+                if (malum_has_prefix(l, "F77")) cap = 6144;
             fb[i].n = (uint32_t)malum_gpu_size(skey, 1, i, rem < cap ? rem : cap);
 #else
             fb[i].n = (uint32_t)(rem < 4096 ? rem : 4096);
@@ -4252,6 +4282,24 @@ static int malum_gpu_copy(RavynV3DMTLTexture *src, NSUInteger sl, MTLOrigin so, 
     [sv release];
     [dv release];
     return ok;
+}
+
+/* the smaller levels from the largest: Core Animation takes the average color behind Contacts' boxes from the last one */
+static void malum_gpu_mips(RavynV3DMTLTexture *t) {
+    int ok = 0;
+    malum_gpu_lock();
+    if (malum_gpu_ready() && malum_gpu_own(t)) {
+        uint64_t id = malum_gpu_id(t);
+        ok = malum_gpu_msg(MG_MIPS, &id, sizeof id, NULL, 0) == 0;
+    }
+    malum_gpu_unlock();
+    static uint32_t count;
+    if (__sync_add_and_fetch(&count, 1) <= 20) {
+        char b[120];
+        snprintf(b, sizeof b, "gpu mipmaps of %lux%lu/%lu, %u levels: %s", (unsigned long)t->_width, (unsigned long)t->_height,
+                 (unsigned long)t->_pixelFormat, t->_mips, ok ? "sent" : "LOST");
+        ravyn_public_log(b);
+    }
 }
 #endif
 
@@ -4628,6 +4676,8 @@ static int gRavynCommitLog = 0;
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
 - (void)commit {
     [self retain];
+    malum_gpu_check_again(&gGpuCheckCb);
+    malum_gpu_check_again(&gGpuCheckPass);
     int logIdx = (gRavynCommitLog < 8) ? ++gRavynCommitLog : 0;
     if (logIdx) {
         char tmp[128];
@@ -4681,6 +4731,8 @@ static int gRavynCommitLog = 0;
 RAVYN_RESOLVE_FALLBACK
 - (void)dealloc { if (_label) [_label release]; [super dealloc]; }
 - (id)commandBuffer {
+    malum_gpu_check_again(&gGpuCheckCb);
+    malum_gpu_check_again(&gGpuCheckPass);
     RavynV3DMTLCommandBuffer *cb = [[RavynV3DMTLCommandBuffer alloc] init];
     cb->_device = _device; cb->_queue = self; cb->_status = 0;
     return [cb autorelease];

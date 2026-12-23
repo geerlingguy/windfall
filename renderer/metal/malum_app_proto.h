@@ -7,6 +7,7 @@
  */
 #ifndef MALUM_APP_PROTO_H
 #define MALUM_APP_PROTO_H
+#include <stddef.h>
 #include <stdint.h>
 
 #define MA_HELLO "org.malum.gpu.hello"
@@ -109,8 +110,39 @@ struct ma_draw {
     uint32_t scissor[4];
     uint64_t index_offset, indirect_offset;
     struct ma_stage v, f;
+    float blend[4]; /* at the end: a plug-in from before it sends a shorter message */
 };
-/* data follows a write; a read answers with tightly packed rows of `stride` bytes */
+#define MA_DRAW_LEAST offsetof(struct ma_draw, blend)
+/* A compressed format's blocks, from Metal's pixel format numbers; false for every other format. The sizes are those of the
+ * Khronos Data Format Specification. */
+struct ma_block { uint32_t w, h, bytes; };
+static inline int ma_compressed(uint32_t format, struct ma_block *b) {
+    static const uint8_t astc[15][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {0, 0}, {8, 5}, {8, 6},
+                                        {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    *b = (struct ma_block){4, 4, 16};
+    switch (format) {
+    case 130: case 131: case 140: case 141:                     /* BC1, BC4 */
+    case 162: case 163: case 166: case 167:                     /* PVRTC, 4 bits */
+    case 170: case 172: case 180: case 181: case 182: case 183: /* EAC R11, ETC2 RGB8 and RGB8A1 */
+        b->bytes = 8;
+        return 1;
+    case 160: case 161: case 164: case 165: /* PVRTC, 2 bits */
+        b->w = b->bytes = 8;
+        return 1;
+    case 132: case 133: case 134: case 135: case 142: case 143: case 150: case 151: case 152: case 153: /* BC2, 3, 5, 6H, 7 */
+    case 174: case 176: case 178: case 179: /* EAC RG11 and RGBA8 */
+        return 1;
+    }
+    for (uint32_t first = 186; first <= 222; first += 18) /* ASTC: sRGB, LDR, HDR */
+        if (format >= first && format < first + 15 && astc[format - first][0]) {
+            b->w = astc[format - first][0], b->h = astc[format - first][1];
+            return 1;
+        }
+    return 0;
+}
+
+/* data follows a write; a read answers with tightly packed rows of `stride` bytes. origin and size are in texels, a row of
+ * a compressed format is a row of blocks */
 struct ma_tex_io { struct ma_cmd h; uint32_t tex, level, slice, stride; uint32_t origin[3], size[3]; };
 struct ma_copy {
     struct ma_cmd h;
