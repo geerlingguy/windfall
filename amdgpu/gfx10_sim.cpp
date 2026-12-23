@@ -21,6 +21,8 @@
 #include "asic_reg/nbio/nbio_2_3_offset.h"
 #include "amdgpu/nvd.h"
 #include "amdgpu/psp_gfx_if.h"
+#include "pm/swsmu/inc/pmfw_if/smu11_driver_if_sienna_cichlid.h"
+#include "pm/swsmu/inc/pmfw_if/smu_v11_0_7_ppsmc.h"
 
 namespace {
 
@@ -42,10 +44,11 @@ const Block kBlocks[kIps] = {
 };
 #define REG(ip, name) (kBlocks[ip].base[mm##name##_BASE_IDX] + mm##name)
 
-enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, kFaults };
+enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN, REFUSE_POWER, kFaults };
 const char *const kFaultNames[] = {"a good card", "a card that is not posted", "a PSP that already runs",
                                    "no discovery table", "a refused image", "an RLC that never finishes",
-                                   "a shader with one wrong result"};
+                                   "a shader with one wrong result", "a fan control that stays off", "a refused power table"};
+bool goes_on(Fault f) { return f == NONE || f == NO_FAN || f == REFUSE_POWER; } // without power management, if need be
 
 struct Card {
     Fault fault = NONE;
@@ -55,7 +58,8 @@ struct Card {
     std::vector<uint32_t> boot, loaded; // bootloader commands and firmware types, in order
     uint64_t rptr = 0;
     unsigned problems = 0, dispatches = 0;
-    bool toc = false, tmr = false, smu = false, autoload = false;
+    bool toc = false, tmr = false, smu = false, autoload = false, table = false, btc = false;
+    uint64_t allowed = 0, features = 0, driver = 0;
 
     void bad(const char *what, uint64_t v) {
         ++problems;
@@ -256,10 +260,61 @@ struct Card {
         if (r == REG(MP0, MP0_SMN_C2PMSG_64)) reg[r] = 0x80000000;
         if (r == REG(MP0, MP0_SMN_C2PMSG_67)) psp_ring(v);
         if (r == REG(MP1, MP1_SMN_C2PMSG_66)) {
-            reg[REG(MP1, MP1_SMN_C2PMSG_82)] = v == 2 ? 0x00413f00 : 0x3b;
-            reg[REG(MP1, MP1_SMN_C2PMSG_90)] = smu ? 1 : 0xff;
+            const uint32_t result = smu_message(v, reg[REG(MP1, MP1_SMN_C2PMSG_82)], reg[REG(MP1, MP1_SMN_C2PMSG_82)]);
+            reg[REG(MP1, MP1_SMN_C2PMSG_90)] = result;
         }
         if (r == REG(GC, CP_RB0_WPTR) && v) command_processor(v);
+    }
+
+    uint32_t smu_message(uint32_t msg, uint32_t arg, uint32_t &answer) { // sienna_cichlid_ppt.c's side of it
+        if (!smu) return PPSMC_Result_Failed;
+        const auto half = [arg](uint64_t &v, bool high) { v = high ? (v & 0xffffffff) | uint64_t(arg) << 32 : v >> 32 << 32 | arg; };
+        switch (msg) {
+        case PPSMC_MSG_GetSmuVersion: answer = 0x00413f00; break;
+        case PPSMC_MSG_GetDriverIfVersion: answer = 0x3b; break;
+        case PPSMC_MSG_SetDriverDramAddrHigh: half(driver, true); break;
+        case PPSMC_MSG_SetDriverDramAddrLow: half(driver, false); break;
+        case PPSMC_MSG_SetToolsDramAddrHigh: case PPSMC_MSG_SetToolsDramAddrLow: break;
+        case PPSMC_MSG_TransferTableDram2Smu: {
+            const auto *t = reinterpret_cast<const PPTable_t *>(at(driver));
+            if (arg != TABLE_PPTABLE || features) bad("a table the SMU does not expect", arg);
+            if (t->FreqTableGfx[1] != 2854 || t->GpioScl != 0x5c) bad("the power table's SKU or board part is wrong", t->GpioScl);
+            if (fault == REFUSE_POWER) return PPSMC_Result_Failed;
+            table = true;
+            break;
+        }
+        case PPSMC_MSG_RunDcBtc:
+            if (!table) bad("calibration without a power table", 0);
+            btc = true;
+            break;
+        case PPSMC_MSG_SetAllowedFeaturesMaskHigh: half(allowed, true); break;
+        case PPSMC_MSG_SetAllowedFeaturesMaskLow: half(allowed, false); break;
+        case PPSMC_MSG_EnableAllSmuFeatures:
+            if (!table || !btc) bad("features before the power table", allowed);
+            if (allowed & (1ull << FEATURE_GFXOFF_BIT | 1ull << FEATURE_DPM_UCLK_BIT)) bad("a feature nothing here supports", allowed);
+            features = fault == NO_FAN ? allowed & ~(1ull << FEATURE_FAN_CONTROL_BIT) : allowed;
+            break;
+        case PPSMC_MSG_DisableAllSmuFeatures: features = 0; break;
+        case PPSMC_MSG_GetRunningSmuFeaturesLow: answer = uint32_t(features); break;
+        case PPSMC_MSG_GetRunningSmuFeaturesHigh: answer = uint32_t(features >> 32); break;
+        case PPSMC_MSG_GetMinDpmFreq: answer = 500; break;
+        case PPSMC_MSG_GetMaxDpmFreq: answer = 2854; break;
+        case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
+            if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
+            break;
+        case PPSMC_MSG_SetPptLimit:
+            if (arg != 150) bad("odd power limit", arg);
+            break;
+        case PPSMC_MSG_TransferTableSmu2Dram: {
+            if (arg != TABLE_SMU_METRICS) bad("a table the SMU does not have", arg);
+            auto *m = reinterpret_cast<SmuMetrics_V2_t *>(at(driver));
+            memset(m, 0, sizeof *m);
+            m->CurrClock[PPCLK_GFXCLK] = 2500, m->AverageSocketPower = 150;
+            break;
+        }
+        default: bad("unknown SMU message", msg); return PPSMC_Result_UnknownCmd;
+        }
+        return PPSMC_Result_OK;
     }
 
     void put_discovery() {
@@ -365,6 +420,14 @@ int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
     make_firmware(argv[1]);
     if (pectin::amdgpu::gfx10_firmware_check(argv[1])) return 1;
+    // The VBIOS's power tables with one value each to look for: sizes as on a RX 6700 XT, the rest made up
+    std::vector<uint8_t> sku(802 + sizeof(PPTable_t)), board(296);
+    sku[0] = uint8_t(sku.size()), sku[1] = uint8_t(sku.size() >> 8), sku[5] = uint8_t(802), sku[6] = 802 >> 8;
+    const uint16_t clocks[2] = {500, 2854}, watts = 186;
+    memcpy(&sku[802 + offsetof(PPTable_t, FreqTableGfx)], clocks, sizeof clocks);
+    memcpy(&sku[802 + offsetof(PPTable_t, SocketPowerLimitAc)], &watts, sizeof watts);
+    board[0] = 296 & 0xff, board[1] = 296 >> 8;
+    board[4 + offsetof(PPTable_t, GpioScl) - offsetof(PPTable_t, I2cControllers)] = 0x5c;
     unsigned failed = 0;
     for (int f = 0; f < kFaults; ++f) {
         printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);
@@ -372,10 +435,15 @@ int main(int argc, char **argv) {
         pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar, 0x73df,
                                 0xc1};
         bus.hostBus = kHost, bus.hostBytes = kHostBytes;
-        const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], {0x400, 0});
+        pectin::amdgpu::Gfx10Vbios vbios{};
+        vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
+        const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
+        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+        if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
+        if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_card(bus, argv[1])) c.bad("the card's description is wrong", 0);
-        const bool ok = !c.problems && (f == NONE ? r == 0 && c.dispatches == 2 : r != 0);
+        const bool ok = !c.problems && (goes_on(Fault(f)) ? r == 0 && c.dispatches == 2 : r != 0);
         printf("SIM %s: %s\n", ok ? "PASS" : "FAIL", kFaultNames[f]);
         failed += !ok;
     }

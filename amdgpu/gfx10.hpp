@@ -15,6 +15,14 @@ struct Gfx10Vbios {
     uint32_t reservedKb = 0; // fw_reserved_size_in_kb (v3.4), 0 = unknown
     uint32_t refClock = 0;   // in 10 kHz: smu_info's core_refclk_10khz, then the clocks the card boots with
     uint32_t engineClock = 0, memoryClock = 0;
+    const uint8_t *powerPlay = nullptr, *board = nullptr; // tables powerplayinfo and smc_dpm_info, for power management
+};
+// Power management at the start: on unless off is set.
+struct Gfx10Power {
+    bool off = false;
+    uint32_t limitW = 0;    // 0: the card's own limit
+    uint32_t maxMHz = 0;    // engine clock; 0: the card's own
+    uint64_t features = 0;  // SMU feature bits instead of ours
 };
 
 // CONFIG_MEMSIZE in MiB: 0 before the card is posted.
@@ -25,15 +33,19 @@ bool gfx10_wait_boot(const Bus &bus);
 int gfx10_status(const Bus &bus);
 int gfx10_modeset(const Bus &bus);         // UEFI's mode again, with a test pattern 16 MiB into VRAM
 int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
+// Starts power management on a card gfx10_init started without it.
+int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power);
+// Prints clocks, load, temperatures, power and fan. sclkMHz above 0 holds the engine clock there, 0 frees it.
+int gfx10_clocks(const Bus &bus, int sclkMHz);
 // Writes what radeonsi has to know about the card to a text file. Selects shader arrays: only while nothing draws.
 bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
 // Parses and lists the firmware images in fwDir. No hardware.
 int gfx10_firmware_check(const char *fwDir);
 // Loads the firmware through the PSP, starts the GFX ring in VRAM and runs the ring, fence and shader
 // tests. Needs a posted card whose PSP has not been started since its last reset. Returns 0 when all pass.
-int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios);
+int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power = {});
 // The same start and tests; then fills in what the kernel needs to take over the ring.
-int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, Handoff &out);
+int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power, Handoff &out);
 // The same start and tests; then runs a kernel compiled by pectin-aco --gfx 10, as gfx_run_kernel does.
 int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 
