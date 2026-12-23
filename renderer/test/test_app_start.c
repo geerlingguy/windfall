@@ -41,6 +41,7 @@ static int start(const int *surface) {
 int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--serve")) return renderer(argc, argv);
     setvbuf(stdout, NULL, _IOLBF, 0);
+    for (int fd = 3; fd < 1024; fd++) close(fd); /* CI leaves files open for every step */
     char dir[] = "/tmp/app-start-XXXXXX", set[200], file[200], text[8] = "", name[64];
     int *surface = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (surface == MAP_FAILED || !mkdtemp(dir) || madvise(surface, 4096, MADV_DONTFORK)) return perror("setup"), 1;
