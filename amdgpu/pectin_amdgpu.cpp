@@ -2273,10 +2273,10 @@ int display_watch(const pectin::amdgpu::Bus &bus, const char *fwDir, const pecti
     uint64_t out[2] = {};
     if (call(WF_DISPLAY_WANTED, 0, nullptr, out) != KERN_SUCCESS) die("this kernel has no display modes (DISPLAY)");
     host.modes = [&](const wf_display &d) { return call(WF_DISPLAY_MODES, 0, &d, out) == KERN_SUCCESS; };
-    host.wanted = [&](uint32_t &index) {
+    host.wanted = [&] {
         if (call(WF_DISPLAY_WANTED, 0, nullptr, out) != KERN_SUCCESS) die("the accelerator is gone");
-        index = uint32_t(out[1]);
-        return uint32_t(out[0]);
+        return pectin::amdgpu::DisplayPick{uint32_t(out[0]), uint32_t(out[1] & 0xffff), uint32_t(out[1] >> 16 & 0xffff),
+                                           uint32_t(out[1] >> 32)};
     };
     host.hold = [&] { (void)call(WF_DISPLAY_HOLD, 0, nullptr, out); };
     host.shown = [&](uint32_t millihertz) { (void)call(WF_DISPLAY_SHOWN, millihertz, nullptr, out); };
@@ -2766,7 +2766,7 @@ int main(int argc, char **argv) {
         cmd != "desktop" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "gfx-init" &&
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
         cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready" &&
-        cmd != "display-status" && cmd != "display-edid" && cmd != "display-link-on" && cmd != "display-link-off" &&
+        cmd != "display-status" && cmd != "display-edid" && cmd != "display-watch" && cmd != "display-link-on" && cmd != "display-link-off" &&
         cmd != "power")
         usage();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;

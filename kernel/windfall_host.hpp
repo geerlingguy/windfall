@@ -51,8 +51,9 @@
  *   With WF_CAP_DISPLAY (needs CURSOR_FLIP):
  *     void display_modes(const wf_display &)
  *                                         offer a new monitor's modes
- *     uint32_t display_wanted(uint32_t &index)
- *                                         changes with each mode picked
+ *     uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h)
+ *                                         changes with each mode picked;
+ *                                         the size of the host's frames
  *     void display_shown()                a mode change is over: the cursor
  *                                         has to be set again
  *

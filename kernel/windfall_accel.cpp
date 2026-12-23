@@ -496,9 +496,9 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
             a->dcnHeld = false; // of a pectin-amdgpu that ended in a mode change
             host::display_modes(*d);
         } else if (in[0] == WF_DISPLAY_WANTED) {
-            uint32_t index = 0;
-            out[0] = host::display_wanted(index);
-            out[1] = index;
+            uint32_t index = 0, w = 0, h = 0;
+            out[0] = host::display_wanted(index, w, h);
+            out[1] = (index & 0xffffu) | uint64_t(w & 0xffffu) << 16 | uint64_t(h) << 32;
         } else if (in[0] == WF_DISPLAY_HOLD) {
             a->dcnHeld = true;
         } else if (in[0] == WF_DISPLAY_SHOWN && args->scalarInputCount > 1 && in[1] <= 1000000u) {

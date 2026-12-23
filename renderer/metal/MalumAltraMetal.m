@@ -4337,12 +4337,14 @@ static int malum_is_framebuffer(void *io) {
 }
 static uint32_t malum_scanout_slot(RavynV3DMTLTexture *tex) {
     static uint32_t ids[2], last;
-    if (!tex->_iosurface || tex->_width < 1024 || tex->_height < 700 ||
+    if (!tex->_iosurface || tex->_width < 640 || tex->_height < 480 ||
         (uint64_t)tex->_width * tex->_height * 4u > (32u << 20)) /* the renderer's buffers are at most this large */
         return 0;
     /* A virtual display's framebuffers are half-float, and no other screen-sized target is. A real display's (Pectin
      * reports one to WindowServer) are BGRA8, as backdrops are: those go by name. */
     if (tex->_pixelFormat != 115u && (tex->_pixelFormat != 80u || !malum_is_framebuffer(tex->_iosurface))) return 0;
+    /* a display mode this small is rare, and half-float layers of the size are not */
+    if (tex->_pixelFormat == 115u && (tex->_width < 1024 || tex->_height < 700) && !malum_is_framebuffer(tex->_iosurface)) return 0;
     const uint32_t sid = IOSurfaceGetID(tex->_iosurface);
     uint32_t s;
     if (ids[0] == sid) {

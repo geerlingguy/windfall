@@ -51,7 +51,9 @@
  *               in[0] WF_DISPLAY_MODES with a wf_display as the structure
  *               input: a monitor was connected; the host offers its modes.
  *               WF_DISPLAY_WANTED -> out[0] a number that changes with each
- *               mode the host picks (0: none yet), [1] its index.
+ *               mode the host picks (0: none yet), [1] its index | the
+ *               width << 16 | height << 32 of the frames it draws for it,
+ *               smaller than the mode's when the card is to enlarge them.
  *               WF_DISPLAY_HOLD: a mode change begins, so the kernel leaves
  *               the display engine alone. WF_DISPLAY_SHOWN with in[1] the
  *               rate in mHz: it is over

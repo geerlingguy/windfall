@@ -43,15 +43,19 @@ struct ModeRequest {
     uint32_t width = 0, height = 0, hz = 0;
 };
 int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want = {});
+// The mode the host wants: serial changes with each pick, index is among those offered. Its frames may be smaller.
+struct DisplayPick {
+    uint32_t serial = 0, index = 0, width = 0, height = 0;
+};
 // What gfx10_display_watch tells the host's display and asks of it.
 struct DisplayHost {
     std::function<bool(const wf_display &)> modes;      // a monitor was connected
-    std::function<uint32_t(uint32_t &index)> wanted;    // changes with each mode the host picks
+    std::function<DisplayPick()> wanted;
     std::function<void()> hold;                         // a mode change begins
     std::function<void(uint32_t millihertz)> shown;     // and is over
 };
 // Offers the connected monitor's modes to the host, each time one is connected, and sets those it picks. The picture is
-// the host's: this only sets the size. Ends after `rounds` looks a tenth of a second apart, 0: never.
+// the host's: this sets the size, and has the card enlarge smaller frames. Ends after `rounds` looks a tenth of a second apart, 0: never.
 int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);
 int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios); // is a monitor connected, its EDID and modes

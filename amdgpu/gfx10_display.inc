@@ -405,6 +405,36 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall
     return true;
 }
 
+// The pipe reads frames of w x h and enlarges them to fit the mode, with black bars if the shapes differ: between two
+// pixels each way (dcn10_dpp_dscl.c, and dc_resource.c's calculate_init_and_vp).
+bool set_frame(const Gpu &g, const windfall::Mode &m, uint32_t w, uint32_t h) {
+    const uint32_t mw = m.hdisplay, mh = m.vdisplay;
+    if (w < 320 || h < 200 || w > mw || h > mh) return printf("Frames of %ux%u can't be shown at %ux%u\n", w, h, mw, mh), false;
+    const bool wide = w * mh >= h * mw;
+    const uint32_t ow = wide ? mw : w * mh / h & ~1u, oh = wide ? h * mw / w & ~1u : mh;
+    const auto ratio = [](uint32_t from, uint32_t to) { return uint32_t((uint64_t(from) << 19) / to); };
+    const uint32_t rh = ratio(w, ow), rv = ratio(h, oh), ih = (rh + (3u << 19)) / 2, iv = (rv + (3u << 19)) / 2; // two taps
+    const uint32_t lock = REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK);
+    g.wr(lock, 1); // all of it in one vertical blank
+    const bool held = wait_reg(g, lock, 1u << 8, 1u << 8, 40);
+    const Pipe0Value values[] = {
+        {REG(DMU, DSCL0_SCL_HORZ_FILTER_SCALE_RATIO), rh << 5}, {REG(DMU, DSCL0_SCL_HORZ_FILTER_SCALE_RATIO_C), rh << 5},
+        {REG(DMU, DSCL0_SCL_VERT_FILTER_SCALE_RATIO), rv << 5}, {REG(DMU, DSCL0_SCL_VERT_FILTER_SCALE_RATIO_C), rv << 5},
+        {REG(DMU, DSCL0_SCL_HORZ_FILTER_INIT), ih << 5}, {REG(DMU, DSCL0_SCL_HORZ_FILTER_INIT_C), ih << 5},
+        {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT), iv << 5}, {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT_C), iv << 5},
+        {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT_BOT), (iv + rv) << 5}, {REG(DMU, DSCL0_SCL_VERT_FILTER_INIT_BOT_C), (iv + rv) << 5},
+        {REG(DMU, DSCL0_SCL_TAP_CONTROL), 0x1111}, // two taps
+        {REG(DMU, DSCL0_DSCL_2TAP_CONTROL), w == ow && h == oh ? 0x01110111u : 0x00010001u}, // UEFI's; no sharpening
+        {REG(DMU, DSCL0_RECOUT_START), (mh - oh) / 2 << 16 | (mw - ow) / 2}, {REG(DMU, DSCL0_RECOUT_SIZE), oh << 16 | ow},
+        {REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), h << 16 | w}, {REG(DMU, HUBP0_DCSURF_SEC_VIEWPORT_DIMENSION), h << 16 | w},
+        {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), (w + 63) & ~63u},
+    };
+    for (const Pipe0Value &v : values) g.wr(v.reg, v.value);
+    g.wr(lock, 0);
+    printf("Frames of %ux%u, shown at %ux%u%s\n", w, h, ow, oh, held ? "" : " (without the lock)");
+    return true;
+}
+
 // The modes this code can show, of those the monitor lists.
 std::vector<windfall::Mode> usable_modes(const windfall::Monitor &m) {
     std::vector<windfall::Mode> out;

@@ -1509,13 +1509,14 @@ int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
     windfall::Monitor monitor;
     // The mode on the card now, as far as its registers tell: a rate near 60 Hz is a guess that UEFI's and our own fit
     windfall::Mode now{};
+    uint32_t frameW = 0, frameH = 0;
     const auto same = [](const windfall::Mode &a, const windfall::Mode &b) {
         return a.clock == b.clock && a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && a.htotal == b.htotal && a.vtotal == b.vtotal;
     };
     const auto set = [&](const windfall::Mode &m) {
         host.hold();
         const bool ok = set_mode(g, fwDir, vbios, m, &monitor);
-        if (ok) show_scanout(g, 0), now = m;
+        if (ok) show_scanout(g, 0), now = m, frameW = m.hdisplay, frameH = m.vdisplay;
         host.shown(now.millihertz());
         if (ok) {
             sleep_us(100000);
@@ -1554,6 +1555,7 @@ int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
                     if (size == (uint32_t(a.vdisplay) << 16 | a.hdisplay) && g.rd(REG(DMU, OTG0_OTG_H_TOTAL)) == a.htotal - 1u &&
                         g.rd(REG(DMU, OTG0_OTG_V_TOTAL)) == a.vtotal - 1u && a.millihertz() / 1000 >= 59 && a.millihertz() / 1000 <= 60)
                         now = a;
+                if (now.clock) frameW = now.hdisplay, frameH = now.vdisplay;
             }
             wf_display d{};
             d.count = uint32_t(modes.size());
@@ -1565,15 +1567,19 @@ int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
             }
             if (!host.modes(d)) return printf("The host takes no display modes\n"), 1;
         }
-        uint32_t index = 0;
-        const uint32_t wanted = host.wanted(index);
-        if (wanted == served) continue;
-        served = wanted;
-        if (index >= modes.size() || same(modes[index], now)) continue;
-        const windfall::Mode before = now;
-        if (!set(modes[index])) {
-            printf("The mode was NOT set%s\n", before.clock ? ": back to the last one" : ""), fflush(stdout);
-            if (before.clock) set(before);
+        const DisplayPick pick = host.wanted();
+        if (pick.serial != served) {
+            served = pick.serial;
+            const windfall::Mode before = now;
+            if (pick.index < modes.size() && !same(modes[pick.index], now) && !set(modes[pick.index])) {
+                printf("The mode was NOT set%s\n", before.clock ? ": back to the last one" : ""), fflush(stdout);
+                if (before.clock) set(before);
+            }
+        }
+        if (served && now.clock && pick.width && pick.height && (pick.width != frameW || pick.height != frameH)) {
+            set_frame(g, now, pick.width, pick.height);
+            frameW = pick.width, frameH = pick.height; // a size that can't be shown is not tried again
+            fflush(stdout);
         }
     }
     return 0;

@@ -22,7 +22,7 @@ bool mirror(uint64_t phys, uint32_t width, uint32_t height, uint32_t pitch, void
             void *ctx) noexcept;
 // iomfb_pi5.cpp: a new monitor's modes for macOS; what it picked; the card shows it.
 void modes(const wf_display &d) noexcept;
-uint32_t wanted(uint32_t &index) noexcept;
+uint32_t wanted(uint32_t &index, uint32_t &w, uint32_t &h) noexcept;
 void shown() noexcept;
 } // namespace altra::display
 
@@ -44,7 +44,7 @@ inline bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch, void (
     return altra::display::mirror(phys, w, h, pitch, flush, ctx);
 }
 inline void display_modes(const wf_display &d) { altra::display::modes(d); }
-inline uint32_t display_wanted(uint32_t &index) { return altra::display::wanted(index); }
+inline uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h) { return altra::display::wanted(index, w, h); }
 inline void display_shown() { altra::display::shown(); }
 } // namespace host
 } // namespace windfall
