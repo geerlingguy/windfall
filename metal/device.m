@@ -553,8 +553,8 @@ static int gpu_wait(uint32_t fence) {
     gWaitAll += now_s() - t0;
     return ok;
 }
-/* 1: the submission is done. 0: not known here (no host fence, or 5 s passed), ask the kernel. */
-static int host_fence_wait(uint32_t fence) {
+/* 1: the submission is done. 0: not known here (no host fence, or `seconds` passed), ask the kernel. */
+static int host_fence_wait(uint32_t fence, double seconds) {
     for (int i = 0; i < 2 && gHostFenceOn; ++i) {
         const uint32_t seq = __atomic_load_n(&gHostFence[i].seq, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&gHostFence[i].fence, __ATOMIC_SEQ_CST) != fence ||
@@ -564,14 +564,15 @@ static int host_fence_wait(uint32_t fence) {
         const double t0 = now_s();
         for (uint64_t spins = 1;; ++spins) {
             if ((int32_t)(__atomic_load_n(word, __ATOMIC_ACQUIRE) - seq) >= 0) return 1;
+            if (seconds <= 0) return 0;
             __asm__ volatile("yield");
-            if (!(spins & 4095) && now_s() - t0 > 5.0) return 0;
+            if (!(spins & 4095) && now_s() - t0 > seconds) return 0;
         }
     }
     return 0;
 }
 static int gpu_wait_inner(uint32_t fence) {
-    if (host_fence_wait(fence)) {
+    if (host_fence_wait(fence, 5.0)) {
         if ((int32_t)(fence - gCompleted) > 0) gCompleted = fence;
         return 1;
     }
@@ -3553,7 +3554,8 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     _pending = NO;
 }
 - (MTLCommandBufferStatus)status {
-    if (_pending && gpu_fence_done(_fence)) [self settle];
+    /* an app may poll this and never wait */
+    if (_pending && (gpu_fence_done(_fence) || host_fence_wait(_fence, 0))) [self settle];
     return _status;
 }
 - (NSError *)error {
@@ -3562,9 +3564,12 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 }
 - (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
 - (CFTimeInterval)GPUStartTime { return _gpuStart; }
-- (CFTimeInterval)GPUEndTime { return _gpuEnd; }
+- (CFTimeInterval)GPUEndTime {
+    [self settle]; /* a deferred command buffer has none before that */
+    return _gpuEnd;
+}
 - (CFTimeInterval)kernelStartTime { return _gpuStart; }
-- (CFTimeInterval)kernelEndTime { return _gpuEnd; }
+- (CFTimeInterval)kernelEndTime { return [self GPUEndTime]; }
 - (id)logs { return nil; }
 - (id)blitCommandEncoder {
     if (_status > MTLCommandBufferStatusEnqueued || _encoding) return nil; /* enqueue, then encode, is allowed */
