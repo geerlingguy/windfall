@@ -112,6 +112,12 @@ It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bu
 - Shaders don't work in VMID 0: they fetched `0xffffffff` instead of their code, without a fault. They run in VMID 1, from an indirect buffer.
 - The CPU's VRAM mapping must be plain device memory on the Altra: a write-combined one corrupts writes with gaps (`radeonsi/test/vram_store.c`).
 
+### Navi 32 (RX 7700 XT, RX 7800 XT, Radeon PRO W7700)
+
+Not yet run on a card, only against the simulated one in `ci/gfx11_sim.sh`. The tool accepts the W7700 alone (PCI ID 7470) and knows `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test` and `fw-check --chip navi32`. There is no display output or macOS desktop.
+
+`--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc` (each `.bin`).
+
 ## Metal kernels
 
 `pectin-aco` compiles a Metal kernel for the card: Pectin's own AIR translator ([air2nir.c](../../../compiler/air2nir.c)) turns the kernel's AIR into NIR, and Mesa's ACO compiler, the back end of the RADV Vulkan driver, turns that into GCN 3 machine code. It runs on the Mac, at build time:

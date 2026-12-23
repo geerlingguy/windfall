@@ -147,6 +147,7 @@ metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh w
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
+ci/gfx11_sim.sh            # the same for Navi 32
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 

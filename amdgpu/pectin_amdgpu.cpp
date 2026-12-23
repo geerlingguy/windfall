@@ -22,6 +22,7 @@
 #include "atom_bios.hpp"
 #include "desktop_mac.hpp"
 #include "gfx10.hpp"
+#include "gfx11.hpp"
 #include "modes.hpp"
 #include "gfx8.hpp"
 #include "pm/pectin_pm.h"
@@ -2495,6 +2496,7 @@ void usage() {
             "           with --own-mode; or one that display-edid lists)\n"
             "       sudo pectin-amdgpu [--fw DIR] display-link-off | display-link-on (Navi 22, HDMI at 1920x1080)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
+            "                                         (Navi 32: --no-pm, --power-limit, --sclk-max, --pp-feature)\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
@@ -2511,7 +2513,7 @@ void usage() {
             "       sudo pectin-amdgpu clocks [--sclk MHZ|0] [--profile burst|default|3d|compute|list]   (Navi 22: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
             "       sudo pectin-amdgpu clocks --mclk-level N|max   (DPM running: memory clock level N only)\n"
             "       pectin-amdgpu --rom FILE info\n"
-            "       pectin-amdgpu fw-check --fw DIR   (no card; list Navi 22's firmware images)\n"
+            "       pectin-amdgpu fw-check --fw DIR [--chip navi32]   (no card; list Navi 22's or Navi 32's firmware images)\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
@@ -2593,6 +2595,29 @@ uint32_t vram_width(const Device &dev) {
     return numchan * chansize;
 }
 
+pectin::amdgpu::Bus navi_bus(const Device &dev) {
+    return {const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+}
+// ASIC_Init for the Navi cards: CONFIG_MEMSIZE and the PSP's boot status are in the same place on all of them.
+int post_navi(const Device &dev, atom::Context *ctx, uint32_t scratch7) {
+    const pectin::amdgpu::Bus bus = navi_bus(dev);
+    // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
+    // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
+    const uint32_t posted = dev.rd(scratch7);
+    printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
+    if (posted == 0xffffffffu) die("the card does not answer");
+    if (posted & 0x200) {
+        printf("The card is already posted\n");
+        return 0;
+    }
+    if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
+    const int r = atom::asic_init(ctx);
+    printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
+           r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
+           dev.rd(scratch7));
+    return r;
+}
+
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile,
@@ -2666,21 +2691,36 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     }
     if (cmd != "post")
         die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
-    // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
-    // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
-    const uint32_t posted = dev.rd(scratch7);
-    printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
-    if (posted == 0xffffffffu) die("the card does not answer");
-    if (posted & 0x200) {
-        printf("The card is already posted\n");
-        return 0;
+    return post_navi(dev, ctx, scratch7);
+}
+
+// Navi 32: posting, the state of its blocks, and the graphics engine's first tests (gfx11.cpp).
+int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const pectin::amdgpu::Gfx10Power &power) {
+    const pectin::amdgpu::Bus bus = navi_bus(dev);
+    const Rom rom{dev.rom};
+    pectin::amdgpu::Gfx10Vbios vbios{};
+    uint16_t at = 0, size = 0;
+    uint8_t frev = 0, crev = 0;
+    if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3 || crev < 4)
+        die("the VBIOS has no firmware information table of version 3.4 or later");
+    vbios.capability = rom.u32(at + 16u); // the same places in atom_firmware_info_v3_4 and v3_5
+    vbios.reservedKb = rom.u32(at + 84u);
+    const uint32_t scratch7 = rom.u32(at + 24u) + 7;
+    uint16_t table = 0;
+    if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, nullptr, nullptr) && size > 8 && size_t(table) + size <= dev.rom.size())
+        vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_table_13_0_0; gfx11.cpp checks its size
+    if (cmd == "info") {
+        uint8_t f = 0, c = 0;
+        atom::command_revision(ctx, 0, &f, &c);
+        printf("Navi 32 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved, board table %u bytes; ASIC_Init %u.%u\n",
+               frev, crev, vbios.capability, vbios.reservedKb, vbios.board ? size : 0u, f, c);
+        return dev.offline ? 0 : pectin::amdgpu::gfx11_status(bus);
     }
-    if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
-    const int r = atom::asic_init(ctx);
-    printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
-           r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
-           dev.rd(scratch7));
-    return r;
+    if (cmd == "gfx-status") return pectin::amdgpu::gfx11_status(bus);
+    if (cmd == "gfx-test") return pectin::amdgpu::gfx11_ring_test(bus, fwDir, vbios, power);
+    if (cmd == "clocks") return pectin::amdgpu::gfx11_clocks(bus);
+    if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, clocks, gfx-status and gfx-test)", cmd.c_str());
+    return post_navi(dev, ctx, scratch7);
 }
 
 } // namespace
@@ -2772,7 +2812,8 @@ int main(int argc, char **argv) {
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
-    if (cmd == "fw-check") return pectin::amdgpu::gfx10_firmware_check(fwDir);
+    if (cmd == "fw-check")
+        return chip && !strcmp(chip, "navi32") ? pectin::amdgpu::gfx11_firmware_check(fwDir) : pectin::amdgpu::gfx10_firmware_check(fwDir);
     if (cmd == "client-run") return client_run_kernel(video.path, check);
 
     Device dev;
@@ -2783,7 +2824,8 @@ int main(int argc, char **argv) {
         open_hardware(dev);
     }
     const bool navi22 = pectin::amdgpu::is_navi22(dev.deviceId);
-    dev.soc15 = navi22;
+    const bool navi32 = pectin::amdgpu::is_navi32(dev.deviceId);
+    dev.soc15 = navi22 || navi32;
     if (cmd == "regs") {
         // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
         // shader engine for per-SE registers, then goes back to broadcast.
@@ -2815,6 +2857,12 @@ int main(int argc, char **argv) {
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
                                  sclkSet ? int(sclkMHz) : -1, profile, ownMode, modeName);
+        atom::destroy(ctx);
+        return r;
+    }
+
+    if (navi32) {
+        const int r = run_navi32(dev, ctx, cmd, fwDir, {noPm, powerLimitW, sclkMaxMHz, ppFeature});
         atom::destroy(ctx);
         return r;
     }
