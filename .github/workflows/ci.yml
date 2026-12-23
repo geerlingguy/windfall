@@ -131,8 +131,8 @@ jobs:
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" radeonsi/build.sh zig
 
   radeonsi-stand-in:
-    # radeonsi for Linux, whose command buffers a made-up Navi 22 card checks
-    runs-on: ubuntu-24.04
+    # radeonsi for Linux, whose command buffers a made-up Navi 22 card checks (Arm: the shim has Arm assembly)
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
