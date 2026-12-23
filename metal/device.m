@@ -247,8 +247,23 @@ static inline void vram_barrier(void) { __asm__ volatile("dsb sy" ::: "memory");
 
 static uint64_t hash_bytes(const void *p, uint64_t n) {
     const uint8_t *b = (const uint8_t *)p;
-    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
-    for (uint64_t i = 0; i < n / 8; ++i) {
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n, i = 0;
+    if (n >= 256) {
+        /* four at a time: one chain waits for each multiplication, and big buffers are hashed for every commit */
+        uint64_t l[4] = {h, h ^ 0xbf58476d1ce4e5b9ull, h ^ 0x94d049bb133111ebull, h ^ 0xd6e8feb86659fd93ull};
+        for (; i + 4 <= n / 8; i += 4)
+            for (int k = 0; k < 4; ++k) {
+                uint64_t w;
+                memcpy(&w, b + 8 * (i + k), 8);
+                l[k] = (l[k] ^ w) * 0xff51afd7ed558ccdull;
+                l[k] ^= l[k] >> 32;
+            }
+        for (int k = 0; k < 4; ++k) {
+            h = (h ^ l[k]) * 0xff51afd7ed558ccdull;
+            h ^= h >> 32;
+        }
+    }
+    for (; i < n / 8; ++i) {
         uint64_t w;
         memcpy(&w, b + 8 * i, 8);
         h ^= w;
@@ -623,6 +638,7 @@ static struct {
     uint64_t commits, submits, asyncSubmits, dispatches, uploaded, staged;
     double hashT, readT, hostT;
     uint64_t hashed, readBytes, hostUp, hostDown;
+    uint64_t sharedBack, sharedSame, managedBack, managedWritten;
 } gStats;
 static void print_stats(void) {
     fprintf(stderr,
@@ -637,6 +653,10 @@ static void print_stats(void) {
             gStats.hashT * 1e3, gStats.hashed / 1048576.0, gStats.readT * 1e3, gStats.readBytes / 1048576.0);
     fprintf(stderr, "[PectinPolaris] host memory: %.1f MiB up, %.1f MiB down through it, CPU copies %.1f ms\n",
             gStats.hostUp / 1048576.0, gStats.hostDown / 1048576.0, gStats.hostT * 1e3);
+    fprintf(stderr, "[PectinPolaris] read back: shared %.1f MiB (%.1f MiB of it unchanged); managed %.1f MiB of the "
+                    "%.1f MiB written\n",
+            gStats.sharedBack / 1048576.0, gStats.sharedSame / 1048576.0, gStats.managedBack / 1048576.0,
+            gStats.managedWritten / 1048576.0);
 }
 static double now_s(void) {
     struct timespec ts;
@@ -1452,8 +1472,17 @@ static int polaris_open(io_service_t service) {
     uint8_t *_chunkSynced; /* and whether it did. Its buffers may overlap, so they can't keep their own */
     BOOL _aliasable;     /* makeAliasable: no longer counted */
     uint64_t _heapOffset;
+    /* MTLStorageModeManaged: the app says what it changed (didModifyRange:) and what it wants to read
+     * (synchronizeResource:), so nothing is hashed, and nothing is read back unasked. */
+    BOOL _managed;
+    BOOL _managedNew;    /* not uploaded yet: all of it goes */
+    struct { uint64_t start, end; } *_dirty; /* the CPU's changes since the last upload; under gDirtyLock */
+    uint32_t _dirtyCount, _dirtyCap;
+    uint64_t _gpuStart, _gpuEnd; /* what the GPU wrote since the last readback */
 }
+- (void)gpuWroteFrom:(uint64_t)start to:(uint64_t)end;
 @end
+static os_unfair_lock gDirtyLock = OS_UNFAIR_LOCK_INIT;
 static void heap_owner_uncount(id heap, uint64_t bytes);
 enum { kChunk = 65536 };
 
@@ -1488,10 +1517,102 @@ static void block_upload(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
 /* [start, end) of the block was read back after the GPU wrote it (ok: whether that worked). */
 static void block_read_back(PectinPolarisBuffer *b, uint64_t start, uint64_t end, BOOL ok) {
     for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
-        const uint64_t at = c * kChunk;
-        if (ok) b->_chunkHash[c] = hash_bytes_timed(b->_host + at, MIN((uint64_t)kChunk, b->_hostBytes - at));
-        else b->_chunkSynced[c] = 0;
+        const uint64_t at = c * kChunk, n = MIN((uint64_t)kChunk, b->_hostBytes - at);
+        if (!ok) {
+            b->_chunkSynced[c] = 0;
+            continue;
+        }
+        const uint64_t h = hash_bytes_timed(b->_host + at, n);
+        if (h == b->_chunkHash[c]) gStats.sharedSame += MIN(end, at + n) - MAX(start, at);
+        b->_chunkHash[c] = h;
     }
+}
+
+/* --- managed buffers --- */
+static BOOL managed_on(void) { /* PECTIN_POLARIS_MANAGED=0: treat them as shared, for comparisons */
+    static int on = -1;
+    if (on < 0) on = !getenv("PECTIN_POLARIS_MANAGED") || atoi(getenv("PECTIN_POLARIS_MANAGED"));
+    return on != 0;
+}
+static void managed_init(PectinPolarisBuffer *b) {
+    const NSUInteger mode = (b->_options >> MTLResourceStorageModeShift) & 0xf;
+    b->_managed = b->_managedNew = b->_host && mode == MTLStorageModeManaged && managed_on();
+}
+/* The CPU changed [start, end). Ranges are only joined where they touch: the host copy between two of them may be older
+ * than what the GPU wrote there. */
+static void managed_dirty(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+    if (end > b->_hostBytes) end = b->_hostBytes;
+    if (end <= start) return;
+    os_unfair_lock_lock(&gDirtyLock);
+    if (b->_dirtyCount && start <= b->_dirty[b->_dirtyCount - 1].end && end >= b->_dirty[b->_dirtyCount - 1].start) {
+        b->_dirty[b->_dirtyCount - 1].start = MIN(start, b->_dirty[b->_dirtyCount - 1].start);
+        b->_dirty[b->_dirtyCount - 1].end = MAX(end, b->_dirty[b->_dirtyCount - 1].end);
+    } else {
+        if (b->_dirtyCount == b->_dirtyCap) {
+            b->_dirtyCap = b->_dirtyCap ? b->_dirtyCap * 2 : 4;
+            b->_dirty = realloc(b->_dirty, b->_dirtyCap * sizeof *b->_dirty);
+        }
+        b->_dirty[b->_dirtyCount].start = start;
+        b->_dirty[b->_dirtyCount++].end = end;
+    }
+    os_unfair_lock_unlock(&gDirtyLock);
+}
+static int private_write(PectinPolarisBuffer *b, uint64_t offset, const void *src, uint64_t n);
+static int private_read(PectinPolarisBuffer *b, uint64_t offset, void *dst, uint64_t n);
+/* Part of an 8-byte word, once the GPU is idle: the rest of the word stays as it is in VRAM. */
+static int managed_upload_part(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+    uint8_t word[8];
+    if (!private_read(b, start & ~7ull, word, 8)) return 0;
+    memcpy(word + (start & 7), b->_host + start, end - start);
+    return private_write(b, start & ~7ull, word, 8);
+}
+static int managed_upload_range(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+    int ok = 1;
+    if (start & 7) {
+        const uint64_t stop = MIN(end, (start + 7) & ~7ull);
+        ok = managed_upload_part(b, start, stop);
+        start = stop;
+    }
+    const uint64_t whole = end == b->_hostBytes ? end : end & ~7ull;
+    if (ok && whole > start) {
+        ok = upload_bytes(b->_offset + start, b->_high, b->_host + start, whole - start);
+        start = whole;
+    }
+    if (ok && end > start) ok = managed_upload_part(b, start, end);
+    return ok;
+}
+/* Before the GPU uses the buffer. Holds gpuLock. */
+static void managed_upload(PectinPolarisBuffer *b, BOOL fresh) {
+    os_unfair_lock_lock(&gDirtyLock);
+    const uint32_t count = b->_dirtyCount;
+    __typeof__(b->_dirty) ranges = b->_dirty;
+    b->_dirty = NULL;
+    b->_dirtyCount = b->_dirtyCap = 0;
+    os_unfair_lock_unlock(&gDirtyLock);
+    if (b->_managedNew) {
+        if (fresh && gHost.cpu && (b->_high || b->_hostBytes >= gHost.minBytes) &&
+            ring_upload(b->_offset, b->_host, b->_hostBytes)) {
+            gStats.uploaded += b->_hostBytes;
+            b->_managedNew = NO;
+        } else {
+            if (!fresh) gpu_wait_idle();
+            b->_managedNew = !upload_bytes(b->_offset, b->_high, b->_host, b->_hostBytes);
+        }
+    } else if (count) {
+        gpu_wait_idle(); /* a command buffer still running may read the old contents */
+        for (uint32_t i = 0; i < count; ++i)
+            if (!managed_upload_range(b, ranges[i].start, ranges[i].end)) managed_dirty(b, ranges[i].start, ranges[i].end);
+    }
+    free(ranges);
+}
+/* The host copy gets what the GPU wrote. Holds gpuLock. */
+static void managed_read_back(PectinPolarisBuffer *b) {
+    const uint64_t start = b->_gpuStart, end = b->_gpuEnd;
+    if (end <= start) return;
+    managed_upload(b, NO); /* the range may cover bytes the CPU changed since: they mustn't be lost */
+    b->_gpuStart = b->_gpuEnd = 0;
+    gpu_wait_idle(); /* an earlier command buffer that wrote it may still be running */
+    [b gpuWroteFrom:start to:end];
 }
 
 /* Read-only client memory above the aperture (a mmap'd model), for
@@ -1524,6 +1645,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     }
     free(_chunkHash);
     free(_chunkSynced);
+    free(_dirty);
     if (_heapOwner && !_aliasable) heap_owner_uncount(_heapOwner, _allocLength);
     [_heapOwner release];
     [_label release];
@@ -1563,7 +1685,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     return new_texture_on_buffer(self, desc, offset, bytesPerRow);
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
-- (void)didModifyRange:(NSRange)range { (void)range; _synced = NO; }
+- (void)didModifyRange:(NSRange)range {
+    if (_managed) managed_dirty(self, range.location, range.location + range.length);
+    else _synced = NO;
+}
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
 - (void)removeAllDebugMarkers { }
 
@@ -1573,6 +1698,10 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (!_host || _preparedGen == gPol.commitGen) return;
     const BOOL fresh = !_preparedGen; /* no command buffer has used it yet */
     _preparedGen = gPol.commitGen;
+    if (_managed) {
+        managed_upload(self, fresh);
+        return;
+    }
     if (_block) {
         block_upload(_block, _heapOffset, _heapOffset + _hostBytes);
         return;
@@ -1601,6 +1730,12 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
 /* An operation of this commit writes [start, end). */
 - (void)willWriteFrom:(uint64_t)start to:(uint64_t)end {
     if (!_host || end <= start) return;
+    if (_managed) {
+        gStats.managedWritten += end - start;
+        if (_gpuEnd <= _gpuStart) _gpuStart = start, _gpuEnd = end;
+        else _gpuStart = MIN(_gpuStart, start), _gpuEnd = MAX(_gpuEnd, end);
+        return;
+    }
     if (_writtenGen != gPol.commitGen) {
         _writtenGen = gPol.commitGen;
         _writtenStart = start;
@@ -1627,6 +1762,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         if (!stage_download(_host + start, _offset + start, end - start)) {
             polaris_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
             _synced = NO;
+            if (_managed) _gpuStart = start, _gpuEnd = end;
             if (_block) block_read_back(_block, _heapOffset + start, _heapOffset + end, NO);
             return;
         }
@@ -1637,6 +1773,11 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         gStats.readT += now_s() - t0;
         gStats.readBytes += end - start;
     }
+    if (_managed) {
+        gStats.managedBack += end - start;
+        return;
+    }
+    gStats.sharedBack += end - start;
     if (_block) {
         block_read_back(_block, _heapOffset + start, _heapOffset + end, YES);
         return;
@@ -1646,7 +1787,9 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         _synced = NO;
         return;
     }
-    _syncedHash = hash_bytes_timed(_host, _hostBytes);
+    const uint64_t h = hash_bytes_timed(_host, _hostBytes);
+    if (_synced && h == _syncedHash) gStats.sharedSame += end - start;
+    _syncedHash = h;
     _synced = YES;
 }
 POLARIS_FORWARDING("MTLBuffer", "MTLResource")
@@ -1697,6 +1840,7 @@ static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger 
             return nil;
         }
     }
+    managed_init(b);
     return b;
 }
 
@@ -1848,6 +1992,7 @@ static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger le
     os_unfair_lock_lock(&gPol.gpuLock);
     host_ensure();
     gpu_wait_idle();
+    if (b->_managed) managed_read_back(b); /* so whole rows of the host copy are current */
     for (NSUInteger z = 0; z < r.size.depth && ok; ++z) {
         for (NSUInteger y = 0; y < r.size.height && ok; y += maxRows) {
             const NSUInteger rows = r.size.height - y < maxRows ? r.size.height - y : maxRows;
@@ -1860,6 +2005,7 @@ static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger le
                 else memcpy(app, row, rowBytes);
             }
             if (tmp && write && ok) ok = private_write(b, at, tmp, rows * (uint64_t)pitch);
+            if (b->_managed && write) managed_dirty(b, at, at + (rows - 1) * (uint64_t)pitch + skip + rowBytes);
         }
     }
     os_unfair_lock_unlock(&gPol.gpuLock);
@@ -2136,7 +2282,7 @@ POLARIS_FORWARDING("MTLHeap", "MTLAllocation")
 /* ------------------------------------------------------------------------- */
 /* Command queue, command buffer, blit encoder                               */
 /* ------------------------------------------------------------------------- */
-typedef enum { OpFill, OpCopy, OpCopyRows, OpDispatch } PolarisOpKind;
+typedef enum { OpFill, OpCopy, OpCopyRows, OpDispatch, OpSync } PolarisOpKind;
 struct PolarisDispatch;
 typedef struct {
     PolarisOpKind kind;
@@ -2330,8 +2476,17 @@ enum { kBlitPiece = 1u << 30 };
     fprintf(stderr, "PectinPolaris: generateMipmapsForTexture: is not supported\n");
     _cb->_encodeFailed = YES;
 }
-- (void)synchronizeResource:(id)resource { (void)resource; }
-- (void)synchronizeTexture:(id)t slice:(NSUInteger)slice level:(NSUInteger)level { (void)t; (void)slice; (void)level; }
+/* Only managed buffers wait for it; textures of their own are read from VRAM by getBytes:. */
+- (void)synchronizeResource:(id)resource {
+    PectinPolarisBuffer *b = [resource isKindOfClass:[PectinPolarisTexture class]] ? ((PectinPolarisTexture *)resource)->_buf
+                                                                                   : resource;
+    if (b && b->_managed) [_cb addOp:(PolarisOp){.kind = OpSync, .dst = [b retain]}];
+}
+- (void)synchronizeTexture:(id)t slice:(NSUInteger)slice level:(NSUInteger)level {
+    (void)slice;
+    (void)level;
+    [self synchronizeResource:t];
+}
 - (void)optimizeContentsForGPUAccess:(id)t slice:(NSUInteger)slice level:(NSUInteger)level { (void)t; (void)slice; (void)level; }
 - (void)optimizeContentsForCPUAccess:(id)t slice:(NSUInteger)slice level:(NSUInteger)level { (void)t; (void)slice; (void)level; }
 - (void)optimizeContentsForGPUAccess:(id)resource { (void)resource; }
@@ -2914,6 +3069,7 @@ POLARIS_FORWARDING("MTLComputeCommandEncoder", "MTLCommandEncoder")
  * covers whole 8-byte words (the readback granule). */
 static void mark_reads(const PolarisOp *op) {
     const uint64_t gen = gPol.commitGen;
+    if (op->kind == OpSync) return;
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s)
             if (op->dispatch->buf[s]) op->dispatch->buf[s]->_readGen = gen;
@@ -2925,6 +3081,7 @@ static void mark_reads(const PolarisOp *op) {
     if (op->dst && (op->kind == OpCopyRows || ((op->dstOffset | op->length) & 7))) op->dst->_readGen = gen;
 }
 static void prepare_op(const PolarisOp *op) {
+    if (op->kind == OpSync) return;
     if (op->kind == OpDispatch) {
         prepare_dispatch(op);
         return;
@@ -2937,6 +3094,7 @@ static void prepare_op(const PolarisOp *op) {
 static int record_op(const PolarisOp *op) {
     static const uint32_t kFull[3] = {0, 0, 0};
     if (op->kind == OpDispatch) return record_dispatch(op);
+    if (op->kind == OpSync) return 1; /* finish_op */
     PolarisBinding table[PACO_TABLE_SLOTS];
     memset(table, 0, sizeof table);
     if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
@@ -2968,6 +3126,10 @@ static int record_op(const PolarisOp *op) {
 
 /* Reads back what the commit wrote. Holds gpuLock. */
 static void finish_op(const PolarisOp *op) {
+    if (op->kind == OpSync) {
+        managed_read_back(op->dst);
+        return;
+    }
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s) [op->dispatch->buf[s] finishCommit];
         for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s)
@@ -3004,6 +3166,8 @@ static void print_op(uint32_t i, const PolarisOp *op) {
                 (unsigned long long)(op->dst->_offset + op->dstOffset),
                 (unsigned long long)(op->src->_offset + op->srcOffset), (unsigned long long)op->length,
                 op->kind == OpCopyRows ? op->rows : 1);
+    } else if (op->kind == OpSync) {
+        fprintf(stderr, "[PectinPolaris]  op %u synchronize VRAM 0x%llx\n", i, (unsigned long long)op->dst->_offset);
     } else {
         const struct PolarisDispatch *d = op->dispatch;
         fprintf(stderr, "[PectinPolaris]  op %u %s grid %ux%ux%u local %ux%ux%u\n", i, d->pso->_name, d->groups[0],
@@ -3200,6 +3364,7 @@ static int buf_needs_finish(PectinPolarisBuffer *b) {
     return b && b->_host && b->_writtenGen == gPol.commitGen && b->_writtenEnd > b->_writtenStart;
 }
 static int op_needs_finish(const PolarisOp *op) {
+    if (op->kind == OpSync) return op->dst->_gpuEnd > op->dst->_gpuStart;
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s)
             if (buf_needs_finish(op->dispatch->buf[s])) return 1;
@@ -3396,6 +3561,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
             ok = batch_flush();
             prof_add(_ops[i].kind == OpDispatch ? _ops[i].dispatch->pso->_name
                      : _ops[i].kind == OpFill   ? "(blit fill)"
+                     : _ops[i].kind == OpSync   ? "(synchronize)"
                                                 : "(blit copy)",
                      now_s() - p0);
         }
@@ -3707,6 +3873,7 @@ static int is_private(NSUInteger options) {
     b->_hostBytes = length;
     b->_clientHost = YES;
     b->_readOnlyHost = readOnly;
+    managed_init(b);
     b->_deallocator = [deallocator copy];
     if (readOnly && b->_high) {
         os_unfair_lock_lock(&gPol.gpuLock);
