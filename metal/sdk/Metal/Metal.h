@@ -33,6 +33,7 @@ enum { MTLHeapTypeAutomatic = 0, MTLHeapTypePlacement = 1, MTLHeapTypeSparse = 2
 enum { MTLResourceStorageModeShift = 4, MTLResourceCPUCacheModeShift = 0, MTLResourceHazardTrackingModeShift = 8 };
 enum { MTLStorageModeShared = 0, MTLStorageModeManaged = 1, MTLStorageModePrivate = 2, MTLStorageModeMemoryless = 3 };
 enum { MTLResourceStorageModeShared = MTLStorageModeShared << MTLResourceStorageModeShift,
+       MTLResourceStorageModeManaged = MTLStorageModeManaged << MTLResourceStorageModeShift,
        MTLResourceStorageModePrivate = MTLStorageModePrivate << MTLResourceStorageModeShift };
 enum { MTLHazardTrackingModeDefault = 0, MTLHazardTrackingModeUntracked = 1, MTLHazardTrackingModeTracked = 2 };
 enum { MTLPurgeableStateKeepCurrent = 1, MTLPurgeableStateNonVolatile = 2, MTLPurgeableStateVolatile = 3,
@@ -62,6 +63,7 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
 @property (readonly) NSUInteger length;
 @property (readonly) uint64_t gpuAddress;
 - (void *)contents;
+- (void)didModifyRange:(NSRange)range;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
                                bytesPerRow:(NSUInteger)bytesPerRow;
 @end
@@ -99,6 +101,7 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
 @end
 @protocol MTLBlitCommandEncoder <MTLCommandEncoder>
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value;
+- (void)synchronizeResource:(id<MTLResource>)resource;
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
      destinationOffset:(NSUInteger)dO size:(NSUInteger)size;
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bytesPerRow

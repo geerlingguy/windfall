@@ -212,6 +212,67 @@ static NSString *const kComputeSource = @
     "}\n";
 
 /* Visible functions a pipeline links (MTLLinkedFunctions), as MPSGraph's convolutions use them */
+/* Managed buffers: the CPU's changes reach the GPU by didModifyRange:, the GPU's come back by synchronizeResource:. */
+static void managed_checks(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> vadd) {
+    const uint32_t sizes[2] = {1000, 12u << 20}; /* in the aperture, and above it (48 MiB) */
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t n = sizes[i];
+        id<MTLBuffer> a = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeManaged];
+        id<MTLBuffer> b = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeManaged];
+        id<MTLBuffer> c = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeManaged];
+        if (!a || !b || !c) {
+            check(NO, [NSString stringWithFormat:@"allocate three managed buffers of %u floats", n]);
+            return;
+        }
+        float *x = a.contents, *y = b.contents, *z = c.contents;
+        for (uint32_t k = 0; k < n; ++k) {
+            x[k] = (float)(k & 0xffff);
+            y[k] = 1.0f;
+            z[k] = -1.0f;
+        }
+        [a didModifyRange:NSMakeRange(0, n * 4)];
+        [b didModifyRange:NSMakeRange(0, n * 4)];
+        void (^add)(id<MTLComputeCommandEncoder>) = ^(id<MTLComputeCommandEncoder> e) {
+            [e setComputePipelineState:vadd];
+            [e setBuffer:a offset:0 atIndex:0];
+            [e setBuffer:b offset:0 atIndex:1];
+            [e setBuffer:c offset:0 atIndex:2];
+            [e setBytes:&n length:4 atIndex:3];
+            [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(100, 1, 1)];
+        };
+        BOOL ran = run_compute(q, add);
+        ran &= run(q, ^(id<MTLBlitCommandEncoder> e) { [e synchronizeResource:c]; });
+        NSUInteger wrong = 0;
+        for (uint32_t k = 0; k < n; ++k) wrong += z[k] != x[k] + 1.0f;
+        check(ran && !wrong, [NSString stringWithFormat:@"managed buffers, %u floats, synchronized in a later command buffer "
+                                                        @"(%lu wrong)", n, (unsigned long)wrong]);
+
+        /* Two changes that aren't whole 8-byte words, to a buffer the GPU wrote: what is between them stays the GPU's. */
+        z[1] = 100.0f;
+        z[n - 2] = 200.0f;
+        [c didModifyRange:NSMakeRange(4, 4)];
+        [c didModifyRange:NSMakeRange((n - 2) * 4, 4)];
+        id<MTLBuffer> d = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+        ran = run(q, ^(id<MTLBlitCommandEncoder> e) {
+            [e fillBuffer:c range:NSMakeRange(8, 8) value:0]; /* floats 2 and 3 */
+        });
+        z[n / 2 + 1] = 300.0f;
+        [c didModifyRange:NSMakeRange((n / 2 + 1) * 4, 4)];
+        ran &= run(q, ^(id<MTLBlitCommandEncoder> e) {
+            [e copyFromBuffer:c sourceOffset:0 toBuffer:d destinationOffset:0 size:n * 4];
+            [e synchronizeResource:c];
+        });
+        const float *w = d.contents;
+        wrong = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+            const float want = k == 1 ? 100.0f : k == n - 2 ? 200.0f : k == n / 2 + 1 ? 300.0f : k == 2 || k == 3 ? 0.0f : x[k] + 1.0f;
+            wrong += w[k] != want || z[k] != want;
+        }
+        check(ran && !wrong, [NSString stringWithFormat:@"managed buffers, %u floats, changes by the CPU and the GPU in turn "
+                                                        @"(%lu wrong)", n, (unsigned long)wrong]);
+    }
+}
+
 static NSString *const kLinkedKernel = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -1618,6 +1679,7 @@ int main(int argc, char **argv) {
                     check(NO, @"allocate three 48 MiB shared buffers");
                 }
             }
+            if (pso[@"vadd"]) managed_checks(dev, q, pso[@"vadd"]);
             id<MTLFunction> tex = [lib newFunctionWithName:@"uses_multisample"];
             NSError *perr = nil;
             id<MTLComputePipelineState> bad = tex ? [dev newComputePipelineStateWithFunction:tex error:&perr] : nil;
