@@ -11,18 +11,19 @@ hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and
 
 No card had an added power limit. Higher is better.
 
-| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 460 4 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
-|---|---:|---:|---:|---:|
-| Geekbench 7 Metal GPU | [23811](https://browser.geekbench.com/v7/gpu/534961) | No score yet | [4682](https://browser.geekbench.com/v7/gpu/533753) | [119074](https://browser.geekbench.com/v7/gpu/536071) |
-| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 191.1 | 423.9 | 1179.5 |
-| Llama 3.2 3B token generation (tokens/s) | 59.0 | 30.0 | 62.7 | 123.8 |
-| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 | 57-59 |
+| Benchmark | Pi 5, RX 580 8 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
+|---|---:|---:|---:|
+| Geekbench 7 Metal GPU | [23811](https://browser.geekbench.com/v7/gpu/534961) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
+| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 423.9 | 1179.5 |
+| Llama 3.2 3B token generation (tokens/s) | 59.0 | 62.7 | 123.8 |
+| Desktop frames while a window moves (capped at 60 fps) | About 60 | 57-58 | 57-59 |
+
+<sup>1</sup> Probably far too low: this run is from before Windfall stopped copying buffers needlessly
+([#48](https://github.com/geerlingguy/windfall/pull/48), [#56](https://github.com/geerlingguy/windfall/pull/56)), and the
+card needs a rerun. With both changes and faster waits, the RX 6700 XT went from 6438 to 119074.
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp) (`GGML_METAL_MUL_MM_GCN=2` on the RX 6700 XT).
-- **Geekbench:** the Altra's RX 580 score is from before Windfall stopped copying buffers needlessly
-  ([#48](https://github.com/geerlingguy/windfall/pull/48), [#56](https://github.com/geerlingguy/windfall/pull/56)). With both
-  changes and faster waits, the RX 6700 XT went from 6438 to 119074. That RX 580 needs a rerun.
 - **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
   HDMI port shows about 28 of those frames a second.
 - **More results:** the Altra's runs, settings and logs are in macos-on-ampere's
