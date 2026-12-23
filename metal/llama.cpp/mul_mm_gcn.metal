@@ -7,10 +7,13 @@
 using namespace metal;
 
 #ifndef BM // ggml_metal_library_get_pipeline_mul_mm has BM, BN and NT too
-#define BM 128
+#ifndef MUL_MM_GCN_BM
+#define MUL_MM_GCN_BM 128
+#endif
+#define BM MUL_MM_GCN_BM
 #define BN 64
 #define BK 16
-#define NT 128
+#define NT BM
 #define TM 8
 #define TN 8
 #endif
