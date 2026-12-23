@@ -55,7 +55,8 @@ fails at pipeline creation with an error.
 - **Managed buffers copy only what the app asks for.** With
   `MTLStorageModeManaged`, `didModifyRange:` says what goes to VRAM and
   `synchronizeResource:` what comes back, so nothing is hashed or read back
-  in between. `PECTIN_POLARIS_MANAGED=0` treats them as shared, for
+  in between. A new one that nobody has written gets its zeros from a GPU fill.
+  `PECTIN_POLARIS_MANAGED=0` treats them as shared, for
   comparisons, and `PECTIN_POLARIS_STATS=1` prints how much was read back for
   each kind when the app exits.
 - **All of VRAM, not just the aperture.** The CPU sees only the first

@@ -1623,6 +1623,7 @@ static int polaris_open(io_service_t service) {
      * (synchronizeResource:), so nothing is hashed, and nothing is read back unasked. */
     BOOL _managed;
     BOOL _managedNew;    /* not uploaded yet: all of it goes */
+    BOOL _asked;         /* its -contents were asked for; under gDirtyLock */
     struct { uint64_t start, end; } *_dirty; /* the CPU's changes since the last upload; under gDirtyLock */
     uint32_t _dirtyCount, _dirtyCap;
     uint64_t _gpuStart, _gpuEnd; /* what the GPU wrote since the last readback */
@@ -1741,8 +1742,12 @@ static void managed_upload(PectinPolarisBuffer *b, BOOL fresh) {
     __typeof__(b->_dirty) ranges = b->_dirty;
     b->_dirty = NULL;
     b->_dirtyCount = b->_dirtyCap = 0;
+    const BOOL zeros = fresh && b->_managedNew && !b->_asked && !b->_hostSet && !b->_clientHost && !count;
     os_unfair_lock_unlock(&gDirtyLock);
-    if (b->_managedNew) {
+    if (zeros) {
+        /* nobody can have written the host copy (MPSGraph's result buffers): no need to send its zeros over PCIe */
+        b->_managedNew = !batch_fill(vram_mc(b->_offset), vram_mc(b->_offset + b->_allocLength), b->_allocLength, 0);
+    } else if (b->_managedNew) {
         if (fresh && gHost.cpu && (b->_high || b->_hostBytes >= gHost.minBytes) &&
             ring_upload(b->_offset, b->_host, b->_hostBytes)) {
             gStats.uploaded += b->_hostBytes;
@@ -1854,6 +1859,12 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
 }
 - (void *)contents {
     if (!_host) return NULL;
+    if (_managed) {
+        os_unfair_lock_lock(&gDirtyLock);
+        _asked = YES;
+        os_unfair_lock_unlock(&gDirtyLock);
+        return _host;
+    }
     PectinPolarisBuffer *root = unread_root(self);
     if (!__atomic_load_n(&root->_unread, __ATOMIC_ACQUIRE)) return _host;
     os_unfair_lock_lock(&gDirtyLock);
