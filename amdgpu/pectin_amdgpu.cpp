@@ -88,7 +88,7 @@ enum Command : int {
     kProcessI2cChannelTransaction = 54,
     kDIG1TransmitterControl = 76,
 };
-enum Data : int { kFirmwareInfo = 4, kGPIO_Pin_LUT = 12, kObject_Header = 22 };
+enum Data : int { kFirmwareInfo = 4, kSmuInfo = 8, kGPIO_Pin_LUT = 12, kObject_Header = 22 };
 
 constexpr uint8_t ATOM_DISABLE = 0, ATOM_ENABLE = 1, ATOM_INIT = 7;
 [[maybe_unused]] constexpr uint8_t ATOM_ENCODER_MODE_DP = 0;
@@ -2485,6 +2485,7 @@ void usage() {
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
+            "                                         [--card FILE]    (Navi 22: writes the card's description, for radeonsi)\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
@@ -2578,7 +2579,7 @@ uint32_t vram_width(const Device &dev) {
 
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check) {
+               const char *check, const char *card) {
     pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                             dev.revision};
     const Rom rom{dev.rom};
@@ -2589,6 +2590,11 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         die("the VBIOS has no firmware information table of version 3");
     vbios.capability = rom.u32(at + 16u);                 // atomfirmware.h atom_firmware_info_v3_1 and later
     if (crev >= 4) vbios.reservedKb = rom.u32(at + 84u);  // v3_4 fw_reserved_size_in_kb
+    vbios.engineClock = rom.u32(at + 8u);
+    vbios.memoryClock = rom.u32(at + 12u);
+    uint16_t smu = 0;
+    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && frev == 3)
+        vbios.refClock = rom.u32(smu + 16u); // atom_smu_info_v3_1 and later: core_refclk_10khz
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -2604,10 +2610,12 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         host_window(bus);
         pectin::amdgpu::Handoff h{};
         if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, h)) return r;
+        // Without it only radeonsi is missing: Metal still works
+        const bool described = !card || pectin::amdgpu::gfx10_write_card(bus, fwDir, vbios, card);
         hand_off(h);
         printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
                "  ./pectin-amdgpu client-run fill10.paco\n");
-        return 0;
+        return described ? 0 : 1;
     }
     if (cmd != "post")
         die("'%s' does not support Navi 22 yet (only info, regs, post, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
@@ -2644,7 +2652,7 @@ int main(int argc, char **argv) {
     bool noPm = false, mclkHigh = false;
     uint32_t powerLimitW = 0, sclkMaxMHz = 0, mclkMaxMHz = 0, ppFeature = 0;
     int mclkLevel = -1;
-    const char *regList = nullptr, *regWrites = nullptr, *tilingRec = nullptr;
+    const char *regList = nullptr, *regWrites = nullptr, *tilingRec = nullptr, *cardFile = nullptr;
     int regSe = -1;
     Video video;
     for (int i = 1; i < argc; ++i) {
@@ -2661,6 +2669,7 @@ int main(int argc, char **argv) {
         else if (a == "--reg" && i + 1 < argc) regList = argv[++i];
         else if (a == "--write" && i + 1 < argc) regWrites = argv[++i];
         else if (a == "--se" && i + 1 < argc) regSe = int(strtol(argv[++i], nullptr, 0));
+        else if (a == "--card" && i + 1 < argc) cardFile = argv[++i];
         else if (a == "--tiling" && i + 1 < argc) tilingRec = argv[++i];
         else if (a == "--left") left = true;
         else if (a == "--gen" && i + 1 < argc) pcieGen = atoi(argv[++i]);
@@ -2747,7 +2756,7 @@ int main(int argc, char **argv) {
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
     if (navi22) {
-        const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check);
+        const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile);
         atom::destroy(ctx);
         return r;
     }
