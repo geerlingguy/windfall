@@ -141,6 +141,10 @@ jobs:
         with:
           path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          key: libdrm-cb4669af
       - name: radeonsi and si_probe
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" radeonsi/build.sh zig
 
@@ -158,6 +162,10 @@ jobs:
         with:
           path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          key: libdrm-cb4669af
       - name: radeonsi against the stand-in card
         run: radeonsi/build.sh linux
 
@@ -175,5 +183,9 @@ jobs:
         with:
           path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
+      - uses: actions/cache@v4
+        with:
+          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          key: libdrm-cb4669af
       - name: malum_gpud
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" renderer/build.sh zig

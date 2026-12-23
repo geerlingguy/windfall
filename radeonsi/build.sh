@@ -93,15 +93,20 @@ fi
 DRM="$ROOT/libdrm"
 DRM_COMMIT=cb4669afe87470752643f46c81bddb45b0db48e4
 if [ "$(cat "$DRM/.revision" 2>/dev/null)" != "$DRM_COMMIT" ]; then
-    curl -fsSL --retry 3 -o "$ROOT/libdrm.tar.gz" \
-        "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
-    gzip -dc "$ROOT/libdrm.tar.gz" > "$ROOT/libdrm.tar"
+    DRM_ARCHIVE="$INPUTS/libdrm-$DRM_COMMIT.tar.gz" # kept: GitLab refuses CI's machines now and then (429)
+    if [ ! -f "$DRM_ARCHIVE" ]; then
+        mkdir -p "$INPUTS"
+        curl -fsSL --retry 6 --retry-delay 10 -o "$DRM_ARCHIVE.tmp" \
+            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
+        mv "$DRM_ARCHIVE.tmp" "$DRM_ARCHIVE"
+    fi
+    gzip -dc "$DRM_ARCHIVE" > "$ROOT/libdrm.tar"
     test "$(git get-tar-commit-id < "$ROOT/libdrm.tar")" = "$DRM_COMMIT" || { echo "Unexpected libdrm archive" >&2; exit 1; }
     rm -rf "$DRM"
     mkdir "$DRM"
     tar -xf "$ROOT/libdrm.tar" -C "$DRM" --strip-components 1
     echo "$DRM_COMMIT" > "$DRM/.revision"
-    rm -f "$ROOT/libdrm.tar" "$ROOT/libdrm.tar.gz"
+    rm -f "$ROOT/libdrm.tar"
 fi
 PC="$ROOT/pc"
 ELF="$ROOT/elf"
