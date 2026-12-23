@@ -504,7 +504,16 @@ static uint32_t gHostFenceSeq, gHostFenceIb; /* last number given out; the one i
 static struct {
     volatile uint32_t fence, seq;
 } gHostFence[2]; /* per slot */
+/* On a coherent host the indirect buffer and the arena are built in host memory: the CP reads the first from there,
+ * and starts with a copy of the arena's used part into VRAM, where the shaders read it. Per slot kIbBytes + kArenaBytes,
+ * after the page with the markers. Writing them over PCIe took a tenth of llama.cpp's time per token.
+ * PECTIN_POLARIS_HOST_LISTS=0: off (A/B). */
+enum { kListPrefix = 8 }; /* dwords before the batch's own: the copy, or a NOP */
+static uint8_t *gHostLists; /* NULL: off */
+static uint64_t gHostListsMc;
+static uint32_t host_list(const uint32_t *ib, uint32_t dwords, uint64_t *mc);
 static int gpu_wait(uint32_t fence);
+enum { PM4_DMA_DATA = 0x50 };
 static void slot_ready(void) {
     if (gSlotFence[gSlot]) gpu_wait(gSlotFence[gSlot]);
 }
@@ -512,9 +521,11 @@ static void slot_ready(void) {
 static uint32_t gpu_submit(const uint32_t *ib, uint32_t dwords) {
     slot_ready();
     const uint64_t ibOffset = gSlotIb[gSlot];
-    vram_write_any(ibOffset, ib, 4ull * dwords);
+    uint64_t ibMc = vram_mc(ibOffset);
+    if (gHostLists) dwords = host_list(ib, dwords, &ibMc);
+    else vram_write_any(ibOffset, ib, 4ull * dwords);
     vram_barrier();
-    const uint64_t in[2] = {vram_mc(ibOffset), dwords};
+    const uint64_t in[2] = {ibMc, dwords};
     uint64_t fence = 0;
     uint32_t n = 1;
     kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_SUBMIT, in, 2, &fence, &n);
@@ -864,17 +875,42 @@ static uint32_t batch_flush_async(int *ok) {
     gBatch.arena = 0;
     return fence;
 }
+/* Copies the batch to the slot's host memory, behind the copy of its arena; returns the dwords to submit. */
+static uint32_t host_list(const uint32_t *ib, uint32_t dwords, uint64_t *mc) {
+    const uint64_t at = (uint64_t)gSlot * (kIbBytes + kArenaBytes);
+    uint32_t p[kListPrefix];
+    if (gBatch.arena) {
+        const uint64_t src = gHostListsMc + at + kIbBytes, dst = vram_mc(gSlotArena[gSlot]);
+        p[0] = pm4_type3(PM4_DMA_DATA, 5);
+        p[1] = 3u << 20 | 3u << 29 | 1u << 31; /* through L2; CP_SYNC */
+        p[2] = (uint32_t)src;
+        p[3] = (uint32_t)(src >> 32);
+        p[4] = (uint32_t)dst;
+        p[5] = (uint32_t)(dst >> 32);
+        p[6] = (uint32_t)gBatch.arena;
+        p[7] = pm4_type3(PM4_NOP, 0x3fff);
+    } else {
+        for (int i = 0; i < kListPrefix; ++i) p[i] = pm4_type3(PM4_NOP, 0x3fff);
+    }
+    memcpy(gHostLists + at, p, sizeof p);
+    memcpy(gHostLists + at + sizeof p, ib, 4ull * dwords);
+    *mc = gHostListsMc + at;
+    return dwords + kListPrefix;
+}
 /* Room for one dispatch with arenaBytes of tables and data (each piece
  * rounded to 256 bytes). */
 static int batch_reserve(uint64_t arenaBytes) {
     if (!gBatch.n && !gBatch.arena) slot_ready(); /* a fresh batch: its slot's last submission must be done */
-    if (gBatch.n + 96 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
+    if (gBatch.n + 96 + kListPrefix <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
     return batch_flush();
 }
 /* Places data in the arena; returns its MC address. */
 static uint64_t arena_put(const void *data, uint32_t length) {
     const uint64_t at = gSlotArena[gSlot] + gBatch.arena;
-    vram_write_any(at, data, length); /* pads to 8 bytes; pieces are 256-byte aligned */
+    if (gHostLists)
+        memcpy(gHostLists + (uint64_t)gSlot * (kIbBytes + kArenaBytes) + kIbBytes + gBatch.arena, data, length);
+    else
+        vram_write_any(at, data, length); /* pads to 8 bytes; pieces are 256-byte aligned */
     gBatch.arena += (length + 255u) & ~255u;
     return vram_mc(at);
 }
@@ -919,7 +955,7 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
         if (h->sampler_mask & (1u << s))
             memcpy((uint8_t *)entries + paco_sampler_offset(h, s), images->sampler[s], PACO_SAMPLER_BYTES);
     const uint64_t tableMc = arena_put(entries, images ? paco_table_bytes(h) : slots * PACO_TABLE_ENTRY_BYTES);
-    vram_barrier();
+    if (!gHostLists) vram_barrier();
     const int first = !gBatch.dispatches;
     if (first) ts_batch_start();
     static int fullSync = -1;
@@ -1195,7 +1231,6 @@ static kern_return_t host_window_open(uint64_t *in) {
  * GPU's L2 (DST/SRC_SEL 3), else straight to memory (0). The last piece waits
  * for its writes (CP_SYNC, write confirm); the others don't. For copies
  * across PCIe, whose 4-byte shader stores make small transactions. */
-enum { PM4_DMA_DATA = 0x50 };
 static int batch_cp_dma(uint64_t dst, uint64_t src, uint64_t length, int tcl2) {
     const uint64_t piece = 1u << 20;
     for (uint64_t done = 0; done < length;) {
@@ -1328,7 +1363,10 @@ static void host_open(void) {
         return; /* a kernel without host memory (or before ABI 1) */
     }
     mib = in >> 20;
-    gHost.bytes = in - 4096; /* the last page holds the completion marker */
+    const uint64_t lists = 2ull * (kIbBytes + kArenaBytes);
+    const int hostLists = gHost.coherent && in >= 4 * lists &&
+                          (!getenv("PECTIN_POLARIS_HOST_LISTS") || atoi(getenv("PECTIN_POLARIS_HOST_LISTS")));
+    gHost.bytes = in - 4096 - (hostLists ? lists : 0); /* then a page with the completion marker, and the lists */
     /* the kernel keeps host regions between clients: a marker left by an
      * earlier process must not match one of ours */
     gHostSeq = (uint32_t)mach_absolute_time() | 1u;
@@ -1390,6 +1428,10 @@ static void host_open(void) {
         const uint32_t zero[2] = {0, 0}; /* the last process's number may still be there */
         host_write(gHost.bytes + kHostFenceAt, zero, sizeof zero);
         gHostFenceOn = 1;
+    }
+    if (hostLists) {
+        gHostListsMc = gHost.mc + gHost.bytes + 4096;
+        gHostLists = (uint8_t *)(uintptr_t)gHost.cpu + gHost.bytes + 4096;
     }
     if (getenv("PECTIN_POLARIS_STATS") || getenv("PECTIN_POLARIS_TRACE"))
         fprintf(stderr, "[PectinPolaris] host memory: %llu MiB at GPU 0x%llx (%s), checked\n", (unsigned long long)mib,
