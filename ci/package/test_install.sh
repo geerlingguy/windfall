@@ -59,6 +59,37 @@ says "run sudo windfall install" || fail "no hint after a host update"
 "$inst/windfall" install >/dev/null || fail "install again from the installed copy"
 says "Windfall 1.1 is installed" || fail "status after a host update"
 
+# BOOT not mounted, and held for the first tries to unmount it
+printf '#!/bin/sh\n' >"$t/bin/sleep"
+cat >"$t/bin/diskutil" <<EOF
+#!/bin/sh
+case \$1 in
+list) echo "1: EFI BOOT 1.0 GB disk0s2" ;;
+mount) touch "$t/mounted" ;;
+unmount)
+    echo try >>"$t/unmounts"
+    [ "\$(wc -l <"$t/unmounts")" -ge "\$(cat "$t/free-at")" ] || { echo "in use by mdsync"; exit 1; }
+    rm "$t/mounted" ;;
+esac
+EOF
+cat >"$t/bin/plutil" <<EOF
+#!/bin/sh
+case \$2 in
+APFS*) echo disk0s3 ;;
+MountPoint) [ ! -e "$t/mounted" ] || echo "$t/boot" ;;
+esac
+EOF
+chmod +x "$t"/bin/*
+echo 3 >"$t/free-at"
+WINDFALL_BOOT='' "$inst/windfall" status >"$t/out" 2>&1 || fail "status with BOOT held: $(cat "$t/out")"
+grep -q "Windfall 1.1 is installed" "$t/out" || fail "status after mounting BOOT"
+[ ! -e "$t/mounted" ] || fail "BOOT is still mounted"
+! grep -q "still mounted" "$t/out" || fail "a warning although BOOT was unmounted"
+echo 99 >"$t/free-at"
+WINDFALL_BOOT='' "$inst/windfall" status >"$t/out" 2>&1 || fail "status with BOOT held for good"
+grep -q "disk0s2 is still mounted: in use by mdsync" "$t/out" || fail "no warning that BOOT is still mounted"
+rm "$t/bin/sleep" "$t/bin/diskutil" "$t/bin/plutil"
+
 "$inst/windfall" mirror on >/dev/null || fail "mirror on"
 grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/pectin-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
 
