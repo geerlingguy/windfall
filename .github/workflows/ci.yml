@@ -46,6 +46,8 @@ jobs:
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_xr.c -lm -o /tmp/xr && /tmp/xr
+      - name: Seeing that a texture changed
+        run: cc -O2 -Wall -Wextra -Irenderer/metal renderer/test/test_texel_hash.c -o /tmp/texel-hash && /tmp/texel-hash
       - name: Starting an app's renderer
         run: cc -Wall -Wextra -Irenderer/metal/rwa renderer/test/test_app_start.c -o /tmp/app-start && /tmp/app-start
       - uses: actions/cache@v4
