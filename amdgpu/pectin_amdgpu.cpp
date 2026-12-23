@@ -2256,6 +2256,9 @@ int mirror(const Device &d, bool on) {
     if (on) printf("The kernel now copies the screen to %llux%llu at VRAM +%llu MiB\n", (unsigned long long)in[1],
                    (unsigned long long)in[2], (unsigned long long)(in[0] >> 20));
     else printf("The kernel no longer copies the screen to the card\n");
+    // Which kernel this is, for the renderer's MALUM_GPU_SCANOUT_STEP
+    const uint32_t caps = kernel_caps();
+    printf("Its scanout buffers are %u MiB apart\n", caps & WF_CAP_GFX10 && caps & WF_CAP_DISPLAY ? 32 : 8);
     return 0;
 }
 // The Astra: macOS's display takes its modes from the monitor on the card, and picks one through the accelerator's DISPLAY.
