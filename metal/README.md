@@ -51,7 +51,7 @@ fails at pipeline creation with an error.
   a shared buffer's `-contents`, the CPU can't see its memory, so what the GPU
   writes isn't read back. The first call copies it, and from then on the buffer
   is kept in step as above. `PECTIN_POLARIS_UNREAD=0` turns this off.
-  `PECTIN_POLARIS_STATS=1` lists what is still read back, by kernel and size.
+  `PECTIN_POLARIS_STATS=1` lists what still crosses PCIe, by kind and size.
 - **Managed buffers copy only what the app asks for.** With
   `MTLStorageModeManaged`, `didModifyRange:` says what goes to VRAM and
   `synchronizeResource:` what comes back, so nothing is hashed or read back
