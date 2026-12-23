@@ -68,14 +68,15 @@ still builds it into its own kernel.
 You need a Pi that already runs macOS 27.2.1 (26B131) with a Pectin or Malum that has the **add-on slot**. Both have
 it on their main branch since Dec 22, 2026. On an older one, the installer says so and changes nothing.
 
-Metal compute needs nothing else. The desktop also needs a host that **shares its display** through the slot. Pectin's
-main branch does since `72c8b22`; Malum's doesn't yet. Without it, `windfall mirror` doesn't work, and a desktop drawn
-by the card is slow.
+Metal compute needs nothing else. The desktop also needs a host that **shares its display** through the slot. Both
+main branches do: Pectin's since `72c8b22`, Malum's since `d4f64e3`. Without it, `windfall mirror` doesn't work, and a
+desktop drawn by the card is slow.
 
 For the desktop, keep a monitor or an HDMI EDID emulator (dummy plug) in the Pi's own HDMI port: macOS stops drawing
 without one.
 
-Tested on a Pi 5 with an RX 460. Malum's slot has been tested on a Pi with a small test driver, but not with Windfall.
+Tested on a Pi 5 with an RX 460. Windfall hasn't been tried on a Pi with Malum yet: Malum's slot has only been tested
+there with a small test driver.
 
 Build the package on an Apple silicon Mac, with no Pectin or Malum checkout (Command Line Tools, and
 `brew install llvm lld meson ninja`):

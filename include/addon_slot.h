@@ -32,14 +32,17 @@ struct addon_slot {
     uint32_t reserved[2]; /* 0 */
 }; /* the rest is 0 in an empty slot and belongs to the tool */
 
-/* One screen's picture in RAM, as the display controller reads it, and its cursor. */
+/* One screen's picture in RAM, as the display controller reads it, and its cursor.
+ * Ask again for every picture and don't keep the address: a mode change or scanout_release moves the picture, and the
+ * old buffer is freed later. A picture is new if phys, flip, generation or swap changed. */
 struct addon_scanout {
     uint64_t phys; /* 32-bit XRGB */
     uint32_t width, height, pitch;
     uint32_t flip;   /* counts the host's flips; for scanout_target, the buffer's index */
     uint64_t cursor; /* 0: none */
     int32_t cursor_x, cursor_y;
-    uint32_t cursor_w, cursor_h, cursor_pitch, reserved;
+    uint32_t cursor_w, cursor_h, cursor_pitch;
+    uint32_t generation; /* changes when the buffers move or change size; 0: the host does not say */
     uint64_t swap; /* IOSurface ID of WindowServer's newest swap | swap count << 32; 0: unknown */
 };
 
@@ -51,10 +54,11 @@ struct addon_host {
     void *const *kext_lock; /* OSKext::sKextLock, to hold while classes register */
 
     /* The host's display, for a driver that mirrors it. All four or none (null). */
-    int (*scanout_view)(struct addon_scanout *out); /* what is on screen; 0: nothing */
-    /* The hidden buffer, to write a picture back; owner identifies the caller. Returns an IOReturn. */
+    int (*scanout_view)(struct addon_scanout *out); /* the newest picture, also without a monitor; 0: none */
+    /* The hidden buffer, to write a picture back; owner identifies the caller and is not 0. Returns an IOReturn.
+     * The host may take the display back at any time: the flip is then refused. */
     int32_t (*scanout_target)(uintptr_t owner, struct addon_scanout *out);
-    int (*scanout_flip)(uintptr_t owner, uint32_t index); /* show it; 0: refused */
+    int (*scanout_flip)(uintptr_t owner, uint32_t index); /* show the last target; 0: refused */
     void (*scanout_release)(uintptr_t owner);
 };
 
