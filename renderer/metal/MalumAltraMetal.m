@@ -4263,8 +4263,13 @@ extern void IOSurfaceRemoveValue(void *surface, void *key);
  * scanout buffer neither framebuffer holds (MALUM_GPU_SCANOUT) and says which; the tag tells the display driver
  * which buffer to show when it swaps this framebuffer to the screen. */
 static uint32_t gScanoutTag[2] = {~0u, ~0u};
-static void malum_scanout_tag(RavynV3DMTLTexture *tex, uint32_t fb, uint32_t slot) {
-    if (!fb || fb > 2 || slot > 3 || gScanoutTag[fb - 1] == slot - 1) return;
+static void malum_scanout_tag(RavynV3DMTLTexture *tex, uint32_t fb, uint32_t slot, int copied) {
+    if (!fb || fb > 2 || slot > 3) return;
+    /* the frame is in the surface too, for a second screen (without MALUM_GPU_SCANOUT_ONLY) */
+    if (gScanoutTag[fb - 1] == ~0u && slot && copied)
+        IOSurfaceSetValue(tex->_iosurface, (void *)[NSString stringWithUTF8String:"MalumScanoutCopied"],
+                          (void *)[NSString stringWithUTF8String:"1"]);
+    if (gScanoutTag[fb - 1] == slot - 1) return;
     gScanoutTag[fb - 1] = slot - 1;
     if (!slot) { /* this renderer has no scanout buffers: the driver shows the framebuffer itself */
         IOSurfaceRemoveValue(tex->_iosurface, (void *)[NSString stringWithUTF8String:"MalumScanoutSlot"]);
@@ -4332,7 +4337,7 @@ static int malum_gpu_present(RavynV3DMTLTexture *tex, uint32_t epoch) {
     if (gGpuFd >= 0 && malum_gpu_msg(MG_PRESENT, &p, sizeof p, NULL, 0) == 0 && malum_gpu_reply(&r) == 0 &&
         r.status == 0) {
 #if TARGET_ALTRA
-        malum_scanout_tag(tex, p.slot, r.slot);
+        malum_scanout_tag(tex, p.slot, r.slot, r.w != 0);
 #endif
         size_t bpp = (tex->_pixelFormat == 115u || tex->_pixelFormat == 113u) ? 8 : 4;
         uint32_t x1 = r.x + r.w, y1 = r.y + r.h;
