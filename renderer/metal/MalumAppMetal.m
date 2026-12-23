@@ -181,6 +181,7 @@ static void app_setup(const void *cmd, size_t len) {
 /* the whole stream, cut between commands where it is too long. The first failure goes to err; out gets the last reply */
 static int app_run(const uint8_t *b, size_t len, char *err, size_t errlen, void *out, size_t outlen) {
     int rc = 0;
+    len = (len + 7) & ~7ul; /* commands count in 8 bytes: a remainder would wrap `left` below, endlessly */
     if (errlen) err[0] = 0;
     os_unfair_lock_lock(&gApp.lock);
     for (int part = gApp.setup_len ? 0 : 1; part < 2 && rc >= 0; part++) {
@@ -575,7 +576,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
         return;
     }
     NSUInteger most = (MA_DATA_SIZE - 4096) / line;
-    struct ma_tex_io *m = malloc(sizeof *m + (src ? line * (rows < most ? rows : most) : 0));
+    struct ma_tex_io *m = calloc(1, sizeof *m + (src ? line * (rows < most ? rows : most) : 0) + 7); /* app_run rounds up */
     for (NSUInteger z = 0; z < depth; z++)
         for (NSUInteger y = 0; y < rows;) {
             NSUInteger n = rows - y < most ? rows - y : most;
