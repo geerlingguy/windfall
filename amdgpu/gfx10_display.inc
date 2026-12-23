@@ -75,7 +75,7 @@ bool read_edid(const Gpu &g, const Hdmi &port, uint32_t block, uint8_t *out) {
 }
 
 // The firmware's memory, in the part of VRAM this code keeps for itself: 64 KiB per window.
-constexpr uint64_t kDmub = 208 * kMiB, kDmubWindow = 0x10000;
+constexpr uint64_t kDmub = 208 * kMiB, kDmubWindow = 0x10000, kDmubRom = kDmub + 5 * kDmubWindow; // the ROM takes 128 KiB
 constexpr uint32_t kInboxBytes = 0x2000, kInboxCmd = 64;
 constexpr uint32_t kDmubCw3 = 0x63000000, kDmubCw4 = 0x64000000, kDmubCw5 = 0x65000000, kDmubCw6 = 0x66000000;
 
@@ -110,7 +110,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     Image image;
     if (!cut(file, "display controller", GFX_FW_TYPE_DMUB, at, code, image)) return false;
     if (image.data.size() > kMiB || bss > kDmubWindow || (bss && at + code + bss > file.size()) ||
-        vbios.romBytes > kDmubWindow || !vbios.rom)
+        vbios.romBytes > kMiB || !vbios.rom)
         return printf("The display firmware has an unknown layout\n"), false;
     if (!g.rd(REG(MP0, MP0_SMN_C2PMSG_81))) return printf("The PSP does not run: run gfx-init first\n"), false;
     const uint32_t cntl = REG(DMU, DMCUB_CNTL), gpint = REG(DMU, DMCUB_GPINT_DATAIN1), soft = REG(DMU, MMHUBBUB_SOFT_RESET);
@@ -133,7 +133,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
 
     // dmub_dcn30_setup_windows; the PSP set up windows 0 and 1 (code and stack) itself
     g.fill(kDmub, 5 * kDmubWindow, 0);
-    g.copy(kDmub, vbios.rom, vbios.romBytes);
+    g.copy(kDmubRom, vbios.rom, vbios.romBytes);
     if (bss) g.copy(kDmub + 4 * kDmubWindow, file.data() + at + code, bss);
     g.flush();
     const auto window = [&](uint32_t offLo, uint32_t offHi, uint32_t base, uint32_t top, uint64_t vram, uint32_t from,
@@ -147,7 +147,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     window(REG(DMU, DMCUB_REGION3_CW##n##_OFFSET), REG(DMU, DMCUB_REGION3_CW##n##_OFFSET_HIGH),                         \
            REG(DMU, DMCUB_REGION3_CW##n##_BASE_ADDRESS), REG(DMU, DMCUB_REGION3_CW##n##_TOP_ADDRESS), vram, from, bytes)
     WINDOW(2, kDmub + 4 * kDmubWindow, 0x60000000 + code - 0x200, bss); // PSP_HEADER_BYTES and PSP_FOOTER_BYTES
-    WINDOW(3, kDmub, kDmubCw3, vbios.romBytes);
+    WINDOW(3, kDmubRom, kDmubCw3, vbios.romBytes);
     WINDOW(4, kDmub + kDmubWindow, kDmubCw4, 2 * kInboxBytes);
     WINDOW(5, kDmub + 2 * kDmubWindow, kDmubCw5, kDmubWindow);
     WINDOW(6, kDmub + 3 * kDmubWindow, kDmubCw6, kDmubWindow);
