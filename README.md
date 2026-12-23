@@ -37,7 +37,8 @@ Tested cards:
 |---|:---:|:---:|:---:|
 | Raspberry Pi 5 | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p only |
+| Desktop on the card's HDMI | ✅ | ✅ | ✅ |
+| Changing resolution in macOS | ❌ | ❌ | ✅ 4K at 60 Hz untested |
 | Metal compute | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ |
 | Metal graphics in apps | Untested | Untested | ✅ |
