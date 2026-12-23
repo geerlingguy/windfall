@@ -20,6 +20,9 @@ int gfx11_firmware_check(const char *fwDir);
 // Loads the firmware through the PSP, starts the GFX ring in VRAM and runs the ring, fence and shader tests. Needs a
 // posted card whose PSP has not been started since its last reset. Returns 0 when all pass.
 int gfx11_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power = {});
+// Resets the whole card through its SMU if its PSP runs; a bus reset does not stop the PSP on this chip. Afterwards the
+// card needs its PCI configuration restored, and posting.
+int gfx11_reset(const Bus &bus);
 // Prints clocks, load, temperatures, power and fan of a started card.
 int gfx11_clocks(const Bus &bus);
 

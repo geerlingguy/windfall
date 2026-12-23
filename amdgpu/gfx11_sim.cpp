@@ -58,7 +58,7 @@ struct Card {
     std::vector<uint32_t> boot, loaded; // bootloader commands and firmware types, in order
     uint64_t rptr = 0;
     unsigned problems = 0, dispatches = 0;
-    bool toc = false, tmr = false, smu = false, autoload = false, table = false, btc = false;
+    bool toc = false, tmr = false, smu = false, autoload = false, table = false, btc = false, reset = false;
     uint64_t allowed = 0, features = 0, driver = 0;
     uint32_t memory = 0, watts = 0; // the clock it is held at, the power limit
     uint32_t started[3] = {};       // where PFP, ME and MEC begin, latched by a reset
@@ -118,7 +118,7 @@ struct Card {
         switch (cmd->cmd_id) {
         case GFX_CMD_ID_LOAD_TOC:
             toc = true;
-            cmd->resp.tmr_size = 0x1300000;
+            cmd->resp.tmr_size = 0xa700000;
             break;
         case GFX_CMD_ID_SETUP_TMR: {
             const auto &t = cmd->cmd.cmd_setup_tmr;
@@ -126,7 +126,7 @@ struct Card {
             const uint64_t pa = uint64_t(t.system_phy_addr_hi) << 32 | t.system_phy_addr_lo;
             at(mc), at(mc + t.buf_size - 4);
             if (!toc || smu) bad("trusted memory belongs between the TOC and the SMU", cmd->cmd_id);
-            if (mc & 0xfffff || t.buf_size != 0x1300000) bad("trusted memory misplaced", mc);
+            if (mc & 0xfffff || t.buf_size != 0xa700000) bad("trusted memory misplaced", mc);
             if (pa - kFbPa != mc - kFbMc) bad("trusted memory's physical address is wrong", pa);
             tmr = true;
             break;
@@ -260,6 +260,10 @@ struct Card {
         if (r == REG(MP0, MP0_SMN_C2PMSG_67)) psp_ring(v);
         if (r == REG(MP1, MP1_SMN_C2PMSG_66))
             reg[REG(MP1, MP1_SMN_C2PMSG_90)] = smu_message(v, reg[REG(MP1, MP1_SMN_C2PMSG_82)], reg[REG(MP1, MP1_SMN_C2PMSG_82)]);
+        if (r == REG(MP1, MP1_SMN_C2PMSG_75)) {
+            if (v != 2 || !smu) bad("not the reset message", v);
+            reset = true, reg[REG(MP1, MP1_SMN_C2PMSG_54)] = PPSMC_Result_OK;
+        }
         if (r == REG(GC, CP_ME_CNTL)) {
             if (v & CP_ME_CNTL__PFP_PIPE0_RESET_MASK) started[0] = reg[REG(GC, CP_PFP_PRGRM_CNTR_START)];
             if (v & CP_ME_CNTL__ME_PIPE0_RESET_MASK) started[1] = reg[REG(GC, CP_ME_PRGRM_CNTR_START)];
@@ -465,7 +469,8 @@ int main(int argc, char **argv) {
         if (goes_on(Fault(f))) pass = pass && card.dispatches == 2;
         if (f == NONE)
             pass = pass && card.memory == 1124 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
-                   !pectin::amdgpu::gfx11_clocks(bus) && !card.problems;
+                   !pectin::amdgpu::gfx11_clocks(bus) && !card.problems &&
+                   !pectin::amdgpu::gfx11_reset(bus) && card.reset;
         if (f >= NO_FAN) pass = pass && !card.features; // no clocks above the boot clocks without every limit
         check(kFaultNames[f], pass);
     }

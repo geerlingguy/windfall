@@ -78,8 +78,8 @@ constexpr uint64_t kGfxWb = kGfxRing + kRingBytes; // +0 read pointer, +64 write
 constexpr uint64_t kCsb = kGfxWb + 0x1000;
 constexpr uint64_t kShader = kCsb + 0x4000, kShaderOut = kShader + 0x1000;
 constexpr uint64_t kIb = kShaderOut + 0x8000;
-constexpr uint64_t kTmr = 192 * kMiB; // the PSP's own memory; its size comes from the TOC
 constexpr uint64_t kWorkEnd = 224 * kMiB;
+constexpr uint64_t kTmr = 256 * kMiB; // the PSP's own memory, maybe past the BAR; the TOC gives its size (167 MiB on a W7700)
 
 constexpr uint32_t kPspRingBytes = 0x1000;
 constexpr uint32_t kFwCap2StageTraining = 0x400; // ATOM_FIRMWARE_CAP_ENABLE_2STAGE_BIST_TRAINING
@@ -662,7 +662,7 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     uint32_t tmr = 0;
     if (!psp_command(g, "TOC", cmd, &tmr)) return false;
     printf("  the PSP wants %u KiB for its trusted memory\n", tmr >> 10);
-    if (!tmr || kTmr + tmr > kWorkEnd) return false;
+    if (!tmr || kTmr + tmr > g.memBytes / 2) return false;
 
     // Before the SMU here: 13.0.10 has no pmfw_centralized_cstate_management
     cmd = {};
@@ -1154,6 +1154,23 @@ int gfx11_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, 
         print_state(g, gfx);
     }
     printf("\n===== Results =====\nRESULT: %s\n", ok ? "the ring, fence and compute shader tests passed" : "FAILED");
+    return ok ? 0 : 1;
+}
+
+int gfx11_reset(const Bus &bus) {
+    Gpu g(bus);
+    if (!open_gpu(g, false)) return 1;
+    if (!g.psp_runs()) return printf("The PSP does not run: no reset needed\n"), 0;
+    // smu_v13_0_0_mode1_reset: 13.0.10 takes it through the SMU's debug mailbox
+    const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_54);
+    g.wr(response, 0);
+    g.wr(REG(MP1, MP1_SMN_C2PMSG_53), 0);
+    g.wr(REG(MP1, MP1_SMN_C2PMSG_75), 2); // DEBUGSMC_MSG_Mode1Reset, smu_v13_0_0_ppt.c
+    const bool answered = wait_for([&] { return g.rd(response) != 0; }, 1000);
+    const uint32_t v = g.rd(response);
+    sleep_us(500000); // SMU13_MODE1_RESET_WAIT_TIME_IN_MS
+    const bool ok = answered && (v == PPSMC_Result_OK || v == 0xffffffff);
+    printf("Mode 1 reset: %s (response 0x%x). The card's PCI configuration is lost now: scan its bus again\n", ok ? "sent" : "NOT TAKEN", v);
     return ok ? 0 : 1;
 }
 
