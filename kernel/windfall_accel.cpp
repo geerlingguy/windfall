@@ -65,6 +65,7 @@ struct Accel {
     uint32_t rptrReg, wptrReg, hdpFlushReg, hdpInvalidateReg; // GFX8's until HANDOFF brings others
     uint32_t blockCount, caps;
     const void *hostCtx;
+    void (*startDma)();
     Block *blocks; // kMaxBlocks
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     Host *hosts; // kMaxHosts
@@ -292,6 +293,9 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
         const uint64_t bytes = in[13] << 20;
         if (a->vramBytes > bytes) a->vramBytes = bytes; // the BAR is the next power of two
         set_vram_size(a, uint32_t(in[13]));
+#if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
+        if (a->startDma) a->startDma();
+#endif
         a->ready = true;
         return kIOReturnSuccess;
     }
@@ -683,6 +687,7 @@ void publish(const Card &card) noexcept {
 #if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
     a->hostPa = card.hostPa;
     a->hostBytes = card.hostBytes;
+    a->startDma = card.startDma;
 #endif
 #if WF_HOST_LATE_POST
     a->nub = card.nub;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 // RDNA2 (GFX10.3) bring-up for pectin-amdgpu: Navi 22 (RX 6700 XT) from posted to a compute shader.
-// Everything the GPU touches lives in VRAM: no bus mastering, no host memory, no interrupts.
+// Everything the start touches lives in VRAM: no bus mastering, no interrupts. The page table for clients also maps
+// Bus::hostBus, which the card can reach once the kernel turns bus mastering on (HANDOFF).
 #include "gfx8.hpp"
 
 namespace pectin::amdgpu {

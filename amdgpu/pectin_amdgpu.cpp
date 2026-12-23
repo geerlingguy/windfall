@@ -436,6 +436,21 @@ bool gpu_running() {
     return ok;
 }
 
+// The host window (HOST), or nothing. A GFX10 page table must map it before the kernel lets the card use it.
+void host_window(pectin::amdgpu::Bus &bus) {
+    if (!(kernel_caps() & WF_CAP_HOST_WINDOW)) return;
+    const io_connect_t conn = open_accelerator();
+    uint64_t out[2] = {};
+    uint32_t n = 2;
+    if (IOConnectCallScalarMethod(conn, WF_SEL_HOST, nullptr, 0, out, &n) == KERN_SUCCESS) {
+        bus.hostBus = out[0];
+        bus.hostBytes = out[1];
+        printf("Host window for clients: 0x%llx, %llu MiB\n", (unsigned long long)out[0],
+               (unsigned long long)out[1] >> 20);
+    }
+    IOServiceClose(conn);
+}
+
 // Root: gives the GFX ring that gfx_init started to the kernel.
 void hand_off(const pectin::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
@@ -1615,6 +1630,7 @@ void open_hardware(Device &dev) {
 void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"); }
 #endif
 void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
+void host_window(pectin::amdgpu::Bus &) {}
 uint32_t kernel_caps() { return 0; }
 bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
@@ -2563,8 +2579,8 @@ uint32_t vram_width(const Device &dev) {
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check) {
-    const pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
-                                  dev.revision};
+    pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
+                            dev.revision};
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
     uint16_t at = 0;
@@ -2585,6 +2601,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
+        host_window(bus);
         pectin::amdgpu::Handoff h{};
         if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, h)) return r;
         hand_off(h);

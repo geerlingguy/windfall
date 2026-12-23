@@ -26,6 +26,7 @@ namespace {
 
 constexpr uint64_t kBar = 256u << 20, kMem = 12272ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
+constexpr uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the host window
 
 // The card's own bases. HDP is not where Linux's header has it, to show that the discovery table is used.
 enum { GC, MMHUB, HDP, NBIO, MP0, MP1, kIps };
@@ -67,6 +68,19 @@ struct Card {
             return &sink;
         }
         return mc - kFbMc < kBar ? &vram[(mc - kFbMc) / 4] : &high[mc - kFbMc];
+    }
+
+    // VMID 1 reaches exactly the host window's pages, snooped, and only through the page table.
+    void check_host() {
+        const uint32_t lo = REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32);
+        const uint64_t table = ((uint64_t(reg[lo + 1]) << 32 | reg[lo]) & ~0xfffull) - kFbPa + kFbMc;
+        for (uint64_t va = 0; va < kFbMc; va += 2u << 20) {
+            const uint32_t *e = at(table + (va >> 21) * 8);
+            const uint64_t pte = uint64_t(e[1]) << 32 | e[0];
+            const bool in = va >= kHost && va < kHost + kHostBytes;
+            if (in ? (pte & 0xfffffffff077ull) != (va | 0x77) || !(pte >> 54 & 1) : pte != 0)
+                return bad("wrong page table entry below VRAM", va);
+        }
     }
 
     // Dword at a GPU address: VMID 0 has one flat page table and sees VRAM directly, VMID 1 one level of 2 MiB pages.
@@ -328,9 +342,11 @@ int main(int argc, char **argv) {
     for (int f = 0; f < kFaults; ++f) {
         printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);
         Card c{Fault(f)};
-        const pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar,
-                                      0x73df, 0xc1};
+        pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar, 0x73df,
+                                0xc1};
+        bus.hostBus = kHost, bus.hostBytes = kHostBytes;
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], {0x400, 0});
+        if (f == NONE) c.check_host();
         const bool ok = !c.problems && (f == NONE ? r == 0 && c.dispatches == 2 : r != 0);
         printf("SIM %s: %s\n", ok ? "PASS" : "FAIL", kFaultNames[f]);
         failed += !ok;

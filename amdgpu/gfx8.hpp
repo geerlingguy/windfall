@@ -28,6 +28,8 @@ struct Bus {
     // gfx_init: when set, power management (Linux SMU7 powerplay, pm/) is
     // enabled right after the SMU loads the microcode, as amdgpu orders it.
     const pectin_pm_host *pm = nullptr;
+    // gfx10_init: host memory the kernel lets the card reach (HOST), mapped for clients at its bus address
+    uint64_t hostBus = 0, hostBytes = 0;
 };
 
 // Polaris 10/20/30 (RX 470/480/570/580/590): 4 shader engines, 256-bit memory.

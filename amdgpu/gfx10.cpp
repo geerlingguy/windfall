@@ -12,6 +12,7 @@
  * Differences from Linux, all to keep the GPU inside its own VRAM:
  *  - Firmware images, the PSP ring, the GFX ring, fences and the GART table are in VRAM; the GART is empty
  *    and faulting accesses go to a page of VRAM instead of host memory.
+ *    Clients can also reach the host window, if the kernel has one; bus mastering starts only at HANDOFF.
  *  - The GFX ring runs on CP_RB0 without a doorbell, KIQ or MEC, and in VMID 0.
  *  - No SMU features (clock and power management), clock gating or interrupts yet.
  */
@@ -539,8 +540,18 @@ bool start_memory_hubs(Gpu &g) {
         printf("VRAM lies too high for the page table (MC 0x%llx)\n", (unsigned long long)g.fbMc);
         return false;
     }
+    // The host window is there too, at its bus address: AMDGPU_PTE_SYSTEM and SNOOPED, as Linux maps cached host memory.
+    const uint64_t host = g.bus.hostBus, hostEnd = host + g.bus.hostBytes;
+    if ((host | hostEnd) % kHugePage || hostEnd < host || hostEnd > g.fbMc) {
+        printf("The host window 0x%llx+0x%llx does not fit the page table\n", (unsigned long long)host,
+               (unsigned long long)g.bus.hostBytes);
+        return false;
+    }
     for (uint64_t va = 0; va < vmEnd; va += kHugePage) {
-        const uint64_t e = va < g.fbMc ? 0 : g.pa(va - g.fbMc) | 0x71 | 9u << 7 | 1ull << 54;
+        constexpr uint64_t bits = 0x71 | 9u << 7 | 1ull << 54;
+        const uint64_t e = va >= g.fbMc                ? g.pa(va - g.fbMc) | bits
+                           : va >= host && va < hostEnd ? va | bits | 6
+                                                        : 0;
         g.vw(kVmTable + va / kHugePage * 8, uint32_t(e));
         g.vw(kVmTable + va / kHugePage * 8 + 4, uint32_t(e >> 32));
     }

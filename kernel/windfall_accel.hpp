@@ -41,6 +41,7 @@ struct Card {
     const void *hostCtx;     // passed to the host's scanout functions
     uint32_t capsOff;        // WF_CAP_* bits this build has but this machine does not
     bool acceleratorOnly;    // never an IOGPU, whatever WF_HOST_IOGPU says
+    void (*startDma)() = nullptr; // called at a GFX10 card's HANDOFF, once its page table is in place: bus mastering on. Or null
 };
 
 void publish(const Card &card) noexcept;
