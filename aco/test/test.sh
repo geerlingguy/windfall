@@ -13,7 +13,7 @@ trap 'rm -rf "$OUT"' EXIT
 
 mapfile -t LIBS < "$ROOT/mesa.libs"
 LLVM_LIB="$("$LLVM_CONFIG" --libdir)"
-cc -std=gnu11 -O1 -Wall -Wextra -I"$HERE/.." -c "$HERE/texture_test.c" -o "$OUT/texture_test.o"
+cc -std=gnu11 -O1 -Wall -Wextra -I"$HERE/.." -I"$HERE/../../amdgpu" -c "$HERE/texture_test.c" -o "$OUT/texture_test.o"
 # shellcheck disable=SC2046
 c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
