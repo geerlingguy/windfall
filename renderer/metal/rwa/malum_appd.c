@@ -127,8 +127,11 @@ static char named[200]; /* what the failing command was about */
 
 static struct obj *get(uint32_t id, int kind) {
     struct obj *o = id && id < n_objs ? objs[id] : NULL;
-    return o && o->kind == kind ? o : NULL;
+    return o && o->kind == kind && (kind != K_TEXTURE || o->tex) ? o : NULL;
 }
+/* a texture that could not be made: its ID stays taken, and work that names it is refused, not run without it */
+static int lost(uint32_t id) { return id && id < n_objs && objs[id] && objs[id]->kind == K_TEXTURE && !objs[id]->tex; }
+#define NO_TEXTURE "a texture that could not be made"
 static struct obj *put(uint32_t id, int kind) {
     if (!id || id > 1u << 22) return NULL;
     if (id >= n_objs) {
@@ -244,6 +247,7 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
         const struct rwa_texture_decl *d = &p->decl[stage][i];
         if (d->index >= MA_TEXS) continue;
         struct obj *o = get(s->tex[d->index], K_TEXTURE);
+        if (lost(s->tex[d->index])) return bad(NO_TEXTURE);
         if (!o) {
             b->tex[d->index] = nothing(d);
             continue;
@@ -416,6 +420,7 @@ static int begin_pass(const struct ma_pass *m) {
     for (unsigned i = 0; i < pass.colors; i++) {
         struct obj *t = get(pass.color[i].tex, K_TEXTURE);
         level[i] = pass.color[i].level;
+        if (lost(pass.color[i].tex)) return bad(NO_TEXTURE);
         if (!t) continue;
         layer[i] = pass.color[i].slice += t->slice;
         if (tex_in(t)) return -1;
@@ -424,6 +429,7 @@ static int begin_pass(const struct ma_pass *m) {
         memcpy(value[i], pass.color[i].color, sizeof value[i]);
         if (pass.color[i].clear) mask |= 1u << i;
     }
+    if (lost(pass.depth) || lost(pass.stencil)) return bad(NO_TEXTURE);
     struct obj *d = get(pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
     if (d) depth = d->tex;
     if (!mask && !pass.clear_depth && !pass.clear_stencil) return 0;
@@ -451,14 +457,16 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     unsigned colors = ps->colors > 8 ? 8 : ps->colors;
     for (unsigned i = 0; i < colors; i++) {
         struct obj *t = get(ps->color[i].tex, K_TEXTURE);
+        if (lost(ps->color[i].tex)) return bad(NO_TEXTURE);
         if (t) w->color[i] = t->tex;
         w->level[i] = ps->color[i].level;
         w->layer[i] = ps->color[i].slice;
     }
+    if (lost(ps->depth) || lost(ps->stencil)) return bad(NO_TEXTURE);
     struct obj *z = get(ps->depth ? ps->depth : ps->stencil, K_TEXTURE), *ds = get(m->depth_state, K_DEPTH);
     struct obj *ib = get(m->index, K_BUFFER), *ind = get(m->indirect, K_BUFFER);
     if (m->index_type != ~0u) {
-        if (!ib) return bad("an indexed draw without its indices");
+        if (!ib || !ib->buf) return bad("an indexed draw without its indices");
         dp->index_buffer = ib->buf;
         dp->index_type = m->index_type;
         dp->index_buffer_offset = m->index_offset;
@@ -809,6 +817,7 @@ static int copy(const struct ma_copy *m) {
     if (settle()) return -1;
     struct obj *sb = get(m->src, K_BUFFER), *db = get(m->dst, K_BUFFER);
     struct obj *st = get(m->src, K_TEXTURE), *dt = get(m->dst, K_TEXTURE);
+    if (lost(m->src) || lost(m->dst)) return bad(NO_TEXTURE);
     if ((st && tex_in(st)) || (dt && tex_in(dt))) return -1;
     if (dt) tex_dirty(dt);
     switch (m->h.type) {
@@ -823,11 +832,11 @@ static int copy(const struct ma_copy *m) {
         memset(db->p + m->dst_offset, (int)m->value, m->bytes);
         return 0;
     case MA_COPY_BT:
-        if (!sb || !dt) return bad("a copy without its ends");
+        if (!sb || !sb->buf || !dt) return bad("a copy without its ends");
         return rwa_buffer_texture_copy(sb->buf, m->src_offset, m->row, m->image, dt->tex, m->dst_slice + dt->slice,
                                        m->dst_level, m->dst_origin, m->size, 1, why, sizeof why);
     case MA_COPY_TB:
-        if (!st || !db) return bad("a copy without its ends");
+        if (!st || !db || !db->buf) return bad("a copy without its ends");
         return rwa_buffer_texture_copy(db->buf, m->dst_offset, m->row, m->image, st->tex, m->src_slice + st->slice,
                                        m->src_level, m->src_origin, m->size, 0, why, sizeof why);
     case MA_COPY_TT:
@@ -876,9 +885,10 @@ static int make_texture(const struct ma_texture *m) {
 }
 static int make_view(const struct ma_view *m) {
     struct obj *of = get(m->of, K_TEXTURE), *o;
-    if (!of || !of->tex) return bad("a view of no texture");
-    snprintf(named, sizeof named, "view of format %u as %u type %u", of->shape.pixel_format, m->format, m->type);
     if (!(o = put(m->id, K_TEXTURE))) return bad("a texture ID in use");
+    snprintf(named, sizeof named, "view as %u type %u", m->format, m->type);
+    if (!of) return bad("a view of no texture"); /* the view is then lost() too */
+    snprintf(named, sizeof named, "view of format %u as %u type %u", of->shape.pixel_format, m->format, m->type);
     o->root = of->root;
     o->slice = of->slice + m->slice;
     o->shape = of->shape;
