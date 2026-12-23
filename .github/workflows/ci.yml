@@ -44,6 +44,8 @@ jobs:
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_xr.c -lm -o /tmp/xr && /tmp/xr
+      - name: Starting an app's renderer
+        run: cc -Wall -Wextra -Irenderer/metal/rwa renderer/test/test_app_start.c -o /tmp/app-start && /tmp/app-start
       - uses: actions/cache@v4
         with:
           path: build/linux-pm-v6.18
