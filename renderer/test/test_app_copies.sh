@@ -17,12 +17,16 @@ sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build
     mkdir -p mesa
-    curl -fsSL "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$mesa/mesa-$mesa.tar.gz" | tar xz -C mesa --strip-components 1
+    [ -f "mesa-$mesa.tar.gz" ] || { # GitLab limits how often: kept, and asked again
+        curl -fsSL --retry 6 --retry-delay 10 -o mesa.tmp "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$mesa/mesa-$mesa.tar.gz"
+        mv mesa.tmp "mesa-$mesa.tar.gz"
+    }
+    tar xzf "mesa-$mesa.tar.gz" -C mesa --strip-components 1
     (cd mesa && GIT_CEILING_DIRECTORIES="$(dirname "$PWD")" git apply "${patches[0]}")
     mkdir -p mesa/src/compiler/air
     for f in air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c \
              air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h; do
-        curl -fsSL -o "mesa/src/compiler/air/$f" "https://raw.githubusercontent.com/elkir0/darwintv/$air/tools/gpu/air/$f"
+        curl -fsSL --retry 3 -o "mesa/src/compiler/air/$f" "https://raw.githubusercontent.com/elkir0/darwintv/$air/tools/gpu/air/$f"
     done
     for p in "${patches[@]:1}"; do patch -s -d mesa/src/compiler/air -p1 < "$p"; done
     echo "$sum" > mesa/.sum

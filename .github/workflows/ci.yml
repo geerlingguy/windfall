@@ -68,6 +68,10 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/test.sh
       - name: Linked visible functions
         run: LLVM_CONFIG=llvm-config-21 aco/test/linked.sh
+      - uses: actions/cache@v4
+        with:
+          path: build/app-copies/mesa-*.tar.gz
+          key: app-copies-mesa-a2ca0acb
       - name: An app's memory copied to the renderer and back
         run: LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh build/app-copies
       - name: Compile the built-in kernels
