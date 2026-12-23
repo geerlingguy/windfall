@@ -46,9 +46,10 @@ for f in main.c mesa/src/compiler/air/air_metal.c "$wf/renderer/metal/rwa/malum_
     eval "clang $defs -DTARGET_ALTRA=1 -DGALLIUM_LLVMPIPE -DGALLIUM_SOFTPIPE $inc -O2 -g -std=gnu11 -w -c '$f' -o '$(basename "$f" .c).o'"
 done
 llvm="$("$LLVM_CONFIG" --libdir)"
+# Mesa uses libdrm where it is installed
 # shellcheck disable=SC2046
 clang++ main.o air_metal.o malum_appd.o air_stitch.o -Wl,--start-group "${libs[@]/#/build/}" -Wl,--end-group -L"$llvm" \
-    $("$LLVM_CONFIG" --libs) -Wl,-rpath,"$llvm" -lz -lexpat -ldl -lm -lpthread -o gpud
+    $("$LLVM_CONFIG" --libs) -Wl,-rpath,"$llvm" $(pkg-config --libs libdrm 2>/dev/null) -lz -lexpat -ldl -lm -lpthread -o gpud
 # the shaders: a module each, from the parts of app_copies.ll
 for n in add corner plain; do
     { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_copies.ll" | grep -v '^;;;'; } |
