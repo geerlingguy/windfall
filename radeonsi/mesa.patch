@@ -23,6 +23,21 @@ index 68f083273df..aad36a4ef92 100644
  
  if with_clc
    subdir('clc')
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_format_soa.c b/src/gallium/auxiliary/gallivm/lp_bld_format_soa.c
+index f72c8bdb6fa..4f7bcbe75f2 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_format_soa.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_format_soa.c
+@@ -1142,6 +1142,10 @@ lp_build_store_rgba_soa(struct gallivm_state *gallivm,
+ 
+       assert(num_stores == 4 || num_stores == 2);
+       /* we can transpose and store at the same time */
++   } else if (format == PIPE_FORMAT_R8G8B8A8_SRGB || format == PIPE_FORMAT_B8G8R8A8_SRGB) {
++      LLVMValueRef rgba[4] = { rgba_in[0], rgba_in[1], rgba_in[2], rgba_in[3] };
++      packed[0] = lp_build_float_to_srgb_packed(gallivm, format_desc, type, rgba);
++      num_stores = 1;
+    } else if (format == PIPE_FORMAT_R11G11B10_FLOAT) {
+       packed[0] = lp_build_float_to_r11g11b10(gallivm, rgba_in);
+       num_stores = 1;
 diff --git a/src/gallium/auxiliary/gallivm/lp_bld_init.c b/src/gallium/auxiliary/gallivm/lp_bld_init.c
 index 6cb90a95048..4e19be6886c 100644
 --- a/src/gallium/auxiliary/gallivm/lp_bld_init.c
@@ -172,6 +187,19 @@ index 32248c44c8f..a2d9e748151 100644
  #if LLVM_VERSION_MAJOR >= 18
        strcpy(passes, "sroa,early-cse,simplifycfg,reassociate,mem2reg,instsimplify,instcombine<no-verify-fixpoint>");
  #else
+diff --git a/src/gallium/drivers/llvmpipe/lp_screen.c b/src/gallium/drivers/llvmpipe/lp_screen.c
+index 3c10e77db13..c1cd7e91cf6 100644
+--- a/src/gallium/drivers/llvmpipe/lp_screen.c
++++ b/src/gallium/drivers/llvmpipe/lp_screen.c
+@@ -626,6 +626,8 @@ lp_storage_image_format_supported(enum pipe_format format)
+    case PIPE_FORMAT_R16_SNORM:
+    case PIPE_FORMAT_R8_SNORM:
+    case PIPE_FORMAT_B8G8R8A8_UNORM:
++   case PIPE_FORMAT_R8G8B8A8_SRGB: /* Metal lets shaders write these; the store encodes */
++   case PIPE_FORMAT_B8G8R8A8_SRGB:
+    case PIPE_FORMAT_A8_UNORM:
+       return true;
+    default:
 diff --git a/src/gallium/drivers/llvmpipe/lp_state_sampler.c b/src/gallium/drivers/llvmpipe/lp_state_sampler.c
 index 8c7be29b2f1..4815fe0d809 100644
 --- a/src/gallium/drivers/llvmpipe/lp_state_sampler.c
