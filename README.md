@@ -40,10 +40,8 @@ Tested cards:
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p only ([#54](https://github.com/geerlingguy/windfall/issues/54)) |
 | Metal compute | ✅ | ✅ | ✅ ([#42](https://github.com/geerlingguy/windfall/pull/42)) |
 | Metal textures | ✅ | ✅ | ✅ ([#58](https://github.com/geerlingguy/windfall/pull/58)) |
-| Metal graphics in apps | ❌ | ❌ | ❌ |
+| Metal graphics in apps | Untested | Untested | ✅ ([#78](https://github.com/geerlingguy/windfall/pull/78)) |
 | Power management | ✅ | ✅ | ✅ ([#50](https://github.com/geerlingguy/windfall/pull/50)) |
-
-The card draws the desktop, but not the graphics apps make with Metal: on the Altra, the CPU draws those.
 
 Other cards, all untested. The PCI ID decides, not the name on the box.
 
