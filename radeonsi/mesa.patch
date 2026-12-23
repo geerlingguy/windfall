@@ -32,18 +32,18 @@ index 6cb90a95048..4e19be6886c 100644
  
  
 +/* LLVM is slow on very large functions: CoreAnimation's do-everything shader takes 30 s at the usual level, 7 s unoptimized.
-+ * GALLIVM_PERF=nopt spares compute shaders: built unoptimized, they come back from the shader cache storing to address 0 */
++ * GALLIVM_PERF=nopt lowers the limit: RenderBox's shaders have 200 to 1000 blocks, ordinary ones about 10.
++ * It spares compute shaders: built unoptimized, they come back from the shader cache storing to address 0 */
 +bool
 +gallivm_module_unoptimized(LLVMModuleRef module)
 +{
 +   size_t len;
 +   const char *name = LLVMGetModuleIdentifier(module, &len);
-+   if ((gallivm_perf & GALLIVM_PERF_NO_OPT) && !(len >= 2 && name[0] == 'c' && name[1] == 's'))
-+      return true;
++   bool compute = len >= 2 && name[0] == 'c' && name[1] == 's';
 +   unsigned blocks = 0;
 +   for (LLVMValueRef f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f))
 +      blocks += LLVMCountBasicBlocks(f);
-+   return blocks > 2000;
++   return blocks > ((gallivm_perf & GALLIVM_PERF_NO_OPT) && !compute ? 100 : 2000);
 +}
 +
  static bool
