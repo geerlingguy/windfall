@@ -323,11 +323,12 @@ static int declare(struct obj *o, int stage, const uint8_t *bc, size_t size, con
     memcpy(o->decl[stage], d, n * sizeof *d);
     return 0;
 }
-static double now_ms(void) {
+static double clock_ms(clockid_t c) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    clock_gettime(c, &t);
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
+static double now_ms(void) { return clock_ms(CLOCK_MONOTONIC); }
 static int answer(const void *p, size_t n) {
     if (n > MA_DATA_SIZE) return bad("a reply that does not fit");
     memcpy(data, p, n);
@@ -1027,7 +1028,7 @@ static int serve(uint32_t id) {
             if (kill(app, 0) && errno == ESRCH) return 0;
             continue;
         }
-        double began = now_ms();
+        double began = now_ms(), cpu = clock_ms(CLOCK_PROCESS_CPUTIME_ID);
         unsigned cmds = 0;
         uint32_t len = ctl->len, refused = 0;
         ctl->out_len = 0;
@@ -1035,6 +1036,8 @@ static int serve(uint32_t id) {
         if (len > MA_DATA_SIZE) len = 0;
         memcpy(in, data, len);
         warm_scan(in, len);
+        double longest = now_ms() - began;
+        char longest_name[sizeof named] = "the scan for new draws";
         for (uint32_t at = 0; at + sizeof(struct ma_cmd) <= len;) {
             const struct ma_cmd *c = (const void *)(in + at);
             if (c->len < sizeof *c || c->len > len - at) {
@@ -1043,7 +1046,14 @@ static int serve(uint32_t id) {
                 break;
             }
             why[0] = 0;
-            if (run(c, in + at + c->len)) {
+            double t0 = now_ms();
+            int failed = run(c, in + at + c->len);
+            double took = now_ms() - t0;
+            if (took > longest) {
+                longest = took;
+                memcpy(longest_name, named, sizeof named);
+            }
+            if (failed) {
                 if (!refused++) snprintf(ctl->err, sizeof ctl->err, "%s: %s", named, why);
                 if (logged++ < 300) printf("app %d: %s: %s\n", (int)app, named, why);
             }
@@ -1052,7 +1062,9 @@ static int serve(uint32_t id) {
         }
         warm_end();
         if (now_ms() - began > 200 && slow++ < 200)
-            printf("app %d: %u commands took %.0f ms\n", (int)app, cmds, now_ms() - began);
+            /* little processor time means a wait; work queued earlier counts for the command that waits for it */
+            printf("app %d: %u commands took %.0f ms, %.0f ms of processor time, longest %.0f ms in %s\n", (int)app, cmds,
+                   now_ms() - began, clock_ms(CLOCK_PROCESS_CPUTIME_ID) - cpu, longest, longest_name);
         ctl->refused = refused;
         ctl->status = refused != 0;
         done = want;
