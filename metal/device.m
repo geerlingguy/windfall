@@ -638,8 +638,34 @@ static struct {
     uint64_t commits, submits, asyncSubmits, dispatches, uploaded, staged;
     double hashT, readT, hostT;
     uint64_t hashed, readBytes, hostUp, hostDown;
-    uint64_t sharedBack, sharedSame, managedBack, managedWritten;
+    uint64_t sharedBack, sharedSame, managedBack, managedWritten, unreadWritten;
 } gStats;
+/* Which shared buffers are read back: by the kernel that wrote them and their size. Holds gpuLock. */
+static struct ReadBackStat {
+    char name[56];
+    uint64_t length, bytes, count;
+} gReadBacks[256];
+static uint32_t gReadBackCount;
+static const char *gFinishName; /* the operation being finished */
+static int gStatsOn;
+static void note_read_back(uint64_t length, uint64_t bytes) {
+    if (!gStatsOn) return;
+    const char *name = gFinishName ? gFinishName : "(-contents)";
+    uint32_t i = 0;
+    while (i < gReadBackCount && (gReadBacks[i].length != length || strncmp(gReadBacks[i].name, name, sizeof gReadBacks[i].name - 1))) ++i;
+    if (i == gReadBackCount) {
+        if (i == sizeof gReadBacks / sizeof gReadBacks[0]) return;
+        snprintf(gReadBacks[i].name, sizeof gReadBacks[i].name, "%s", name);
+        gReadBacks[i].length = length;
+        ++gReadBackCount;
+    }
+    gReadBacks[i].bytes += bytes;
+    ++gReadBacks[i].count;
+}
+static int read_back_order(const void *a, const void *b) {
+    const struct ReadBackStat *x = a, *y = b;
+    return x->bytes < y->bytes ? 1 : x->bytes > y->bytes ? -1 : 0;
+}
 static void print_stats(void) {
     fprintf(stderr,
             "[PectinPolaris] %llu commits, %llu submissions, %llu dispatches; upload %.1f ms (%.1f MiB, %.1f MiB "
@@ -657,6 +683,13 @@ static void print_stats(void) {
                     "%.1f MiB written\n",
             gStats.sharedBack / 1048576.0, gStats.sharedSame / 1048576.0, gStats.managedBack / 1048576.0,
             gStats.managedWritten / 1048576.0);
+    fprintf(stderr, "[PectinPolaris] shared buffers the app never asked for: %.1f MiB written, not read back\n",
+            gStats.unreadWritten / 1048576.0);
+    qsort(gReadBacks, gReadBackCount, sizeof gReadBacks[0], read_back_order);
+    for (uint32_t i = 0; i < gReadBackCount && i < 24; ++i)
+        fprintf(stderr, "[PectinPolaris]  read back %9.1f MiB in %6llu, buffers of %llu bytes, written by %s\n",
+                gReadBacks[i].bytes / 1048576.0, (unsigned long long)gReadBacks[i].count,
+                (unsigned long long)gReadBacks[i].length, gReadBacks[i].name);
 }
 static double now_s(void) {
     struct timespec ts;
@@ -960,6 +993,23 @@ static int batch_copy_rows(uint64_t dst, uint64_t dstEnd, uint32_t dstPitch, uin
         gTsNext = gCopyTag;
     }
     batch_dispatch(gPol.copy.codeOffset, &gPol.copy.h, table, NULL, groups, kFull);
+    return 1;
+}
+/* Adds a GPU fill of length bytes from any GPU address; dstEnd bounds the buffer. */
+static int batch_fill(uint64_t dst, uint64_t dstEnd, uint64_t length, uint8_t value) {
+    static const uint32_t kFull[3] = {0, 0, 0};
+    if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
+    PolarisBinding table[PACO_TABLE_SLOTS];
+    memset(table, 0, sizeof table);
+    const uint64_t word = dst & ~3ull;
+    const uint32_t first = (uint32_t)(dst & 3);
+    const uint64_t threads = (first + length + 3) / 4, local = gPol.fill.h.local[0];
+    const uint32_t params[4] = {first, (uint32_t)length, value * 0x01010101u, 0};
+    table[0] = (PolarisBinding){word, (uint32_t)(dstEnd - word)};
+    table[1] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
+    const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
+    gTsNext = "(blit fill)";
+    batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, NULL, groups, kFull);
     return 1;
 }
 static int batch_copy_mc(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcEnd, uint64_t length) {
@@ -1434,7 +1484,10 @@ static int polaris_open(io_service_t service) {
     gPol.ready = 1;
     polaris_trace_crashes();
     bar_width_from_env();
-    if (getenv("PECTIN_POLARIS_STATS")) atexit(print_stats);
+    if (getenv("PECTIN_POLARIS_STATS")) {
+        gStatsOn = 1;
+        atexit(print_stats);
+    }
     polaris_log("opened: VRAM %llu MiB (aperture %llu MiB), client area %llu MiB at aperture offset 0x%llx, "
                 "%llu MiB GPU-only above the aperture",
                 (unsigned long long)(gPol.vramTotal >> 20), (unsigned long long)(gPol.vramBytes >> 20),
@@ -1479,6 +1532,12 @@ static int polaris_open(io_service_t service) {
     struct { uint64_t start, end; } *_dirty; /* the CPU's changes since the last upload; under gDirtyLock */
     uint32_t _dirtyCount, _dirtyCap;
     uint64_t _gpuStart, _gpuEnd; /* what the GPU wrote since the last readback */
+    /* A shared buffer whose -contents nobody has called: the CPU can't see its memory, so it stays on the card. On a
+     * heap's block it covers every buffer in it. Goes to NO under gpuLock, or under gDirtyLock before first GPU use. */
+    BOOL _unread;
+    BOOL _gpuUsed;       /* a command buffer has used it; under gDirtyLock */
+    BOOL _vramSet;       /* its first contents are in VRAM */
+    BOOL _hostSet;       /* newBufferWithBytes: _host isn't zeros */
 }
 - (void)gpuWroteFrom:(uint64_t)start to:(uint64_t)end;
 @end
@@ -1506,6 +1565,7 @@ static void block_upload(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
     BOOL idle = NO;
     for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
         const uint64_t at = c * kChunk, n = MIN((uint64_t)kChunk, b->_hostBytes - at);
+        if (b->_unread && b->_chunkSynced[c]) continue; /* the CPU can't have changed it, and VRAM may be newer */
         const uint64_t h = hash_bytes_timed(b->_host + at, n);
         if (b->_chunkSynced[c] && h == b->_chunkHash[c]) continue;
         if (!idle) gpu_wait_idle(); /* a command buffer still running may read the old contents */
@@ -1615,6 +1675,49 @@ static void managed_read_back(PectinPolarisBuffer *b) {
     [b gpuWroteFrom:start to:end];
 }
 
+/* --- shared buffers nobody has asked the contents of --- */
+static BOOL unread_on(void) { /* PECTIN_POLARIS_UNREAD=0: read them back like any other, for comparisons */
+    static int on = -1;
+    if (on < 0) on = !getenv("PECTIN_POLARIS_UNREAD") || atoi(getenv("PECTIN_POLARIS_UNREAD"));
+    return on != 0;
+}
+/* The buffer whose _unread counts: a heap's block, or b itself. */
+static PectinPolarisBuffer *unread_root(PectinPolarisBuffer *b) { return b->_block ? b->_block : b; }
+/* A command buffer is about to use b: whether it is still unread, which then only -contents under gpuLock changes. */
+static BOOL unread_use(PectinPolarisBuffer *b) {
+    PectinPolarisBuffer *root = unread_root(b);
+    os_unfair_lock_lock(&gDirtyLock);
+    root->_gpuUsed = YES;
+    const BOOL unread = root->_unread;
+    os_unfair_lock_unlock(&gDirtyLock);
+    return unread;
+}
+/* First GPU use of an unread buffer: VRAM gets its initial bytes, zeros mostly. Queued before the commit's work. */
+static void unread_prepare(PectinPolarisBuffer *b) {
+    if (b->_vramSet) return;
+    if (!b->_hostSet) {
+        b->_vramSet = batch_fill(vram_mc(b->_offset), vram_mc(b->_offset + b->_allocLength), b->_allocLength, 0) != 0;
+    } else if (gHost.cpu && (b->_high || b->_hostBytes >= gHost.minBytes) && ring_upload(b->_offset, b->_host, b->_hostBytes)) {
+        gStats.uploaded += b->_hostBytes;
+        b->_vramSet = YES;
+    } else {
+        b->_vramSet = upload_bytes(b->_offset, b->_high, b->_host, b->_hostBytes) != 0;
+    }
+}
+/* The host copy catches up, and is kept in step from now on. Holds gpuLock, outside a batch. */
+static void unread_take(PectinPolarisBuffer *b) {
+    PectinPolarisBuffer *root = unread_root(b);
+    if (!root->_unread) return;
+    const uint64_t start = root->_gpuStart, end = root->_gpuEnd;
+    root->_gpuStart = root->_gpuEnd = 0;
+    if (end > start) {
+        if (root->_chunkHash) block_upload(root, start, end); /* parts of the block nothing has used yet */
+        gpu_wait_idle();
+        [root gpuWroteFrom:start to:end];
+    }
+    __atomic_store_n(&root->_unread, NO, __ATOMIC_RELEASE);
+}
+
 /* Read-only client memory above the aperture (a mmap'd model), for
  * PECTIN_POLARIS_VERIFY. Holds gpuLock or is set up before any commit. */
 enum { kVerifyMax = 64 };
@@ -1657,7 +1760,21 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     if (!strcmp(n, "MTLBuffer") || !strcmp(n, "MTLResource") || !strcmp(n, "MTLAllocation")) return YES;
     return [super conformsToProtocol:p];
 }
-- (void *)contents { return _host; }
+- (void *)contents {
+    if (!_host) return NULL;
+    PectinPolarisBuffer *root = unread_root(self);
+    if (!__atomic_load_n(&root->_unread, __ATOMIC_ACQUIRE)) return _host;
+    os_unfair_lock_lock(&gDirtyLock);
+    const BOOL used = root->_gpuUsed;
+    if (!used) __atomic_store_n(&root->_unread, NO, __ATOMIC_RELEASE);
+    os_unfair_lock_unlock(&gDirtyLock);
+    if (used) {
+        os_unfair_lock_lock(&gPol.gpuLock);
+        unread_take(root);
+        os_unfair_lock_unlock(&gPol.gpuLock);
+    }
+    return _host;
+}
 - (NSUInteger)length { return (NSUInteger)_length; }
 - (uint64_t)gpuAddress { return vram_mc(_offset); }
 - (id)device { return _device; }
@@ -1702,8 +1819,13 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         managed_upload(self, fresh);
         return;
     }
+    const BOOL unread = unread_use(self);
     if (_block) {
         block_upload(_block, _heapOffset, _heapOffset + _hostBytes);
+        return;
+    }
+    if (unread) {
+        unread_prepare(self);
         return;
     }
     if (_readGen != gPol.commitGen) {
@@ -1736,6 +1858,14 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         else _gpuStart = MIN(_gpuStart, start), _gpuEnd = MAX(_gpuEnd, end);
         return;
     }
+    PectinPolarisBuffer *root = unread_root(self);
+    if (root->_unread) {
+        const uint64_t at = _block ? _heapOffset : 0;
+        gStats.unreadWritten += end - start;
+        if (root->_gpuEnd <= root->_gpuStart) root->_gpuStart = at + start, root->_gpuEnd = at + end;
+        else root->_gpuStart = MIN(root->_gpuStart, at + start), root->_gpuEnd = MAX(root->_gpuEnd, at + end);
+        return;
+    }
     if (_writtenGen != gPol.commitGen) {
         _writtenGen = gPol.commitGen;
         _writtenStart = start;
@@ -1758,12 +1888,14 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     end = (end + 7) & ~7ull;
     if (end > _hostBytes) end = _hostBytes;
     if (end <= start) return;
+    PectinPolarisBuffer *block = _block ? _block : _chunkHash ? self : nil; /* a heap's block, or part of it */
+    const uint64_t blockAt = _block ? _heapOffset : 0;
     if (_high || (gHost.cpu && end - start >= gHost.minBytes)) {
         if (!stage_download(_host + start, _offset + start, end - start)) {
             polaris_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
             _synced = NO;
             if (_managed) _gpuStart = start, _gpuEnd = end;
-            if (_block) block_read_back(_block, _heapOffset + start, _heapOffset + end, NO);
+            if (block) block_read_back(block, blockAt + start, blockAt + end, NO);
             return;
         }
     } else {
@@ -1778,8 +1910,9 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         return;
     }
     gStats.sharedBack += end - start;
-    if (_block) {
-        block_read_back(_block, _heapOffset + start, _heapOffset + end, YES);
+    note_read_back(_length, end - start);
+    if (block) {
+        block_read_back(block, blockAt + start, blockAt + end, YES);
         return;
     }
     if (_writeOnlyGen == gPol.commitGen) {
@@ -1841,6 +1974,7 @@ static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger 
         }
     }
     managed_init(b);
+    b->_unread = b->_host && !b->_managed && unread_on();
     return b;
 }
 
@@ -1992,6 +2126,7 @@ static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger le
     os_unfair_lock_lock(&gPol.gpuLock);
     host_ensure();
     gpu_wait_idle();
+    unread_take(b);
     if (b->_managed) managed_read_back(b); /* so whole rows of the host copy are current */
     for (NSUInteger z = 0; z < r.size.depth && ok; ++z) {
         for (NSUInteger y = 0; y < r.size.height && ok; y += maxRows) {
@@ -3092,22 +3227,11 @@ static void prepare_op(const PolarisOp *op) {
 
 /* Adds one operation to the batch. Holds gpuLock. */
 static int record_op(const PolarisOp *op) {
-    static const uint32_t kFull[3] = {0, 0, 0};
     if (op->kind == OpDispatch) return record_dispatch(op);
     if (op->kind == OpSync) return 1; /* finish_op */
-    PolarisBinding table[PACO_TABLE_SLOTS];
-    memset(table, 0, sizeof table);
-    if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
     if (op->kind == OpFill) {
-        const uint64_t start = op->dst->_offset + op->dstOffset, word = start & ~3ull;
-        const uint32_t first = (uint32_t)(start & 3);
-        const uint64_t threads = (first + op->length + 3) / 4, local = gPol.fill.h.local[0];
-        const uint32_t params[4] = {first, (uint32_t)op->length, op->value * 0x01010101u, 0};
-        table[0] = (PolarisBinding){vram_mc(word), (uint32_t)(op->dst->_allocLength - (word - op->dst->_offset))};
-        table[1] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
-        const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
-        gTsNext = "(blit fill)";
-        batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, NULL, groups, kFull);
+        const uint64_t at = op->dst->_offset + op->dstOffset;
+        if (!batch_fill(vram_mc(at), vram_mc(op->dst->_offset + op->dst->_allocLength), op->length, (uint8_t)op->value)) return 0;
     } else if (op->kind == OpCopyRows) {
         const PectinPolarisBuffer *d = op->dst, *s = op->src;
         if (!batch_copy_rows(vram_mc(d->_offset + op->dstOffset), vram_mc(d->_offset + d->_allocLength), op->dstPitch,
@@ -3130,13 +3254,15 @@ static void finish_op(const PolarisOp *op) {
         managed_read_back(op->dst);
         return;
     }
+    gFinishName = op->kind == OpDispatch ? op->dispatch->pso->_name : op->kind == OpFill ? "(blit fill)" : "(blit copy)";
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s) [op->dispatch->buf[s] finishCommit];
         for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s)
             if (op->dispatch->tex[s]) [op->dispatch->tex[s]->_buf finishCommit];
-        return;
+    } else {
+        [op->dst finishCommit];
     }
-    [op->dst finishCommit];
+    gFinishName = NULL;
 }
 
 /* Debug output: the VRAM range each buffer slot of a dispatch binds. */
@@ -3532,10 +3658,10 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     _status = MTLCommandBufferStatusCommitted;
     [self retain];
     queue_wait_turn(self);
+    _status = MTLCommandBufferStatusScheduled;
+    for (id h in _scheduledHandlers) call_block1(h, self); /* the app's code: it may call -contents, which takes gpuLock */
     os_unfair_lock_lock(&gPol.gpuLock);
     host_ensure();
-    _status = MTLCommandBufferStatusScheduled;
-    for (id h in _scheduledHandlers) call_block1(h, self);
     _gpuStart = host_seconds();
     /* Upload once, record every operation (one submission, or more when the
      * indirect buffer or the arena fills), wait, then read back once. */
@@ -3891,6 +4017,7 @@ static int is_private(NSUInteger options) {
     if (!b) return nil;
     if (b->_host) {
         memcpy(b->_host, ptr, length);
+        b->_hostSet = YES;
     } else if (b->_high) {
         os_unfair_lock_lock(&gPol.gpuLock);
         host_ensure();
