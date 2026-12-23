@@ -788,6 +788,8 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     return psp_command(g, "start RLC autoload", cmd);
 }
 
+#include "gfx10_display.inc"
+
 // ---------------------------------------------------------------------------
 // Power management (amdgpu_smu.c, smu_v11_0.c and sienna_cichlid_ppt.c): the SMU gets the card's power table and
 // then sets clocks, voltages and the fan by itself.
@@ -1394,6 +1396,49 @@ int gfx10_modeset(const Bus &bus) {
     const bool on = g.rd(otg) >> 16 & 1;
     printf("%ux%u test pattern on pipe %d: %s\n", w, h, pipe, on ? "the timing generator runs" : "NOT shown");
     return on ? 0 : 1;
+}
+
+int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
+    Gpu g(bus);
+    Hdmi port{};
+    if (!open_gpu(g, false) || !find_hdmi(vbios, port)) return 1;
+    printf("HDMI port: link %u, hot-plug pin %u, DDC line %u; %s\n", port.phy, port.hpd + 1, port.ddc + 1,
+           monitor_there(g, port) ? "a monitor is connected" : "no monitor");
+    uint8_t e[256];
+    unsigned blocks = 1;
+    for (unsigned i = 0; i < blocks; ++i) {
+        if (!read_edid(g, port, i, e + i * 128)) return 1;
+        uint8_t sum = 0;
+        for (unsigned k = 0; k < 128; ++k) {
+            sum = uint8_t(sum + e[i * 128 + k]);
+            printf("%02x%s", e[i * 128 + k], k % 32 == 31 ? "\n" : "");
+        }
+        if (sum) return printf("EDID block %u has a wrong checksum\n", i), 1;
+        if (!i && e[126]) blocks = 2;
+    }
+    const uint8_t *t = e + 54; // the first detailed timing is the preferred one
+    printf("Preferred mode %ux%u at %u kHz\n", t[2] | (t[4] & 0xf0) << 4, t[5] | (t[7] & 0xf0) << 4, (t[0] | t[1] << 8) * 10);
+    return 0;
+}
+
+int gfx10_display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on) {
+    Gpu g(bus);
+    Hdmi port{};
+    if (!open_gpu(g, false) || !find_hdmi(vbios, port) || !start_dmub(g, fwDir, vbios)) return 1;
+    constexpr uint32_t kHz = 148500; // CEA-861 1920x1080 at 60 Hz, UEFI's mode
+    const uint32_t otg = REG(DMU, OTG0_OTG_CONTROL);
+    bool ok;
+    if (on) {
+        ok = set_pixel_clock(g, port, kHz);
+        g.wr(otg, g.rd(otg) | 1u); // OTG_MASTER_EN
+        ok = ok && set_up_encoder(g, kHz) && transmitter(g, port, true, kHz);
+    } else {
+        ok = transmitter(g, port, false, 0);
+        g.wr(otg, g.rd(otg) & ~1u);
+    }
+    sleep_us(100000);
+    print_display(g, on ? "with the link on" : "with the link off");
+    return ok ? 0 : 1;
 }
 
 int gfx10_status(const Bus &bus) {

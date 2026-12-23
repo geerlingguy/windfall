@@ -16,6 +16,9 @@ struct Gfx10Vbios {
     uint32_t refClock = 0;   // in 10 kHz: smu_info's core_refclk_10khz, then the clocks the card boots with
     uint32_t engineClock = 0, memoryClock = 0;
     const uint8_t *powerPlay = nullptr, *board = nullptr; // tables powerplayinfo and smc_dpm_info, for power management
+    const uint8_t *connectors = nullptr, *gpioPins = nullptr; // displayobjectinfo v1.4 and gpio_pin_lut v2.1
+    const uint8_t *rom = nullptr; // all of it, for the display controller's firmware
+    uint32_t romBytes = 0;
 };
 // Power management at the start: on unless off is set.
 struct Gfx10Power {
@@ -33,6 +36,10 @@ bool gfx10_wait_boot(const Bus &bus);
 int gfx10_status(const Bus &bus);
 int gfx10_modeset(const Bus &bus);         // UEFI's mode again, with a test pattern 16 MiB into VRAM
 int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
+int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios); // is a monitor connected, and its EDID
+// Switches the HDMI link and its pixel clock off, or on again for 1920x1080 at 60 Hz, through the display controller's
+// firmware, which it starts if need be. The pipe behind the link stays as it is.
+int gfx10_display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on);
 // Starts power management on a card gfx10_init started without it.
 int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power);
 // Prints clocks, load, temperatures, power and fan. sclkMHz above 0 holds the engine clock there, 0 frees it.
