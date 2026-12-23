@@ -1175,6 +1175,11 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
           (unsigned long long)(dev->heap_size >> 20));
       return -ENOMEM;
    }
+   static bool spilled; /* a racing thread only logs it twice */
+   if (gtt && offset < HOST_OFFSET && !spilled) {
+      spilled = true;
+      LOG("GTT is full: buffers of host RAM go to VRAM from here on, slow to read back\n");
+   }
    bo->abo = new_bo(dev, offset, req->alloc_size, req->phys_alignment, false);
    return 0;
 }
