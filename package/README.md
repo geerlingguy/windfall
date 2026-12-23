@@ -1,0 +1,80 @@
+# The Raspberry Pi 5 package
+
+`windfall` installs, updates and removes Windfall on a Pi that runs Pectin or Malum. The [README](../README.md#install)
+has the commands.
+
+## How it works
+
+macOS on the Pi loads no kexts at run time and runs system plug-ins only when the kernel's trust
+cache lists them. The host therefore leaves an empty 64 KiB slot and 32 spare trust cache entries in its
+`kernel_2712.img`. The installer links the driver to that kernel's own functions, writes it into the slot, and gives
+the spare entries to Windfall's two Metal bundles. [include/addon_slot.h](../include/addon_slot.h) is the whole
+interface, and nothing in it is about Windfall.
+
+Uninstalling gives back the host's `kernel_2712.img` byte for byte. Windfall hasn't been tried on a Pi with Malum yet:
+Malum's slot has only been tested there with a small test driver.
+
+The desktop needs a host that shares its display through the slot: Pectin since `72c8b22`, Malum since `d4f64e3`. Without
+that, `windfall mirror` doesn't work, and a desktop drawn by the card is slow.
+
+## The mirror
+
+`mirror on` lets your account run `pectin-amdgpu` as root without a password, because the login item that copies the
+picture can't ask for one. It needs a host that shares its display through the slot (the four `scanout` functions).
+
+Keep the mirror on when the card draws the desktop. The mirror also sends the card's picture to the Pi's screen, and
+without it the CPU copies every frame: window drags on an RX 460 run at 52-60 fps with the mirror and about 18 fps
+without.
+
+[amdgpu/README.md](../amdgpu/README.md#extending-the-desktop) has more on the mirror.
+
+## The desktop drawn by the card
+
+It is drawn by radeonsi (tested on the RX 460 and RX 580) and needs `card.rec`, a
+[recording](../README.md#card-recording) of
+the same card model. `pipelines.bin` is optional: it lists the shaders to build at boot, as an earlier run logged them,
+and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
+such line without `pipelines.bin`).
+
+## Switching the desktop off and on
+
+To let the Pi's own GPU (V3D) draw the desktop and keep the card for Metal compute:
+
+```sh
+sudo windfall desktop off
+sudo reboot
+```
+
+To let the card draw it again, with the recording and pipelines already installed:
+
+```sh
+sudo /usr/local/windfall/windfall-desktop on
+sudo reboot
+```
+
+Until the restart, the desktop stays on the GPU it started with. Both commands work over SSH. `sudo windfall status`
+shows the switch and whether the card is running.
+
+| | Desktop on | Desktop off |
+|---|---|---|
+| Desktop drawn by | the card | the Pi's GPU |
+| Metal compute on the card | yes | yes |
+| Pi's HDMI | the card's picture, copied over | the Pi's own picture |
+| Card's HDMI, with `mirror on` | the card's picture | a copy of the Pi's picture |
+
+Unplugging the monitor from the card doesn't switch anything: the card keeps drawing, and its picture goes to the Pi's
+HDMI.
+
+## Starting the Pi with the card powered off
+
+Windfall can stay installed, with its desktop on or off:
+
+- **Desktop on:** WindowServer waits up to 45 seconds for the renderer, then uses the Pi's GPU. Expect the login screen
+  that much later. The switch stays on, and the renderer keeps retrying in the background and logging to
+  `/var/log/windfall-desktop.log`. If the card will stay off, run `sudo windfall desktop off` to end both.
+- **Desktop off:** the Pi's GPU draws the desktop without that wait.
+- **Either way:** Metal compute on the card isn't available, and its HDMI shows nothing.
+
+The card is only looked for while macOS starts, so after powering it on, restart the Pi. With the desktop on, the card
+then draws it again. Shut the Pi down before cutting the card's power: Windfall can't handle a card that disappears
+while macOS runs. Some eGPU docks power on together with the Pi; to keep the card off, cut the dock's own power.
