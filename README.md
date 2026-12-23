@@ -43,7 +43,7 @@ Tested cards:
 | Metal graphics in apps | Untested | Untested | ✅ |
 | Power management | ✅ | ✅ | ✅ |
 
-Other cards, all untested. The PCI ID decides, not the name on the box.
+Other cards may work but are not yet verified.
 
 | Card | Chip | PCI ID (1002:) | Expected |
 |---|---|---|---|
