@@ -4015,6 +4015,11 @@ static int malum_gpu_draw(RavynV3DMTLRenderCommandEncoder *e, NSUInteger prim, N
             fb[i].p = (const uint8_t *)e->_fbufs[i]->_contents + e->_foffs[i];
 #if TARGET_ALTRA
             size_t cap = i == 7 && malum_has_suffix(label, "_Xghfc") ? MG_TABLE_MAX : 4096;
+            /* the 77% filter of scaled iPad apps (Home) reads 16 x 16 x 12 half weights; cut off, it draws black dots.
+             * The generic shader has every filter and draws until the filter's own pipeline is ready. */
+            if (i == 8 && malum_has_suffix(label, "_Xghfc")) cap = 6144;
+            for (const char *l = label; i == 8 && l && *l; l++)
+                if (malum_has_prefix(l, "F77")) cap = 6144;
             fb[i].n = (uint32_t)malum_gpu_size(skey, 1, i, rem < cap ? rem : cap);
 #else
             fb[i].n = (uint32_t)(rem < 4096 ? rem : 4096);
