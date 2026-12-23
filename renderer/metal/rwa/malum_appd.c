@@ -998,7 +998,7 @@ static int arena_open(const struct ma_arena *m, struct shm *mem) {
     if (a) *mem = a->m;
     return a ? 0 : -1;
 }
-static int serve(uint32_t id) {
+static int serve(uint32_t id, const char *record) {
     signal(SIGSEGV, died);
     signal(SIGBUS, died);
     struct shm m;
@@ -1014,7 +1014,7 @@ static int serve(uint32_t id) {
     ctl->claimed = 2;
     wake_word(&ctl->claimed);
     printf("app %d: ready\n", (int)app);
-    rec_start();
+    if (record) rec_start(atoi(record));
     uint8_t *in = malloc(MA_DATA_SIZE); /* the app can't change a command while it is checked, nor can a reply overwrite it */
     if (!in) return 1;
     for (unsigned logged = 0, lost = 0, slow = 0;;) {
@@ -1064,21 +1064,7 @@ static int serve(uint32_t id) {
 }
 
 #ifdef __APPLE__
-extern int proc_name(int pid, void *buffer, uint32_t size);
-/* before the renderer gives up root: it may not see the app's name or write to the folder later */
-static void rec_open(int pid) {
-    const char *e = getenv("MALUM_APP_RECORD"), *dir = e ? strchr(e, ':') : NULL;
-    char name[64] = "", path[600];
-    if (!dir || proc_name(pid, name, sizeof name) <= 0 || strlen(name) != (size_t)(dir - e) || strncmp(name, e, strlen(name))) return;
-    snprintf(path, sizeof path, "%s/%s-%d.rec", dir + 1, name, pid);
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        printf("app %d: %s: %s\n", pid, path, strerror(errno));
-        return;
-    }
-    snprintf(name, sizeof name, "%d", fd);
-    setenv("MALUM_APP_RECORD_FD", name, 1);
-}
+#include "malum_app_start.h"
 static int listen_for_apps(const char *self) {
     int fd, token, ready;
     signal(SIGCHLD, SIG_IGN);
@@ -1101,15 +1087,8 @@ static int listen_for_apps(const char *self) {
             struct ma_ctl *c = (void *)m.p;
             if (c->magic == MA_MAGIC && c->version == MA_VERSION && !c->claimed) {
                 c->claimed = 1;
-                char arg[16];
-                snprintf(arg, sizeof arg, "%u", id);
                 printf("app %u: surface %u\n", c->pid, id);
-                if (!fork()) {
-                    rec_open((int)c->pid);
-                    if (setgid((gid_t)-2) || setuid((uid_t)-2)) _exit(1);
-                    execl(self, self, "--serve", arg, (char *)NULL);
-                    _exit(1);
-                }
+                start_renderer(self, id, (int)c->pid);
             }
             shm_close_it(&m);
         }
@@ -1119,11 +1098,12 @@ static int listen_for_apps(const char *self) {
 
 int malum_appd(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc == 3 && !strcmp(argv[1], "--serve")) return serve((uint32_t)strtoul(argv[2], NULL, 0));
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--serve"))
+        return serve((uint32_t)strtoul(argv[2], NULL, 0), argc == 4 ? argv[3] : NULL);
     if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--replay")) return replay(argv[2], argv[3], argc == 5 ? atol(argv[4]) : 0);
 #ifdef __APPLE__
     if (argc == 2 && !strcmp(argv[1], "--apps")) return listen_for_apps(argv[0]);
 #endif
-    fprintf(stderr, "usage: malum_gpud --apps | --serve SURFACE | --replay FILE DIR [REQUEST]\n");
+    fprintf(stderr, "usage: malum_gpud --apps | --serve SURFACE [RECORDING-FD] | --replay FILE DIR [REQUEST]\n");
     return 2;
 }

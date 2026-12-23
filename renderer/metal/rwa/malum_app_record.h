@@ -31,12 +31,13 @@ static void rec_put(uint32_t type, uint32_t id, uint64_t at, const void *p, uint
     }
     rec_left -= bytes;
 }
-/* called in serve(), with what listen_for_apps opened */
-static void rec_start(void) {
-    const char *fd = getenv("MALUM_APP_RECORD_FD"), *mb = getenv("MALUM_APP_RECORD_MB");
-    if (!fd || !(rec_file = fdopen(atoi(fd), "wb"))) return;
+/* fd: opened by the daemon, see rec_open */
+static void rec_start(int fd) {
+    const char *mb = getenv("MALUM_APP_RECORD_MB");
+    rec_file = fdopen(fd, "wb");
     rec_left = (mb ? strtoull(mb, NULL, 0) : 2048) << 20;
-    printf("app %d: recording\n", (int)ctl->pid);
+    if (rec_file) printf("app %d: recording\n", (int)ctl->pid);
+    else printf("app %d: not recorded: %s\n", (int)ctl->pid, strerror(errno));
 }
 static void rec_pages(struct rec_arena *a) {
     for (size_t at = 0; at < a->m.size;) {
