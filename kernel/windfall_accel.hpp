@@ -47,11 +47,11 @@ struct Card {
 void publish(const Card &card) noexcept;
 
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
-// CRTC0's hardware cursor, for a host display that does not copy its screen to the card: the w x h premultiplied
-// BGRA pixels at px (stride bytes per row, up to 128 x 128) with their top-left at x, y; px nullptr hides it. ctx is
-// the accelerator, as the host's mirror() got it.
+// CRTC0's hardware cursor (Navi 22: the pipe in use), for a host display that does not copy its screen to the card:
+// the w x h premultiplied BGRA pixels at px (stride bytes per row, up to 128 x 128) with their top-left at x, y;
+// px nullptr hides it. ctx is the accelerator, as the host's mirror() got it.
 void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32_t h, int32_t x, int32_t y) noexcept;
-// Show scanout buffer SLOT (0 to 2: VRAM +16 MiB + 8 MiB * slot) on CRTC0 from the next vertical blank.
+// Show scanout buffer SLOT (0 to 2: VRAM +16 MiB + 8 MiB * slot) there from the next vertical blank.
 void flip(void *ctx, uint32_t slot) noexcept;
 #endif
 

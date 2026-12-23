@@ -86,6 +86,8 @@ struct Accel {
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
     MmioRegion cursor;
     uint64_t cursorSum; // of the glyph in VRAM, so a move alone writes no pixels
+    uint32_t dcnPipe;   // GFX10: 1 + the display pipe that is on, 0 until it is known
+    uint32_t dcnScale;  // GFX10: display hub clocks per pixel, 16.16
 #endif
 };
 // The Pi kext's RW section is full: state lives on the heap, reached through
@@ -284,6 +286,9 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->clientBytes = in[7];
     a->blockCount = 0; // a new GPU start: earlier allocations are gone
     a->gfx10 = gfx10;
+#if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
+    a->dcnPipe = 0;
+#endif
     a->caps = gfx10 ? a->caps | WF_CAP_GFX10 : a->caps & ~WF_CAP_GFX10;
     a->rptrReg = gfx10 ? uint32_t(in[9]) : kRb0Rptr;
     a->wptrReg = gfx10 ? uint32_t(in[10]) : kRb0Wptr;
@@ -606,6 +611,35 @@ constexpr uint64_t kCursorOffset = 60u << 20;
 constexpr uint32_t kCursorSide = 128u; // the largest cursor; always the whole square, so its pitch is never in doubt
 // CRTC0's surface: the address latches at the next vertical blank (GRPH_FLIP_CONTROL's H_RETRACE_EN is 0).
 constexpr uint32_t kGrphPrimarySurfaceAddress = 0x1a04, kGrphPrimarySurfaceAddressHigh = 0x1a07;
+
+// Navi 22's display engine, pipe 0 (dcn_3_0_0_offset.h and _sh_mask.h: AMD, MIT; segment 2 of the DMU block in the
+// card's IP discovery table). The next pipe's registers are a stride further.
+constexpr uint32_t kDcn = 0x34c0, kHubpStride = 0xdc, kCnvcStride = 0x16b, kOtgStride = 0x80, kDcnPipes = 5;
+constexpr uint32_t kHubpViewport = kDcn + 0x05ea, kHubpSurface = kDcn + 0x060a, kHubpSurfaceHigh = kDcn + 0x060b,
+                   kHubpCursorSettings = kDcn + 0x065c, kHubpCurControl = kDcn + 0x0678,
+                   kHubpCurSurface = kDcn + 0x0679, kHubpCurSurfaceHigh = kDcn + 0x067a, kHubpCurSize = kDcn + 0x067b,
+                   kHubpCurPosition = kDcn + 0x067c, kHubpCurHotSpot = kDcn + 0x067d, kHubpCurDst = kDcn + 0x067f;
+constexpr uint32_t kCnvcCurControl = kDcn + 0x0cf1, kGlobalTimer = kDcn + 0x051f;
+constexpr uint32_t kOtgHTotal = kDcn + 0x1b2a, kOtgVTotal = kDcn + 0x1b2f, kOtgControl = kDcn + 0x1b41;
+constexpr uint32_t kOtgCurrentMasterEn = 1u << 16;
+// Premultiplied, 128 pixels per row in memory, 8 lines per request: dcn20_hubp.c's choice for this size.
+constexpr uint32_t kHubpCurOn = 1u | 2u << 8 | 1u << 16 | 3u << 24, kHubpCurChunkAdjust = 3u << 8;
+constexpr uint32_t kCnvcCurMode = 7u << 4, kCnvcCurPremultiplied = 2u << 4;
+
+// Finds the pipe pectin-amdgpu's modeset switched on.
+bool dcn_ready(Accel *a) {
+    for (uint32_t p = 0; !a->dcnPipe && p < kDcnPipes; ++p) {
+        if (!(rd(a, kOtgControl + p * kOtgStride) & kOtgCurrentMasterEn) || !rd(a, kHubpViewport + p * kHubpStride))
+            continue;
+        // The hub's timer runs on the 100 MHz crystal over REFDIV; UEFI's modes are 60 Hz.
+        const uint32_t div = rd(a, kGlobalTimer) & 0xfu;
+        const uint64_t pixels = uint64_t((rd(a, kOtgHTotal + p * kOtgStride) & 0x7fffu) + 1u) *
+                                ((rd(a, kOtgVTotal + p * kOtgStride) & 0x7fffu) + 1u) * 60u;
+        a->dcnScale = uint32_t((100000000ull / (div ? div : 1u) << 16) / pixels);
+        a->dcnPipe = p + 1u;
+    }
+    return a->dcnPipe != 0;
+}
 #endif
 
 } // namespace
@@ -613,8 +647,17 @@ constexpr uint32_t kGrphPrimarySurfaceAddress = 0x1a04, kGrphPrimarySurfaceAddre
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
 void flip(void *ctx, uint32_t slot) noexcept {
     auto *a = static_cast<Accel *>(ctx);
-    if (!a || !a->ready || a->gfx10 || slot > 2u || !(rd(a, kGrphEnable) & 1u)) return;
+    if (!a || !a->ready || slot > 2u) return;
     const uint64_t mc = a->fbMc + kScanoutOffset + slot * kScanoutSlotBytes;
+    if (a->gfx10) {
+        if (!dcn_ready(a)) return;
+        const uint32_t hub = (a->dcnPipe - 1u) * kHubpStride;
+        if (rd(a, kHubpSurface + hub) == uint32_t(mc)) return;
+        wr(a, kHubpSurfaceHigh + hub, uint32_t(mc >> 32)); // the low half latches both, for the next vertical blank
+        wr(a, kHubpSurface + hub, uint32_t(mc));
+        return;
+    }
+    if (!(rd(a, kGrphEnable) & 1u)) return;
     if (rd(a, kGrphPrimarySurfaceAddress) == uint32_t(mc)) return;
     wr(a, kGrphPrimarySurfaceAddressHigh, uint32_t(mc >> 32));
     wr(a, kGrphPrimarySurfaceAddress, uint32_t(mc));
@@ -622,14 +665,21 @@ void flip(void *ctx, uint32_t slot) noexcept {
 
 void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32_t h, int32_t x, int32_t y) noexcept {
     auto *a = static_cast<Accel *>(ctx);
-    if (!a || !a->ready || a->gfx10 || !(rd(a, kGrphEnable) & 1u)) return; // nothing scanned out on CRTC0
-    wr(a, kCurUpdate, kCursorUpdateLock);                    // all of it takes effect at once
+    if (!a || !a->ready || (a->gfx10 ? !dcn_ready(a) : !(rd(a, kGrphEnable) & 1u))) return; // nothing scanned out
+    const uint32_t hub = a->gfx10 ? (a->dcnPipe - 1u) * kHubpStride : 0u;
+    const uint32_t cnvc = a->gfx10 ? kCnvcCurControl + (a->dcnPipe - 1u) * kCnvcStride : 0u;
+    if (!a->gfx10) wr(a, kCurUpdate, kCursorUpdateLock); // all of it takes effect at once
     if (!px || !w || !h) {
+        if (a->gfx10) {
+            wr(a, kHubpCurControl + hub, kHubpCurOn & ~1u);
+            wr(a, cnvc, rd(a, cnvc) & ~1u);
+            return;
+        }
         wr(a, kCurControl, 0);
     } else {
         uint64_t mapped = ~0ull;
         if (!a->cursor.valid() && !map(a, a->cursor, mapped, kCursorOffset, kCursorSide * kCursorSide * 4u)) {
-            wr(a, kCurUpdate, 0);
+            if (!a->gfx10) wr(a, kCurUpdate, 0);
             return;
         }
         uint64_t sum = 0xcbf29ce484222325ull ^ (uint64_t(w) << 32 | h); // FNV-1a over the glyph
@@ -647,10 +697,23 @@ void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32
         const uint64_t mc = a->fbMc + kCursorOffset;
         // The position is unsigned: a cursor past the left or top edge moves its hot spot instead.
         const uint32_t hx = x < 0 ? uint32_t(x < -127 ? 127 : -x) : 0u, hy = y < 0 ? uint32_t(y < -127 ? 127 : -y) : 0u;
+        const uint32_t px0 = uint32_t(x < 0 ? 0 : x), py0 = uint32_t(y < 0 ? 0 : y);
+        if (a->gfx10) {
+            wr(a, kHubpCurSurfaceHigh + hub, uint32_t(mc >> 32));
+            wr(a, kHubpCurSurface + hub, uint32_t(mc));
+            wr(a, kHubpCurSize + hub, kCursorSide << 16 | kCursorSide);
+            wr(a, kHubpCursorSettings + hub, kHubpCurChunkAdjust);
+            wr(a, kHubpCurPosition + hub, px0 << 16 | py0);
+            wr(a, kHubpCurHotSpot + hub, hx << 16 | hy);
+            wr(a, kHubpCurDst + hub, uint32_t(uint64_t(px0) * a->dcnScale >> 16));
+            wr(a, cnvc, (rd(a, cnvc) & ~kCnvcCurMode) | kCnvcCurPremultiplied | 1u);
+            wr(a, kHubpCurControl + hub, kHubpCurOn);
+            return;
+        }
         wr(a, kCurSurfaceAddressHigh, uint32_t(mc >> 32));
         wr(a, kCurSurfaceAddress, uint32_t(mc));
         wr(a, kCurSize, (kCursorSide - 1u) << 16 | (kCursorSide - 1u));
-        wr(a, kCurPosition, uint32_t(x < 0 ? 0 : x) << 16 | uint32_t(y < 0 ? 0 : y));
+        wr(a, kCurPosition, px0 << 16 | py0);
         wr(a, kCurHotSpot, hx << 16 | hy);
         wr(a, kCurControl, kCursorEn | kCursorPremultiplied);
     }

@@ -1211,6 +1211,48 @@ int gfx10_display_status(const Bus &bus) {
     return 0;
 }
 
+// Shows the surface 16 MiB into VRAM in the mode UEFI set. The PSP's start only switches the timing generator off;
+// UEFI's timing, HDMI link and scaler setup all stay (macos-on-ampere navi-si-10).
+int gfx10_modeset(const Bus &bus) {
+    Gpu g(bus);
+    if (!open_gpu(g, false)) return 1;
+    int pipe = -1;
+    for (unsigned i = 0; i < 6 && pipe < 0; ++i)
+        if (g.rd(DCN_REG(OTG, OTG_H_TOTAL, i)) && g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, i))) pipe = int(i);
+    if (pipe < 0) {
+        printf("UEFI set no display mode on this card: connect the monitor before power-on\n");
+        return 1;
+    }
+    const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
+    const uint32_t w = size & 0xffff, h = size >> 16, pitch = g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff;
+    if (g.rd(DCN_REG(HUBP, DCSURF_SURFACE_CONFIG, pipe)) != 8 || uint64_t(pitch) * h * 4 > 8 * kMiB || pitch < w) {
+        printf("UEFI's surface is %ux%u, pitch %u, format 0x%x: not one this code shows\n", w, h, pitch,
+               g.rd(DCN_REG(HUBP, DCSURF_SURFACE_CONFIG, pipe)));
+        return 1;
+    }
+    constexpr uint64_t kScanout = 16 * kMiB;
+    const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const bool edge = !x || !y || x == w - 1 || y == h - 1;
+            const uint32_t gray = x * 255 / w;
+            g.vw(kScanout + (uint64_t(y) * pitch + x) * 4,
+                 edge ? 0xffff0000 : y < h * 3 / 4 ? bars[x * 8 / w] : 0xff000000 | gray * 0x10101);
+        }
+    g.flush();
+    const uint64_t mc = g.fbMc + kScanout;
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe), uint32_t(mc >> 32)); // the low half latches both
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe), uint32_t(mc));
+    const uint32_t hub = DCN_REG(HUBP, DCHUBP_CNTL, pipe), otg = DCN_REG(OTG, OTG_CONTROL, pipe);
+    g.wr(hub, g.rd(hub) & ~5u); // HUBP_BLANK_EN, HUBP_DISABLE
+    g.wr(otg, g.rd(otg) | 1u);  // OTG_MASTER_EN
+    sleep_us(100000);
+    print_display(g, "after the mode");
+    const bool on = g.rd(otg) >> 16 & 1;
+    printf("%ux%u test pattern on pipe %d: %s\n", w, h, pipe, on ? "the timing generator runs" : "NOT shown");
+    return on ? 0 : 1;
+}
+
 int gfx10_status(const Bus &bus) {
     Gpu g(bus);
     if (!open_gpu(g, true)) return 1;

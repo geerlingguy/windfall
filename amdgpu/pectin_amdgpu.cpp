@@ -2605,6 +2605,10 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         return dev.offline ? 0 : pectin::amdgpu::gfx10_status(bus);
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
+    if (cmd == "modeset") return pectin::amdgpu::gfx10_modeset(bus);
+#ifdef PECTIN_MALUM
+    if (cmd == "mirror-off") return mirror(dev, false);
+#endif
     if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
     if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
@@ -2620,7 +2624,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         return described ? 0 : 1;
     }
     if (cmd != "post")
-        die("'%s' does not support Navi 22 yet (only info, regs, post, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
+        die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
     // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
     // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
     const uint32_t scratch7 = rom.u32(at + 24u) + 7, posted = dev.rd(scratch7);
