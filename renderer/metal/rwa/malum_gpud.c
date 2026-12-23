@@ -1732,14 +1732,15 @@ static void dump_textures(void) {
 #endif
 
 #if TARGET_ALTRA
-/* MALUM_GPU_SCANOUT=MIB (radeonsi): the screen also goes, GPU to GPU, into a display surface at VRAM +MIB, +MIB+8
- * or +MIB+16 (what pectin-amdgpu's modeset scans out is the first), before the copy to the CPU that WindowServer
+/* MALUM_GPU_SCANOUT=MIB (radeonsi): the screen also goes, GPU to GPU, into one of three display surfaces from VRAM +MIB
+ * on (the first is what pectin-amdgpu's modeset scans out), MALUM_GPU_SCANOUT_STEP MiB apart, 8 without it. That comes
+ * before the copy to the CPU that WindowServer
  * gets. Each new frame of one of WindowServer's two framebuffers goes into the buffer neither holds now: never the
  * one on screen, nor the one waiting for the next vertical blank. The plug-in tags the framebuffer with it, and the
  * kext shows it when it swaps that framebuffer in. */
 static struct rwa_texture *scanout[3];
 static int scanout_of[2] = {-1, -1}, scanout_last_fb = -1;
-static unsigned scanout_mib, scanout_w, scanout_h;
+static unsigned scanout_mib, scanout_step = 8, scanout_w[3], scanout_h[3]; /* the sizes follow the display's mode */
 static int scanout_only; /* MALUM_GPU_SCANOUT_ONLY=1: no copy for WindowServer, so VGA stops changing */
 
 /* Per present, in ms: since the last one, the draws' wait, the scanout blit, the copy to the CPU. Averages are
@@ -1758,10 +1759,14 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
         tried = 1;
         const char *v = getenv("MALUM_GPU_SCANOUT");
         scanout_mib = v ? (unsigned)strtoul(v, NULL, 0) : 0;
+        v = getenv("MALUM_GPU_SCANOUT_STEP");
+        if (v && strtoul(v, NULL, 0)) scanout_step = (unsigned)strtoul(v, NULL, 0);
         v = getenv("MALUM_GPU_SCANOUT_ONLY");
         scanout_only = scanout_mib && v && v[0] == '1';
     }
     if (!scanout_mib || !fb || fb > 2) return 0; /* only WindowServer's display framebuffers */
+    const unsigned pitch = (e->w + 63) / 64 * 64 * 4; /* as pectin-amdgpu's modeset sets it */
+    if ((uint64_t)pitch * e->h > (uint64_t)scanout_step << 20) return 0;
     fb--;
     int full = 0;
     if (scanout_of[fb] < 0 || (int)fb != scanout_last_fb) { /* a new frame of this framebuffer */
@@ -1772,6 +1777,10 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
     }
     scanout_last_fb = (int)fb;
     const unsigned slot = (unsigned)scanout_of[fb];
+    if (scanout[slot] && (e->w != scanout_w[slot] || e->h != scanout_h[slot])) { /* another mode */
+        rwa_texture_destroy(scanout[slot]);
+        scanout[slot] = NULL;
+    }
     if (!scanout[slot]) {
         struct rwa_texture_shape sh = {.pixel_format = 80, /* BGRA8Unorm: the screen's halves are gamma-encoded */
                                        .type = 2,
@@ -1782,17 +1791,16 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
                                        .mip_levels = 1,
                                        .sample_count = 1,
                                        .usage = 1 | 4};
-        const unsigned mib = scanout_mib + 8 * slot;
-        scanout[slot] = rwa_texture_from_surface(dev, &sh, (int)mib, 0, e->w * 4, why, sizeof why);
+        const unsigned mib = scanout_mib + scanout_step * slot;
+        scanout[slot] = rwa_texture_from_surface(dev, &sh, (int)mib, 0, pitch, why, sizeof why);
         if (!scanout[slot]) {
             printf("scanout at VRAM +%u MiB: %s\n", mib, why);
             scanout_mib = 0;
             return 0;
         }
-        if (!scanout_w) scanout_w = e->w, scanout_h = e->h;
+        scanout_w[slot] = e->w, scanout_h[slot] = e->h;
         printf("scanout: %ux%u screens also go to VRAM +%u MiB\n", e->w, e->h, mib);
     }
-    if (e->w != scanout_w || e->h != scanout_h) return 0;
     /* All of it, every time: draws are not all the writes to a framebuffer (copies, clears), so what changed is not
      * known, and the buffer must equal the framebuffer when it is swapped in. */
     (void)full, (void)x, (void)y, (void)w, (void)h;

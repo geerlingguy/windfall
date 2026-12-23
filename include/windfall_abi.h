@@ -47,6 +47,14 @@
  *               no second buffer), WF_SCANOUT_FLIP with in[1] the index
  *               shows it, WF_SCANOUT_RELEASE gives the buffers back (closing
  *               the client does too)
+ *  12 DISPLAY   (WF_CAP_DISPLAY) root: the card's display, for the host's.
+ *               in[0] WF_DISPLAY_MODES with a wf_display as the structure
+ *               input: a monitor was connected; the host offers its modes.
+ *               WF_DISPLAY_WANTED -> out[0] a number that changes with each
+ *               mode the host picks (0: none yet), [1] its index.
+ *               WF_DISPLAY_HOLD: a mode change begins, so the kernel leaves
+ *               the display engine alone. WF_DISPLAY_SHOWN with in[1] the
+ *               rate in mHz: it is over
  *
  * clientMemoryForType: WF_MAP_* below. A new HANDOFF forgets all VRAM and
  * host-window allocations.
@@ -72,9 +80,25 @@ enum {
     WF_SEL_HOSTALLOC = 9,
     WF_SEL_HOSTFREE = 10,
     WF_SEL_SCANOUT = 11,
-    WF_SEL_COUNT = 12,
+    WF_SEL_DISPLAY = 12,
+    WF_SEL_COUNT = 13,
 };
 enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
+enum { WF_DISPLAY_MODES = 1, WF_DISPLAY_WANTED = 2, WF_DISPLAY_HOLD = 3, WF_DISPLAY_SHOWN = 4 };
+
+#include <stdint.h>
+#define WF_DISPLAY_MAX_MODES 32u
+struct wf_mode {
+    uint32_t clock; /* kHz */
+    uint16_t hdisplay, hsync_start, hsync_end, htotal;
+    uint16_t vdisplay, vsync_start, vsync_end, vtotal;
+    uint32_t negative; /* sync pulses: 1 horizontal, 2 vertical */
+};
+struct wf_display {
+    uint32_t count, zero;
+    uint8_t edid[128]; /* the first block */
+    struct wf_mode modes[WF_DISPLAY_MAX_MODES]; /* the monitor's preferred one first */
+};
 
 /* INFO out[8]: what this host's kernel offers. */
 #define WF_CAP_HOST_WINDOW (1u << 0)   /* ALLOC flag 2, HOST, map type 3 */
@@ -86,6 +110,7 @@ enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
 #define WF_CAP_CURSOR_FLIP (1u << 6)   /* the host display drives CRTC0's cursor and flips */
 #define WF_CAP_SCANOUT_FLIP (1u << 7)  /* SCANOUT's inputs */
 #define WF_CAP_GFX10 (1u << 8)         /* after HANDOFF: a GFX10.3 card (windfall_gfx10_pm4.h); IBs run in VMID 1 */
+#define WF_CAP_DISPLAY (1u << 9)       /* DISPLAY */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */

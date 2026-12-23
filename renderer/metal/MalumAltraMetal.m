@@ -4290,7 +4290,7 @@ static int malum_is_framebuffer(void *io) {
 static uint32_t malum_scanout_slot(RavynV3DMTLTexture *tex) {
     static uint32_t ids[2], last;
     if (!tex->_iosurface || tex->_width < 1024 || tex->_height < 700 ||
-        (uint64_t)tex->_width * tex->_height * 4u > (8u << 20)) /* each buffer is 8 MiB */
+        (uint64_t)tex->_width * tex->_height * 4u > (32u << 20)) /* the renderer's buffers are at most this large */
         return 0;
     /* A virtual display's framebuffers are half-float, and no other screen-sized target is. A real display's (Pectin
      * reports one to WindowServer) are BGRA8, as backdrops are: those go by name. */

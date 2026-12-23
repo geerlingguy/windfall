@@ -23,7 +23,11 @@
 #define MG_REP "/private/tmp/malum-gpu.rep"
 #define MG_FB "/private/tmp/malum-gpu.fb"
 #define MG_READY "/private/tmp/malum-gpu.ready" /* there once the daemon reads requests; removed as it starts */
+#if TARGET_ALTRA
+#define MG_FB_STRIDE (4096u * 8u) /* bytes per row of the shared frame: a half-float 4K screen fits */
+#else
 #define MG_FB_STRIDE (4096u * 4u) /* bytes per row of the shared frame */
+#endif
 #define MG_FB_ROWS 2304u
 #define MG_FB_SIZE ((size_t)MG_FB_STRIDE * MG_FB_ROWS)
 #define MG_MAGIC 0x4d475055u /* 'MGPU' */

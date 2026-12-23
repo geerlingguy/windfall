@@ -1419,6 +1419,25 @@ int gfx10_display_status(const Bus &bus) {
     return 0;
 }
 
+namespace {
+constexpr uint64_t kScanout = 16 * kMiB;
+void show_scanout(const Gpu &g, uint32_t pipe) {
+    const uint64_t mc = g.fbMc + kScanout;
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe), uint32_t(mc >> 32)); // the low half latches both
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe), uint32_t(mc));
+    const uint32_t hub = DCN_REG(HUBP, DCHUBP_CNTL, pipe), otg = DCN_REG(OTG, OTG_CONTROL, pipe);
+    g.wr(hub, g.rd(hub) & ~0x1005u); // HUBP_BLANK_EN, HUBP_DISABLE, HUBP_TTU_DISABLE
+    g.wr(otg, g.rd(otg) | 1u);  // OTG_MASTER_EN
+}
+// Starting may run the pipe dry once; after that it must not. Returns the register whose bit 10 tells.
+uint32_t clear_underflow(const Gpu &g, uint32_t pipe) {
+    const uint32_t input = REG(DMU, ODM0_OPTC_INPUT_GLOBAL_CONTROL) + pipe * (mmODM1_OPTC_INPUT_GLOBAL_CONTROL - mmODM0_OPTC_INPUT_GLOBAL_CONTROL);
+    g.wr(input, g.rd(input) | 1u << 12); // OPTC_UNDERFLOW_CLEAR
+    g.wr(input, g.rd(input) & ~(1u << 12));
+    return input;
+}
+} // namespace
+
 // Shows the surface 16 MiB into VRAM. Without `want` in the mode UEFI set: the PSP's start only switches the timing
 // generator off; UEFI's timing, HDMI link and scaler setup all stay (macos-on-ampere navi-si-10). Without a mode of UEFI's
 // (no monitor at power-on), or with one this code can't show, or if own is true, it sets 1920x1080 itself: a monitor
@@ -1461,7 +1480,6 @@ int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bo
         pipe = 0;
         if (!shown()) return 1;
     }
-    constexpr uint64_t kScanout = 16 * kMiB;
     const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
     for (uint32_t y = 0; y < h; ++y)
         for (uint32_t x = 0; x < w; ++x) {
@@ -1471,22 +1489,93 @@ int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bo
                  edge ? 0xffff0000 : y < h * 3 / 4 ? bars[x * 8 / w] : 0xff000000 | gray * 0x10101);
         }
     g.flush();
-    const uint64_t mc = g.fbMc + kScanout;
-    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe), uint32_t(mc >> 32)); // the low half latches both
-    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe), uint32_t(mc));
-    const uint32_t hub = DCN_REG(HUBP, DCHUBP_CNTL, pipe), otg = DCN_REG(OTG, OTG_CONTROL, pipe);
-    g.wr(hub, g.rd(hub) & ~0x1005u); // HUBP_BLANK_EN, HUBP_DISABLE, HUBP_TTU_DISABLE
-    g.wr(otg, g.rd(otg) | 1u);  // OTG_MASTER_EN
+    show_scanout(g, uint32_t(pipe));
     sleep_us(100000);
-    // Starting may run the pipe dry once; after that it must not
-    const uint32_t input = REG(DMU, ODM0_OPTC_INPUT_GLOBAL_CONTROL) + uint32_t(pipe) * (mmODM1_OPTC_INPUT_GLOBAL_CONTROL - mmODM0_OPTC_INPUT_GLOBAL_CONTROL);
-    g.wr(input, g.rd(input) | 1u << 12); // OPTC_UNDERFLOW_CLEAR
-    g.wr(input, g.rd(input) & ~(1u << 12));
+    const uint32_t input = clear_underflow(g, uint32_t(pipe));
     print_display(g, "after the mode");
-    const bool on = g.rd(otg) >> 16 & 1, dry = g.rd(input) >> 10 & 1; // OPTC_UNDERFLOW_OCCURRED_STATUS
+    const bool on = g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1, dry = g.rd(input) >> 10 & 1; // OPTC_UNDERFLOW_OCCURRED_STATUS
     printf("%ux%u test pattern on pipe %d: %s%s\n", w, h, pipe, on ? "the timing generator runs" : "NOT shown",
            dry ? ", but the pipe RUNS DRY" : "");
     return on && !dry ? 0 : 1;
+}
+
+int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds) {
+    Gpu g(bus);
+    Hdmi port{};
+    if (!open_gpu(g, false) || !find_hdmi(vbios, port)) return 1;
+    std::vector<uint8_t> known;
+    std::vector<windfall::Mode> modes;
+    windfall::Monitor monitor;
+    // The mode on the card now, as far as its registers tell: a rate near 60 Hz is a guess that UEFI's and our own fit
+    windfall::Mode now{};
+    const auto same = [](const windfall::Mode &a, const windfall::Mode &b) {
+        return a.clock == b.clock && a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && a.htotal == b.htotal && a.vtotal == b.vtotal;
+    };
+    const auto set = [&](const windfall::Mode &m) {
+        host.hold();
+        const bool ok = set_mode(g, fwDir, vbios, m, &monitor);
+        if (ok) show_scanout(g, 0), now = m;
+        host.shown(now.millihertz());
+        if (ok) {
+            sleep_us(100000);
+            const uint32_t input = clear_underflow(g, 0);
+            sleep_us(100000);
+            if (g.rd(input) >> 10 & 1) printf("The pipe RUNS DRY\n");
+        }
+        fflush(stdout);
+        return ok;
+    };
+    bool there = false;
+    uint32_t served = 0;
+    for (unsigned round = 0; !rounds || round < rounds; ++round, sleep_us(100000)) {
+        const bool connected = monitor_there(g, port);
+        if (!connected && there) printf("The monitor was unplugged\n"), fflush(stdout), there = false;
+        if (connected && !there) {
+            sleep_us(500000); // the plug may still bounce, and the monitor's memory wake up
+            std::vector<uint8_t> edid;
+            windfall::Monitor m;
+            if (!monitor_there(g, port) || !read_monitor(g, port, m, edid)) continue;
+            there = true;
+            if (edid == known) { // it forgot that its signal is scrambled
+                printf("The same monitor is back\n"), fflush(stdout);
+                if (now.clock > kUnscrambledMax) set(now);
+                continue;
+            }
+            std::vector<windfall::Mode> list = usable_modes(m);
+            if (list.size() > WF_DISPLAY_MAX_MODES) list.resize(WF_DISPLAY_MAX_MODES);
+            printf("%s: %zu modes\n", m.name[0] ? m.name : "A monitor without a name", list.size()), fflush(stdout);
+            known = edid;
+            if (list.empty()) continue;
+            monitor = m, modes = list;
+            if (!now.clock && g.rd(REG(DMU, OTG0_OTG_CONTROL)) >> 16 & 1) {
+                const uint32_t size = g.rd(REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION));
+                for (const windfall::Mode &a : modes)
+                    if (size == (uint32_t(a.vdisplay) << 16 | a.hdisplay) && g.rd(REG(DMU, OTG0_OTG_H_TOTAL)) == a.htotal - 1u &&
+                        g.rd(REG(DMU, OTG0_OTG_V_TOTAL)) == a.vtotal - 1u && a.millihertz() / 1000 >= 59 && a.millihertz() / 1000 <= 60)
+                        now = a;
+            }
+            wf_display d{};
+            d.count = uint32_t(modes.size());
+            memcpy(d.edid, edid.data(), sizeof d.edid);
+            for (size_t i = 0; i < modes.size(); ++i) {
+                const windfall::Mode &a = modes[i];
+                d.modes[i] = {a.clock, a.hdisplay, a.hsync_start, a.hsync_end, a.htotal, a.vdisplay, a.vsync_start, a.vsync_end,
+                              a.vtotal, uint32_t(a.nhsync) | uint32_t(a.nvsync) << 1};
+            }
+            if (!host.modes(d)) return printf("The host takes no display modes\n"), 1;
+        }
+        uint32_t index = 0;
+        const uint32_t wanted = host.wanted(index);
+        if (wanted == served) continue;
+        served = wanted;
+        if (index >= modes.size() || same(modes[index], now)) continue;
+        const windfall::Mode before = now;
+        if (!set(modes[index])) {
+            printf("The mode was NOT set%s\n", before.clock ? ": back to the last one" : ""), fflush(stdout);
+            if (before.clock) set(before);
+        }
+    }
+    return 0;
 }
 
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios) {

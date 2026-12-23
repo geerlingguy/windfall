@@ -2258,6 +2258,29 @@ int mirror(const Device &d, bool on) {
     else printf("The kernel no longer copies the screen to the card\n");
     return 0;
 }
+// The Astra: macOS's display takes its modes from the monitor on the card, and picks one through the accelerator's DISPLAY.
+int display_watch(const pectin::amdgpu::Bus &bus, const char *fwDir, const pectin::amdgpu::Gfx10Vbios &vbios) {
+    const io_connect_t conn = open_accelerator();
+    const auto call = [conn](uint64_t what, uint64_t arg, const wf_display *d, uint64_t *out) {
+        const uint64_t in[2] = {what, arg};
+        uint32_t n = 2;
+        return IOConnectCallMethod(conn, WF_SEL_DISPLAY, in, 2, d, d ? sizeof *d : 0, out, &n, nullptr, nullptr);
+    };
+    pectin::amdgpu::DisplayHost host;
+    uint64_t out[2] = {};
+    if (call(WF_DISPLAY_WANTED, 0, nullptr, out) != KERN_SUCCESS) die("this kernel has no display modes (DISPLAY)");
+    host.modes = [&](const wf_display &d) { return call(WF_DISPLAY_MODES, 0, &d, out) == KERN_SUCCESS; };
+    host.wanted = [&](uint32_t &index) {
+        if (call(WF_DISPLAY_WANTED, 0, nullptr, out) != KERN_SUCCESS) die("the accelerator is gone");
+        index = uint32_t(out[1]);
+        return uint32_t(out[0]);
+    };
+    host.hold = [&] { (void)call(WF_DISPLAY_HOLD, 0, nullptr, out); };
+    host.shown = [&](uint32_t millihertz) { (void)call(WF_DISPLAY_SHOWN, millihertz, nullptr, out); };
+    const int r = pectin::amdgpu::gfx10_display_watch(bus, fwDir, vbios, host);
+    IOServiceClose(conn);
+    return r;
+}
 #endif
 
 int play(const Device &d, const Video &v) {
@@ -2462,6 +2485,7 @@ void usage() {
             "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
             "       sudo pectin-amdgpu mirror | mirror-off   (the Astra, after modeset: show its screen on the card)\n"
+            "       sudo pectin-amdgpu [--fw DIR] display-watch   (the Astra, Navi 22: macOS offers the monitor's modes and sets them)\n"
             "       sudo pectin-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
             "       sudo pectin-amdgpu display-status | display-edid (Navi 22, read only)\n"
             "       sudo pectin-amdgpu [--fw DIR] [--own-mode | --mode WxH[@HZ]] modeset (Navi 22: UEFI's mode; 1920x1080 without one or\n"
@@ -2616,6 +2640,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     }
 #ifdef PECTIN_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios);
 #endif
     if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
     if (cmd == "display-edid") return pectin::amdgpu::gfx10_display_edid(bus, vbios);
@@ -2637,7 +2662,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         return described ? 0 : 1;
     }
     if (cmd != "post")
-        die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
+        die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
     // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
     // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
     const uint32_t posted = dev.rd(scratch7);

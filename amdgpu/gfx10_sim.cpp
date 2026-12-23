@@ -572,6 +572,26 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
              {REG(DMU, DIG0_HDMI_CONTROL), 0x0001001f}, {REG(DMU, DENTIST_DISPCLK_CNTL), 0x17194c17 | 3u << 19}}) ||
         c.scdc[0x20] != 3 || c.held[PPCLK_DISPCLK] < 594 || c.held[PPCLK_PIXCLK] != c.held[PPCLK_DISPCLK])
         return false;
+    // macOS picks the modes: the one that is there already, one without scrambling, the first again; then a replug
+    unsigned offered = 0, held = 0, asked = 0;
+    std::vector<uint32_t> rates;
+    pectin::amdgpu::DisplayHost host;
+    host.modes = [&](const wf_display &d) {
+        ++offered;
+        return d.count == 6 && d.modes[0].clock == 594000 && d.modes[1].negative == 2 && d.edid[0] == 0 && d.edid[1] == 0xff;
+    };
+    host.wanted = [&](uint32_t &index) -> uint32_t {
+        ++asked;
+        index = asked < 3 ? 0 : asked < 5 ? 1 : 0;
+        if (asked == 7) c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0, c.scdc[0x20] = 0;
+        if (asked == 9) c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
+        return asked < 3 ? 1 : asked < 5 ? 2 : 3;
+    };
+    host.hold = [&] { ++held; };
+    host.shown = [&](uint32_t mhz) { rates.push_back(mhz); };
+    if (pectin::amdgpu::gfx10_display_watch(bus, dir, vbios, host, 12) || offered != 1 || held != 3 || c.scdc[0x20] != 3 ||
+        rates.size() != 3 || rates[0] < 59900 || rates[0] >= 60000 || rates[1] != 60000 || rates[2] != 60000)
+        return printf("SIM: display-watch offered %u times, set %u modes\n", offered, held), false;
     // 1440p, whose vertical sync is negative, unscrambled again; then a mode the monitor doesn't list
     return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
            is({{REG(DMU, OTG0_OTG_H_SYNC_A_CNTL), 0}, {REG(DMU, OTG0_OTG_V_SYNC_A_CNTL), 1},

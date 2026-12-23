@@ -21,6 +21,8 @@ struct IOExternalMethodDispatch;
 struct IOExternalMethodArguments {
     const uint64_t *scalarInput;
     uint32_t scalarInputCount;
+    const void *structureInput;
+    uint32_t structureInputSize;
     uint64_t *scalarOutput;
     uint32_t scalarOutputCount;
 };

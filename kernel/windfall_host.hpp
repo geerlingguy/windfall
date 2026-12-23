@@ -48,6 +48,13 @@
  *     bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch,
  *                 void (*flush)(void *), void *ctx)
  *                                         copy the host screen to the card
+ *   With WF_CAP_DISPLAY (needs CURSOR_FLIP):
+ *     void display_modes(const wf_display &)
+ *                                         offer a new monitor's modes
+ *     uint32_t display_wanted(uint32_t &index)
+ *                                         changes with each mode picked
+ *     void display_shown()                a mode change is over: the cursor
+ *                                         has to be set again
  *
  * And the KPI layer (vma2_kpi.hpp: kpi_* calls, MmioRegion,
  * CustomMetaClass, clone_vtable, set_vslot, install_vptr, mem_zero, klog),

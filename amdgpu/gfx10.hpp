@@ -4,6 +4,9 @@
 // Everything the start touches lives in VRAM: no bus mastering, no interrupts. The page table for clients also maps
 // Bus::hostBus, which the card can reach once the kernel turns bus mastering on (HANDOFF).
 #include "gfx8.hpp"
+#include "windfall_abi.h"
+
+#include <functional>
 
 namespace pectin::amdgpu {
 
@@ -40,6 +43,16 @@ struct ModeRequest {
     uint32_t width = 0, height = 0, hz = 0;
 };
 int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want = {});
+// What gfx10_display_watch tells the host's display and asks of it.
+struct DisplayHost {
+    std::function<bool(const wf_display &)> modes;      // a monitor was connected
+    std::function<uint32_t(uint32_t &index)> wanted;    // changes with each mode the host picks
+    std::function<void()> hold;                         // a mode change begins
+    std::function<void(uint32_t millihertz)> shown;     // and is over
+};
+// Offers the connected monitor's modes to the host, each time one is connected, and sets those it picks. The picture is
+// the host's: this only sets the size. Ends after `rounds` looks a tenth of a second apart, 0: never.
+int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);
 int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios); // is a monitor connected, its EDID and modes
 // Switches the HDMI link and its pixel clock off, or on again for 1920x1080 at 60 Hz, through the display controller's
