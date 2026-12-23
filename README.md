@@ -37,13 +37,11 @@ Tested cards:
 |---|:---:|:---:|:---:|
 | Raspberry Pi 5 | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p only ([#54](https://github.com/geerlingguy/windfall/issues/54)) |
-| Metal compute | ✅ | ✅ | ✅ ([#42](https://github.com/geerlingguy/windfall/pull/42)) |
-| Metal textures | ✅ | ✅ | ✅ ([#58](https://github.com/geerlingguy/windfall/pull/58)) |
-| Metal graphics in apps | ❌ | ❌ | ❌ |
-| Power management | ✅ | ✅ | ✅ ([#50](https://github.com/geerlingguy/windfall/pull/50)) |
-
-The card draws the desktop, but not the graphics apps make with Metal: on the Altra, the CPU draws those.
+| Desktop on the card's HDMI | ✅ | ✅ | ✅ 1080p only |
+| Metal compute | ✅ | ✅ | ✅ |
+| Metal textures | ✅ | ✅ | ✅ |
+| Metal graphics in apps | Untested | Untested | ✅ |
+| Power management | ✅ | ✅ | ✅ |
 
 Other cards, all untested. The PCI ID decides, not the name on the box.
 
@@ -51,11 +49,11 @@ Other cards, all untested. The PCI ID decides, not the name on the box.
 |---|---|---|---|
 | RX 470, 480, 570, 590 | Polaris 10, 20, 30 | 67df | Should work |
 | RX 560 | Polaris 21 | 67ef, 67ff | Should work |
-| RX 540, 550 | Polaris 12 | 6980-699f | Might work ([#3](https://github.com/geerlingguy/windfall/pull/3)) |
+| RX 540, 550 | Polaris 12 | 6980-699f | Might work |
 | RX 6700, 6750 XT | Navi 22 | 73df | Should work |
-| RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes ([#49](https://github.com/geerlingguy/windfall/pull/49)) |
-| RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes ([#49](https://github.com/geerlingguy/windfall/pull/49)) |
-| RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes ([#49](https://github.com/geerlingguy/windfall/pull/49)) |
+| RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes |
+| RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
+| RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
 
 ## Install
 
