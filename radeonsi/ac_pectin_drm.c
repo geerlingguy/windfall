@@ -10,6 +10,9 @@
  *   the CPU, so readbacks are fast; buffers that need a 32-bit address stay in VRAM.
  * - Queries replay amdgpu's own replies, recorded on the Astra's Linux by test/si_probe.c ($AC_DRM_REPLAY), except
  *   the few that describe Linux's virtual memory or rings we don't have.
+ * - A Navi 22 card (WF_CAP_GFX10) has no recording: the replies are made from the description pectin-amdgpu gfx-init
+ *   --card wrote ($AC_PECTIN_CARD), by amdgpu's rules. Its buffers are at their MC addresses too, through a page table
+ *   that maps all of VRAM and the host window, and it needs no tiling tables.
  * - Everything runs on the one GFX ring the kernel owns: a submission's IBs go to SUBMIT in order, and fences and
  *   syncobjs are the kernel's sequence numbers.
  * - As root it programs the tiling tables amdgpu would have (GB_TILE_MODE*, GB_MACROTILE_MODE*), from the same
@@ -47,7 +50,7 @@ void vram_fixup_install(void *base, uint64_t size); /* vram_fixup.c */
 
 enum { SEL_INFO = 0, SEL_SUBMIT = 1, SEL_WAIT = 2, SEL_ALLOC = 4, SEL_FREE = 5, SEL_HOST = 8, SEL_HOSTALLOC = 9 };
 /* windfall_abi.h: INFO's capability bits and ALLOC's flags */
-enum { CAP_HOST_WINDOW = 1u << 0, CAP_COHERENT = 1u << 1, CAP_HOSTALLOC = 1u << 2 };
+enum { CAP_HOST_WINDOW = 1u << 0, CAP_COHERENT = 1u << 1, CAP_HOSTALLOC = 1u << 2, CAP_GFX10 = 1u << 8 };
 enum { ALLOC_HIGH = 1, ALLOC_HOST = 2 };
 enum { MAP_HOSTALLOC = 0x10 };
 #define IO_TIMEOUT 0xe00002d6 /* kIOReturnTimeout */
@@ -97,6 +100,130 @@ static void load_replies(void)
    LOG("%u recorded replies from %s\n", nreplies, path);
 }
 
+static void answer(const char *fn, uint64_t a, uint64_t b, uint64_t c, const void *data, size_t size)
+{
+   struct reply r = {.a = a, .b = b, .c = c, .size = size, .data = malloc(size)};
+   snprintf(r.fn, sizeof(r.fn), "%s", fn);
+   memcpy(r.data, data, size);
+   replies = realloc(replies, (nreplies + 1) * sizeof(*replies));
+   replies[nreplies++] = r;
+}
+
+/* The value-th number on the description's line "name [index...] value value ...", or 0 when there is none. */
+static uint32_t card_value(const char *text, const char *name, unsigned value)
+{
+   const size_t n = strlen(name);
+   for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+      if (strncmp(l, name, n) || l[n] != ' ')
+         continue;
+      char *p = (char *)l + n;
+      uint32_t v = 0;
+      for (unsigned i = 0; i <= value; i++) {
+         if (*p != ' ')
+            return 0;
+         v = strtoul(p, &p, 0);
+      }
+      return v;
+   }
+   return 0;
+}
+
+/* Replies for Navi 22, filled in as amdgpu_kms.c, gfx_v10_0.c, nv.c and libdrm's amdgpu_gpu_info.c do. False without a
+ * whole description. */
+static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
+{
+   const char *path = getenv("AC_PECTIN_CARD");
+   if (!path)
+      path = "/usr/local/malum-gpu/polaris/gpu.card";
+   static char text[8192];
+   FILE *f = fopen(path, "r");
+   if (!f) {
+      LOG("cannot read %s: %s\n", path, strerror(errno));
+      return false;
+   }
+   text[fread(text, 1, sizeof(text) - 1, f)] = 0;
+   fclose(f);
+#define V(name) card_value(text, name, 0)
+   const uint32_t se = V("num_se"), sa = V("num_sa_per_se"), addr_config = V("gb_addr_config");
+   if (V("gc_version") != 10 || card_value(text, "gc_version", 1) != 3 || card_value(text, "gc_version", 2) != 2 || !se ||
+       se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec")) {
+      LOG("%s doesn't describe a Navi 22 card\n", path);
+      return false;
+   }
+   struct drm_amdgpu_info_device d = {
+      .device_id = V("device"), .chip_rev = card_value(text, "device", 2),
+      .external_rev = card_value(text, "device", 2) + 0x32, .pci_rev = card_value(text, "device", 1),
+      .family = AMDGPU_FAMILY_NV, .num_shader_engines = se, .num_shader_arrays_per_engine = sa,
+      .gpu_counter_freq = V("clocks_10khz") * 10, .max_engine_clock = card_value(text, "clocks_10khz", 1) * 10ull,
+      .max_memory_clock = card_value(text, "clocks_10khz", 2) * 10ull, .enabled_rb_pipes_mask = V("rb_mask"),
+      .num_rb_pipes = V("num_rb_per_se") * se, .num_hw_gfx_contexts = 8, .pcie_gen = 1, .pcie_num_lanes = 1,
+      .virtual_address_offset = 2u << 20, .virtual_address_max = 1ull << 47, .virtual_address_alignment = 4096,
+      .pte_fragment_size = 2u << 20, .gart_page_size = 4096, .vram_type = AMDGPU_VRAM_TYPE_GDDR6,
+      .vram_bit_width = V("num_gl2c") * 16, /* an L2 bank for each 16-bit channel */
+      .gc_double_offchip_lds_buf = V("double_offchip_lds_buffer"), .wave_front_size = V("wave_size"),
+      .num_shader_visible_vgprs = V("num_gprs"), .num_cu_per_sh = 2 * (V("num_wgp0_per_sa") + V("num_wgp1_per_sa")),
+      .num_tcc_blocks = V("num_gl2c"), .gs_vgt_table_depth = V("gs_table_depth"),
+      .gs_prim_buffer_depth = V("gsprim_buff_depth"), .max_gs_waves_per_vgt = V("num_max_gs_thds"),
+      .tcc_disabled_mask = V("tcc_disabled"),
+   };
+   for (unsigned i = 0; i < se; i++)
+      for (unsigned j = 0; j < sa; j++) {
+         char name[16];
+         snprintf(name, sizeof(name), "wgps %u %u", i, j);
+         const uint32_t wgps = V(name);
+         for (unsigned k = 0; k < 16; k++)
+            if (wgps >> k & 1)
+               d.cu_bitmap[i][j] |= 3u << (2 * k), d.cu_active_number += 2;
+      }
+   if (!d.cu_active_number) {
+      LOG("%s lists no compute units\n", path);
+      return false;
+   }
+   memcpy(d.cu_ao_bitmap, d.cu_bitmap, sizeof(d.cu_bitmap));
+   answer("query_info", AMDGPU_INFO_DEV_INFO, 0, 0, &d, sizeof(d));
+
+   struct amdgpu_gpu_info g = {
+      .asic_id = d.device_id, .chip_rev = d.chip_rev, .chip_external_rev = d.external_rev, .family_id = d.family,
+      .max_engine_clk = d.max_engine_clock, .max_memory_clk = d.max_memory_clock, .num_shader_engines = se,
+      .num_shader_arrays_per_engine = sa, .num_hw_gfx_contexts = 8, .rb_pipes = d.num_rb_pipes,
+      .enabled_rb_pipes_mask = d.enabled_rb_pipes_mask, .gpu_counter_freq = d.gpu_counter_freq,
+      .gb_addr_cfg = addr_config, .cu_active_number = d.cu_active_number, .vram_type = d.vram_type,
+      .vram_bit_width = d.vram_bit_width, .pci_rev_id = d.pci_rev,
+   };
+   memcpy(g.cu_bitmap, d.cu_bitmap, sizeof(g.cu_bitmap));
+   answer("query_gpu_info", 0, 0, 0, &g, sizeof(g));
+
+   const struct drm_amdgpu_info_hw_ip gfx = {.hw_ip_version_major = 10, .hw_ip_version_minor = 3, .ib_start_alignment = 32,
+                                             .ib_size_alignment = 32, .available_rings = 1, .ip_discovery_version = 0x0a0302};
+   answer("query_hw_ip_info", AMDGPU_HW_IP_GFX, 0, 0, &gfx, sizeof(gfx));
+   const struct { unsigned id; const char *name; } fws[] = {
+      {AMDGPU_INFO_FW_GFX_ME, "fw_me"}, {AMDGPU_INFO_FW_GFX_MEC, "fw_mec"}, {AMDGPU_INFO_FW_GFX_PFP, "fw_pfp"}};
+   for (unsigned i = 0; i < 3; i++) {
+      const uint32_t v[2] = {V(fws[i].name), card_value(text, fws[i].name, 1)};
+      answer("query_firmware_version", fws[i].id, 0, 0, v, sizeof(v));
+   }
+
+   struct drm_amdgpu_memory_info m = {0};
+   m.vram.total_heap_size = m.vram.usable_heap_size = (uint64_t)V("vram_mib") << 20;
+   m.vram.max_allocation = m.vram.total_heap_size;
+   m.cpu_accessible_vram = m.vram;
+   m.gtt.total_heap_size = m.gtt.usable_heap_size = m.gtt.max_allocation = gtt_size;
+   answer("query_info", AMDGPU_INFO_MEMORY, 0, 0, &m, sizeof(m));
+   /* the bit that tells sparse addresses from others (amdgpu_vamgr.c): one that no address here has */
+   const uint32_t prt_bit = 46;
+   answer("query_sw_info", amdgpu_sw_info_address_prt_wa_control_bit, 0, 0, &prt_bit, sizeof(prt_bit));
+   const uint32_t pci[4] = {0};
+   answer("query_pci_bus_info", 0, 0, 0, pci, sizeof(pci));
+   const uint8_t always_valid = 1;
+   answer("query_has_vm_always_valid", 0, 0, 0, &always_valid, 1);
+   static const char name[] = "AMD Radeon RX 6700 XT";
+   answer("get_marketing_name", 0, 0, 0, name, sizeof(name));
+   *low_vram = (uint64_t)V("low_vram_mib") << 20;
+   LOG("Navi 22 as %s describes it: %u CUs, %u MiB\n", path, d.cu_active_number, V("vram_mib"));
+#undef V
+   return true;
+}
+
 /* Copies the recorded reply into out (up to size bytes); its return code, or -EINVAL when none was recorded. */
 static int replay(const char *fn, uint64_t a, uint64_t b, uint64_t c, void *out, size_t size)
 {
@@ -132,6 +259,8 @@ struct ac_drm_device {
                            * without one a HOSTALLOC region (write-combined, so no cache maintenance) */
    uint64_t host_mc;      /* its GPU address, which is its physical (Altra) or PCIe bus (Pi 5) address */
    uint64_t gtt_size;
+   bool plain_map;        /* the CPU mapping of VRAM is uncached, not write-combined */
+   uint64_t low_vram;     /* Navi 22: VRAM below this is also at its offset, a 32-bit address */
    uint64_t aperture_size; /* VRAM the CPU reaches; offsets from here on are GPU-only (the high heap) */
    uint64_t high_offset, high_size; /* this process's GPU-only VRAM, above the aperture (WF_ALLOC_HIGH) */
    uint32_t caps;         /* INFO's WF_CAP_* bits; 0 before ABI 1 */
@@ -241,6 +370,7 @@ struct amdgpu_bo {
 struct amdgpu_va {
    uint64_t offset, size; /* backing it owns, when no buffer came with it */
    bool owns;
+   uint64_t address;
 };
 static struct amdgpu_bo **bos; /* by handle */
 static uint32_t nbos;
@@ -579,6 +709,17 @@ static void program_tiling(struct ac_drm_device *d)
  * - 2D (macro) tiling: a cleared texture keeps 7 of its tiles unwritten (boots 19-20); AC_PECTIN_2D=1 keeps it. */
 __attribute__((constructor)) static void avoid_broken_surfaces(void)
 {
+   /* Polaris only: Navi's tiling (swizzle modes) needs no tables, and it starts with everything on */
+   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
+   io_connect_t conn = 0;
+   if (svc && !IOServiceOpen(svc, mach_task_self_, 0, &conn)) {
+      uint64_t info[9] = {0};
+      uint32_t n = 9;
+      const bool gfx10 = !IOConnectCallScalarMethod(conn, SEL_INFO, NULL, 0, info, &n) && n >= 9 && (info[8] & CAP_GFX10);
+      IOServiceClose(conn);
+      if (gfx10)
+         return;
+   }
    const char *was = getenv("AMD_DEBUG");
    char flags[256];
    snprintf(flags, sizeof(flags), "%s%s%s", was ? was : "", getenv("AC_PECTIN_DCC") ? "" : ",nodcc",
@@ -616,8 +757,11 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    d->caps = n >= 9 ? (uint32_t)info[8] : CAP_HOST_WINDOW | CAP_COHERENT; /* before ABI 1: the Altra's kext */
    LOG("kernel: INFO gave %u values, ABI %llu, capabilities 0x%x\n", n, (unsigned long long)(n >= 9 ? info[7] : 0),
        d->caps);
-   /* write-combined: still Device memory, but writes gather (1.3 GB/s memcpy against 0.1 uncached) */
-   uint32_t map_opt = getenv("AC_PECTIN_MAP") ? strtoul(getenv("AC_PECTIN_MAP"), NULL, 0) : 0x400;
+   /* Altra (coherent host): a gathered write with a gap in it puts 0x01010101 in the gap and loses the word after it
+    * (test/vram_store.c), so a plain mapping, 456 MB/s. Elsewhere write-combined. */
+   uint32_t map_opt = getenv("AC_PECTIN_MAP") ? strtoul(getenv("AC_PECTIN_MAP"), NULL, 0)
+                      : d->caps & CAP_COHERENT ? 0 : 0x400;
+   d->plain_map = !map_opt;
    uint64_t addr = 0, size = 0;
    if (IOConnectMapMemory64(d->conn, 0, mach_task_self_, &addr, &size, 1 | map_opt)) {
       LOG("cannot map VRAM\n");
@@ -704,8 +848,13 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
       .query = sync_query, .transfer = sync_transfer, .finalize = sync_finalize, .clone = sync_clone,
    };
    the_dev = d;
-   load_replies();
-   program_tiling(d);
+   if (d->caps & CAP_GFX10) {
+      if (!describe_navi22(d->gtt_size, &d->low_vram))
+         return -ENODEV;
+   } else {
+      load_replies();
+      program_tiling(d);
+   }
    LOG("VRAM at MC 0x%llx; this process has %llu MiB at +%llu MiB\n", (unsigned long long)d->fb_mc,
        (unsigned long long)(d->heap_size >> 20), (unsigned long long)(d->heap_offset >> 20));
    *major = 3, *minor = 64; /* the amdgpu interface recorded on Linux: DRM 3.64 */
@@ -753,8 +902,9 @@ int ac_drm_bo_va_op_raw(ac_drm_device *dev, uint32_t h, uint64_t offset, uint64_
                         uint64_t flags, uint32_t ops)
 {
    (void)size, (void)flags;
-   /* No page tables: a buffer can only be "mapped" at its own VRAM's address. */
-   if (ops == AMDGPU_VA_OP_MAP && h < nbos && bos[h] && mc_of(dev, bos[h]->offset) + offset != addr) {
+   /* No page tables of its own: a buffer can only be "mapped" at its VRAM's address, or at its low one on Navi 22. */
+   if (ops == AMDGPU_VA_OP_MAP && h < nbos && bos[h] && mc_of(dev, bos[h]->offset) + offset != addr &&
+       !(addr < dev->low_vram && bos[h]->offset + offset == addr)) {
       LOG("buffer %u is at 0x%llx, not at 0x%llx\n", h, (unsigned long long)mc_of(dev, bos[h]->offset),
           (unsigned long long)addr);
       return -EINVAL;
@@ -1007,8 +1157,15 @@ static void set_heap(struct drm_amdgpu_heap_info *h, uint64_t size)
 int ac_drm_query_info(ac_drm_device *dev, unsigned id, unsigned size, void *value)
 {
    int r = replay("query_info", id, size, 0, value, size);
-   if (!own_memory_sizes(dev))
+   if (!own_memory_sizes(dev)) {
+      /* A plain mapping is slow: with less than all of VRAM CPU-visible, radeonsi writes large buffers and shaders to
+       * GTT and has the card copy them. */
+      if (!r && dev->plain_map && id == AMDGPU_INFO_MEMORY && size >= sizeof(struct drm_amdgpu_memory_info))
+         set_heap(&((struct drm_amdgpu_memory_info *)value)->cpu_accessible_vram, dev->heap_size / 2);
+      if (!r && dev->plain_map && id == AMDGPU_INFO_VRAM_GTT && size >= sizeof(struct drm_amdgpu_info_vram_gtt))
+         ((struct drm_amdgpu_info_vram_gtt *)value)->vram_cpu_accessible_size = dev->heap_size / 2;
       return r;
+   }
    if (id == AMDGPU_INFO_MEMORY && size >= sizeof(struct drm_amdgpu_memory_info)) {
       struct drm_amdgpu_memory_info *m = value;
       set_heap(&m->vram, dev->heap_size + dev->high_size);
@@ -1116,19 +1273,20 @@ const char *ac_drm_get_marketing_name(ac_drm_device *dev)
       return NULL;
    return name;
 }
-/* 32-bit buffers (descriptors, constants) live in GTT (the host window, or the Pi's HOSTALLOC region): in VRAM the
+/* On Navi 22 those that ask for VRAM stay there: its start has 32-bit addresses too (low_vram). Others:
+ * 32-bit buffers (descriptors, constants) live in GTT (the host window, or the Pi's HOSTALLOC region): in VRAM the
  * GPU read stale descriptors and the desktop hung (Altra boots 30-34, 38; the Pi's first draws hang the same way).
  * AC_PECTIN_LOW32=0 puts them back in VRAM. */
 static bool low32(const struct ac_drm_device *d)
 {
    const char *e = getenv("AC_PECTIN_LOW32");
-   return d->host && !(e && e[0] == '0');
+   return d->low_vram || (d->host && !(e && e[0] == '0'));
 }
 
 int ac_drm_query_sw_info(ac_drm_device *dev, enum amdgpu_sw_info what, void *value)
 {
    if (what == amdgpu_sw_info_address32_hi && low32(dev)) {
-      *(uint32_t *)value = (uint32_t)(dev->host_mc >> 32);
+      *(uint32_t *)value = dev->low_vram ? 0 : (uint32_t)(dev->host_mc >> 32);
       return 0;
    }
    if (what == amdgpu_sw_info_address32_hi) {
@@ -1303,7 +1461,8 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
        * has no contents yet */
       uint64_t offset;
       const bool want_host = low32(dev);
-      if ((flags & AMDGPU_VA_RANGE_32_BIT) && (pending->offset >= HOST_OFFSET) != want_host) {
+      const bool low = (flags & AMDGPU_VA_RANGE_32_BIT) && pending->offset + pending->size <= dev->low_vram;
+      if ((flags & AMDGPU_VA_RANGE_32_BIT) && !low && (pending->offset >= HOST_OFFSET) != want_host) {
          if (vram_alloc(dev, want_host ? HEAP_GTT : HEAP_VRAM, pending->size, pending->align, &offset)) {
             heap_free(dev, pending->offset, pending->size);
             pending->offset = offset;
@@ -1315,8 +1474,8 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
             return -ENOMEM;
          }
       }
-      *va = (struct amdgpu_va){pending->offset, size, false};
-      *va_out = mc_of(dev, pending->offset);
+      *va = (struct amdgpu_va){pending->offset, size, false, 0};
+      *va_out = low ? pending->offset : mc_of(dev, pending->offset);
       pending = NULL;
    } else {
       /* an address range without a buffer behind it: give it VRAM of its own */
@@ -1332,9 +1491,10 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
          free(va);
          return -EINVAL;
       }
-      *va = (struct amdgpu_va){offset, size, true};
+      *va = (struct amdgpu_va){offset, size, true, 0};
       *va_out = dev->fb_mc + offset;
    }
+   va->address = *va_out;
    *handle = va;
    return 0;
 }
@@ -1434,7 +1594,6 @@ void drmFreeDevice(drmDevicePtr *device)
 /* libdrm_amdgpu calls the winsys makes directly */
 uint64_t amdgpu_va_get_start_addr(amdgpu_va_handle handle)
 {
-   struct amdgpu_va *va = handle;
-   return mc_of(the_dev, va->offset);
+   return ((struct amdgpu_va *)handle)->address;
 }
 int amdgpu_va_range_free(amdgpu_va_handle handle) { return ac_drm_va_range_free(handle); }

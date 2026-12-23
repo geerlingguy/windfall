@@ -26,6 +26,7 @@ namespace {
 
 constexpr uint64_t kBar = 256u << 20, kMem = 12272ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
+constexpr uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the host window
 
 // The card's own bases. HDP is not where Linux's header has it, to show that the discovery table is used.
 enum { GC, MMHUB, HDP, NBIO, MP0, MP1, kIps };
@@ -67,6 +68,20 @@ struct Card {
             return &sink;
         }
         return mc - kFbMc < kBar ? &vram[(mc - kFbMc) / 4] : &high[mc - kFbMc];
+    }
+
+    // Below VRAM's own address, VMID 1 reaches exactly the host window's pages, snooped, and the first 2 GiB of VRAM.
+    void check_host() {
+        const uint32_t lo = REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32);
+        const uint64_t table = ((uint64_t(reg[lo + 1]) << 32 | reg[lo]) & ~0xfffull) - kFbPa + kFbMc;
+        for (uint64_t va = 0; va < kFbMc; va += 2u << 20) {
+            const uint32_t *e = at(table + (va >> 21) * 8);
+            const uint64_t pte = uint64_t(e[1]) << 32 | e[0];
+            const bool in = va >= kHost && va < kHost + kHostBytes;
+            const bool low = va && va < 2048ull << 20;
+            if (in || low ? (pte & 0xfffffffff077ull) != (in ? va | 0x77 : (va + kFbPa) | 0x71) || !(pte >> 54 & 1) : pte != 0)
+                return bad("wrong page table entry below VRAM", va);
+        }
     }
 
     // Dword at a GPU address: VMID 0 has one flat page table and sees VRAM directly, VMID 1 one level of 2 MiB pages.
@@ -222,6 +237,10 @@ struct Card {
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
             return off < kBar ? vram[off / 4] : high.count(off) ? high[off] : 0;
         }
+        // Fused off: WGP 3 of shader array 1 in engine 0, the array's second RB, and L2 bank 17
+        if (r == REG(GC, CC_GC_SHADER_ARRAY_CONFIG) && reg[REG(GC, GRBM_GFX_INDEX)] == 0x40000100) return 8u << 16;
+        if (r == REG(GC, CC_RB_BACKEND_DISABLE) && reg[REG(GC, GRBM_GFX_INDEX)] == 0x40000100) return 2u << 16;
+        if (r == REG(GC, CGTS_TCC_DISABLE)) return 2u << 8;
         if (r == REG(NBIO, PCIE_DATA2)) return reg[REG(NBIO, PCIE_INDEX2)] == (0x03b00000 | 0x3010024) ? smu : 0;
         return reg[r];
     }
@@ -256,6 +275,11 @@ struct Card {
             for (size_t k = 0; k < b.base.size(); ++k) p32(o + 8 + 4 * k, b.base[k]);
             o += 8 + 4 * uint32_t(b.base.size());
         }
+        p16(20, o); // GC table: what a RX 6700 XT has, except the made-up last fields
+        p32(o, 0x4347), p16(o + 4, 1);
+        const uint32_t gc[] = {2, 5, 0, 8, 12, 1024, 32, 32, 1792, 1024, 1, 64, 16, 32, 65536, 2, 2};
+        for (uint32_t i = 0; i < 17; ++i) p32(o + 12 + 4 * i, gc[i]);
+        o += 12 + sizeof gc;
         p16(10, o);
         uint32_t sum = 0;
         for (uint32_t i = 10; i < o; ++i) sum += t[i];
@@ -320,6 +344,22 @@ namespace pectin::amdgpu {
 int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; } // gfx8.cpp's; nothing here compiles kernels
 }
 
+// The description for radeonsi names what the registers above say is fused off.
+bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
+    const std::string path = std::string(dir) + "/card";
+    if (!pectin::amdgpu::gfx10_write_card(bus, dir, {0x400, 0, 10000, 50000, 80000}, path.c_str())) return false;
+    std::string text;
+    char line[256];
+    FILE *f = fopen(path.c_str(), "r");
+    while (f && fgets(line, sizeof line, f)) text += line;
+    if (f) fclose(f);
+    for (const char *want : {"\ngc_version 10 3 2\n", "\ndevice 0x73df 0xc1 0\n", "\nvram_mib 12272\nlow_vram_mib 2048\n", "\nnum_gl2c 12\n",
+                             "\nnum_sa_per_se 2\n", "\nwgps 0 0 0x1f\n", "\nwgps 0 1 0x17\n", "\nwgps 1 1 0x1f\n",
+                             "\nrb_mask 0xffdf\n", "\ntcc_disabled 0x20000\n", "\nclocks_10khz 10000 50000 80000\n"})
+        if (text.find(want) == std::string::npos) return printf("SIM: the description lacks%s%s", want, text.c_str()), false;
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
     make_firmware(argv[1]);
@@ -328,9 +368,12 @@ int main(int argc, char **argv) {
     for (int f = 0; f < kFaults; ++f) {
         printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);
         Card c{Fault(f)};
-        const pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar,
-                                      0x73df, 0xc1};
+        pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar, 0x73df,
+                                0xc1};
+        bus.hostBus = kHost, bus.hostBytes = kHostBytes;
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], {0x400, 0});
+        if (f == NONE) c.check_host();
+        if (f == NONE && !check_card(bus, argv[1])) c.bad("the card's description is wrong", 0);
         const bool ok = !c.problems && (f == NONE ? r == 0 && c.dispatches == 2 : r != 0);
         printf("SIM %s: %s\n", ok ? "PASS" : "FAIL", kFaultNames[f]);
         failed += !ok;

@@ -6,9 +6,10 @@
 # only, and built with ACO and no LLVM. libdrm and libelf are headers only: ac_pectin_drm.c stands in for libdrm,
 # mac_stubs.c for libelf.
 #
-# Usage: radeonsi/build.sh [mac|zig] [--no-llvm: the renderer without AIR stitching]
+# Usage: radeonsi/build.sh [mac|zig|linux] [--no-llvm: the renderer without AIR stitching]
 #   mac  on a Mac, with the Command Line Tools (meson, ninja, python3 with mako)
 #   zig  on Linux, without Apple's SDK (ZIG=path/to/zig; libelf headers from libelf-dev), as CI and the Altra do
+#   linux  for Linux itself, with test/fake_card.c in place of the kernel module and the card, and runs si_probe on it
 # Output: build/radeonsi/si_probe (WINDFALL_RADEONSI_BUILD to move it)
 # WINDFALL_AIR=1 (renderer/build.sh sets it): also the AIR front end (DarwinTV's, with radeonsi/air.patch) and the
 # desktop renderer, build/renderer/malum_gpud
@@ -35,7 +36,7 @@ MESA="$ROOT/mesa"
 AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
-revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-2 barrier-1
+revision=$( (cat "$HERE/mesa-26.patch"; echo clear-state-3 barrier-1
              [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
@@ -43,7 +44,8 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-26.patch")
     # radeonsi writes the context defaults itself instead of trusting CLEAR_STATE, whose table gfx-init doesn't load:
     # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_PECTIN_CLEAR_STATE=1 trusts CLEAR_STATE again.
-    perl -0pi -e 's/^(\s*)(info->has_clear_state\s*=[^;]*;)/$1$2\n$1if (!getenv("AC_PECTIN_CLEAR_STATE") || getenv("AC_PECTIN_CLEAR_STATE")[0] != \x271\x27)\n$1   info->has_clear_state = false;/m or die "has_clear_state not found\n"' \
+    # GFX10 keeps it: gfx-init loads its table, and radeonsi has no other source for some registers there.
+    perl -0pi -e 's/^(\s*)(info->has_clear_state\s*=[^;]*;)/$1$2\n$1if (info->gfx_level < GFX10 && (!getenv("AC_PECTIN_CLEAR_STATE") || getenv("AC_PECTIN_CLEAR_STATE")[0] != \x271\x27))\n$1   info->has_clear_state = false;/m or die "has_clear_state not found\n"' \
         "$tmp/src/amd/common/ac_gpu_info.c"
     grep -q '^#include <stdlib.h>' "$tmp/src/amd/common/ac_gpu_info.c" ||
         perl -0pi -e 's/^(#include )/#include <stdlib.h>\n$1/m' "$tmp/src/amd/common/ac_gpu_info.c"
@@ -137,7 +139,16 @@ cpu_family = 'aarch64'
 cpu = 'arm64'
 endian = 'little'"
     ;;
-*) echo "usage: $0 [mac|zig]" >&2; exit 2 ;;
+linux)
+    CC="${CC:-clang}" CXX="${CXX:-clang++}" AR="${AR:-ar}"
+    FLAGS=()
+    TBDS=(-lz -lm -lpthread -ldl)
+    cp /usr/include/{zlib,zconf}.h "$ELF/"
+    cp "$HERE/compat/"{libelf.h,gelf.h} "$ELF/"
+    ARGS+=", '-I$ELF'"
+    MACHINE=""
+    ;;
+*) echo "usage: $0 [mac|zig|linux]" >&2; exit 2 ;;
 esac
 flags=""
 for f in ${FLAGS[@]+"${FLAGS[@]}"}; do flags+="'$f', "; done
@@ -193,15 +204,24 @@ PY
 )
 INC=(-I"$PROJECT/include" -I"$MESA/include" -I"$MESA/src" -I"$MESA/src/gallium/include" -I"$MESA/src/gallium/auxiliary"
      -I"$MESA/src/gallium/drivers" -I"$MESA/src/amd/common" -I"$MESA/src/amd" -I"$MESA/src/util"
-     -I"$MESA/include/drm-uapi" -I"$BUILD/src" -I"$BUILD/src/util" -I"$BUILD/src/amd/common"
+     -I"$MESA/include/drm-uapi" -I"$BUILD/src" -I"$BUILD/src/util" -I"$BUILD/src/amd/common" -I"$MESA/src/compiler" -I"$MESA/src/compiler/nir" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir"
      -I"$BUILD/src/gallium/drivers/radeonsi" -I"$DRM" -I"$DRM/include/drm" -I"$DRM/amdgpu" -I"$ELF")
-for f in ac_pectin_drm vram_fixup mac_stubs test/si_probe; do
+FIXUP=vram_fixup
+if [ "$mode" = linux ]; then
+    FIXUP=test/fake_card
+    LIBS=(-Wl,--start-group "${LIBS[@]}" -Wl,--end-group) # GNU ld reads each archive once
+fi
+for f in ac_pectin_drm "$FIXUP" mac_stubs test/si_probe; do
     "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" "${INC[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-parameter \
         -c "$HERE/$f.c" -o "$ROOT/obj/$(basename "$f").o"
 done
-"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{si_probe,ac_pectin_drm,vram_fixup,mac_stubs}.o "${LIBS[@]}" \
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{si_probe,ac_pectin_drm,"$(basename "$FIXUP")",mac_stubs}.o "${LIBS[@]}" \
     "${TBDS[@]}" -o "$ROOT/si_probe"
 ls -l "$ROOT/si_probe"
+if [ "$mode" = linux ]; then
+    "$HERE/test/fake_card.sh" "$ROOT/si_probe"
+    exit 0
+fi
 [ -n "${WINDFALL_AIR:-}" ] || exit 0
 
 # The desktop renderer: Malum's malum_gpud (renderer/metal/rwa) on radeonsi. TARGET_ALTRA selects its Gallium

@@ -1,0 +1,40 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT. Its own pixel checks fail, as no shader
+# runs; what counts is that the fake card accepts every command buffer. Usage: fake_card.sh PROGRAM
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# What pectin-amdgpu --card writes, with the numbers of the Astra's card where they are known
+cat > "$tmp/card" <<'CARD'
+gc_version 10 3 2
+device 0x73df 0xc1 0
+vram_mib 12272
+low_vram_mib 2048
+gb_addr_config 0x344
+num_se 2
+num_wgp0_per_sa 5
+num_wgp1_per_sa 0
+num_rb_per_se 4
+num_gl2c 12
+num_gprs 1024
+num_max_gs_thds 32
+gs_table_depth 32
+gsprim_buff_depth 1792
+double_offchip_lds_buffer 1
+wave_size 32
+num_sa_per_se 2
+wgps 0 0 0x1f
+wgps 0 1 0x1f
+wgps 1 0 0x1f
+wgps 1 1 0x1f
+rb_mask 0xff
+tcc_disabled 0x0
+clocks_10khz 10000 50000 100000
+fw_pfp 109 44
+fw_me 64 44
+fw_mec 132 44
+CARD
+AC_PECTIN_CARD="$tmp/card" MESA_SHADER_CACHE_DISABLE=true "$1" /dev/null > "$tmp/out" 2>&1 || true
+grep -vE 'no recorded reply|pixels wrong|^  ' "$tmp/out"
+grep -q '^FAKE CARD: PASS' "$tmp/out"

@@ -12,6 +12,7 @@
  * Differences from Linux, all to keep the GPU inside its own VRAM:
  *  - Firmware images, the PSP ring, the GFX ring, fences and the GART table are in VRAM; the GART is empty
  *    and faulting accesses go to a page of VRAM instead of host memory.
+ *    Clients can also reach the host window, if the kernel has one; bus mastering starts only at HANDOFF.
  *  - The GFX ring runs on CP_RB0 without a doorbell, KIQ or MEC, and in VMID 0.
  *  - No SMU features (clock and power management), clock gating or interrupts yet.
  */
@@ -145,6 +146,7 @@ struct Gpu {
     uint64_t fbPa = 0;     // its physical address, which page tables and the PSP's TMR use
     uint32_t pspFence = 0;
     uint32_t wptr = 0, fence = 0;
+    uint32_t gc[17] = {};  // the discovery table's gc_info_v1_0 from gc_num_se on
 
     explicit Gpu(const Bus &b) : bus(b) {}
     uint32_t rd(uint32_t reg) const { return bus.rd(bus.cookie, reg); }
@@ -264,9 +266,11 @@ bool read_discovery(Gpu &g, bool verbose) {
     printf("IP discovery: GC %u.%u.%u, MP0 %u.%u.%u, MP1 %u.%u.%u, MMHUB %u.%u.%u", g_ip[GC].major, g_ip[GC].minor,
            g_ip[GC].rev, g_ip[MP0].major, g_ip[MP0].minor, g_ip[MP0].rev, g_ip[MP1].major, g_ip[MP1].minor,
            g_ip[MP1].rev, g_ip[MMHUB].major, g_ip[MMHUB].minor, g_ip[MMHUB].rev);
-    if (gcTable && b.u32(gcTable) == 0x4347) // gc_info_v1_0
+    if (gcTable && b.u32(gcTable) == 0x4347) { // gc_info_v1_0
+        for (unsigned i = 0; i < 17; ++i) g.gc[i] = b.u32(gcTable + 12 + 4 * i);
         printf("; %u shader engines, %u arrays each, %u+%u WGPs per array", b.u32(gcTable + 12),
                b.u32(gcTable + 12 + 4 * 16), b.u32(gcTable + 16), b.u32(gcTable + 20));
+    }
     printf("\n");
     if (found != kIps) {
         printf("The IP discovery table lacks a block this code needs (%u of %d)\n", found, kIps);
@@ -524,6 +528,12 @@ bool load_firmware(const char *dir, Firmware &fw) {
         ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 1, 1, 100);                                     \
     } while (0)
 
+// The start of VRAM is also at its offset, for radeonsi's buffers with 32-bit addresses; address 0 stays a fault.
+uint64_t low_vram(const Gpu &g) {
+    const uint64_t most = g.bus.hostBytes && g.bus.hostBus < 2048 * kMiB ? g.bus.hostBus : 2048 * kMiB;
+    return most < g.memBytes ? most : g.memBytes;
+}
+
 bool start_memory_hubs(Gpu &g) {
     // The CE reads address 0 when a ring starts, and a fault there halts the CP: every page is one zeroed page of VRAM.
     // amdgpu_vm.h: AMDGPU_PTE_VALID, EXECUTABLE, READABLE, WRITEABLE; MTYPE_NV10(UC)
@@ -539,8 +549,20 @@ bool start_memory_hubs(Gpu &g) {
         printf("VRAM lies too high for the page table (MC 0x%llx)\n", (unsigned long long)g.fbMc);
         return false;
     }
+    // The host window is there too, at its bus address: AMDGPU_PTE_SYSTEM and SNOOPED, as Linux maps cached host memory.
+    const uint64_t host = g.bus.hostBus, hostEnd = host + g.bus.hostBytes;
+    if ((host | hostEnd) % kHugePage || hostEnd < host || hostEnd > g.fbMc) {
+        printf("The host window 0x%llx+0x%llx does not fit the page table\n", (unsigned long long)host,
+               (unsigned long long)g.bus.hostBytes);
+        return false;
+    }
+    const uint64_t low = low_vram(g);
     for (uint64_t va = 0; va < vmEnd; va += kHugePage) {
-        const uint64_t e = va < g.fbMc ? 0 : g.pa(va - g.fbMc) | 0x71 | 9u << 7 | 1ull << 54;
+        constexpr uint64_t bits = 0x71 | 9u << 7 | 1ull << 54;
+        const uint64_t e = va >= g.fbMc                 ? g.pa(va - g.fbMc) | bits
+                           : va >= host && va < hostEnd ? va | bits | 6
+                           : va && va < low             ? g.pa(va) | bits
+                                                        : 0;
         g.vw(kVmTable + va / kHugePage * 8, uint32_t(e));
         g.vw(kVmTable + va / kHugePage * 8 + 4, uint32_t(e >> 32));
     }
@@ -1057,10 +1079,68 @@ bool gfx10_wait_boot(const Bus &bus) { // amdgpu_discovery_read_binary_from_mem
     return wait_reg(Gpu(bus), REG(MP0, MP0_SMN_C2PMSG_33), 0x80000000, 0x80000000, 2000);
 }
 
+// One "name value..." line per fact, for radeonsi's ac_pectin_drm.c, which has no registers and no amdgpu to ask.
+// Sources: gfx_v10_0.c (get_cu_info, setup_rb, get_tcc_info), amdgpu_discovery.c, nbio_v2_3.c, and the VBIOS.
+bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path) {
+    Gpu g(bus);
+    if (!open_gpu(g, false)) return false;
+    const uint32_t se = g.gc[0], wgps = g.gc[1] + g.gc[2], rbPerSe = g.gc[3], sa = g.gc[16];
+    if (!se || se > 4 || !sa || sa > 2 || !wgps || wgps > 16 || !rbPerSe || rbPerSe % sa || rbPerSe * se > 32) {
+        printf("The IP discovery table doesn't describe the graphics engine\n");
+        return false;
+    }
+    FILE *f = fopen(path, "w");
+    if (!f) return perror(path), false;
+    const uint32_t strap = g.rd(REG(NBIO, RCC_DEV0_EPF0_STRAP0));
+    fprintf(f, "# written by pectin-amdgpu: what the card, its VBIOS and its firmware files say\n");
+    fprintf(f, "gc_version %u %u %u\n", g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev);
+    fprintf(f, "device 0x%x 0x%x %u\n", bus.deviceId, bus.revision,
+            uint32_t(strap & RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0_MASK) >> RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0__SHIFT);
+    fprintf(f, "vram_mib %llu\nlow_vram_mib %llu\n", (unsigned long long)g.memBytes >> 20,
+            (unsigned long long)low_vram(g) >> 20);
+    fprintf(f, "gb_addr_config 0x%x\n", g.rd(REG(GC, GB_ADDR_CONFIG)));
+    const char *const names[] = {"num_se", "num_wgp0_per_sa", "num_wgp1_per_sa", "num_rb_per_se", "num_gl2c", "num_gprs",
+                                 "num_max_gs_thds", "gs_table_depth", "gsprim_buff_depth", "parameter_cache_depth",
+                                 "double_offchip_lds_buffer", "wave_size", "max_waves_per_simd", "max_scratch_slots_per_cu",
+                                 "lds_size", "num_sc_per_se", "num_sa_per_se"};
+    for (unsigned i = 0; i < 17; ++i) fprintf(f, "%s %u\n", names[i], g.gc[i]);
+    uint32_t rbs = 0;
+    for (uint32_t s = 0; s < se; ++s)
+        for (uint32_t a = 0; a < sa; ++a) {
+            g.wr(REG(GC, GRBM_GFX_INDEX), 1u << 30 | s << 16 | a << 8); // one array, all of its instances
+            const uint32_t off = (g.rd(REG(GC, CC_GC_SHADER_ARRAY_CONFIG)) | g.rd(REG(GC, GC_USER_SHADER_ARRAY_CONFIG))) &
+                                 CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS_MASK;
+            const uint32_t on = ~(off >> CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT) & ((1u << wgps) - 1);
+            fprintf(f, "wgps %u %u 0x%x\n", s, a, on);
+            const uint32_t rbOff = (g.rd(REG(GC, CC_RB_BACKEND_DISABLE)) | g.rd(REG(GC, GC_USER_RB_BACKEND_DISABLE))) &
+                                   CC_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK;
+            const uint32_t per = rbPerSe / sa;
+            rbs |= (~(rbOff >> CC_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT) & ((1u << per) - 1)) << ((s * sa + a) * per);
+        }
+    g.wr(REG(GC, GRBM_GFX_INDEX), 0xe0000000);
+    fprintf(f, "rb_mask 0x%x\n", rbs);
+    const uint32_t tcc = g.rd(REG(GC, CGTS_TCC_DISABLE)) | g.rd(REG(GC, CGTS_USER_TCC_DISABLE));
+    fprintf(f, "tcc_disabled 0x%x\n", uint32_t((tcc & CGTS_TCC_DISABLE__TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__TCC_DISABLE__SHIFT |
+                                          (tcc & CGTS_TCC_DISABLE__HI_TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__HI_TCC_DISABLE__SHIFT << 16));
+    fprintf(f, "clocks_10khz %u %u %u\n", vbios.refClock, vbios.engineClock, vbios.memoryClock);
+    bool ok = true;
+    for (const char *name : {"pfp", "me", "mec"}) { // common_firmware_header's ucode_version, and the feature version
+        std::vector<uint8_t> raw;
+        ok = ok && load_file(std::string(fwDir) + "/navy_flounder_" + name + ".bin", raw);
+        const Bytes b{raw};
+        fprintf(f, "fw_%s %u %u\n", name, b.u32(16), b.u32(32));
+    }
+    ok = !ferror(f) && ok;
+    ok = !fclose(f) && ok;
+    printf("The card's description %s %s\n", ok ? "is in" : "could not be written to", path);
+    return ok;
+}
+
 int gfx10_status(const Bus &bus) {
     Gpu g(bus);
     if (!open_gpu(g, true)) return 1;
     print_state(g);
+    print_waves(g);
     return 0;
 }
 

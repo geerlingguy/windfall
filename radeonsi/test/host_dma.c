@@ -3,7 +3,10 @@
  * The kext's HANDOFF opens the MC's AGP aperture over its host window (HOST, selector 8), so that GPU address =
  * physical address there. Checks a CP WRITE_DATA, CP DMA copies both ways and their speed, CPU reads of the window,
  * and whether the GPU's DMA and the CPU's caches agree. Packet fields from Mesa's sid.h and registers/pkt3.json
- * (MIT). */
+ * (MIT).
+ * On Navi 22 the copies go through L2, as radeonsi's do. */
+#include "windfall_gfx10_pm4.h"
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +31,7 @@ static io_connect_t conn;
 static volatile uint32_t *ib;
 static uint64_t fb_mc, ib_mc, ib_off;
 static unsigned ndw;
+static bool gfx10;
 
 static double now(void)
 {
@@ -49,10 +53,15 @@ static void write_data(uint64_t dst, const uint32_t *v, unsigned n)
 
 static void dma_data(uint64_t dst, uint64_t src, uint64_t bytes)
 {
+   if (gfx10) { /* L2 may hold what the CPU has replaced since */
+      uint32_t acquire[WF10_PACKET_DWORDS];
+      const unsigned words = wf10_acquire(acquire, 1);
+      for (unsigned i = 0; i < words; i++) emit(acquire[i]);
+   }
    for (uint64_t done = 0; done < bytes; done += CHUNK) {
       const uint32_t n = bytes - done < CHUNK ? (uint32_t)(bytes - done) : CHUNK;
       emit(PKT3(PKT3_DMA_DATA, 5));
-      emit(CP_SYNC); /* SRC_SEL and DST_SEL 0: addresses, not through L2 */
+      emit(CP_SYNC | (gfx10 ? 3u << 29 | 3u << 20 : 0)); /* SRC_SEL and DST_SEL: 0 memory, 3 through L2 */
       emit((uint32_t)(src + done));
       emit((uint32_t)((src + done) >> 32));
       emit((uint32_t)(dst + done));
@@ -123,23 +132,25 @@ static int agp_test(uint64_t pa, volatile uint32_t *host)
 
 int main(void)
 {
+   setvbuf(stdout, NULL, _IONBF, 0);
    io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
    if (!svc || IOServiceOpen(svc, mach_task_self_, 0, &conn)) {
       printf("no PectinPolarisAccelerator\n");
       return 1;
    }
-   uint64_t host_info[2] = {0}, info[7] = {0}, off = 0, mb = 8u << 20;
+   uint64_t host_info[2] = {0}, info[9] = {0}, off = 0, mb = 8u << 20;
    uint32_t n = 2;
    if (IOConnectCallScalarMethod(conn, 8, NULL, 0, host_info, &n) || !host_info[1]) {
       printf("the kext has no host window (needs a payload with GPU_DMA_PA, and the SMMU in bypass)\n");
       return 1;
    }
-   n = 7;
+   n = 9;
    if (IOConnectCallScalarMethod(conn, 0, NULL, 0, info, &n) || !info[0]) {
       printf("the GPU is not running: astra-polaris start\n");
       return 1;
    }
    fb_mc = info[3];
+   gfx10 = n >= 9 && (info[8] & 1u << 8); /* WF_CAP_GFX10 */
    const uint64_t bytes = host_info[1];
    printf("host window 0x%llx + %llu MiB, VRAM at MC 0x%llx\n", (unsigned long long)host_info[0],
           (unsigned long long)(bytes >> 20), (unsigned long long)fb_mc);
@@ -176,7 +187,17 @@ int main(void)
    volatile uint64_t *a = wc64 + (8u << 20) / 8, *b = wc64 + (16u << 20) / 8;
    fill(a, words, 0x1111);
    fill(b, words, 0);
+   /* One direction at a time, so that a hang names it */
+   fill(scratch, 512, 0x2222);
+   dma_data(scratch_mc + 4096, scratch_mc, 4096);
+   run();
+   printf("CP DMA VRAM -> VRAM, 4 KiB: %u of 512 words wrong\n", mismatches(scratch + 512, 512, 0x2222));
+   dma_data(pa + (16u << 20), scratch_mc, 4096);
+   run();
+   printf("CP DMA VRAM -> host, 4 KiB: %u of 512 words wrong\n", mismatches(b, 512, 0x2222));
    dma_data(scratch_mc, pa + (8u << 20), len);
+   run();
+   printf("CP DMA host -> VRAM, 4 MiB: %u of the first 512 words wrong\n", mismatches(scratch, 512, 0x1111));
    dma_data(pa + (16u << 20), scratch_mc, len);
    run();
    const unsigned bad = mismatches(b, words, 0x1111);
@@ -193,7 +214,6 @@ int main(void)
 
    /* CPU reads of what the GPU wrote. */
    printf("CPU reads 64 MiB of the window: %.0f MB/s\n", read_rate(wb64 + (32u << 20) / 8, big));
-   (void)scratch;
 
    /* Coherency: does a cached mapping see a GPU write to a line it holds, and the GPU a cached CPU write? */
    volatile uint32_t *wb = wc + (128u << 20) / 4;

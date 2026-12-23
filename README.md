@@ -47,8 +47,9 @@ usual one. Firmware comes from linux-firmware's `amdgpu/` folder.
 | Radeon Pro WX 2100-7100 | Polaris 10/11/12 | as their chip | as their chip | Untested | Untested |
 
 The RX 6700 XT (Navi 22, 1002:73df, `navy_flounder_*`) runs Metal compute under macOS on the Altra (Dec 2026): buffers,
-kernels and blits, on all 12 GB. It has no textures, no access to host memory, no power management (it stays at its boot
-clocks), no display output and no desktop renderer yet, and hasn't been tried on the Pi 5.
+kernels and blits, on all 12 GB, without textures. It also draws the macOS desktop there through radeonsi, copied to the
+Altra's VGA output, and needs no recording. It has no power management (it stays at its boot clocks) and no display
+output of its own yet, and hasn't been tried on the Pi 5.
 
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));
@@ -257,6 +258,7 @@ metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh w
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
+radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 
 A host without the slot builds `kernel/windfall_accel.cpp` and `kernel/atom_bios.cpp` with `kernel/`, `include/` and its
@@ -279,6 +281,7 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 | `streaming-load-memcpy` asm labels that Apple's assembler rejects | `mesa-26.patch` | Maybe |
 | Threads keep SIGBUS unblocked (device memory faults on unaligned access) | `mesa-26.patch`, `u_thread.c` | No: specific to our setup |
 | AIR front end (DarwinTV's, MIT) as `src/compiler/air`, for the desktop renderer | `build.sh` with `WINDFALL_AIR=1`, `radeonsi/air.patch`, `radeonsi/air-textures.patch`, `radeonsi/air-submit.patch`, `radeonsi/air-index.patch` | No: not part of Mesa |
+| ACO's scratch addresses in the lower half of the address space, where our buffers are (GFX10) | `mesa-26.patch`, `aco_lower_to_hw_instr.cpp` | No: Linux's are in the upper half |
 
 Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list.
 
