@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * paco_texture: textures for PectinPolaris. Lays a texture out in VRAM and
- * builds the GFX8 descriptors that kernels compiled by paco_compile read.
+ * builds the GFX8 or GFX10.3 descriptors that kernels compiled by paco_compile read.
  *
- * Every texture is linear (GB_TILE_MODE8, ARRAY_LINEAR_ALIGNED): rows of texels
+ * Every texture is linear (GFX8: GB_TILE_MODE8, ARRAY_LINEAR_ALIGNED; GFX10: ADDR_SW_LINEAR): rows of texels
  * the plug-in's buffer copies can fill and read, as radeonsi does on macOS,
  * where 2D tiling still goes wrong. Mesa's addrlib computes the layout, since
  * the GPU derives the address of every level past 0 itself.
@@ -38,7 +38,6 @@ texture_init(void)
       g_addrlib = ac_addrlib_create(&g_tex_info, NULL);
 }
 
-/* The layouts and descriptors below are GFX8's. */
 static bool
 is_gfx10(void)
 {
@@ -157,10 +156,6 @@ paco_texture_layout(struct paco_texture_layout *t, uint32_t bytes_per_row, char 
 {
    const bool cube = t->type == PACO_TEX_CUBE || t->type == PACO_TEX_CUBE_ARRAY;
    const uint32_t largest = MAX3(t->width, t->height, t->depth), limit = t->type == PACO_TEX_3D ? 2048 : 16384;
-   if (is_gfx10()) {
-      snprintf(err, errlen, "textures are not supported on this GPU yet");
-      return false;
-   }
    t->bpp = paco_format_bytes(t->format);
    t->size = 0;
    memset(t->level, 0, sizeof(t->level));
@@ -208,6 +203,12 @@ paco_texture_layout(struct paco_texture_layout *t, uint32_t bytes_per_row, char 
       return false;
    }
    for (unsigned l = 0; l < t->levels; l++) {
+      if (is_gfx10()) { /* a slice holds all its levels, the smallest first */
+         t->level[l].offset = surf.u.gfx9.offset[l];
+         t->level[l].slice_bytes = surf.u.gfx9.surf_slice_size;
+         t->level[l].pitch = surf.u.gfx9.pitch[l] * t->bpp;
+         continue;
+      }
       const struct legacy_surf_level *s = &surf.u.legacy.level[l];
       t->level[l].offset = (uint64_t)s->offset_256B * 256;
       t->level[l].slice_bytes = (uint64_t)s->slice_size_dw * 4;
@@ -239,7 +240,14 @@ paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_t
    struct radeon_surf surf;
    if (!compute_surface(t, &surf))
       return false;
-   surf.u.legacy.level[0].nblk_x = t->level[0].pitch / t->bpp; /* the app's, on a buffer */
+   const bool gfx10 = is_gfx10();
+   const uint32_t pitch = t->level[0].pitch / t->bpp; /* the app's, on a buffer */
+   if (gfx10) {
+      surf.u.gfx9.uses_custom_pitch = plain && t->levels == 1 && pitch != surf.u.gfx9.surf_pitch;
+      surf.u.gfx9.surf_pitch = pitch;
+   } else {
+      surf.u.legacy.level[0].nblk_x = pitch;
+   }
 
    /* the format's own channel order, then the view's */
    const struct util_format_description *fd = util_format_description(format);
@@ -252,8 +260,13 @@ paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_t
       view[i] = v->swizzle[i] < 6 ? k_swizzle[v->swizzle[i]] : PIPE_SWIZZLE_X + i;
    util_format_compose_swizzles(depth ? k_depth : fd->swizzle, view, swz);
 
-   /* The view's first level becomes level 0 of the descriptor, as radv and radeonsi do for storage images up to GFX8 */
-   const unsigned base = v->first_level;
+   /* On GFX8 the view's first level becomes level 0 of the descriptor, as radv and radeonsi do for storage images there.
+    * GFX10 finds the levels from the size of level 0. */
+   const unsigned base = gfx10 ? 0 : v->first_level, first = gfx10 ? v->first_level : 0;
+   /* GFX10 has no layers in a 1D or 2D view: it starts at its slice */
+   const unsigned layer = gfx10 && plain ? 0 : v->first_layer;
+   if (gfx10 && plain)
+      va += v->first_layer * t->level[0].slice_bytes;
    struct ac_texture_state st = {
       .surf = &surf,
       .format = format,
@@ -265,18 +278,24 @@ paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_t
       .swizzle = {swz[0], swz[1], swz[2], swz[3]},
       .num_samples = 1,
       .num_storage_samples = 1,
-      .first_level = 0,
-      .last_level = v->levels - 1,
+      .first_level = first,
+      .last_level = first + v->levels - 1,
       .num_levels = t->levels,
-      .first_layer = v->first_layer,
-      .last_layer = v->first_layer + v->layers - 1,
+      .first_layer = layer,
+      .last_layer = layer + v->layers - 1,
    };
+   if (gfx10) /* the last slice, not their number */
+      st.depth = v->type == PACO_TEX_3D ? t->depth - 1 : st.last_layer;
    ac_build_texture_descriptor(&g_tex_info, &st, desc);
-   const struct ac_mutable_tex_state mut = {
+   struct ac_mutable_tex_state mut = {
       .surf = &surf,
       .va = va,
-      .gfx6 = {.base_level_info = &surf.u.legacy.level[base], .base_level = base, .block_width = 1},
    };
+   if (!gfx10) {
+      mut.gfx6.base_level_info = &surf.u.legacy.level[base];
+      mut.gfx6.base_level = base;
+      mut.gfx6.block_width = 1;
+   }
    ac_set_mutable_tex_desc_fields(&g_tex_info, &mut, desc);
    return true;
 }
@@ -317,7 +336,7 @@ paco_sampler_descriptor(const struct paco_sampler *s, uint32_t desc[4])
       .min_lod = s->lod_min > 0 ? s->lod_min : 0,
       .max_lod = s->lod_max > 0 ? s->lod_max : 0,
    };
-   ac_build_sampler_descriptor(GFX8, &st, desc);
+   ac_build_sampler_descriptor(is_gfx10() ? GFX10_3 : GFX8, &st, desc);
 }
 
 void

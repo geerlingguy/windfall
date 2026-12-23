@@ -11,6 +11,7 @@
 ;   fenced:      the same with uint texels and t.fence() between
 ;   grid_size:   b[0] = n.xyzz, n [[threads_per_grid]]
 ;   mix_floats:  b[0] = mix(b[0], b[1], b[2])                                     float4
+;   dot_floats:  b[0].xy = dot(b[0], b[1]), dot(b[1], b[1]), fast and exact       float4
 ;   size_level:  b[0] = uint4(t.get_width(), t.get_height(), t.get_num_mip_levels(), t.get_width(1))
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
@@ -179,7 +180,21 @@ define void @mix_floats(ptr addrspace(1) %b) {
   ret void
 }
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10, !36, !47, !51}
+declare float @air.dot.v4f32(<4 x float>, <4 x float>)
+define void @dot_floats(ptr addrspace(1) %b) {
+  %pb = getelementptr <4 x float>, ptr addrspace(1) %b, i64 1
+  %x = load <4 x float>, ptr addrspace(1) %b, align 16
+  %y = load <4 x float>, ptr addrspace(1) %pb, align 16
+  %d = call fast float @air.dot.v4f32(<4 x float> %x, <4 x float> %y)
+  %e = call float @air.dot.v4f32(<4 x float> %y, <4 x float> %y)
+  %r0 = insertelement <4 x float> %x, float %d, i32 0
+  %r = insertelement <4 x float> %r0, float %e, i32 1
+  store <4 x float> %r, ptr addrspace(1) %b, align 16
+  ret void
+}
+
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10, !36, !47, !51, !54}
+!54 = !{ptr @dot_floats, !0, !52}
 !51 = !{ptr @mix_floats, !0, !52}
 !52 = !{!53}
 !53 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"b"}

@@ -835,6 +835,9 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    NIR_PASS(_, s, nir_normalize_sin_cos); /* ACO selects fsin/fcos_normalized_2_pi */
    if (ac_nir_might_lower_bit_size(s))
       NIR_PASS(_, s, nir_lower_bit_size, ac_nir_lower_bit_size_callback, &g_info.gfx_level);
+   /* without MAD (GFX10.3), dot products become ffma_weak, which only optimize() turns into what ACO selects */
+   if (!nir_prefers_fmad(s, 32))
+      NIR_PASS(_, s, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &g_info.gfx_level);
    optimize(s);
    /* the late rules turn what the driver options lower (ineg, isub, ...) into
     * instructions ACO selects (radv_optimize_nir_algebraic) */
