@@ -1537,7 +1537,7 @@ static int polaris_open(io_service_t service) {
     BOOL _unread;
     BOOL _gpuUsed;       /* a command buffer has used it; under gDirtyLock */
     BOOL _vramSet;       /* its first contents are in VRAM */
-    BOOL _hostSet;       /* newBufferWithBytes: _host isn't zeros */
+    BOOL _hostSet;     /* newBufferWithBytes: _host isn't zeros */
 }
 - (void)gpuWroteFrom:(uint64_t)start to:(uint64_t)end;
 @end
@@ -1565,7 +1565,6 @@ static void block_upload(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
     BOOL idle = NO;
     for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
         const uint64_t at = c * kChunk, n = MIN((uint64_t)kChunk, b->_hostBytes - at);
-        if (b->_unread && b->_chunkSynced[c]) continue; /* the CPU can't have changed it, and VRAM may be newer */
         const uint64_t h = hash_bytes_timed(b->_host + at, n);
         if (b->_chunkSynced[c] && h == b->_chunkHash[c]) continue;
         if (!idle) gpu_wait_idle(); /* a command buffer still running may read the old contents */
@@ -1711,7 +1710,6 @@ static void unread_take(PectinPolarisBuffer *b) {
     const uint64_t start = root->_gpuStart, end = root->_gpuEnd;
     root->_gpuStart = root->_gpuEnd = 0;
     if (end > start) {
-        if (root->_chunkHash) block_upload(root, start, end); /* parts of the block nothing has used yet */
         gpu_wait_idle();
         [root gpuWroteFrom:start to:end];
     }
@@ -1820,12 +1818,12 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         return;
     }
     const BOOL unread = unread_use(self);
-    if (_block) {
-        block_upload(_block, _heapOffset, _heapOffset + _hostBytes);
+    if (unread) {
+        unread_prepare(unread_root(self));
         return;
     }
-    if (unread) {
-        unread_prepare(self);
+    if (_block) {
+        block_upload(_block, _heapOffset, _heapOffset + _hostBytes);
         return;
     }
     if (_readGen != gPol.commitGen) {
