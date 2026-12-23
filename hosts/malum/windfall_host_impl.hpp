@@ -43,7 +43,7 @@ using RegisterGuard = altra::KextLock;
 inline bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch, void (*flush)(void *), void *ctx) {
     return altra::display::mirror(phys, w, h, pitch, flush, ctx);
 }
-inline void display_modes(const wf_display &d) { altra::display::modes(d); }
+inline void display_modes(const void *, const wf_display &d) { altra::display::modes(d); }
 inline uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h) { return altra::display::wanted(index, w, h); }
 inline void display_shown() { altra::display::shown(); }
 } // namespace host

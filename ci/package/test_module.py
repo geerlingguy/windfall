@@ -101,7 +101,7 @@ class Card:
 
 
 class Kernel:
-    def __init__(self, image, kc, name=b"pectin", display=True, card=None):
+    def __init__(self, image, kc, name=b"pectin", display=True, monitor=True, card=None):
         self.card = card or Card()
         self.syms = fi.symbols()
         self.by_addr = {v: k for k, v in self.syms.items()}
@@ -120,18 +120,18 @@ class Kernel:
         uc.reg_write(reg.UC_ARM64_REG_SP, STACK + (1 << 20) - 64)
         # Only the kernel's functions: a hook on every instruction is slow.
         uc.hook_add(UC_HOOK_CODE, self.code, None, fi.BASE + fi.FUNCS, fi.BASE + fi.TABLES - 1)
-        uc.hook_add(UC_HOOK_CODE, self.code, None, HOST + 0x800, HOST + 0x83F)
+        uc.hook_add(UC_HOOK_CODE, self.code, None, HOST + 0x800, HOST + 0x84F)
         uc.hook_add(UC_HOOK_MEM_READ, self.mmio, None, IO, IO + 0x10000000)
         uc.hook_add(UC_HOOK_MEM_WRITE, self.mmio, None, IO, IO + 0x10000000)
         # struct addon_host; the display functions are stubs at HOST + 0x800
         uc.mem_write(HOST + 0x100, name + b"\0")
         uc.mem_write(HOST + 0x200, struct.pack("<Q", 0x1234))  # sKextLock
-        fns = [HOST + 0x800 + 16 * i if display else 0 for i in range(4)]
+        fns = [HOST + 0x800 + 16 * i if display else 0 for i in range(4)] + [HOST + 0x840 if monitor and display else 0]
         for f in fns:
             if f:
                 uc.mem_write(f, struct.pack("<I", 0xD65F03C0))
-        uc.mem_write(HOST, struct.pack("<II6Q", 56, 0, HOST + 0x100, HOST + 0x200, *fns))
-        self.display = dict(zip(fns, ("view", "target", "flip", "release"))) if display else {}
+        uc.mem_write(HOST, struct.pack("<II7Q", 64 if monitor else 56, 0, HOST + 0x100, HOST + 0x200, *fns))
+        self.display = dict(zip(fns, ("view", "target", "flip", "release", "monitor"))) if display else {}
         self.windows = []
 
     def cstr(self, p):
@@ -265,6 +265,9 @@ class Kernel:
             return 1
         elif n == "release":
             return 0
+        elif n == "monitor":
+            self.edid = bytes(self.uc.mem_read(a[0], 128))
+            return 0
         elif n == "target":
             return 0xE00002D8
         elif is_plain(n):
@@ -337,15 +340,17 @@ def main():
     client = k.u64(out)
     args, ins, outs = HEAP + 0x500, HEAP + 0x600, HEAP + 0x680
 
-    def method(sel, scalars, outputs):
+    def method(sel, scalars, outputs, data=b""):
+        k.uc.mem_write(HEAP + 0x1000, data)
         k.put(ins, f"<{len(scalars) + 1}Q", *scalars, 0)
-        k.put(args, "<IIIIQIIQIIQIIQQIIQIIQII", 2, sel, 0, 0, 0, 0, 0, ins, len(scalars), 0, 0, 0, 0, 0, outs, outputs, 0,
+        k.put(args, "<IIIIQIIQIIQIIQQIIQIIQII", 2, sel, 0, 0, 0, 0, 0, ins, len(scalars), 0,
+              HEAP + 0x1000 if data else 0, len(data), 0, 0, outs, outputs, 0,
               0, 0, 0, 0, 0, 0)
         r = k.run(k.method(client, n["kSlotUCExternalMethod"]), client, sel, args, 0, 0, 0) & 0xFFFFFFFF
         return r, struct.unpack("<9Q", k.uc.mem_read(outs, 72))
 
     r, v = method(0, [], 9)
-    assert r == 0 and v[0] == 0 and v[2] == 8192 and v[7] == 1 and v[8] == 0xA4, (hex(r), v)
+    assert r == 0 and v[0] == 0 and v[2] == 8192 and v[7] == 1 and v[8] == 0x2A4, (hex(r), v)
     # HANDOFF: ring at 1 MiB, fence behind it, clients from 64 MiB
     r, _ = method(3, [1 << 20, 1024, 0, (1 << 20) + 4096, 7, 0xF400000000, 64 << 20, 192 << 20], 0)
     assert r == 0, hex(r)
@@ -365,6 +370,11 @@ def main():
     assert r == 0xE00002D8, "SCANOUT target"
     r, _ = method(11, [2, 1], 4)
     assert r == 0 and "flip" in k.calls
+    edid = bytes(range(128))
+    shown = struct.pack("<II128s", 1, 0, edid) + struct.pack("<I8HI", 241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, 2)
+    r, _ = method(12, [1, 0], 2, shown.ljust(136 + 32 * 24, b"\0"))
+    assert r == 0 and k.edid == edid, "DISPLAY"
+    assert method(12, [1, 0], 2)[0] == method(12, [2, 0], 2)[0] == method(12, [3, 0], 2)[0] == 0xE00002C2, "DISPLAY arguments"
     mem = HEAP + 0x780
     assert k.run(k.method(client, n["kSlotUCClientMemoryForType"]), client, 0, mem, mem + 8) == 0
     assert k.phys[k.u64(mem + 8)] == (WIN_CPU, 256 << 20), "VRAM mapping"
@@ -375,6 +385,15 @@ def main():
     k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out)
     client = k.u64(out)
     assert method(3, [0] * 8, 0)[0] == 0xE00002C1 and method(11, [], 4)[0] == 0xE00002C1
+
+    # A host from before addon_host.monitor keeps its scanout.
+    k = Kernel(image, kc, monitor=False)
+    k.start()
+    accel = find(k, "PectinPolarisAccelerator")
+    assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
+    client = k.u64(out)
+    assert method(0, [], 9)[1][8] == 0xA4 and method(11, [], 8)[0] == 0
+    assert method(12, [1, 0], 2, shown.ljust(136 + 32 * 24, b"\0"))[0] == 0xE00002C2
 
     # Malum: an IOAccelerator, and no display functions means no scanout capability.
     m = Kernel(image, kc, name=b"malum", display=False)

@@ -203,6 +203,13 @@ enum : uint32_t {
     mmCRTC_STATUS = 0x1ba3,
     mmCRTC_STATUS_POSITION = 0x1ba4,
     mmCRTC_STATUS_FRAME_COUNT = 0x1ba6,
+    // DIG 0
+    mmHDMI_CONTROL = 0x4a09,
+    mmHDMI_VBI_PACKET_CONTROL = 0x4a0d,
+    mmHDMI_INFOFRAME_CONTROL0 = 0x4a0e,
+    mmHDMI_INFOFRAME_CONTROL1 = 0x4a0f,
+    mmHDMI_GC = 0x4a13,
+    mmAFMT_AVI_INFO0 = 0x4a1e,
     mmCRTC_MASTER_UPDATE_MODE = 0x1bbe,
     mmDC_GPIO_HPD_A = 0x488d,
 };
@@ -420,6 +427,19 @@ uint32_t kernel_caps() {
     const bool ok = IOConnectCallScalarMethod(conn, WF_SEL_INFO, nullptr, 0, info, &n) == KERN_SUCCESS && n >= 9;
     IOServiceClose(conn);
     return ok ? uint32_t(info[8]) : 0;
+}
+
+// Tells the kernel which monitor the card has, for a host that takes its size (WF_CAP_DISPLAY).
+void offer_monitor(const wf_display &d) {
+    if (!(kernel_caps() & WF_CAP_DISPLAY)) return;
+    const io_connect_t conn = open_accelerator();
+    const uint64_t in[2] = {WF_DISPLAY_MODES, 0};
+    uint64_t out[2] = {};
+    uint32_t n = 2;
+    const kern_return_t kr = IOConnectCallMethod(conn, WF_SEL_DISPLAY, in, 2, &d, sizeof d, out, &n, nullptr, nullptr);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS) printf("  the kernel did not take the monitor's size: 0x%x\n", kr);
+    else printf("  a desktop without a monitor of its own now takes %ux%u\n", d.modes[0].hdisplay, d.modes[0].vdisplay);
 }
 
 // True once gfx-init has given the kernel a running GPU (INFO out[0]).
@@ -1654,6 +1674,7 @@ void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"
 void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
 void host_window(pectin::amdgpu::Bus &) {}
 uint32_t kernel_caps() { return 0; }
+void offer_monitor(const wf_display &) {}
 bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
 #endif
@@ -1834,18 +1855,20 @@ bool i2c(atom::Context *ctx, uint8_t line, uint8_t flags, uint8_t reg, uint8_t c
     return a.get8(1) == HW_ASSISTED_I2C_STATUS_SUCCESS; // ucStatus shares the byte with ucRegIndex
 }
 
-bool read_edid(atom::Context *ctx, const Connector &c, uint8_t edid[128]) {
-    if (!c.hasI2c || !command_crev(ctx, kProcessI2cChannelTransaction)) return false;
-    if (!i2c(ctx, c.i2cLine, HW_I2C_WRITE, 0, 0)) return false;
-    if (!i2c(ctx, c.i2cLine, HW_I2C_READ, 0, 128)) return false;
+// The first block, and the second if there is one; returns the bytes read, 0 without a monitor.
+size_t read_edid(atom::Context *ctx, const Connector &c, uint8_t edid[256]) {
+    if (!c.hasI2c || !command_crev(ctx, kProcessI2cChannelTransaction)) return 0;
+    if (!i2c(ctx, c.i2cLine, HW_I2C_WRITE, 0, 0)) return 0;
+    if (!i2c(ctx, c.i2cLine, HW_I2C_READ, 0, 128)) return 0;
     uint32_t bytes = 0;
     const uint8_t *scratch = atom::scratch(ctx, &bytes);
-    if (bytes < 128) return false;
+    if (bytes < 128) return 0;
     memcpy(edid, scratch, 128);
     static const uint8_t header[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
-    uint8_t sum = 0;
-    for (int i = 0; i < 128; ++i) sum = uint8_t(sum + edid[i]);
-    return !memcmp(edid, header, 8) && sum == 0;
+    if (memcmp(edid, header, 8) || !windfall::edid_block_ok(edid)) return 0;
+    if (!edid[126] || !i2c(ctx, c.i2cLine, HW_I2C_WRITE, 128, 0) || !i2c(ctx, c.i2cLine, HW_I2C_READ, 0, 128)) return 128;
+    memcpy(edid + 128, scratch, 128);
+    return 256;
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,6 +1974,29 @@ int dig_encoder(atom::Context *ctx, const Plan &p, uint8_t action) { // DIG_ENCO
         a.u8(2, 0); // DP_PANEL_MODE_EXTERNAL_DP_MODE
     }
     return run(ctx, kDIGxEncoderControl, a);
+}
+
+// HDMI mode's own packets (dce_v10_0_afmt_setmode, without audio): the AVI info frame says RGB with the full range.
+void hdmi_packets(const Device &d, const Plan &p) {
+    const uint32_t o = p.dig == 6 ? 0xa00 : 0x100u * uint32_t(p.dig);
+    d.mask(mmHDMI_CONTROL + o, 0x31000000, 0);      // no deep color
+    d.mask(mmHDMI_VBI_PACKET_CONTROL + o, 0, 0x31); // NULL_SEND, GC_SEND, GC_CONT
+    d.wr(mmHDMI_GC + o, 0);                         // AVMUTE off
+    uint8_t f[14] = {0, 0x02, 0x08, 0x08};          // checksum, then CTA-861's bytes 1 to 13
+    for (const windfall::CtaMode &c : windfall::kCta)
+        if (c.mode.clock == p.mode.clock && c.mode.hdisplay == p.mode.hdisplay && c.mode.vdisplay == p.mode.vdisplay &&
+            c.mode.htotal == p.mode.htotal && p.mode.vdisplay != 2160) // up to 30 Hz, HDMI wants 0 for 4K
+            f[4] = c.vic;
+    uint8_t sum = 0x82 + 2 + 13;
+    for (const uint8_t v : f) sum = uint8_t(sum + v);
+    f[0] = uint8_t(-sum);
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint32_t v = i == 3 ? 2u << 24 : 0; // the frame's version
+        memcpy(&v, f + 4 * i, i == 3 ? 2 : 4);
+        d.wr(mmAFMT_AVI_INFO0 + o + i, v);
+    }
+    d.mask(mmHDMI_INFOFRAME_CONTROL1 + o, 0x3f, 2); // AVI_INFO_LINE
+    d.mask(mmHDMI_INFOFRAME_CONTROL0 + o, 0, 0x3);  // AVI_INFO_SEND, AVI_INFO_CONT
 }
 
 int crtc_cmd(atom::Context *ctx, int index, uint8_t crtc, uint8_t value) {
@@ -2198,6 +2244,7 @@ int modeset(const Device &d, atom::Context *ctx, Plan &p) {
     // encoder commit: DIG stream setup, panel mode, transmitter on.
     dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP);
     dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP_PANEL_MODE);
+    if (p.encoderMode == ATOM_ENCODER_MODE_HDMI) hdmi_packets(d, p);
     transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_ENABLE);
 
     report_crtc(d, p.crtc);
@@ -2997,8 +3044,9 @@ int main(int argc, char **argv) {
 
     const auto cons = connectors(dev, ctx);
     std::vector<bool> monitor(cons.size());
-    std::vector<Mode> preferred(cons.size());
-    std::vector<bool> hasPreferred(cons.size());
+    std::vector<std::vector<uint8_t>> edids(cons.size());
+    std::vector<windfall::Monitor> sinks; // on the TMDS ports, for one size that suits them all
+    std::vector<int> sinkOf(cons.size(), -1);
 
     if (cmd == "info") {
         static const int tables[] = {kSetPixelClock, kSetDCEClock, kDIGxEncoderControl, kDIG1TransmitterControl,
@@ -3015,10 +3063,27 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < cons.size(); ++i) {
         const auto &c = cons[i];
-        uint8_t edid[128];
-        if (!dev.offline && read_edid(ctx, c, edid)) {
-            monitor[i] = true;
-            hasPreferred[i] = edid_preferred(edid, preferred[i]);
+        uint8_t edid[256];
+        const size_t got = dev.offline ? 0 : read_edid(ctx, c, edid);
+        monitor[i] = got != 0;
+        edids[i].assign(edid, edid + got);
+        windfall::Monitor sink;
+        if (got && !is_dp(c.id()) && windfall::read_monitor(edid, got, sink)) {
+            // Above 165 MHz a link needs HDMI, and above 340 MHz scrambling, which this path does not set up.
+            const uint32_t most = std::min<uint32_t>(is_hdmi(c.id()) && sink.hdmi ? 340000 : 165000, sink.maxClock);
+            sink.modes.erase(std::remove_if(sink.modes.begin(), sink.modes.end(),
+                                            [most](const Mode &k) { return k.clock > most; }), sink.modes.end());
+            sinkOf[i] = int(sinks.size());
+            sinks.push_back(sink);
+        }
+        if (cmd == "modeset" && !dev.offline && !got && !is_dp(c.id()) && c.hpd >= 0) {
+            dev.mask(mmDC_HPD_CONTROL + kHpdOffset[c.hpd], 0, 0x10000000); // the pin reads low without it
+            usleep(20000);
+            if (dev.rd(mmDC_HPD_INT_STATUS + kHpdOffset[c.hpd]) & 2u) { // a monitor without an EDID gets 1080p
+                sink.modes = {k1080p};
+                sinkOf[i] = int(sinks.size());
+                sinks.push_back(sink);
+            }
         }
         if (cmd == "info") {
             printf("Connector %zu: %s (object 0x%04x), encoder 0x%02x link %c, DDC line 0x%02x, HPD %d%s\n", i,
@@ -3056,24 +3121,26 @@ int main(int argc, char **argv) {
     p.crtc = uint8_t(crtcIndex);
     if (is_dp(p.con.id())) die("connector %d is DisplayPort; this tool only drives TMDS (DVI/HDMI) so far", connectorIndex);
     p.encoderMode = hdmi && is_hdmi(p.con.id()) ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
+    const int sink = sinkOf[size_t(connectorIndex)];
     const std::string m = modeName;
     if (m == "1080p") p.mode = k1080p;
     else if (m == "720p") p.mode = k720p;
     else if (m == "1024x768") p.mode = k1024x768;
     else if (m == "edid") {
         p.mode = k1080p;
-        if (hasPreferred[size_t(connectorIndex)] && preferred[size_t(connectorIndex)].clock <= 165000)
-            p.mode = preferred[size_t(connectorIndex)];
-        else if (hasPreferred[size_t(connectorIndex)])
-            printf("EDID prefers a mode above 165 MHz; using 1080p60 instead\n");
+        if (sink >= 0 && !windfall::shared_mode(sinks, size_t(sink), p.mode))
+            printf("No size suits every monitor on the card; using 1080p60\n");
     } else usage();
     if (cmd == "modeset" && p.crtc != 0 && !dev.offline && (dev.rd(mmCRTC_CONTROL) & 1)) {
         // a clone shows CRTC 0's surface, so it needs CRTC 0's size
         const uint32_t w = dev.rd(mmGRPH_X_END), h = dev.rd(mmGRPH_Y_END);
         if (p.mode.hdisplay != w || p.mode.vdisplay != h) {
             const Mode *same = nullptr;
+            if (sink >= 0)
+                for (const Mode &k : sinks[size_t(sink)].modes)
+                    if (!same && k.hdisplay == w && k.vdisplay == h) same = &k;
             for (const Mode *k : {&k1080p, &k720p, &k1024x768})
-                if (k->hdisplay == w && k->vdisplay == h) same = k;
+                if (!same && k->hdisplay == w && k->vdisplay == h) same = k;
             if (same) {
                 printf("CRTC 0 shows %ux%u: using that size here too, so both show the same surface\n", w, h);
                 p.mode = *same;
@@ -3081,8 +3148,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (p.mode.clock > 165000 && is_hdmi(p.con.id())) p.encoderMode = ATOM_ENCODER_MODE_HDMI;
+
     int r = 0;
-    if (cmd == "modeset") r = modeset(dev, ctx, p);
+    if (cmd == "modeset") {
+        r = modeset(dev, ctx, p);
+        if (!r && p.crtc == 0) {
+            wf_display d{};
+            const std::vector<uint8_t> &e = edids[size_t(connectorIndex)];
+            windfall::one_mode_edid(e.empty() ? nullptr : e.data(), p.mode, d.edid);
+            d.count = 1;
+            d.modes[0] = {p.mode.clock, p.mode.hdisplay, p.mode.hsync_start, p.mode.hsync_end, p.mode.htotal,
+                          p.mode.vdisplay, p.mode.vsync_start, p.mode.vsync_end, p.mode.vtotal,
+                          uint32_t(p.mode.nhsync) | uint32_t(p.mode.nvsync) << 1};
+            offer_monitor(d);
+        }
+    }
     else if (cmd == "pattern") draw_pattern(dev, p);
     else if (cmd == "off") r = disable(dev, ctx, p);
     atom::destroy(ctx);

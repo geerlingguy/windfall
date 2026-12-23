@@ -631,6 +631,41 @@ bool check_modes() {
     return !windfall::read_monitor(old.data(), old.size(), m);
 }
 
+// Which size several monitors share, and the EDID that hands it to a host.
+bool check_shared_mode() {
+    using windfall::Mode;
+    const Mode hd = {148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, false, false};
+    const Mode hd50 = {148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, false, false};
+    const Mode qhd = {241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, false, true};
+    const Mode uhd30 = {297000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, false, false};
+    windfall::Monitor full, quad, ultra, plain;
+    full.width = 1920, full.height = 1080, full.modes = {hd50, hd};
+    quad.width = 2560, quad.height = 1440, quad.modes = {qhd, hd50};
+    ultra.width = 3840, ultra.height = 2160, ultra.modes = {uhd30, hd, qhd};
+    plain.modes = {hd};
+    Mode m{};
+    const auto is = [&](const std::vector<windfall::Monitor> &all, size_t mine, const Mode &want) {
+        return windfall::shared_mode(all, mine, m) && m.clock == want.clock && m.htotal == want.htotal;
+    };
+    if (!is({full}, 0, hd) || !is({quad}, 0, qhd) || !is({ultra}, 0, qhd) || !is({plain, quad}, 1, hd50)) return false;
+    if (!is({full, quad}, 0, hd) || !is({full, quad}, 1, hd50) || !is({quad, ultra}, 1, qhd)) return false;
+    quad.modes = {qhd};
+    if (windfall::shared_mode({full, quad}, 0, m)) return false;
+    const std::vector<uint8_t> own = Card::edid();
+    for (const uint8_t *e : {static_cast<const uint8_t *>(nullptr), own.data()}) {
+        uint8_t out[128];
+        windfall::Monitor back;
+        windfall::one_mode_edid(e, qhd, out);
+        if (!windfall::read_monitor(out, sizeof out, back) || back.width != 2560 || !out[8]) return false;
+        if (e && (memcmp(out + 8, e + 8, 10) || strcmp(back.name, "Sim 4K"))) return false;
+        Mode same;
+        if (!windfall::detailed_timing(out + 54, same) || same.clock != qhd.clock || same.hsync_end != qhd.hsync_end ||
+            same.htotal != qhd.htotal || same.vsync_start != qhd.vsync_start || same.vsync_end != qhd.vsync_end ||
+            same.vtotal != qhd.vtotal || same.nhsync || !same.nvsync) return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
     make_firmware(argv[1]);
@@ -644,6 +679,7 @@ int main(int argc, char **argv) {
     board[0] = 296 & 0xff, board[1] = 296 >> 8;
     board[4 + offsetof(PPTable_t, GpioScl) - offsetof(PPTable_t, I2cControllers)] = 0x5c;
     unsigned failed = 0;
+    if (!check_shared_mode()) printf("SIM FAIL: one size for several monitors\n"), ++failed;
     if (!check_modes()) printf("SIM FAIL: the modes of an EDID\n"), ++failed;
     for (int f = 0; f < kFaults; ++f) {
         printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);

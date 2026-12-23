@@ -508,7 +508,8 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
                                .hostPa = 0,
                                .hostBytes = 0,
                                .hostCtx = state->host,
-                               .capsOff = host::has_display(state->host) ? 0 : kDisplayCaps,
+                               .capsOff = (host::has_display(state->host) ? 0 : kDisplayCaps) |
+                                          (host::has_monitor(state->host) ? 0 : WF_CAP_DISPLAY),
                                .acceleratorOnly = acceleratorOnly});
     }
     if (rom) kpi_IOFreeData(rom, length);

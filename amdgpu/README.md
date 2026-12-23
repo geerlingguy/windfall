@@ -18,7 +18,7 @@ The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
 | --- | --- |
 | `pectin-amdgpu --rom rx460.rom info` | Parses a VBIOS dump on any machine: connectors, encoders, I2C lines, HPD pins. Touches no hardware. |
 | `sudo pectin-amdgpu info` | Same, from the attached card, plus hot-plug state and each monitor's EDID. |
-| `sudo pectin-amdgpu modeset` | Sets the preferred EDID mode on the first connector with a monitor and shows a test pattern. |
+| `sudo pectin-amdgpu modeset` | Sets the best mode for the monitors on the card, usually the preferred one, on the first connector with a monitor, and shows a test pattern. |
 | `sudo pectin-amdgpu pattern` | Redraws the test pattern into the scanout buffer. |
 | `sudo pectin-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
 | `sudo pectin-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
@@ -60,7 +60,7 @@ The agent waits until `gfx-init` has run after each boot, or runs it itself when
 Where each part lives: the mirror (`desktop --scanout`, `modeset --crtc`, `desk-auto.sh`, `desk-agent.sh`)
 is Windfall's; keeping the Pi's display alive while the mirror runs is in Pectin's display driver
 (`drivers/display/display_bcm2712.cpp`), because macOS stops drawing a display it is told is gone. That last part is
-only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-matzh0), not on Pectin's
+only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-o0thme), not on Pectin's
 main branch, where the Pi's HDMI port needs a monitor or an EDID emulator all the time.
 
 What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
@@ -69,14 +69,17 @@ What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
 |---|---|---|
 | Monitor or EDID emulator | One or more displays | Same desktop on all of them, at the Pi's resolution |
 | Pulled while running | One or more displays | Stays live; the Pi keeps its resolution while the mirror reads it |
-| Empty at boot | One or more displays | 1920x1080, with the pointer. On Pectin's main branch: 1024x768 in the corner of the card's mode, black around it |
+| Empty | One or more displays | The size the card shows (below), or 1920x1080 at boot until the mirror runs. On Pectin's main branch: 1024x768 in the corner of the card's mode, black around it |
 
 On Pectin's main branch, a card-only setup needs an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
-All card displays show one picture at CRTC 0's size; a clone whose monitor prefers another size gets CRTC
-0's size when it is 1080p, 720p or 1024x768, and no mirror otherwise.
+All card displays show one picture at CRTC 0's size. `--mode edid` picks the largest size that every connected HDMI and
+DVI monitor lists at 50 Hz or more, and that none of them has to shrink; each runs it at its own rate nearest to 60 Hz.
+A monitor without a readable EDID counts as 1080p only. The limit is 340 MHz on HDMI (2560x1440 and 3440x1440 at 60 Hz
+fit, 4K at 60 Hz does not) and 165 MHz on DVI. `modeset` then tells the kernel the size of CRTC 0, and Pectin runs the
+desktop at it while HDMI0 is empty, also after `--mode 720p`. A monitor in HDMI0 keeps its own size. Sizes other than
+1080p have not run on a Pi yet.
 
-Known gaps: the Pi following the card monitor's resolution (without a monitor of its own it is always 1080p), and
-separate desktops per monitor.
+Known gaps: macOS cannot pick another of the card monitor's modes, and there are no separate desktops per monitor.
 The real fix is to make the card a native
 display, an IOMobileFramebuffer service with mode setting in the kernel.
 

@@ -481,6 +481,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
 #endif
 #if WF_HOST_CAPS & WF_CAP_DISPLAY
     if (selector == WF_SEL_DISPLAY) {
+        if (!(a->caps & WF_CAP_DISPLAY)) return kIOReturnBadArgument;
         out[0] = out[1] = 0;
         if (in[0] == WF_DISPLAY_MODES) {
             const auto *d = static_cast<const wf_display *>(args->structureInput);
@@ -493,8 +494,11 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
                     m.vtotal <= m.vsync_end || m.vsync_end <= m.vsync_start || m.vsync_start < m.vdisplay)
                     return kIOReturnBadArgument;
             }
+#if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
             a->dcnHeld = false; // of a pectin-amdgpu that ended in a mode change
-            host::display_modes(*d);
+#endif
+            host::display_modes(a->hostCtx, *d);
+#if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
         } else if (in[0] == WF_DISPLAY_WANTED) {
             uint32_t index = 0, w = 0, h = 0;
             out[0] = host::display_wanted(index, w, h);
@@ -506,6 +510,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
             a->dcnPipe = 0;
             a->dcnHeld = false;
             host::display_shown();
+#endif
         } else {
             return kIOReturnBadArgument;
         }

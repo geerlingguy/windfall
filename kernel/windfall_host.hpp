@@ -48,9 +48,10 @@
  *     bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch,
  *                 void (*flush)(void *), void *ctx)
  *                                         copy the host screen to the card
- *   With WF_CAP_DISPLAY (needs CURSOR_FLIP):
- *     void display_modes(const wf_display &)
+ *   With WF_CAP_DISPLAY:
+ *     void display_modes(ctx, const wf_display &)
  *                                         offer a new monitor's modes
+ *   With WF_CAP_DISPLAY and CURSOR_FLIP:
  *     uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h)
  *                                         changes with each mode picked;
  *                                         the size of the host's frames
