@@ -47,11 +47,12 @@ const Block kBlocks[kIps] = {
 };
 #define REG(ip, name) (kBlocks[ip].base[mm##name##_BASE_IDX] + mm##name)
 
-enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN, REFUSE_POWER, kFaults };
+enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN, REFUSE_POWER, REFUSE_FETCH, kFaults };
 const char *const kFaultNames[] = {"a good card", "a card that is not posted", "a PSP that already runs",
                                    "no discovery table", "a refused image", "an RLC that never finishes",
-                                   "a shader with one wrong result", "a fan control that stays off", "a refused power table"};
-bool goes_on(Fault f) { return f == NONE || f == NO_FAN || f == REFUSE_POWER; } // without power management, if need be
+                                   "a shader with one wrong result", "a fan control that stays off", "a refused power table",
+                                   "a refused display clock"};
+bool goes_on(Fault f) { return f == NONE || f == NO_FAN || f == REFUSE_POWER || f == REFUSE_FETCH; } // without power management, if need be
 
 struct Card {
     Fault fault = NONE;
@@ -343,6 +344,15 @@ struct Card {
             const uint32_t result = smu_message(v, reg[REG(MP1, MP1_SMN_C2PMSG_82)], reg[REG(MP1, MP1_SMN_C2PMSG_82)]);
             reg[REG(MP1, MP1_SMN_C2PMSG_90)] = result;
         }
+        if (r == REG(MP1, MP1_SMN_C2PMSG_74)) { // the display driver's mailbox
+            uint32_t &arg = reg[REG(MP1, MP1_SMN_C2PMSG_51)];
+            const uint32_t clk = arg >> 16;
+            const bool display = clk == PPCLK_DCEFCLK || clk == PPCLK_DISPCLK || clk == PPCLK_PIXCLK;
+            if (v != 9 || !display) bad("odd display clock message", v << 24 | clk);
+            const bool ok = smu && fault != REFUSE_FETCH && display && features >> FEATURE_DPM_DCEFCLK_BIT & 1;
+            arg = ok ? held[clk] = arg & 0xffff : 0;
+            reg[REG(MP1, MP1_SMN_C2PMSG_52)] = ok ? 1 : 0xff;
+        }
         if (r == REG(GC, CP_RB0_WPTR) && v) command_processor(v);
     }
 
@@ -382,15 +392,14 @@ struct Card {
             features = fault == NO_FAN ? allowed & ~(1ull << FEATURE_FAN_CONTROL_BIT) : allowed;
             break;
         case PPSMC_MSG_DisableAllSmuFeatures: features = 0; break;
+        case PPSMC_MSG_DisableSmuFeaturesLow: features &= ~uint64_t(arg); break;
         case PPSMC_MSG_GetRunningSmuFeaturesLow: answer = uint32_t(features); break;
         case PPSMC_MSG_GetRunningSmuFeaturesHigh: answer = uint32_t(features >> 32); break;
         case PPSMC_MSG_GetMinDpmFreq: answer = 500; break;
         case PPSMC_MSG_GetMaxDpmFreq: answer = arg >> 16 == PPCLK_UCLK ? 1000 : 2854; break;
         case PPSMC_MSG_SetHardMinByFreq:
             if (arg >> 16 == PPCLK_UCLK && features >> FEATURE_DPM_UCLK_BIT & 1) memory = arg & 0xffff;
-            else if ((arg >> 16 == PPCLK_DCEFCLK || arg >> 16 == PPCLK_DISPCLK || arg >> 16 == PPCLK_PIXCLK) &&
-                     features >> FEATURE_DPM_DCEFCLK_BIT & 1) held[arg >> 16] = arg & 0xffff;
-            else bad("odd clock to hold", arg);
+            else return PPSMC_Result_Failed; // as the real card answers for the display's clocks
             break;
         case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
             if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
@@ -645,9 +654,12 @@ int main(int argc, char **argv) {
         pectin::amdgpu::Gfx10Vbios vbios{};
         vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
-        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, f == NONE ? 5 : -1) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, f == NONE ? 5 : -1) != (f == NONE || f == REFUSE_FETCH ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
         if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
         if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
+        if (f == REFUSE_FETCH && (!c.features || c.features >> FEATURE_DPM_DCEFCLK_BIT & 1))
+            c.bad("a refused display clock takes the wrong features with it", c.features);
+        if (f == NONE && !c.held[PPCLK_DCEFCLK]) c.bad("the fetch clock is not held", 0);
         if (f == NONE && c.memory != 1000) c.bad("the memory clock is not held at its highest", c.memory);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_display(c, bus, argv[1], vbios)) c.bad("the display controller got the wrong commands", c.display.size());

@@ -736,13 +736,17 @@ bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at) {
     return psp_command(g, i.name.c_str(), cmd);
 }
 
+bool mailbox(const Gpu &g, uint32_t message, uint32_t argument, uint32_t response, uint32_t msg, uint32_t arg, uint32_t &out) {
+    g.wr(response, 0);
+    g.wr(argument, arg);
+    g.wr(message, msg);
+    if (!wait_for([&] { return g.rd(response) != 0; }, 1000)) return false;
+    out = g.rd(argument);
+    return g.rd(response) == 1; // PPSMC_Result_OK, DALSMC_Result_OK
+}
+
 bool smu_message(const Gpu &g, uint32_t msg, uint32_t arg, uint32_t &out) {
-    g.wr(REG(MP1, MP1_SMN_C2PMSG_90), 0);
-    g.wr(REG(MP1, MP1_SMN_C2PMSG_82), arg);
-    g.wr(REG(MP1, MP1_SMN_C2PMSG_66), msg);
-    if (!wait_for([&] { return g.rd(REG(MP1, MP1_SMN_C2PMSG_90)) != 0; }, 1000)) return false;
-    out = g.rd(REG(MP1, MP1_SMN_C2PMSG_82));
-    return g.rd(REG(MP1, MP1_SMN_C2PMSG_90)) == 1; // PPSMC_Result_OK
+    return mailbox(g, REG(MP1, MP1_SMN_C2PMSG_66), REG(MP1, MP1_SMN_C2PMSG_82), REG(MP1, MP1_SMN_C2PMSG_90), msg, arg, out);
 }
 
 bool load_all_firmware(Gpu &g, const Firmware &fw) {
@@ -811,6 +815,19 @@ bool smu_features(const Gpu &g, uint64_t &on) {
 }
 // Asks for the voltage that display clocks of `mhz` need. The display's own clocks and its fetch clock (DCEFCLK) are one
 // feature of the SMU's; the fetch clock is held at its highest, as the memory clock is.
+// The SMU takes the display's clocks only through the display driver's own mailbox (dcn30_clk_mgr_smu_msg.c, dalsmc.h):
+// it refuses them on the other one (measured). It answers with the MHz it set.
+bool hold_display_clock(const Gpu &g, const char *what, uint32_t clk, uint32_t mhz) {
+    constexpr uint32_t kSetHardMinByFreq = 9;
+    const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_52);
+    uint32_t got = 0;
+    const bool ok = mailbox(g, REG(MP1, MP1_SMN_C2PMSG_74), REG(MP1, MP1_SMN_C2PMSG_51), response, kSetHardMinByFreq,
+                            clk << 16 | mhz, got) && got + mhz / 100 >= mhz; // rounding
+    if (ok) printf("  %s held at %u MHz\n", what, got);
+    else printf("  SMU: %s at %u MHz FAILED, response 0x%x, %u MHz\n", what, mhz, g.rd(response), got);
+    return ok;
+}
+
 bool display_power(const Gpu &g, uint32_t mhz) {
     uint64_t on = 0;
     uint32_t top = 0, fetch = 0;
@@ -822,9 +839,8 @@ bool display_power(const Gpu &g, uint32_t mhz) {
         !smu_call(g, "highest fetch clock", PPSMC_MSG_GetMaxDpmFreq, uint32_t(PPCLK_DCEFCLK) << 16, &fetch))
         return false;
     if (mhz > top) return printf("The card's display clock ends at %u MHz, not the %u this mode needs\n", top, mhz), false;
-    return smu_call(g, "fetch clock", PPSMC_MSG_SetHardMinByFreq, uint32_t(PPCLK_DCEFCLK) << 16 | (fetch & 0xffff)) &&
-           smu_call(g, "display clock", PPSMC_MSG_SetHardMinByFreq, uint32_t(PPCLK_DISPCLK) << 16 | mhz) &&
-           smu_call(g, "pipe clock", PPSMC_MSG_SetHardMinByFreq, uint32_t(PPCLK_PIXCLK) << 16 | mhz);
+    return hold_display_clock(g, "fetch clock", PPCLK_DCEFCLK, fetch & 0xffff) &&
+           hold_display_clock(g, "pipe clock", PPCLK_PIXCLK, mhz) && hold_display_clock(g, "display clock", PPCLK_DISPCLK, mhz);
 }
 
 #include "gfx10_display.inc"
@@ -943,11 +959,12 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
              smu_call(g, "hold the memory clock", PPSMC_MSG_SetHardMinByFreq, clk | (v & 0xffff));
         if (ok) printf("  memory held at %u MHz\n", v);
     }
-    // Nor may the display's fetch clock fall below what the running mode needs
-    if (ok && (on & f(FEATURE_DPM_DCEFCLK_BIT))) {
-        const uint32_t clk = uint32_t(PPCLK_DCEFCLK) << 16;
-        ok = smu_call(g, "highest fetch clock", PPSMC_MSG_GetMaxDpmFreq, clk, &v) &&
-             smu_call(g, "hold the fetch clock", PPSMC_MSG_SetHardMinByFreq, clk | (v & 0xffff));
+    // Nor may the display's fetch clock fall below what the running mode needs. Without a hold it stays at its boot clock.
+    if (ok && (on & f(FEATURE_DPM_DCEFCLK_BIT)) &&
+        !(smu_call(g, "highest fetch clock", PPSMC_MSG_GetMaxDpmFreq, uint32_t(PPCLK_DCEFCLK) << 16, &v) &&
+          hold_display_clock(g, "fetch clock", PPCLK_DCEFCLK, v & 0xffff))) {
+        printf("  no display clock control: modes above 1080p60 will be refused\n");
+        ok = smu_call(g, "disable display clock control", PPSMC_MSG_DisableSmuFeaturesLow, uint32_t(f(FEATURE_DPM_DCEFCLK_BIT)));
     }
     // PPT0 on mains power (smu_v11_0_set_power_limit); the card's own limit is the most this asks for
     if (ok && power.limitW)
