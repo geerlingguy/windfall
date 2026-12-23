@@ -1304,16 +1304,65 @@ SPDX-License-Identifier: MIT
     struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
  
     /* What the vertex descriptor was turned into, empty for a stage that fetches no
-@@ -7458,6 +8202,8 @@
+@@ -7361,6 +8105,46 @@
+    }
+ }
+ 
++/* finalize_for_gallium, kept on disk between processes: TextEdit's largest pipeline took a second in every launch, since
++ * the driver's own cache is asked only after it. The cache's name has the renderer's build in it. */
++static nir_shader *
++finalized_stage(struct rwa_device *device, nir_shader *nir, const blake3_hash key)
++{
++   struct pipe_screen *screen = device->screen;
++   struct disk_cache *cache = !device->software && screen->get_disk_shader_cache
++                                 ? screen->get_disk_shader_cache(screen) : NULL;
++   cache_key name;
++   if (cache) {
++      uint8_t tagged[sizeof(blake3_hash) + 4] = "NIR";
++      memcpy(tagged + 4, key, sizeof(blake3_hash));
++      disk_cache_compute_key(cache, tagged, sizeof(tagged), name);
++      size_t size = 0;
++      void *data = disk_cache_get(cache, name, &size);
++      if (data) {
++         struct blob_reader r;
++         blob_reader_init(&r, data, size);
++         nir_shader *kept = nir_deserialize(NULL, nir->options, &r);
++         bool ok = kept && !r.overrun;
++         free(data);
++         if (ok) {
++            ralloc_free(nir);
++            return kept;
++         }
++         ralloc_free(kept);
++      }
++   }
++   finalize_for_gallium(nir, screen);
++   if (cache) {
++      struct blob b;
++      blob_init(&b);
++      nir_serialize(&b, nir, false);
++      if (!b.out_of_memory)
++         disk_cache_put(cache, name, b.data, b.size, NULL);
++      blob_finish(&b);
++   }
++   return nir;
++}
++
+ /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
+  * clone is not freed on failure, for compute_state_for's reason: a driver that refused
+  * it may or may not have taken it, and neither driver in this build reaches this (both
+@@ -7458,7 +8242,9 @@
  
     /* (after the lookup: the stage as this library hands it over is the key, and finalising it --
      * a function of that and of the screen alone -- is part of what a hit saves) */
+-   finalize_for_gallium(clone, device->screen);
 +   if (!strncmp(device->screen->get_name(device->screen), "llvmpipe", 8))
 +      software_widen_outputs(clone); /* llvmpipe needs 32-bit outputs too */
-    finalize_for_gallium(clone, device->screen);
++   clone = finalized_stage(device, clone, key);
     /* softpipe runs TGSI, whose register numbers are 16 bits: nir_to_tgsi numbers every element
      * of a local array as a register of its own before it allocates them, and past 32767 the
-@@ -7480,6 +8226,9 @@
+     * number wraps and its liveness pass writes far outside its array (MercuryPoster's Flocon
+@@ -7480,6 +8266,9 @@
           return NULL;
        }
     }
@@ -1323,7 +1372,7 @@ SPDX-License-Identifier: MIT
     struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
     struct pipe_context *pipe = device->pipe;
     void *cso = nir->info.stage == MESA_SHADER_VERTEX
-@@ -7504,9 +8253,14 @@
+@@ -7504,9 +8293,14 @@
           e->refs = 1;
           e->stage = nir->info.stage;
           memcpy(e->sw_pair, pair, sizeof(pair));
@@ -1338,7 +1387,7 @@ SPDX-License-Identifier: MIT
     return cso;
  }
  
-@@ -7522,8 +8276,10 @@
+@@ -7522,8 +8316,10 @@
        struct stage_cache_entry *e = &device->stage_cache[i];
        if (e->cso == cso && e->stage == stage) {
           last = --e->refs == 0;
@@ -1350,7 +1399,7 @@ SPDX-License-Identifier: MIT
           break;
        }
     }
-@@ -7945,13 +8701,6 @@
+@@ -7945,13 +8741,6 @@
  static const char *
  blend_factor_refusal(unsigned f)
  {
@@ -1364,7 +1413,7 @@ SPDX-License-Identifier: MIT
     if (f >= 15 && f <= 18)
        /* Deliberately short: `why` is 512 bytes here and in the driver, and the prefix
         * naming the field takes some of it, so a longer sentence would arrive truncated
-@@ -7986,10 +8735,10 @@
+@@ -7986,10 +8775,10 @@
        PIPE_BLENDFACTOR_DST_ALPHA,          /* ...DestinationAlpha                    8 */
        PIPE_BLENDFACTOR_INV_DST_ALPHA,      /* ...OneMinusDestinationAlpha            9 */
        PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE, /* ...SourceAlphaSaturated               10 */
@@ -1379,7 +1428,71 @@ SPDX-License-Identifier: MIT
        PIPE_BLENDFACTOR_SRC1_COLOR,         /* ...Source1Color          15  REFUSED */
        PIPE_BLENDFACTOR_INV_SRC1_COLOR,     /* ...OneMinusSource1Color  16  REFUSED */
        PIPE_BLENDFACTOR_SRC1_ALPHA,         /* ...Source1Alpha          17  REFUSED */
-@@ -8433,6 +9182,15 @@
+@@ -8319,57 +9108,12 @@
+          return false;
+       rt->alpha_dst_factor = v;
+ 
+-      /*
+-       * MIN AND MAX WITH A FACTOR OTHER THAN ONE, refused by name, and this is the one
+-       * refusal here that is about a disagreement between the two SPECIFICATIONS rather
+-       * than about something missing.
+-       *
+-       * Metal writes one equation for every operation -- source times its factor OP
+-       * destination times its factor -- so under Metal's own reading
+-       * MTLBlendOperationMin with a source factor of SourceAlpha takes the minimum of
+-       * the SCALED terms. GL does not: it defines MIN and MAX as min(Cs, Cd) and
+-       * max(Cs, Cd) with the factors IGNORED.
+-       *
+-       * Gallium's own convention is GL's, and it is enforced NOWHERE BELOW THE STATE
+-       * TRACKER: st_atom_blend.c rewrites both factors to PIPE_BLENDFACTOR_ONE when the
+-       * equation is GL_MIN or GL_MAX ("Min/max are special"), and that is the only place
+-       * it happens. Below it the two back ends behind this library do different things
+-       * with a factor that survives -- softpipe multiplies into source[] and
+-       * blend_dest[] and THEN takes the minimum (sp_quad_blend.c), while fd6_blend.cc
+-       * writes the factors into A6XX_RB_MRT_BLEND_CONTROL beside the MIN opcode without
+-       * inspecting them, so what the Adreno's blender does with a scaled minimum is not
+-       * readable from here at all.
+-       *
+-       * One is the identity under both readings, so every Min or Max that asks for One
+-       * and One is served and is the only form anything real uses (it is how a
+-       * maximum-blend is written). Anything else is refused with the field named,
+-       * because the alternative is a picture that is right on one back end and wrong on
+-       * the other, with no way to tell from the picture which.
+-       */
+-      for (unsigned half = 0; half < 2; half++) {
+-         unsigned op = half ? rt->alpha_func : rt->rgb_func;
+-         unsigned sf = half ? rt->alpha_src_factor : rt->rgb_src_factor;
+-         unsigned df = half ? rt->alpha_dst_factor : rt->rgb_dst_factor;
+-         unsigned msf = half ? b->source_alpha_blend_factor : b->source_rgb_blend_factor;
+-         unsigned mdf = half ? b->destination_alpha_blend_factor
+-                             : b->destination_rgb_blend_factor;
+-
+-         if ((op != PIPE_BLEND_MIN && op != PIPE_BLEND_MAX) ||
+-             (sf == PIPE_BLENDFACTOR_ONE && df == PIPE_BLENDFACTOR_ONE))
+-            continue;
+-         say(why, why_size, "colour attachment %u's %sBlendOperation is %s and its "
+-                            "factors are %s and %s: Metal's equation multiplies by the "
+-                            "factors and then takes the minimum or maximum, GL ignores "
+-                            "the factors for these two operations entirely, and the two "
+-                            "readings differ unless both factors are "
+-                            "MTLBlendFactorOne -- which is served, and is the only form "
+-                            "a maximum-blend is written in", i,
+-             half ? "alpha" : "rgb",
+-             blend_operation_name(half ? b->alpha_blend_operation
+-                                       : b->rgb_blend_operation),
+-             blend_factor_name(msf), blend_factor_name(mdf));
+-         return false;
+-      }
++      /* Metal's minimum and maximum are of the plain colors, with no factors, as GL's (RenderBox's GlowAlpha sets some).
++       * The hardware wants them to be one. */
++      if (rt->rgb_func == PIPE_BLEND_MIN || rt->rgb_func == PIPE_BLEND_MAX)
++         rt->rgb_src_factor = rt->rgb_dst_factor = PIPE_BLENDFACTOR_ONE;
++      if (rt->alpha_func == PIPE_BLEND_MIN || rt->alpha_func == PIPE_BLEND_MAX)
++         rt->alpha_src_factor = rt->alpha_dst_factor = PIPE_BLENDFACTOR_ONE;
+ 
+       /*
+        * A format with no alpha channel, and this is a FIX-UP rather than a refusal
+@@ -8433,6 +9177,15 @@
   * reverses it, and tools/air/rastcheck.sh, which draws one triangle each way round with each
   * face culled, came back with every case the wrong way round.
   */
@@ -1395,7 +1508,7 @@ SPDX-License-Identifier: MIT
  static void *
  raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *why, size_t why_size)
  {
-@@ -8450,6 +9208,7 @@
+@@ -8450,6 +9203,7 @@
        .depth_clamp = draw->depth_clamp != 0,
        /* Metal clips by every clip distance the vertex shader writes */
        .clip_plane_enable = BITFIELD_MASK(MIN2(render->vinfo.clip_distances, 8)),
@@ -1403,7 +1516,7 @@ SPDX-License-Identifier: MIT
     };
     if (draw->depth_bias != 0.0f || draw->depth_slope_scale != 0.0f) {
        /* Metal's bias is in the depth buffer's smallest steps, as Gallium's offset_units is
-@@ -8483,6 +9242,14 @@
+@@ -8483,6 +9237,14 @@
  }
  
  unsigned
@@ -1418,7 +1531,7 @@ SPDX-License-Identifier: MIT
  rwa_render_patch_vertices(const struct rwa_render *render)
  {
     if (!render || render->generated_vertex)
-@@ -8490,6 +9257,29 @@
+@@ -8490,6 +9252,29 @@
     return air_tess_vertices(render->vinfo.tess_domain, tess_level());
  }
  
@@ -1448,7 +1561,7 @@ SPDX-License-Identifier: MIT
  struct rwa_render *
  rwa_render_create(struct rwa_device *device,
                    const void *vertex_bitcode, size_t vertex_size,
-@@ -8504,7 +9294,17 @@
+@@ -8504,7 +9289,17 @@
        say(why, why_size, "a render pipeline with no attachment description");
        return NULL;
     }
@@ -1467,7 +1580,7 @@ SPDX-License-Identifier: MIT
        say(why, why_size, "%zu bytes is not a fragment shader module", fragment_size);
        return NULL;
     }
-@@ -8563,7 +9363,7 @@
+@@ -8563,7 +9358,7 @@
        return NULL;
     }
     if (zs_format) {
@@ -1476,7 +1589,7 @@ SPDX-License-Identifier: MIT
        if (!fmt) {
           say(why, why_size, "the depth/stencil attachment: pixel format %u is %s", zs_format,
               pixel_format_refusal(zs_format));
-@@ -8662,20 +9462,30 @@
+@@ -8662,20 +9457,30 @@
      * error between the stages cannot surface until the draw, because ir3 compiles and
      * links at draw time (ir3_cache_lookup), so the two belong to two different calls.
      */
@@ -1514,7 +1627,7 @@ SPDX-License-Identifier: MIT
     render->times_ms[0] = cost_now_ms() - t_fs;
     if (!fs) {
        say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
-@@ -8756,6 +9566,8 @@
+@@ -8756,6 +9561,8 @@
           say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
           goto fail;
        }
@@ -1523,7 +1636,7 @@ SPDX-License-Identifier: MIT
        if (render->vinfo.stage != MESA_SHADER_VERTEX) {
           say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
                              "takes a vertex function",
-@@ -8946,12 +9758,12 @@
+@@ -8946,12 +9753,12 @@
        &(struct pipe_rasterizer_state){
           .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
           .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
@@ -1538,7 +1651,7 @@ SPDX-License-Identifier: MIT
     if (!render->blend || !render->dsa || !render->rast) {
        say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
        goto fail;
-@@ -9067,6 +9879,102 @@
+@@ -9067,6 +9874,102 @@
        ms[i] = render ? render->times_ms[i] : 0;
  }
  
@@ -1641,7 +1754,7 @@ SPDX-License-Identifier: MIT
  void
  rwa_render_destroy(struct rwa_render *render)
  {
-@@ -9523,6 +10431,7 @@
+@@ -9523,6 +10426,7 @@
        fb.cbufs[i].texture = draw->color[i]->res;
        fb.cbufs[i].format = TEXFMT(draw->color[i]);
        fb.cbufs[i].level = draw->color_level ? draw->color_level[i] : 0;
@@ -1649,7 +1762,7 @@ SPDX-License-Identifier: MIT
        fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = draw->color_layer ? draw->color_layer[i] : 0;
     }
     if (draw->depth) {
-@@ -9567,6 +10476,9 @@
+@@ -9567,6 +10471,9 @@
     }
  
     pipe->bind_blend_state(pipe, render->blend);
@@ -1659,7 +1772,7 @@ SPDX-License-Identifier: MIT
     /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
      * behaviour with no MTLDepthStencilState set: no test and no write.
      */
-@@ -9674,6 +10586,7 @@
+@@ -9674,6 +10581,7 @@
           continue;
        struct pipe_resource *src = draw->color[i]->res;
        unsigned level = draw->color_level ? draw->color_level[i] : 0;
@@ -1667,7 +1780,7 @@ SPDX-License-Identifier: MIT
        unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
        struct pipe_resource tmpl = {
           .target = PIPE_TEXTURE_2D, .format = src->format,
-@@ -9766,6 +10679,7 @@
+@@ -9766,6 +10674,7 @@
        if (!fetch_views[i] || !((draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0) & (1u << i)))
           continue;
        unsigned level = draw->color_level ? draw->color_level[i] : 0;
@@ -1675,7 +1788,7 @@ SPDX-License-Identifier: MIT
        pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, 0, 0, 0, draw->color[i]->res, level,
                                   &fetch_boxes[i]);
     }
-@@ -9778,9 +10692,8 @@
+@@ -9778,9 +10687,8 @@
         * buffer's base), and `index_bias` is the base vertex. Nothing below is
         * conditional except what the index buffer itself provides.
         *
@@ -1687,7 +1800,7 @@ SPDX-License-Identifier: MIT
         *
         * take_index_buffer_ownership stays off as well: the reference belongs to the
         * caller's rwa_buffer, which outlives this draw and may be drawn with again.
-@@ -9794,6 +10707,10 @@
+@@ -9794,6 +10702,10 @@
        };
        if (index_size)
           info.index.resource = draw->index_buffer->res;
@@ -1698,7 +1811,7 @@ SPDX-License-Identifier: MIT
        struct pipe_draw_start_count_bias sc = {
           .start = index_size ? index_start : draw->vertex_start,
           .count = draw->vertex_count,
-@@ -9851,7 +10768,9 @@
+@@ -9851,7 +10763,9 @@
      * a context still holding a surface of a freed resource is the same trap as a bound
      * sampler state (rwa_sampler_destroy).
      */
@@ -1796,7 +1909,20 @@ SPDX-License-Identifier: MIT
   *   - MTLBlendFactorSource1Color, OneMinusSource1Color, Source1Alpha and
   *     OneMinusSource1Alpha (15-18): dual-source blending, where the second factor comes
   *     from a SECOND fragment output at [[color(0), index(1)]]. Neither this contract nor
-@@ -1197,6 +1220,10 @@
+@@ -1167,12 +1190,6 @@
+  *     channel GL defines it as 1 and Metal's one equation does not, and softpipe
+  *     implements GL's ("multiply alpha by 1.0", sp_quad_blend.c). Serving the alpha half
+  *     would mean choosing one of two readings of a number the NEXT composite reads.
+- *   - MTLBlendOperationMin or Max with any factor other than MTLBlendFactorOne. Metal's
+- *     equation multiplies by the factors and then takes the minimum; GL ignores the
+- *     factors for these two operations entirely. One is the identity under both readings
+- *     and is served, and it is the only form a maximum-blend is ever written in --
+- *     anything else draws correctly on one back end and wrongly on the other, with
+- *     nothing in the picture to say which.
+  *   - a factor above 18 or an operation above 4: not a value of Metal's enumeration at
+  *     all, and the number is printed, because that is what a half-rebuilt pair of
+  *     structs looks like from this side.
+@@ -1197,6 +1214,10 @@
  				     const struct rwa_render_shape *shape,
  				     struct rwa_render_info *info, char *why, size_t why_size);
  void rwa_render_destroy(struct rwa_render *render);
@@ -1807,7 +1933,7 @@ SPDX-License-Identifier: MIT
  /* How long a pipeline's making took, in milliseconds, by part: translating the fragment stage
   * and the vertex stage, linking their varyings, and the screen's compiling of each (the
   * fragment's, then the vertex's). A driver says them for a pipeline that took long: under QEMU
-@@ -1472,8 +1499,16 @@
+@@ -1472,8 +1493,16 @@
  	unsigned fill_mode;
  	unsigned depth_clamp;
  	float depth_bias, depth_slope_scale, depth_bias_clamp;
