@@ -11,15 +11,15 @@ index 587ff56..0011e76 100644
      kernels/quantize.metal
      kernels/softmax.metal
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index e5d2a85..fd55632 100644
+index e5d2a85..dc1b963 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
 @@ -987,6 +987,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
      const ggml_type tsrc0 = op->src[0]->type;
      const ggml_type tsrc1 = op->src[1]->type;
  
-+    // GGML_METAL_MUL_MM_GCN=1: kernels/mul_mm_gcn.metal, written for AMD GCN's 64-lane waves
-+    static const bool use_gcn = getenv("GGML_METAL_MUL_MM_GCN") != NULL && atoi(getenv("GGML_METAL_MUL_MM_GCN")) != 0;
++    // GGML_METAL_MUL_MM_GCN=1: kernels/mul_mm_gcn.metal, written for AMD GCN's 64-lane waves; 2: with 256 rows at a time
++    static const int use_gcn = getenv("GGML_METAL_MUL_MM_GCN") != NULL ? atoi(getenv("GGML_METAL_MUL_MM_GCN")) : 0;
 +    if (use_gcn && tsrc1 == GGML_TYPE_F32 && op->src[0]->ne[0] % 256 == 0 &&
 +        (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_Q8_0)) {
 +        snprintf(name, 256, "kernel_mul_mm_gcn_%s_f32", ggml_type_name(tsrc0));
@@ -27,9 +27,9 @@ index e5d2a85..fd55632 100644
 +        if (!res.pipeline) {
 +            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
 +        }
-+        res.nr0  = 128;    // BM
-+        res.nr1  = 64;     // BN
-+        res.nsg  = 128/32; // NT
++        res.nr0  = use_gcn == 2 ? 256 : 128; // BM
++        res.nr1  = 64;                       // BN
++        res.nsg  = res.nr0/32;               // NT = BM
 +        res.smem = 16;     // its threadgroup memory is its own
 +        return res;
 +    }
@@ -38,7 +38,7 @@ index e5d2a85..fd55632 100644
  
      constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index 33cc74e..58ee282 100644
+index 33cc74e..d56ccdc 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -134,6 +134,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
@@ -49,7 +49,17 @@ index 33cc74e..58ee282 100644
      X(MUL_MM_TENSOR,   mul_mm_tensor)  \
      X(QUANTIZE,        quantize)       \
      X(SOFTMAX,         softmax)        \
-@@ -1150,6 +1151,22 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+@@ -467,6 +468,9 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+     if (ggml_metal_device_get_props(dev)->has_tensor) {
+         [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
+     }
++    if (getenv("GGML_METAL_MUL_MM_GCN") != NULL && atoi(getenv("GGML_METAL_MUL_MM_GCN")) == 2) {
++        [prep setObject:@"256" forKey:@"MUL_MM_GCN_BM"]; // ggml_metal_library_get_pipeline_mul_mm knows it too
++    }
+ #if GGML_METAL_EMBED_LIBRARY
+     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
+ #endif
+@@ -1150,6 +1154,22 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
          if (dev->mtl_device == nil) {
              dev->mtl_device = MTLCreateSystemDefaultDevice();
  
@@ -72,7 +82,7 @@ index 33cc74e..58ee282 100644
              if (dev->mtl_device) {
                  dev->mtl_queue = [dev->mtl_device newCommandQueue];
                  if (dev->mtl_queue == nil) {
-@@ -1169,6 +1186,17 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+@@ -1169,6 +1189,17 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                  dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
  
                  dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];

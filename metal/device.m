@@ -495,7 +495,25 @@ static uint32_t gSlotFence[2];
 static int gSlot, gAsyncSlots; /* gAsyncSlots: the second slot exists */
 static double gWaitAll; /* every fence wait, stats */
 static volatile uint32_t gSubmitted, gCompleted; /* last fence submitted / known complete */
+/* On a coherent host every submission ends by writing its own number to host memory, and waiting for it reads that
+ * word: no PCIe access, and no kernel call that sleeps past the end. The word is in the page after the staging area,
+ * a cache line away from the completion marker. PECTIN_POLARIS_HOST_FENCE=0: off (A/B). */
+enum { kHostFenceAt = 128 };
+static int gHostFenceOn;
+static uint32_t gHostFenceSeq, gHostFenceIb; /* last number given out; the one in the batch being submitted, or 0 */
+static struct {
+    volatile uint32_t fence, seq;
+} gHostFence[2]; /* per slot */
+/* On a coherent host the indirect buffer and the arena are built in host memory: the CP reads the first from there,
+ * and starts with a copy of the arena's used part into VRAM, where the shaders read it. Per slot kIbBytes + kArenaBytes,
+ * after the page with the markers. Writing them over PCIe took a tenth of llama.cpp's time per token.
+ * PECTIN_POLARIS_HOST_LISTS=0: off (A/B). */
+enum { kListPrefix = 8 }; /* dwords before the batch's own: the copy, or a NOP */
+static uint8_t *gHostLists; /* NULL: off */
+static uint64_t gHostListsMc;
+static uint32_t host_list(const uint32_t *ib, uint32_t dwords, uint64_t *mc);
 static int gpu_wait(uint32_t fence);
+enum { PM4_DMA_DATA = 0x50 };
 static void slot_ready(void) {
     if (gSlotFence[gSlot]) gpu_wait(gSlotFence[gSlot]);
 }
@@ -503,15 +521,22 @@ static void slot_ready(void) {
 static uint32_t gpu_submit(const uint32_t *ib, uint32_t dwords) {
     slot_ready();
     const uint64_t ibOffset = gSlotIb[gSlot];
-    vram_write_any(ibOffset, ib, 4ull * dwords);
+    uint64_t ibMc = vram_mc(ibOffset);
+    if (gHostLists) dwords = host_list(ib, dwords, &ibMc);
+    else vram_write_any(ibOffset, ib, 4ull * dwords);
     vram_barrier();
-    const uint64_t in[2] = {vram_mc(ibOffset), dwords};
+    const uint64_t in[2] = {ibMc, dwords};
     uint64_t fence = 0;
     uint32_t n = 1;
     kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_SUBMIT, in, 2, &fence, &n);
     if (kr != KERN_SUCCESS || !fence) {
         polaris_log("SUBMIT failed: 0x%x", kr);
         return 0;
+    }
+    __atomic_store_n(&gHostFence[gSlot].fence, 0, __ATOMIC_SEQ_CST); /* gpu_wait reads the pair without gpuLock */
+    if (gHostFenceIb) {
+        __atomic_store_n(&gHostFence[gSlot].seq, gHostFenceIb, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gHostFence[gSlot].fence, (uint32_t)fence, __ATOMIC_SEQ_CST);
     }
     gSlotFence[gSlot] = (uint32_t)fence;
     gSubmitted = (uint32_t)fence;
@@ -528,7 +553,29 @@ static int gpu_wait(uint32_t fence) {
     gWaitAll += now_s() - t0;
     return ok;
 }
+/* 1: the submission is done. 0: not known here (no host fence, or `seconds` passed), ask the kernel. */
+static int host_fence_wait(uint32_t fence, double seconds) {
+    for (int i = 0; i < 2 && gHostFenceOn; ++i) {
+        const uint32_t seq = __atomic_load_n(&gHostFence[i].seq, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&gHostFence[i].fence, __ATOMIC_SEQ_CST) != fence ||
+            __atomic_load_n(&gHostFence[i].seq, __ATOMIC_SEQ_CST) != seq)
+            continue;
+        const uint32_t *word = (const uint32_t *)(uintptr_t)(gHost.cpu + gHost.bytes + kHostFenceAt);
+        const double t0 = now_s();
+        for (uint64_t spins = 1;; ++spins) {
+            if ((int32_t)(__atomic_load_n(word, __ATOMIC_ACQUIRE) - seq) >= 0) return 1;
+            if (seconds <= 0) return 0;
+            __asm__ volatile("yield");
+            if (!(spins & 4095) && now_s() - t0 > seconds) return 0;
+        }
+    }
+    return 0;
+}
 static int gpu_wait_inner(uint32_t fence) {
+    if (host_fence_wait(fence, 5.0)) {
+        if ((int32_t)(fence - gCompleted) > 0) gCompleted = fence;
+        return 1;
+    }
     kern_return_t kr;
     uint32_t n;
     /* One submission can hold a whole command buffer: a 3B model's 512-token
@@ -738,6 +785,15 @@ static void host_marker_emit(uint32_t seq) {
     const uint64_t mc = gHost.mc + gHost.bytes; /* the page after the staging area */
     ib_end_of_pipe(WF10_CACHE_FLUSH_AND_INV_TS, 1u << 15 | 1u << 17, 1, mc, seq); /* TC_WB + TC_ACTION */
 }
+/* The last packet of a submission (see gHostFence). */
+static void host_fence_emit(void) {
+    gHostFenceIb = 0;
+    if (!gHostFenceOn) return;
+    if (!++gHostFenceSeq) ++gHostFenceSeq;
+    gHostFenceIb = gHostFenceSeq;
+    ib_end_of_pipe(WF10_CACHE_FLUSH_AND_INV_TS, 1u << 15 | 1u << 17, 1, gHost.mc + gHost.bytes + kHostFenceAt,
+                   gHostFenceIb); /* TC_WB + TC_ACTION */
+}
 static int host_marker_wait(uint32_t seq) {
     volatile uint32_t *m = (volatile uint32_t *)(gHost.cpu + gHost.bytes);
     const double t0 = now_s();
@@ -778,6 +834,7 @@ static void ts_batch_done(void) {
 static int batch_flush(void) {
     int ok = 1;
     if (gBatch.n) {
+        host_fence_emit();
         while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
         polaris_log("submit: %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
         const int tsSlot = gSlot;
@@ -805,6 +862,7 @@ static uint32_t batch_flush_async(int *ok) {
     uint32_t fence = 0;
     *ok = 1;
     if (gBatch.n) {
+        host_fence_emit();
         while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
         polaris_log("submit (async): %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
         fence = gpu_submit(gBatch.dw, gBatch.n);
@@ -818,17 +876,42 @@ static uint32_t batch_flush_async(int *ok) {
     gBatch.arena = 0;
     return fence;
 }
+/* Copies the batch to the slot's host memory, behind the copy of its arena; returns the dwords to submit. */
+static uint32_t host_list(const uint32_t *ib, uint32_t dwords, uint64_t *mc) {
+    const uint64_t at = (uint64_t)gSlot * (kIbBytes + kArenaBytes);
+    uint32_t p[kListPrefix];
+    if (gBatch.arena) {
+        const uint64_t src = gHostListsMc + at + kIbBytes, dst = vram_mc(gSlotArena[gSlot]);
+        p[0] = pm4_type3(PM4_DMA_DATA, 5);
+        p[1] = 3u << 20 | 3u << 29 | 1u << 31; /* through L2; CP_SYNC */
+        p[2] = (uint32_t)src;
+        p[3] = (uint32_t)(src >> 32);
+        p[4] = (uint32_t)dst;
+        p[5] = (uint32_t)(dst >> 32);
+        p[6] = (uint32_t)gBatch.arena;
+        p[7] = pm4_type3(PM4_NOP, 0x3fff);
+    } else {
+        for (int i = 0; i < kListPrefix; ++i) p[i] = pm4_type3(PM4_NOP, 0x3fff);
+    }
+    memcpy(gHostLists + at, p, sizeof p);
+    memcpy(gHostLists + at + sizeof p, ib, 4ull * dwords);
+    *mc = gHostListsMc + at;
+    return dwords + kListPrefix;
+}
 /* Room for one dispatch with arenaBytes of tables and data (each piece
  * rounded to 256 bytes). */
 static int batch_reserve(uint64_t arenaBytes) {
     if (!gBatch.n && !gBatch.arena) slot_ready(); /* a fresh batch: its slot's last submission must be done */
-    if (gBatch.n + 80 <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
+    if (gBatch.n + 96 + kListPrefix <= kIbBytes / 4 && gBatch.arena + arenaBytes <= kArenaBytes - (ts_mode() ? kTsMax * 8u : 0u)) return 1;
     return batch_flush();
 }
 /* Places data in the arena; returns its MC address. */
 static uint64_t arena_put(const void *data, uint32_t length) {
     const uint64_t at = gSlotArena[gSlot] + gBatch.arena;
-    vram_write_any(at, data, length); /* pads to 8 bytes; pieces are 256-byte aligned */
+    if (gHostLists)
+        memcpy(gHostLists + (uint64_t)gSlot * (kIbBytes + kArenaBytes) + kIbBytes + gBatch.arena, data, length);
+    else
+        vram_write_any(at, data, length); /* pads to 8 bytes; pieces are 256-byte aligned */
     gBatch.arena += (length + 255u) & ~255u;
     return vram_mc(at);
 }
@@ -873,7 +956,7 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
         if (h->sampler_mask & (1u << s))
             memcpy((uint8_t *)entries + paco_sampler_offset(h, s), images->sampler[s], PACO_SAMPLER_BYTES);
     const uint64_t tableMc = arena_put(entries, images ? paco_table_bytes(h) : slots * PACO_TABLE_ENTRY_BYTES);
-    vram_barrier();
+    if (!gHostLists) vram_barrier();
     const int first = !gBatch.dispatches;
     if (first) ts_batch_start();
     static int fullSync = -1;
@@ -1149,7 +1232,6 @@ static kern_return_t host_window_open(uint64_t *in) {
  * GPU's L2 (DST/SRC_SEL 3), else straight to memory (0). The last piece waits
  * for its writes (CP_SYNC, write confirm); the others don't. For copies
  * across PCIe, whose 4-byte shader stores make small transactions. */
-enum { PM4_DMA_DATA = 0x50 };
 static int batch_cp_dma(uint64_t dst, uint64_t src, uint64_t length, int tcl2) {
     const uint64_t piece = 1u << 20;
     for (uint64_t done = 0; done < length;) {
@@ -1282,7 +1364,10 @@ static void host_open(void) {
         return; /* a kernel without host memory (or before ABI 1) */
     }
     mib = in >> 20;
-    gHost.bytes = in - 4096; /* the last page holds the completion marker */
+    const uint64_t lists = 2ull * (kIbBytes + kArenaBytes);
+    const int hostLists = gHost.coherent && in >= 4 * lists &&
+                          (!getenv("PECTIN_POLARIS_HOST_LISTS") || atoi(getenv("PECTIN_POLARIS_HOST_LISTS")));
+    gHost.bytes = in - 4096 - (hostLists ? lists : 0); /* then a page with the completion marker, and the lists */
     /* the kernel keeps host regions between clients: a marker left by an
      * earlier process must not match one of ours */
     gHostSeq = (uint32_t)mach_absolute_time() | 1u;
@@ -1339,6 +1424,15 @@ static void host_open(void) {
         fprintf(stderr, "PectinPolaris: host memory disabled; using PCIe CPU copies\n");
         host_close();
         return;
+    }
+    if (gHost.coherent && (!getenv("PECTIN_POLARIS_HOST_FENCE") || atoi(getenv("PECTIN_POLARIS_HOST_FENCE")))) {
+        const uint32_t zero[2] = {0, 0}; /* the last process's number may still be there */
+        host_write(gHost.bytes + kHostFenceAt, zero, sizeof zero);
+        gHostFenceOn = 1;
+    }
+    if (hostLists) {
+        gHostListsMc = gHost.mc + gHost.bytes + 4096;
+        gHostLists = (uint8_t *)(uintptr_t)gHost.cpu + gHost.bytes + 4096;
     }
     if (getenv("PECTIN_POLARIS_STATS") || getenv("PECTIN_POLARIS_TRACE"))
         fprintf(stderr, "[PectinPolaris] host memory: %llu MiB at GPU 0x%llx (%s), checked\n", (unsigned long long)mib,
@@ -2839,19 +2933,21 @@ static int record_dispatch(const PolarisOp *op) {
     static const char *prevName;
     if (logLeft < 0) logLeft = getenv("PECTIN_POLARIS_CONCURRENT_LOG") ? atoi(getenv("PECTIN_POLARIS_CONCURRENT_LOG")) : 0;
     static char prevSlots[256];
-    char slots[256];
-    int sl = 0;
-    slots[0] = 0;
-    for (uint32_t s = 0; s < 6 && sl < 200; ++s)
-        sl += snprintf(slots + sl, sizeof slots - sl, " %u:%llx", s, (unsigned long long)table[s].addr);
-    if (overlap && logLeft > 0) {
-        logLeft--;
-        fprintf(stderr, "[PectinPolaris] overlap %s [%s] -> %s [%s] groups %ux%ux%u local %ux%ux%u\n", prevName ? prevName : "?",
-                prevSlots, d->pso->_name, slots, d->groups[0], d->groups[1], d->groups[2], d->variant->h.local[0],
-                d->variant->h.local[1], d->variant->h.local[2]);
+    if (logLeft > 0) { /* formatting the addresses for every dispatch took 6% of llama.cpp's time per token */
+        char slots[256];
+        int sl = 0;
+        slots[0] = 0;
+        for (uint32_t s = 0; s < 6 && sl < 200; ++s)
+            sl += snprintf(slots + sl, sizeof slots - sl, " %u:%llx", s, (unsigned long long)table[s].addr);
+        if (overlap) {
+            logLeft--;
+            fprintf(stderr, "[PectinPolaris] overlap %s [%s] -> %s [%s] groups %ux%ux%u local %ux%ux%u\n",
+                    prevName ? prevName : "?", prevSlots, d->pso->_name, slots, d->groups[0], d->groups[1], d->groups[2],
+                    d->variant->h.local[0], d->variant->h.local[1], d->variant->h.local[2]);
+        }
+        prevName = d->pso->_name;
+        memcpy(prevSlots, slots, sizeof slots);
     }
-    prevName = d->pso->_name;
-    memcpy(prevSlots, slots, sizeof slots);
     gDispatchConcurrent = overlap;
     ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->images, d->groups, partial);
     gDispatchConcurrent = 0;
@@ -3458,7 +3554,8 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     _pending = NO;
 }
 - (MTLCommandBufferStatus)status {
-    if (_pending && gpu_fence_done(_fence)) [self settle];
+    /* an app may poll this and never wait */
+    if (_pending && (gpu_fence_done(_fence) || host_fence_wait(_fence, 0))) [self settle];
     return _status;
 }
 - (NSError *)error {
@@ -3467,9 +3564,12 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 }
 - (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
 - (CFTimeInterval)GPUStartTime { return _gpuStart; }
-- (CFTimeInterval)GPUEndTime { return _gpuEnd; }
+- (CFTimeInterval)GPUEndTime {
+    [self settle]; /* a deferred command buffer has none before that */
+    return _gpuEnd;
+}
 - (CFTimeInterval)kernelStartTime { return _gpuStart; }
-- (CFTimeInterval)kernelEndTime { return _gpuEnd; }
+- (CFTimeInterval)kernelEndTime { return [self GPUEndTime]; }
 - (id)logs { return nil; }
 - (id)blitCommandEncoder {
     if (_status > MTLCommandBufferStatusEnqueued || _encoding) return nil; /* enqueue, then encode, is allowed */

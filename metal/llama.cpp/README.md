@@ -18,7 +18,9 @@ environment variables:
   weights with `mul_mm_gcn.metal`, written for GCN's 64-lane waves instead of
   8x8 `simdgroup_matrix` operations. Other types, and rows whose length isn't a
   multiple of 256, keep the stock kernels. `mm_bench.m` times the kernel alone
-  and checks its products.
+  and checks its products. `=2` takes 256 rows at a time instead of 128, which
+  is faster on an RX 6700 XT (prompts of Llama 3.2 3B Q4_K_M: 1178 against 1061
+  tokens per second); on Polaris only `=1` has been measured.
 
 ```
 cd ~/llama.cpp && git apply ~/ggml-metal-device.patch && \
