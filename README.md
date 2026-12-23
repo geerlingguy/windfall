@@ -13,7 +13,7 @@ No card had an added power limit. Higher is better.
 
 | Benchmark | Pi 5, RX 580 8 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
 |---|---:|---:|---:|
-| Geekbench 7 Metal GPU | [23811](https://browser.geekbench.com/v7/gpu/534961) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
 | Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 423.9 | 1179.5 |
 | Llama 3.2 3B token generation (tokens/s) | 59.0 | 62.7 | 123.8 |
 | Desktop frames while a window moves (capped at 60 fps) | About 60 | 57-58 | 57-59 |
