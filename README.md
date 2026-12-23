@@ -14,14 +14,14 @@ Malum on the Ampere Altra today, and any other macOS environment that can publis
 
 ## Benchmark results
 
-The two machines had different cards, so this doesn't compare the hosts. Higher is better.
+The Pi's RX 580 was capped at 110 W and 1100 MHz; the other two cards had no added limit. Higher is better.
 
-| Benchmark | Pi 5, RX 460 (4 GB) | Ampere Altra, RX 580 (8 GB) |
-|---|---:|---:|
-| Geekbench 7 Metal GPU | Not run yet | [4682](https://browser.geekbench.com/v7/gpu/533753) |
-| Llama 3.2 3B prompt processing (tokens/s) | 192.8 | 424.7 |
-| Llama 3.2 3B token generation (tokens/s) | 30.0 | 62.4 |
-| Desktop frames while a window moves (capped at 60 fps) | 59 | 57-58 |
+| Benchmark | Pi 5, RX 580 8 GB (110 W cap) | Pi 5, RX 460 4 GB | Ampere Altra, RX 580 8 GB |
+|---|---:|---:|---:|
+| Geekbench 7 Metal GPU | [1951](https://browser.geekbench.com/v7/gpu/534265) | No score yet | [4682](https://browser.geekbench.com/v7/gpu/533753) |
+| Llama 3.2 3B prompt processing (tokens/s) | 369.4 | 191.1 | 424.7 |
+| Llama 3.2 3B token generation (tokens/s) | 54.3 | 30.0 | 62.4 |
+| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 |
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp).
@@ -53,7 +53,7 @@ output of its own yet, and hasn't been tried on the Pi 5.
 
 "Should work" means the chip family has been tested and only the card is new. On both hosts, the desktop
 renderer (radeonsi) also needs a recording of the card's Linux amdgpu answers ([below](#card-recording));
-Metal compute does not. The desktop renderer has run on the RX 460 on both hosts, and on the RX 580 on the Altra.
+Metal compute does not. The desktop renderer has run on the RX 460 and the RX 580 on both hosts.
 
 Windfall grew out of two projects that wrote the same driver twice: the RX 460 and RX 580 work in
 [geerlingguy/pectin](https://github.com/geerlingguy/pectin) and the RX 460 work in
@@ -125,7 +125,7 @@ Keep the mirror on when the card draws the desktop. The mirror also sends the ca
 without it the CPU copies every frame: window drags on an RX 460 run at 52-60 fps with the mirror and about 18 fps
 without.
 
-**The desktop drawn by the card** (radeonsi; tested on the RX 460) needs `card.rec`, a [recording](#card-recording) of
+**The desktop drawn by the card** (radeonsi; tested on the RX 460 and RX 580) needs `card.rec`, a [recording](#card-recording) of
 the same card model. `pipelines.bin` is optional: it lists the shaders to build at boot, as an earlier run logged them,
 and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
 such line without `pipelines.bin`).
