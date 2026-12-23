@@ -7,6 +7,7 @@
  */
 #ifndef MALUM_APP_PROTO_H
 #define MALUM_APP_PROTO_H
+#include <stddef.h>
 #include <stdint.h>
 
 #define MA_HELLO "org.malum.gpu.hello"
@@ -109,7 +110,9 @@ struct ma_draw {
     uint32_t scissor[4];
     uint64_t index_offset, indirect_offset;
     struct ma_stage v, f;
+    float blend[4]; /* at the end: a plug-in from before it sends a shorter message */
 };
+#define MA_DRAW_LEAST offsetof(struct ma_draw, blend)
 /* A compressed format's blocks, from Metal's pixel format numbers; false for every other format. The sizes are those of the
  * Khronos Data Format Specification. */
 struct ma_block { uint32_t w, h, bytes; };

@@ -284,6 +284,15 @@ static struct rwa_sampler *plain_sampler(void) {
     return s;
 }
 
+static struct rwa_buffer *zeros(void) {
+    static struct rwa_buffer *b;
+    if (!b && (b = rwa_buffer_create(dev, 65536, why, sizeof why))) { /* no shader declares more */
+        void *p = rwa_buffer_map(b);
+        if (p) memset(p, 0, 65536);
+    }
+    return b;
+}
+
 struct bound {
     struct rwa_buffer *buf[MA_BUFS];
     struct rwa_buffer_bind tab[MA_BUFS];
@@ -297,6 +306,7 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
     memset(b, 0, sizeof *b);
     for (unsigned i = 0; i < MA_BUFS; i++) {
         struct obj *o = get(s->buf[i].id, K_BUFFER);
+        if (!o && !(streams >> i & 1) && p->uses[stage] >> i & 1) b->buf[i] = zeros(); /* RenderBox leaves some empty */
         if (!o) continue;
         if (s->buf[i].offset > o->size) return bad("a buffer offset past its end");
         if (copies && !dry && ((streams | p->uses[stage]) >> i & 1)) {
@@ -574,6 +584,7 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     dp->depth_stencil = ds ? ds->ds : NULL;
     dp->stencil_reference[0] = m->stencil_ref[0];
     dp->stencil_reference[1] = m->stencil_ref[1];
+    if (m->h.len >= sizeof *m) memcpy(dp->blend_color, m->blend, sizeof m->blend);
     dp->vertex_streams = w->v.vs;
     dp->vertex_stream_count = p->ri.vertex_streams;
     dp->vertex_buffer_table = w->v.tab;
@@ -832,7 +843,7 @@ static void warm_scan(const uint8_t *in, uint32_t len) {
         const struct ma_cmd *c = (const void *)(in + at);
         if (c->len < sizeof *c || c->len > len - at || c->type == MA_FREE) break;
         if (c->type == MA_PASS && c->len >= sizeof(struct ma_pass)) ps = *(const struct ma_pass *)c;
-        if (c->type == MA_DRAW && c->len >= sizeof(struct ma_draw) && n_jobs < WARM_JOBS) {
+        if (c->type == MA_DRAW && c->len >= MA_DRAW_LEAST && n_jobs < WARM_JOBS) {
             const struct ma_draw *m = (const void *)c;
             struct obj *p = get(m->pipe, K_RENDER);
             uint64_t sig = p && p->rp ? signature(m, &ps, p) : 0;
@@ -1016,7 +1027,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_FREE] = sizeof(struct ma_free), [MA_COMPUTE_PIPE] = sizeof(struct ma_compute_pipe),
         [MA_RENDER_PIPE] = sizeof(struct ma_render_pipe), [MA_STITCH] = sizeof(struct ma_stitch),
         [MA_BEGIN] = sizeof *c, [MA_DISPATCH] = sizeof(struct ma_dispatch), [MA_PASS] = sizeof(struct ma_pass),
-        [MA_DRAW] = sizeof(struct ma_draw), [MA_TEX_WRITE] = sizeof(struct ma_tex_io), [MA_TEX_READ] = sizeof(struct ma_tex_io),
+        [MA_DRAW] = MA_DRAW_LEAST, [MA_TEX_WRITE] = sizeof(struct ma_tex_io), [MA_TEX_READ] = sizeof(struct ma_tex_io),
         [MA_COPY_BB] = sizeof(struct ma_copy), [MA_COPY_BT] = sizeof(struct ma_copy), [MA_COPY_TB] = sizeof(struct ma_copy),
         [MA_COPY_TT] = sizeof(struct ma_copy), [MA_FILL] = sizeof(struct ma_copy), [MA_MIPS] = sizeof(struct ma_copy),
         [MA_END] = sizeof *c};

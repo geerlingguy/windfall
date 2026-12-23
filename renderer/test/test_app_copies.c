@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS = 31 };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -119,6 +119,11 @@ static void setup(uint32_t surface, uint8_t (*air)[65536], const uint32_t *n) {
     code(&r->code, "corner", n[1], "plain", n[2]);
     memcpy(r + 1, air[1], n[1]);
     memcpy((uint8_t *)(r + 1) + n[1], air[2], n[2]);
+    struct ma_render_pipe *b = add(MA_RENDER_PIPE, sizeof *r + n[1] + n[2]);
+    const struct ma_cmd h = b->h;
+    memcpy(b, r, sizeof *r + n[1] + n[2]);
+    b->h = h, b->id = BLENDS;
+    b->color[0] = (struct ma_blend){80, 1, 0, 0, 13, 14, 13, 14, 15}; /* BlendAlpha, OneMinusBlendAlpha */
 }
 
 /* ---- random work: offsets are multiples of 4, or 16 where a shader reads vectors ---- */
@@ -232,6 +237,25 @@ static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, ui
             if (s->data[i] != (uint8_t)(i * 7 + seed)) return printf("texture %u slice %u level %u: byte %u\n", id, slice, level, i), 1;
     return 0;
 }
+/* white, a quarter covered by a color from a slot nothing is bound to, which is zero */
+static int blends(struct side *s) {
+    static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    memcpy(s->mem + at[POINTS], corners, sizeof corners);
+    len = 0;
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    struct ma_pass *p = add(MA_PASS, sizeof *p);
+    p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+    for (int i = 0; i < 4; i++) p->color[0].color[i] = 1;
+    struct ma_draw *d = add(MA_DRAW, sizeof *d);
+    d->pipe = BLENDS, d->prim = 3, d->instances = 1, d->index_type = ~0u, d->count = 3, d->blend[3] = 0.25f;
+    d->v.buf[0].id = BUF0 + POINTS;
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    const uint8_t *t = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2);
+    for (int i = 0; i < 4; i++)
+        if (t[i] < 190 || t[i] > 192) return printf("a blend color gave %u instead of 191\n", t[i]), 1;
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1}};
@@ -285,7 +309,7 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]))) printf("textures of some kind don't work\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blends(&s[i]))) printf("textures of some kind or blend colors don't work\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
