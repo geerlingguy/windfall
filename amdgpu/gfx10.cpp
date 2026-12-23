@@ -16,6 +16,7 @@
  *  - No SMU features (clock and power management), clock gating or interrupts yet.
  */
 #include "gfx10.hpp"
+#include "windfall_gfx10_pm4.h"
 
 #include <cstdio>
 #include <cstring>
@@ -84,6 +85,8 @@ constexpr uint64_t kPspRing = 129 * kMiB, kPspCmd = kPspRing + 0x1000, kPspFence
 constexpr uint64_t kFaultPage = kPspRing + 0x3000;
 constexpr uint64_t kGartTable = 130 * kMiB; // 64 MiB of GART: 16384 entries of 8 bytes
 constexpr uint64_t kGartBytes = 64 * kMiB, kGartTableBytes = kGartBytes / 4096 * 8;
+constexpr uint64_t kVmTable = 132 * kMiB, kVmTableEnd = 136 * kMiB; // VMID 1's page table
+constexpr uint64_t kHugePage = 2 * kMiB;
 constexpr uint64_t kImages = 136 * kMiB, kImagesEnd = 160 * kMiB;
 constexpr uint64_t kGfxRing = 160 * kMiB;
 constexpr uint32_t kRingBytes = 64u << 10;
@@ -91,15 +94,12 @@ constexpr uint64_t kGfxWb = kGfxRing + kRingBytes; // +0 read pointer, +64 write
 constexpr uint64_t kCsb = kGfxWb + 0x1000;
 constexpr uint64_t kShader = kCsb + 0x4000, kShaderOut = kShader + 0x1000;
 constexpr uint64_t kIb = kShaderOut + 0x8000;
-constexpr uint64_t kGartWork = kMiB; // the MiB at kGfxRing, seen through the page table of VMIDs 0 and 1
-constexpr uint64_t gart(uint64_t off) { return off - kGfxRing + kGartWork; }
 constexpr uint64_t kTmr = 192 * kMiB; // the PSP's own memory; its size comes from the TOC
-constexpr uint64_t kWorkEnd = 224 * kMiB;
+constexpr uint64_t kWorkEnd = 224 * kMiB; // clients get the rest
 
 constexpr uint32_t kPspRingBytes = 0x1000;
 constexpr uint32_t kFwCap2StageTraining = 0x400; // ATOM_FIRMWARE_CAP_ENABLE_2STAGE_BIST_TRAINING
 constexpr uint32_t kTrainSignature = 0x54534942; // MEM_TRAIN_SYSTEM_SIGNATURE
-constexpr uint32_t kCacheFlushAndInvTs = 0x14;   // navi10_enum.h CACHE_FLUSH_AND_INV_TS_EVENT
 constexpr uint32_t kMtypeUc = 3;                 // navi10_enum.h MTYPE_UC
 
 // ---------------------------------------------------------------------------
@@ -529,10 +529,20 @@ bool start_memory_hubs(Gpu &g) {
     // amdgpu_vm.h: AMDGPU_PTE_VALID, EXECUTABLE, READABLE, WRITEABLE; MTYPE_NV10(UC)
     const uint64_t pte = g.pa(kFaultPage) | 0x71 | uint64_t(kMtypeUc) << 48;
     for (uint64_t i = 0; i < kGartTableBytes; i += 8) {
-        const uint64_t page = i / 8 - kGartWork / 4096;
-        const uint64_t e = page < 256 ? (pte & ~0xffffff000ull) | g.pa(kGfxRing + page * 4096) : pte;
-        g.vw(kGartTable + i, uint32_t(e));
-        g.vw(kGartTable + i + 4, uint32_t(e >> 32));
+        g.vw(kGartTable + i, uint32_t(pte));
+        g.vw(kGartTable + i + 4, uint32_t(pte >> 32));
+    }
+    // Shaders run in VMID 1, whose table maps all of VRAM at its MC address, so one address works in both VMIDs. One
+    // level of 2 MiB pages (AMDGPU_PDE_PTE, fragment 9), MTYPE_NC as Linux has it; everything else faults.
+    const uint64_t vmEnd = g.fbMc + g.memBytes;
+    if (kVmTable + vmEnd / kHugePage * 8 > kVmTableEnd) {
+        printf("VRAM lies too high for the page table (MC 0x%llx)\n", (unsigned long long)g.fbMc);
+        return false;
+    }
+    for (uint64_t va = 0; va < vmEnd; va += kHugePage) {
+        const uint64_t e = va < g.fbMc ? 0 : g.pa(va - g.fbMc) | 0x71 | 9u << 7 | 1ull << 54;
+        g.vw(kVmTable + va / kHugePage * 8, uint32_t(e));
+        g.vw(kVmTable + va / kHugePage * 8 + 4, uint32_t(e >> 32));
     }
     g.fill(kFaultPage, 0x1000, 0);
     g.wr(REG(NBIO, BIF_FB_EN), BIF_FB_EN__FB_READ_EN_MASK | BIF_FB_EN__FB_WRITE_EN_MASK);
@@ -542,11 +552,18 @@ bool start_memory_hubs(Gpu &g) {
     uint32_t v = g.rd(REG(HDP, HDP_MISC_CNTL)); // hdp_v5_0_init_registers
     g.wr(REG(HDP, HDP_MISC_CNTL), v | HDP_MISC_CNTL__FLUSH_INVALIDATE_CACHE_MASK);
     g.flush();
-    // Shaders run in VMID 1 (gfxhub_v2_1_setup_vmid_config), here with one flat table: VMID 0's.
-    const uint64_t pt = g.pa(kGartTable) | 1, end = (kGartBytes - 1) >> 12;
+    // gfxhub_v2_1_setup_vmid_config; a fault reads zeros from the fault page and goes on
+    const uint64_t pt = g.pa(kVmTable) | 1, end = (vmEnd - 1) >> 12;
     v = g.rd(REG(GC, GCVM_CONTEXT1_CNTL));
     SETF(v, GCVM_CONTEXT1_CNTL, ENABLE_CONTEXT, 1);
-    SETF(v, GCVM_CONTEXT1_CNTL, PAGE_TABLE_DEPTH, 0);
+    SETF(v, GCVM_CONTEXT1_CNTL, PAGE_TABLE_DEPTH, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, RANGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, DUMMY_PAGE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, PDE0_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, VALID_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, READ_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
+    SETF(v, GCVM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
     SETF(v, GCVM_CONTEXT1_CNTL, PAGE_TABLE_BLOCK_SIZE, 0);
     SETF(v, GCVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 0);
     g.wr(REG(GC, GCVM_CONTEXT1_CNTL), v);
@@ -922,14 +939,15 @@ bool start_gfx(Gpu &g) {
     return true;
 }
 
-// Flushes the shader caches to memory, then writes the fence (gfx_v10_0_ring_emit_fence).
+// Writes the shader caches back to memory, then the fence.
 void add_fence(Gpu &g, std::vector<uint32_t> &p) {
-    const uint64_t at = g.mc(kGfxWb + 128);
-    p.insert(p.end(), {PACKET3(PACKET3_RELEASE_MEM, 6),
-                       PACKET3_RELEASE_MEM_GCR_SEQ | PACKET3_RELEASE_MEM_GCR_GL2_WB | PACKET3_RELEASE_MEM_GCR_GLM_INV |
-                           PACKET3_RELEASE_MEM_GCR_GLM_WB | PACKET3_RELEASE_MEM_CACHE_POLICY(3) |
-                           PACKET3_RELEASE_MEM_EVENT_TYPE(kCacheFlushAndInvTs) | PACKET3_RELEASE_MEM_EVENT_INDEX(5),
-                       PACKET3_RELEASE_MEM_DATA_SEL(1), uint32_t(at), uint32_t(at >> 32), ++g.fence, 0, 0});
+    uint32_t v[WF10_PACKET_DWORDS];
+    const unsigned n = wf10_release(v, WF10_CACHE_FLUSH_AND_INV_TS, 1, g.mc(kGfxWb + 128), ++g.fence);
+    p.insert(p.end(), v, v + n);
+}
+// The ring calls packets in VMID 1, which can run shaders (gfx_v10_0_ring_emit_ib_gfx).
+std::vector<uint32_t> call(uint64_t ib, uint32_t dwords) {
+    return {PACKET3(PACKET3_INDIRECT_BUFFER, 2), uint32_t(ib), uint32_t(ib >> 32), dwords | uint32_t(WF10_VMID) << 24};
 }
 bool run(Gpu &g, const char *what, std::vector<uint32_t> p) {
     add_fence(g, p);
@@ -990,16 +1008,14 @@ void print_waves(const Gpu &g) {
     printf("  %u waves on the card\n", found);
 }
 
-bool shader_test(Gpu &g) {
+// The shader writes to VRAM offset `at`, which may lie past what the CPU's BAR shows.
+bool shader_test(Gpu &g, uint64_t at) {
     g.copy(kShader, kStoreIds, sizeof kStoreIds);
     g.fill(kShader + sizeof kStoreIds, 256, 0xbf9f0000); // s_code_end: the prefetcher reads past the end
-    g.fill(kShaderOut, kGroups * kThreads * 4, 0xdeadbeef);
-    const uint64_t code = gart(kShader) >> 8, out = gart(kShaderOut);
-    std::vector<uint32_t> p{PACKET3(PACKET3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0xa, // emit_mem_sync
-                            PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GL2_WB(1) |
-                                PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GLM_WB(1) |
-                                PACKET3_ACQUIRE_MEM_GCR_CNTL_GL1_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GLV_INV(1) |
-                                PACKET3_ACQUIRE_MEM_GCR_CNTL_GLK_INV(1) | PACKET3_ACQUIRE_MEM_GCR_CNTL_GLI_INV(1)};
+    if (at + kGroups * kThreads * 4 <= g.bus.vramSize) g.fill(at, kGroups * kThreads * 4, 0xdeadbeef);
+    const uint64_t code = g.mc(kShader) >> 8, out = g.mc(at);
+    uint32_t sync[WF10_PACKET_DWORDS];
+    std::vector<uint32_t> p(sync, sync + wf10_acquire(sync, 1));
     set_sh(p, REG(GC, COMPUTE_START_X), {0, 0, 0});
     set_sh(p, REG(GC, COMPUTE_NUM_THREAD_X), {kThreads, 1, 1});
     set_sh(p, REG(GC, COMPUTE_PGM_LO), {uint32_t(code), uint32_t(code >> 32)});
@@ -1019,18 +1035,17 @@ bool shader_test(Gpu &g) {
                            FIELD(COMPUTE_DISPATCH_INITIATOR, ORDER_MODE, 1) |
                            FIELD(COMPUTE_DISPATCH_INITIATOR, CS_W32_EN, 1),
                        PACKET3(PACKET3_EVENT_WRITE, 0), 7u | 4u << 8}); // CS_PARTIAL_FLUSH
-    // VMID 0 can't run shaders: the ring calls the packets in VMID 1 (gfx_v10_0_ring_emit_ib_gfx).
     g.copy(kIb, p.data(), p.size() * 4);
-    p = {PACKET3(PACKET3_INDIRECT_BUFFER, 2), uint32_t(gart(kIb)), uint32_t(gart(kIb) >> 32), uint32_t(p.size()) | 1u << 24};
-    const bool finished = run(g, "Compute shader", p);
+    const bool finished = run(g, "Compute shader", call(g.mc(kIb), uint32_t(p.size())));
     if (!finished) print_waves(g);
     g.invalidate();
     unsigned wrong = 0;
     for (uint32_t i = 0; i < kGroups * kThreads; ++i) {
-        const uint32_t v = g.vr(kShaderOut + i * 4), want = 0xc0de0000 | i;
+        const uint32_t v = g.vr(at + i * 4), want = 0xc0de0000 | i;
         if (v != want && wrong++ < 4) printf("  word %u is 0x%08x, want 0x%08x\n", i, v, want);
     }
-    printf("Compute shader: %u of %u words right\n", kGroups * kThreads - wrong, kGroups * kThreads);
+    printf("Compute shader: %u of %u words right at VRAM offset 0x%llx\n", kGroups * kThreads - wrong, kGroups * kThreads,
+           (unsigned long long)at);
     return finished && !wrong;
 }
 
@@ -1065,45 +1080,99 @@ int gfx10_firmware_check(const char *fwDir) {
     return 0;
 }
 
-int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios) {
+namespace {
+// Clients' memory ends below what the card's firmware keeps at the top: training data, discovery table, its own.
+uint64_t client_end(const Gpu &g, const Gfx10Vbios &vbios) {
+    const uint64_t top = std::max<uint64_t>(16 * kMiB, (uint64_t(vbios.reservedKb) << 10) + 2 * kMiB);
+    return std::min(g.bus.vramSize, g.memBytes - top) & ~(kMiB - 1);
+}
+
+bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     Firmware fw;
-    if (!load_firmware(fwDir, fw)) return 1;
-    Gpu g(bus);
-    if (bus.vramSize < kWorkEnd) {
-        printf("The VRAM BAR is too small (%llu MiB)\n", (unsigned long long)bus.vramSize >> 20);
-        return 1;
+    if (!load_firmware(fwDir, fw)) return false;
+    if (g.bus.vramSize < kWorkEnd) {
+        printf("The VRAM BAR is too small (%llu MiB)\n", (unsigned long long)g.bus.vramSize >> 20);
+        return false;
     }
-    if (!open_gpu(g, false)) return 1;
+    if (!open_gpu(g, false)) return false;
     if (g_ip[GC].major != 10 || g_ip[GC].minor != 3 || g_ip[GC].rev != 2) {
         printf("GC %u.%u.%u is not Navi 22 (10.3.2)\n", g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev);
-        return 1;
+        return false;
     }
     // Linux resets the card here (nv_need_reset_on_init): a second start on a running PSP is not defined.
     if (const uint32_t sol = g.rd(REG(MP0, MP0_SMN_C2PMSG_81))) {
         printf("The PSP already runs (C2PMSG_81 0x%08x): reset the card and post it first\n", sol);
-        return 1;
+        return false;
     }
-    auto steps = [&] {
-        if (!start_memory_hubs(g) || !train_memory(g, vbios) || !start_psp_os(g, fw) || !create_psp_ring(g) ||
-            !load_all_firmware(g, fw))
-            return false;
-        golden_settings(g);
-        remap_grbm_cam(g);
-        set_constants(g);
-        if (!start_gfx(g)) return false;
-        const uint32_t scratch = REG(GC, SCRATCH_REG0); // gfx_v10_0_ring_test_ring
-        g.wr(scratch, 0xcafedead);
-        submit(g, {PACKET3(PACKET3_SET_UCONFIG_REG, 1), scratch - PACKET3_SET_UCONFIG_REG_START, 0xdeadbeef});
-        const bool ring = wait_reg(g, scratch, ~0u, 0xdeadbeef, 1000);
-        printf("Ring test: %s (SCRATCH_REG0 0x%08x)\n", ring ? "passed" : "FAILED", g.rd(scratch));
-        if (!ring) print_microcode(g);
-        return ring && run(g, "Fence test", {}) && shader_test(g);
-    };
-    const bool ok = steps();
-    printf("State after the %s:\n", ok ? "tests" : "failure");
-    print_state(g);
+    if (!start_memory_hubs(g) || !train_memory(g, vbios) || !start_psp_os(g, fw) || !create_psp_ring(g) ||
+        !load_all_firmware(g, fw))
+        return false;
+    golden_settings(g);
+    remap_grbm_cam(g);
+    set_constants(g);
+    if (!start_gfx(g)) return false;
+    const uint32_t scratch = REG(GC, SCRATCH_REG0); // gfx_v10_0_ring_test_ring
+    g.wr(scratch, 0xcafedead);
+    submit(g, {PACKET3(PACKET3_SET_UCONFIG_REG, 1), scratch - PACKET3_SET_UCONFIG_REG_START, 0xdeadbeef});
+    const bool ring = wait_reg(g, scratch, ~0u, 0xdeadbeef, 1000);
+    printf("Ring test: %s (SCRATCH_REG0 0x%08x)\n", ring ? "passed" : "FAILED", g.rd(scratch));
+    if (!ring) print_microcode(g);
+    // The second output is near the top of VRAM: it shows that the page table reaches all of it.
+    return ring && run(g, "Fence test", {}) && shader_test(g, kShaderOut) &&
+           shader_test(g, g.memBytes - 64 * kMiB);
+}
+
+uint32_t client_submit(void *cookie, uint64_t ib, uint32_t dwords) {
+    Gpu &g = *static_cast<Gpu *>(cookie);
+    std::vector<uint32_t> p = call(ib, dwords);
+    add_fence(g, p);
+    submit(g, std::move(p));
+    return g.fence;
+}
+bool client_wait(void *cookie, uint32_t fence) {
+    const Gpu &g = *static_cast<Gpu *>(cookie);
+    const bool ok = wait_for([&] { return int32_t(g.fresh(kGfxWb + 128) - fence) >= 0; }, 2000);
+    if (!ok) print_waves(g), print_state(g);
+    return ok;
+}
+} // namespace
+
+int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios) {
+    Gpu g(bus);
+    const bool ok = start_and_test(g, fwDir, vbios);
+    if (g.memBytes) {
+        printf("State after the %s:\n", ok ? "tests" : "failure");
+        print_state(g);
+    }
     printf("\n===== Results =====\nRESULT: %s\n", ok ? "the ring, fence and compute shader tests passed" : "FAILED");
     return ok ? 0 : 1;
+}
+
+int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, Handoff &out) {
+    Gpu g(bus);
+    if (!start_and_test(g, fwDir, vbios)) {
+        if (g.memBytes) print_state(g);
+        return 1;
+    }
+    out = {kGfxRing, kRingBytes / 4, g.wptr, kGfxWb + 128, g.fence, g.fbMc, kWorkEnd, client_end(g, vbios) - kWorkEnd,
+           10, REG(GC, CP_RB0_RPTR), REG(GC, CP_RB0_WPTR), REG(NBIO, BIF_BX_PF_HDP_MEM_COHERENCY_FLUSH_CNTL),
+           REG(HDP, HDP_READ_CACHE_INVALIDATE), g.memBytes >> 20};
+    return 0;
+}
+
+int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check) {
+    Gpu g(bus);
+    if (!start_and_test(g, fwDir, vbios)) return 1;
+    Bus client{};
+    client.cookie = &g;
+    client.vram = bus.vram;
+    client.vramSize = bus.vramSize;
+    client.submit = client_submit;
+    client.wait = client_wait;
+    client.fbMc = g.fbMc;
+    client.area = kWorkEnd;
+    client.gfx10 = true;
+    return gfx_client_run_kernel(client, path, check);
 }
 
 } // namespace pectin::amdgpu

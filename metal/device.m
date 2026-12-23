@@ -53,7 +53,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "kernels.h" /* kPolarisFillPaco, kPolarisCopyPaco: PACO files (amdgpu/paco.h) */
+#include "kernels.h" /* kPolaris*Paco, kNavi*Paco: PACO files (amdgpu/paco.h) */
+#include "windfall_gfx10_pm4.h"
 #include "paco.h"
 #include "air2nir.h"
 #include "paco_compile.h"
@@ -200,6 +201,7 @@ static struct {
     uint64_t vramTotal;       /* all VRAM; vramBytes is the aperture's share */
     uint64_t highBytes;       /* GPU-only VRAM above the aperture, 0 with an older kernel */
     uint64_t priv;            /* this process's block: IB, code, arena */
+    int gfx10;                /* WF_CAP_GFX10: Navi 22, not Polaris */
     uint32_t abi, caps;       /* windfall_abi.h: WF_ABI_VERSION, WF_CAP_* (0 with a kernel before ABI 1) */
     char model[64];           /* the accelerator's model property */
     os_unfair_lock heapLock;  /* allocated */
@@ -597,6 +599,19 @@ static struct {
 } gBatch;
 
 static inline void ib_emit(uint32_t v) { gBatch.dw[gBatch.n++] = v; }
+/* End of pipe: event, then (dataSel 1) value or (3) the 64-bit GPU clock at mc. gfx8Actions: EVENT_WRITE_EOP's cache bits */
+static void ib_end_of_pipe(uint32_t event, uint32_t gfx8Actions, uint32_t dataSel, uint64_t mc, uint32_t value) {
+    if (gPol.gfx10) {
+        gBatch.n += wf10_release(gBatch.dw + gBatch.n, event, dataSel, mc, value);
+        return;
+    }
+    ib_emit(pm4_type3(PM4_EVENT_WRITE_EOP, 4));
+    ib_emit(event | 5u << 8 | gfx8Actions); /* EVENT_INDEX 5 */
+    ib_emit((uint32_t)mc);
+    ib_emit(((uint32_t)(mc >> 32) & 0xffff) | dataSel << 29);
+    ib_emit(value);
+    ib_emit(0);
+}
 static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
     ib_emit(pm4_compute(PM4_SET_SH_REG, count));
     ib_emit(reg - PM4_SET_SH_REG_START);
@@ -673,8 +688,8 @@ static void print_prof(void) {
 }
 /* PECTIN_POLARIS_PROFILE=gpu: GPU timestamps (EVENT_WRITE_EOP, BOTTOM_OF_PIPE_TS, 64-bit GPU
  * clock) after every dispatch of a batch, so a kernel's time is measured inside the batch it
- * normally runs in, without a submission per operation. The clock is the 27 MHz reference. */
-enum { kTsMax = 512, kTsHz = 27000000 };
+ * normally runs in, without a submission per operation. The clock is the reference: 27 MHz, Navi 100 MHz. */
+enum { kTsMax = 512, kTsHz = 27000000, kTsHzGfx10 = 100000000 };
 static int gTsMode = -1;
 static struct {
     uint32_t n;
@@ -690,12 +705,7 @@ static int ts_mode(void) {
     return gTsMode;
 }
 static void ts_emit(uint64_t mc) {
-    ib_emit(pm4_type3(PM4_EVENT_WRITE_EOP, 4));
-    ib_emit(0x28u | 5u << 8);                    /* BOTTOM_OF_PIPE_TS, EVENT_INDEX 5 */
-    ib_emit((uint32_t)mc);
-    ib_emit(((uint32_t)(mc >> 32) & 0xffff) | 3u << 29); /* DATA_SEL 3: 64-bit GPU clock */
-    ib_emit(0);
-    ib_emit(0);
+    ib_end_of_pipe(WF10_BOTTOM_OF_PIPE_TS, 0, 3, mc, 0); /* GFX8 has the same event numbers */
 }
 /* Host memory completion marker: the GPU's fence lands in VRAM, and the Pi's
  * PCIe can hand the GPU's earlier writes to host RAM to the memory system
@@ -706,12 +716,7 @@ static void ts_emit(uint64_t mc) {
 static uint32_t gHostSeq;
 static void host_marker_emit(uint32_t seq) {
     const uint64_t mc = gHost.mc + gHost.bytes; /* the page after the staging area */
-    ib_emit(pm4_type3(PM4_EVENT_WRITE_EOP, 4));
-    ib_emit(0x14u | 5u << 8 | 1u << 15 | 1u << 17); /* CACHE_FLUSH_AND_INV_TS_EVENT, TC_WB + TC_ACTION */
-    ib_emit((uint32_t)mc);
-    ib_emit(((uint32_t)(mc >> 32) & 0xffff) | 1u << 29); /* DATA_SEL 1: 32-bit data */
-    ib_emit(seq);
-    ib_emit(0);
+    ib_end_of_pipe(WF10_CACHE_FLUSH_AND_INV_TS, 1u << 15 | 1u << 17, 1, mc, seq); /* TC_WB + TC_ACTION */
 }
 static int host_marker_wait(uint32_t seq) {
     volatile uint32_t *m = (volatile uint32_t *)(gHost.cpu + gHost.bytes);
@@ -747,7 +752,7 @@ static void ts_batch_done(void) {
     vram_read_begin();
     vram_read_any(t, gTs.at, 8u * (gTs.n + 1));
     for (uint32_t i = 0; i < gTs.n; ++i)
-        if (t[i + 1] >= t[i]) prof_add(gTs.name[i], (double)(t[i + 1] - t[i]) / kTsHz);
+        if (t[i + 1] >= t[i]) prof_add(gTs.name[i], (double)(t[i + 1] - t[i]) / (gPol.gfx10 ? kTsHzGfx10 : kTsHz));
     gTs.n = 0;
 }
 static int batch_flush(void) {
@@ -868,7 +873,9 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
         ib_emit(pm4_type3(PM4_EVENT_WRITE, 0));
         ib_emit(7u | 4u << 8);
     }
-    if (!(overlap && (skip & 2))) {
+    if (!(overlap && (skip & 2)) && gPol.gfx10) {
+        gBatch.n += wf10_acquire(gBatch.dw + gBatch.n, first || fullSync);
+    } else if (!(overlap && (skip & 2))) {
         ib_emit(pm4_type3(PM4_SURFACE_SYNC, 3));
         ib_emit(first || fullSync ? COHER_ALL : COHER_CU);
         ib_emit(0xffffffff);
@@ -894,13 +901,15 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     static int limitsEvery = -1;
     if (limitsEvery < 0) limitsEvery = getenv("PECTIN_POLARIS_LIMITS_EVERY") != NULL;
     if (first || limitsEvery) ib_sh_regs(mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
+    if (first && gPol.gfx10) ib_sh_regs(WF10_COMPUTE_PGM_RSRC3, &(uint32_t){0}, 1);
     ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, PACO_USER_SGPRS);
     ib_emit(pm4_compute(PM4_DISPATCH_DIRECT, 3));
     ib_emit(groups[0]);
     ib_emit(groups[1]);
     ib_emit(groups[2]);
     /* COMPUTE_SHADER_EN, PARTIAL_TG_EN, FORCE_START_AT_000 */
-    ib_emit(1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2);
+    ib_emit(1u << 0 | (partial[0] | partial[1] | partial[2] ? 1u << 1 : 0) | 1u << 2 |
+            (gPol.gfx10 ? (uint32_t)WF10_ORDER_MODE : 0u));
     gpu_ts_after_dispatch();
     return tableMc;
 }
@@ -1350,6 +1359,8 @@ static int polaris_open(io_service_t service) {
     gPol.vram = (volatile uint8_t *)addr;
     gPol.abi = n >= 9 ? (uint32_t)info[7] : 0;
     gPol.caps = n >= 9 ? (uint32_t)info[8] : 0;
+    gPol.gfx10 = (gPol.caps & WF_CAP_GFX10) != 0;
+    paco_set_gfx(gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
     gPol.apertureBytes = size;
     gPol.vramBytes = info[1];
     gPol.fbMc = info[3];
@@ -1384,8 +1395,10 @@ static int polaris_open(io_service_t service) {
         }
     }
     uint64_t code = gPol.priv + kCodeOffset;
-    if (!load_kernel(&gPol.fill, kPolarisFillPaco, sizeof kPolarisFillPaco / 4, &code) ||
-        !load_kernel(&gPol.copy, kPolarisCopyPaco, sizeof kPolarisCopyPaco / 4, &code)) {
+    if (gPol.gfx10 ? !load_kernel(&gPol.fill, kNaviFillPaco, sizeof kNaviFillPaco / 4, &code) ||
+                         !load_kernel(&gPol.copy, kNaviCopyPaco, sizeof kNaviCopyPaco / 4, &code)
+                   : !load_kernel(&gPol.fill, kPolarisFillPaco, sizeof kPolarisFillPaco / 4, &code) ||
+                         !load_kernel(&gPol.copy, kPolarisCopyPaco, sizeof kPolarisCopyPaco / 4, &code)) {
         fprintf(stderr, "PectinPolaris: built-in kernels are damaged\n");
         return 0;
     }

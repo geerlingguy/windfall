@@ -25,5 +25,9 @@ int gfx10_firmware_check(const char *fwDir);
 // Loads the firmware through the PSP, starts the GFX ring in VRAM and runs the ring, fence and shader
 // tests. Needs a posted card whose PSP has not been started since its last reset. Returns 0 when all pass.
 int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios);
+// The same start and tests; then fills in what the kernel needs to take over the ring.
+int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, Handoff &out);
+// The same start and tests; then runs a kernel compiled by pectin-aco --gfx 10, as gfx_run_kernel does.
+int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 
 } // namespace pectin::amdgpu

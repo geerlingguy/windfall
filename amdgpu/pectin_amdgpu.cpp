@@ -439,9 +439,9 @@ bool gpu_running() {
 // Root: gives the GFX ring that gfx_init started to the kernel.
 void hand_off(const pectin::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
-    const uint64_t in[8] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
-                            h.clientBytes};
-    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, 8, nullptr, nullptr);
+    const uint64_t in[14] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
+                             h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB};
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.gfx == 10 ? 14 : 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
 }
@@ -469,6 +469,7 @@ int client_run_kernel(const char *path, const char *check) {
     bus.wait = accel_wait;
     bus.fbMc = info[3];
     bus.area = info[4];
+    bus.gfx10 = kernel_caps() & WF_CAP_GFX10;
     return pectin::amdgpu::gfx_client_run_kernel(bus, path, check);
 }
 
@@ -2550,7 +2551,8 @@ uint32_t vram_width(const Device &dev) {
 }
 
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
-int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir) {
+int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
+               const char *check) {
     const pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                                   dev.revision};
     const Rom rom{dev.rom};
@@ -2571,7 +2573,17 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
     if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios);
-    if (cmd != "post") die("'%s' does not support Navi 22 yet (only info, regs, post, gfx-status and gfx-test)", cmd.c_str());
+    if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
+    if (cmd == "gfx-init") {
+        pectin::amdgpu::Handoff h{};
+        if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, h)) return r;
+        hand_off(h);
+        printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
+               "  ./pectin-amdgpu client-run fill10.paco\n");
+        return 0;
+    }
+    if (cmd != "post")
+        die("'%s' does not support Navi 22 yet (only info, regs, post, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
     // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
     // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
     const uint32_t scratch7 = rom.u32(at + 24u) + 7, posted = dev.rd(scratch7);
@@ -2708,7 +2720,7 @@ int main(int argc, char **argv) {
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
     if (navi22) {
-        const int r = run_navi22(dev, ctx, cmd, fwDir);
+        const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check);
         atom::destroy(ctx);
         return r;
     }

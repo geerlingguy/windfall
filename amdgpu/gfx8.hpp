@@ -24,6 +24,7 @@ struct Bus {
     bool (*wait)(void *cookie, uint32_t fence) = nullptr;
     uint64_t fbMc = 0; // MC address of aperture offset 0
     uint64_t area = 0; // aperture offset of the 4 MiB client area
+    bool gfx10 = false; // a client on Navi 22: its packets differ, and kernels must be compiled for it
     // gfx_init: when set, power management (Linux SMU7 powerplay, pm/) is
     // enabled right after the SMU loads the microcode, as amdgpu orders it.
     const pectin_pm_host *pm = nullptr;
@@ -41,6 +42,8 @@ inline const char *firmware_chip(uint16_t deviceId, uint8_t rev) {
 // What gfx_init hands to PectinPolarisAccelerator (its HANDOFF selector).
 struct Handoff {
     uint64_t ringOffset, ringDwords, wptr, fenceOffset, fence, fbMc, clientOffset, clientBytes;
+    // Navi only (windfall_abi.h, HANDOFF): registers as dword offsets, and the memory size
+    uint64_t gfx = 8, rptrReg = 0, wptrReg = 0, hdpFlushReg = 0, hdpInvalidateReg = 0, vramMiB = 0;
 };
 
 // Prints the GRBM, CP, RLC and memory-controller state. Reads registers only.

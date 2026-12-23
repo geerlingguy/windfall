@@ -542,12 +542,21 @@ optimize(nir_shader *s)
    } while (progress);
 }
 
+static uint32_t g_gfx = PACO_GFX8;
+
+void
+paco_set_gfx(uint32_t gfx)
+{
+   g_gfx = gfx;
+}
+
 bool
 paco_gpu_info(struct radeon_info *info)
 {
+   const bool navi = g_gfx == PACO_GFX10;
    const struct amdgpu_device *dev = NULL;
    for (int i = 0; i < num_amdgpu_devices; i++)
-      if (!strcmp(amdgpu_devices[i].name, "polaris10"))
+      if (!strcmp(amdgpu_devices[i].name, navi ? "navi21" : "polaris10"))
          dev = &amdgpu_devices[i];
    if (!dev)
       return false;
@@ -555,7 +564,8 @@ paco_gpu_info(struct radeon_info *info)
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_GFX, &dev->hw_ip_gfx);
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_COMPUTE, &dev->hw_ip_compute);
    ac_identify_chip(info, &dev->dev);
-   info->family = CHIP_POLARIS11; /* same GFX8 ISA; the table only lists a Polaris 10 */
+   /* same ISAs; the table only lists a Polaris 10 and a Navi 21 */
+   info->family = navi ? CHIP_NAVI22 : CHIP_POLARIS11;
    ac_fill_hw_info(info, &dev->dev);
    ac_fill_feature_info(info, &dev->dev);
    ac_fill_bug_info(info);
@@ -586,10 +596,14 @@ aco_done(void **priv, const aco_callback_params *p)
    h->num_sgprs = cfg->num_sgprs;
    h->num_vgprs = cfg->num_vgprs;
    h->scratch_bytes_per_wave = cfg->scratch_bytes_per_wave;
-   /* COMPUTE_PGM_RSRC1/2 for GFX8 (radv_postprocess_binary_config) */
-   h->rsrc1 = ((cfg->num_vgprs - 1) / 4) | ((cfg->num_sgprs - 1) / 8) << 6 | (cfg->float_mode & 0xff) << 12 |
-              1u << 21; /* DX10_CLAMP */
-   const uint32_t lds_granules = (h->lds_bytes + 511) / 512;
+   /* COMPUTE_PGM_RSRC1/2 (radv_postprocess_binary_config) */
+   h->rsrc1 = ((cfg->num_vgprs - 1) / 4) | (cfg->float_mode & 0xff) << 12 | 1u << 21; /* DX10_CLAMP */
+   if (h->gfx == PACO_GFX10) /* fixed SGPR count; CU mode (WGP_MODE 0) */
+      h->rsrc1 |= (cfg->mem_ordered ? 1u : 0u) << 30;
+   else
+      h->rsrc1 |= ((cfg->num_sgprs - 1) / 8) << 6;
+   /* counted in 512 bytes, allocated in 1024 on GFX10.3 (ac_shader_encode_lds_size) */
+   const uint32_t lds_granules = h->gfx == PACO_GFX10 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
    h->rsrc2 = (h->scratch_bytes_per_wave ? 1u : 0u) | PACO_USER_SGPRS << 1 | 1u << 7 | 1u << 8 | 1u << 9 |
               2u << 11 /* TIDIG_COMP_CNT: x, y, z */ | lds_granules << 15;
    k->code = malloc(p->code_dw * 4u);
@@ -605,7 +619,7 @@ paco_init(char *err, size_t errlen)
       return true;
    glsl_type_singleton_init_or_ref();
    if (!paco_gpu_info(&g_info)) {
-      snprintf(err, errlen, "Mesa has no Polaris device description");
+      snprintf(err, errlen, "Mesa has no description of this GPU");
       return false;
    }
    ac_nir_set_options(&g_info.compiler_info, false, &g_nir_options);
@@ -855,6 +869,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    *hdr = (struct paco_header){
       .magic = PACO_MAGIC,
       .version = PACO_VERSION,
+      .gfx = g_gfx,
       .local = {local[0], local[1], local[2]},
       .user_sgprs = PACO_USER_SGPRS,
       .buffer_mask = air.buffer_mask,

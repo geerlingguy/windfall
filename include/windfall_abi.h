@@ -15,7 +15,10 @@
  *   2 WAIT      in[0] sequence, [1] timeout us -> out[0] last sequence
  *   3 HANDOFF   root: in[0] ring offset, [1] ring dwords, [2] wptr,
  *               [3] fence offset, [4] last sequence, [5] VRAM MC base,
- *               [6] client area offset, [7] its bytes
+ *               [6] client area offset, [7] its bytes. For a GFX10 card (Navi
+ *               22) also [8] 10, [9] CP_RB0_RPTR, [10] CP_RB0_WPTR (its _HI
+ *               follows), [11] the HDP flush and [12] the HDP invalidate
+ *               register, as dword offsets, [13] VRAM MiB
  *   4 ALLOC     in[0] bytes, [1] WF_ALLOC_* flags -> out[0] offset
  *   5 FREE      in[0] offset ALLOC returned
  *   6 IDS       (WF_CAP_IDS) out[0] PCI device, [1] revision, [2] subsystem
@@ -82,6 +85,7 @@ enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
 #define WF_CAP_SCANOUT (1u << 5)       /* SCANOUT */
 #define WF_CAP_CURSOR_FLIP (1u << 6)   /* the host display drives CRTC0's cursor and flips */
 #define WF_CAP_SCANOUT_FLIP (1u << 7)  /* SCANOUT's inputs */
+#define WF_CAP_GFX10 (1u << 8)         /* after HANDOFF: a GFX10.3 card (windfall_gfx10_pm4.h); IBs run in VMID 1 */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */

@@ -2993,6 +2993,11 @@ static BOOL ravyn_try_extract_quad_rect(const uint8_t *p, NSUInteger len, NSUInt
 }
 
 - (void)_ravynComposite2D:(BOOL)isIndexed count:(NSUInteger)cnt {
+#if TARGET_ALTRA
+    /* This guess at what a draw does left green and magenta noise on the desktop when the renderer was missing or gave up
+     * (m14-580-9, m14-580-25). The last frame, or black, stays instead. */
+    if (gRavynIsWS && !gGpuOff) return;
+#endif
     if (!_colorTex || !_colorTex->_contents || _colorTex->_ioLockOpts == 1u) return;
     RavynV3DMTLTexture *src = NULL;
     BOOL srcRetained = NO;
@@ -3398,6 +3403,13 @@ static uint8_t gSame[32][MG_SAME_MAX]; /* each draw slot's last bytes sent (MG_S
 static uint32_t gSameLen[32], gSameEpoch;
 #endif
 static uint64_t gGpuNextTry, gGpuHelloDeadline;
+#if TARGET_ALTRA
+/* A renderer that is alive may be compiling shaders, up to 6 s each on the CPU, and a frame given up stays wrong on screen.
+ * One that has gone closes its FIFO, which ends the wait at once. */
+#define MALUM_GPU_PATIENCE 120000000000ull
+#else
+#define MALUM_GPU_PATIENCE 20000000000ull
+#endif
 static const uint8_t *gGpuFb;
 #if TARGET_ALTRA
 static const struct mg_sizes_ent *gGpuSizes; /* MG_SIZES, mapped once: the sizes are the shaders', so they never go stale */
@@ -3474,7 +3486,7 @@ static void malum_gpu_ring_wake(uint32_t *wait, uint32_t *seq) {
 static int malum_gpu_ring_put(const uint8_t *q, size_t n) {
     struct mg_ring *r = gRing;
     uint8_t *data = (uint8_t *)r + MG_RING_HDR;
-    uint64_t deadline = malum_gpu_now() + 20000000000ull;
+    uint64_t deadline = malum_gpu_now() + MALUM_GPU_PATIENCE;
     while (n) {
         uint64_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
         size_t room = MG_RING_DATA - (size_t)(gRingHead - t);
@@ -3488,6 +3500,12 @@ static int malum_gpu_ring_put(const uint8_t *q, size_t n) {
                 return -1;
             }
             os_sync_wait_on_address_with_timeout(&r->wr_seq, seq, 4, 1 /* shared */, 32 /* mach absolute */, 100000000);
+            struct mg_pollfd gone = {gGpuFd, 0, 0};
+            if (poll(&gone, 1, 0) > 0 && gone.revents & MG_POLLHUP) {
+                *__error() = MG_EPIPE;
+                malum_gpu_drop();
+                return -1;
+            }
             continue;
         }
         size_t off = (size_t)(gRingHead % MG_RING_DATA), k = n < room ? n : room;
@@ -3508,7 +3526,7 @@ static int malum_gpu_wr(const void *p, size_t n) {
 #if TARGET_ALTRA
     if (gRing) return malum_gpu_ring_put(q, n);
 #endif
-    uint64_t deadline = gGpuHelloDeadline ? gGpuHelloDeadline : malum_gpu_now() + 20000000000ull;
+    uint64_t deadline = gGpuHelloDeadline ? gGpuHelloDeadline : malum_gpu_now() + MALUM_GPU_PATIENCE;
     while (n) {
         if (malum_gpu_wait(gGpuWr, MG_POLLOUT, deadline)) {
             malum_gpu_drop();
@@ -3528,7 +3546,7 @@ static int malum_gpu_wr(const void *p, size_t n) {
 
 static int malum_gpu_rd(void *p, size_t n) {
     uint8_t *q = p;
-    uint64_t deadline = gGpuHelloDeadline ? gGpuHelloDeadline : malum_gpu_now() + 20000000000ull;
+    uint64_t deadline = gGpuHelloDeadline ? gGpuHelloDeadline : malum_gpu_now() + MALUM_GPU_PATIENCE;
     while (n) {
         if (malum_gpu_wait(gGpuFd, MG_POLLIN, deadline)) {
             malum_gpu_drop();
@@ -3592,6 +3610,22 @@ static void malum_gpu_fail(const char *what, int err) {
 static int malum_gpu_ready(void) {
     if (gGpuFd >= 0) return 1;
     if (gGpuOff || !gRavynIsWS) return 0;
+#if TARGET_ALTRA && !defined(WINDFALL_ADDON)
+    /* At boot the renderer may start after WindowServer, whose first draws would be lost (addon_desktop_device() waits
+     * for the add-on) */
+    static int waited;
+    if (!waited) {
+        waited = 1;
+        const uint64_t from = malum_gpu_now();
+        int fd;
+        while ((fd = open(MG_READY, 0 /* O_RDONLY */, 0)) < 0 && malum_gpu_now() - from < 45000000000ull) poll(NULL, 0, 100);
+        if (fd >= 0) close(fd);
+        char w[96];
+        snprintf(w, sizeof w, "gpu daemon %s after %llu ms", fd >= 0 ? "ready" : "missing",
+                 (unsigned long long)((malum_gpu_now() - from) / 1000000u));
+        ravyn_public_log(w);
+    }
+#endif
     uint64_t now = malum_gpu_now();
     if (now < gGpuNextTry) return 0;
     gGpuNextTry = now + 500000000ull;

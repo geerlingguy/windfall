@@ -5,6 +5,7 @@
 // parts are behind WF_HOST_* (windfall_host.hpp).
 #include "windfall_accel.hpp"
 #include "windfall_abi.h"
+#include "windfall_gfx10_pm4.h"
 
 namespace windfall {
 namespace {
@@ -58,8 +59,10 @@ struct Accel {
     MmioRegion regs, ring, fence;
     uint64_t vramCpu, vramBytes, fbMc, clientOffset, clientBytes;
     uint64_t ringOffset, fenceOffset;
-    uint32_t vramMiB, ringMask, wptr, seq;
-    bool ready;
+    uint64_t wptr; // dwords written; GFX10's register counts on past the ring's end, GFX8's wraps
+    uint32_t vramMiB, ringMask, seq;
+    bool ready, gfx10;
+    uint32_t rptrReg, wptrReg, hdpFlushReg, hdpInvalidateReg; // GFX8's until HANDOFF brings others
     uint32_t blockCount, caps;
     const void *hostCtx;
     Block *blocks; // kMaxBlocks
@@ -92,8 +95,8 @@ uint8_t &is_root(void *self) { return static_cast<uint8_t *>(self)[kClientRoot];
 uint32_t rd(Accel *a, uint32_t reg) { return a->regs.rd32(reg * 4); }
 void wr(Accel *a, uint32_t reg, uint32_t v) { a->regs.wr32(reg * 4, v); }
 uint32_t fence_value(Accel *a) {
-    wr(a, kHdpDebug0, 1);
-    (void)rd(a, kHdpDebug0);
+    wr(a, a->hdpInvalidateReg, 1);
+    (void)rd(a, a->hdpInvalidateReg);
     return a->fence.rd32(0);
 }
 
@@ -250,19 +253,48 @@ bool map(Accel *a, MmioRegion &r, uint64_t &mapped, uint64_t offset, uint32_t by
     return true;
 }
 
-IOReturn handoff(Accel *a, const uint64_t *in) {
+// What System Information and clients read as the card's memory.
+void set_vram_size(Accel *a, uint32_t mib) {
+    if (mib == a->vramMiB) return;
+    a->vramMiB = mib;
+#if WF_HOST_LATE_POST
+    kpi_IORegistryEntry_setPropU64(a->nub, "VRAM,totalMB", mib, 32);
+    kpi_IORegistryEntry_setPropU64(a->service, "VRAM,totalMB", mib, 32);
+#endif
+}
+
+IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     const uint64_t dwords = in[1];
+    const bool gfx10 = inputs >= 14 && in[8] == 10;
+    if (gfx10) {
+        for (unsigned i = 9; i <= 12; ++i)
+            if (in[i] >= 0xffff) return kIOReturnBadArgument; // 256 KiB: the smallest register BAR of these cards
+        if (!in[13] || in[13] > (1u << 20)) return kIOReturnBadArgument;
+    }
     if (!dwords || dwords > (1u << 16) || (dwords & (dwords - 1)) || in[2] >= dwords) return kIOReturnBadArgument;
     a->ready = false;
     if (!map(a, a->ring, a->ringOffset, in[0], uint32_t(dwords * 4)) || !map(a, a->fence, a->fenceOffset, in[3], 4))
         return kIOReturnBadArgument;
     a->ringMask = uint32_t(dwords - 1);
-    a->wptr = uint32_t(in[2]);
+    a->wptr = in[2];
     a->seq = uint32_t(in[4]);
     a->fbMc = in[5];
     a->clientOffset = in[6];
     a->clientBytes = in[7];
     a->blockCount = 0; // a new GPU start: earlier allocations are gone
+    a->gfx10 = gfx10;
+    a->caps = gfx10 ? a->caps | WF_CAP_GFX10 : a->caps & ~WF_CAP_GFX10;
+    a->rptrReg = gfx10 ? uint32_t(in[9]) : kRb0Rptr;
+    a->wptrReg = gfx10 ? uint32_t(in[10]) : kRb0Wptr;
+    a->hdpFlushReg = gfx10 ? uint32_t(in[11]) : kHdpFlush;
+    a->hdpInvalidateReg = gfx10 ? uint32_t(in[12]) : kHdpDebug0;
+    if (gfx10) { // pectin-amdgpu built its page table; none of the registers below exist there
+        const uint64_t bytes = in[13] << 20;
+        if (a->vramBytes > bytes) a->vramBytes = bytes; // the BAR is the next power of two
+        set_vram_size(a, uint32_t(in[13]));
+        a->ready = true;
+        return kIOReturnSuccess;
+    }
 #if WF_HOST_PROGRAM_AGP
     if (a->hostBytes) {
         // GPU address = host physical address in the window (address - BOT + BASE, 4 MiB units). The system
@@ -280,11 +312,7 @@ IOReturn handoff(Accel *a, const uint64_t *in) {
 #if WF_HOST_LATE_POST
     // The card may have been posted after publish(): CONFIG_MEMSIZE is valid now.
     const uint32_t mib = rd(a, kConfigMemsize);
-    if (mib && mib != 0xffffffffu && mib != a->vramMiB) {
-        a->vramMiB = mib;
-        kpi_IORegistryEntry_setPropU64(a->nub, "VRAM,totalMB", mib, 32);
-        kpi_IORegistryEntry_setPropU64(a->service, "VRAM,totalMB", mib, 32);
-    }
+    if (mib && mib != 0xffffffffu) set_vram_size(a, mib);
 #endif
     a->ready = true;
     return kIOReturnSuccess;
@@ -293,25 +321,37 @@ IOReturn handoff(Accel *a, const uint64_t *in) {
 // One INDIRECT_BUFFER and an end-of-pipe fence, padded to 8 dwords as amdgpu does.
 IOReturn submit(Accel *a, uint64_t ib, uint64_t dwords, uint64_t *seq) {
     if (!dwords || dwords > 0xfffff || (ib & 3)) return kIOReturnBadArgument;
-    const uint32_t used = (a->wptr - rd(a, kRb0Rptr)) & a->ringMask;
-    if (a->ringMask - used < 16) return kIOReturnBusy;
-    auto emit = [a](uint32_t v) { a->ring.wr32((a->wptr++ & a->ringMask) * 4, v); };
+    const uint32_t used = uint32_t(a->wptr - rd(a, a->rptrReg)) & a->ringMask;
+    if (a->ringMask - used < 32) return kIOReturnBusy;
+    auto emit = [a](uint32_t v) { a->ring.wr32(uint32_t(a->wptr++ & a->ringMask) * 4, v); };
     emit(packet3(kIndirectBuffer, 2));
     emit(uint32_t(ib));
     emit(uint32_t(ib >> 32) & 0xffff);
-    emit(uint32_t(dwords)); // VMID 0
+    emit(uint32_t(dwords) | (a->gfx10 ? uint32_t(WF10_VMID) << 24 : 0u)); // GFX8: VMID 0
     const uint64_t fence = a->fbMc + a->fenceOffset;
-    emit(packet3(kEventWriteEop, 4));
-    emit(kEopFlush);
-    emit(uint32_t(fence));
-    emit((uint32_t(fence >> 32) & 0xffff) | 1u << 29); // DATA_SEL 1: 32-bit value
-    emit(*seq = ++a->seq);
-    emit(0);
+    *seq = ++a->seq;
+    if (a->gfx10) {
+        uint32_t release[WF10_PACKET_DWORDS];
+        const unsigned n = wf10_release(release, WF10_CACHE_FLUSH_AND_INV_TS, 1, fence, a->seq);
+        for (unsigned i = 0; i < n; ++i) emit(release[i]);
+    } else {
+        emit(packet3(kEventWriteEop, 4));
+        emit(kEopFlush);
+        emit(uint32_t(fence));
+        emit((uint32_t(fence >> 32) & 0xffff) | 1u << 29); // DATA_SEL 1: 32-bit value
+        emit(a->seq);
+        emit(0);
+    }
     while (a->wptr & 7) emit(packet3(kNop, 0x3fff));
     // The client wrote the IB through the BAR: drain the HDP before the CP reads it.
-    wr(a, kHdpFlush, 1);
-    (void)rd(a, kHdpFlush);
-    wr(a, kRb0Wptr, a->wptr & a->ringMask);
+    wr(a, a->hdpFlushReg, 1);
+    (void)rd(a, a->hdpFlushReg);
+    if (a->gfx10) {
+        wr(a, a->wptrReg, uint32_t(a->wptr));
+        wr(a, a->wptrReg + 1, uint32_t(a->wptr >> 32));
+    } else {
+        wr(a, a->wptrReg, uint32_t(a->wptr & a->ringMask));
+    }
     return kIOReturnSuccess;
 }
 
@@ -332,8 +372,8 @@ IOReturn wait(Accel *a, uint32_t seq, uint64_t timeoutUs, uint64_t *last) {
 // Writes through the BAR wait in the HDP until this; the display engine reads VRAM behind it.
 void flush_hdp(void *ctx) {
     auto *a = static_cast<Accel *>(ctx);
-    wr(a, kHdpFlush, 1);
-    (void)rd(a, kHdpFlush);
+    wr(a, a->hdpFlushReg, 1);
+    (void)rd(a, a->hdpFlushReg);
 }
 // The renderer's three scanout buffers (MALUM_GPU_SCANOUT=16), 8 MiB apart: below the cursor at 60 MiB.
 constexpr uint64_t kScanoutOffset = 16u << 20, kScanoutSlotBytes = 8u << 20;
@@ -359,6 +399,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     uint64_t *out = args->scalarOutput;
     if ((selector == WF_SEL_HANDOFF || selector == WF_SEL_MIRROR || selector == WF_SEL_SCANOUT) && !is_root(self))
         return kIOReturnNotPrivileged;
+    if (selector == WF_SEL_MIRROR && !(a->caps & WF_CAP_MIRROR)) return kIOReturnBadArgument;
 #if WF_HOST_CAPS & WF_CAP_SCANOUT
     if (selector == WF_SEL_SCANOUT) { // the host's scanout, for a mirror that reads it over PCIe
         host::ScanoutView v{};
@@ -456,7 +497,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
         if (in[0] < kMaxHosts && a->hosts && a->hosts[in[0]].owner == self) host_free(a->hosts[in[0]]);
 #endif
     } else {
-        r = handoff(a, in);
+        r = handoff(a, in, args->scalarInputCount);
     }
     kpi_IOLockUnlock(a->lock);
     return r;
@@ -501,7 +542,7 @@ constexpr uint8_t kName[][2] = { // revision, device index << 5 | suffix index
     {0xc7, 77}, {0xcf, 78}, {0xd7, 78}, {0xe0, 79}, {0xe1, 80}, {0xe3, 67}, {0xe7, 75}, {0xeb, 74}, {0xef, 76},
     {0xf7, 81}, {0xff, 79}, {0xe7, 114}, {0xef, 115}};
 void model_name(char *out, uint16_t device, uint8_t revision) {
-    const char *suffix = kSuffix[9];
+    const char *suffix = device == 0x73df && revision == 0xc1 ? "RX 6700 XT" : kSuffix[9];
     for (const auto &n : kName)
         if (n[0] == revision && device == kDevice[n[1] >> 5]) suffix = kSuffix[n[1] & 0x1f];
     const char *prefix = "AMD Radeon ";
@@ -563,7 +604,7 @@ constexpr uint32_t kGrphPrimarySurfaceAddress = 0x1a04, kGrphPrimarySurfaceAddre
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
 void flip(void *ctx, uint32_t slot) noexcept {
     auto *a = static_cast<Accel *>(ctx);
-    if (!a || !a->ready || slot > 2u || !(rd(a, kGrphEnable) & 1u)) return;
+    if (!a || !a->ready || a->gfx10 || slot > 2u || !(rd(a, kGrphEnable) & 1u)) return;
     const uint64_t mc = a->fbMc + kScanoutOffset + slot * kScanoutSlotBytes;
     if (rd(a, kGrphPrimarySurfaceAddress) == uint32_t(mc)) return;
     wr(a, kGrphPrimarySurfaceAddressHigh, uint32_t(mc >> 32));
@@ -572,7 +613,7 @@ void flip(void *ctx, uint32_t slot) noexcept {
 
 void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32_t h, int32_t x, int32_t y) noexcept {
     auto *a = static_cast<Accel *>(ctx);
-    if (!a || !a->ready || !(rd(a, kGrphEnable) & 1u)) return; // nothing scanned out on CRTC0
+    if (!a || !a->ready || a->gfx10 || !(rd(a, kGrphEnable) & 1u)) return; // nothing scanned out on CRTC0
     wr(a, kCurUpdate, kCursorUpdateLock);                    // all of it takes effect at once
     if (!px || !w || !h) {
         wr(a, kCurControl, 0);
@@ -646,6 +687,8 @@ void publish(const Card &card) noexcept {
 #if WF_HOST_LATE_POST
     a->nub = card.nub;
 #endif
+    a->hdpFlushReg = kHdpFlush;
+    a->hdpInvalidateReg = kHdpDebug0;
     a->hostCtx = card.hostCtx;
     a->caps = WF_HOST_CAPS & ~card.capsOff;
     a->vramCpu = card.vramCpu;

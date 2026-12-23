@@ -33,6 +33,7 @@
 #include "gfx8.hpp"
 #include "pm/pectin_pm.h"
 #include "paco.h"
+#include "windfall_gfx10_pm4.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -1370,7 +1371,8 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
         ring.emit(groups);
         ring.emit(1);
         ring.emit(1);
-        ring.emit(1u << 0 | 1u << 2); // COMPUTE_SHADER_EN, FORCE_START_AT_000
+        // COMPUTE_SHADER_EN, FORCE_START_AT_000
+        ring.emit(1u << 0 | 1u << 2 | (g.bus.gfx10 ? uint32_t(WF10_ORDER_MODE) : 0u));
         emit_fence(ring, fence, ++seq);
         ring.commit();
     };
@@ -1483,7 +1485,7 @@ struct Kernel {
     std::vector<uint32_t> code;
 };
 
-bool load_paco(const char *path, Kernel &k) {
+bool load_paco(const char *path, Kernel &k, bool gfx10) {
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
@@ -1501,6 +1503,9 @@ bool load_paco(const char *path, Kernel &k) {
         ok = false;
     } else if (!ok) {
         fprintf(stderr, "%s: not a pectin-aco kernel (version %u)\n", path, PACO_VERSION);
+    } else if (k.h.gfx != (gfx10 ? PACO_GFX10 : PACO_GFX8)) {
+        fprintf(stderr, "%s: compiled for GFX%u; use pectin-aco --gfx %u\n", path, k.h.gfx, gfx10 ? 10u : 8u);
+        ok = false;
     } else if (k.h.user_sgprs != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
         fprintf(stderr, "%s: needs scratch, more threadgroup memory or another ABI than run-kernel provides\n", path);
         ok = false;
@@ -1540,7 +1545,13 @@ struct Runner {
                       std::initializer_list<uint32_t> userData) {
         g.publish();
         const uint64_t pgm = g.mc(pgmOffset);
-        emit_mem_sync(ring);
+        if (g.bus.gfx10) {
+            uint32_t sync[WF10_PACKET_DWORDS];
+            for (unsigned i = 0, n = wf10_acquire(sync, 1); i < n; ++i) ring.emit(sync[i]);
+            set_sh_regs(ring, WF10_COMPUTE_PGM_RSRC3, {0});
+        } else {
+            emit_mem_sync(ring);
+        }
         set_sh_regs(ring, mmCOMPUTE_START_X, {0, 0, 0, local[0], local[1], local[2]});
         set_sh_regs(ring, mmCOMPUTE_PGM_LO, {uint32_t(pgm >> 8), uint32_t(pgm >> 40) & 0xff});
         set_sh_regs(ring, mmCOMPUTE_PGM_RSRC1, {rsrc1, rsrc2});
@@ -1550,7 +1561,8 @@ struct Runner {
         ring.emit(groups);
         ring.emit(1);
         ring.emit(1);
-        ring.emit(1u << 0 | 1u << 2); // COMPUTE_SHADER_EN, FORCE_START_AT_000
+        // COMPUTE_SHADER_EN, FORCE_START_AT_000
+        ring.emit(1u << 0 | 1u << 2 | (g.bus.gfx10 ? uint32_t(WF10_ORDER_MODE) : 0u));
         if (ring.ib) {
             while (ring.wptr & 7) ring.emit(packet3(PACKET3_NOP, 0x3fff));
             g.publish();
@@ -1654,7 +1666,7 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
         return 2;
     }
     Kernel k;
-    if (!load_paco(path, k)) return 1;
+    if (!load_paco(path, k, bus.gfx10)) return 1;
     static_assert(kBufferOffset + (128u << 10) <= kTocOffset, "buffers overlap the SMU table");
     static_assert(kBufferSpace >= (128u << 10));
     printf("%s: %u dwords, threadgroup %ux%ux%u, buffers 0x%x, RSRC1 0x%08x RSRC2 0x%08x\n", path, k.h.code_dw,
@@ -1671,7 +1683,7 @@ int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check) {
         return 2;
     }
     Kernel k;
-    if (!load_paco(path, k)) return 1;
+    if (!load_paco(path, k, bus.gfx10)) return 1;
     Gpu g{bus};
     g.fbStart = bus.fbMc;
     g.area = bus.area;
@@ -1791,7 +1803,7 @@ int run_checks(Gpu &g, Ring &ring, const Kernel &k) {
     // Pass 1 reuses one binding table and parameter block, so it fails if a
     // GPU cache keeps an earlier case's values; pass 2 gives every case its own.
     printf("\n===== Results =====\n");
-    int failures = atomic_probe(r);
+    int failures = g.bus.gfx10 ? 0 : atomic_probe(r); // the probes are GFX8 code
     printf("Fill buffer, pass 1 (one binding table, rewritten for every case):\n");
     failures += check_fill_buffer(r, false);
     // Clear the per-case slots first, so values left by an earlier run cannot
@@ -1800,8 +1812,10 @@ int run_checks(Gpu &g, Ring &ring, const Kernel &k) {
     g.publish();
     printf("Fill buffer, pass 2 (a fresh binding table and parameters for every case):\n");
     failures += check_fill_buffer(r, true);
-    printf("Atomic with a return value (last, since a lost return hangs the GPU):\n");
-    failures += !atomic_probe_once(r, "add with GLC", true);
+    if (!g.bus.gfx10) {
+        printf("Atomic with a return value (last, since a lost return hangs the GPU):\n");
+        failures += !atomic_probe_once(r, "add with GLC", true);
+    }
     printf(failures ? "\nRESULT: %d check(s) failed\n" : "\nRESULT: all checks passed, the Metal kernel ran on the GPU.\n", failures);
     return failures ? 1 : 0;
 }
