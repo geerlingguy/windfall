@@ -1,0 +1,47 @@
+# Checking Metal results with metal2vulkan's cases
+
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan) has small Metal shaders with fixed inputs, and the output of
+each on an M3 Max. Run them on a Windfall Metal device to find wrong results. It isn't an official conformance test.
+For the reasons and the risks, see [issue 114](https://github.com/geerlingguy/windfall/issues/114).
+
+`corpus-metal.patch` lets its `corpus-metal` tool run without an Apple GPU, and pick a device by part of its name or
+class with `M2V_METAL_DEVICE`. `cases.py` picks the cases whose shaders are public, and compares a run with the M3 Max.
+
+## Run
+
+The Mac under test needs Rust (rustup), Xcode and Apple's Metal toolchain.
+
+```sh
+git clone https://github.com/steelbrain/metal2vulkan
+cd metal2vulkan
+git checkout b9a53082df8e6e95a979919c80d7e5118435c8ef
+git apply ../windfall/metal/metal2vulkan/corpus-metal.patch
+cargo build --release -p metal2vulkan-validation --bin corpus-metal
+
+export M2V_METAL_DEVICE=MalumAppDevice # or PectinPolarisDevice
+target/release/corpus-metal --identity # prints the device it found, and runs nothing on it
+
+cases=../windfall/metal/metal2vulkan/cases.py
+target/release/corpus-metal --batch --device-type gpu --environment-id windfall-app --out ../m2v-app \
+  $(python3 $cases list . simple 20)
+python3 $cases report . ../m2v-app
+```
+
+Use another `--out` folder for each device and build. The same command again runs only the cases that haven't finished.
+
+| Group | Cases | What they are |
+|---|---:|---|
+| `simple` | 289 | Compute with buffers only, no loops |
+| `compute` | 640 | The other compute cases |
+| `graphics` | 233 | Vertex and fragment. The compute device refuses them |
+| `mesh` | 15 | Mesh and object shaders |
+| `out-of-bounds` | 62 | Reads or writes outside a resource on purpose. Leave them for last |
+
+## Results
+
+- **match**: the same bytes as the M3 Max, three times.
+- **different result**: the shader ran and gave other bytes, none, or not the same each time. Some float math may differ
+  between AMD and Apple GPUs without being a bug.
+- **refused**: an error. Often a feature that Windfall leaves out.
+- **crash or hang**: the batch stops after a hang and leaves a file that blocks further runs. Its message names the
+  file; delete it once the card works again. A hung shader can stop the whole desktop.
