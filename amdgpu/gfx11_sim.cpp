@@ -485,6 +485,7 @@ struct Card {
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
         reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12, reg[REG(DMU, DC_I2C_ARBITRATION)] = 1;
         reg[REG(DMU, DMCUB_CNTL2)] = 1, reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
+        reg[REG(DMU, DCN_VM_FB_LOCATION_BASE)] = uint32_t(kFbMc >> 24); // as UEFI leaves it
         reg[REG(DMU, DC_GPIO_DDC4_MASK)] = 0xcf410101, reg[REG(DMU, DC_GPIO_DDC4_Y)] = 0x101; // the adapter's pull-ups
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
@@ -639,6 +640,17 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
     if (!check_screen(c, bus, dir, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
+    // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
+    c.display.clear();
+    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCN_VM_FB_LOCATION_BASE)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0;
+    std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
+    for (uint32_t i = 0; i < 4; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
+    first.insert(first.end(), want.begin(), want.end());
+    if (pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) || c.display != first ||
+        !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
+             {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL), 0x1002},
+             {REG(DMU, HUBPREQ0_DST_DIMENSIONS), 0x2e4bd}}))
+        return printf("SIM: the first mode without UEFI is wrong\n"), false;
     // The adapter carries no more than 165 MHz, so 1440p isn't offered
     if (!pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {2560, 1440, 0})) return false;
     unsigned offered = 0, held = 0, asked = 0;

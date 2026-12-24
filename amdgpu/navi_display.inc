@@ -589,8 +589,7 @@ bool reset_pipe0(const Gpu &g) {
     return ok;
 }
 
-#if !DCN32
-// What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw,
+// What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw, dcn32_init_hw,
 // hubbub3_init_dchub_sys_ctx): the firmware's own first setup, where VRAM is, and the hub's timer.
 bool init_display(const Gpu &g) {
     const uint32_t base = REG(DMU, DCN_VM_FB_LOCATION_BASE), top = REG(DMU, DCN_VM_FB_LOCATION_TOP);
@@ -600,7 +599,7 @@ bool init_display(const Gpu &g) {
     printf("The display engine was never set up: VRAM 0x%x to 0x%x + 0x%x, timer 0x%x\n", g.rd(base), g.rd(top),
            g.rd(offset), g.rd(timer));
     // enable_disp_power_gating_v2_1: ATOM_INIT for all, then ATOM_DISABLE for each pipe
-    for (int pipe = -1; pipe < 5; ++pipe) {
+    for (int pipe = -1; pipe < (DCN32 ? 4 : 5); ++pipe) {
         const uint8_t p[20] = {uint8_t(std::max(pipe, 0)), uint8_t(pipe < 0 ? 7 : 0)};
         if (!dmub_command(g, pipe < 0 ? "display engine" : "pipe", kDmubVbios, 3, p, sizeof p)) return false;
     }
@@ -614,7 +613,6 @@ bool init_display(const Gpu &g) {
     g.wr(REG(DMU, DIO_MEM_PWR_CTRL), 0);
     return true;
 }
-#endif
 
 // The display and pixel pipe clocks are one PLL's, divided (dcn20_update_clocks_update_dentist). Navi 22's
 // firmware leaves 166 MHz; on Navi 32 Linux goes no lower than 150. DIDs count from 8 in steps of 1/4 from 2, and from 64 in steps of 1/2 from 16.
@@ -885,9 +883,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
         g.wr(otg, g.rd(otg) & ~1u);
         sleep_us(40000);
     }
-#if !DCN32
     if (!init_display(g)) return false;
-#endif
     if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
     const bool fast = !port.dp && m.clock > kUnscrambledMax;
     if (!port.dp && monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
