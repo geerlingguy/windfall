@@ -42,14 +42,14 @@ Tested cards:
 | Raspberry Pi 5 | ✅ | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ |
-| Desktop on a DisplayPort monitor | Untested | Untested | Untested | ✅ |
+| Desktop on a DisplayPort monitor | Untested | Untested | ✅ | ✅ |
 | Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ |
 | Metal compute | ✅ | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ | ✅ |
 | Metal graphics in apps | Untested | Untested | ✅ | ✅ |
 | Power management | ✅ | ✅ | ✅ | ✅ |
 
-The PRO W7700 has only DisplayPort connectors. A DisplayPort monitor (an LG Ultra HD) works at 3840x2160 and 60 Hz, and an HDMI monitor works on a passive adapter. DisplayPort on the other cards and active adapters are untested.
+The PRO W7700 has only DisplayPort connectors. An HDMI monitor works on a passive adapter. On it and on the RX 6700 XT, a DisplayPort monitor (an LG Ultra HD) works at 3840x2160 and 60 Hz. The Pi picks 2560x1440 for that monitor by itself. DisplayPort on the Polaris cards and active adapters are untested.
 
 Other cards may work but are not yet verified.
 

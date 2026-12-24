@@ -43,11 +43,12 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB.
 
 ### DisplayPort
 
-The PRO W7700 drives a real monitor at 3840x2160 and 60 Hz. The RX 6700 XT's code and active adapters have run only against a simulated monitor (`ci/gfx10_sim.sh`, `ci/gfx11_sim.sh`). On Polaris the code has not run at all.
+The PRO W7700 (on the Altra) and the RX 6700 XT (on the Pi) drive a real monitor at 3840x2160 and 60 Hz. Active adapters have run only against a simulated monitor (`ci/gfx10_sim.sh`, `ci/gfx11_sim.sh`). On Polaris the code has not run at all.
 
 - `modeset` reads what the monitor can do and its EDID over the AUX channel, then trains the slowest link that carries the mode, on all lanes. If that fails it tries faster and narrower ones ([dp_link.hpp](dp_link.hpp)).
 - A passive DisplayPort to HDMI adapter gets HDMI, up to 165 MHz unless it says more. An active one is a DisplayPort monitor to the card, and limits the modes to what it carries.
 - The fastest rate used is 5.4 Gbit/s a lane: 715 MHz with four lanes, enough for 3840x2160 at 60 Hz. On Polaris modes stop at 340 MHz.
+- On the Pi, `modeset --mode edid` picks the largest size up to 340 MHz, because the Pi's own display gets the same mode: 2560x1440 on a 4K monitor. `modeset --mode 3840x2160@60` sets 4K by hand.
 - `info` (Polaris) and `display-edid` (Navi) tell what is connected and whether the link is trained.
 - On Navi `display-watch` looks at the link once a second and trains it again when the monitor lost it, or came back on another connector. On Polaris `desk-auto.sh` does that when a cable is plugged in.
 - Missing: 8.1 Gbit/s, compression (DSC), several monitors on one connector (MST), and audio.
