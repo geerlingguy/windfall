@@ -10,12 +10,12 @@ and the Ampere Altra (Malum).
 
 ## Benchmark results
 
-| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB | Ampere Altra, RX 9070 XT 16 GB |
-|---|---:|---:|---:|---:|---:|---:|
-| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) | [158304](https://browser.geekbench.com/v7/gpu/540763) |
-| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 423.9 | 1179.5 | 1382.9 | 2534.2 |
-| Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 62.7 | 123.8 | 128.9 | 182.8 |
-| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 | 57-59 | 56-59 | 57-58 |
+| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Pi 5, PRO W7700 16 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB | Ampere Altra, RX 9070 XT 16 GB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [93373](https://browser.geekbench.com/v7/gpu/540574) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) | [158304](https://browser.geekbench.com/v7/gpu/540763) |
+| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 1360.6 | 423.9 | 1179.5 | 1382.9 | 2534.2 |
+| Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 109.8 | 62.7 | 123.8 | 128.9 | 182.8 |
+| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | About 60 | 57-58 | 57-59 | 56-59 | 57-58 |
 
 <sup>1</sup> Probably far too low: this run is from before Windfall stopped copying buffers needlessly
 ([#48](https://github.com/geerlingguy/windfall/pull/48), [#56](https://github.com/geerlingguy/windfall/pull/56)), and the
@@ -35,7 +35,7 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 
 | | RX 460 | RX 580 | RX 6700 XT | PRO W7700 | RX 9070 XT |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Raspberry Pi 5 | ✅ | ✅ | ✅ | Untested | Untested |
+| Raspberry Pi 5 | ✅ | ✅ | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Desktop on a DisplayPort monitor | Untested | Untested | ✅ | ✅ | Untested |
@@ -67,7 +67,7 @@ Other cards may work but are not yet verified.
 
 You need:
 
-- A Polaris card or an RX 6700 XT
+- A Polaris card, an RX 6700 XT or a PRO W7700
 - macOS 27.2.1 (26B131) on a Pectin or Malum main branch from Dec 22, 2026 or later
 - For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port. With Pectin's main branch from Dec 24, 2026
   or later the port can stay empty, and the desktop takes the resolution of the monitor on the card
@@ -97,7 +97,7 @@ Metal compute apps can now use the card. Check it with `/usr/local/windfall/pola
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
 | Show the desktop on the card's HDMI port | `sudo windfall mirror on` |
 | Let the card draw the desktop (needs a [recording](#card-recording); keep the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
-| The same on an RX 6700 XT, which needs no recording | `sudo windfall desktop on`, then restart |
+| The same on an RX 6700 XT or PRO W7700, which need no recording | `sudo windfall desktop on`, then restart |
 | Go back to the Pi's GPU for the desktop | `sudo windfall desktop off`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
 

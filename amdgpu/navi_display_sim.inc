@@ -38,6 +38,7 @@
         e[127] = uint8_t(-sum);
         return e;
     }
+    bool i2cStuck = false; // until a SOFT_RESET
     void i2c_transfer(uint32_t control) {
         const uint32_t first = reg[REG(DMU, DC_I2C_TRANSACTION0)], second = reg[REG(DMU, DC_I2C_TRANSACTION1)];
         if ((control >> 8 & 7) != 3 || !(reg[REG(DMU, DC_I2C_DDC4_SETUP)] >> 6 & 1)) bad("I2C on a line without a monitor", control);
@@ -103,7 +104,11 @@
             if (v & 1) return;
             i2c.resize(300), i2c[i2cAt++] = uint8_t(v >> 8);
         }
-        if (r == REG(DMU, DC_I2C_CONTROL) && v & 1) i2c_transfer(v);
+        if (r == REG(DMU, DC_I2C_CONTROL)) {
+            if (v & 2) i2cStuck = false;
+            if (v & 1 && i2cStuck) reg[REG(DMU, DC_I2C_SW_STATUS)] = 1;
+            else if (v & 1) i2c_transfer(v);
+        }
         if (r == REG(DMU, DOMAIN0_PG_CONFIG)) {
             if (!(reg[REG(DMU, DC_IP_REQUEST_CNTL)] & 1)) bad("a pipe's power switched without asking", v);
             reg[REG(DMU, DOMAIN0_PG_STATUS)] = v >> 8 & 1 ? 2u << 30 : 0;
@@ -117,6 +122,7 @@
             if (std::find(loaded.begin(), loaded.end(), GFX_FW_TYPE_DMUB) == loaded.end()) bad("the display controller starts without its firmware", v);
             if (reg[REG(DMU, MMHUBBUB_SOFT_RESET)] & 1u << 8) bad("the display controller's memory is in reset", v);
             reg[REG(DMU, DMCUB_SCRATCH0)] = 3;
+            reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002; // the firmware does that
         }
         if (r == REG(DMU, DMCUB_INBOX1_WPTR) && v) {
             const uint64_t box = uint64_t(reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET_HIGH)]) << 32 | reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET)];
@@ -158,6 +164,41 @@ void put_connectors(pectin::amdgpu::Gfx10Vbios &vbios) {
 constexpr uint32_t kHdmiMode = DCN41 ? 0 : 3u << 16; // elsewhere on DCN 4.0.1
 constexpr uint32_t kHdmiBack = 0x100u << Card::kHdmiLink | kHdmiMode; // the front end with the link's number, or the first
 
+#if !DCN41
+// The picture for a mirror outside the kernel, on the 1080p mode of check_display, and what a host that follows it hears.
+bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
+    using namespace pectin::amdgpu;
+    const ScreenCalls &calls = kGfx11ScreenCalls;
+    const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
+    Gfx10Screen s;
+    if (gfx11_display_port(bus, vbios) || !gfx11_screen(bus, vbios, s) || s.pipe || s.hpd != 3 || s.width != 1920 ||
+        s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home || s.modeWidth != 1920 || s.modeHeight != 1080 ||
+        s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536))
+        return printf("SIM: %ux%u, pitch %u, mode %ux%u, 0x%x\n", s.width, s.height, s.pitch, s.modeWidth, s.modeHeight, s.hubPerPixel), false;
+    uint32_t &inUse = c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE)];
+    calls.flip(bus, s, other);
+    if (!calls.flip_pending(bus, s) || !gfx11_screen(bus, vbios, s) || s.shown != other) return false;
+    inUse = uint32_t(other);
+    if (calls.flip_pending(bus, s)) return false;
+    calls.flip(bus, s, home), inUse = uint32_t(home);
+    // The same registers and values as the kernel's cursor, which has run on a W7700
+    calls.cursor(bus, s, other, -5, 600);
+    if (c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] != 0x3010205 || c.reg[REG(DMU, HUBPREQ0_CURSOR_SETTINGS)] != 0x300 ||
+        c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] != 0x21 || c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] != 600 ||
+        c.reg[REG(DMU, CURSOR0_0_CURSOR_HOT_SPOT)] != 5u << 16)
+        return printf("SIM: the cursor is wrong\n"), false;
+    calls.cursor(bus, s, 0, 0, 0);
+    if (c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1) return false;
+    if (!calls.frame(bus, s, 1024, 768) || c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH)] != 1023 || !gfx11_screen(bus, vbios, s) ||
+        s.width != 1024 || s.pitch != 1024 || s.modeWidth != 1920 || !calls.frame(bus, s, 1920, 1080))
+        return printf("SIM: a smaller desktop is wrong\n"), false;
+    wf_display d{};
+    windfall::Mode m{};
+    return calls.plugged(bus, s) && !gfx11_modeset(bus, dir, vbios, {}, &d) && d.count == 1 && d.modes[0].hdisplay == 1920 &&
+           d.modes[0].clock == 148500 && windfall::detailed_timing(d.edid + 54, m) && m.hdisplay == 1920;
+}
+#endif
+
 // A mode as Linux sets it for that adapter.
 bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
     if (pectin::amdgpu::NAVI(display_edid)(bus, vbios)) return false;
@@ -190,6 +231,33 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
         return false;
 #if DCN41
     if (c.packet.size() != 9 || c.packet[0] != 0x000d0282) return printf("  the info frame has %zu words\n", c.packet.size()), false;
+    c.i2cStuck = true; // the I2C block hangs once
+    if (pectin::amdgpu::gfx12_display_edid(bus, vbios)) return false;
+#else
+    if (!is({{REG(DMU, DIG0_DIG_CLOCK_PATTERN), 0x1f}})) return false;
+    // The same adapter on the second link, in front of an I2C block that hangs once
+    std::vector<uint8_t> second(vbios.connectors, vbios.connectors + 58);
+    pectin::amdgpu::Gfx10Vbios moved = vbios;
+    second[29] = 0x22, moved.connectors = second.data();
+    c.reg[REG(DMU, DIG1_DIG_CLOCK_PATTERN)] = 0x63, c.i2cStuck = true;
+    if (pectin::amdgpu::gfx11_display_edid(bus, moved) ||
+        pectin::amdgpu::gfx11_modeset(bus, dir, moved, {1920, 1080, 60}) ||
+        !is({{REG(DMU, DIG1_DIG_BE_CNTL), 0x30030100}, {REG(DMU, DIG1_DIG_CLOCK_PATTERN), 0x1f}, {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030000}}) ||
+        pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}))
+        return printf("SIM: HDMI on the second link is wrong\n"), false;
+    if (!check_screen(c, bus, dir, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
+    // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
+    c.display.clear();
+    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0;
+    c.reg[REG(DMU, DMCUB_SCRATCH0)] = 0; // the firmware isn't loaded either, but ASIC_Init has set FB_LOCATION
+    std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
+    for (uint32_t i = 0; i < 4; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
+    first.insert(first.end(), want.begin(), want.end());
+    if (pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) || c.display != first ||
+        !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
+             {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL), 0x1002},
+             {REG(DMU, HUBPREQ0_DST_DIMENSIONS), 0x2e4bd}}))
+        return printf("SIM: the first mode without UEFI is wrong\n"), false;
 #endif
     // The adapter carries no more than 165 MHz, so 1440p isn't offered
     if (!pectin::amdgpu::NAVI(modeset)(bus, dir, vbios, {2560, 1440, 0})) return false;

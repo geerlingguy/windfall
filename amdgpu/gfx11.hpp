@@ -27,7 +27,11 @@ int gfx11_reset(const Bus &bus);
 int gfx11_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power, Handoff &out);
 // These do what their gfx10 counterparts do; the custom profile is Navi 22's alone.
 bool gfx11_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
-int gfx11_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const ModeRequest &want = {}); // never UEFI's mode
+int gfx11_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const ModeRequest &want = {},
+                  wf_display *follow = nullptr); // never UEFI's mode
+int gfx11_display_port(const Bus &bus, const Gfx10Vbios &vbios);
+bool gfx11_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out);
+extern const ScreenCalls kGfx11ScreenCalls;
 int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);
 int gfx11_display_status(const Bus &bus);
 int gfx11_display_edid(const Bus &bus, const Gfx10Vbios &vbios);

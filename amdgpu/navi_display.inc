@@ -75,6 +75,7 @@ std::vector<Port> list_ports(const Gfx10Vbios &vbios) {
 bool find_port(const Gpu &g, const Gfx10Vbios &vbios, Port &out) {
     const std::vector<Port> ports = list_ports(vbios);
     const Port *best = nullptr;
+    if (size_t(vbios.connector) < ports.size()) return out = ports[size_t(vbios.connector)], true; // --connector
     for (const Port &p : ports) {
         if (monitor_there(g, p)) return out = p, true;
         if (!best || (best->displayPort && !p.displayPort)) best = &p;
@@ -171,7 +172,8 @@ windfall::DpChannel aux_channel(const Gpu &g, const Port &port) {
 
 // Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
 // the display engine's I2C block, in the order Linux uses it on this card.
-bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want) {
+bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want,
+                  bool again = true) {
     const uint32_t arb = REG(DMU, DC_I2C_ARBITRATION), control = REG(DMU, DC_I2C_CONTROL), data = REG(DMU, DC_I2C_DATA);
     const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), select = port.ddc << 8, two = want ? 1u << 20 : 0;
     if (DCN32 || port.displayPort) pads_to_i2c(g, port);
@@ -180,6 +182,7 @@ bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t 
     if (clock) g.wr(setup, g.rd(setup) | clock); // the I2C block answers nothing without it
     g.wr(arb, (g.rd(arb) & ~(1u << 21)) | 1u << 20);     // SW_USE_I2C_REG_REQ
     if (!wait_reg(g, arb, 3u << 2, 1u << 2, 100)) return printf("The I2C block is busy (0x%x)\n", g.rd(arb)), false;
+    g.wr(control, select);                               // ends a SOFT_RESET
     g.wr(DDC(DC_I2C_DDC1_SPEED, DC_I2C_DDC2_SPEED), 500u << 16 | 2u << 8 | 2); // 100 kHz
     g.wr(control, select | 1u << 3);                     // SW_STATUS_RESET
     g.wr(setup, 3u << 24 | 1u << 6 | clock);             // TIME_LIMIT, ENABLE
@@ -195,13 +198,14 @@ bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t 
     const uint32_t status = REG(DMU, DC_I2C_SW_STATUS);
     const bool done = wait_for([&] { return (g.rd(status) & 3) != 1 && g.rd(status) & 0x1f4; }, 200);
     const uint32_t s = g.rd(status);
-    const bool ok = done && s & 4 && !(s & 0x1f0);
+    const bool ok = done && s & 4 && !(s & 0x1f0), stuck = (s & 3) == 1; // by a cable pulled during a transfer, say
     if (ok && want) {
         g.wr(data, 1u << 31 | (count + 2) << 16 | 1); // read from behind the bytes written
         for (unsigned i = 0; i < want; ++i) in[i] = uint8_t(g.rd(data) >> 8);
     }
-    g.wr(control, select | two | 1u << 3);
+    g.wr(control, select | two | 1u << 3 | uint32_t(stuck) << 1); // SW_STATUS_RESET, SOFT_RESET
     g.wr(arb, (g.rd(arb) & ~(1u << 20)) | 1u << 21); // SW_DONE_USING_I2C_REG
+    if (stuck && again) return ddc_transfer(g, port, device, bytes, count, in, want, false);
     if (!ok) printf("No answer from I2C device 0x%x: status 0x%x\n", device, s);
     return ok;
 }
@@ -298,9 +302,11 @@ bool dmub_command(const Gpu &g, const char *what, uint32_t type, uint32_t sub, c
     return ok;
 }
 
+bool init_display(const Gpu &g, bool never);
 // Loads the firmware through the PSP and starts it (dm_dmub_hw_init, dmub_srv_hw_init).
 bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     if (dmub_runs(g)) return true;
+    const bool cold = !(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) >> 12 & 1); // the firmware itself switches the timer on
     std::vector<uint8_t> file;
     if (!load_file(std::string(fwDir) + (DCN41 ? "/dcn_4_0_1_dmcub.bin" : DCN32 ? "/dcn_3_2_0_dmcub.bin" : "/navy_flounder_dmcub.bin"), file)) return false;
     const Bytes b{file};
@@ -395,7 +401,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
                g.rd(REG(DMU, DMCUB_OUTBOX0_WPTR)), g.rd(REG(DMU, DMCUB_UNDEFINED_ADDRESS_FAULT_ADDR)));
     }
 #endif
-    return ok;
+    return ok && (DCN41 || !cold || init_display(g, true)); // not tried on Navi 48
 }
 
 constexpr uint32_t kDmubVbios = 128; // DMUB_CMD__VBIOS; its sub types are dmub_cmd_vbios_type
@@ -630,18 +636,17 @@ bool reset_pipe0(const Gpu &g) {
     return ok;
 }
 
-#if !DCN32
-// What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw,
+// What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw, dcn32_init_hw,
 // hubbub3_init_dchub_sys_ctx): the firmware's own first setup, where VRAM is, and the hub's timer.
-bool init_display(const Gpu &g) {
+bool init_display(const Gpu &g, bool never) {
     const uint32_t base = REG(DMU, DCN_VM_FB_LOCATION_BASE), top = REG(DMU, DCN_VM_FB_LOCATION_TOP);
     const uint32_t offset = REG(DMU, DCN_VM_FB_OFFSET), timer = REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL);
     const uint32_t first = uint32_t(g.fbMc >> 24), last = uint32_t((g.fbMc + g.memBytes - 1) >> 24);
-    if (g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
+    if (!never && g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
     printf("The display engine was never set up: VRAM 0x%x to 0x%x + 0x%x, timer 0x%x\n", g.rd(base), g.rd(top),
            g.rd(offset), g.rd(timer));
     // enable_disp_power_gating_v2_1: ATOM_INIT for all, then ATOM_DISABLE for each pipe
-    for (int pipe = -1; pipe < 5; ++pipe) {
+    for (int pipe = -1; pipe < (DCN32 ? 4 : 5); ++pipe) {
         const uint8_t p[20] = {uint8_t(std::max(pipe, 0)), uint8_t(pipe < 0 ? 7 : 0)};
         if (!dmub_command(g, pipe < 0 ? "display engine" : "pipe", kDmubVbios, 3, p, sizeof p)) return false;
     }
@@ -655,7 +660,6 @@ bool init_display(const Gpu &g) {
     g.wr(REG(DMU, DIO_MEM_PWR_CTRL), 0);
     return true;
 }
-#endif
 
 // The display and pixel pipe clocks are one PLL's, divided (dcn20_update_clocks_update_dentist). Navi 22's
 // firmware leaves 166 MHz; on Navi 32 Linux goes no lower than 150. DIDs count from 8 in steps of 1/4 from 2, and from 64 in steps of 1/2 from 16.
@@ -766,6 +770,9 @@ void connect_link(const Gpu &g, const Port &port) {
     const uint32_t front = FRONT(DIG, DIG_FE_CNTL);
     g.wr(front, (g.rd(front) & ~7u) | 0x100); // DIG_SOURCE_SELECT; bit 8 as amdgpu leaves it
     g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 3u << 16 | 1u << 8);
+    // The clock channel's bits come from the link's own block, and the firmware only sets the first front end's. The default
+    // of 0x63 gives no picture (enc32_stream_encoder_hdmi_set_stream_attribute)
+    g.wr(DCN_REG(DIG, DIG_CLOCK_PATTERN, port.phy), 0x1f);
 #endif
     g.wr(FRONT(DIG, HDMI_DB_CONTROL), 1u << 12); // HDMI_DB_DISABLE
     restart_fifo(g, port);
@@ -978,9 +985,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
         else if (!wait_reg(g, otg, 1u << 16, 0, 100)) printf("The timing generator does not stop\n"); // OTG_CURRENT_MASTER_EN_STATE
         if (DCN41 && !switch_link_off(g, port)) return false;
     }
-#if !DCN32
-    if (!init_display(g)) return false;
-#endif
+    if (!DCN41 && !init_display(g, false)) return false;
     if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
     const bool fast = !port.dp && m.clock > kUnscrambledMax;
     if (!port.dp && monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
@@ -1197,6 +1202,7 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     std::vector<uint8_t> edid;
     bool listed = false;
     [[maybe_unused]] bool ours = false; // this code set the mode, not UEFI
+    if (DCN32 && !DCN41 && !start_dmub(g, fwDir, vbios)) return 1; // before the monitor is read: without UEFI the DDC lines need its setup
     if (follow && !want.width && !own) {
         Port port{};
         if (open_port(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {
@@ -1399,6 +1405,101 @@ int display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
                a.millihertz() / 1000.0);
     return 0;
 }
+
+#if !DCN41
+// What desk-auto.sh reads of `info`, and the picture for a mirror outside the kernel (gfx10.hpp).
+int display_port(const Bus &bus, const Gfx10Vbios &vbios) {
+    Gpu g(bus);
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return 1;
+    const bool there = monitor_there(g, port);
+    uint32_t index = 0; // among the VBIOS's: desk-auto.sh sets the mode again when the monitor moves to another one
+    for (const Port &p : list_ports(vbios)) {
+        if (p.phy == port.phy) break;
+        ++index;
+    }
+    printf("Connector %u: %s, link %u, DDC line %u, HPD %u%s\n    HPD pin %s\n", index, port.displayPort ? "DisplayPort" : "HDMI", port.phy, port.ddc + 1, port.hpd + 1,
+           there ? ", monitor present" : "", there ? "HIGH" : "low");
+    bool answered;
+    if (port.dp) printf("    DisplayPort link %s\n", windfall::dp_link_ok(aux_channel(g, port), answered) ? "trained" : "not trained");
+    return 0;
+}
+
+bool screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
+    Gpu g(bus);
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return false;
+    uint32_t pipe = 0;
+    while (pipe < kPipes && !(g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1)) ++pipe; // OTG_CURRENT_MASTER_EN_STATE
+    if (pipe == kPipes) return printf("The card shows no picture: run 'modeset' first\n"), false;
+    const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
+    const auto active = [&](uint32_t startEnd) { return (startEnd & 0x7fff) - (startEnd >> 16 & 0x7fff); };
+    out = {pipe, port.hpd, size & 0xffff, size >> 16, (g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff) + DCN32,
+           active(g.rd(DCN_REG(OTG, OTG_H_BLANK_START_END, pipe))), active(g.rd(DCN_REG(OTG, OTG_V_BLANK_START_END, pipe))),
+           g.rd(DCN_REG(HUBPREQ, REF_FREQ_TO_PIX_FREQ, pipe)) >> 3, // from 2.19
+           g.mc(kScanout), uint64_t(g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe))) << 32 |
+                               g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe))};
+    if (out.width && out.height && out.pitch >= out.width) return true;
+    printf("The card's picture has an odd size: %ux%u, pitch %u\n", out.width, out.height, out.pitch);
+    return false;
+}
+
+bool screen_frame(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h) {
+    const Gpu g(bus);
+    windfall::Mode m{};
+    m.hdisplay = uint16_t(s.modeWidth), m.vdisplay = uint16_t(s.modeHeight);
+    if (s.pipe || !set_frame(g, m, w, h)) return false; // it knows pipe 0 only
+    s.width = w, s.height = h, s.pitch = (w + 63) & ~63u;
+    return true;
+}
+
+void screen_flip(const Bus &bus, const Gfx10Screen &s, uint64_t mc) {
+    const Gpu g(bus);
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, s.pipe), uint32_t(mc >> 32)); // the low half latches both
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, s.pipe), uint32_t(mc));
+}
+
+bool screen_flip_pending(const Bus &bus, const Gfx10Screen &s) { // hubp2_is_flip_pending
+    const Gpu g(bus);
+    return (g.rd(DCN_REG(HUBPREQ, DCSURF_FLIP_CONTROL, s.pipe)) >> 8 & 1) || // SURFACE_FLIP_PENDING
+           g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_EARLIEST_INUSE, s.pipe)) !=
+               g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, s.pipe));
+}
+
+// The values of kernel/windfall_accel.cpp's hw_cursor, after dcn20_hubp.c and dcn20_dpp.c.
+void screen_cursor(const Bus &bus, const Gfx10Screen &s, uint64_t mc, int32_t x, int32_t y) {
+    const Gpu g(bus);
+#define CURSOR(name) (REG(DMU, CURSOR0_0_##name) + s.pipe * (OFFSET(CURSOR0_1_CURSOR_CONTROL) - OFFSET(CURSOR0_0_CURSOR_CONTROL)))
+    // CURSOR_ENABLE, premultiplied, 128 pixels a row, CURSOR_LINES_PER_CHUNK; on Navi 32 CURSOR_REQ_MODE, as Linux leaves it
+    constexpr uint32_t on = 1u | uint32_t(DCN32) << 2 | 2u << 8 | 1u << 16 | 3u << 24, mode = 7u << 4, premultiplied = 2u << 4;
+    constexpr int32_t last = int32_t(kGfx10CursorSide) - 1;
+    const uint32_t blend = DCN_REG(CNVC_CUR, CURSOR0_CONTROL, s.pipe);
+    if (!mc) {
+        g.wr(CURSOR(CURSOR_CONTROL), on & ~1u);
+        g.wr(blend, g.rd(blend) & ~1u);
+        return;
+    }
+    // The position is unsigned: a cursor past the left or top edge moves its hot spot instead
+    const uint32_t hx = uint32_t(std::clamp(-x, 0, last)), hy = uint32_t(std::clamp(-y, 0, last));
+    const uint32_t px = uint32_t(std::max(x, 0)), py = uint32_t(std::max(y, 0));
+    g.wr(CURSOR(CURSOR_SURFACE_ADDRESS_HIGH), uint32_t(mc >> 32));
+    g.wr(CURSOR(CURSOR_SURFACE_ADDRESS), uint32_t(mc));
+    g.wr(CURSOR(CURSOR_SIZE), kGfx10CursorSide << 16 | kGfx10CursorSide);
+    g.wr(DCN_REG(HUBPREQ, CURSOR_SETTINGS, s.pipe), 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST
+    g.wr(CURSOR(CURSOR_POSITION), px << 16 | py);
+    g.wr(CURSOR(CURSOR_HOT_SPOT), hx << 16 | hy);
+    const uint32_t wide = std::min(s.modeWidth, s.width * s.modeHeight / s.height); // the picture on the monitor
+    g.wr(CURSOR(CURSOR_DST_OFFSET), uint32_t(uint64_t(px) * wide / s.width * s.hubPerPixel >> 16));
+    g.wr(blend, (g.rd(blend) & ~mode) | premultiplied | 1u);
+    g.wr(CURSOR(CURSOR_CONTROL), on);
+#undef CURSOR
+}
+
+bool screen_plugged(const Bus &bus, const Gfx10Screen &s) {
+    const Gpu g(bus);
+    return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, s.hpd)) >> 1 & 1;
+}
+#endif
 
 #if !DCN32
 int display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on) {

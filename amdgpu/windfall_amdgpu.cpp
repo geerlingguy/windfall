@@ -692,8 +692,9 @@ int host_test(int steps) {
 // BAR run at ~100 MB/s; GPU DMA from Pi RAM at ~490 MB/s on a Gen 3 link (gfx-init
 // retrains it). Needs gfx-init (the kernel owns the ring); any user may do this.
 namespace dmadesk {
-// Navi 22's picture; null on Polaris, whose registers this file has itself.
+// A Navi card's picture; null on Polaris, whose registers this file has itself.
 pectin::amdgpu::Gfx10Screen *g_navi = nullptr;
+const pectin::amdgpu::ScreenCalls *g_screen = nullptr;
 pectin::amdgpu::Bus g_naviBus{};
 constexpr uint32_t kDmaData = 0x50, kNop = 0x10, kIbBytes = 64u << 10, kPiece = 1u << 20;
 constexpr uint32_t pk3(uint32_t op, uint32_t n) { return 3u << 30 | (n & 0x3fff) << 16 | op << 8; }
@@ -998,7 +999,7 @@ void wr_crtcs(const Device &dev, uint32_t reg, uint32_t v) {
     for (uint32_t o : g_crtcs) dev.wr(reg + o, v);
 }
 void flip_to(const Device &dev, uint64_t mc) {
-    if (g_navi) return pectin::amdgpu::gfx10_flip(g_naviBus, *g_navi, mc);
+    if (g_navi) return g_screen->flip(g_naviBus, *g_navi, mc);
     for (uint32_t o : g_crtcs) {
         dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH + o, uint32_t(mc >> 32));
         dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS + o, uint32_t(mc));
@@ -1006,7 +1007,7 @@ void flip_to(const Device &dev, uint64_t mc) {
     (void)dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
 }
 bool flip_pending(const Device &dev) {
-    if (g_navi) return pectin::amdgpu::gfx10_flip_pending(g_naviBus, *g_navi);
+    if (g_navi) return g_screen->flip_pending(g_naviBus, *g_navi);
     return dev.rd(mmGRPH_UPDATE) & kSurfacePending;
 }
 // Waits up to 50 ms for a flip to be taken; false if it never was.
@@ -1020,7 +1021,7 @@ bool flip_taken(const Device &dev) {
 
 // The card's hardware cursor: w x h pixels at mc, 128 to a row, their corner at x, y; mc 0 hides it.
 void show_cursor(const Device &dev, uint64_t mc, uint32_t w, uint32_t h, int32_t x, int32_t y) {
-    if (g_navi) return pectin::amdgpu::gfx10_cursor(g_naviBus, *g_navi, mc, x, y);
+    if (g_navi) return g_screen->cursor(g_naviBus, *g_navi, mc, x, y);
     wr_crtcs(dev, mmCUR_UPDATE, 0x10000); // CURSOR_UPDATE_LOCK: the changes below land together
     if (mc) {
         const uint32_t hx = x < 0 ? uint32_t(-x) : 0, hy = y < 0 ? uint32_t(-y) : 0;
@@ -1412,7 +1413,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     if (!g.aperture) return 1;
     if (!g_navi) find_clones(dev);
     else if (g.W != g_navi->modeWidth || g.H != g_navi->modeHeight) { // left enlarged by the last mirror
-        if (pectin::amdgpu::gfx10_frame(g_naviBus, *g_navi, g_navi->modeWidth, g_navi->modeHeight))
+        if (g_screen->frame(g_naviBus, *g_navi, g_navi->modeWidth, g_navi->modeHeight))
             g.W = g_navi->width, g.H = g_navi->height, g.pitch = g_navi->pitch;
     }
     const uint32_t cardW = g.W, cardH = g.H, cardPitch = g.pitch; // both surfaces have room for this
@@ -1478,7 +1479,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     uint64_t wFrames = 0, wFull = 0, wBytes = 0;
     double wGpuMs = 0, lastCopy = -1, lastFull = -1, reportAt = 5, windowStart = 0;
     const auto plugged = [&] {
-        if (g_navi) return uint32_t(pectin::amdgpu::gfx10_plugged(g_naviBus, *g_navi));
+        if (g_navi) return uint32_t(g_screen->plugged(g_naviBus, *g_navi));
         uint32_t m = 0;
         for (size_t i = 0; i < pins.size(); ++i) m |= (dev.rd(mmDC_HPD_INT_STATUS + pins[i]) >> 1 & 1u) << i;
         return m;
@@ -1529,7 +1530,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (!clear_scanout()) return 1;
             flip_to(dev, surf[shown]);
             flip_taken(dev);
-            if (!pectin::amdgpu::gfx10_frame(g_naviBus, *g_navi, frameW, frameH)) return 1;
+            if (!g_screen->frame(g_naviBus, *g_navi, frameW, frameH)) return 1;
             g.W = g_navi->width, g.H = g_navi->height, g.pitch = g_navi->pitch;
             seenW = g.W, seenH = g.H, toClear = 0;
             lastCopy = lastFull = -10;
@@ -2913,6 +2914,34 @@ pectin::amdgpu::ModeRequest wanted_mode(const char *name) {
     return want;
 }
 
+// A host whose desktop takes the size of the card's monitor hears of the mode.
+template <class F> int set_navi_mode(F set) {
+#ifdef PECTIN_MALUM
+    return set(nullptr);
+#else
+    wf_display follow{};
+    const int r = set(&follow);
+    if (!r && follow.count) offer_monitor(follow);
+    return r;
+#endif
+}
+// desktop --scanout
+int mirror_navi(const Device &dev, const pectin::amdgpu::Bus &bus, pectin::amdgpu::Gfx10Screen &screen,
+                const pectin::amdgpu::ScreenCalls &calls, const Video &video, bool scanout, bool fullFrames) {
+    if (!scanout) die("Navi cards mirror the desktop with --scanout only");
+#ifdef __APPLE__
+    if (!dmadesk::open(screen.shown, screen.width, screen.height, screen.pitch)) return 1;
+    dmadesk::g_navi = &screen;
+    dmadesk::g_screen = &calls;
+    dmadesk::g_naviBus = bus;
+    return dmadesk::scanout_mirror(dev, video.fps, video.seconds, !fullFrames, {});
+#else
+    (void)dev, (void)bus, (void)screen, (void)calls, (void)video, (void)fullFrames;
+    die("desktop needs macOS");
+#endif
+}
+
+int g_naviConnector = -1; // --connector
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
@@ -2921,6 +2950,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
                             dev.revision};
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
+    vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
     if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3)
@@ -2951,33 +2981,15 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
     if (cmd == "modeset") {
         const pectin::amdgpu::ModeRequest want = wanted_mode(modeName);
-#ifdef PECTIN_MALUM
-        return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want);
-#else
-        wf_display follow{};
-        const int r = pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want, &follow);
-        if (!r && follow.count) offer_monitor(follow);
-        return r;
-#endif
+        return set_navi_mode([&](wf_display *follow) { return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want, follow); });
     }
 #ifdef PECTIN_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
     if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx10_display_watch);
 #endif
     if (cmd == "desktop") {
-        if (!scanout) die("Navi 22 mirrors the desktop with --scanout only");
-#ifdef __APPLE__
         pectin::amdgpu::Gfx10Screen screen;
-        if (!pectin::amdgpu::gfx10_screen(bus, vbios, screen) ||
-            !dmadesk::open(screen.shown, screen.width, screen.height, screen.pitch))
-            return 1;
-        dmadesk::g_navi = &screen;
-        dmadesk::g_naviBus = bus;
-        return dmadesk::scanout_mirror(dev, video.fps, video.seconds, !fullFrames, {});
-#else
-        (void)video, (void)fullFrames;
-        die("desktop needs macOS");
-#endif
+        return pectin::amdgpu::gfx10_screen(bus, vbios, screen) ? mirror_navi(dev, bus, screen, pectin::amdgpu::kGfx10ScreenCalls, video, scanout, fullFrames) : 1;
     }
     if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
     if (cmd == "display-edid") return pectin::amdgpu::gfx10_display_edid(bus, vbios);
@@ -3003,10 +3015,11 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 // Navi 32: posting, the state of its blocks, and the graphics engine's first tests (gfx11.cpp).
 int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
-               int profile, const char *modeName) {
+               int profile, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
     pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
+    vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
     if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3 || crev < 4)
@@ -3017,27 +3030,37 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     vbios.memoryClock = rom.u32(at + 12u);
     const uint32_t scratch7 = rom.u32(at + 24u) + 7;
     uint16_t smu = 0;
-    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && (frev == 3 || frev == 4))
+    uint8_t smuRev = 0;
+    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &smuRev, nullptr) && (smuRev == 3 || smuRev == 4))
         vbios.refClock = rom.u32(smu + 16u); // core_refclk_10khz, in the same place in both
     display_tables(dev, ctx, vbios);
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
-        printf("Navi 32 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved; ASIC_Init %u.%u\n",
-               frev, crev, vbios.capability, vbios.reservedKb, f, c);
-        return dev.offline ? 0 : pectin::amdgpu::gfx11_status(bus);
+        printf("Navi 32 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, "
+               "%u KiB reserved; ASIC_Init %u.%u\n",
+               frev, crev, vbios.engineClock / 100, vbios.memoryClock / 100, vbios.capability, vbios.reservedKb, f, c);
+        return dev.offline ? 0 : pectin::amdgpu::gfx11_display_port(bus, vbios); // desk-auto.sh asks every few seconds
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx11_status(bus);
     if (cmd == "gfx-test") return pectin::amdgpu::gfx11_ring_test(bus, fwDir, vbios, power);
     if (cmd == "clocks") return pectin::amdgpu::gfx11_clocks(bus, sclkMHz, mclkMHz, profile);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx11_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
+        if (const int r = post_navi(dev, ctx, scratch7)) return r; // nothing else does it on the Pi
         host_window(bus);
         pectin::amdgpu::Handoff h{};
         if (const int r = pectin::amdgpu::gfx11_init(bus, fwDir, vbios, power, h)) return r;
         return start_done(h, !card || pectin::amdgpu::gfx11_write_card(bus, fwDir, vbios, card));
     }
-    if (cmd == "modeset") return pectin::amdgpu::gfx11_modeset(bus, fwDir, vbios, wanted_mode(modeName));
+    if (cmd == "modeset") {
+        const pectin::amdgpu::ModeRequest want = wanted_mode(modeName);
+        return set_navi_mode([&](wf_display *follow) { return pectin::amdgpu::gfx11_modeset(bus, fwDir, vbios, want, follow); });
+    }
+    if (cmd == "desktop") {
+        pectin::amdgpu::Gfx10Screen screen;
+        return pectin::amdgpu::gfx11_screen(bus, vbios, screen) ? mirror_navi(dev, bus, screen, pectin::amdgpu::kGfx11ScreenCalls, video, scanout, fullFrames) : 1;
+    }
 #ifdef PECTIN_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
     if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx11_display_watch);
@@ -3045,7 +3068,7 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "display-status") return pectin::amdgpu::gfx11_display_status(bus);
     if (cmd == "display-edid") return pectin::amdgpu::gfx11_display_edid(bus, vbios);
     if (cmd == "gfx-reset") return pectin::amdgpu::gfx11_reset(bus);
-    if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
+    if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, modeset, desktop --scanout, mirror-off, display-status, display-edid, display-watch, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
 
@@ -3056,6 +3079,7 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
+    vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
     if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3 || crev < 4)
@@ -3124,7 +3148,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--rom" && i + 1 < argc) romPath = argv[++i];
-        else if (a == "--connector" && i + 1 < argc) connectorIndex = atoi(argv[++i]);
+        else if (a == "--connector" && i + 1 < argc) connectorIndex = g_naviConnector = atoi(argv[++i]);
         else if (a == "--crtc" && i + 1 < argc) crtcIndex = atoi(argv[++i]);
         else if (a == "--mode" && i + 1 < argc) modeName = argv[++i];
         else if (a == "--hdmi") hdmi = true;
@@ -3244,7 +3268,7 @@ int main(int argc, char **argv) {
 
     if (navi32) {
         const int r = run_navi32(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
-                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, modeName);
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, modeName, video, scanout, fullFrames);
         atom::destroy(ctx);
         return r;
     }

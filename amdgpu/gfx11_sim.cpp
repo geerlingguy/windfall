@@ -5,6 +5,7 @@
 // Usage: gfx11_sim DIR   (DIR receives the firmware files)
 #include "dp_sim.hpp"
 #include "gfx11.hpp"
+#include "modes.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -398,6 +399,7 @@ struct Card {
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
         reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12, reg[REG(DMU, DC_I2C_ARBITRATION)] = 1;
         reg[REG(DMU, DMCUB_CNTL2)] = 1, reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
+        reg[REG(DMU, DCN_VM_FB_LOCATION_BASE)] = uint32_t(kFbMc >> 24); // as UEFI leaves it
         reg[REG(DMU, DC_GPIO_DDC4_MASK)] = 0xcf410101, reg[REG(DMU, DC_GPIO_DDC4_Y)] = 0x101; // the adapter's pull-ups
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
@@ -497,7 +499,7 @@ int main(int argc, char **argv) {
         printf("--- %s\n", kFaultNames[f]);
         const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
         bool pass = !card.problems && (r == 0) == (f == NONE);
-        if ((f == NONE)) pass = pass && card.dispatches == 3 && card.copies == 2;
+        if (f == NONE) pass = pass && card.dispatches == 3 && card.copies == 2;
         if (f == NONE)
             pass = pass && card.memory == 96 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
                    !pectin::amdgpu::gfx11_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
@@ -539,6 +541,16 @@ int main(int argc, char **argv) {
                                  "rb_mask 0xf3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);
+        Card pi{NONE}; // the Pi 5's RAM: 16 GiB from 64 GiB on the bus, so more of VRAM has 32-bit addresses
+        pectin::amdgpu::Bus piBus = bus;
+        piBus.cookie = &pi, piBus.vram = reinterpret_cast<volatile uint8_t *>(pi.vram.data());
+        piBus.hostBus = 1ull << 36, piBus.hostBytes = 16ull << 30;
+        pass = !pectin::amdgpu::gfx11_init(piBus, argv[1], vbios, {}, h) && !pi.problems &&
+               pi.virt(1, 3ull << 30) == pi.at(kFbMc + (3ull << 30));
+        for (const uint64_t at : {piBus.hostBus, piBus.hostBus + piBus.hostBytes - (2u << 20)})
+            pass = pass && (*pi.at(table + (at >> 21) * 8) & ~0xf80u) == (uint32_t(at) | 0x77) && 
+                   *pi.at(table + (at >> 21) * 8 + 4) == (uint32_t(at >> 32) | 1u << 22);
+        check("the hand-over on the Pi 5", pass);
         put_connectors(vbios);
         check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
         check("a DisplayPort monitor", check_displayport(card, bus, argv[1], vbios) && !card.problems);

@@ -923,8 +923,10 @@ int asic_init(Context *ctx) noexcept {
     uint32_t ps[18]; // asic_init_ps_allocation_v2_1, Navi's, is the longest
     mem_zero(ps, sizeof ps);
     default_clocks(ctx, &ps[0], &ps[1]);
-    if (!ps[0] || !ps[1]) return 1;
-    if (!CU16(ctx->cmd_table + 4 + 2 * kCmdInit)) return 1;
+    uint8_t frev = 0, crev = 0;
+    if (!command_revision(ctx, kCmdInit, &frev, &crev)) return 1;
+    // Version 2 takes a default clock of 0 (amdgpu_atomfirmware_asic_init)
+    if (frev < 2 && (!ps[0] || !ps[1])) return 1;
     return execute_table(ctx, kCmdInit, ps, 18);
 }
 

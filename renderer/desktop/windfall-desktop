@@ -15,7 +15,7 @@ LABEL=org.windfall.desktop
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 FLAG=/Library/GPUBundles/windfall-desktop.on # WindowServer's sandbox lets it read this folder
 LOG=/var/log/windfall-desktop.log
-# the card's firmware, a radeonsi recording from the card (its tiling tables and facts; an RX 6700 XT has card.txt from
+# the card's firmware, a radeonsi recording from the card (its tiling tables and facts; a Navi card has card.txt from
 # gfx-init instead), and pipelines to build early
 FILES=(malum_gpud windfall-amdgpu polaris-fw card.rec pipelines.bin)
 

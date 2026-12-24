@@ -6,7 +6,7 @@
 #   windfall status
 #   sudo windfall mirror on | off                 show the desktop on the card's own HDMI port too
 #   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop, with a recording of the card
-#   sudo windfall desktop on | off                on: with the last recording, or on an RX 6700 XT, which needs none
+#   sudo windfall desktop on | off                on: with the last recording, or on a Navi card, which needs none
 #   sudo windfall uninstall
 #
 # Each takes effect at the next restart, except mirror. A new Pectin or Malum kernel comes without Windfall: run
@@ -228,7 +228,7 @@ desktop() {
     [ -x "$ROOT/windfall-desktop" ] || die "install Windfall first"
     if [ "$1" = off ]; then exec "$ROOT/windfall-desktop" off; fi
     [ -x "$ROOT/malum_gpud" ] || die "this package was built without the desktop renderer (malum_gpud)"
-    if [ "$1" = on ]; then # the last recording, or none: gfx-init describes an RX 6700 XT
+    if [ "$1" = on ]; then # the last recording, or none: gfx-init describes a Navi card
         [ -f "$ROOT/card.rec" ] || [ -f "$ROOT/card.txt" ] || die "this card needs a recording: desktop CARD.REC"
     else
         [ -f "$1" ] || die "$1: no such recording"
