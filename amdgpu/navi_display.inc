@@ -321,9 +321,11 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
         wait_for([&] { return g.rd(REG(DMU, DMCUB_SCRATCH7)) == 0xdeaddead; }, 50); // DMUB_GPINT__STOP_FW_RESPONSE
         g.wr(gpint, 0);
     }
-    g.wr(reset, g.rd(reset) | inReset);
-    g.wr(cntl, g.rd(cntl) & ~(1u << 16)); // ENABLE
-    g.wr(soft, g.rd(soft) | 1u << 8);     // DMUIF_SOFT_RESET
+    if (!DCN41) { // dmub_dcn401_reset leaves these alone: the PSP sets up windows 0 and 1 while it loads
+        g.wr(reset, g.rd(reset) | inReset);
+        g.wr(cntl, g.rd(cntl) & ~(1u << 16)); // ENABLE
+        g.wr(soft, g.rd(soft) | 1u << 8);     // DMUIF_SOFT_RESET
+    }
     for (const uint32_t r : {REG(DMU, DMCUB_INBOX1_RPTR), REG(DMU, DMCUB_INBOX1_WPTR), REG(DMU, DMCUB_OUTBOX1_RPTR),
                              REG(DMU, DMCUB_OUTBOX1_WPTR), REG(DMU, DMCUB_SCRATCH0)})
         g.wr(r, 0);
@@ -337,7 +339,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     // dmub_dcn30_setup_windows; the PSP set up windows 0 and 1 (code and stack) itself
     g.fill(kDmub, 5 * kDmubWindow, 0);
     g.copy(kDmubRom, vbios.rom, vbios.romBytes);
-    if (bss) g.copy(kDmub + 4 * kDmubWindow, file.data() + at + code, bss);
+    if (bss && !DCN32) g.copy(kDmub + 4 * kDmubWindow, file.data() + at + code, bss);
     g.flush();
     const auto window = [&](uint32_t offLo, uint32_t offHi, uint32_t base, uint32_t top, uint64_t vram, uint32_t from,
                             uint32_t bytes) {
@@ -355,6 +357,12 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     WINDOW(5, kDmub + 2 * kDmubWindow, kDmubCw5, kDmubWindow);
     WINDOW(6, kDmub + 3 * kDmubWindow, kDmubCw6, kDmubWindow);
 #undef WINDOW
+#if DCN41 // the state it shares with the driver, 0x600 bytes
+    const uint64_t shared = g.mc(kDmub + 4 * kDmubWindow);
+    g.wr(REG(DMU, DMCUB_REGION6_OFFSET), uint32_t(shared));
+    g.wr(REG(DMU, DMCUB_REGION6_OFFSET_HIGH), uint32_t(shared >> 32));
+    g.wr(REG(DMU, DMCUB_REGION6_TOP_ADDRESS), 1u << 31 | 0x5ff);
+#endif
     const uint64_t trace = g.mc(kDmub + 2 * kDmubWindow);
     g.wr(REG(DMU, DMCUB_REGION5_OFFSET), uint32_t(trace));
     g.wr(REG(DMU, DMCUB_REGION5_OFFSET_HIGH), uint32_t(trace >> 32));
@@ -372,6 +380,17 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     g.wr(reset, g.rd(reset) & ~inReset);
     const bool ok = wait_reg(g, REG(DMU, DMCUB_SCRATCH0), 3, 3, 100); // dal_fw, mailbox_rdy
     printf("The display firmware %s (SCRATCH0 0x%08x)\n", ok ? "runs" : "DOES NOT START", g.rd(REG(DMU, DMCUB_SCRATCH0)));
+#if DCN41
+    if (!ok) {
+        printf("  CNTL 0x%08x CNTL2 0x%08x SEC_CNTL 0x%08x SOFT_RESET 0x%08x\n", g.rd(cntl), g.rd(reset),
+               g.rd(REG(DMU, DMCUB_SEC_CNTL)), g.rd(soft));
+        printf("  code window: 0x%08x%08x at 0x%08x to 0x%08x; stack window: 0x%08x%08x at 0x%08x to 0x%08x\n",
+               g.rd(REG(DMU, DMCUB_REGION3_CW0_OFFSET_HIGH)), g.rd(REG(DMU, DMCUB_REGION3_CW0_OFFSET)),
+               g.rd(REG(DMU, DMCUB_REGION3_CW0_BASE_ADDRESS)), g.rd(REG(DMU, DMCUB_REGION3_CW0_TOP_ADDRESS)),
+               g.rd(REG(DMU, DMCUB_REGION3_CW1_OFFSET_HIGH)), g.rd(REG(DMU, DMCUB_REGION3_CW1_OFFSET)),
+               g.rd(REG(DMU, DMCUB_REGION3_CW1_BASE_ADDRESS)), g.rd(REG(DMU, DMCUB_REGION3_CW1_TOP_ADDRESS)));
+    }
+#endif
     return ok;
 }
 
