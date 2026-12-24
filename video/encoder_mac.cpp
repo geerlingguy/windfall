@@ -29,7 +29,7 @@ typedef const struct OpaqueCMBaseObject *CMBaseObjectRef;
 typedef struct OpaqueCMBaseClassID *CMBaseClassID;
 #pragma pack(push, 4)
 struct CMBaseClass {
-    uint32_t version;
+    CMBaseClassVersion version;
     size_t derivedStorageSize;
     Boolean (*equal)(CMBaseObjectRef, CMBaseObjectRef);
     OSStatus (*invalidate)(CMBaseObjectRef);
@@ -41,7 +41,7 @@ struct CMBaseClass {
     const void *protocolTable;
 };
 struct EncoderClass {
-    uint32_t version;
+    CMBaseClassVersion version;
     OSStatus (*startSession)(CMBaseObjectRef, void *session, CMVideoDimensions);
     OSStatus (*encodeFrame)(CMBaseObjectRef, void *frame, CVImageBufferRef, CMTime pts, CMTime duration, CFDictionaryRef, VTEncodeInfoFlags *);
     OSStatus (*completeFrames)(CMBaseObjectRef, CMTime until);
@@ -64,17 +64,21 @@ OSStatus VTEncoderSessionSetPixelBufferAttributes(void *session, CFDictionaryRef
 
 namespace {
 
-// The tables' pointers start 4 bytes in, so the padding puts them on 8-byte boundaries (the linker insists).
+// The version has 4 bytes on Intel and 8 on arm64. The padding puts the tables' pointers on 8-byte boundaries (the linker insists).
 template <class T> struct alignas(8) Aligned {
-    uint32_t padding;
+    uint32_t padding[sizeof(CMBaseClassVersion) == 4 ? 1 : 2];
     T table;
 };
-static_assert(offsetof(Aligned<CMBaseClass>, table.derivedStorageSize) == 8 && offsetof(Aligned<EncoderClass>, table.startSession) == 8);
+static_assert(offsetof(Aligned<CMBaseClass>, table.derivedStorageSize) % 8 == 0 && offsetof(Aligned<EncoderClass>, table.startSession) % 8 == 0);
 
 using namespace windfall;
 
-const bool g_log = getenv("WINDFALL_VIDEO_LOG") != nullptr;
-#define LOG(...) (g_log ? (void)(fprintf(stderr, "windfall video: " __VA_ARGS__), fputc('\n', stderr)) : (void)0)
+// Not a global: add_encoders() runs before those are set.
+bool logging() {
+    static const bool on = getenv("WINDFALL_VIDEO_LOG") != nullptr;
+    return on;
+}
+#define LOG(...) (logging() ? (void)(fprintf(stderr, "windfall video: " __VA_ARGS__), fputc('\n', stderr)) : (void)0)
 
 // The VRAM aperture, mapped once for the process.
 struct Vram {
@@ -149,6 +153,7 @@ public:
         const OSStatus status = VTEncoderSessionSetPixelBufferAttributes(session, wants);
         CFRelease(wants), CFRelease(list);
         for (CFTypeRef v : n) CFRelease(v);
+        LOG("%s %dx%d starts: %d", hevc_ ? "HEVC" : "H.264", size.width, size.height, int(status));
         return status;
     }
 
@@ -188,7 +193,7 @@ public:
     }
 
     OSStatus set(CFStringRef key, CFTypeRef v) {
-        if (g_log) {
+        if (logging()) {
             CFStringRef text = CFStringCreateWithFormat(nullptr, nullptr, CFSTR("%@ = %@"), key, v ? v : CFSTR("nothing"));
             char line[300] = "";
             CFStringGetCString(text, line, sizeof line, kCFStringEncodingUTF8);
@@ -442,7 +447,7 @@ CFDictionaryRef supported() {
     return all;
 }
 
-const Aligned<CMBaseClass> kBase = {0, {
+const Aligned<CMBaseClass> kBase = {{}, {
     1, sizeof(Encoder *), nullptr,
     [](CMBaseObjectRef o) -> OSStatus { return self(o) ? self(o)->stop(), noErr : noErr; },
     [](CMBaseObjectRef o) { delete self(o), self(o) = nullptr; },
@@ -453,7 +458,7 @@ const Aligned<CMBaseClass> kBase = {0, {
         return v ? OSStatus(noErr) : OSStatus(kVTPropertyNotSupportedErr);
     },
     [](CMBaseObjectRef o, CFStringRef key, CFTypeRef v) -> OSStatus { return self(o)->set(key, v); }, nullptr, nullptr}};
-const Aligned<EncoderClass> kEncoder = {0, {
+const Aligned<EncoderClass> kEncoder = {{}, {
     1, [](CMBaseObjectRef o, void *session, CMVideoDimensions size) -> OSStatus { return self(o)->start(session, size); },
     [](CMBaseObjectRef o, void *frame, CVImageBufferRef image, CMTime pts, CMTime duration, CFDictionaryRef options,
        VTEncodeInfoFlags *flags) -> OSStatus { return self(o)->encode(frame, image, pts, duration, options, flags); },
@@ -468,6 +473,7 @@ const EncoderVTable kTable = {nullptr, &kBase.table, &kEncoder.table};
 OSStatus create(FourCharCode codec, CFAllocatorRef allocator, CMBaseObjectRef *out) {
     const OSStatus status = CMDerivedObjectCreate(allocator, &kTable, VTVideoEncoderGetClassID(), out);
     if (!status) self(*out) = new Encoder(codec == kCMVideoCodecType_HEVC);
+    else LOG("CoreMedia does not make the encoder: %d", int(status));
     return status;
 }
 
