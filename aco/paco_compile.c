@@ -581,10 +581,11 @@ paco_set_gfx(uint32_t gfx)
 bool
 paco_gpu_info(struct radeon_info *info)
 {
-   const bool navi = g_gfx == PACO_GFX10;
+   /* same ISAs; the table only lists a Polaris 10, a Navi 21 and a Navi 31 */
+   const char *name = g_gfx == PACO_GFX11 ? "navi31" : g_gfx == PACO_GFX10 ? "navi21" : "polaris10";
    const struct amdgpu_device *dev = NULL;
    for (int i = 0; i < num_amdgpu_devices; i++)
-      if (!strcmp(amdgpu_devices[i].name, navi ? "navi21" : "polaris10"))
+      if (!strcmp(amdgpu_devices[i].name, name))
          dev = &amdgpu_devices[i];
    if (!dev)
       return false;
@@ -592,8 +593,7 @@ paco_gpu_info(struct radeon_info *info)
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_GFX, &dev->hw_ip_gfx);
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_COMPUTE, &dev->hw_ip_compute);
    ac_identify_chip(info, &dev->dev);
-   /* same ISAs; the table only lists a Polaris 10 and a Navi 21 */
-   info->family = navi ? CHIP_NAVI22 : CHIP_POLARIS11;
+   info->family = g_gfx == PACO_GFX11 ? CHIP_NAVI32 : g_gfx == PACO_GFX10 ? CHIP_NAVI22 : CHIP_POLARIS11;
    ac_fill_hw_info(info, &dev->dev);
    ac_fill_feature_info(info, &dev->dev);
    ac_fill_bug_info(info);
@@ -626,12 +626,12 @@ aco_done(void **priv, const aco_callback_params *p)
    h->scratch_bytes_per_wave = cfg->scratch_bytes_per_wave;
    /* COMPUTE_PGM_RSRC1/2 (radv_postprocess_binary_config) */
    h->rsrc1 = ((cfg->num_vgprs - 1) / 4) | (cfg->float_mode & 0xff) << 12 | 1u << 21; /* DX10_CLAMP */
-   if (h->gfx == PACO_GFX10) /* fixed SGPR count; CU mode (WGP_MODE 0) */
+   if (h->gfx >= PACO_GFX10) /* fixed SGPR count; CU mode (WGP_MODE 0) */
       h->rsrc1 |= (cfg->mem_ordered ? 1u : 0u) << 30;
    else
       h->rsrc1 |= ((cfg->num_sgprs - 1) / 8) << 6;
-   /* counted in 512 bytes, allocated in 1024 on GFX10.3 (ac_shader_encode_lds_size) */
-   const uint32_t lds_granules = h->gfx == PACO_GFX10 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
+   /* counted in 512 bytes, allocated in 1024 from GFX10.3 on (ac_shader_encode_lds_size) */
+   const uint32_t lds_granules = h->gfx >= PACO_GFX10 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
    h->rsrc2 = (h->scratch_bytes_per_wave ? 1u : 0u) | PACO_USER_SGPRS << 1 | 1u << 7 | 1u << 8 | 1u << 9 |
               2u << 11 /* TIDIG_COMP_CNT: x, y, z */ | lds_granules << 15;
    k->code = malloc(p->code_dw * 4u);
@@ -718,9 +718,13 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &st.grid);
    for (int i = 0; i < 3; i++)
       ac_add_arg(&args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args.workgroup_ids[i]);
-   ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_id_x);
-   ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_id_y);
-   ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_id_z);
+   if (g_info.compiler_info.local_invocation_ids_packed) {
+      ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_ids_packed);
+   } else {
+      ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_id_x);
+      ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_id_y);
+      ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_id_z);
+   }
 
    const unsigned wg = local[0] * local[1] * local[2];
    NIR_PASS(_, s, nir_lower_returns);

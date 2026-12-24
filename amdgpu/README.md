@@ -18,7 +18,7 @@ The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
 | --- | --- |
 | `pectin-amdgpu --rom rx460.rom info` | Parses a VBIOS dump on any machine: connectors, encoders, I2C lines, HPD pins. Touches no hardware. |
 | `sudo pectin-amdgpu info` | Same, from the attached card, plus hot-plug state and each monitor's EDID. |
-| `sudo pectin-amdgpu modeset` | Sets the preferred EDID mode on the first connector with a monitor and shows a test pattern. |
+| `sudo pectin-amdgpu modeset` | Sets the best mode for the monitors on the card, usually the preferred one, on the first connector with a monitor, and shows a test pattern. |
 | `sudo pectin-amdgpu pattern` | Redraws the test pattern into the scanout buffer. |
 | `sudo pectin-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
 | `sudo pectin-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
@@ -60,7 +60,7 @@ The agent waits until `gfx-init` has run after each boot, or runs it itself when
 Where each part lives: the mirror (`desktop --scanout`, `modeset --crtc`, `desk-auto.sh`, `desk-agent.sh`)
 is Windfall's; keeping the Pi's display alive while the mirror runs is in Pectin's display driver
 (`drivers/display/display_bcm2712.cpp`), because macOS stops drawing a display it is told is gone. That last part is
-only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-3cfry6), not on Pectin's
+only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-o0thme), not on Pectin's
 main branch, where the Pi's HDMI port needs a monitor or an EDID emulator all the time.
 
 What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
@@ -69,14 +69,16 @@ What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
 |---|---|---|
 | Monitor or EDID emulator | One or more displays | Same desktop on all of them, at the Pi's resolution |
 | Pulled while running | One or more displays | Stays live; the Pi keeps its resolution while the mirror reads it |
-| Empty at boot | One or more displays | Live, but only 1024x768 (the firmware's headless screen) in the corner of the card's mode; plugging a monitor or emulator into HDMI0 later brings 1080p without a reboot |
+| Empty | One or more displays | The size the card shows (below), or 1920x1080 at boot until the mirror runs. On Pectin's main branch: 1024x768 in the corner of the card's mode, black around it |
 
-So for a card-only setup today, put an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
-All card displays show one picture at CRTC 0's size; a clone whose monitor prefers another size gets CRTC
-0's size when it is 1080p, 720p or 1024x768, and no mirror otherwise.
+On Pectin's main branch, a card-only setup needs an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
+All card displays show one picture at CRTC 0's size. `--mode edid` picks the largest size that every connected HDMI and
+DVI monitor lists at 50 Hz or more, and that none of them has to shrink; each runs it at its own rate nearest to 60 Hz.
+A monitor without a readable EDID counts as 1080p only. The limit is 340 MHz on HDMI (2560x1440 and 3440x1440 at 60 Hz
+fit, 4K at 60 Hz does not) and 165 MHz on DVI. `modeset` then tells the kernel the size of CRTC 0, and Pectin runs the
+desktop at it while HDMI0 is empty, also after `--mode 720p`. A monitor in HDMI0 keeps its own size.
 
-Known gaps: a 1080p headless screen without the emulator (Pectin: its own framebuffer in RAM when the
-firmware gives none), the Pi following the card monitor's resolution, and separate desktops per monitor.
+Known gaps: macOS cannot pick another of the card monitor's modes, and there are no separate desktops per monitor.
 The real fix is to make the card a native
 display, an IOMobileFramebuffer service with mode setting in the kernel.
 
@@ -97,9 +99,9 @@ The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/lin
 
 ### Navi 22 (RX 6700 XT)
 
-`info`, `regs`, `post`, `modeset`, `mirror-off`, `display-status`, `display-edid`, `display-watch`, `gfx-status`, `gfx-test`, `fw-check`, `run-kernel`, `gfx-init` and `client-run` know this card; the other commands stop with a message. Kernels for it come from `pectin-aco --gfx 10`; a `.paco` file for the wrong generation is refused. [gfx10.cpp](gfx10.cpp) follows Linux 6.18's amdgpu: it reads the card's IP discovery table, sets up the memory hubs for VMID 0, starts the PSP's own firmware, has the PSP check and load the rest (`navy_flounder_*.bin`: `sos`, `smc`, `sdma`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`), waits for the RLC, then starts the GFX ring. The tests are a register write from the ring, a fence, and a wave32 compute shader whose 4096 threads each store their number. The tests stay in the first 224 MiB of VRAM, except for a second shader run 64 MiB below its end. Shaders reach all of VRAM through a page table for VMID 1, one level of 2 MiB pages, and nothing outside it. `gfx-init` then hands the ring to the kernel driver, as on Polaris. Before the ring starts, `gfx-init` gives the SMU the power table from the card's own VBIOS and turns on its engine, fabric, SoC and memory clock control, fan control and power, current and temperature limits. The memory is held at its highest clock, since changing it needs display watermarks that nothing here computes. GFXOFF, deep sleep and PCIe link levels stay off. `--no-pm` keeps the boot clocks (500 MHz engine), `--power-limit W` and `--sclk-max MHZ` lower the card's limits, `power` starts it later, and `clocks` prints clocks, watts, temperatures and the fan (`--sclk MHZ` holds the engine clock, 0 releases it). The page table also maps the host window at its bus address (snooped) and VRAM's first 2 GiB at their offset, for 32-bit addresses; address 0 stays unmapped. `gfx-init --card FILE` writes what radeonsi has to know about the card.
+`info`, `regs`, `post`, `modeset`, `desktop --scanout`, `mirror-off`, `display-status`, `display-edid`, `display-watch`, `gfx-status`, `gfx-test`, `fw-check`, `run-kernel`, `gfx-init` and `client-run` know this card; the other commands stop with a message. Kernels for it come from `pectin-aco --gfx 10`; a `.paco` file for the wrong generation is refused. [gfx10.cpp](gfx10.cpp) follows Linux 6.18's amdgpu: it reads the card's IP discovery table, sets up the memory hubs for VMID 0, starts the PSP's own firmware, has the PSP check and load the rest (`navy_flounder_*.bin`: `sos`, `smc`, `sdma`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`), waits for the RLC, then starts the GFX ring. The tests are a register write from the ring, a fence, and a wave32 compute shader whose 4096 threads each store their number. The tests stay in the first 224 MiB of VRAM, except for a second shader run 64 MiB below its end. Shaders reach all of VRAM through a page table for VMID 1, one level of 2 MiB pages, and nothing outside it. `gfx-init` then hands the ring to the kernel driver, as on Polaris. Before the ring starts, `gfx-init` gives the SMU the power table from the card's own VBIOS and turns on its engine, fabric, SoC and memory clock control, fan control and power, current and temperature limits. The memory is held at its highest clock, since changing it needs display watermarks that nothing here computes. GFXOFF, deep sleep and PCIe link levels stay off. `--no-pm` keeps the boot clocks (500 MHz engine), `--power-limit W` and `--sclk-max MHZ` lower the card's limits, `power` starts it later, and `clocks` prints clocks, watts, temperatures and the fan (`--sclk MHZ` holds the engine clock, 0 releases it). The page table also maps the host window at its bus address (snooped) and VRAM's first 2 GiB at their offset, for 32-bit addresses; address 0 stays unmapped. `gfx-init` posts the card first if nothing has. `gfx-init --card FILE` writes what radeonsi has to know about the card.
 
-`modeset` shows a test pattern (VRAM +16 MiB) in the mode UEFI set. Starting the PSP only switches UEFI's timing generator off, so pointing the pipe at our surface and setting OTG_MASTER_EN brings the picture back. If UEFI set no mode (no monitor at power-on), or with `--own-mode`, it sets 1920x1080 at 60 Hz itself through AMD's display firmware (`navy_flounder_dmcub.bin`), and a monitor connected later shows the desktop. `--mode WxH[@HZ]` sets any mode that `display-edid` lists: up to 340 MHz over plain HDMI, and up to 600 MHz (3840x2160 at 60 Hz) with HDMI 2.0 scrambling. Modes above about 160 MHz need the display clock control that `gfx-init` turns on. `display-status` prints the display's registers and changes nothing.
+`modeset` shows a test pattern (VRAM +16 MiB) in the mode UEFI set. Starting the PSP only switches UEFI's timing generator off, so pointing the pipe at our surface and setting OTG_MASTER_EN brings the picture back. If UEFI set no mode (no monitor at power-on), or with `--own-mode`, it sets 1920x1080 at 60 Hz itself through AMD's display firmware (`navy_flounder_dmcub.bin`), and a monitor connected later shows the desktop. On the Pi, a plain `modeset` sets the monitor's best mode up to 340 MHz instead, and any mode set there also becomes the desktop's size while the Pi's own HDMI0 is empty. `--mode WxH[@HZ]` sets any mode that `display-edid` lists: up to 340 MHz over plain HDMI, and up to 600 MHz (3840x2160 at 60 Hz) with HDMI 2.0 scrambling. Modes above about 160 MHz need the display clock control that `gfx-init` turns on. `display-status` prints the display's registers and changes nothing.
 
 `display-watch` keeps running: it offers the modes of each monitor that is connected to macOS, sets the one macOS picks, and has the card enlarge the frames when macOS draws smaller ones. On the RX 6700 XT, 1920x1080 at 60 and 120 Hz, 1280x720 at 120 Hz, 3440x1440 at 60 Hz, 3840x2160 at 30 Hz and enlarged 800x600 to 1600x900 have run (macos-on-ampere `navi-si-43`). The 120 Hz 1080p, 3440x1440 and 4K modes ran on an EDID emulator, so only the card's registers and the VGA copy confirm them. 4K at 60 Hz, the only one that needs scrambling, is untested on hardware.
 
@@ -111,6 +113,20 @@ It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bu
 - The constant engine reads address 0 when a ring starts. A fault there halts the command processor, so the VMID 0 page table must map it.
 - Shaders don't work in VMID 0: they fetched `0xffffffff` instead of their code, without a fault. They run in VMID 1, from an indirect buffer.
 - The CPU's VRAM mapping must be plain device memory on the Altra: a write-combined one corrupts writes with gaps (`radeonsi/test/vram_store.c`).
+
+### Navi 32 (RX 7700 XT, RX 7800 XT, Radeon PRO W7700)
+
+The tool accepts the W7700 alone (PCI ID 7470), with the commands of the RX 6700 XT and `gfx-reset`. Kernels for it come from `pectin-aco --gfx 11`. The display code sends HDMI, so a DisplayPort connector needs a passive adapter (up to 165 MHz: 1920x1080 at 60 Hz).
+
+What the first card showed:
+
+- The security processor wants 167 MiB of VRAM for itself, and loads the power table: the driver may not.
+- The graphics engine gets its power only when the SMU's features are on, so there is no start without power management.
+- The graphics clock stops at idle only after both copy engines have been started. Until then the card draws 100 to 150 W.
+- The graphics ring needs a queue descriptor in memory (`CP_GFX_MQD_BASE_ADDR`), even an empty one.
+- A bus reset doesn't stop the security processor. `gfx-reset` does (a mode 1 reset through the SMU); scan the PCI bus again afterwards.
+
+`--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
 
 ## Metal kernels
 

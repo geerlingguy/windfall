@@ -56,7 +56,9 @@
  *               smaller than the mode's when the card is to enlarge them.
  *               WF_DISPLAY_HOLD: a mode change begins, so the kernel leaves
  *               the display engine alone. WF_DISPLAY_SHOWN with in[1] the
- *               rate in mHz: it is over
+ *               rate in mHz: it is over. A host without CURSOR_FLIP has
+ *               only WF_DISPLAY_MODES, and takes the size of the EDID's
+ *               first timing when it has no monitor of its own
  *  13 VGA       (WF_CAP_VGA) root: a finished frame for the host's second
  *               screen, which the GPU copied to the host window: in[0] its
  *               offset there (from WF_HOST_OFFSET), [1] width | height << 32
@@ -124,6 +126,7 @@ struct wf_display {
 #define WF_CAP_GFX10 (1u << 8)         /* after HANDOFF: a GFX10.3 card (windfall_gfx10_pm4.h); IBs run in VMID 1 */
 #define WF_CAP_DISPLAY (1u << 9)       /* DISPLAY */
 #define WF_CAP_VGA (1u << 10)          /* VGA */
+#define WF_CAP_GFX11 (1u << 11)        /* with WF_CAP_GFX10: a GFX11 card, whose packets are the same but whose shaders are not */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */

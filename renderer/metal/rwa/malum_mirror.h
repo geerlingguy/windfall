@@ -18,6 +18,7 @@ static struct {
     unsigned w, h;
     uint64_t seq;
     double retry_at;
+    double at; /* when the buffers were set up */
     uint64_t shown[2]; /* fences of the last two frames published before the GPU finished them */
 } mir;
 
@@ -120,8 +121,8 @@ static int mirror_setup(const struct tex *e) {
             return 0;
         }
     }
-    int fd = open(RV_RXS_PATH, O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
-    void *m = MAP_FAILED;
+    int fd = mir.file ? -1 : open(RV_RXS_PATH, O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
+    void *m = mir.file ? (void *)mir.file : MAP_FAILED;
     if (fd >= 0 && !ftruncate(fd, RV_RXS_FILE_BYTES))
         m = mmap(NULL, RV_RXS_FILE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fd >= 0) fchmod(fd, 0644), close(fd);
@@ -143,10 +144,30 @@ static int mirror_setup(const struct tex *e) {
     __atomic_store_n(&f->generation, mach_absolute_time(), __ATOMIC_SEQ_CST);
     __atomic_store_n(&f->active, 1u, __ATOMIC_SEQ_CST);
     mir.w = e->w, mir.h = e->h;
+    mir.at = now_ms();
     mir.state = 1;
     printf("mirror: %ux%u screens go to %u scanout buffers at MC 0x%llx, without the CPU\n", e->w, e->h,
            RV_RXS_BUFFERS, (unsigned long long)mc);
     return 1;
+}
+
+/* The card's monitor got another size: new buffers for it. Only while the mirror follows none of ours, so nothing on
+ * screen is taken away, and a second screen of another size doesn't take the buffers from the first. */
+static int mirror_resize(const struct tex *e) {
+    char why[300] = "";
+    if (__atomic_load_n(&mir.ack->generation, __ATOMIC_ACQUIRE) == mir.file->generation) return 0;
+    __atomic_store_n(&mir.file->active, 0u, __ATOMIC_SEQ_CST);
+    if (rwa_finish(dev, why, sizeof why)) printf("mirror: %s\n", why);
+    for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
+        if (mir.buf[i]) rwa_texture_destroy(mir.buf[i]);
+        mir.buf[i] = NULL;
+    }
+    pthread_mutex_lock(&prom.mu); /* the reader thread compares sizes */
+    prom.ok = 0;
+    mir.w = mir.h = 0;
+    pthread_mutex_unlock(&prom.mu);
+    mir.seq = 0;
+    return mirror_setup(e);
 }
 
 /* Whether the next screen can be published before the GPU has finished it. MALUM_GPU_WAIT=1, to compare: never. */
@@ -172,12 +193,13 @@ static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, uns
         const char *v = getenv("MALUM_GPU_MIRROR");
         want = v && v[0] == '1';
     }
-    if (!want || mir.state < 0 || !mirror_alive() || (!mir.state && !mirror_setup(e)) || e->w != mir.w ||
-        e->h != mir.h) {
+    if (!want || mir.state < 0 || !mirror_alive() || (!mir.state && !mirror_setup(e)) ||
+        ((e->w != mir.w || e->h != mir.h) && !mirror_resize(e))) {
         missed = 1;
         return 0;
     }
     RvRxsFile *f = mir.file;
+    if (!mir.seq) missed = 1; /* new buffers */
     /* before the mirror follows this generation, its taken and pending belong to another */
     const int follows = __atomic_load_n(&mir.ack->generation, __ATOMIC_ACQUIRE) == f->generation;
     pthread_mutex_lock(&prom.mu);
@@ -235,5 +257,6 @@ static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, uns
     __atomic_store_n(&r->seq, seq, __ATOMIC_SEQ_CST);
     __atomic_store_n(&f->head, seq, __ATOMIC_SEQ_CST);
     mir.seq = seq;
-    return 1;
+    /* a mirror whose display has another size shows the host's screen instead: that needs the pixels too */
+    return follows || now_ms() - mir.at < 1000;
 }

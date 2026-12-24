@@ -1,12 +1,14 @@
 /*
  * SPDX-License-Identifier: MIT
- * fake_card: stands in for macOS's IOKit, Windfall's kernel module and a Navi 22 card, so that radeonsi over
+ * fake_card: stands in for macOS's IOKit, Windfall's kernel module and a Navi 22 or 32 card (as AC_PECTIN_CARD says), so that radeonsi over
  * ac_pectin_drm.c runs on any Linux machine (radeonsi/build.sh linux). It has the memory (VRAM and the host window at
  * the addresses the page table gives them) and reads the command buffers as the card's command processor would: every
  * packet must be whole and known, and every address must be in that memory. It follows waits, fences, writes and copies,
  * but runs no shaders and draws nothing: a program's pixels stay as they were.
  *
  * At exit it prints "FAKE CARD: PASS" or "FAIL" with what it saw, and FAIL makes the exit status 9.
+ * FAKE_CARD_HOST=pi5 gives the card the Pi 5 as its host: a 1 GiB window into VRAM, no coherent host window, and host
+ * memory above 4 GiB.
  * FAKE_CARD_DUMP=FILE writes every command buffer there, decoded by Mesa.
  */
 #include <inttypes.h>
@@ -25,16 +27,19 @@
 
 #define FB_MC 0x8000000000ull
 #define VRAM_BYTES (12272ull << 20)
-#define HOST_PA 0xb4c00000ull
+#define HOST_PA (pi5 ? 0x104bc00000ull : 0xb4c00000ull)
+#define WINDOW_BYTES (pi5 ? 1024ull << 20 : VRAM_BYTES)
 #define HOST_BYTES (256ull << 20)
 #define CLIENT_OFFSET (224ull << 20)
 
+static bool pi5;
 static uint8_t *vram, *host;
-static uint64_t vram_next = CLIENT_OFFSET, host_next;
+static uint64_t vram_next = CLIENT_OFFSET, host_next, high_next = 1024ull << 20;
 static uint32_t seq;
 static uint32_t regs[0x10000]; /* by dword offset: SH, context and uconfig registers */
 static unsigned problems, draws, dispatches, copies;
 static FILE *dump;
+static bool gfx11;
 
 unsigned mach_task_self_;
 void vram_fixup_install(void *base, uint64_t size) { (void)base, (void)size; } /* Linux maps this memory as normal */
@@ -65,15 +70,25 @@ static uint32_t reg(unsigned byte_offset) { return regs[byte_offset / 4]; }
 static void check_shader(const char *what, uint32_t lo, uint32_t hi)
 {
    const uint64_t va = (uint64_t)(hi & 0xff) << 40 | (uint64_t)lo << 8;
-   const uint32_t *code = at(va, 4, what);
+   const uint32_t *code = at(va, 4, what), end = gfx11 ? 0xbfb00000 : 0xbf810000;
    if (dump && code)
-      for (unsigned i = 0; i < 1024 && (!i || code[i - 1] != 0xbf810000); i++)
+      for (unsigned i = 0; i < 1024 && (!i || code[i - 1] != end); i++)
          fprintf(dump, "%s %08x", i % 8 ? "" : "\n  code", code[i]);
    for (unsigned i = 0; code && i < 65536; i++)
-      if (code[i] == 0xbf810000)
+      if (code[i] == end)
          return;
    if (code)
       bad("a shader without an end", va);
+}
+
+/* The vertex shaders' outputs go through this memory: a share for each of the three shader engines. */
+static void check_attribute_ring(void)
+{
+   const uint64_t bytes = 3 * (G_03111C_MEM_SIZE(reg(R_03111C_SPI_ATTRIBUTE_RING_SIZE)) + 1ull) << 16;
+   if (bytes > 16ull << 20)
+      bad("an attribute ring of a wrong size", bytes);
+   else
+      at((uint64_t)reg(R_031118_SPI_ATTRIBUTE_RING_BASE) << 16, bytes, "an attribute ring outside memory");
 }
 
 static void check_draw(void)
@@ -81,12 +96,15 @@ static void check_draw(void)
    draws++;
    check_shader("a pixel shader outside memory", reg(R_00B020_SPI_SHADER_PGM_LO_PS), reg(R_00B024_SPI_SHADER_PGM_HI_PS));
    const uint32_t stages = reg(R_028B54_VGT_SHADER_STAGES_EN);
-   if (G_028B54_PRIMGEN_EN(stages))
+   if (gfx11 || G_028B54_PRIMGEN_EN(stages))
       check_shader("an NGG shader outside memory", reg(R_00B320_SPI_SHADER_PGM_LO_ES), reg(R_00B324_SPI_SHADER_PGM_HI_ES));
    else
       check_shader("a vertex shader outside memory", reg(R_00B120_SPI_SHADER_PGM_LO_VS), reg(R_00B124_SPI_SHADER_PGM_HI_VS));
+   if (gfx11)
+      check_attribute_ring();
    for (unsigned i = 0; i < 8; i++)
-      if (G_028C70_FORMAT_GFX6(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c)) && (reg(R_028238_CB_TARGET_MASK) >> (4 * i) & 0xf))
+      if ((gfx11 ? G_028C70_FORMAT_GFX11(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c))
+                 : G_028C70_FORMAT_GFX6(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c))) && (reg(R_028238_CB_TARGET_MASK) >> (4 * i) & 0xf))
          at((uint64_t)reg(R_028C60_CB_COLOR0_BASE + i * 0x3c) << 8 | (uint64_t)(reg(R_028E40_CB_COLOR0_BASE_EXT + i * 4) & 0xff) << 40,
             256, "a color buffer outside memory");
    if (G_028040_FORMAT(reg(R_028040_DB_Z_INFO)))
@@ -130,6 +148,14 @@ static void packet(uint32_t header, const uint32_t *b, unsigned n, unsigned dept
             bad("a register out of range", first + i - 1);
       break;
    }
+   case PKT3_SET_CONTEXT_REG_PAIRS_PACKED:
+      if (!gfx11 || b[0] & 1 || n != 1 + b[0] / 2 * 3)
+         bad("a malformed SET_CONTEXT_REG_PAIRS_PACKED", header);
+      else
+         for (unsigned i = 1; i < n; i += 3)
+            for (unsigned k = 0; k < 2; k++)
+               regs[SI_CONTEXT_REG_OFFSET / 4 + (b[i] >> 16 * k & 0xffff)] = b[i + 1 + k];
+      break;
    case PKT3_CLEAR_STATE:
       memset(&regs[SI_CONTEXT_REG_OFFSET / 4], 0, 0x1000);
       break;
@@ -214,8 +240,8 @@ static void walk(uint64_t va, uint32_t dwords, unsigned depth)
       return;
    }
    if (dump) {
-      struct ac_ib_parser parser = {.f = dump, .ib = (uint32_t *)ib, .num_dw = dwords, .gfx_level = GFX10_3,
-                                    .family = CHIP_NAVI22, .ip_type = AMD_IP_GFX};
+      struct ac_ib_parser parser = {.f = dump, .ib = (uint32_t *)ib, .num_dw = dwords, .gfx_level = gfx11 ? GFX11 : GFX10_3,
+                                    .family = gfx11 ? CHIP_NAVI32 : CHIP_NAVI22, .ip_type = AMD_IP_GFX};
       fprintf(dump, "\nIB at 0x%" PRIx64 ", %u dwords, submission %u\n", va, dwords, seq + 1);
       ac_parse_ib(&parser, "IB");
       fflush(dump);
@@ -271,8 +297,15 @@ int IOServiceOpen(unsigned service, unsigned task, uint32_t type, unsigned *conn
 {
    (void)service, (void)task, (void)type;
    if (!vram) {
+      pi5 = getenv("FAKE_CARD_HOST") && !strcmp(getenv("FAKE_CARD_HOST"), "pi5");
       vram = map(VRAM_BYTES);
       host = map(HOST_BYTES);
+      char line[32] = "";
+      FILE *card = getenv("AC_PECTIN_CARD") ? fopen(getenv("AC_PECTIN_CARD"), "r") : NULL;
+      if (card) {
+         gfx11 = fgets(line, sizeof(line), card) && !strncmp(line, "gc_version 11 ", 14);
+         fclose(card);
+      }
       if (getenv("FAKE_CARD_DUMP"))
          dump = fopen(getenv("FAKE_CARD_DUMP"), "w");
    }
@@ -286,10 +319,10 @@ int IOObjectRelease(unsigned object) { return (void)object, 0; }
 int IOConnectMapMemory64(unsigned c, uint32_t type, unsigned task, uint64_t *addr, uint64_t *size, uint32_t opt)
 {
    (void)c, (void)task, (void)opt;
-   if (type != WF_MAP_VRAM && type != WF_MAP_HOST_WINDOW)
+   if (type != WF_MAP_VRAM && type != (pi5 ? WF_MAP_HOSTALLOC : WF_MAP_HOST_WINDOW))
       return -1;
    *addr = (uintptr_t)(type == WF_MAP_VRAM ? vram : host);
-   *size = type == WF_MAP_VRAM ? VRAM_BYTES : HOST_BYTES;
+   *size = type == WF_MAP_VRAM ? WINDOW_BYTES : HOST_BYTES;
    return 0;
 }
 int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout)
@@ -297,8 +330,9 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
    (void)c, (void)nin, (void)nout;
    switch (sel) {
    case WF_SEL_INFO: {
-      const uint64_t info[9] = {1, VRAM_BYTES, VRAM_BYTES >> 20, FB_MC, CLIENT_OFFSET, VRAM_BYTES - CLIENT_OFFSET, seq,
-                                WF_ABI_VERSION, WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_GFX10};
+      const uint64_t info[9] = {1, WINDOW_BYTES, VRAM_BYTES >> 20, FB_MC, CLIENT_OFFSET, WINDOW_BYTES - CLIENT_OFFSET, seq, WF_ABI_VERSION,
+                                (pi5 ? WF_CAP_HOSTALLOC : WF_CAP_HOST_WINDOW | WF_CAP_COHERENT) | WF_CAP_IDS | WF_CAP_GFX10 |
+                                   (gfx11 ? WF_CAP_GFX11 : 0)};
       memcpy(out, info, *nout * 8);
       return 0;
    }
@@ -312,15 +346,22 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
       out[0] = seq;
       return in[0] > seq ? (int)0xe00002d6 : 0;
    case WF_SEL_ALLOC: {
-      uint64_t *next = in[1] & WF_ALLOC_HOST ? &host_next : &vram_next;
+      const bool high = pi5 && in[1] & WF_ALLOC_HIGH;
+      uint64_t *next = in[1] & WF_ALLOC_HOST ? &host_next : high ? &high_next : &vram_next;
       const uint64_t offset = *next;
       *next += (in[0] + 0xffff) & ~0xffffull;
-      if (*next > (in[1] & WF_ALLOC_HOST ? HOST_BYTES : VRAM_BYTES))
+      if (*next > (in[1] & WF_ALLOC_HOST ? HOST_BYTES : high ? VRAM_BYTES : WINDOW_BYTES))
          return -1;
       out[0] = offset + (in[1] & WF_ALLOC_HOST ? WF_HOST_OFFSET : 0);
       return 0;
    }
    case WF_SEL_FREE:
+      return 0;
+   case WF_SEL_HOSTALLOC: /* one region is all radeonsi asks for */
+      if (!pi5 || host_next)
+         return -1;
+      host_next = in[0];
+      out[0] = HOST_PA, out[1] = 0;
       return 0;
    case WF_SEL_HOST:
       out[0] = HOST_PA, out[1] = HOST_BYTES;

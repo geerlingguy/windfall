@@ -50,18 +50,78 @@ State *owner(const void *self) {
     return reinterpret_cast<State *>(methods[-1]);
 }
 
-uint32_t cfg_rd(MmioRegion &rc, uint8_t fn, uint16_t off) noexcept {
-    rc.wr32(kExtCfgIndex, (1u << 20) | (uint32_t(fn) << 12));
+// The root complex, and the bus the card is on: 1, or 3 behind the switch that Navi cards carry.
+struct Pci {
+    MmioRegion rc;
+    uint8_t bus = 1;
+};
+uint32_t cfg_rd(Pci &pci, uint8_t fn, uint16_t off) noexcept {
+    MmioRegion &rc = pci.rc;
+    rc.wr32(kExtCfgIndex, (uint32_t(pci.bus) << 20) | (uint32_t(fn) << 12));
     dsb_sy();
     return rc.rd32(kExtCfgData + (off & 0xFFCu));
 }
-void cfg_wr(MmioRegion &rc, uint8_t fn, uint16_t off, uint32_t v) noexcept {
-    rc.wr32(kExtCfgIndex, (1u << 20) | (uint32_t(fn) << 12));
+void cfg_wr(Pci &pci, uint8_t fn, uint16_t off, uint32_t v) noexcept {
+    MmioRegion &rc = pci.rc;
+    rc.wr32(kExtCfgIndex, (uint32_t(pci.bus) << 20) | (uint32_t(fn) << 12));
     dsb_sy();
     rc.wr32(kExtCfgData + (off & 0xFFCu), v);
     dsb_sy();
 }
 bool present(uint32_t id) noexcept { return id && (id & 0xFFFFu) != 0xFFFFu; }
+
+// Navi cards have a PCIe switch of their own: an upstream port (bus 1), a downstream port (bus 2), then the GPU.
+constexpr uint8_t kSwitchPorts = 2;
+constexpr uint32_t kBridgeCommand = 0x04, kBridgeBar0 = 0x10, kBridgeBuses = 0x18;
+constexpr uint32_t kSwitchTop = 1u << 20; // the end of window 0, for the ports' own registers
+bool amd_bridge(Pci &pci) {
+    return (cfg_rd(pci, 0, 0x00) & 0xffff) == 0x1002 && cfg_rd(pci, 0, 0x08) >> 16 == 0x0604;
+}
+// Numbers the buses and leaves pci on the GPU's. False: not a switch with one device behind it.
+bool cross_switch(Pci &pci) {
+    if (!amd_bridge(pci)) return true;
+    constexpr uint32_t last = 1 + kSwitchPorts;
+    pci.rc.wr32(kBridgeBuses, (pci.rc.rd32(kBridgeBuses) & 0xff000000u) | last << 16 | 1u << 8);
+    dsb_sy();
+    for (uint8_t bus = 1; bus < last; ++bus) {
+        pci.bus = bus;
+        if (!amd_bridge(pci)) return false;
+        cfg_wr(pci, 0, kBridgeBuses, last << 16 | uint32_t(bus + 1) << 8 | bus);
+        pci.bus = uint8_t(bus + 1);
+        for (unsigned ms = 0; ms < 500 && !present(cfg_rd(pci, 0, 0x00)); ++ms) kpi_IODelay(1000);
+    }
+    return present(cfg_rd(pci, 0, 0x00));
+}
+// Lets memory requests through both ports, up to limit. Their own registers go behind it: at 0 they would sit in
+// the way of the card's DMA.
+void open_switch(Pci &pci, uint64_t limit) {
+    for (uint8_t bus = 1; bus <= kSwitchPorts; ++bus) {
+        Pci port{pci.rc, bus};
+        const uint32_t bar = cfg_rd(port, 0, kBridgeBar0);
+        cfg_wr(port, 0, kBridgeBar0, uint32_t(limit) + 1 + (uint32_t(bus) << 16));
+        if ((bar & 6) == 4) cfg_wr(port, 0, kBridgeBar0 + 4, 0);
+        cfg_wr(port, 0, 0x20, pcie1::bridge_memory_window(kWinPci, limit));
+        cfg_wr(port, 0, 0x24, 0x0000FFF0u); // no prefetchable window: those BARs use the other one too
+        cfg_wr(port, 0, 0x28, 0);
+        cfg_wr(port, 0, 0x2C, 0);
+        cfg_wr(port, 0, kBridgeCommand, (cfg_rd(port, 0, kBridgeCommand) & 0xffffu) | 6u);
+    }
+}
+// Resizable BAR (PCI Express 7.8.6): the biggest VRAM window up to 1 GiB, as window 0 has 2 GiB.
+void grow_vram_bar(Pci &pci) {
+    for (uint32_t at = 0x100, hops = 0; at >= 0x100 && hops < 48; ++hops) {
+        const uint32_t head = cfg_rd(pci, 0, uint16_t(at));
+        if (!present(head)) return;
+        if ((head & 0xffff) == 0x15) {
+            const uint32_t sizes = cfg_rd(pci, 0, uint16_t(at + 4)) >> 4, control = cfg_rd(pci, 0, uint16_t(at + 8));
+            if (control & 7) return; // not BAR0
+            for (uint32_t size = 10; size > (control >> 8 & 0x3f); --size) // 2^size MiB
+                if (sizes >> size & 1) return cfg_wr(pci, 0, uint16_t(at + 8), (control & ~0x3f00u) | size << 8);
+            return;
+        }
+        at = head >> 20;
+    }
+}
 
 const OSMetaClass *meta(const void *self) { return owner(self)->pci.as_meta(); }
 OSObject *noFactory(const OSMetaClass *) { return nullptr; }
@@ -268,20 +328,20 @@ IOService *publish(State *state, const Function &f, uint8_t gen, uint8_t width) 
     return dev;
 }
 
-void size_bars(State *state, MmioRegion &rc, uint8_t fn) {
+void size_bars(State *state, Pci &pci, uint8_t fn) {
     for (uint8_t i = 0; i < 6 && state->barCount < kMaxBars; ++i) {
         const uint16_t off = uint16_t(0x10 + i * 4);
-        const uint32_t original = cfg_rd(rc, fn, off);
-        cfg_wr(rc, fn, off, 0xFFFFFFFFu);
-        const uint32_t low = cfg_rd(rc, fn, off);
-        cfg_wr(rc, fn, off, original);
+        const uint32_t original = cfg_rd(pci, fn, off);
+        cfg_wr(pci, fn, off, 0xFFFFFFFFu);
+        const uint32_t low = cfg_rd(pci, fn, off);
+        cfg_wr(pci, fn, off, original);
         uint32_t high = 0;
         const bool wide = !(original & 1) && ((original >> 1) & 3) == 2 && i < 5;
         if (wide) {
-            const uint32_t upper = cfg_rd(rc, fn, off + 4);
-            cfg_wr(rc, fn, off + 4, 0xFFFFFFFFu);
-            high = cfg_rd(rc, fn, off + 4);
-            cfg_wr(rc, fn, off + 4, upper);
+            const uint32_t upper = cfg_rd(pci, fn, off + 4);
+            cfg_wr(pci, fn, off + 4, 0xFFFFFFFFu);
+            high = cfg_rd(pci, fn, off + 4);
+            cfg_wr(pci, fn, off + 4, upper);
         }
         const auto bar = pcie1::decode_bar(fn, i, original, low, high);
         if (bar.size) state->bars[state->barCount++] = bar;
@@ -300,14 +360,14 @@ void open_window(MmioRegion &rc) {
     dsb_sy();
 }
 
-void write_bars(State *state, MmioRegion &rc) {
+void write_bars(State *state, Pci &pci) {
     for (unsigned i = 0; i < state->barCount; ++i) {
         const auto &bar = state->bars[i];
         if (!bar.address) continue;
         const uint16_t off = uint16_t(0x10 + bar.index * 4);
-        const uint32_t flags = cfg_rd(rc, bar.function, off) & 0xFu;
-        cfg_wr(rc, bar.function, off, uint32_t(bar.address) | flags);
-        if (bar.wide) cfg_wr(rc, bar.function, off + 4, uint32_t(bar.address >> 32));
+        const uint32_t flags = cfg_rd(pci, bar.function, off) & 0xFu;
+        cfg_wr(pci, bar.function, off, uint32_t(bar.address) | flags);
+        if (bar.wide) cfg_wr(pci, bar.function, off + 4, uint32_t(bar.address >> 32));
     }
 }
 
@@ -347,21 +407,21 @@ void gpu_wr(void *cookie, uint32_t reg, uint32_t value) {
 
 // Copies the option ROM image to the heap and publishes it as PectinVBIOS.
 // Returns the copy (caller frees `*length` bytes) or nullptr.
-uint32_t *read_rom(MmioRegion &rc, const Function &f, IOService *dev, uint64_t next, uint32_t *length) {
+uint32_t *read_rom(Pci &pci, const Function &f, IOService *dev, uint64_t next, uint32_t *length) {
     *length = 0;
     // Expansion ROM BAR (PCI 3.0 section 6.2.5.2).
-    const uint32_t original = cfg_rd(rc, f.fn, 0x30);
-    cfg_wr(rc, f.fn, 0x30, 0xFFFFF800u);
-    const uint32_t mask = cfg_rd(rc, f.fn, 0x30) & 0xFFFFF800u;
-    cfg_wr(rc, f.fn, 0x30, original);
+    const uint32_t original = cfg_rd(pci, f.fn, 0x30);
+    cfg_wr(pci, f.fn, 0x30, 0xFFFFF800u);
+    const uint32_t mask = cfg_rd(pci, f.fn, 0x30) & 0xFFFFF800u;
+    cfg_wr(pci, f.fn, 0x30, original);
     if (!mask || !next) {
-        klog("[windfall] 01:00.%u has no option ROM BAR\n", f.fn);
+        klog("[windfall] function %u has no option ROM BAR\n", f.fn);
         return nullptr;
     }
     const uint64_t size = uint64_t(~mask) + 1;
     const uint64_t base = (next + size - 1) & ~(size - 1);
     if (base + size - 1 > kWinLimit) return nullptr;
-    cfg_wr(rc, f.fn, 0x30, uint32_t(base) | 1u);
+    cfg_wr(pci, f.fn, 0x30, uint32_t(base) | 1u);
     MmioRegion rom;
     uint32_t *bytes = nullptr;
     const uint32_t window = size < kRomMax ? uint32_t(size) : kRomMax;
@@ -380,7 +440,7 @@ uint32_t *read_rom(MmioRegion &rc, const Function &f, IOService *dev, uint64_t n
         };
         const uint32_t header = image ? (byte(0x48) | byte(0x49) << 8) : 0;
         const uint32_t magic = header && header + 8 <= window ? word(header + 4) : 0;
-        klog("[windfall] 01:00.%u ROM pci=0x%llx size=0x%llx signature=0x%04x image=%u bytes id='%s' "
+        klog("[windfall] function %u ROM pci=0x%llx size=0x%llx signature=0x%04x image=%u bytes id='%s' "
              "atom=%s\n", f.fn, (unsigned long long)base, (unsigned long long)size, head & 0xffff, image, sig,
              magic == 0x4d4f5441u ? "yes" : "no");
         const uint32_t copy = image && image <= window ? image : 0;
@@ -391,7 +451,7 @@ uint32_t *read_rom(MmioRegion &rc, const Function &f, IOService *dev, uint64_t n
             *length = copy;
         }
     }
-    cfg_wr(rc, f.fn, 0x30, original & ~1u);
+    cfg_wr(pci, f.fn, 0x30, original & ~1u);
     return bytes;
 }
 
@@ -418,19 +478,19 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
     const atom::Card card{&regs, gpu_rd, gpu_wr};
     atom::Context *ctx = atom::parse(card, rom, length);
     if (!ctx) {
-        klog("[windfall] 01:00.%u VBIOS is not a usable AtomBIOS image\n", f.fn);
+        klog("[windfall] function %u VBIOS is not a usable AtomBIOS image\n", f.fn);
         return;
     }
     uint32_t sclk = 0, mclk = 0;
     atom::default_clocks(ctx, &sclk, &mclk);
-    klog("[windfall] 01:00.%u running ASIC_Init: default sclk %u MHz, mclk %u MHz\n", f.fn, sclk / 100,
+    klog("[windfall] function %u running ASIC_Init: default sclk %u MHz, mclk %u MHz\n", f.fn, sclk / 100,
          mclk / 100);
     const uint64_t started = now_usec();
     const int result = atom::asic_init(ctx);
     const uint64_t elapsed = now_usec() - started;
     const uint32_t memsize = gpu_rd(&regs, kConfigMemsize);
     const uint32_t scratch7 = gpu_rd(&regs, kBiosScratch0 + 7);
-    klog("[windfall] 01:00.%u ASIC_Init %s (result %d) in %llu ms: %u tables, %u problems; "
+    klog("[windfall] function %u ASIC_Init %s (result %d) in %llu ms: %u tables, %u problems; "
          "CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x BIOS_SCRATCH_7=0x%08x%s\n", f.fn,
          result ? "failed" : "finished", result, (unsigned long long)(elapsed / 1000), atom::tables_run(ctx),
          atom::errors(ctx), memsize, memsize, gpu_rd(&regs, kGrbmStatus), scratch7,
@@ -448,16 +508,20 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
     }
     if (!aperture) return;
     const unsigned bad = vram_check(*aperture);
-    klog("[windfall] 01:00.%u VRAM check through BAR%u: %s (%u of 1024 words wrong)\n", f.fn, aperture->index,
+    klog("[windfall] function %u VRAM check through BAR%u: %s (%u of 1024 words wrong)\n", f.fn, aperture->index,
          bad ? "FAILED" : "ok", bad);
     kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMCheckErrors", bad, 32);
 }
 
+// Windfall's own tool posts a Navi card and starts it (pectin-amdgpu gfx-init): its registers are elsewhere, and its
+// firmware takes seconds. Until then the service has no VRAM size.
+bool navi(const Function &f) { return f.id == 0x73df1002u; }
+
 constexpr uint32_t kDisplayCaps = WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP;
 
-void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *dev, uint64_t next) {
+void probe_display(State *state, Pci &pci, const Function &f, IOService *dev, uint64_t next) {
     uint32_t length = 0;
-    uint32_t *rom = read_rom(rc, f, dev, next, &length);
+    uint32_t *rom = read_rom(pci, f, dev, next, &length);
 
     const pcie1::Bar *bar5 = nullptr;
     for (unsigned i = 0; i < state->barCount; ++i) {
@@ -468,22 +532,23 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
     Regs regs;
     regs.size = bar5 ? uint32_t(bar5->size) : 0;
     if (bar5 && (f.id & 0xffff) == 0x1002 && regs.mmio.map(kWinCpu + (bar5->address - kWinPci), regs.size)) {
-        const uint32_t memsize = gpu_rd(&regs, kConfigMemsize);
-        const uint32_t grbm = gpu_rd(&regs, kGrbmStatus);
-        const uint32_t scratch = gpu_rd(&regs, kBiosScratch0);
-        klog("[windfall] 01:00.%u MMIO BAR%u: CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x "
+        const bool late = navi(f);
+        const uint32_t memsize = late ? 0 : gpu_rd(&regs, kConfigMemsize);
+        const uint32_t grbm = late ? 0 : gpu_rd(&regs, kGrbmStatus);
+        const uint32_t scratch = late ? 0 : gpu_rd(&regs, kBiosScratch0);
+        klog("[windfall] function %u MMIO BAR%u: CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x "
              "BIOS_SCRATCH_0=0x%08x\n", f.fn, bar5->index, memsize, memsize, grbm, scratch);
         kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMMiB", memsize, 32);
         kpi_IORegistryEntry_setPropU64(dev, "PectinGRBMStatus", grbm, 32);
         // amdgpu_device_need_post(): a posted ASIC reports its memory size.
-        uint32_t post = 1;
-        kpi_PE_parse_boot_argn("windfall_post", &post, sizeof post);
+        uint32_t post = !late;
+        if (post) kpi_PE_parse_boot_argn("windfall_post", &post, sizeof post);
         if ((!memsize || memsize == 0xffffffffu) && rom && post)
             post_amd(state, f, dev, regs, reinterpret_cast<const uint8_t *>(rom), length);
-        else if (!post)
-            klog("[windfall] 01:00.%u ASIC_Init skipped (windfall_post=0)\n", f.fn);
+        else if (!post && !late)
+            klog("[windfall] function %u ASIC_Init skipped (windfall_post=0)\n", f.fn);
         // A posted card gets the compute service (windfall_accel.cpp).
-        const uint32_t posted = gpu_rd(&regs, kConfigMemsize);
+        const uint32_t posted = late ? 0 : gpu_rd(&regs, kConfigMemsize);
         const pcie1::Bar *vram = nullptr;
         for (unsigned i = 0; i < state->barCount; ++i) {
             const auto &bar = state->bars[i];
@@ -493,7 +558,7 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
         // WindowServer, so the card is an IOAccelerator; that class exists once IOGraphicsFamily is loaded.
         const bool acceleratorOnly = state->host->name[0] != 'p';
         const bool family = !acceleratorOnly || !kpi_OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
-        if (family && vram && posted && posted != 0xffffffffu)
+        if (family && vram && (late || (posted && posted != 0xffffffffu)))
             windfall::publish({.nub = dev,
                                .vramCpu = kWinCpu + (vram->address - kWinPci),
                                .vramBytes = vram->size,
@@ -508,7 +573,8 @@ void probe_display(State *state, MmioRegion &rc, const Function &f, IOService *d
                                .hostPa = 0,
                                .hostBytes = 0,
                                .hostCtx = state->host,
-                               .capsOff = host::has_display(state->host) ? 0 : kDisplayCaps,
+                               .capsOff = (host::has_display(state->host) ? 0 : kDisplayCaps) |
+                                          (host::has_monitor(state->host) ? 0 : WF_CAP_DISPLAY),
                                .acceleratorOnly = acceleratorOnly});
     }
     if (rom) kpi_IOFreeData(rom, length);
@@ -519,12 +585,17 @@ void start(const addon_host *host) noexcept {
     uint32_t wanted = 1;
     kpi_PE_parse_boot_argn("windfall", &wanted, sizeof wanted);
     if (!wanted) return klog("[windfall] off (windfall=0)\n");
-    MmioRegion rc;
+    Pci pci;
+    MmioRegion &rc = pci.rc;
     if (!rc.map(kRcBase, 0x10000)) return;
     if ((rc.rd32(kMiscStatus) & kLinkUp) != kLinkUp) return klog("[windfall] no PCIe1 link: no card\n");
-    const uint32_t id0 = cfg_rd(rc, 0, 0x00);
+    const uint32_t port = cfg_rd(pci, 0, 0x00);
+    if (!cross_switch(pci)) return klog("[windfall] nothing answers behind the switch 0x%08x\n", port);
+    const bool behind = pci.bus != 1;
+    if (behind) klog("[windfall] PCIe1 switch 0x%08x, the card is on bus %u\n", port, pci.bus);
+    const uint32_t id0 = cfg_rd(pci, 0, 0x00);
     // The host's own NVMe drive, and anything else that is not an AMD GPU, stays as it is.
-    if ((id0 & 0xffff) != 0x1002 || cfg_rd(rc, 0, 0x08) >> 24 != 0x03)
+    if ((id0 & 0xffff) != 0x1002 || cfg_rd(pci, 0, 0x08) >> 24 != 0x03)
         return klog("[windfall] PCIe1 device 0x%08x is not an AMD GPU\n", id0);
     const uint32_t status = rc.rd32(kLinkStatus) >> 16;
     const uint8_t link_gen = status & 15, link_width = (status >> 4) & 63;
@@ -535,20 +606,21 @@ void start(const addon_host *host) noexcept {
     mem_zero(state, sizeof(State));
     state->host = host;
 
-    const bool multi = (cfg_rd(rc, 0, 0x0C) >> 16) & 0x80u;
+    const bool multi = (cfg_rd(pci, 0, 0x0C) >> 16) & 0x80u;
     for (uint8_t fn = 0; fn < (multi ? kMaxFunctions : 1u); ++fn) {
-        const uint32_t id = cfg_rd(rc, fn, 0x00);
+        const uint32_t id = cfg_rd(pci, fn, 0x00);
         if (!present(id)) continue;
         // Header type 0 only; a switch or bridge behind the port is not handled yet.
-        if (((cfg_rd(rc, fn, 0x0C) >> 16) & 0x7Fu) != 0) {
-            klog("[windfall] PCIe1 01:00.%u id=0x%08x is a bridge; skipped\n", fn, id);
+        if (((cfg_rd(pci, fn, 0x0C) >> 16) & 0x7Fu) != 0) {
+            klog("[windfall] PCIe1 function %u id=0x%08x is a bridge; skipped\n", fn, id);
             continue;
         }
         // Decode off while sizing.
-        cfg_wr(rc, fn, 0x04, cfg_rd(rc, fn, 0x04) & ~0x7u & 0xFFFFu);
+        cfg_wr(pci, fn, 0x04, cfg_rd(pci, fn, 0x04) & ~0x7u & 0xFFFFu);
         auto &f = state->functions[state->count++];
-        f = {fn, id, cfg_rd(rc, fn, 0x08), cfg_rd(rc, fn, 0x2C), nullptr};
-        size_bars(state, rc, fn);
+        f = {fn, id, cfg_rd(pci, fn, 0x08), cfg_rd(pci, fn, 0x2C), nullptr};
+        if (!fn && navi(f)) grow_vram_bar(pci);
+        size_bars(state, pci, fn);
     }
     if (!state->count) return;
 
@@ -560,26 +632,28 @@ void start(const addon_host *host) noexcept {
     rc.wr32(0x28, 0);
     rc.wr32(0x2C, 0);
 
-    const uint64_t end = pcie1::assign_bars(state->bars, state->barCount, kWinPci, kWinLimit);
+    const uint64_t limit = behind ? kWinLimit - kSwitchTop : kWinLimit;
+    if (behind) open_switch(pci, limit);
+    const uint64_t end = pcie1::assign_bars(state->bars, state->barCount, kWinPci, limit);
     if (!end && state->barCount) klog("[windfall] PCIe1 BARs do not fit in the 2 GiB window\n");
-    write_bars(state, rc);
+    write_bars(state, pci);
 
     for (unsigned i = 0; i < state->count; ++i) {
         auto &f = state->functions[i];
         // Memory decode. Bus mastering only for an AMD GPU, whose accelerator gives it host
         // memory through its GART (PectinPolarisAccelerator HOSTALLOC).
         const bool amdGpu = (f.id & 0xFFFFu) == 0x1002u && (f.classRevision >> 24) == 0x03;
-        if (end) cfg_wr(rc, f.fn, 0x04, (cfg_rd(rc, f.fn, 0x04) & 0xFFFFu & ~0x7u) | (amdGpu ? 0x6u : 0x2u));
+        if (end) cfg_wr(pci, f.fn, 0x04, (cfg_rd(pci, f.fn, 0x04) & 0xFFFFu & ~0x7u) | (amdGpu ? 0x6u : 0x2u));
         for (unsigned b = 0; b < state->barCount; ++b) {
             const auto &bar = state->bars[b];
             if (bar.function == f.fn && bar.address)
-                klog("[windfall] PCIe1 01:00.%u BAR%u pci=0x%llx cpu=0x%llx size=0x%llx%s%s\n", f.fn, bar.index,
+                klog("[windfall] PCIe1 function %u BAR%u pci=0x%llx cpu=0x%llx size=0x%llx%s%s\n", f.fn, bar.index,
                      (unsigned long long)bar.address, (unsigned long long)(kWinCpu + bar.address - kWinPci),
                      (unsigned long long)bar.size, bar.wide ? " 64-bit" : "", bar.prefetch ? " prefetch" : "");
         }
         f.service = publish(state, f, link_gen, link_width);
-        if (f.service && end && (f.classRevision >> 24) == 0x03) probe_display(state, rc, f, f.service, end);
-        klog("[windfall] PCIe1 01:00.%u id=0x%08x class=0x%06x Gen%u x%u %s\n", f.fn, f.id, f.classRevision >> 8,
+        if (f.service && end && (f.classRevision >> 24) == 0x03) probe_display(state, pci, f, f.service, end);
+        klog("[windfall] PCIe1 function %u id=0x%08x class=0x%06x Gen%u x%u %s\n", f.fn, f.id, f.classRevision >> 8,
              link_gen, link_width, f.service ? "published" : "not published");
     }
 }

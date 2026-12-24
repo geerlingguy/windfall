@@ -129,9 +129,9 @@ static uint32_t card_value(const char *text, const char *name, unsigned value)
    return 0;
 }
 
-/* Replies for Navi 22, filled in as amdgpu_kms.c, gfx_v10_0.c, nv.c and libdrm's amdgpu_gpu_info.c do. False without a
- * whole description. */
-static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
+/* Replies for a Navi card (22 or 32), filled in as amdgpu_kms.c, gfx_v1x_0.c, nv.c, soc21.c and libdrm's
+ * amdgpu_gpu_info.c do. False without a whole description. */
+static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
 {
    const char *path = getenv("AC_PECTIN_CARD");
    if (!path)
@@ -146,15 +146,17 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
    fclose(f);
 #define V(name) card_value(text, name, 0)
    const uint32_t se = V("num_se"), sa = V("num_sa_per_se"), addr_config = V("gb_addr_config");
-   if (V("gc_version") != 10 || card_value(text, "gc_version", 1) != 3 || card_value(text, "gc_version", 2) != 2 || !se ||
-       se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec")) {
-      LOG("%s doesn't describe a Navi 22 card\n", path);
+   const uint32_t gc = V("gc_version") << 16 | card_value(text, "gc_version", 1) << 8 | card_value(text, "gc_version", 2);
+   const bool navi32 = gc == 0x0b0003;
+   if ((gc != 0x0a0302 && !navi32) || !se || se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec") ||
+       (navi32 && !V("gl2c_kib"))) {
+      LOG("%s doesn't describe a card this renderer knows\n", path);
       return false;
    }
    struct drm_amdgpu_info_device d = {
       .device_id = V("device"), .chip_rev = card_value(text, "device", 2),
-      .external_rev = card_value(text, "device", 2) + 0x32, .pci_rev = card_value(text, "device", 1),
-      .family = AMDGPU_FAMILY_NV, .num_shader_engines = se, .num_shader_arrays_per_engine = sa,
+      .external_rev = card_value(text, "device", 2) + (navi32 ? 0x20 : 0x32), .pci_rev = card_value(text, "device", 1),
+      .family = navi32 ? AMDGPU_FAMILY_GC_11_0_0 : AMDGPU_FAMILY_NV, .num_shader_engines = se, .num_shader_arrays_per_engine = sa,
       .gpu_counter_freq = V("clocks_10khz") * 10, .max_engine_clock = card_value(text, "clocks_10khz", 1) * 10ull,
       .max_memory_clock = card_value(text, "clocks_10khz", 2) * 10ull, .enabled_rb_pipes_mask = V("rb_mask"),
       .num_rb_pipes = V("num_rb_per_se") * se, .num_hw_gfx_contexts = 8, .pcie_gen = 1, .pcie_num_lanes = 1,
@@ -166,6 +168,10 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
       .num_tcc_blocks = V("num_gl2c"), .gs_vgt_table_depth = V("gs_table_depth"),
       .gs_prim_buffer_depth = V("gsprim_buff_depth"), .max_gs_waves_per_vgt = V("num_max_gs_thds"),
       .tcc_disabled_mask = V("tcc_disabled"),
+      /* RDNA3 only: Mesa sizes the vertex attribute ring by them, and knows the older chips' itself */
+      .tcp_cache_size = V("tcp_l1_kib"), .num_sqc_per_wgp = V("num_sqc_per_wgp"), .sqc_inst_cache_size = V("sqc_inst_kib"),
+      .sqc_data_cache_size = V("sqc_data_kib"), .gl1c_cache_size = V("gl1c_kib") * V("gl1c_per_sa"),
+      .gl2c_cache_size = V("gl2c_kib"), .mall_size = (uint64_t)V("l3_mib") << 20,
    };
    for (unsigned i = 0; i < se; i++)
       for (unsigned j = 0; j < sa; j++) {
@@ -194,8 +200,8 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
    memcpy(g.cu_bitmap, d.cu_bitmap, sizeof(g.cu_bitmap));
    answer("query_gpu_info", 0, 0, 0, &g, sizeof(g));
 
-   const struct drm_amdgpu_info_hw_ip gfx = {.hw_ip_version_major = 10, .hw_ip_version_minor = 3, .ib_start_alignment = 32,
-                                             .ib_size_alignment = 32, .available_rings = 1, .ip_discovery_version = 0x0a0302};
+   const struct drm_amdgpu_info_hw_ip gfx = {.hw_ip_version_major = gc >> 16, .hw_ip_version_minor = gc >> 8 & 0xff, .ib_start_alignment = 32,
+                                             .ib_size_alignment = 32, .available_rings = 1, .ip_discovery_version = gc};
    answer("query_hw_ip_info", AMDGPU_HW_IP_GFX, 0, 0, &gfx, sizeof(gfx));
    const struct { unsigned id; const char *name; } fws[] = {
       {AMDGPU_INFO_FW_GFX_ME, "fw_me"}, {AMDGPU_INFO_FW_GFX_MEC, "fw_mec"}, {AMDGPU_INFO_FW_GFX_PFP, "fw_pfp"}};
@@ -217,10 +223,10 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
    answer("query_pci_bus_info", 0, 0, 0, pci, sizeof(pci));
    const uint8_t always_valid = 1;
    answer("query_has_vm_always_valid", 0, 0, 0, &always_valid, 1);
-   static const char name[] = "AMD Radeon RX 6700 XT";
-   answer("get_marketing_name", 0, 0, 0, name, sizeof(name));
+   const char *name = navi32 ? "AMD Radeon PRO W7700" : "AMD Radeon RX 6700 XT";
+   answer("get_marketing_name", 0, 0, 0, name, strlen(name) + 1);
    *low_vram = (uint64_t)V("low_vram_mib") << 20;
-   LOG("Navi 22 as %s describes it: %u CUs, %u MiB\n", path, d.cu_active_number, V("vram_mib"));
+   LOG("Navi %u as %s describes it: %u CUs, %u MiB\n", navi32 ? 32 : 22, path, d.cu_active_number, V("vram_mib"));
 #undef V
    return true;
 }
@@ -903,7 +909,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    };
    the_dev = d;
    if (d->caps & CAP_GFX10) {
-      if (!describe_navi22(d->gtt_size, &d->low_vram))
+      if (!describe_navi(d->gtt_size, &d->low_vram))
          return -ENODEV;
    } else {
       load_replies();
@@ -1458,20 +1464,30 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_typ
 #define IMPORT_BYTES (32ull << 20)
 
 /* This process's own scanout buffers, for a mirror to show (renderer/metal/rwa/malum_mirror.h): VRAM from the kernel's
- * allocator, which an import may name without being root. Returns its offset in MiB, 0 for none; *mc is its address. */
-static uint64_t scan_offset, scan_size;
+ * allocator, which an import may name without being root. Asked again, it gives the same block, or a larger one in its
+ * place. Returns its offset in MiB, 0 for none; *mc is its address. */
+static uint64_t scan_offset, scan_size, scan_block;
 unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
 {
-   if (!the_dev || scan_size)
+   if (!the_dev)
       return 0;
+   if (scan_size >= bytes && scan_size) {
+      *mc = the_dev->fb_mc + scan_offset;
+      return (unsigned)(scan_offset >> 20);
+   }
    const uint64_t mib = 1ull << 20, size = (bytes + 2 * mib - 1) & ~(mib - 1); /* room to start on a whole MiB */
    uint64_t in[2] = {size, ALLOC_HIGH}, offset = 0;
-   uint32_t n = 1;
+   uint32_t n = 0;
+   if (scan_size)
+      IOConnectCallScalarMethod(the_dev->conn, SEL_FREE, &scan_block, 1, NULL, &n);
+   scan_size = 0;
+   n = 1;
    if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n)) {
       in[1] = 0, n = 1;
       if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n))
          return 0;
    }
+   scan_block = offset;
    scan_offset = (offset + mib - 1) & ~(mib - 1);
    scan_size = offset + size - scan_offset;
    *mc = the_dev->fb_mc + scan_offset;
@@ -1582,15 +1598,18 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
        * half address32_hi names (VRAM's, or the host window's with AC_PECTIN_LOW32), so it moves there while it
        * has no contents yet */
       uint64_t offset;
-      const bool want_host = low32(dev);
-      const bool low = (flags & AMDGPU_VA_RANGE_32_BIT) && pending->offset + pending->size <= dev->low_vram;
-      if ((flags & AMDGPU_VA_RANGE_32_BIT) && !low && (pending->offset >= HOST_OFFSET) != want_host) {
+      /* on Navi 22 a host window above 4 GiB (Pi 5) has no 32-bit addresses, VRAM's start does */
+      const bool want_host = low32(dev) && !(dev->low_vram && dev->host_mc >> 32);
+      bool low = (flags & AMDGPU_VA_RANGE_32_BIT) && pending->offset + pending->size <= dev->low_vram;
+      const bool misplaced = dev->low_vram && !want_host ? !low : (pending->offset >= HOST_OFFSET) != want_host;
+      if ((flags & AMDGPU_VA_RANGE_32_BIT) && !low && misplaced) {
          if (vram_alloc(dev, want_host ? HEAP_GTT : HEAP_VRAM, pending->size, pending->align, &offset)) {
             heap_free(dev, pending->offset, pending->size);
             pending->offset = offset;
+            low = offset + pending->size <= dev->low_vram;
          } else {
-            LOG("no room for a 32-bit buffer of %llu bytes in GTT (AC_PECTIN_GTT_MB)\n",
-                (unsigned long long)pending->size);
+            LOG("no room for a 32-bit buffer of %llu bytes in %s\n", (unsigned long long)pending->size,
+                want_host ? "GTT (AC_PECTIN_GTT_MB)" : "VRAM (AC_PECTIN_HEAP_MB)");
             pending = NULL;
             free(va);
             return -ENOMEM;

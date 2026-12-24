@@ -1485,7 +1485,8 @@ struct Kernel {
     std::vector<uint32_t> code;
 };
 
-bool load_paco(const char *path, Kernel &k, bool gfx10) {
+bool load_paco(const char *path, Kernel &k, const Bus &bus) {
+    const uint32_t gfx = bus.gfx11 ? PACO_GFX11 : bus.gfx10 ? PACO_GFX10 : PACO_GFX8;
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
@@ -1503,8 +1504,8 @@ bool load_paco(const char *path, Kernel &k, bool gfx10) {
         ok = false;
     } else if (!ok) {
         fprintf(stderr, "%s: not a pectin-aco kernel (version %u)\n", path, PACO_VERSION);
-    } else if (k.h.gfx != (gfx10 ? PACO_GFX10 : PACO_GFX8)) {
-        fprintf(stderr, "%s: compiled for GFX%u; use pectin-aco --gfx %u\n", path, k.h.gfx, gfx10 ? 10u : 8u);
+    } else if (k.h.gfx != gfx) {
+        fprintf(stderr, "%s: compiled for GFX%u; use pectin-aco --gfx %u\n", path, k.h.gfx, gfx);
         ok = false;
     } else if (k.h.user_sgprs != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
         fprintf(stderr, "%s: needs scratch, more threadgroup memory or another ABI than run-kernel provides\n", path);
@@ -1666,7 +1667,7 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
         return 2;
     }
     Kernel k;
-    if (!load_paco(path, k, bus.gfx10)) return 1;
+    if (!load_paco(path, k, bus)) return 1;
     static_assert(kBufferOffset + (128u << 10) <= kTocOffset, "buffers overlap the SMU table");
     static_assert(kBufferSpace >= (128u << 10));
     printf("%s: %u dwords, threadgroup %ux%ux%u, buffers 0x%x, RSRC1 0x%08x RSRC2 0x%08x\n", path, k.h.code_dw,
@@ -1683,7 +1684,7 @@ int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check) {
         return 2;
     }
     Kernel k;
-    if (!load_paco(path, k, bus.gfx10)) return 1;
+    if (!load_paco(path, k, bus)) return 1;
     Gpu g{bus};
     g.fbStart = bus.fbMc;
     g.area = bus.area;
