@@ -395,7 +395,7 @@ void write_pipe0(const Gpu &g, const windfall::Mode &m) {
         P0(DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_C, change), P0(DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_D, change),
         P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A, urgent), P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_B, urgent),
         P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_C, urgent), P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_D, urgent),
-        {state, (g.rd(state) & ~0x33u) | 2},             // no self-refresh; clock changes as the watermarks say
+        {state, gfx10Experiment & 2 ? g.rd(state) : (g.rd(state) & ~0x33u) | 2},             // no self-refresh; clock changes as the watermarks say
         {requests, g.rd(requests) | 0x1ffu << 12},       // no limit on requests (hubbub3_program_watermarks)
         P0(DCHUBBUB_ARB_SAT_LEVEL, 60 * 100 / div),
         P0(HUBP0_HUBP_CLK_CNTL, 0x00f11111), P0(DPP_TOP0_DPP_CONTROL, 0x70000010), P0(OPP_PIPE0_OPP_PIPE_CONTROL, 1),
@@ -588,13 +588,13 @@ bool allow_memory_changes(const Gpu &g, const windfall::Mode &m) {
     const double blank = (double(startup) - prefetch - 1) * lineUs;
     if (blank < kBlankSlack) {
         printf("  the memory clock stays high: %.0f us between frames, %u needed\n", std::max(blank, 0.0), kBlankSlack);
-        return true;
+        return count_display(g, false);
     }
     g.wr(REG(DMU, DCHUBBUB_TEST_DEBUG_INDEX), 0xb); // hubbub1_verify_allow_pstate_change_high
     unsigned allowed = 0, looks = 0;
     for (; looks < 1000; ++looks, sleep_us(50)) allowed += g.rd(REG(DMU, DCHUBBUB_TEST_DEBUG_DATA)) >> 30 & 1;
     printf("  the display allows memory clock changes in %u of %u looks\n", allowed, looks);
-    return !allowed || free_memory_clock(g, true);
+    return count_display(g, allowed > 0);
 }
 #endif
 
@@ -604,7 +604,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall
     printf("Setting %ux%u at %.2f Hz, %.2f MHz, %s\n", m.hdisplay, m.vdisplay, m.millihertz() / 1000.0, m.clock / 1000.0,
            monitor_there(g, port) ? "for the connected monitor" : "without a monitor");
 #if !DCN32
-    if (!free_memory_clock(g, false)) return false;
+    if (!hold_memory_clock(g)) return false;
 #endif
     const uint32_t hub = REG(DMU, HUBP0_DCHUBP_CNTL), otg = REG(DMU, OTG0_OTG_CONTROL), clock = REG(DMU, OTG0_OTG_CLOCK_CONTROL);
     if (g.rd(otg) & 1) {
@@ -865,7 +865,7 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     printf("%ux%u test pattern on pipe %d: %s%s\n", w, h, pipe, on ? "the timing generator runs" : "NOT shown",
            dry ? ", but the pipe RUNS DRY" : "");
 #if !DCN32
-    if (!(ours ? allow_memory_changes(g, mode) : free_memory_clock(g, false))) return 1;
+    if (!(ours ? allow_memory_changes(g, mode) : hold_memory_clock(g) && count_display(g, false))) return 1;
 #endif
     return on && !dry ? 0 : 1;
 }

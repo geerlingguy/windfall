@@ -744,15 +744,21 @@ bool wait_highest_memory(const Gpu &g) {
 
 // The memory answers nobody while its clock changes. With a display counted, the SMU waits for the display engine's
 // permission first, which comes only in a blank long enough (allow_memory_changes in navi_display.inc).
-bool free_memory_clock(const Gpu &g, bool free) {
-    constexpr uint32_t kNumOfDisplays = 0xe;
+bool clocks_memory(const Gpu &g) { // false: boot clocks
     uint64_t on = 0;
+    return g.rd(REG(MP0, MP0_SMN_C2PMSG_81)) && smu_features(g, on) && on >> FEATURE_DPM_UCLK_BIT & 1;
+}
+bool hold_memory_clock(const Gpu &g) { return !clocks_memory(g) || (memory_floor(g, ~0u, true) && wait_highest_memory(g)); }
+int gfx10Experiment = 0; // EXPERIMENT: 1 no display counted while the clock is held, 2 self-refresh as it was, 4 never count
+// The display stays counted, also if its mode forbids changes (dcn30_update_clocks).
+bool count_display(const Gpu &g, bool free) {
+    constexpr uint32_t kNumOfDisplays = 0xe;
     uint32_t out = 0;
-    if (!g.rd(REG(MP0, MP0_SMN_C2PMSG_81)) || !smu_features(g, on) || !(on >> FEATURE_DPM_UCLK_BIT & 1)) return true; // boot clocks
-    if (!free && (!memory_floor(g, ~0u, true) || !wait_highest_memory(g))) return false;
-    if (!display_message(g, kNumOfDisplays, free, out)) {
+    if (!clocks_memory(g)) return true;
+    const uint32_t count = free || !(gfx10Experiment & 1);
+    if (!(gfx10Experiment & 4) && !display_message(g, kNumOfDisplays, count, out)) {
         printf("  SMU: number of displays FAILED, response 0x%x\n", g.rd(REG(MP1, MP1_SMN_C2PMSG_52)));
-        return !free;
+        return true; // the clock stays held
     }
     return !free || memory_floor(g, 0, true);
 }
@@ -1285,6 +1291,7 @@ bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     return ok;
 }
 
+void gfx10_experiment(int bits) { gfx10Experiment = bits; } // EXPERIMENT
 int gfx10_display_status(const Bus &bus) { return display_status(bus); }
 int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want,
                   wf_display *follow) {
