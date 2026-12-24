@@ -39,6 +39,16 @@ bool find_hdmi(const Gfx10Vbios &vbios, Hdmi &out) {
     printf("The VBIOS lists no HDMI port this code can use\n");
     return false;
 }
+// The port, with its hot-plug pin switched on: without UEFI nothing else does it (dcn10_link_encoder_enable_hpd).
+bool open_hdmi(const Gpu &g, const Gfx10Vbios &vbios, Hdmi &out) {
+    if (!find_hdmi(vbios, out)) return false;
+    const uint32_t control = DCN_REG(HPD, DC_HPD_CONTROL, out.hpd), on = 1u << 28; // DC_HPD_EN
+    if (!(g.rd(control) & on)) {
+        g.wr(control, g.rd(control) | on);
+        sleep_us(20000);
+    }
+    return true;
+}
 bool monitor_there(const Gpu &g, const Hdmi &port) { return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, port.hpd)) >> 1 & 1; }
 
 // Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
@@ -370,7 +380,7 @@ bool set_monitor_scrambling(const Gpu &g, const Hdmi &port, bool on) {
 
 bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall::Mode &m, const windfall::Monitor *monitor) {
     Hdmi port{};
-    if (!find_hdmi(vbios, port) || !start_dmub(g, fwDir, vbios)) return false;
+    if (!open_hdmi(g, vbios, port) || !start_dmub(g, fwDir, vbios)) return false;
     printf("Setting %ux%u at %.2f Hz, %.2f MHz, %s\n", m.hdisplay, m.vdisplay, m.millihertz() / 1000.0, m.clock / 1000.0,
            monitor_there(g, port) ? "for the connected monitor" : "without a monitor");
     const uint32_t hub = REG(DMU, HUBP0_DCHUBP_CNTL), otg = REG(DMU, OTG0_OTG_CONTROL), clock = REG(DMU, OTG0_OTG_CLOCK_CONTROL);

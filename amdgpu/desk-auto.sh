@@ -53,6 +53,14 @@ gfx_init() {
 last=""
 moded="" # connectors whose modes are set; a retry after a quick failure keeps them
 while :; do
+    # Something else starts the GPU (windfall start): its card is not to be read before that is done.
+    if [ $scanout_only = 1 ] && [ ! -f "$gfxargs" ] && ! "$name" gfx-ready; then
+        [ "$last" = starting ] || echo "$(date '+%H:%M:%S') waiting for the GPU to start"
+        last=starting
+        moded=""
+        sleep 3
+        continue
+    fi
     cons=$(pick)
     if [ -z "$cons" ]; then
         [ "$last" = waiting ] || echo "$(date '+%H:%M:%S') waiting for a display on an HDMI/DVI port"
@@ -61,11 +69,11 @@ while :; do
         sleep 3
         continue
     fi
+    gfx_init # first: an RX 6700 XT sets no mode before it
     if [ "$cons" != "$moded" ]; then
         modeset_all "$cons" "$moded" || { sleep 5; continue; }
         moded=$cons
     fi
-    gfx_init
     echo "$(date '+%H:%M:%S') mirroring the main display"
     started=$(date +%s)
     # --scanout costs WindowServer nothing; older kernels lack it, so fall back to screen capture.

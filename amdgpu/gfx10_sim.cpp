@@ -312,6 +312,7 @@ struct Card {
                 reg[state] = v >> 8 & 1 ? 2u << 30 : 0;
             }
         if (r == REG(DMU, DENTIST_DISPCLK_CNTL)) reg[r] = v | 3u << 19;
+        if (r == REG(DMU, HPD3_DC_HPD_CONTROL)) reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = v >> 28 & 1 ? 0x12 : 0;
         if (r == REG(DMU, OTG0_OTG_CLOCK_CONTROL)) reg[r] = v | (v & 1) << 8;
         if (r == REG(DMU, OTG0_OTG_CONTROL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
         if (r == REG(DMU, DMCUB_GPINT_DATAIN1) && v == 0x10020000) reg[REG(DMU, DMCUB_SCRATCH7)] = 0xdeaddead;
@@ -460,7 +461,7 @@ struct Card {
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK | CP_ME_CNTL__CE_HALT_MASK;
         reg[REG(GC, CP_MEC_CNTL)] = CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK;
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
-        reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12, reg[REG(DMU, DC_I2C_ARBITRATION)] = 1, reg[REG(DMU, DMCUB_CNTL)] = 0x1900c6;
+        reg[REG(DMU, DC_I2C_ARBITRATION)] = 1, reg[REG(DMU, DMCUB_CNTL)] = 0x1900c6;
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
     }
@@ -530,6 +531,36 @@ bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
     return true;
 }
 
+// What the Pi's mirror does with the 1920x1080 picture: flips, the cursor, and the hot-plug pin.
+bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu::Gfx10Vbios &vbios) {
+    pectin::amdgpu::Gfx10Screen s;
+    const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
+    if (pectin::amdgpu::gfx10_display_port(bus, vbios) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.pipe || s.hpd != 3 ||
+        s.width != 1920 || s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home ||
+        s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536)) // the hub's timer runs at 50 MHz
+        return false;
+    uint32_t &inUse = c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE)];
+    inUse = uint32_t(home);
+    if (pectin::amdgpu::gfx10_flip_pending(bus, s)) return false;
+    pectin::amdgpu::gfx10_flip(bus, s, other);
+    if (!pectin::amdgpu::gfx10_flip_pending(bus, s) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.shown != other) return false;
+    inUse = uint32_t(other);
+    if (pectin::amdgpu::gfx10_flip_pending(bus, s)) return false;
+    pectin::amdgpu::gfx10_flip(bus, s, home), inUse = uint32_t(home);
+    pectin::amdgpu::gfx10_cursor(bus, s, other, -5, 600);
+    const bool drawn = c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 && c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] == 0x21 &&
+                       c.reg[REG(DMU, CURSOR0_0_CURSOR_SURFACE_ADDRESS)] == uint32_t(other) &&
+                       c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] == 600 && c.reg[REG(DMU, CURSOR0_0_CURSOR_HOT_SPOT)] == 5u << 16;
+    pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
+    if (!drawn || c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 || c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] & 1) return false;
+    uint32_t &pin = c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)];
+    const uint32_t before = pin;
+    pin = 0;
+    const bool gone = !pectin::amdgpu::gfx10_plugged(bus, s);
+    pin = before;
+    return gone && pectin::amdgpu::gfx10_plugged(bus, s);
+}
+
 // The HDMI port as this card's VBIOS lists it, then the display firmware and its commands.
 bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pectin::amdgpu::Gfx10Vbios vbios) {
     std::vector<uint8_t> objects(37), pins(4 + 3 * 8);
@@ -572,6 +603,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
              {REG(DMU, DPG0_DPG_DIMENSIONS), 0x07800438}, {REG(DMU, DSCL0_RECOUT_SIZE), 0x04380780},
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
+    if (!check_screen(c, bus, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // 4K at 60 Hz: 594 MHz, HDMI mode, scrambled at both ends, the display clocks raised with the SMU's consent
     c.display.clear();
     const std::vector<uint32_t> fast{1, 60, 0x04020000, 0, 0x104, 2, 16, 5940000, 0x00031e14, 0,
