@@ -29,7 +29,6 @@ struct Gfx10Power {
     uint32_t limitW = 0;    // 0: the card's own limit
     uint32_t maxMHz = 0;    // engine clock; 0: the card's own
     uint64_t features = 0;  // SMU feature bits instead of ours
-    bool memoryHigh = false; // Navi 32: hold the memory at its highest clock; Navi 22 always does
 };
 
 // CONFIG_MEMSIZE in MiB: 0 before the card is posted.

@@ -804,8 +804,8 @@ bool start_power(const Gpu &g, const Gfx10Power &power) {
         printf("  a power, temperature or fan limit did not come on\n");
         ok = false;
     }
-    // The SMU raises the memory clock under load. A change stalls memory for less than the display's buffer lasts.
-    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) ok = memory_floor(g, power.memoryHigh ? ~0u : 0);
+    // Held at its highest clock: the SMU raises it too late for short work (Geekbench Metal 97906 instead of 115410).
+    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) ok = memory_floor(g, ~0u);
     // PPT0 on mains power; the card's own limit is the most this asks for
     if (ok && power.limitW)
         ok = smu_call(g, "power limit", PPSMC_MSG_SetPptLimit, std::min(power.limitW, watts));
