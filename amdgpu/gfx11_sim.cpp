@@ -421,7 +421,7 @@ struct Card {
         const uint32_t ip = 64, die = ip + 80;
         p32(0, 0x28211407), p16(12, ip);
         p32(ip, 0x53445049), p16(ip + 4, 3), p16(ip + 12, 1), p16(ip + 16, die);
-        p16(die + 2, kIps);
+        p16(die + 2, kIps + 16);
         uint32_t o = die + 4;
         for (const Block &b : kBlocks) {
             const uint8_t rev = fault == OTHER_HUB && b.hwid == 34 ? 2 : b.rev;
@@ -429,6 +429,7 @@ struct Card {
             for (size_t k = 0; k < b.base.size(); ++k) p32(o + 8 + 4 * k, b.base[k]);
             o += 8 + 4 * uint32_t(b.base.size());
         }
+        for (uint32_t i = 0; i < 16; ++i, o += 8) p16(o, 150), t[o + 2] = uint8_t(i), t[o + 4] = 8; // memory controllers
         p16(20, o);
         p32(o, 0x4347), p16(o + 4, 1), p16(o + 6, 2);
         const uint32_t gc[] = {3, 5, 0, 4}; // the W7700 has 24 WGPs in three engines; the rest is left out
@@ -437,6 +438,9 @@ struct Card {
         const uint32_t caches[] = {32, 1, 32, 16, 1, 256, 4096}; // KiB where they are sizes
         for (uint32_t i = 0; i < 7; ++i) p32(o + 12 + 4 * (23 + i), caches[i]);
         o += 12 + 30 * 4;
+        p16(44, o);
+        p32(o, 0x4c4c414d), p16(o + 4, 1), p32(o + 12, 0x400000);
+        o += 48;
         p16(10, o);
         uint32_t sum = 0;
         for (uint32_t i = 10; i < o; ++i) sum += t[i];
@@ -643,7 +647,7 @@ int main(int argc, char **argv) {
             for (int c; (c = fgetc(in)) != EOF;) text += char(c);
             fclose(in);
         }
-        for (const char *line : {"gc_version 11 0 3\n", "gl1c_kib 256\n", "gl2c_kib 4096\n", "vram_mib 16368\n", "low_vram_mib 2636\n", "wgps 1 0 0x1f\n", "wgps 1 1 0x0\n",
+        for (const char *line : {"gc_version 11 0 3\n", "gl1c_kib 256\n", "gl2c_kib 4096\n", "l3_mib 64\n", "vram_mib 16368\n", "low_vram_mib 2636\n", "wgps 1 0 0x1f\n", "wgps 1 1 0x0\n",
                                  "rb_mask 0xf3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);

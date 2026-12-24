@@ -190,6 +190,17 @@ bool read_discovery(Gpu &g, bool verbose) {
             at += 8 + 4u * bases;
         }
     }
+    // amdgpu_discovery_get_mall_info: so much L3 at each memory controller that the harvest table leaves
+    const uint32_t harvest = b.u16(28), mallTable = b.u16(44);
+    if (harvest && b.u32(harvest) == 0x56524148) // HARVEST_TABLE_SIGNATURE
+        for (unsigned i = 0; i < 32 && umcs; ++i) umcs -= b.u16(harvest + 8 + 4 * i) == 150;
+    if (mallTable && b.u32(mallTable) == 0x4c4c414d) {
+        const unsigned version = b.u16(mallTable + 4);
+        const uint32_t each = b.u32(mallTable + 12), twice = b.u32(mallTable + 16), half = b.u32(mallTable + 20);
+        for (unsigned i = 0; i < umcs && i < 32; ++i)
+            g.mall += version == 2 ? each : version != 1 ? 0 : twice >> i & 1 ? each * 2 : half >> i & 1 ? each / 2 : each;
+        if (verbose) printf("  L3 table version %u: 0x%x bytes at each of %u controllers, 0x%x, 0x%x\n", version, each, umcs, twice, half);
+    }
     printf("IP discovery:");
     bool all = true;
     for (const IpInfo &ip : g_ip) {
@@ -202,12 +213,6 @@ bool read_discovery(Gpu &g, bool verbose) {
         if (b.u16(gcTable + 6) >= 2)
             for (unsigned i = 0; i < 7; ++i) g.caches[i] = b.u32(gcTable + 12 + 4 * (23 + i));
     }
-    // amdgpu_discovery_get_mall_info: so much L3 at each memory controller that the harvest table leaves
-    const uint32_t harvest = b.u16(28), mallTable = b.u16(44);
-    if (harvest && b.u32(harvest) == 0x56524148) // HARVEST_TABLE_SIGNATURE
-        for (unsigned i = 0; i < 32 && umcs; ++i) umcs -= b.u16(harvest + 8 + 4 * i) == 150;
-    if (mallTable && b.u32(mallTable) == 0x4c4c414d && b.u16(mallTable + 4) == 2) // mall_info_v2_0
-        g.mall = uint64_t(b.u32(mallTable + 12)) * umcs;
     printf("; L2 %u KiB, L3 %llu MiB", g.caches[6], (unsigned long long)g.mall >> 20);
     printf("\n");
     return all;
