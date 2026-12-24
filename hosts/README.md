@@ -9,7 +9,7 @@ Each host sets these in its glue header, and the kernel reports them in INFO so 
 | Host memory | `HOSTALLOC`: 16 MiB contiguous regions | `HOST`: a 256 MiB window the loader reserves below 4 GiB |
 | AGP aperture | `windfall-amdgpu gfx-init` | the kernel, at `HANDOFF` |
 | Service | IOGPU when IOGPUFamily is there | IOAccelerator |
-| Posting | the kext, before publish; Navi 22: `windfall-amdgpu gfx-init` | `windfall-amdgpu post`, after publish |
+| Posting | the kext, before publish; Navi: `windfall-amdgpu gfx-init` | `windfall-amdgpu post`, after publish |
 | Desktop | radeonsi renderer behind a switch, else the Pi's GPU; VRAM scanout | radeonsi renderer + cursor and flips |
 
 A host without the slot builds `kernel/windfall_accel.cpp` and `kernel/atom_bios.cpp` with `kernel/`, `include/` and its
