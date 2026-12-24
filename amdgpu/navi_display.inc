@@ -271,6 +271,10 @@ constexpr uint64_t kDmub = 208 * kMiB, kDmubWindow = 0x10000, kDmubRom = kDmub +
 constexpr uint32_t kInboxBytes = 0x2000, kInboxCmd = 64;
 constexpr uint32_t kDmubCw3 = 0x63000000, kDmubCw4 = 0x64000000, kDmubCw5 = 0x65000000, kDmubCw6 = 0x66000000;
 
+// Navi 48's firmware wants 0x10040 bytes of trace and 0x19f40 of state (dmub_fw_meta_info), and stops without them
+constexpr uint64_t kDmubState = kDmub + (DCN41 ? 8 : 3) * kDmubWindow;
+constexpr uint32_t kDmubTraceBytes = DCN41 ? 0x10040 : 0x10000, kDmubStateBytes = DCN41 ? 0x20000 : 0x10000;
+
 bool dmub_runs(const Gpu &g) {
     return (g.rd(REG(DMU, DMCUB_SCRATCH0)) & 3) == 3 && g.rd(REG(DMU, DMCUB_INBOX1_BASE_ADDRESS)) == kDmubCw4 &&
            (uint64_t(g.rd(REG(DMU, DMCUB_REGION3_CW4_OFFSET_HIGH))) << 32 | g.rd(REG(DMU, DMCUB_REGION3_CW4_OFFSET))) ==
@@ -338,6 +342,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
 
     // dmub_dcn30_setup_windows; the PSP set up windows 0 and 1 (code and stack) itself
     g.fill(kDmub, 5 * kDmubWindow, 0);
+    g.fill(kDmubState, kDmubStateBytes, 0);
     g.copy(kDmubRom, vbios.rom, vbios.romBytes);
     if (bss && !DCN32) g.copy(kDmub + 4 * kDmubWindow, file.data() + at + code, bss);
     g.flush();
@@ -354,8 +359,8 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     if (!DCN32) WINDOW(2, kDmub + 4 * kDmubWindow, 0x60000000 + code - 0x200, bss); // PSP_HEADER_BYTES and PSP_FOOTER_BYTES
     WINDOW(3, kDmubRom, kDmubCw3, vbios.romBytes);
     WINDOW(4, kDmub + kDmubWindow, kDmubCw4, 2 * kInboxBytes);
-    WINDOW(5, kDmub + 2 * kDmubWindow, kDmubCw5, kDmubWindow);
-    WINDOW(6, kDmub + 3 * kDmubWindow, kDmubCw6, kDmubWindow);
+    WINDOW(5, kDmub + 2 * kDmubWindow, kDmubCw5, kDmubTraceBytes);
+    WINDOW(6, kDmubState, kDmubCw6, kDmubStateBytes);
 #undef WINDOW
 #if DCN41 // the state it shares with the driver, 0x600 bytes
     const uint64_t shared = g.mc(kDmub + 4 * kDmubWindow);
@@ -366,9 +371,9 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     const uint64_t trace = g.mc(kDmub + 2 * kDmubWindow);
     g.wr(REG(DMU, DMCUB_REGION5_OFFSET), uint32_t(trace));
     g.wr(REG(DMU, DMCUB_REGION5_OFFSET_HIGH), uint32_t(trace >> 32));
-    g.wr(REG(DMU, DMCUB_REGION5_TOP_ADDRESS), 1u << 31 | (kDmubWindow - 1));
+    g.wr(REG(DMU, DMCUB_REGION5_TOP_ADDRESS), 1u << 31 | (kDmubTraceBytes - 1));
     g.wr(REG(DMU, DMCUB_OUTBOX0_BASE_ADDRESS), 0xa0000010); // DMUB_REGION5_BASE + TRACE_BUFFER_ENTRY_OFFSET
-    g.wr(REG(DMU, DMCUB_OUTBOX0_SIZE), kDmubWindow - 0x10);
+    g.wr(REG(DMU, DMCUB_OUTBOX0_SIZE), kDmubTraceBytes - 0x10);
     g.wr(REG(DMU, DMCUB_INBOX1_BASE_ADDRESS), kDmubCw4);
     g.wr(REG(DMU, DMCUB_INBOX1_SIZE), kInboxBytes);
     g.wr(REG(DMU, DMCUB_OUTBOX1_BASE_ADDRESS), kDmubCw4 + kInboxBytes);
@@ -384,11 +389,8 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     if (!ok) {
         printf("  CNTL 0x%08x CNTL2 0x%08x SEC_CNTL 0x%08x SOFT_RESET 0x%08x\n", g.rd(cntl), g.rd(reset),
                g.rd(REG(DMU, DMCUB_SEC_CNTL)), g.rd(soft));
-        printf("  code window: 0x%08x%08x at 0x%08x to 0x%08x; stack window: 0x%08x%08x at 0x%08x to 0x%08x\n",
-               g.rd(REG(DMU, DMCUB_REGION3_CW0_OFFSET_HIGH)), g.rd(REG(DMU, DMCUB_REGION3_CW0_OFFSET)),
-               g.rd(REG(DMU, DMCUB_REGION3_CW0_BASE_ADDRESS)), g.rd(REG(DMU, DMCUB_REGION3_CW0_TOP_ADDRESS)),
-               g.rd(REG(DMU, DMCUB_REGION3_CW1_OFFSET_HIGH)), g.rd(REG(DMU, DMCUB_REGION3_CW1_OFFSET)),
-               g.rd(REG(DMU, DMCUB_REGION3_CW1_BASE_ADDRESS)), g.rd(REG(DMU, DMCUB_REGION3_CW1_TOP_ADDRESS)));
+        printf("  it reports version 0x%08x and wrote %u bytes of trace; bad address 0x%08x\n", g.rd(REG(DMU, DMCUB_SCRATCH1)),
+               g.rd(REG(DMU, DMCUB_OUTBOX0_WPTR)), g.rd(REG(DMU, DMCUB_UNDEFINED_ADDRESS_FAULT_ADDR)));
     }
 #endif
     return ok;

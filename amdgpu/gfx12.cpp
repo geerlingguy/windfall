@@ -722,7 +722,7 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     cmd = {};
     cmd.cmd_id = GFX_CMD_ID_AUTOLOAD_RLC;
     if (!psp_command(g, "start RLC autoload", cmd)) return false;
-    // Before the SMU's features run, as in Linux: loaded later, it doesn't start (navi48-11)
+    // Before the SMU's features run, as in Linux
     if (at + fw.dmub.data.size() > kImagesEnd || !load_ip_firmware(g, fw.dmub, at)) return false;
     return fw.regList.data.empty() || load_ip_firmware(g, fw.regList, kPspBuf); // psp_rl_load
 }
