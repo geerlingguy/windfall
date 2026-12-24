@@ -90,6 +90,7 @@ Metal compute apps can now use the card. Check it with `/usr/local/windfall/pola
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
 | Show the desktop on the card's HDMI port | `sudo windfall mirror on` |
 | Let the card draw the desktop (needs a [recording](#card-recording); keep the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
+| The same on an RX 6700 XT, which needs no recording | `sudo windfall desktop on`, then restart |
 | Go back to the Pi's GPU for the desktop | `sudo windfall desktop off`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
 

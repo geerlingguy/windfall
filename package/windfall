@@ -5,8 +5,8 @@
 #   sudo ./windfall install [--gfx-init "ARGS"]   install or update; ARGS: extra pectin-amdgpu gfx-init arguments
 #   windfall status
 #   sudo windfall mirror on | off                 show the desktop on the card's own HDMI port too
-#   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop (needs a recording of the card)
-#   sudo windfall desktop off
+#   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop, with a recording of the card
+#   sudo windfall desktop on | off                on: with the last recording, or on an RX 6700 XT, which needs none
 #   sudo windfall uninstall
 #
 # Each takes effect at the next restart, except mirror. A new Pectin or Malum kernel comes without Windfall: run
@@ -222,10 +222,14 @@ mirror() { # on|off, for the user who ran sudo
 desktop() {
     [ -x "$ROOT/windfall-desktop" ] || die "install Windfall first"
     if [ "$1" = off ]; then exec "$ROOT/windfall-desktop" off; fi
-    [ -f "$1" ] || die "$1: no such recording"
     [ -x "$ROOT/malum_gpud" ] || die "this package was built without the desktop renderer (malum_gpud)"
-    cp "$1" "$ROOT/card.rec.new"
-    mv "$ROOT/card.rec.new" "$ROOT/card.rec"
+    if [ "$1" = on ]; then # the last recording, or none: gfx-init describes an RX 6700 XT
+        [ -f "$ROOT/card.rec" ] || [ -f "$ROOT/card.txt" ] || die "this card needs a recording: desktop CARD.REC"
+    else
+        [ -f "$1" ] || die "$1: no such recording"
+        cp "$1" "$ROOT/card.rec.new"
+        mv "$ROOT/card.rec.new" "$ROOT/card.rec"
+    fi
     if [ -n "${2:-}" ]; then cp "$2" "$ROOT/pipelines.bin"; fi
     [ -f "$ROOT/pipelines.bin" ] || : >"$ROOT/pipelines.bin"
     "$ROOT/windfall-desktop" install "$ROOT"
@@ -253,6 +257,6 @@ uninstall) need_root; uninstall_all ;;
 status) status ;;
 start) need_root; start_card ;;
 mirror) need_root; mirror "${2:-}" ;;
-desktop) need_root; [ $# -ge 2 ] || die "desktop CARD.REC [PIPELINES] | off"; desktop "$2" "${3:-}" ;;
+desktop) need_root; [ $# -ge 2 ] || die "desktop on | CARD.REC [PIPELINES] | off"; desktop "$2" "${3:-}" ;;
 *) sed -n '3,13s/^# \{0,1\}//p' "$self"; exit 2 ;;
 esac
