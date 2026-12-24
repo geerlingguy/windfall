@@ -5,7 +5,7 @@
  * The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.):
  * amdgpu_discovery.c, mmhub_v3_0.c and gfxhub_v3_0_3.c (memory hubs), psp_v13_0.c and amdgpu_psp.c (PSP),
  * amdgpu_ucode.h (firmware headers), gfx_v11_0.c (RS64 command processor, the legacy path of cp_gfx_resume) and
- * smu_v13_0_0_ppt.c (power management). Registers, packets, the clear state and the SMU's tables come from Linux's
+ * smu_v13_0_0_ppt.c (power management); navi_video.inc names its own. Registers, packets, the clear state and the SMU's tables come from Linux's
  * own MIT headers, downloaded by pm/fetch.sh.
  *
  * What differs from Navi 22 (gfx10.cpp):
@@ -20,6 +20,7 @@
 #include "gfx11.hpp"
 #include "modes.hpp"
 #include "soc15.hpp"
+#include "vcn_encode.hpp"
 #include "windfall_gfx10_pm4.h" // GFX11 kept these packets
 
 #include <algorithm>
@@ -35,6 +36,8 @@
 #include "asic_reg/mp/mp_13_0_0_offset.h"
 #include "asic_reg/nbio/nbio_4_3_0_offset.h"
 #include "asic_reg/nbio/nbio_4_3_0_sh_mask.h"
+#include "asic_reg/vcn/vcn_4_0_0_offset.h"
+#include "asic_reg/vcn/vcn_4_0_0_sh_mask.h"
 #include "amdgpu/nvd.h"
 #undef PACKET3 // the header's is a signed int
 #define PACKET3(op, n) (3u << 30 | ((op) & 0xffu) << 8 | ((n) & 0x3fffu) << 16)
@@ -95,17 +98,19 @@ constexpr uint32_t kMtypeUc = 3;                 // navi10_enum.h MTYPE_UC
 // Known before the discovery table is read (amdgpu_discovery.c)
 constexpr uint32_t kConfigMemsize = 0xde3, kBootStatus = 0x16061; // mmRCC_CONFIG_MEMSIZE, mmMP0_SMN_C2PMSG_33
 
-enum Ip { GC, MMHUB, NBIO, MP0, MP1, DMU, kIps };
+enum Ip { GC, MMHUB, NBIO, MP0, MP1, DMU, VCN, kIps };
 struct IpInfo {
     const char *name;
     uint16_t hwid; // soc15_hw_ip.h
     bool found;
     uint32_t base[6];
     uint8_t major, minor, rev;
+    uint8_t inst; // of the video blocks, the first that can encode
 };
 IpInfo g_ip[kIps] = { // all bases come from the card
-    {"GC", 11, false, {}, 0, 0, 0},   {"MMHUB", 34, false, {}, 0, 0, 0}, {"NBIO", 108, false, {}, 0, 0, 0},
-    {"MP0", 255, false, {}, 0, 0, 0}, {"MP1", 1, false, {}, 0, 0, 0},   {"DMU", 271, false, {}, 0, 0, 0}, // the display engine (DCN)
+    {"GC", 11, false, {}, 0, 0, 0, 0},   {"MMHUB", 34, false, {}, 0, 0, 0, 0}, {"NBIO", 108, false, {}, 0, 0, 0, 0},
+    {"MP0", 255, false, {}, 0, 0, 0, 0}, {"MP1", 1, false, {}, 0, 0, 0, 0},   {"DMU", 271, false, {}, 0, 0, 0, 0}, // the display engine (DCN)
+    {"VCN", 12, false, {}, 0, 0, 0, 0}, // video; only the encoder needs it
 };
 
 #define REG(ip, name) (g_ip[ip].base[reg##name##_BASE_IDX] + reg##name)
@@ -165,6 +170,13 @@ bool read_discovery(Gpu &g, bool verbose) {
     }
     const uint32_t ipTable = b.u16(12), gcTable = b.u16(20);
     const unsigned dies = b.u16(ipTable + 12);
+    const uint32_t harvest = b.u16(28);
+    const bool harvested = harvest && b.u32(harvest) == 0x56524148; // HARVEST_TABLE_SIGNATURE
+    const auto missing = [&](uint16_t hwid, uint8_t inst) {
+        for (unsigned i = 0; harvested && i < 32; ++i)
+            if (b.u16(harvest + 8 + 4 * i) == hwid && b.u8(harvest + 10 + 4 * i) == inst) return true;
+        return false;
+    };
     unsigned umcs = 0;
     if (b.u32(ipTable) != 0x53445049 || !dies || dies > 16 || (b.u16(ipTable + 4) >= 4 && b.u8(ipTable + 78) & 1)) {
         printf("The IP discovery table has an unknown layout (version %u, %u dies)\n", b.u16(ipTable + 4), dies);
@@ -183,17 +195,19 @@ bool read_discovery(Gpu &g, bool verbose) {
             }
             umcs += hwid == 150; // UMC_HWID
             for (IpInfo &ip : g_ip) {
-                if (ip.hwid != hwid || inst || ip.found) continue;
-                ip.found = true;
-                ip.major = b.u8(at + 4), ip.minor = b.u8(at + 5), ip.rev = b.u8(at + 6);
+                if (ip.hwid != hwid || ip.found) continue;
+                const bool video = &ip == &g_ip[VCN];
+                if (video ? inst > 1 || missing(hwid, inst) || b.u8(at + 6) >> 6 == 2 : inst) continue; // 2: can't encode
+                ip.found = true, ip.inst = inst;
+                ip.major = b.u8(at + 4), ip.minor = b.u8(at + 5), ip.rev = b.u8(at + 6) & (video ? 0x3f : 0xff);
                 for (unsigned k = 0; k < 6; ++k) ip.base[k] = k < bases ? b.u32(at + 8 + 4 * k) : 0;
             }
             at += 8 + 4u * bases;
         }
     }
     // amdgpu_discovery_get_mall_info: so much L3 at each memory controller that the harvest table leaves
-    const uint32_t harvest = b.u16(28), mallTable = b.u16(44);
-    if (harvest && b.u32(harvest) == 0x56524148) // HARVEST_TABLE_SIGNATURE
+    const uint32_t mallTable = b.u16(44);
+    if (harvested)
         for (unsigned i = 0; i < 32 && umcs; ++i) umcs -= b.u16(harvest + 8 + 4 * i) == 150;
     if (mallTable && b.u32(mallTable) == 0x4c4c414d) {
         const unsigned version = b.u16(mallTable + 4);
@@ -206,7 +220,7 @@ bool read_discovery(Gpu &g, bool verbose) {
     bool all = true;
     for (const IpInfo &ip : g_ip) {
         printf(" %s %u.%u.%u%s", ip.name, ip.major, ip.minor, ip.rev, ip.found ? "" : " (MISSING)");
-        all = all && ip.found;
+        all = all && (ip.found || &ip == &g_ip[VCN]);
     }
     if (gcTable && b.u32(gcTable) == 0x4347) { // gc_info_v1_0, which the later 1.x versions begin with
         for (unsigned i = 0; i < 17; ++i) g.gc[i] = b.u32(gcTable + 12 + 4 * i);
@@ -619,7 +633,7 @@ bool create_psp_ring(const Gpu &g) {
     return ok;
 }
 
-bool psp_command(Gpu &g, const char *what, psp_gfx_cmd_resp &cmd, uint32_t *tmrBytes = nullptr) {
+bool psp_command(Gpu &g, const char *what, psp_gfx_cmd_resp &cmd, uint32_t *tmrBytes = nullptr, uint64_t *loadedAt = nullptr) {
     const uint32_t wptrReg = REG(MP0, MP0_SMN_C2PMSG_67), ringDw = kPspRingBytes / 4;
     g.copy(kPspCmd, &cmd, sizeof cmd);
     psp_gfx_rb_frame frame{};
@@ -640,11 +654,12 @@ bool psp_command(Gpu &g, const char *what, psp_gfx_cmd_resp &cmd, uint32_t *tmrB
     constexpr uint64_t resp = kPspCmd + offsetof(psp_gfx_cmd_resp, resp);
     const uint32_t status = g.vr(resp + offsetof(psp_gfx_resp, status));
     if (tmrBytes) *tmrBytes = g.vr(resp + offsetof(psp_gfx_resp, tmr_size));
+    if (loadedAt) *loadedAt = uint64_t(g.vr(resp + offsetof(psp_gfx_resp, fw_addr_hi))) << 32 | g.vr(resp + offsetof(psp_gfx_resp, fw_addr_lo));
     printf("  %-24s %s (status 0x%x)\n", what, status ? "REFUSED" : "ok", status);
     return !status;
 }
 
-bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at) {
+bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at, uint64_t *loadedAt = nullptr) {
     g.copy(at, i.data.data(), i.data.size());
     psp_gfx_cmd_resp cmd{};
     cmd.cmd_id = GFX_CMD_ID_LOAD_IP_FW;
@@ -652,7 +667,7 @@ bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at) {
     cmd.cmd.cmd_load_ip_fw.fw_phy_addr_hi = uint32_t(g.mc(at) >> 32);
     cmd.cmd.cmd_load_ip_fw.fw_size = uint32_t(i.data.size());
     cmd.cmd.cmd_load_ip_fw.fw_type = psp_gfx_fw_type(i.type);
-    return psp_command(g, i.name.c_str(), cmd);
+    return psp_command(g, i.name.c_str(), cmd, nullptr, loadedAt);
 }
 
 bool mailbox(const Gpu &g, uint32_t message, uint32_t argument, uint32_t response, uint32_t msg, uint32_t arg, uint32_t &out) {
@@ -854,6 +869,7 @@ bool display_power(const Gpu &g, uint32_t mhz) {
 #define DCN32 1
 #define OFFSET(name) reg##name
 #include "navi_display.inc"
+#include "navi_video.inc"
 
 bool print_metrics(const Gpu &g) {
     if (!table_address(g) || !smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
@@ -1415,6 +1431,12 @@ int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     }
     if (mclkMHz >= 0 && !memory_floor(g, uint32_t(mclkMHz))) return 1;
     return print_metrics(g) ? 0 : 1;
+}
+
+std::unique_ptr<VideoBlock> gfx11_video(const Bus &bus, const char *fwDir) {
+    auto v = std::make_unique<Vcn4>(bus);
+    if (!v->start(fwDir)) v.reset();
+    return v;
 }
 
 int gfx11_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check) {
