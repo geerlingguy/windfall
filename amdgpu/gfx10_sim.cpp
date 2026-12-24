@@ -68,7 +68,7 @@ struct Card {
     DpmActivityMonitorCoeffInt_t burst{};
     static constexpr uint32_t kBurstTable = TABLE_ACTIVITY_MONITOR_COEFF | WORKLOAD_PPLIB_CUSTOM_BIT << 16;
     uint32_t memory = 500, userMemory = 500; // MHz it is held at, for the display and for the user
-    uint32_t displays = 0, looks = 0;
+    uint32_t clock = 500, displays = 0, looks = 0; // the clock moves a step with each look at the metrics
     uint32_t held[PPCLK_COUNT] = {}; // the display's clocks
     std::vector<uint8_t> i2c; // the I2C block's buffer
     uint32_t i2cAt = 0, i2cWritten = 0;
@@ -359,6 +359,7 @@ struct Card {
             const uint32_t clk = arg >> 16;
             if (v == 0xe) { // number of displays
                 if (arg > 1 || (arg && !blank_allows())) bad("the SMU waits for a display that never lets it", arg);
+                if (!arg && clock < memory) bad("the mode changes during a change of the memory clock", clock);
                 displays = arg;
                 reg[REG(MP1, MP1_SMN_C2PMSG_52)] = 1;
                 return;
@@ -442,6 +443,8 @@ struct Card {
             if (arg != TABLE_SMU_METRICS) bad("a table the SMU does not have", arg);
             auto *m = reinterpret_cast<SmuMetrics_V2_t *>(at(driver));
             memset(m, 0, sizeof *m);
+            clock = std::min(clock + 100, std::max(memory, userMemory));
+            m->CurrClock[PPCLK_UCLK] = clock;
             m->CurrClock[PPCLK_GFXCLK] = 2500, m->AverageSocketPower = 150;
             break;
         }

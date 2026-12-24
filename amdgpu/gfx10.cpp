@@ -714,8 +714,32 @@ bool memory_floor(const Gpu &g, uint32_t mhz, bool display) {
     mhz = std::clamp(mhz, lo, hi);
     if (!smu_call(g, "set the memory clock", display ? PPSMC_MSG_SetHardMinByFreq : PPSMC_MSG_SetSoftMinByFreq, clk | mhz))
         return false;
-    printf("  memory clock %u to %u MHz%s\n", mhz, hi, display ? " for the display" : "");
+    printf(display ? "  the display allows memory clocks of %u to %u MHz\n" : "  memory clock %u to %u MHz\n", mhz, hi);
     return true;
+}
+
+// The layout is that of Navi 22 firmware from 65.45.0 on (sienna_cichlid_get_smu_metrics_data).
+bool read_metrics(const Gpu &g, SmuMetrics_V2_t &m) {
+    if (!smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
+    g.invalidate();
+    for (size_t i = 0; i < sizeof m; i += 4) {
+        const uint32_t v = g.vr(kSmuTable + i);
+        memcpy(reinterpret_cast<uint8_t *>(&m) + i, &v, 4);
+    }
+    return true;
+}
+
+// Under a mode that never gives its permission, the SMU would wait for ever with a change it had begun (seen at 720p120).
+bool wait_highest_memory(const Gpu &g) {
+    uint32_t hi = 0;
+    if (!smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, uint32_t(PPCLK_UCLK) << 16, &hi)) return false;
+    SmuMetrics_V2_t m{};
+    for (unsigned i = 0; i < 100; ++i, sleep_us(10000)) {
+        if (!read_metrics(g, m)) return false;
+        if (m.CurrClock[PPCLK_UCLK] + hi / 100 >= hi) return true;
+    }
+    printf("  the memory clock stays at %u MHz, not %u: the mode stays as it is\n", m.CurrClock[PPCLK_UCLK], hi);
+    return false;
 }
 
 // The memory answers nobody while its clock changes. With a display counted, the SMU waits for the display engine's
@@ -725,8 +749,7 @@ bool free_memory_clock(const Gpu &g, bool free) {
     uint64_t on = 0;
     uint32_t out = 0;
     if (!g.rd(REG(MP0, MP0_SMN_C2PMSG_81)) || !smu_features(g, on) || !(on >> FEATURE_DPM_UCLK_BIT & 1)) return true; // boot clocks
-    if (!free && !memory_floor(g, ~0u, true)) return false;
-    if (!free) sleep_us(20000); // the last change still needs the display's permission
+    if (!free && (!memory_floor(g, ~0u, true) || !wait_highest_memory(g))) return false;
     if (!display_message(g, kNumOfDisplays, free, out)) {
         printf("  SMU: number of displays FAILED, response 0x%x\n", g.rd(REG(MP1, MP1_SMN_C2PMSG_52)));
         return !free;
@@ -892,13 +915,8 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
 }
 
 bool print_metrics(const Gpu &g) {
-    if (!smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
-    g.invalidate();
-    SmuMetrics_V2_t m; // the layout of Navi 22 firmware from 65.45.0 on (sienna_cichlid_get_smu_metrics_data)
-    for (size_t i = 0; i < sizeof m; i += 4) {
-        const uint32_t v = g.vr(kSmuTable + i);
-        memcpy(reinterpret_cast<uint8_t *>(&m) + i, &v, 4);
-    }
+    SmuMetrics_V2_t m;
+    if (!read_metrics(g, m)) return false;
     printf("engine %u MHz (average %u), memory %u, fabric %u, SoC %u; load %u%%, memory %u%%\n", m.CurrClock[PPCLK_GFXCLK],
            m.AverageGfxclkFrequencyPreDs, m.CurrClock[PPCLK_UCLK], m.CurrClock[PPCLK_FCLK], m.CurrClock[PPCLK_SOCCLK],
            m.AverageGfxActivity, m.AverageUclkActivity);
