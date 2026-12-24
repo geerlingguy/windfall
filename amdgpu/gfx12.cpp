@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * GFX12 bring-up for windfall-amdgpu (Navi 48: GC 12.0.1, PSP and SMU 14.0.3). Not run on a card yet.
+ * GFX12 bring-up for windfall-amdgpu (Navi 48: GC 12.0.1, PSP and SMU 14.0.3).
  *
  * The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.):
  * amdgpu_discovery.c, mmhub_v4_1_0.c and gfxhub_v12_0.c (memory hubs), gmc_v12_0.c (page tables), psp_v14_0.c and
@@ -13,6 +13,7 @@
  *  - A page table entry has its memory type at bits 54 and 55, and the bit that ends the walk at 63.
  *  - The clear state is a list for the RLC, not packets; nothing submits it to the ring.
  *  - Shaders find their group's number in ttmp9.
+ *  - The copy engines take VRAM for compressed unless DCC_CNTL says otherwise.
  * As there, everything stays in VRAM and the ring runs on CP_RB0 without a doorbell, KIQ or MES.
  */
 #include "gfx12.hpp"
@@ -1048,7 +1049,7 @@ bool start_sdma(Gpu &g, uint32_t i) {
     g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_LO), uint32_t(rptr));
     SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE, 1);
     SETF(cntl, SDMA0_QUEUE0_RB_CNTL, WPTR_POLL_ENABLE, 0);
-    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 1); // without it the engine never saw the packet (navi48-3)
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 1); // as Linux has it, without a doorbell too
     g.wr(SDMA(QUEUE0_RB_BASE), uint32_t(ring >> 8));
     g.wr(SDMA(QUEUE0_RB_BASE_HI), uint32_t(ring >> 40));
     g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 1);

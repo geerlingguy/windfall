@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// RDNA4 (GFX12) bring-up for windfall-amdgpu: Navi 48 from posted to a compute shader. Only simulated so far.
+// RDNA4 (GFX12) bring-up for windfall-amdgpu: Navi 48 from posted to a compute shader.
 // As with Navi 32, everything it touches lives in VRAM: no bus mastering, no interrupts.
 #include "gfx10.hpp"
 

@@ -146,11 +146,14 @@ What the first card showed:
 
 ### Navi 48 (RX 9070, RX 9070 XT)
 
-This code has only run against a simulated card (`ci/gfx12_sim.sh`), never a real one. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal or `gfx-init` yet. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
+`gfx-test` passes on an RX 9070 XT under Linux on an Ampere Altra (2026-12-24, `navi48-7` and `-8`), each time from a reset; it has not run under macOS. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal or `gfx-init` yet. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
 
 - The security processor reserves its memory while the card boots; the tool asks where it is and stays below it.
 - Page table entries have another format, and the clear state is a list that only the RLC reads.
 - Compute shaders find their workgroup's number in `ttmp9` instead of an SGPR.
+- The copy engines read VRAM as compressed when they use it without a page table: the data of a write came out as one repeated value. The two `COMP_EN` bits that are set in `SDMA0_DCC_CNTL` and `SDMA1_DCC_CNTL` have to be cleared.
+- After `gfx-reset`, don't reset the bus above the card as well: its link stayed down until a power cycle. Removing the card from Linux and scanning the bus again is enough.
+- Until clock gating runs, the card draws 300 W with nothing to do. After a failed start the tool holds the engine clock at its lowest; with the start complete it idles at 9 to 10 W.
 
 `--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc` (each `.bin`).
 
