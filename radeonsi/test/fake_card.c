@@ -7,6 +7,8 @@
  * but runs no shaders and draws nothing: a program's pixels stay as they were.
  *
  * At exit it prints "FAKE CARD: PASS" or "FAIL" with what it saw, and FAIL makes the exit status 9.
+ * FAKE_CARD_HOST=pi5 gives the card the Pi 5 as its host: a 1 GiB window into VRAM, no coherent host window, and host
+ * memory above 4 GiB.
  * FAKE_CARD_DUMP=FILE writes every command buffer there, decoded by Mesa.
  */
 #include <inttypes.h>
@@ -25,12 +27,14 @@
 
 #define FB_MC 0x8000000000ull
 #define VRAM_BYTES (12272ull << 20)
-#define HOST_PA 0xb4c00000ull
+#define HOST_PA (pi5 ? 0x104bc00000ull : 0xb4c00000ull)
+#define WINDOW_BYTES (pi5 ? 1024ull << 20 : VRAM_BYTES)
 #define HOST_BYTES (256ull << 20)
 #define CLIENT_OFFSET (224ull << 20)
 
+static bool pi5;
 static uint8_t *vram, *host;
-static uint64_t vram_next = CLIENT_OFFSET, host_next;
+static uint64_t vram_next = CLIENT_OFFSET, host_next, high_next = 1024ull << 20;
 static uint32_t seq;
 static uint32_t regs[0x10000]; /* by dword offset: SH, context and uconfig registers */
 static unsigned problems, draws, dispatches, copies;
@@ -271,6 +275,7 @@ int IOServiceOpen(unsigned service, unsigned task, uint32_t type, unsigned *conn
 {
    (void)service, (void)task, (void)type;
    if (!vram) {
+      pi5 = getenv("FAKE_CARD_HOST") && !strcmp(getenv("FAKE_CARD_HOST"), "pi5");
       vram = map(VRAM_BYTES);
       host = map(HOST_BYTES);
       if (getenv("FAKE_CARD_DUMP"))
@@ -286,10 +291,10 @@ int IOObjectRelease(unsigned object) { return (void)object, 0; }
 int IOConnectMapMemory64(unsigned c, uint32_t type, unsigned task, uint64_t *addr, uint64_t *size, uint32_t opt)
 {
    (void)c, (void)task, (void)opt;
-   if (type != WF_MAP_VRAM && type != WF_MAP_HOST_WINDOW)
+   if (type != WF_MAP_VRAM && type != (pi5 ? WF_MAP_HOSTALLOC : WF_MAP_HOST_WINDOW))
       return -1;
    *addr = (uintptr_t)(type == WF_MAP_VRAM ? vram : host);
-   *size = type == WF_MAP_VRAM ? VRAM_BYTES : HOST_BYTES;
+   *size = type == WF_MAP_VRAM ? WINDOW_BYTES : HOST_BYTES;
    return 0;
 }
 int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout)
@@ -297,8 +302,8 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
    (void)c, (void)nin, (void)nout;
    switch (sel) {
    case WF_SEL_INFO: {
-      const uint64_t info[9] = {1, VRAM_BYTES, VRAM_BYTES >> 20, FB_MC, CLIENT_OFFSET, VRAM_BYTES - CLIENT_OFFSET, seq,
-                                WF_ABI_VERSION, WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_GFX10};
+      const uint64_t info[9] = {1, WINDOW_BYTES, VRAM_BYTES >> 20, FB_MC, CLIENT_OFFSET, WINDOW_BYTES - CLIENT_OFFSET, seq, WF_ABI_VERSION,
+                                (pi5 ? WF_CAP_HOSTALLOC : WF_CAP_HOST_WINDOW | WF_CAP_COHERENT) | WF_CAP_IDS | WF_CAP_GFX10};
       memcpy(out, info, *nout * 8);
       return 0;
    }
@@ -312,15 +317,22 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
       out[0] = seq;
       return in[0] > seq ? (int)0xe00002d6 : 0;
    case WF_SEL_ALLOC: {
-      uint64_t *next = in[1] & WF_ALLOC_HOST ? &host_next : &vram_next;
+      const bool high = pi5 && in[1] & WF_ALLOC_HIGH;
+      uint64_t *next = in[1] & WF_ALLOC_HOST ? &host_next : high ? &high_next : &vram_next;
       const uint64_t offset = *next;
       *next += (in[0] + 0xffff) & ~0xffffull;
-      if (*next > (in[1] & WF_ALLOC_HOST ? HOST_BYTES : VRAM_BYTES))
+      if (*next > (in[1] & WF_ALLOC_HOST ? HOST_BYTES : high ? VRAM_BYTES : WINDOW_BYTES))
          return -1;
       out[0] = offset + (in[1] & WF_ALLOC_HOST ? WF_HOST_OFFSET : 0);
       return 0;
    }
    case WF_SEL_FREE:
+      return 0;
+   case WF_SEL_HOSTALLOC: /* one region is all radeonsi asks for */
+      if (!pi5 || host_next)
+         return -1;
+      host_next = in[0];
+      out[0] = HOST_PA, out[1] = 0;
       return 0;
    case WF_SEL_HOST:
       out[0] = HOST_PA, out[1] = HOST_BYTES;
