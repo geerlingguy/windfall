@@ -320,7 +320,7 @@ bool init_display(const Gpu &g) {
     const uint32_t base = REG(DMU, DCN_VM_FB_LOCATION_BASE), top = REG(DMU, DCN_VM_FB_LOCATION_TOP);
     const uint32_t offset = REG(DMU, DCN_VM_FB_OFFSET), timer = REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL);
     const uint32_t first = uint32_t(g.fbMc >> 24), last = uint32_t((g.fbMc + g.memBytes - 1) >> 24);
-    if (g.rd(base) == first && g.rd(top) == last && g.rd(timer) >> 12 & 1) return true;
+    if (g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
     printf("The display engine was never set up: VRAM 0x%x to 0x%x + 0x%x, timer 0x%x\n", g.rd(base), g.rd(top),
            g.rd(offset), g.rd(timer));
     // enable_disp_power_gating_v2_1: ATOM_INIT for all, then ATOM_DISABLE for each pipe
@@ -329,7 +329,7 @@ bool init_display(const Gpu &g) {
         if (!dmub_command(g, pipe < 0 ? "display engine" : "pipe", kDmubVbios, 3, p, sizeof p)) return false;
     }
     g.wr(base, first);
-    g.wr(top, last);
+    g.wr(top, std::max(g.rd(top), last)); // ASIC_Init may count the reserved end too
     g.wr(offset, uint32_t(g.fbPa >> 24));
     g.wr(REG(DMU, DCN_VM_AGP_BOT), 0xffffff); // none
     g.wr(REG(DMU, DCN_VM_AGP_TOP), 0);
