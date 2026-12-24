@@ -29,7 +29,7 @@ struct Gfx10Power {
     uint32_t limitW = 0;    // 0: the card's own limit
     uint32_t maxMHz = 0;    // engine clock; 0: the card's own
     uint64_t features = 0;  // SMU feature bits instead of ours
-    bool highMemory = false; // Navi 32: hold the memory at its highest clock, as Navi 22 always does
+    bool highMemory = false; // hold the memory at its highest clock
 };
 
 // CONFIG_MEMSIZE in MiB: 0 before the card is posted.
@@ -67,11 +67,14 @@ int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios);
 struct Gfx10Screen {
     uint32_t pipe = 0, hpd = 0;
     uint32_t width = 0, height = 0, pitch = 0; // pixels
+    uint32_t modeWidth = 0, modeHeight = 0;    // of the timing: larger if the card enlarges the picture
     uint32_t hubPerPixel = 0;                  // cycles of the hub's timer, 16.16
     uint64_t home = 0, shown = 0;              // GPU addresses: gfx10_modeset's surface, and the one shown now
 };
 bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out);
 void gfx10_flip(const Bus &bus, const Gfx10Screen &s, uint64_t mc); // at the next vertical blank
+// Shows pictures of w x h, enlarged to the mode with their shape kept, rows of whole 64 pixels. False: it can't.
+bool gfx10_frame(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h);
 bool gfx10_flip_pending(const Bus &bus, const Gfx10Screen &s);
 // 128 x 128 premultiplied BGRA pixels at mc, their corner at x, y (may be negative); mc 0: none.
 constexpr uint32_t kGfx10CursorSide = 128;
