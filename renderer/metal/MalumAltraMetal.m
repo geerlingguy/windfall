@@ -3788,12 +3788,13 @@ static int malum_has_prefix(const char *s, const char *p) {
     while (s && *p && *s == *p) ++s, ++p;
     return !*p;
 }
-/* A two-plane video IOSurface as RGB10A2 (10-bit) or BGRA8 (8-bit), malloc'd; NULL for others. */
-static uint32_t *malum_gpu_ycbcr(RavynV3DMTLTexture *t) {
-    void *io = t->_iosurface;
-    const NSUInteger mtl = t->_pixelFormat;
-    if (mtl != 505 && mtl != 500 && mtl != 502 && mtl != 503) return NULL;
-    if (!io || IOSurfaceGetPlaneCount(io) != 2) return NULL;
+/* A two-plane video IOSurface as 32-bit pixels, in the format malum_ycbcr_format gives; 0 if it isn't one. */
+static int malum_ycbcr_surface(void *io, NSUInteger mtl, size_t w, size_t h, uint32_t *out) {
+    if (!malum_ycbcr_format(mtl) || !io || IOSurfaceGetPlaneCount(io) != 2) return 0;
+    const uint8_t *y = IOSurfaceGetBaseAddressOfPlane(io, 0), *c = IOSurfaceGetBaseAddressOfPlane(io, 1);
+    const size_t yp = IOSurfaceGetBytesPerRowOfPlane(io, 0), cp = IOSurfaceGetBytesPerRowOfPlane(io, 1);
+    if (!y || !c || !malum_ycbcr_fits(mtl, w, h, yp, IOSurfaceGetHeightOfPlane(io, 0), cp, IOSurfaceGetHeightOfPlane(io, 1)))
+        return 0;
     uint32_t pf = IOSurfaceGetPixelFormat(io);
     id mx = (id)IOSurfaceCopyValue(io, (void *)[NSString stringWithUTF8String:"IOSurfaceYCbCrMatrix"]);
     const char *ms = (mx && [mx respondsToSelector:@selector(UTF8String)]) ? [(NSString *)mx UTF8String] : NULL;
@@ -3802,20 +3803,24 @@ static uint32_t *malum_gpu_ycbcr(RavynV3DMTLTexture *t) {
     if (malum_has_prefix(ms, "ITU_R_601")) { kr = .299f; kb = .114f; }
     if (malum_has_prefix(ms, "ITU_R_2020")) { kr = .2627f; kb = .0593f; }
     char b[160];
-    snprintf(b, sizeof b, "video texture format %lu %lux%lu surface format %08x matrix %s",
-             (unsigned long)mtl, (unsigned long)t->_width, (unsigned long)t->_height, pf, ms ? ms : "(none)");
+    snprintf(b, sizeof b, "video texture format %lu %zux%zu surface format %08x matrix %s", (unsigned long)mtl, w, h, pf,
+             ms ? ms : "(none)");
     ravyn_public_log(b);
-    uint32_t *out = (uint32_t *)malloc(t->_width * t->_height * 4);
-    if (out && mtl != 505) /* '420f', '422f' and '444f' are full range */
-        malum_ycbcr8_to_bgra8(out, t->_width, t->_height, IOSurfaceGetBaseAddressOfPlane(io, 0),
-                              IOSurfaceGetBytesPerRowOfPlane(io, 0), IOSurfaceGetBaseAddressOfPlane(io, 1),
-                              IOSurfaceGetBytesPerRowOfPlane(io, 1), mtl != 503, mtl == 500, (pf & 0xff) == 'f', kr, kb);
-    else if (out) /* 'xf20' is full range, 'x420' video range */
-        malum_ycbcr10_to_rgb10a2(out, t->_width, t->_height, IOSurfaceGetBaseAddressOfPlane(io, 0),
-                                 IOSurfaceGetBytesPerRowOfPlane(io, 0), IOSurfaceGetBaseAddressOfPlane(io, 1),
-                                 IOSurfaceGetBytesPerRowOfPlane(io, 1), pf == 0x78663230u, kr, kb);
+    if (mtl != 505) /* '420f', '422f' and '444f' are full range */
+        malum_ycbcr8_to_bgra8(out, w, h, y, yp, c, cp, mtl != 503 && mtl != 523, mtl == 500 || mtl == 520,
+                              (pf & 0xff) == 'f', kr, kb);
+    else /* 'xf20' is full range, 'x420' video range */
+        malum_ycbcr10_to_rgb10a2(out, w, h, y, yp, c, cp, pf == 0x78663230u, kr, kb);
     if (mx) CFRelease(mx);
-    return out;
+    return 1;
+}
+/* the same for a texture over one, malloc'd; NULL for others */
+static uint32_t *malum_gpu_ycbcr(RavynV3DMTLTexture *t) {
+    if (!t->_iosurface || !malum_ycbcr_format(t->_pixelFormat)) return NULL;
+    uint32_t *out = (uint32_t *)malloc(t->_width * t->_height * 4);
+    if (out && malum_ycbcr_surface(t->_iosurface, t->_pixelFormat, t->_width, t->_height, out)) return out;
+    free(out);
+    return NULL;
 }
 #endif
 
@@ -3884,7 +3889,7 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
 #if TARGET_ALTRA
     uint32_t *rgb = malum_gpu_ycbcr(t);
     if (rgb) {
-        m.fmt = t->_pixelFormat == 505 ? 90 : 80;
+        m.fmt = malum_ycbcr_format(t->_pixelFormat);
         m.pitch = m.w * 4;
         m.len = m.pitch * m.h;
     }

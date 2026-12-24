@@ -396,6 +396,7 @@ RAVYN_RESOLVE_FALLBACK
     uint8_t *_mem, *_user; /* _user: the app's own memory, which the renderer cannot see */
     id _dealloc;
     void *_surface;
+    uint64_t _seed; /* video pixels: the state of the surface they were converted from, 0 for none */
 }
 @end
 @interface MalumAppTexture : MalumAppResource {
@@ -408,6 +409,7 @@ RAVYN_RESOLVE_FALLBACK
     size_t _offset, _stride;
     void *_surface;
     NSUInteger _plane;
+    NSUInteger _video; /* the two-plane format of the surface; _linear then holds RGB */
 }
 @end
 
@@ -429,6 +431,12 @@ static MalumAppBuffer *app_buffer(MalumAppDevice *dev, size_t len, NSUInteger op
     struct ma_buffer m = {{MA_BUFFER, sizeof m}, b->_id, a->id, at, len};
     app_setup(&m, sizeof m);
     return b;
+}
+
+/* the renderer gets two-plane video pixels as RGB */
+static uint32_t app_sent_format(NSUInteger pf) {
+    const uint32_t rgb = malum_ycbcr_format(pf);
+    return rgb ? rgb : (uint32_t)pf;
 }
 
 static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size_t offset, size_t stride) {
@@ -454,7 +462,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     if (sw && sw != 0x05040302u) app_log("app: texture swizzle %08x is not supported", sw);
     t->_id = app_id();
     /* MTLTextureUsageUnknown allows everything */
-    struct ma_texture m = {{MA_TEXTURE, sizeof m}, t->_id, (uint32_t)t->_pf, (uint32_t)t->_type, (uint32_t)t->_w,
+    struct ma_texture m = {{MA_TEXTURE, sizeof m}, t->_id, app_sent_format(t->_pf), (uint32_t)t->_type, (uint32_t)t->_w,
                            (uint32_t)t->_h, (uint32_t)t->_d, (uint32_t)t->_layers, (uint32_t)t->_levels,
                            (uint32_t)t->_samples, (uint32_t)(t->_usage ? t->_usage : 7), linear ? linear->_id : 0,
                            (uint32_t)stride, offset};
@@ -544,6 +552,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     t->_stride = _stride;
     if (_surface) t->_surface = CFRetain(_surface);
     t->_plane = _plane;
+    t->_video = _video;
     t->_pf = pf;
     t->_type = tt;
     t->_level0 = lv.location;
@@ -557,7 +566,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     t->_usage = _usage;
     t->_options = _options;
     t->_id = app_id();
-    struct ma_view m = {{MA_VIEW, sizeof m}, t->_id, _id, (uint32_t)pf, (uint32_t)lv.location, (uint32_t)lv.length,
+    struct ma_view m = {{MA_VIEW, sizeof m}, t->_id, _id, app_sent_format(pf), (uint32_t)lv.location, (uint32_t)lv.length,
                         (uint32_t)sl.location, (uint32_t)sl.length, (uint32_t)tt};
     app_setup(&m, sizeof m);
     return t;
@@ -1261,11 +1270,16 @@ APP_STAGE(Fragment, f)
         else if ([o respondsToSelector:@selector(iosurfacePlane)]) {
             MalumAppTexture *t = (MalumAppTexture *)o;
             if (t->_surface) {
+                if (!in && t->_video) continue; /* RGB can't go back into the planes */
                 if (IOSurfaceLock(t->_surface, in ? 1 : 0, NULL)) { app_log("app: a surface that cannot be locked"); continue; }
                 uint8_t *p = IOSurfaceGetPlaneCount(t->_surface) ? IOSurfaceGetBaseAddressOfPlane(t->_surface, t->_plane)
                                                                  : IOSurfaceGetBaseAddress(t->_surface);
                 MalumAppBuffer *l = t->_linear;
-                if (p && in) memcpy(l->_mem, p, l->_len);
+                if (in && t->_video) {
+                    const uint64_t seed = IOSurfaceGetSeed(t->_surface) | 1ull << 32;
+                    if (l->_seed != seed && malum_ycbcr_surface(t->_surface, t->_video, t->_stride / 4,
+                                                                l->_len / t->_stride, (uint32_t *)l->_mem)) l->_seed = seed;
+                } else if (p && in) memcpy(l->_mem, p, l->_len);
                 else if (p) memcpy(p, l->_mem, l->_len);
                 IOSurfaceUnlock(t->_surface, in ? 1 : 0, NULL);
                 continue;
@@ -1681,6 +1695,21 @@ RAVYN_RESOLVE_FALLBACK
     size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
     size_t rows = planes ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s);
     NSUInteger pf = app_u(d, "pixelFormat", 0), w = app_u(d, "width", 0), h = app_u(d, "height", 0);
+    if (malum_ycbcr_format(pf)) {
+        if (IOSurfaceGetPlaneCount(s) != 2 || !w || !h || w > 16384 ||
+            !malum_ycbcr_fits(pf, w, h, IOSurfaceGetBytesPerRowOfPlane(s, 0), IOSurfaceGetHeightOfPlane(s, 0),
+                              IOSurfaceGetBytesPerRowOfPlane(s, 1), IOSurfaceGetHeightOfPlane(s, 1)))
+            return app_log("app: %lux%lu of format %lu does not fit a surface of %zu planes", w, h, pf,
+                           IOSurfaceGetPlaneCount(s)), nil;
+        MalumAppBuffer *rgb = app_buffer(self, w * h * 4, 0);
+        if (!rgb) return nil;
+        MalumAppTexture *t = app_texture(self, d, rgb, 0, w * 4);
+        [rgb release];
+        t->_surface = CFRetain(s);
+        t->_plane = plane;
+        t->_video = pf;
+        return t;
+    }
     if (pf >= 500 && pf != 552 && pf != 553 && pf != 554 && pf != 555)
         return app_log("app: no texture of format %lu over a surface", pf), nil;
     if (h > rows || w * app_bpp(pf) > stride)

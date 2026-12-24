@@ -267,15 +267,25 @@ static int tex_out_all(void) {
 /* what a shader reads when the app bound nothing: Metal gives zeros */
 static struct rwa_texture_shape nothing_shape(const struct rwa_texture_decl *d) {
     unsigned e = d->element == RWA_ELEMENT_INT ? 1 : d->element == RWA_ELEMENT_UINT ? 2 : 0;
-    return (struct rwa_texture_shape){.pixel_format = e == 1 ? 74 : e == 2 ? 73 : 70, .type = d->type & 15, .width = 4,
-                                      .height = 4, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3};
+    unsigned type = d->type & 15;
+    return (struct rwa_texture_shape){.pixel_format = e == 1 ? 74 : e == 2 ? 73 : 70, .type = type, .width = 4,
+                                      .height = type < 2 ? 1 : 4, .depth = 1, .array_length = 1, .mip_levels = 1,
+                                      .sample_count = 1, .usage = 3};
 }
 static struct rwa_texture *nothing(const struct rwa_texture_decl *d) {
     static struct rwa_texture *have[16][3];
     unsigned e = d->element == RWA_ELEMENT_INT ? 1 : d->element == RWA_ELEMENT_UINT ? 2 : 0, ty = d->type & 15;
     if (have[ty][e]) return have[ty][e];
     struct rwa_texture_shape s = nothing_shape(d);
-    return have[ty][e] = rwa_texture_create(dev, &s, why, sizeof why);
+    struct rwa_texture *t = have[ty][e] = rwa_texture_create(dev, &s, why, sizeof why);
+    /* the card's memory still holds what was there before */
+    static const uint8_t zero[4 * 16];
+    const unsigned size[3] = {4, s.height, 1};
+    for (unsigned i = 0; t && i < (ty == 5 || ty == 6 ? 6 : 1); i++)
+        if (rwa_texture_write(t, 0, i, zero3, size, zero, 16, why, sizeof why))
+            printf("app %d: an empty texture of type %u: %s\n", (int)ctl->pid, ty, why);
+    pending = 1;
+    return t;
 }
 static struct rwa_sampler *plain_sampler(void) {
     static struct rwa_sampler *s;

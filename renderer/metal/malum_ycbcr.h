@@ -45,3 +45,22 @@ static inline void malum_ycbcr8_to_bgra8(uint32_t *out, size_t w, size_t h, cons
         }
     }
 }
+
+/* What a two-plane MTLPixelFormat is sampled as here: BGRA8, its sRGB twin or RGB10A2; 0 for every other format. The
+ * numbers are those of WebKit's MetalSPI.h. */
+static inline unsigned malum_ycbcr_format(unsigned long mtl) {
+    switch (mtl) {
+    case 500: case 502: case 503: return 80;
+    case 520: case 522: case 523: return 81;
+    case 505: return 90;
+    }
+    return 0;
+}
+
+/* whether both planes hold all the samples of w by h pixels */
+static inline int malum_ycbcr_fits(unsigned long mtl, size_t w, size_t h, size_t ypitch, size_t yrows, size_t cpitch,
+                                   size_t crows) {
+    const size_t bytes = mtl == 505 ? 2 : 1, half = mtl != 503 && mtl != 523, low = mtl == 500 || mtl == 520 || mtl == 505;
+    return w && h && w * bytes <= ypitch && h <= yrows && (half ? (w + 1) / 2 : w) * 2 * bytes <= cpitch &&
+           (low ? (h + 1) / 2 : h) <= crows;
+}
