@@ -77,6 +77,7 @@ constexpr uint64_t kCsb = kGfxWb + 0x1000;
 constexpr uint64_t kShader = kCsb + 0x4000, kShaderOut = kShader + 0x1000;
 constexpr uint64_t kIb = kShaderOut + 0x8000;
 constexpr uint64_t kMqd = 180 * kMiB, kMqdBytes = 0x2000; // the graphics queue's descriptor
+constexpr uint64_t kSdma = 181 * kMiB, kSdmaBytes = 0x2000; // for each of the two: a 4 KiB ring, read pointer, test word
 constexpr uint64_t kWorkEnd = 224 * kMiB;
 // The PSP's own memory, this far below the top, maybe past the BAR. The TOC gives its size: 167 MiB on a W7700.
 constexpr uint64_t kTmrFromEnd = 512 * kMiB, kTmrMost = 256 * kMiB;
@@ -956,6 +957,86 @@ void start_ring(Gpu &g) {
     submit(g, cs);
 }
 
+// sdma_v6_0_gfx_resume_instance and _ring_test_ring. Nothing here copies with these engines, but the RLC stops the
+// graphics clock only when they report that they are idle, and they do so only once started.
+bool start_sdma(const Gpu &g, uint32_t i) {
+    const uint32_t queue = i * (regSDMA1_QUEUE0_RB_CNTL - regSDMA0_QUEUE0_RB_CNTL);
+    const uint32_t f32 = REG(GC, SDMA0_F32_CNTL) + i * (regSDMA1_F32_CNTL - regSDMA0_F32_CNTL);
+    const uint64_t at = kSdma + i * kSdmaBytes, ring = g.mc(at), rptr = g.mc(at + 0x1000), wptr = g.mc(at + 0x1040);
+    constexpr uint64_t kTest = 0x1080;
+    g.fill(at, kSdmaBytes, 0);
+    const uint64_t test = g.mc(at + kTest);
+    const uint32_t write[] = {2, uint32_t(test), uint32_t(test >> 32), 0, 0xdeadbeef}; // SDMA_PKT_WRITE_UNTILED
+    g.copy(at, write, sizeof write);
+    g.flush();
+#define SDMA(name) (REG(GC, SDMA0_##name) + queue)
+    g.wr(SDMA(SEM_WAIT_FAIL_TIMER_CNTL), 0);
+    uint32_t cntl = g.rd(SDMA(QUEUE0_RB_CNTL)), v;
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_SIZE, 10); // 1024 dwords
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_PRIV, 1);
+    g.wr(SDMA(QUEUE0_RB_CNTL), cntl);
+    for (const uint32_t r : {SDMA(QUEUE0_RB_RPTR), SDMA(QUEUE0_RB_RPTR_HI), SDMA(QUEUE0_RB_WPTR), SDMA(QUEUE0_RB_WPTR_HI)}) g.wr(r, 0);
+    g.wr(SDMA(QUEUE0_RB_WPTR_POLL_ADDR_LO), uint32_t(wptr));
+    g.wr(SDMA(QUEUE0_RB_WPTR_POLL_ADDR_HI), uint32_t(wptr >> 32));
+    g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_HI), uint32_t(rptr >> 32));
+    g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_LO), uint32_t(rptr));
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE, 1);
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, WPTR_POLL_ENABLE, 0);
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, F32_WPTR_POLL_ENABLE, 0); // no doorbell, so the registers alone count
+    g.wr(SDMA(QUEUE0_RB_BASE), uint32_t(ring >> 8));
+    g.wr(SDMA(QUEUE0_RB_BASE_HI), uint32_t(ring >> 40));
+    g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 1);
+    g.wr(SDMA(QUEUE0_RB_WPTR), 0);
+    g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
+    v = g.rd(SDMA(QUEUE0_DOORBELL));
+    g.wr(SDMA(QUEUE0_DOORBELL), SETF(v, SDMA0_QUEUE0_DOORBELL, ENABLE, 0));
+    g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 0);
+    v = g.rd(SDMA(WATCHDOG_CNTL));
+    g.wr(SDMA(WATCHDOG_CNTL), SETF(v, SDMA0_WATCHDOG_CNTL, QUEUE_HANG_COUNT, 1));
+    v = g.rd(SDMA(UTCL1_CNTL));
+    SETF(v, SDMA0_UTCL1_CNTL, RESP_MODE, 3);
+    g.wr(SDMA(UTCL1_CNTL), SETF(v, SDMA0_UTCL1_CNTL, REDO_DELAY, 9));
+    v = g.rd(SDMA(UTCL1_PAGE)) & 0xff0fff;
+    g.wr(SDMA(UTCL1_PAGE), v | 2u << 12 | 3u << 14 | SDMA0_UTCL1_PAGE__LLC_NOALLOC_MASK); // sdma_common.h's default policies
+    v = g.rd(f32);
+    g.wr(f32, v & ~uint32_t(SDMA0_F32_CNTL__HALT_MASK | SDMA0_F32_CNTL__TH1_RESET_MASK));
+    g.wr(SDMA(QUEUE0_RB_CNTL), SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_ENABLE, 1));
+    v = g.rd(SDMA(QUEUE0_IB_CNTL));
+    g.wr(SDMA(QUEUE0_IB_CNTL), SETF(v, SDMA0_QUEUE0_IB_CNTL, IB_ENABLE, 1));
+    g.wr(SDMA(QUEUE0_RB_WPTR), sizeof write); // in bytes
+    g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
+#undef SDMA
+    const bool ok = wait_for([&] { return g.fresh(at + kTest) == 0xdeadbeef; }, 1000);
+    printf("Copy engine %u: %s\n", i, ok ? "passed" : "FAILED");
+    return ok;
+}
+
+// gfx_v11_0_update_gfx_clock_gating with soc21.c's flags for GC 11.0.3. Without it an idle card draws 150 W.
+void gate_clocks(const Gpu &g) {
+    const uint32_t safe = REG(GC, RLC_SAFE_MODE), over = REG(GC, RLC_CGTT_MGCG_OVERRIDE);
+    const auto allow = [&](uint32_t bits) { g.wr(over, g.rd(over) & ~bits); };
+    g.wr(safe, RLC_SAFE_MODE__CMD_MASK | 1u << RLC_SAFE_MODE__MESSAGE__SHIFT);
+    if (!wait_reg(g, safe, RLC_SAFE_MODE__CMD_MASK, 0, 100)) printf("The RLC does not enter its safe mode\n");
+    allow(RLC_CGTT_MGCG_OVERRIDE__GFXIP_CGCG_OVERRIDE_MASK | RLC_CGTT_MGCG_OVERRIDE__GFXIP_CGLS_OVERRIDE_MASK);
+    uint32_t v = g.rd(REG(GC, RLC_CGCG_CGLS_CTRL));
+    SETF(v, RLC_CGCG_CGLS_CTRL, CGCG_GFX_IDLE_THRESHOLD, 0x36);
+    SETF(v, RLC_CGCG_CGLS_CTRL, CGLS_REP_COMPANSAT_DELAY, 0xf);
+    g.wr(REG(GC, RLC_CGCG_CGLS_CTRL), v | RLC_CGCG_CGLS_CTRL__CGCG_EN_MASK | RLC_CGCG_CGLS_CTRL__CGLS_EN_MASK);
+    v = g.rd(REG(GC, CP_RB_WPTR_POLL_CNTL));
+    SETF(v, CP_RB_WPTR_POLL_CNTL, POLL_FREQUENCY, 0x100);
+    g.wr(REG(GC, CP_RB_WPTR_POLL_CNTL), SETF(v, CP_RB_WPTR_POLL_CNTL, IDLE_POLL_COUNT, 0x90));
+    const uint32_t idle = CP_INT_CNTL_RING0__CNTX_BUSY_INT_ENABLE_MASK | CP_INT_CNTL_RING0__CNTX_EMPTY_INT_ENABLE_MASK |
+                          CP_INT_CNTL_RING0__CMP_BUSY_INT_ENABLE_MASK | CP_INT_CNTL_RING0__GFX_IDLE_INT_ENABLE_MASK;
+    g.wr(REG(GC, CP_INT_CNTL), g.rd(REG(GC, CP_INT_CNTL)) | idle); // the same bits
+    for (const uint32_t r : {REG(GC, SDMA0_RLC_CGCG_CTRL), REG(GC, SDMA1_RLC_CGCG_CTRL)})
+        g.wr(r, g.rd(r) | SDMA0_RLC_CGCG_CTRL__CGCG_INT_ENABLE_MASK);
+    allow(RLC_CGTT_MGCG_OVERRIDE__GRBM_CGTT_SCLK_OVERRIDE_MASK | RLC_CGTT_MGCG_OVERRIDE__RLC_CGTT_SCLK_OVERRIDE_MASK |
+          RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGCG_OVERRIDE_MASK);
+    allow(RLC_CGTT_MGCG_OVERRIDE__GFXIP_REPEATER_FGCG_OVERRIDE_MASK);
+    g.wr(REG(GC, CP_INT_CNTL_RING0), g.rd(REG(GC, CP_INT_CNTL_RING0)) | idle);
+    g.wr(safe, RLC_SAFE_MODE__CMD_MASK);
+}
+
 std::vector<uint32_t> call(uint64_t ib, uint32_t dwords) { // in VMID 1, which can run shaders (gfx_v11_0_ring_emit_ib_gfx)
     return {PACKET3(PACKET3_INDIRECT_BUFFER, 2), uint32_t(ib), uint32_t(ib >> 32), dwords | uint32_t(WF10_VMID) << 24};
 }
@@ -1088,7 +1169,10 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
     const bool ring = wait_reg(g, scratch, ~0u, 0xdeadbeef, 1000);
     printf("Ring test: %s (SCRATCH_REG0 0x%08x)\n", ring ? "passed" : "FAILED", g.rd(scratch));
     // The second output is near the end of the clients' memory: it shows that the page table reaches all of it.
-    return ring && run(g, "Fence test", {}) && shader_test(g, kShaderOut) && shader_test(g, g.tmr() - 64 * kMiB);
+    if (!ring || !run(g, "Fence test", {}) || !shader_test(g, kShaderOut) || !shader_test(g, g.tmr() - 64 * kMiB)) return false;
+    if (!start_sdma(g, 0) || !start_sdma(g, 1)) return false;
+    gate_clocks(g);
+    return shader_test(g, kShaderOut); // the clock comes back for work
 }
 
 uint32_t client_submit(void *cookie, uint64_t ib, uint32_t dwords) {

@@ -61,7 +61,7 @@ struct Card {
     std::map<uint32_t, uint32_t> reg;
     std::vector<uint32_t> boot, loaded; // bootloader commands and firmware types, in order
     uint64_t rptr = 0;
-    unsigned problems = 0, dispatches = 0;
+    unsigned problems = 0, dispatches = 0, copies = 0;
     bool toc = false, tmr = false, smu = false, autoload = false, tables = false, btc = false, powered = false, reset = false;
     uint64_t features = 0, driver = 0, tmrAt = 0;
     uint32_t memory = 0, watts = 0; // the clock it is held at, the power limit
@@ -238,6 +238,16 @@ struct Card {
         packets(0, left, [&] { --left; return *at(ring + (rptr++ % dwords) * 4); });
     }
 
+    void sdma(uint32_t i, uint32_t bytes) { // sdma_v6_0.c's offsets: 0x600 between the queues, 0x20 for F32_CNTL
+        const auto q = [&](uint32_t r) { return reg[r + 0x600 * i]; };
+        if (reg[REG(GC, SDMA0_F32_CNTL) + 0x20 * i] & 0x2001 || !(q(REG(GC, SDMA0_QUEUE0_RB_CNTL)) & 1)) return;
+        const uint64_t ring = (uint64_t(q(REG(GC, SDMA0_QUEUE0_RB_BASE_HI))) << 32 | q(REG(GC, SDMA0_QUEUE0_RB_BASE))) << 8;
+        const uint32_t *p = at(ring);
+        if (bytes != 20 || p[0] != 2 || p[3]) return bad("not a one-dword write for the copy engine", p[0]);
+        *at(uint64_t(p[2]) << 32 | p[1]) = p[4];
+        ++copies;
+    }
+
     // On the real card a register of an engine that is off may never answer.
     void check_gfx(uint32_t r) {
         if (!powered && ((r >= kBlocks[GC].base[0] && r < 0x3200) || (r >= kBlocks[GC].base[1] && r < 0x10000)))
@@ -276,6 +286,10 @@ struct Card {
         if (r == REG(GC, CP_MEC_RS64_CNTL) && v & CP_MEC_RS64_CNTL__MEC_PIPE0_RESET_MASK)
             started[2] = reg[REG(GC, CP_MEC_RS64_PRGRM_CNTR_START)];
         if (r == REG(GC, CP_RB0_WPTR) && v) command_processor(v);
+        for (uint32_t i = 0; i < 2; ++i)
+            if (r == REG(GC, SDMA0_QUEUE0_RB_WPTR) + 0x600 * i && v) sdma(i, v);
+        if (r == REG(GC, RLC_SAFE_MODE) && v == 3) reg[r] = 2;
+        if (r == REG(GC, RLC_CGCG_CGLS_CTRL) && v & 3 && !(copies == 2)) bad("clock gating before the copy engines run", v);
     }
 
     uint32_t smu_message(uint32_t msg, uint32_t arg, uint32_t &answer) { // smu_v13_0_0_ppt.c's side of it
@@ -308,6 +322,7 @@ struct Card {
             features = ~0ull;
             if (fault == NO_FAN) features &= ~(1ull << FEATURE_FAN_CONTROL_BIT);
             powered = true; // the graphics engine gets its power only now
+            reg[REG(GC, SDMA0_F32_CNTL)] = reg[REG(GC, SDMA1_F32_CNTL)] = 0x2001;
             if (autoload && fault != RLC_STUCK) reg[REG(GC, RLC_RLCS_BOOTLOAD_STATUS)] = RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK;
             break;
         case PPSMC_MSG_DisableAllSmuFeatures: features = 0; break;
@@ -454,7 +469,7 @@ int main(int argc, char **argv) {
         printf("--- %s\n", kFaultNames[f]);
         const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
         bool pass = !card.problems && (r == 0) == (f == NONE);
-        if ((f == NONE)) pass = pass && card.dispatches == 2;
+        if ((f == NONE)) pass = pass && card.dispatches == 3 && card.copies == 2;
         if (f == NONE)
             pass = pass && card.memory == 1124 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
                    !pectin::amdgpu::gfx11_clocks(bus, -1, -1) && !card.problems &&
