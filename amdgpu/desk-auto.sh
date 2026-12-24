@@ -1,6 +1,6 @@
 #!/bin/sh
 # Mirror the Pi's main display to every card output with a display plugged in.
-#   sh desk-auto.sh [--scanout-only] [path to pectin-amdgpu, default ~/pectin-amdgpu]
+#   sh desk-auto.sh [--scanout-only] [path to windfall-amdgpu, default ~/windfall-amdgpu]
 # Without --scanout-only it falls back to screen capture, which needs Terminal in the GUI
 # session (Screen Recording). desk-agent.sh runs it as a login item with --scanout-only.
 # DVI/HDMI ports whose hot-plug pin reads HIGH (or that answer EDID) get their preferred mode and
@@ -10,7 +10,7 @@
 set -u
 scanout_only=0
 if [ "${1:-}" = --scanout-only ]; then scanout_only=1; shift; fi
-tool=${1:-$HOME/pectin-amdgpu}
+tool=${1:-$HOME/windfall-amdgpu}
 dir=$(dirname "$tool")
 name=./$(basename "$tool")
 cd "$dir" || exit 1

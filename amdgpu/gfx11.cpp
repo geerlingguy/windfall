@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * GFX11 bring-up for pectin-amdgpu (Navi 32: GC 11.0.3, PSP and SMU 13.0.10).
+ * GFX11 bring-up for windfall-amdgpu (Navi 32: GC 11.0.3, PSP and SMU 13.0.10).
  *
  * The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.):
  * amdgpu_discovery.c, mmhub_v3_0.c and gfxhub_v3_0_3.c (memory hubs), psp_v13_0.c and amdgpu_psp.c (PSP),

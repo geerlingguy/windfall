@@ -2,7 +2,7 @@
  * polaris-metal-test: loads PectinPolaris.bundle, creates its Metal device
  * on PectinPolarisAccelerator and checks buffers, command queues and blits
  * through the ordinary Metal API. Runs as any user once
- * `sudo pectin-amdgpu gfx-init` has started the GPU.
+ * `sudo windfall-amdgpu gfx-init` has started the GPU.
  *
  *   polaris-metal-test [path/to/PectinPolaris.bundle]
  *   polaris-metal-test --system    (the device Metal itself lists)
@@ -1174,7 +1174,7 @@ int main(int argc, char **argv) {
             }
             dev = ((id (*)(id, SEL, io_service_t))objc_msgSend)([cls alloc], @selector(initWithAcceleratorPort:), svc);
             if (!dev) {
-                fprintf(stderr, "the device did not start (is the GPU running? sudo pectin-amdgpu gfx-init)\n");
+                fprintf(stderr, "the device did not start (is the GPU running? sudo windfall-amdgpu gfx-init)\n");
                 return 1;
             }
         }

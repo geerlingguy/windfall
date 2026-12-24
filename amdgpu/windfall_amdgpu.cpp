@@ -1,5 +1,5 @@
 /*
- * pectin-amdgpu: bring up a display on an AMD Polaris (DCE 11.2) GPU on the
+ * windfall-amdgpu: bring up a display on an AMD Polaris (DCE 11.2) GPU on the
  * Pi 5's external PCIe port, from user space.
  *
  * The kext posts the card at boot (pectin's drivers/pci/pcie1_devices.cpp) and lets
@@ -15,8 +15,8 @@
  * dce_11_2_d.h and dce_11_2_sh_mask.h; table layouts from atombios.h. Only
  * single-link TMDS (DVI, or HDMI without audio) on one CRTC is handled.
  *
- * Usage: sudo pectin-amdgpu info | modeset [options] | pattern | off
- *        pectin-amdgpu info --rom FILE    (no hardware: parse a VBIOS dump)
+ * Usage: sudo windfall-amdgpu info | modeset [options] | pattern | off
+ *        windfall-amdgpu info --rom FILE    (no hardware: parse a VBIOS dump)
  */
 
 #include "atom_bios.hpp"
@@ -497,7 +497,7 @@ int client_run_kernel(const char *path, const char *check) {
     uint64_t info[7] = {};
     uint32_t n = 7;
     if (IOConnectCallScalarMethod(g_accel, WF_SEL_INFO, nullptr, 0, info, &n) != KERN_SUCCESS) die("INFO failed");
-    if (!info[0]) die("the GPU is not running yet: run 'sudo pectin-amdgpu gfx-init' first");
+    if (!info[0]) die("the GPU is not running yet: run 'sudo windfall-amdgpu gfx-init' first");
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(g_accel, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
@@ -571,7 +571,7 @@ int host_test(int steps) {
     uint64_t info[7] = {};
     uint32_t n = 7;
     if (IOConnectCallScalarMethod(g_accel, WF_SEL_INFO, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0])
-        die("the GPU is not running: run 'sudo pectin-amdgpu gfx-init' first");
+        die("the GPU is not running: run 'sudo windfall-amdgpu gfx-init' first");
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(g_accel, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
@@ -2594,42 +2594,42 @@ bool program_tiling(Device &dev, const char *path) {
 
 void usage() {
     fprintf(stderr,
-            "usage: sudo pectin-amdgpu [options] info|modeset|pattern|off\n"
-            "       sudo pectin-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
-            "       sudo pectin-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy] [--capture-main | --scanout [--full-frames]]\n"
-            "       sudo pectin-amdgpu snapshot FILE.ppm   (what CRTC 0 shows)\n"
+            "usage: sudo windfall-amdgpu [options] info|modeset|pattern|off\n"
+            "       sudo windfall-amdgpu play FILE|- [--size WxH] [--fps N] [--gray]\n"
+            "       sudo windfall-amdgpu desktop [--fps N] [--left] [--seconds S] [--cpu-copy] [--capture-main | --scanout [--full-frames]]\n"
+            "       sudo windfall-amdgpu snapshot FILE.ppm   (what CRTC 0 shows)\n"
             "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
-            "       sudo pectin-amdgpu mirror | mirror-off   (the Astra, after modeset: show its screen on the card)\n"
-            "       sudo pectin-amdgpu [--fw DIR] display-watch   (the Astra, Navi cards: macOS offers the monitor's modes and sets them)\n"
-            "       sudo pectin-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
-            "       sudo pectin-amdgpu display-status | display-edid (Navi cards, read only)\n"
-            "       sudo pectin-amdgpu [--fw DIR] [--own-mode | --mode WxH[@HZ]] modeset (Navi cards; Navi 22 without options: UEFI's mode; 1920x1080 without one or\n"
+            "       sudo windfall-amdgpu mirror | mirror-off   (the Astra, after modeset: show its screen on the card)\n"
+            "       sudo windfall-amdgpu [--fw DIR] display-watch   (the Astra, Navi cards: macOS offers the monitor's modes and sets them)\n"
+            "       sudo windfall-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
+            "       sudo windfall-amdgpu display-status | display-edid (Navi cards, read only)\n"
+            "       sudo windfall-amdgpu [--fw DIR] [--own-mode | --mode WxH[@HZ]] modeset (Navi cards; Navi 22 without options: UEFI's mode; 1920x1080 without one or\n"
             "           with --own-mode; or one that display-edid lists)\n"
-            "       sudo pectin-amdgpu [--fw DIR] display-link-off | display-link-on (Navi 22, HDMI at 1920x1080)\n"
-            "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
+            "       sudo windfall-amdgpu [--fw DIR] display-link-off | display-link-on (Navi 22, HDMI at 1920x1080)\n"
+            "       sudo windfall-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "                                         (Navi 32: --power-limit, --sclk-max)\n"
-            "       sudo pectin-amdgpu gfx-reset   (Navi 32: stop everything on the card; then scan its PCI bus again and post it)\n"
-            "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
-            "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
+            "       sudo windfall-amdgpu gfx-reset   (Navi 32: stop everything on the card; then scan its PCI bus again and post it)\n"
+            "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
+            "       sudo windfall-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         (--mclk-high: as clocks --mclk-level max, at every start)\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
             "                                         (Navi 22: --no-pm, --power-limit, --sclk-max; --pp-feature takes SMU feature bits)\n"
             "                                         [--card FILE]    (Navi cards: writes the card's description, for radeonsi)\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
-            "       pectin-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
-            "       pectin-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
-            "       pectin-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
-            "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
-            "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
-            "       sudo pectin-amdgpu power [--power-limit W] [--sclk-max MHZ]   (Navi 22: start power management after gfx-init --no-pm)\n"
-            "       sudo pectin-amdgpu clocks [--sclk MHZ|0] [--profile burst|default|3d|compute|list]   (Navi cards: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
+            "       windfall-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
+            "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
+            "       windfall-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
+            "       sudo windfall-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
+            "       sudo windfall-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
+            "       sudo windfall-amdgpu power [--power-limit W] [--sclk-max MHZ]   (Navi 22: start power management after gfx-init --no-pm)\n"
+            "       sudo windfall-amdgpu clocks [--sclk MHZ|0] [--profile burst|default|3d|compute|list]   (Navi cards: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
             "                                         (Navi cards: --mclk MHZ keeps the memory clock at least so high)\n"
-            "       sudo pectin-amdgpu clocks --mclk-level max|auto|N   (max: memory at its highest clock, for benchmarks, until\n"
+            "       sudo windfall-amdgpu clocks --mclk-level max|auto|N   (max: memory at its highest clock, for benchmarks, until\n"
             "                                         the next boot; auto: the card chooses, for less power; N: Polaris level N only)\n"
-            "       pectin-amdgpu --rom FILE info\n"
-            "       pectin-amdgpu fw-check --fw DIR [--chip navi32]   (no card; list Navi 22's or Navi 32's firmware images)\n"
+            "       windfall-amdgpu --rom FILE info\n"
+            "       windfall-amdgpu fw-check --fw DIR [--chip navi32]   (no card; list Navi 22's or Navi 32's firmware images)\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
@@ -2737,7 +2737,7 @@ int post_navi(const Device &dev, atom::Context *ctx, uint32_t scratch7) {
 int start_done(const pectin::amdgpu::Handoff &h, bool described) {
     hand_off(h);
     printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
-           "  ./pectin-amdgpu client-run fill%llu.paco\n", (unsigned long long)h.gfx);
+           "  ./windfall-amdgpu client-run fill%llu.paco\n", (unsigned long long)h.gfx);
     return described ? 0 : 1;
 }
 
@@ -3099,7 +3099,7 @@ int main(int argc, char **argv) {
         if (tilingRec && !program_tiling(dev, tilingRec)) return 1;
         if (pcieGen >= 0) pcie_retrain(dev, pcieGen);
         printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
-               "  ./pectin-amdgpu client-run fill.paco\n");
+               "  ./windfall-amdgpu client-run fill.paco\n");
         return 0;
     }
     if (cmd == "clocks") {

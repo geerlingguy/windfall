@@ -1,5 +1,5 @@
 #pragma once
-// Graphics-engine (GFX8 / GCN 4) bring-up for pectin-amdgpu: command processor
+// Graphics-engine (GFX8 / GCN 4) bring-up for windfall-amdgpu: command processor
 // firmware, the GFX ring and its tests. Everything the GPU touches lives in the
 // VRAM aperture, so none of this needs bus mastering, a GART or interrupts.
 #include <cstdint>

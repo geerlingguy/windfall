@@ -57,7 +57,7 @@ jobs:
           path: build/linux-pm-v6.18
           key: linux-pm-v6.18-${{ hashFiles('amdgpu/pm/linux-v6.18.sha256') }}
           restore-keys: linux-pm-v6.18- # after a change to the list, fetch only the new files
-      - name: pectin-amdgpu for Linux
+      - name: windfall-amdgpu for Linux
         run: amdgpu/build.sh linux
       - name: Power management against a simulated card
         run: ci/pm_sim.sh
@@ -103,7 +103,7 @@ jobs:
           path: build/linux-pm-v6.18
           key: linux-pm-v6.18-${{ hashFiles('amdgpu/pm/linux-v6.18.sha256') }}
           restore-keys: linux-pm-v6.18- # after a change to the list, fetch only the new files
-      - name: pectin-amdgpu for Malum
+      - name: windfall-amdgpu for Malum
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" amdgpu/build.sh malum
 
   macos:
@@ -125,7 +125,7 @@ jobs:
           path: build/linux-pm-v6.18
           key: linux-pm-v6.18-${{ hashFiles('amdgpu/pm/linux-v6.18.sha256') }}
           restore-keys: linux-pm-v6.18- # after a change to the list, fetch only the new files
-      - name: pectin-amdgpu
+      - name: windfall-amdgpu
         run: amdgpu/build.sh macos
       - name: pectin-aco
         run: aco/build.sh

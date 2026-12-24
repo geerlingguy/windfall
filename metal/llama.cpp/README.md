@@ -26,7 +26,7 @@ environment variables:
 cd ~/llama.cpp && git apply ~/ggml-metal-device.patch && \
 cp ~/mul_mm_gcn.metal ggml/src/ggml-metal/kernels/ && \
 cmake --build build -j4 --target llama-bench llama-simple
-sudo ./pectin-amdgpu gfx-init --fw polaris-fw
+sudo ./windfall-amdgpu gfx-init --fw polaris-fw
 GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_RESIDENCY=1 \
   ./build/bin/llama-bench -m model.gguf -ngl 99
 ```

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* The GFX10.3 packets that differ from GFX8's, for the kernel module, pectin-amdgpu and the Metal plug-in.
+/* The GFX10.3 packets that differ from GFX8's, for the kernel module, windfall-amdgpu and the Metal plug-in.
  * Names and bits: amdgpu's nvd.h and navi10_enum.h; sequences: gfx_v10_0_emit_mem_sync and
  * gfx_v10_0_ring_emit_fence. Freestanding C and C++. Each function writes at p and returns the dwords written. */
 #ifndef WINDFALL_GFX10_PM4_H

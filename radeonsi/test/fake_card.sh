@@ -6,7 +6,7 @@
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# What pectin-amdgpu --card writes, with the numbers of the Astra's card where they are known
+# What windfall-amdgpu --card writes, with the numbers of the Astra's card where they are known
 cat > "$tmp/card" <<'CARD'
 gc_version 10 3 2
 device 0x73df 0xc1 0

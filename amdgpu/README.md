@@ -1,4 +1,4 @@
-# pectin-amdgpu
+# windfall-amdgpu
 
 An experimental display bring-up tool for an AMD Polaris card (tested target: Radeon RX 460, DCE 11.2) on the Pi 5's external PCIe lane. It runs on the Pi as root and drives the card's own AtomBIOS display tables through the same interpreter the kernel uses to post the card ([kernel/atom_bios.cpp](../../../kernel/atom_bios.cpp)).
 
@@ -10,24 +10,24 @@ Requirements: a kernel with `pcie1_devices.cpp` that posts the card at boot and 
 amdgpu/build.sh
 ```
 
-The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
+The binary lands in `build/windfall-amdgpu`. Copy it to the Pi.
 
 ## Run
 
 | Command | What it does |
 | --- | --- |
-| `pectin-amdgpu --rom rx460.rom info` | Parses a VBIOS dump on any machine: connectors, encoders, I2C lines, HPD pins. Touches no hardware. |
-| `sudo pectin-amdgpu info` | Same, from the attached card, plus hot-plug state and each monitor's EDID. |
-| `sudo pectin-amdgpu modeset` | Sets the best mode for the monitors on the card, usually the preferred one, on the first connector with a monitor, and shows a test pattern. |
-| `sudo pectin-amdgpu pattern` | Redraws the test pattern into the scanout buffer. |
-| `sudo pectin-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
-| `sudo pectin-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
-| `sudo pectin-amdgpu off` | Blanks the CRTC and turns the transmitter off. |
-| `sudo pectin-amdgpu gfx-status` | Prints the memory-controller, command-processor and RLC registers. Changes nothing. |
-| `sudo pectin-amdgpu gfx-test` | Loads the graphics microcode, starts the GFX command ring in VRAM, runs three ring tests and dispatches a compute shader. See [Graphics engine](#graphics-engine). |
-| `sudo pectin-amdgpu run-kernel FILE.paco` | Brings the ring up as `gfx-test` does, then runs a Metal kernel compiled by `pectin-aco` and checks its results (`--check fill-buffer`). See [Metal kernels](#metal-kernels). |
-| `sudo pectin-amdgpu gfx-init` | Brings the GPU up like `gfx-test`, without the tests, then hands the GFX ring to the kernel's `PectinPolarisAccelerator`. Run it again after `gfx-test` or `run-kernel`, which restart the ring behind the kernel's back. |
-| `pectin-amdgpu client-run FILE.paco` | No root needed. After `gfx-init`, runs the same checks as `run-kernel` through `PectinPolarisAccelerator`: the tool maps only VRAM, writes indirect buffers into a 4 MiB client area and submits them to the kernel's ring. |
+| `windfall-amdgpu --rom rx460.rom info` | Parses a VBIOS dump on any machine: connectors, encoders, I2C lines, HPD pins. Touches no hardware. |
+| `sudo windfall-amdgpu info` | Same, from the attached card, plus hot-plug state and each monitor's EDID. |
+| `sudo windfall-amdgpu modeset` | Sets the best mode for the monitors on the card, usually the preferred one, on the first connector with a monitor, and shows a test pattern. |
+| `sudo windfall-amdgpu pattern` | Redraws the test pattern into the scanout buffer. |
+| `sudo windfall-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
+| `sudo windfall-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
+| `sudo windfall-amdgpu off` | Blanks the CRTC and turns the transmitter off. |
+| `sudo windfall-amdgpu gfx-status` | Prints the memory-controller, command-processor and RLC registers. Changes nothing. |
+| `sudo windfall-amdgpu gfx-test` | Loads the graphics microcode, starts the GFX command ring in VRAM, runs three ring tests and dispatches a compute shader. See [Graphics engine](#graphics-engine). |
+| `sudo windfall-amdgpu run-kernel FILE.paco` | Brings the ring up as `gfx-test` does, then runs a Metal kernel compiled by `pectin-aco` and checks its results (`--check fill-buffer`). See [Metal kernels](#metal-kernels). |
+| `sudo windfall-amdgpu gfx-init` | Brings the GPU up like `gfx-test`, without the tests, then hands the GFX ring to the kernel's `PectinPolarisAccelerator`. Run it again after `gfx-test` or `run-kernel`, which restart the ring behind the kernel's back. |
+| `windfall-amdgpu client-run FILE.paco` | No root needed. After `gfx-init`, runs the same checks as `run-kernel` through `PectinPolarisAccelerator`: the tool maps only VRAM, writes indirect buffers into a 4 MiB client area and submits them to the kernel's ring. |
 
 Options: `--connector N`, `--mode edid|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
 
@@ -48,12 +48,12 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB. DisplayPort is not 
 `desktop --scanout` mirrors the Pi's own display instead: the card's DMA engine reads the Pi's scanout buffer straight out of Pi RAM (the kernel's accelerator names it) and shows the Pi's cursor as the card's hardware cursor. It needs `gfx-init` first, but no virtual display, no Screen Recording permission and no work from WindowServer. [desk-auto.sh](desk-auto.sh) waits for displays on the HDMI and DVI ports, sets their modes (the first on CRTC 0, the others as clones on CRTCs 1, 2, ... at the same size) and mirrors to all of them; plugging, moving or pulling a cable ends the mirror, which reads the ports' hot-plug pins once a second, and the script starts it again with the new set within about 5 seconds. To keep it running without a Terminal window, install it as a login item (a LaunchAgent in `~/Library/LaunchAgents`, no admin rights needed):
 
 ```
-sh desk-agent.sh install ~/pectin-amdgpu
+sh desk-agent.sh install ~/windfall-amdgpu
 sh desk-agent.sh status
 sh desk-agent.sh uninstall
 ```
 
-The agent waits until `gfx-init` has run after each boot, or runs it itself when installed with its arguments, for example `sh desk-agent.sh install --gfx-init "--fw polaris-fw --power-limit 110 --sclk-max 1100" ~/pectin-amdgpu` (paths relative to the tool's folder; `pectin-amdgpu gfx-ready` tells whether it has run). Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo pectin-amdgpu`, so that command must not ask for a password.
+The agent waits until `gfx-init` has run after each boot, or runs it itself when installed with its arguments, for example `sh desk-agent.sh install --gfx-init "--fw polaris-fw --power-limit 110 --sclk-max 1100" ~/windfall-amdgpu` (paths relative to the tool's folder; `windfall-amdgpu gfx-ready` tells whether it has run). Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo windfall-amdgpu`, so that command must not ask for a password.
 
 ### Mirroring the Pi's desktop
 

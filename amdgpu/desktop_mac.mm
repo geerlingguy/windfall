@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// `pectin-amdgpu desktop`: extend the macOS desktop onto the RX 460's monitor.
+// `windfall-amdgpu desktop`: extend the macOS desktop onto the RX 460's monitor.
 //
 // No kernel display driver is involved. The tool asks WindowServer for a virtual
 // display the size of the mode `modeset` set, so macOS arranges windows on it like

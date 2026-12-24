@@ -7,7 +7,7 @@ Metal plan.
 | Piece | Where it runs | Privileges |
 | --- | --- | --- |
 | `PectinPolarisAccelerator` (kernel/windfall_accel.cpp) | kernel | owns the GFX ring and register BAR |
-| `pectin-amdgpu gfx-init` (amdgpu) | Pi, once per boot | root: loads firmware through the SMU, starts the ring, hands it to the kernel |
+| `windfall-amdgpu gfx-init` (amdgpu) | Pi, once per boot | root: loads firmware through the SMU, starts the ring, hands it to the kernel |
 | `PectinPolaris.bundle` (device.m) | in the app's process | any user: maps VRAM, submits indirect buffers |
 | `polaris-metal-test` | Pi | any user: loads the bundle and checks it through the Metal API |
 
@@ -109,7 +109,7 @@ On the Mac, after `aco/build.sh`:
 metal/build.sh
 ```
 
-On the Pi, after `sudo ./pectin-amdgpu gfx-init --fw polaris-fw`:
+On the Pi, after `sudo ./windfall-amdgpu gfx-init --fw polaris-fw`:
 
 ```
 ./polaris-metal-test PectinPolaris.bundle

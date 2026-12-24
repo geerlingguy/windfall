@@ -1,6 +1,6 @@
 #pragma once
 // User-space stand-ins for the kext services kernel/atom_bios.cpp uses,
-// so the same interpreter source runs in pectin-amdgpu.
+// so the same interpreter source runs in windfall-amdgpu.
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>

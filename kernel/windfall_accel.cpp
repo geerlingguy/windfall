@@ -11,7 +11,7 @@ namespace windfall {
 namespace {
 
 // GFX8 register offsets (dword index) and packets, from amdgpu's VI headers
-// (gfx_8_0_d.h, oss_3_0_d.h, vid.h); pectin-amdgpu's gfx8.cpp uses the same.
+// (gfx_8_0_d.h, oss_3_0_d.h, vid.h); windfall-amdgpu's gfx8.cpp uses the same.
 constexpr uint32_t kHdpDebug0 = 0xbcc;          // mmHDP_DEBUG0: invalidate the HDP read cache
 constexpr uint32_t kHdpFlush = 0x1520;          // mmHDP_MEM_COHERENCY_FLUSH_CNTL
 constexpr uint32_t kRb0Rptr = 0x21c0;           // mmCP_RB0_RPTR
@@ -92,7 +92,7 @@ struct Accel {
     uint32_t dcnPipe;   // GFX10: 1 + the display pipe that is on, 0 until it is known
     uint32_t dcnScale;  // GFX10: display hub clocks per pixel, 16.16
     uint32_t dcnRate;   // GFX10: the mode's rate in mHz, 0 for 60 Hz
-    volatile bool dcnHeld; // GFX10: pectin-amdgpu is changing the mode
+    volatile bool dcnHeld; // GFX10: windfall-amdgpu is changing the mode
 #endif
 };
 // The Pi kext's RW section is full: state lives on the heap, reached through
@@ -309,7 +309,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->wptrReg = gfx10 ? uint32_t(in[10]) : kRb0Wptr;
     a->hdpFlushReg = gfx10 ? uint32_t(in[11]) : kHdpFlush;
     a->hdpInvalidateReg = gfx10 ? uint32_t(in[12]) : kHdpDebug0;
-    if (gfx10) { // pectin-amdgpu built its page table; none of the registers below exist there
+    if (gfx10) { // windfall-amdgpu built its page table; none of the registers below exist there
         const uint64_t bytes = in[13] << 20;
         if (a->vramBytes > bytes) a->vramBytes = bytes; // the BAR is the next power of two
         set_vram_size(a, uint32_t(in[13]));
@@ -477,7 +477,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     args->scalarOutputCount = kOut[selector];
 #if WF_HOST_CAPS & WF_CAP_MIRROR
     if (selector == WF_SEL_MIRROR) {
-        // The display needs no ring: pectin-amdgpu modeset programs it from user space.
+        // The display needs no ring: windfall-amdgpu modeset programs it from user space.
         uint64_t offset = in[0];
         const uint64_t width = in[1], height = in[2], pitch = in[3];
         // After GPU direct the CRTC may be on any scanout buffer; mirror() shows the first, so copy there.
@@ -509,7 +509,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
                     return kIOReturnBadArgument;
             }
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
-            a->dcnHeld = false; // of a pectin-amdgpu that ended in a mode change
+            a->dcnHeld = false; // of a windfall-amdgpu that ended in a mode change
 #endif
             host::display_modes(a->hostCtx, *d);
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
@@ -707,7 +707,7 @@ constexpr uint32_t kHubpCurOn = 1u | 2u << 8 | 1u << 16 | 3u << 24, kHubpCurChun
 constexpr uint32_t kHubpCurReqMode32 = 1u << 2; // on Navi 32, as Linux leaves it
 constexpr uint32_t kCnvcCurMode = 7u << 4, kCnvcCurPremultiplied = 2u << 4;
 
-// Finds the pipe pectin-amdgpu's modeset switched on.
+// Finds the pipe windfall-amdgpu's modeset switched on.
 bool dcn_ready(Accel *a) {
     if (a->dcnHeld) return false;
     const bool navi32 = a->caps & WF_CAP_GFX11;
@@ -870,7 +870,7 @@ void publish(const Card &card) noexcept {
     kpi_IORegistryEntry_setPropStr(svc, "IOMatchCategory", "IOAccelerator");
     // Metal loads /Library/GPUBundles/PectinPolaris.bundle for this service.
     // The device it makes is headless and removable, so it is never the
-    // system default, and it is nil until pectin-amdgpu gfx-init has run.
+    // system default, and it is nil until windfall-amdgpu gfx-init has run.
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "PectinPolaris");
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "PectinPolarisDevice");
 #if WF_HOST_LATE_POST
