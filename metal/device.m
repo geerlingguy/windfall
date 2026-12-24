@@ -449,8 +449,8 @@ static void host_read(void *dst, uint64_t offset, uint64_t n) {
 /* --- VRAM: the kernel allocates (PectinPolarisAccelerator ALLOC/FREE), so
  * processes using the GPU at once get separate ranges; a process's blocks
  * are freed when it exits. --- */
-static int heap_alloc_in(uint64_t size, int high, uint64_t *offset) {
-    const uint64_t in[2] = {size, high ? 1u : 0u};
+static int heap_alloc_in(uint64_t size, uint64_t flags, uint64_t *offset) {
+    const uint64_t in[2] = {size, flags};
     uint64_t out = 0;
     uint32_t n = 1;
     if (IOConnectCallScalarMethod(gPol.conn, WF_SEL_ALLOC, in, 2, &out, &n) != KERN_SUCCESS) return 0;
@@ -460,19 +460,21 @@ static int heap_alloc_in(uint64_t size, int high, uint64_t *offset) {
     os_unfair_lock_unlock(&gPol.heapLock);
     return 1;
 }
-/* CPU-visible VRAM (in the aperture) */
-static int heap_alloc(uint64_t size, uint64_t *offset) { return heap_alloc_in(size, 0, offset); }
-/* Anywhere, the preferred kind first; *high says which it got. */
+/* CPU-visible VRAM (in the aperture), for what this process can't do without: the kept part too when the rest is full */
+static int heap_alloc(uint64_t size, uint64_t *offset) {
+    return heap_alloc_in(size, WF_ALLOC_TOP, offset) || heap_alloc_in(size, 0, offset);
+}
+/* Anywhere but the part kept for apps' renderers, the preferred kind first; *high says which it got. */
 static int heap_alloc_any(uint64_t size, int preferHigh, uint64_t *offset, int *high) {
-    if (preferHigh && gPol.highBytes && heap_alloc_in(size, 1, offset)) {
+    if (preferHigh && gPol.highBytes && heap_alloc_in(size, WF_ALLOC_HIGH, offset)) {
         *high = 1;
         return 1;
     }
-    if (heap_alloc_in(size, 0, offset)) {
+    if (heap_alloc_in(size, WF_ALLOC_TOP, offset)) {
         *high = 0;
         return 1;
     }
-    if (!preferHigh && gPol.highBytes && heap_alloc_in(size, 1, offset)) {
+    if (!preferHigh && gPol.highBytes && heap_alloc_in(size, WF_ALLOC_HIGH, offset)) {
         *high = 1;
         return 1;
     }
@@ -1539,7 +1541,7 @@ static int polaris_open(io_service_t service) {
     uint64_t probe = 0;
     const char *highEnv = getenv("PECTIN_POLARIS_HIGH"); /* 0: aperture only, for comparisons */
     if ((!highEnv || atoi(highEnv)) && gPol.vramTotal > gPol.vramBytes + kTopReserve &&
-        heap_alloc_in(1u << 16, 1, &probe)) {
+        heap_alloc_in(1u << 16, WF_ALLOC_HIGH, &probe)) {
         if (probe >= gPol.vramBytes) gPol.highBytes = gPol.vramTotal - kTopReserve - gPol.vramBytes;
         heap_free(probe, 1u << 16);
     }
@@ -2787,7 +2789,7 @@ static int code_alloc(PolarisVariant *v, const struct paco_kernel *k) {
         vram_barrier();
         return 1;
     }
-    if (!gPol.highBytes || !heap_alloc_in(v->codeBytes, 1, &v->codeOffset)) return 0;
+    if (!gPol.highBytes || !heap_alloc_in(v->codeBytes, WF_ALLOC_HIGH, &v->codeOffset)) return 0;
     os_unfair_lock_lock(&gPol.gpuLock);
     host_ensure();
     const int ok = stage_upload(v->codeOffset, k->code, (uint64_t)k->h.code_dw * 4u);
@@ -4010,11 +4012,11 @@ static int polaris_for_this_process(void) {
 - (uint64_t)peerGroupID { return 0; }
 - (uint32_t)peerCount { return 0; }
 - (uint32_t)peerIndex { return 0; }
-- (uint64_t)recommendedMaxWorkingSetSize { return gPol.highBytes + gPol.clientBytes - kPrivateBytes; }
+- (uint64_t)recommendedMaxWorkingSetSize { return gPol.highBytes + gPol.clientBytes - wf_reserve(gPol.clientBytes) - kPrivateBytes; }
 - (uint64_t)dedicatedMemorySize { return gPol.vramTotal; }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)gPol.allocated; }
 - (NSUInteger)maxBufferLength {
-    const uint64_t direct = gPol.clientBytes - kPrivateBytes;
+    const uint64_t direct = gPol.clientBytes - wf_reserve(gPol.clientBytes) - kPrivateBytes;
     return (NSUInteger)(gPol.highBytes > direct ? gPol.highBytes : direct);
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }

@@ -5,6 +5,7 @@
 // parts are behind WF_HOST_* (windfall_host.hpp).
 #include "windfall_accel.hpp"
 #include "windfall_abi.h"
+#include "windfall_blocks.h"
 #include "windfall_gfx10_pm4.h"
 
 namespace windfall {
@@ -33,13 +34,6 @@ constexpr IOReturn kIOReturnTimeout = static_cast<IOReturn>(0xe00002d6U); // IOR
 constexpr unsigned kSvcBytes = 0x400, kClientBytes = 0x200;
 constexpr unsigned kClientRoot = 0x1f8; // after the IOUserClient fields
 
-// A VRAM (or host window) range a client allocated, kept sorted by offset.
-struct Block {
-    uint64_t offset, size;
-    const void *owner; // the user client
-};
-constexpr unsigned kMaxBlocks = 4096; // every client together (WindowServer keeps hundreds of small buffers)
-
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
 // Host memory a client got with HOSTALLOC: contiguous RAM the GPU reaches at its PCIe bus
 // address (on the Pi gfx-init maps the inbound window 1:1 with the AGP aperture).
@@ -66,7 +60,7 @@ struct Accel {
     uint32_t blockCount, caps;
     const void *hostCtx;
     void (*startDma)();
-    Block *blocks; // kMaxBlocks
+    wf_block *blocks; // WF_MAX_BLOCKS, sorted by offset
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     Host *hosts; // kMaxHosts
 #endif
@@ -124,7 +118,8 @@ void client_dtor_d0(void *self) {
 // VRAM the VBIOS may keep for itself at the top (ATOM firmware scratch).
 constexpr uint64_t kTopReserve = 16u << 20;
 // First fit in the client area, with WF_ALLOC_HIGH in the VRAM above the CPU's aperture (GPU-only), or with
-// WF_ALLOC_HOST in the host window (offsets from WF_HOST_OFFSET); 64 KiB granules.
+// WF_ALLOC_HOST in the host window (offsets from WF_HOST_OFFSET); 64 KiB granules. WF_ALLOC_TOP: last fit in the
+// client area, whose start it leaves to those who need 32-bit addresses.
 IOReturn alloc(Accel *a, const void *client, uint64_t bytes, uint64_t flags, uint64_t *offset) {
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
     const uint64_t vramEnd = uint64_t(a->vramMiB) << 20;
@@ -134,24 +129,13 @@ IOReturn alloc(Accel *a, const void *client, uint64_t bytes, uint64_t flags, uin
 #if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
     if (flags & WF_ALLOC_HOST) lo = WF_HOST_OFFSET, hi = WF_HOST_OFFSET + a->hostBytes;
 #endif
-    if (!bytes || size > hi - lo || a->blockCount == kMaxBlocks) return kIOReturnNoMemory;
-    uint64_t at = lo;
-    unsigned i = 0;
-    while (i < a->blockCount && a->blocks[i].offset < lo) ++i;
-    for (; i < a->blockCount && a->blocks[i].offset < hi && a->blocks[i].offset - at < size; ++i)
-        at = a->blocks[i].offset + a->blocks[i].size;
-    if (hi - at < size) return kIOReturnNoMemory;
-    for (unsigned j = a->blockCount++; j > i; --j) a->blocks[j] = a->blocks[j - 1];
-    a->blocks[i] = {at, size, client};
-    *offset = at;
-    return kIOReturnSuccess;
+    const bool top = (flags & (WF_ALLOC_HIGH | WF_ALLOC_HOST | WF_ALLOC_TOP)) == WF_ALLOC_TOP;
+    if (top) lo += wf_reserve(a->clientBytes);
+    return bytes && wf_blocks_alloc(a->blocks, &a->blockCount, client, size, lo, hi, top, offset) ? kIOReturnSuccess
+                                                                                                  : kIOReturnNoMemory;
 }
-// Frees the client's block at offset, or with all, every block it holds.
 void release(Accel *a, const void *client, uint64_t offset, bool all) {
-    unsigned kept = 0;
-    for (unsigned i = 0; i < a->blockCount; ++i)
-        if (a->blocks[i].owner != client || (!all && a->blocks[i].offset != offset)) a->blocks[kept++] = a->blocks[i];
-    a->blockCount = kept;
+    wf_blocks_free(a->blocks, &a->blockCount, client, offset, all);
 }
 
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
@@ -821,7 +805,7 @@ void publish(const Card &card) noexcept {
     const bool gpu = false;
 #endif
     a->lock = kpi_IOLockAlloc();
-    a->blocks = static_cast<Block *>(kpi_IOMallocData(kMaxBlocks * sizeof(Block)));
+    a->blocks = static_cast<wf_block *>(kpi_IOMallocData(WF_MAX_BLOCKS * sizeof(wf_block)));
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     a->hosts = static_cast<Host *>(kpi_IOMallocData(kMaxHosts * sizeof(Host)));
     if (a->hosts) mem_zero(a->hosts, kMaxHosts * sizeof(Host));

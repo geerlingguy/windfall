@@ -6,6 +6,9 @@
  * - The GPU runs VMID 0 without page tables, so a buffer's GPU address is its VRAM's MC address. Each process takes
  *   one large block of VRAM from the kernel and hands out buffers inside it. The whole of VRAM is in the CPU's
  *   aperture, so every buffer can be mapped, and all of it shares one upper 32-bit half (address32_hi).
+ * - GFX10 on: only the start of VRAM (low_vram) also has 32-bit addresses. A process takes a small block there for the
+ *   buffers that need one and grows it as needed (HEAP_LOW); its other VRAM comes from the end of the client area
+ *   (ALLOC_TOP), so that many processes fit and large Metal buffers don't take the start.
  * - GTT is a block of the kext's host window (RAM below 4 GiB the GPU reaches through its AGP aperture), cached for
  *   the CPU, so readbacks are fast; buffers that need a 32-bit address stay in VRAM.
  * - Queries replay amdgpu's own replies, recorded on the Astra's Linux by test/si_probe.c ($AC_DRM_REPLAY), except
@@ -52,7 +55,7 @@ enum { SEL_INFO = 0, SEL_SUBMIT = 1, SEL_WAIT = 2, SEL_ALLOC = 4, SEL_FREE = 5, 
        SEL_VGA = 13 };
 /* windfall_abi.h: INFO's capability bits and ALLOC's flags */
 enum { CAP_HOST_WINDOW = 1u << 0, CAP_COHERENT = 1u << 1, CAP_HOSTALLOC = 1u << 2, CAP_GFX10 = 1u << 8, CAP_VGA = 1u << 10 };
-enum { ALLOC_HIGH = 1, ALLOC_HOST = 2 };
+enum { ALLOC_HIGH = 1, ALLOC_HOST = 2, ALLOC_TOP = 4 };
 enum { MAP_HOSTALLOC = 0x10 };
 #define IO_TIMEOUT 0xe00002d6 /* kIOReturnTimeout */
 #define IO_BUSY 0xe00002d5    /* kIOReturnBusy */
@@ -267,11 +270,13 @@ struct ac_drm_device {
    uint64_t host_mc;      /* its GPU address, which is its physical (Altra) or PCIe bus (Pi 5) address */
    uint64_t gtt_size;
    bool plain_map;        /* the CPU mapping of VRAM is uncached, not write-combined */
-   uint64_t low_vram;     /* Navi 22: VRAM below this is also at its offset, a 32-bit address */
+   uint64_t low_vram;     /* Navi: VRAM below this is also at its offset, a 32-bit address */
+   bool split;            /* there is client VRAM above low_vram: HEAP_LOW is a heap of its own */
+   bool spare;            /* ... but HEAP_VRAM has run out there, and takes what it finds below too */
    uint64_t aperture_size; /* VRAM the CPU reaches; offsets from here on are GPU-only (the high heap) */
    uint64_t high_offset, high_size; /* this process's GPU-only VRAM, above the aperture (WF_ALLOC_HIGH) */
-   uint64_t step[2], taken[2]; /* by HEAP_VRAM, HEAP_GTT: the least to ask the kernel for at a time when the heap grows
-                                * up to heap_size or gtt_size (0: all of it was taken at the start), and what it has */
+   uint64_t step[4], taken[4]; /* by enum heap: the least to ask the kernel for at a time when the heap grows up to
+                                * heap_size, gtt_size or LOW_MOST (0: all was taken at the start), and what it has */
    uint32_t caps;         /* INFO's WF_CAP_* bits; 0 before ABI 1 */
    pthread_mutex_t lock;
    struct util_sync_provider sync;
@@ -298,12 +303,15 @@ static uint8_t *cpu_of(const struct ac_drm_device *d, uint64_t offset)
       return d->host + (offset - HOST_OFFSET);
    return offset < d->aperture_size ? d->aperture + offset : NULL; /* the high heap has no CPU mapping */
 }
-enum heap { HEAP_VRAM, HEAP_GTT, HEAP_HIGH };
+enum heap { HEAP_VRAM, HEAP_GTT, HEAP_HIGH, HEAP_LOW };
+#define LOW_MOST (512ull << 20)
 static struct range **list_of(const struct ac_drm_device *d, uint64_t offset)
 {
    return offset >= HOST_OFFSET ? &gtt_free_list : offset >= d->aperture_size ? &high_free_list : &free_list;
 }
 
+/* HEAP_LOW and HEAP_VRAM share a list: the first takes what is below low_vram, the second the rest (and, once that has
+ * run out, anything). */
 static bool heap_alloc(struct ac_drm_device *d, enum heap heap, uint64_t size, uint64_t align, uint64_t *offset)
 {
    size = (size + 4095) & ~4095ull;
@@ -316,7 +324,8 @@ static bool heap_alloc(struct ac_drm_device *d, enum heap heap, uint64_t size, u
       /* align the GPU (MC) address, which is what the hardware sees */
       uint64_t mc = mc_of(d, r->offset);
       uint64_t start = r->offset + (((mc + align - 1) & ~(align - 1)) - mc);
-      if (start + size > r->offset + r->size)
+      if (start + size > r->offset + r->size || (heap == HEAP_LOW && start + size > d->low_vram) ||
+          (heap == HEAP_VRAM && d->split && !d->spare && start < d->low_vram))
          continue;
       uint64_t end = r->offset + r->size;
       if (start > r->offset) {
@@ -375,7 +384,7 @@ struct amdgpu_bo {
    uint32_t handle;
    bool has_va;
    bool imported; /* VRAM outside the heap (a scanout surface): never given back to it */
-   bool spilled;  /* asked for GTT, got VRAM */
+   bool spilled;  /* asked for GTT, got VRAM, or the other way round */
 };
 struct amdgpu_va {
    uint64_t offset, size; /* backing it owns, when no buffer came with it */
@@ -509,13 +518,33 @@ static bool reclaim(struct ac_drm_device *d, bool wait)
    }
 }
 
+/* A block of the kernel's for that heap. VRAM comes from the client area's end; when that is full, from the part of its
+ * start that the kernel keeps from Metal. */
+static bool kernel_alloc(struct ac_drm_device *d, enum heap heap, uint64_t size, uint64_t *offset)
+{
+   uint64_t in[2] = {size, heap == HEAP_GTT ? ALLOC_HOST : heap == HEAP_VRAM && d->split ? ALLOC_TOP : 0};
+   uint32_t n = 1;
+   int r = IOConnectCallScalarMethod(d->conn, SEL_ALLOC, in, 2, offset, &n);
+   if (r && in[1] == ALLOC_TOP) {
+      in[1] = 0, n = 1;
+      r = IOConnectCallScalarMethod(d->conn, SEL_ALLOC, in, 2, offset, &n);
+      d->spare |= !r;
+   }
+   if (!r && heap == HEAP_LOW && *offset + size > d->low_vram) { /* the low part is full: this is above it */
+      n = 0;
+      IOConnectCallScalarMethod(d->conn, SEL_FREE, offset, 1, NULL, &n);
+      return false;
+   }
+   return !r;
+}
+
 /* Another block from the kernel, for a process that started small (AC_PECTIN_STEP_MB): an app's renderer, of which
  * dozens share the card. False at the process's limit or when the kernel has none left. */
 static bool heap_grow(struct ac_drm_device *d, enum heap heap, uint64_t size, uint64_t align)
 {
    if (heap == HEAP_HIGH || !d->step[heap])
       return false;
-   const uint64_t limit = heap == HEAP_GTT ? d->gtt_size : d->heap_size;
+   const uint64_t limit = heap == HEAP_GTT ? d->gtt_size : heap == HEAP_LOW ? LOW_MOST : d->heap_size;
    uint64_t block = (size + (align > 65536 ? align : 0) + 65535) & ~65535ull;
    if (block < d->step[heap])
       block = d->step[heap];
@@ -527,16 +556,15 @@ static bool heap_grow(struct ac_drm_device *d, enum heap heap, uint64_t size, ui
    pthread_mutex_unlock(&d->lock);
    if (!ok)
       return false;
-   uint64_t in[2] = {block, heap == HEAP_GTT ? ALLOC_HOST : 0}, offset = 0;
-   uint32_t n = 1;
-   if (IOConnectCallScalarMethod(d->conn, SEL_ALLOC, in, 2, &offset, &n)) {
+   uint64_t offset = 0;
+   if (!kernel_alloc(d, heap, block, &offset)) {
       pthread_mutex_lock(&d->lock);
       d->taken[heap] -= block;
       pthread_mutex_unlock(&d->lock);
       return false;
    }
-   LOG("%s: %llu MiB more, %llu now\n", heap == HEAP_GTT ? "GTT" : "VRAM", (unsigned long long)(block >> 20),
-       (unsigned long long)(taken >> 20));
+   LOG("%s: %llu MiB more, %llu now\n", heap == HEAP_GTT ? "GTT" : heap == HEAP_LOW ? "low VRAM" : "VRAM",
+       (unsigned long long)(block >> 20), (unsigned long long)(taken >> 20));
    heap_free(d, offset, block);
    return true;
 }
@@ -548,9 +576,13 @@ static bool vram_alloc(struct ac_drm_device *d, enum heap heap, uint64_t size, u
       return true;
    if (heap_grow(d, heap, size, align) && heap_alloc(d, heap, size, align, offset))
       return true;
-   while (!heap_alloc(d, heap, size, align, offset))
-      if (!reclaim(d, true))
+   while (!heap_alloc(d, heap, size, align, offset)) {
+      if (reclaim(d, true))
+         continue;
+      if (heap != HEAP_VRAM || !d->split || d->spare)
          return false;
+      d->spare = true;
+   }
    return true;
 }
 
@@ -831,17 +863,8 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    if (d->step[HEAP_VRAM] > d->heap_size)
       d->step[HEAP_VRAM] = 0;
    const uint64_t first = d->step[HEAP_VRAM] ? d->step[HEAP_VRAM] : d->heap_size;
-   d->taken[HEAP_VRAM] = first;
-   uint64_t in[2] = {first, 0};
-   n = 1;
-   if (IOConnectCallScalarMethod(d->conn, SEL_ALLOC, in, 2, &d->heap_offset, &n)) {
-      LOG("no %llu MiB of VRAM for this process\n", (unsigned long long)(first >> 20));
-      return -ENOMEM;
-   }
-   free_list = calloc(1, sizeof(*free_list));
-   *free_list = (struct range){d->heap_offset, first, NULL};
    const uint64_t high = (getenv("AC_PECTIN_HIGH_MB") ? strtoull(getenv("AC_PECTIN_HIGH_MB"), NULL, 0) : 1024) << 20;
-   in[0] = high, in[1] = ALLOC_HIGH;
+   uint64_t in[2] = {high, ALLOC_HIGH};
    n = 1;
    if (high && (info[2] << 20) > d->aperture_size &&
        !IOConnectCallScalarMethod(d->conn, SEL_ALLOC, in, 2, &d->high_offset, &n)) {
@@ -899,8 +922,6 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    }
    if (!d->host)
       LOG("no GTT: GTT buffers go to VRAM (kernel capabilities 0x%x)\n", d->caps);
-   if (((d->fb_mc + d->heap_offset) >> 32) != ((d->fb_mc + d->heap_offset + first - 1) >> 32))
-      LOG("warning: the heap crosses a 4 GiB boundary; 32-bit addresses may break\n");
    d->sync = (struct util_sync_provider){
       .create = sync_create, .destroy = sync_destroy, .handle_to_fd = sync_nofd, .fd_to_handle = sync_fd_to_handle,
       .import_sync_file = sync_import, .export_sync_file = sync_nofd, .wait = sync_wait, .reset = sync_reset,
@@ -915,9 +936,23 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
       load_replies();
       program_tiling(d);
    }
-   if (d->step[HEAP_VRAM] && d->low_vram && d->heap_offset + first > d->low_vram) {
-      LOG("no VRAM with 32-bit addresses left for this process\n");
+   d->split = d->low_vram && info[4] + info[5] > d->low_vram;
+   if (!kernel_alloc(d, HEAP_VRAM, first, &d->heap_offset)) {
+      LOG("no %llu MiB of VRAM for this process\n", (unsigned long long)(first >> 20));
       return -ENOMEM;
+   }
+   d->taken[HEAP_VRAM] = first;
+   heap_free(d, d->heap_offset, first);
+   if (d->split) {
+      d->step[HEAP_LOW] = 8ull << 20;
+      if (!heap_grow(d, HEAP_LOW, d->step[HEAP_LOW], 0)) {
+         /* as when it runs out later: host memory has 32-bit addresses too, if the window is below 4 GiB */
+         LOG("no VRAM with 32-bit addresses left for this process\n");
+         if (!d->host || d->host_mc >> 32)
+            return -ENOMEM;
+      }
+   } else if (!d->low_vram && ((d->fb_mc + d->heap_offset) >> 32) != ((d->fb_mc + d->heap_offset + first - 1) >> 32)) {
+      LOG("warning: the heap crosses a 4 GiB boundary; 32-bit addresses may break\n");
    }
    LOG("VRAM at MC 0x%llx; this process has %llu MiB at +%llu MiB\n", (unsigned long long)d->fb_mc,
        (unsigned long long)(first >> 20), (unsigned long long)(d->heap_offset >> 20));
@@ -1391,9 +1426,12 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
                      ((req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) ||
                       (!(req->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) && req->alloc_size >= (4u << 20)));
    const bool in_gtt = gtt && vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset);
-   if (gtt && !in_gtt && req->alloc_size <= dev->gtt_size) {
-      /* Mesa's cache may hold the rest of GTT in idle buffers: it empties the cache after -EAGAIN and asks again. Once
-       * in 100 ms is enough, also when GTT is too small for what is in use (a race only empties it once more). */
+   bool in_vram = !gtt && ((high && vram_alloc(dev, HEAP_HIGH, req->alloc_size, req->phys_alignment, &offset)) ||
+                           vram_alloc(dev, HEAP_VRAM, req->alloc_size, req->phys_alignment, &offset));
+   if (!in_gtt && !in_vram && req->alloc_size <= (gtt ? dev->gtt_size : dev->heap_size)) {
+      /* Mesa's cache may hold the rest of the heap in idle buffers: it empties the cache after -EAGAIN and asks again.
+       * Once in 100 ms is enough, also when the heap is too small for what is in use (a race only empties it once
+       * more). */
       static uint64_t emptied;
       struct timespec t;
       clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1403,9 +1441,11 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
          return -EAGAIN;
       }
    }
-   if (!in_gtt &&
-       !(high && vram_alloc(dev, HEAP_HIGH, req->alloc_size, req->phys_alignment, &offset)) &&
-       !vram_alloc(dev, HEAP_VRAM, req->alloc_size, req->phys_alignment, &offset)) {
+   if (!in_gtt && !in_vram)
+      in_vram = gtt && vram_alloc(dev, HEAP_VRAM, req->alloc_size, req->phys_alignment, &offset);
+   /* A full card: host memory, as Linux does. Only where the CPU's caches are snooped is there enough of it. */
+   if (!in_gtt && !in_vram && (gtt || !dev->split || !dev->gtt_size || !(dev->caps & CAP_COHERENT) ||
+                               !vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset))) {
       LOG("out of VRAM for %llu bytes (AC_PECTIN_HEAP_MB is %llu)\n", (unsigned long long)req->alloc_size,
           (unsigned long long)(dev->heap_size >> 20));
       return -ENOMEM;
@@ -1415,8 +1455,13 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
       spilled = true;
       LOG("GTT is full: some buffers of host RAM go to VRAM, slow to read back (told once)\n");
    }
+   static bool overflowed;
+   if (!gtt && offset >= HOST_OFFSET && !overflowed) {
+      overflowed = true;
+      LOG("VRAM is full: some of its buffers go to host RAM, slower to draw with (told once)\n");
+   }
    struct amdgpu_bo *b = new_bo(dev, offset, req->alloc_size, req->phys_alignment, false);
-   b->spilled = gtt && offset < HOST_OFFSET;
+   b->spilled = gtt != (offset >= HOST_OFFSET);
    bo->abo = b;
    return 0;
 }
@@ -1483,7 +1528,7 @@ unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
    scan_size = 0;
    n = 1;
    if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n)) {
-      in[1] = 0, n = 1;
+      in[1] = the_dev->split ? ALLOC_TOP : 0, n = 1;
       if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n))
          return 0;
    }
@@ -1603,7 +1648,8 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
       bool low = (flags & AMDGPU_VA_RANGE_32_BIT) && pending->offset + pending->size <= dev->low_vram;
       const bool misplaced = dev->low_vram && !want_host ? !low : (pending->offset >= HOST_OFFSET) != want_host;
       if ((flags & AMDGPU_VA_RANGE_32_BIT) && !low && misplaced) {
-         if (vram_alloc(dev, want_host ? HEAP_GTT : HEAP_VRAM, pending->size, pending->align, &offset)) {
+         if ((dev->split && vram_alloc(dev, HEAP_LOW, pending->size, pending->align, &offset)) ||
+             vram_alloc(dev, want_host ? HEAP_GTT : HEAP_VRAM, pending->size, pending->align, &offset)) {
             heap_free(dev, pending->offset, pending->size);
             pending->offset = offset;
             low = offset + pending->size <= dev->low_vram;
@@ -1656,7 +1702,7 @@ int ac_drm_va_range_free(amdgpu_va_handle handle)
 int ac_drm_va_range_query(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uint64_t *start, uint64_t *end)
 {
    (void)type;
-   if (dev->step[HEAP_VRAM]) { /* blocks anywhere in the clients' area */
+   if (dev->step[HEAP_VRAM] || dev->split) { /* blocks anywhere in the clients' area */
       *start = dev->fb_mc + dev->client_offset;
       *end = dev->fb_mc + dev->aperture_size;
       return 0;

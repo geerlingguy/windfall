@@ -9,6 +9,8 @@
  * At exit it prints "FAKE CARD: PASS" or "FAIL" with what it saw, and FAIL makes the exit status 9.
  * FAKE_CARD_HOST=pi5 gives the card the Pi 5 as its host: a 1 GiB window into VRAM, no coherent host window, and host
  * memory above 4 GiB.
+ * FAKE_CARD_TAKEN=LOW,TOP takes that many MiB of VRAM for others first: from the start, as Metal buffers used to be
+ * placed, and from the end (WF_ALLOC_TOP), -1 for all it gives.
  * FAKE_CARD_DUMP=FILE writes every command buffer there, decoded by Mesa.
  */
 #include <inttypes.h>
@@ -24,6 +26,7 @@
 #include "amdgfxregs.h"
 #include "sid.h"
 #include "windfall_abi.h"
+#include "windfall_blocks.h"
 
 #define FB_MC 0x8000000000ull
 #define VRAM_BYTES (12272ull << 20)
@@ -33,8 +36,12 @@
 #define CLIENT_OFFSET (224ull << 20)
 
 static bool pi5;
+#define LOW_VRAM (2048ull << 20) /* low_vram_mib */
 static uint8_t *vram, *host;
-static uint64_t vram_next = CLIENT_OFFSET, host_next, high_next = 1024ull << 20;
+static uint64_t host_next;
+static struct wf_block blocks[WF_MAX_BLOCKS];
+static uint32_t nblocks;
+static uint64_t in_low, in_low_most; /* what the program has below low_vram_mib */
 static uint32_t seq;
 static uint32_t regs[0x10000]; /* by dword offset: SH, context and uconfig registers */
 static unsigned problems, draws, dispatches, copies;
@@ -55,7 +62,7 @@ static void *at(uint64_t va, uint64_t size, const char *what)
 {
    if (va >= FB_MC && va + size <= FB_MC + VRAM_BYTES)
       return vram + (va - FB_MC);
-   if (va >= 2ull << 20 && va + size <= 2048ull << 20) /* low_vram_mib */
+   if (va >= 2ull << 20 && va + size <= LOW_VRAM)
       return vram + va;
    if (va >= HOST_PA && va + size <= HOST_PA + HOST_BYTES)
       return host + (va - HOST_PA);
@@ -271,9 +278,46 @@ __attribute__((destructor)) static void verdict(void)
    const bool ok = !problems && draws;
    printf("FAKE CARD: %s: %u submissions, %u draws, %u dispatches, %u CP copies, %u problems\n", ok ? "PASS" : "FAIL", seq,
           draws, dispatches, copies, problems);
+   printf("FAKE CARD: at most %" PRIu64 " MiB in the part of VRAM with 32-bit addresses\n", in_low_most >> 20);
    fflush(stdout);
    if (!ok)
       _exit(9);
+}
+
+/* The kernel's alloc(), over its own allocator */
+static int vram_block(const void *owner, uint64_t bytes, uint64_t flags, uint64_t *offset)
+{
+   const uint64_t size = (bytes + 0xffff) & ~0xffffull, client = WINDOW_BYTES - CLIENT_OFFSET;
+   uint64_t lo = CLIENT_OFFSET, hi = WINDOW_BYTES;
+   if (flags & WF_ALLOC_HIGH)
+      lo = WINDOW_BYTES, hi = VRAM_BYTES;
+   if (flags & WF_ALLOC_HOST)
+      lo = WF_HOST_OFFSET, hi = lo + HOST_BYTES;
+   const bool top = flags == WF_ALLOC_TOP;
+   if (top)
+      lo += wf_reserve(client);
+   return wf_blocks_alloc(blocks, &nblocks, owner, size, lo, hi, top, offset);
+}
+static void count_low(void)
+{
+   in_low = 0;
+   for (uint32_t i = 0; i < nblocks; i++)
+      if (!blocks[i].owner && blocks[i].offset < LOW_VRAM)
+         in_low += blocks[i].size;
+   if (in_low > in_low_most)
+      in_low_most = in_low;
+}
+static void take_for_others(void)
+{
+   const char *e = getenv("FAKE_CARD_TAKEN");
+   long mib[2] = {0};
+   if (!e || sscanf(e, "%ld,%ld", &mib[0], &mib[1]) != 2)
+      return;
+   uint64_t offset;
+   for (unsigned k = 0; k < 2; k++)
+      for (uint64_t step = 64; step; step >>= 1)
+         while ((mib[k] < 0 || mib[k] >= (long)step) && vram_block(blocks, step << 20, k ? WF_ALLOC_TOP : 0, &offset))
+            mib[k] -= mib[k] < 0 ? 0 : (long)step;
 }
 
 /* --- IOKit ---------------------------------------------------------------------------------------------------- */
@@ -306,6 +350,7 @@ int IOServiceOpen(unsigned service, unsigned task, uint32_t type, unsigned *conn
          gfx11 = fgets(line, sizeof(line), card) && !strncmp(line, "gc_version 11 ", 14);
          fclose(card);
       }
+      take_for_others();
       if (getenv("FAKE_CARD_DUMP"))
          dump = fopen(getenv("FAKE_CARD_DUMP"), "w");
    }
@@ -345,17 +390,14 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
    case WF_SEL_WAIT:
       out[0] = seq;
       return in[0] > seq ? (int)0xe00002d6 : 0;
-   case WF_SEL_ALLOC: {
-      const bool high = pi5 && in[1] & WF_ALLOC_HIGH;
-      uint64_t *next = in[1] & WF_ALLOC_HOST ? &host_next : high ? &high_next : &vram_next;
-      const uint64_t offset = *next;
-      *next += (in[0] + 0xffff) & ~0xffffull;
-      if (*next > (in[1] & WF_ALLOC_HOST ? HOST_BYTES : high ? VRAM_BYTES : WINDOW_BYTES))
+   case WF_SEL_ALLOC:
+      if (!vram_block(NULL, in[0], in[1], out))
          return -1;
-      out[0] = offset + (in[1] & WF_ALLOC_HOST ? WF_HOST_OFFSET : 0);
+      count_low();
       return 0;
-   }
    case WF_SEL_FREE:
+      wf_blocks_free(blocks, &nblocks, NULL, in[0], 0);
+      count_low();
       return 0;
    case WF_SEL_HOSTALLOC: /* one region is all radeonsi asks for */
       if (!pi5 || host_next)
