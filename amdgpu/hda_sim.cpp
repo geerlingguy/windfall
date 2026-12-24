@@ -21,7 +21,7 @@ struct Controller {
     std::atomic<bool> quit{false}, dead{false}, monitor{true};
     std::atomic<int> problems{0};
     std::map<uint32_t, uint32_t> set; // node << 16 | verb: the last payload
-    uint32_t rirb = 0, sink = 0;
+    uint32_t rirb = 0, sink = 0, answers = 0;
     std::thread thread;
 
     volatile uint32_t &r32(uint32_t r) { return *reinterpret_cast<volatile uint32_t *>(regs + r); }
@@ -59,7 +59,9 @@ struct Controller {
             if (!(r32(8) & 1)) r16(14) = 0;
             else r16(14) = 1;
             if (r16(0x4a) & 0x8000 && !(regs[0x4c] & 2)) { while (r16(0x4a) & 0x8000 && !quit) std::this_thread::yield(); }
-            if (r16(0x58) & 0x8000) r16(0x58) = 0, rirb = 0;
+            if (r16(0x58) & 0x8000) r16(0x58) = 0, rirb = 0, answers = 0;
+            if (regs[0x5d] == 5) regs[0x5d] = 0, answers = 0; // the driver clears by writing ones
+            if (regs[0x5d] & 1) continue;                     // its count of answers is reached: it waits for that
             if (regs[0x4c] & 2 && regs[0x5c] & 2) {
                 const uint16_t want = r16(0x48) & 255, rp = r16(0x4a) & 255;
                 if (rp != want) {
@@ -69,10 +71,14 @@ struct Controller {
                     memcpy(&c, at(0x40) + 4 * next, 4);
                     const uint32_t a[2] = {answer(c), 0};
                     rirb = (rirb + 1) & 255;
-                    memcpy(at(0x50) + 8 * rirb, a, 8);
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
                     r16(0x4a) = next;
                     r16(0x58) = uint16_t(rirb);
+                    // The answer and the flag show up after the pointer, as the Pi may see them
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    memcpy(at(0x50) + 8 * rirb, a, 8);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    if (++answers == (r16(0x5a) & 255)) regs[0x5d] = 1;
                 }
             }
         }

@@ -15,7 +15,7 @@ struct HdaBus {
     volatile uint8_t *ram;   // kRamBytes the controller reaches at `bus`, not cached
     uint64_t bus;
     std::function<void(uint32_t us)> sleep;
-    std::function<void()> barrier; // writes to `ram` are there before the next register write
+    std::function<void()> barrier; // keeps accesses to `ram` and the registers in their order
 };
 
 class Hda {
@@ -159,7 +159,7 @@ private:
         w16(kCorbRp, 0);
         wait([&] { return !(r16(kCorbRp) & 0x8000); });
         w16(kRirbWp, 0x8000);
-        w16(kRirbCount, 1);
+        w16(kRirbCount, 255);
         w8(kRirbCtl, 3); // DMA; and the interrupt flag, which INTCTL keeps from going anywhere
         w8(kCorbCtl, 2);
         asked = 0, gone = false, playing = nullptr;
@@ -169,12 +169,25 @@ private:
         if (gone) return 0;
         const uint32_t next = (asked + 1) & 255;
         put(kCorb + 4 * next, codec << 28 | node << 20 | (id > 15 ? id << 8 : id << 16) | payload);
+        put(kRirb + 8 * next + 4, ~0u); // no answer has this
         bus.barrier();
         w16(kCorbWp, next);
         // Without unsolicited answers the answers' ring moves with the commands'
-        if (!wait([&] { return (r16(kRirbWp) & 255) == next; })) return fail("the codec does not answer"), 0;
+        const bool answered = wait([&] {
+            if (r8(kRirbSts) & 5) w8(kRirbSts, 5); // the controller stops at its count of answers until this is clear
+            if ((r16(kRirbWp) & 255) != next) return false;
+            bus.barrier();
+            return get(kRirb + 8 * next + 4) != ~0u;
+        });
+        if (!answered) {
+            printf("Sound: no answer to command %u (node %u, 0x%x, 0x%x): CORB %u of %u, control %02x, status %02x; RIRB %u, "
+                   "control %02x, status %02x; GCAP %04x, GCTL %x, codecs %x, bus 0x%llx\n",
+                   next, node, id, payload, r16(kCorbRp), r16(kCorbWp), r8(kCorbCtl), r8(kCorbCtl + 1), r16(kRirbWp), r8(kRirbCtl),
+                   r8(kRirbSts), r16(kGcap), r32(kGctl), r16(kStatests), static_cast<unsigned long long>(bus.bus));
+            return fail("the codec does not answer"), 0;
+        }
         asked = next;
-        w8(kRirbSts, 5); // or the controller stops after its count of answers
+        bus.barrier();
         return get(kRirb + 8 * next);
     }
     uint32_t parameter(uint32_t node, uint32_t which) { return verb(node, 0xf00, which); }
@@ -194,7 +207,7 @@ private:
                 outputs[count++] = {n, verb(n, 0xf02, 0) & 0xff, 0, bool(what >> 2 & 1)};
             }
         }
-        if (!gone && !count) return fail("the codec has no digital output");
+        if (!gone && !count) return printf("Sound: root nodes 0x%x\n", groups), fail("the codec has no digital output");
         return !gone;
     }
 };
