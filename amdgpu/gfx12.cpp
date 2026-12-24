@@ -968,67 +968,6 @@ void start_ring(Gpu &g) {
         printf("The command processor stays busy after starting (CP_STAT 0x%08x)\n", g.rd(REG(GC, CP_STAT)));
 }
 
-// sdma_v7_0_gfx_resume_instance and _ring_test_ring. Nothing here copies with these engines, but the RLC stops the
-// graphics clock only when they report that they are idle, and they do so only once started.
-bool start_sdma(const Gpu &g, uint32_t i) {
-    const uint32_t queue = i * (regSDMA1_QUEUE0_RB_CNTL - regSDMA0_QUEUE0_RB_CNTL);
-    const uint32_t mcu = REG(GC, SDMA0_MCU_CNTL) + i * (regSDMA1_MCU_CNTL - regSDMA0_MCU_CNTL);
-    const uint64_t at = kSdma + i * kSdmaBytes, ring = g.mc(at), rptr = g.mc(at + 0x1000), wptr = g.mc(at + 0x1040);
-    constexpr uint64_t kTest = 0x1080;
-    g.fill(at, kSdmaBytes, 0);
-    const uint64_t test = g.mc(at + kTest);
-    const uint32_t write[] = {2, uint32_t(test), uint32_t(test >> 32), 0, 0xdeadbeef}; // SDMA_PKT_WRITE_UNTILED
-    g.copy(at, write, sizeof write);
-    g.flush();
-#define SDMA(name) (REG(GC, SDMA0_##name) + queue)
-    uint32_t cntl = g.rd(SDMA(QUEUE0_RB_CNTL)), v;
-    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_SIZE, 10); // 1024 dwords
-    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_PRIV, 1);
-    g.wr(SDMA(QUEUE0_RB_CNTL), cntl);
-    for (const uint32_t r : {SDMA(QUEUE0_RB_RPTR), SDMA(QUEUE0_RB_RPTR_HI), SDMA(QUEUE0_RB_WPTR), SDMA(QUEUE0_RB_WPTR_HI)}) g.wr(r, 0);
-    g.wr(SDMA(QUEUE0_RB_WPTR_POLL_ADDR_LO), uint32_t(wptr));
-    g.wr(SDMA(QUEUE0_RB_WPTR_POLL_ADDR_HI), uint32_t(wptr >> 32));
-    g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_HI), uint32_t(rptr >> 32));
-    g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_LO), uint32_t(rptr));
-    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE, 1);
-    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, WPTR_POLL_ENABLE, 0);
-    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 1); // without it the engine never saw the packet (navi48-3)
-    g.wr(SDMA(QUEUE0_RB_BASE), uint32_t(ring >> 8));
-    g.wr(SDMA(QUEUE0_RB_BASE_HI), uint32_t(ring >> 40));
-    g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 1);
-    g.wr(SDMA(QUEUE0_RB_WPTR), 0);
-    g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
-    v = g.rd(SDMA(QUEUE0_DOORBELL));
-    g.wr(SDMA(QUEUE0_DOORBELL), SETF(v, SDMA0_QUEUE0_DOORBELL, ENABLE, 0));
-    g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 0);
-    v = g.rd(SDMA(WATCHDOG_CNTL));
-    g.wr(SDMA(WATCHDOG_CNTL), SETF(v, SDMA0_WATCHDOG_CNTL, QUEUE_HANG_COUNT, 1));
-    v = g.rd(SDMA(UTCL1_CNTL));
-    SETF(v, SDMA0_UTCL1_CNTL, RESP_MODE, 3);
-    g.wr(SDMA(UTCL1_CNTL), SETF(v, SDMA0_UTCL1_CNTL, REDO_DELAY, 9));
-    v = g.rd(SDMA(UTCL1_PAGE)) & 0xff0fff;
-    g.wr(SDMA(UTCL1_PAGE), v | 2u << 12 | 3u << 14); // sdma_common.h's default policies
-    g.wr(mcu, g.rd(mcu) & ~uint32_t(SDMA0_MCU_CNTL__HALT_MASK | SDMA0_MCU_CNTL__RESET_MASK));
-    g.wr(SDMA(QUEUE0_RB_CNTL), SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_ENABLE, 1));
-    v = g.rd(SDMA(QUEUE0_IB_CNTL));
-    g.wr(SDMA(QUEUE0_IB_CNTL), SETF(v, SDMA0_QUEUE0_IB_CNTL, IB_ENABLE, 1));
-    const uint32_t end[] = {sizeof write, 0}; // in bytes, 64 bits, for the engine to poll
-    g.copy(at + 0x1040, end, sizeof end);
-    g.flush();
-    g.wr(SDMA(QUEUE0_RB_WPTR), sizeof write);
-    g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
-    const bool ok = wait_for([&] { return g.fresh(at + kTest) == 0xdeadbeef; }, 1000);
-    printf("Copy engine %u: %s\n", i, ok ? "passed" : "FAILED");
-    if (!ok)
-        printf("  RB_CNTL 0x%08x RB_RPTR 0x%x RB_WPTR 0x%x DOORBELL 0x%08x MCU_CNTL 0x%08x\n  STATUS 0x%08x 0x%08x 0x%08x "
-               "0x%08x QUEUE_STATUS0 0x%08x UTCL1 read 0x%08x write 0x%08x\n",
-               g.rd(SDMA(QUEUE0_RB_CNTL)), g.rd(SDMA(QUEUE0_RB_RPTR)), g.rd(SDMA(QUEUE0_RB_WPTR)), g.rd(SDMA(QUEUE0_DOORBELL)),
-               g.rd(mcu), g.rd(SDMA(STATUS_REG)), g.rd(SDMA(STATUS1_REG)), g.rd(SDMA(STATUS2_REG)), g.rd(SDMA(STATUS3_REG)),
-               g.rd(SDMA(QUEUE_STATUS0)), g.rd(SDMA(UTCL1_RD_STATUS)), g.rd(SDMA(UTCL1_WR_STATUS)));
-#undef SDMA
-    return ok;
-}
-
 // gfx_v12_0_update_gfx_clock_gating with soc24.c's flags for GC 12.0.1
 void gate_clocks(const Gpu &g) {
     const uint32_t safe = REG(GC, RLC_SAFE_MODE), over = REG(GC, RLC_CGTT_MGCG_OVERRIDE);
@@ -1077,6 +1016,71 @@ bool run(Gpu &g, const char *what, std::vector<uint32_t> p) {
     submit(g, std::move(p));
     const bool ok = wait_for([&] { return g.fresh(kGfxWb + 128) == g.fence; }, 2000);
     printf("%s: %s (fence %u, want %u)\n", what, ok ? "done" : "TIMED OUT", g.fresh(kGfxWb + 128), g.fence);
+    return ok;
+}
+
+// sdma_v7_0_gfx_resume_instance and _ring_test_ring. Nothing here copies with these engines, but the RLC stops the
+// graphics clock only when they report that they are idle, and they do so only once started.
+bool start_sdma(Gpu &g, uint32_t i) {
+    const uint32_t queue = i * (regSDMA1_QUEUE0_RB_CNTL - regSDMA0_QUEUE0_RB_CNTL);
+    const uint32_t mcu = REG(GC, SDMA0_MCU_CNTL) + i * (regSDMA1_MCU_CNTL - regSDMA0_MCU_CNTL);
+    const uint64_t at = kSdma + i * kSdmaBytes, ring = g.mc(at), rptr = g.mc(at + 0x1000), wptr = g.mc(at + 0x1040);
+    constexpr uint64_t kTest = 0x1080;
+    g.fill(at, kSdmaBytes, 0);
+    const uint64_t test = g.mc(at + kTest);
+    // Padded with NOPs to 16 dwords as Linux does (align_mask): the engine skipped a 5-dword write (navi48-4)
+    const uint32_t write[16] = {2, uint32_t(test), uint32_t(test >> 32), 0, 0xdeadbeef}; // SDMA_PKT_WRITE_UNTILED
+    g.copy(at, write, sizeof write);
+    g.flush();
+#define SDMA(name) (REG(GC, SDMA0_##name) + queue)
+    uint32_t cntl = g.rd(SDMA(QUEUE0_RB_CNTL)), v;
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_SIZE, 10); // 1024 dwords
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_PRIV, 1);
+    g.wr(SDMA(QUEUE0_RB_CNTL), cntl);
+    for (const uint32_t r : {SDMA(QUEUE0_RB_RPTR), SDMA(QUEUE0_RB_RPTR_HI), SDMA(QUEUE0_RB_WPTR), SDMA(QUEUE0_RB_WPTR_HI)}) g.wr(r, 0);
+    g.wr(SDMA(QUEUE0_RB_WPTR_POLL_ADDR_LO), uint32_t(wptr));
+    g.wr(SDMA(QUEUE0_RB_WPTR_POLL_ADDR_HI), uint32_t(wptr >> 32));
+    g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_HI), uint32_t(rptr >> 32));
+    g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_LO), uint32_t(rptr));
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE, 1);
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, WPTR_POLL_ENABLE, 0);
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 1); // without it the engine never saw the packet (navi48-3)
+    g.wr(SDMA(QUEUE0_RB_BASE), uint32_t(ring >> 8));
+    g.wr(SDMA(QUEUE0_RB_BASE_HI), uint32_t(ring >> 40));
+    g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 1);
+    g.wr(SDMA(QUEUE0_RB_WPTR), 0);
+    g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
+    v = g.rd(SDMA(QUEUE0_DOORBELL));
+    g.wr(SDMA(QUEUE0_DOORBELL), SETF(v, SDMA0_QUEUE0_DOORBELL, ENABLE, 0));
+    g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 0);
+    v = g.rd(SDMA(WATCHDOG_CNTL));
+    g.wr(SDMA(WATCHDOG_CNTL), SETF(v, SDMA0_WATCHDOG_CNTL, QUEUE_HANG_COUNT, 1));
+    v = g.rd(SDMA(UTCL1_CNTL));
+    SETF(v, SDMA0_UTCL1_CNTL, RESP_MODE, 3);
+    g.wr(SDMA(UTCL1_CNTL), SETF(v, SDMA0_UTCL1_CNTL, REDO_DELAY, 9));
+    v = g.rd(SDMA(UTCL1_PAGE)) & 0xff0fff;
+    g.wr(SDMA(UTCL1_PAGE), v | 2u << 12 | 3u << 14); // sdma_common.h's default policies
+    g.wr(mcu, g.rd(mcu) & ~uint32_t(SDMA0_MCU_CNTL__HALT_MASK | SDMA0_MCU_CNTL__RESET_MASK));
+    g.wr(SDMA(QUEUE0_RB_CNTL), SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_ENABLE, 1));
+    v = g.rd(SDMA(QUEUE0_IB_CNTL));
+    g.wr(SDMA(QUEUE0_IB_CNTL), SETF(v, SDMA0_QUEUE0_IB_CNTL, IB_ENABLE, 1));
+    const uint32_t end[] = {sizeof write, 0}; // in bytes, 64 bits, for the engine to poll
+    g.copy(at + 0x1040, end, sizeof end);
+    g.flush();
+    g.wr(SDMA(QUEUE0_RB_WPTR), sizeof write);
+    g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
+    const bool ok = wait_for([&] { return g.fresh(at + kTest) == 0xdeadbeef; }, 1000);
+    printf("Copy engine %u: %s\n", i, ok ? "passed" : "FAILED");
+    if (!ok) {
+        printf("  RB_CNTL 0x%08x RB_RPTR 0x%x RB_WPTR 0x%x DOORBELL 0x%08x MCU_CNTL 0x%08x\n  STATUS 0x%08x 0x%08x 0x%08x "
+               "0x%08x QUEUE_STATUS0 0x%08x UTCL1 read 0x%08x write 0x%08x\n",
+               g.rd(SDMA(QUEUE0_RB_CNTL)), g.rd(SDMA(QUEUE0_RB_RPTR)), g.rd(SDMA(QUEUE0_RB_WPTR)), g.rd(SDMA(QUEUE0_DOORBELL)),
+               g.rd(mcu), g.rd(SDMA(STATUS_REG)), g.rd(SDMA(STATUS1_REG)), g.rd(SDMA(STATUS2_REG)), g.rd(SDMA(STATUS3_REG)),
+               g.rd(SDMA(QUEUE_STATUS0)), g.rd(SDMA(UTCL1_RD_STATUS)), g.rd(SDMA(UTCL1_WR_STATUS)));
+        printf("  read pointer in memory 0x%x, target 0x%08x\n", g.fresh(at + 0x1000), g.fresh(at + kTest));
+        if (run(g, "  Cache flush", {})) printf("  target after it 0x%08x\n", g.fresh(at + kTest));
+    }
+#undef SDMA
     return ok;
 }
 
