@@ -29,6 +29,7 @@ struct Gfx10Power {
     uint32_t limitW = 0;    // 0: the card's own limit
     uint32_t maxMHz = 0;    // engine clock; 0: the card's own
     uint64_t features = 0;  // SMU feature bits instead of ours
+    bool highMemory = false; // Navi 32: hold the memory at its highest clock, as Navi 22 always does
 };
 
 // CONFIG_MEMSIZE in MiB: 0 before the card is posted.
@@ -84,7 +85,8 @@ int gfx10_display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbio
 // Starts power management on a card gfx10_init started without it.
 int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power);
 // Prints clocks, load, temperatures, power and fan. sclkMHz above 0 holds the engine clock there, 0 frees it.
-int gfx10_clocks(const Bus &bus, int sclkMHz, int profile);
+// mclkMHz: the memory's lowest clock from now on, 0 for the card's own. -1 leaves either clock alone.
+int gfx10_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
 // Writes what radeonsi has to know about the card to a text file. Selects shader arrays: only while nothing draws.
 bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
 // Parses and lists the firmware images in fwDir. No hardware.

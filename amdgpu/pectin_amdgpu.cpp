@@ -28,6 +28,7 @@
 #include "pm/pectin_pm.h"
 #include "windfall_abi.h"
 
+#include <climits>
 #include <cerrno>
 #include <csignal>
 #include <cstdarg>
@@ -2477,7 +2478,7 @@ void show_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, const char 
 }
 
 constexpr int kMaxTempForRaise = 80;
-constexpr int kMclkLevelMax = 100; // --mclk-level max // C; Polaris throttles near 90 and shuts down near 104
+constexpr int kMclkLevelMax = 100, kMclkLevelAuto = 101; // --mclk-level max, auto // C; Polaris throttles near 90 and shuts down near 104
 
 int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclkMHz, uint32_t mclkMHz, int fanPct,
                int mclkLevel) {
@@ -2494,6 +2495,10 @@ int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclk
         if (ok && mclkLevel == kMclkLevelMax) { // the SMC refuses a level the card lacks: highest it takes
             int l = 7;
             while (l >= 0 && !pectin::amdgpu::dpm_memory_levels(bus, 1u << l)) l--;
+            ok = l >= 0;
+        } else if (ok && mclkLevel == kMclkLevelAuto) { // every level the card has
+            int l = 7;
+            while (l >= 0 && !pectin::amdgpu::dpm_memory_levels(bus, (2u << l) - 1)) l--;
             ok = l >= 0;
         } else {
             ok = ok && mclkLevel < 8 && pectin::amdgpu::dpm_memory_levels(bus, 1u << mclkLevel);
@@ -2607,6 +2612,7 @@ void usage() {
             "       sudo pectin-amdgpu gfx-reset   (Navi 32: stop everything on the card; then scan its PCI bus again and post it)\n"
             "       sudo pectin-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
+            "                                         (--mclk-high: as clocks --mclk-level max, at every start)\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
             "                                         (Navi 22: --no-pm, --power-limit, --sclk-max; --pp-feature takes SMU feature bits)\n"
             "                                         [--card FILE]    (Navi cards: writes the card's description, for radeonsi)\n"
@@ -2619,8 +2625,9 @@ void usage() {
             "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
             "       sudo pectin-amdgpu power [--power-limit W] [--sclk-max MHZ]   (Navi 22: start power management after gfx-init --no-pm)\n"
             "       sudo pectin-amdgpu clocks [--sclk MHZ|0] [--profile burst|default|3d|compute|list]   (Navi cards: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
-            "                                         (Navi 32: --mclk MHZ keeps the memory clock at least so high, 0: frees it, 20 W less at idle)\n"
-            "       sudo pectin-amdgpu clocks --mclk-level N|max   (DPM running: memory clock level N only)\n"
+            "                                         (Navi cards: --mclk MHZ keeps the memory clock at least so high)\n"
+            "       sudo pectin-amdgpu clocks --mclk-level max|auto|N   (max: memory at its highest clock, for benchmarks, until\n"
+            "                                         the next boot; auto: the card chooses, for less power; N: Polaris level N only)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "       pectin-amdgpu fw-check --fw DIR [--chip navi32]   (no card; list Navi 22's or Navi 32's firmware images)\n"
             "options:\n"
@@ -2756,8 +2763,8 @@ pectin::amdgpu::ModeRequest wanted_mode(const char *name) {
 
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile,
-               bool ownMode, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
+               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
+               int profile, bool ownMode, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
     pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                             dev.revision};
     const Rom rom{dev.rom};
@@ -2825,7 +2832,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "display-link-on" || cmd == "display-link-off")
         return pectin::amdgpu::gfx10_display_link(bus, fwDir, vbios, cmd == "display-link-on");
     if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios, power);
-    if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz, profile);
+    if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz, mclkMHz, profile);
     if (cmd == "power") return pectin::amdgpu::gfx10_power(bus, vbios, power);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
@@ -2940,7 +2947,7 @@ int main(int argc, char **argv) {
         else if (a == "--mclk" && i + 1 < argc) mclkSet = true, mclkMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--mclk-level" && i + 1 < argc) {
             const std::string v = argv[++i];
-            mclkLevel = v == "max" ? kMclkLevelMax : int(strtol(v.c_str(), nullptr, 10));
+            mclkLevel = v == "max" ? kMclkLevelMax : v == "auto" ? kMclkLevelAuto : int(strtol(v.c_str(), nullptr, 10));
         }
         else if (a == "--no-pm") noPm = true;
         else if (a == "--mclk-high") mclkHigh = true;
@@ -3021,16 +3028,18 @@ int main(int argc, char **argv) {
     atom::Card card{&dev, card_rd, card_wr};
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
+    if ((navi22 || navi32) && mclkLevel >= 0 && mclkLevel < kMclkLevelMax) die("--mclk-level takes only max or auto on this card");
+    const int naviMclk = mclkLevel == kMclkLevelMax ? INT_MAX : mclkLevel == kMclkLevelAuto ? 0 : mclkSet ? int(mclkMHz) : -1;
     if (navi22) {
-        const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
-                                 sclkSet ? int(sclkMHz) : -1, profile, ownMode, modeName, video, scanout, fullFrames);
+        const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, ownMode, modeName, video, scanout, fullFrames);
         atom::destroy(ctx);
         return r;
     }
 
     if (navi32) {
-        const int r = run_navi32(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
-                                 sclkSet ? int(sclkMHz) : -1, mclkSet ? int(mclkMHz) : -1, profile, modeName);
+        const int r = run_navi32(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, modeName);
         atom::destroy(ctx);
         return r;
     }
