@@ -10,8 +10,6 @@ Altra (Malum).
 
 ## Benchmark results
 
-No card had an added power limit. Higher is better.
-
 | Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB |
 |---|---:|---:|---:|---:|---:|
 | Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) |
