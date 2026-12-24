@@ -2264,7 +2264,8 @@ int mirror(const Device &d, bool on) {
     return 0;
 }
 // The Astra: macOS's display takes its modes from the monitor on the card, and picks one through the accelerator's DISPLAY.
-int display_watch(const pectin::amdgpu::Bus &bus, const char *fwDir, const pectin::amdgpu::Gfx10Vbios &vbios) {
+int display_watch(const pectin::amdgpu::Bus &bus, const char *fwDir, const pectin::amdgpu::Gfx10Vbios &vbios,
+                  decltype(pectin::amdgpu::gfx10_display_watch) *watch) {
     const io_connect_t conn = open_accelerator();
     const auto call = [conn](uint64_t what, uint64_t arg, const wf_display *d, uint64_t *out) {
         const uint64_t in[2] = {what, arg};
@@ -2282,7 +2283,7 @@ int display_watch(const pectin::amdgpu::Bus &bus, const char *fwDir, const pecti
     };
     host.hold = [&] { (void)call(WF_DISPLAY_HOLD, 0, nullptr, out); };
     host.shown = [&](uint32_t millihertz) { (void)call(WF_DISPLAY_SHOWN, millihertz, nullptr, out); };
-    const int r = pectin::amdgpu::gfx10_display_watch(bus, fwDir, vbios, host);
+    const int r = watch(bus, fwDir, vbios, host, 0);
     IOServiceClose(conn);
     return r;
 }
@@ -2490,10 +2491,10 @@ void usage() {
             "                                         (macOS: extend the desktop onto the card; frames go by GPU DMA\n"
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
             "       sudo pectin-amdgpu mirror | mirror-off   (the Astra, after modeset: show its screen on the card)\n"
-            "       sudo pectin-amdgpu [--fw DIR] display-watch   (the Astra, Navi 22: macOS offers the monitor's modes and sets them)\n"
+            "       sudo pectin-amdgpu [--fw DIR] display-watch   (the Astra, Navi cards: macOS offers the monitor's modes and sets them)\n"
             "       sudo pectin-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
-            "       sudo pectin-amdgpu display-status | display-edid (Navi 22, read only)\n"
-            "       sudo pectin-amdgpu [--fw DIR] [--own-mode | --mode WxH[@HZ]] modeset (Navi 22: UEFI's mode; 1920x1080 without one or\n"
+            "       sudo pectin-amdgpu display-status | display-edid (Navi cards, read only)\n"
+            "       sudo pectin-amdgpu [--fw DIR] [--own-mode | --mode WxH[@HZ]] modeset (Navi cards; Navi 22 without options: UEFI's mode; 1920x1080 without one or\n"
             "           with --own-mode; or one that display-edid lists)\n"
             "       sudo pectin-amdgpu [--fw DIR] display-link-off | display-link-on (Navi 22, HDMI at 1920x1080)\n"
             "       sudo pectin-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
@@ -2503,7 +2504,7 @@ void usage() {
             "       sudo pectin-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
             "                                         (Navi 22: --no-pm, --power-limit, --sclk-max; --pp-feature takes SMU feature bits)\n"
-            "                                         [--card FILE]    (Navi 22: writes the card's description, for radeonsi)\n"
+            "                                         [--card FILE]    (Navi cards: writes the card's description, for radeonsi)\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       pectin-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
@@ -2512,7 +2513,7 @@ void usage() {
             "       sudo pectin-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo pectin-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
             "       sudo pectin-amdgpu power [--power-limit W] [--sclk-max MHZ]   (Navi 22: start power management after gfx-init --no-pm)\n"
-            "       sudo pectin-amdgpu clocks [--sclk MHZ|0] [--profile burst|default|3d|compute|list]   (Navi 22: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
+            "       sudo pectin-amdgpu clocks [--sclk MHZ|0] [--profile burst|default|3d|compute|list]   (Navi cards: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
             "       sudo pectin-amdgpu clocks --mclk-level N|max   (DPM running: memory clock level N only)\n"
             "       pectin-amdgpu --rom FILE info\n"
             "       pectin-amdgpu fw-check --fw DIR [--chip navi32]   (no card; list Navi 22's or Navi 32's firmware images)\n"
@@ -2627,6 +2628,26 @@ int start_done(const pectin::amdgpu::Handoff &h, bool described) {
     return described ? 0 : 1;
 }
 
+// What the display code needs from the VBIOS: its connectors, their pins, and all of it for the display firmware.
+void display_tables(const Device &dev, atom::Context *ctx, pectin::amdgpu::Gfx10Vbios &vbios) {
+    uint16_t table = 0, size = 0;
+    uint8_t tf = 0, tc = 0;
+    const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
+    if (atom::data_table(ctx, kObject_Header, &table, &size, &tf, &tc) && whole() && tf == 1 && (tc == 4 || tc == 5))
+        vbios.connectors = dev.rom.data() + table;
+    if (atom::data_table(ctx, kGPIO_Pin_LUT, &table, &size, &tf, &tc) && whole() && tf == 2 && tc == 1)
+        vbios.gpioPins = dev.rom.data() + table;
+    vbios.rom = dev.rom.data(), vbios.romBytes = uint32_t(dev.rom.size());
+}
+pectin::amdgpu::ModeRequest wanted_mode(const char *name) {
+    pectin::amdgpu::ModeRequest want;
+    if (!strcmp(name, "1080p")) want = {1920, 1080, 60};
+    else if (!strcmp(name, "720p")) want = {1280, 720, 60};
+    else if (strcmp(name, "edid") && sscanf(name, "%ux%u@%u", &want.width, &want.height, &want.hz) < 2)
+        die("--mode takes WIDTHxHEIGHT[@HZ], one that display-edid lists");
+    return want;
+}
+
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile,
@@ -2647,17 +2668,13 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     uint16_t smu = 0;
     if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && frev == 3)
         vbios.refClock = rom.u32(smu + 16u); // atom_smu_info_v3_1 and later: core_refclk_10khz
+    display_tables(dev, ctx, vbios);
     uint16_t table = 0, size = 0;
     uint8_t tf = 0, tc = 0;
     const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
     if (atom::data_table(ctx, kPowerPlayInfo, &table, &size, nullptr, nullptr) && whole()) vbios.powerPlay = dev.rom.data() + table;
     if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, &tf, &tc) && whole() && tf == 4 && tc == 9)
         vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_v4_9
-    if (atom::data_table(ctx, kObject_Header, &table, &size, &tf, &tc) && whole() && tf == 1 && tc == 4)
-        vbios.connectors = dev.rom.data() + table;
-    if (atom::data_table(ctx, kGPIO_Pin_LUT, &table, &size, &tf, &tc) && whole() && tf == 2 && tc == 1)
-        vbios.gpioPins = dev.rom.data() + table;
-    vbios.rom = dev.rom.data(), vbios.romBytes = uint32_t(dev.rom.size());
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -2667,17 +2684,10 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         return dev.offline ? 0 : pectin::amdgpu::gfx10_status(bus);
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
-    if (cmd == "modeset") {
-        pectin::amdgpu::ModeRequest want;
-        if (!strcmp(modeName, "1080p")) want = {1920, 1080, 60};
-        else if (!strcmp(modeName, "720p")) want = {1280, 720, 60};
-        else if (strcmp(modeName, "edid") && sscanf(modeName, "%ux%u@%u", &want.width, &want.height, &want.hz) < 2)
-            die("--mode takes WIDTHxHEIGHT[@HZ], one that display-edid lists");
-        return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want);
-    }
+    if (cmd == "modeset") return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, wanted_mode(modeName));
 #ifdef PECTIN_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
-    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx10_display_watch);
 #endif
     if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
     if (cmd == "display-edid") return pectin::amdgpu::gfx10_display_edid(bus, vbios);
@@ -2701,7 +2711,8 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 
 // Navi 32: posting, the state of its blocks, and the graphics engine's first tests (gfx11.cpp).
 int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile) {
+               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile,
+               const char *modeName) {
     pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
@@ -2717,6 +2728,7 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     uint16_t smu = 0;
     if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && (frev == 3 || frev == 4))
         vbios.refClock = rom.u32(smu + 16u); // core_refclk_10khz, in the same place in both
+    display_tables(dev, ctx, vbios);
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -2734,8 +2746,15 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         if (const int r = pectin::amdgpu::gfx11_init(bus, fwDir, vbios, power, h)) return r;
         return start_done(h, !card || pectin::amdgpu::gfx11_write_card(bus, fwDir, vbios, card));
     }
+    if (cmd == "modeset") return pectin::amdgpu::gfx11_modeset(bus, fwDir, vbios, wanted_mode(modeName));
+#ifdef PECTIN_MALUM
+    if (cmd == "mirror-off") return mirror(dev, false);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx11_display_watch);
+#endif
+    if (cmd == "display-status") return pectin::amdgpu::gfx11_display_status(bus);
+    if (cmd == "display-edid") return pectin::amdgpu::gfx11_display_edid(bus, vbios);
     if (cmd == "gfx-reset") return pectin::amdgpu::gfx11_reset(bus);
-    if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
+    if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
 
@@ -2879,7 +2898,7 @@ int main(int argc, char **argv) {
 
     if (navi32) {
         const int r = run_navi32(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
-                                 sclkSet ? int(sclkMHz) : -1, profile);
+                                 sclkSet ? int(sclkMHz) : -1, profile, modeName);
         atom::destroy(ctx);
         return r;
     }

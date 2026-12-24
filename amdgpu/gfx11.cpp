@@ -17,12 +17,16 @@
  * As there, everything stays in VRAM and the ring runs on CP_RB0 without a doorbell, KIQ or MES.
  */
 #include "gfx11.hpp"
+#include "modes.hpp"
 #include "soc15.hpp"
 #include "windfall_gfx10_pm4.h" // GFX11 kept these packets
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <initializer_list>
 
+#include "asic_reg/dcn/dcn_3_2_0_offset.h"
 #include "asic_reg/gc/gc_11_0_3_offset.h" // the hub's registers are not where gc_11_0_0 has them
 #include "asic_reg/gc/gc_11_0_3_sh_mask.h"
 #include "asic_reg/mmhub/mmhub_3_0_0_offset.h"
@@ -90,7 +94,7 @@ constexpr uint32_t kMtypeUc = 3;                 // navi10_enum.h MTYPE_UC
 // Known before the discovery table is read (amdgpu_discovery.c)
 constexpr uint32_t kConfigMemsize = 0xde3, kBootStatus = 0x16061; // mmRCC_CONFIG_MEMSIZE, mmMP0_SMN_C2PMSG_33
 
-enum Ip { GC, MMHUB, NBIO, MP0, MP1, kIps };
+enum Ip { GC, MMHUB, NBIO, MP0, MP1, DMU, kIps };
 struct IpInfo {
     const char *name;
     uint16_t hwid; // soc15_hw_ip.h
@@ -100,7 +104,7 @@ struct IpInfo {
 };
 IpInfo g_ip[kIps] = { // all bases come from the card
     {"GC", 11, false, {}, 0, 0, 0},   {"MMHUB", 34, false, {}, 0, 0, 0}, {"NBIO", 108, false, {}, 0, 0, 0},
-    {"MP0", 255, false, {}, 0, 0, 0}, {"MP1", 1, false, {}, 0, 0, 0},
+    {"MP0", 255, false, {}, 0, 0, 0}, {"MP1", 1, false, {}, 0, 0, 0},   {"DMU", 271, false, {}, 0, 0, 0}, // the display engine (DCN)
 };
 
 #define REG(ip, name) (g_ip[ip].base[reg##name##_BASE_IDX] + reg##name)
@@ -632,14 +636,16 @@ bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at) {
     return psp_command(g, i.name.c_str(), cmd);
 }
 
-bool smu_message(const Gpu &g, uint32_t msg, uint32_t arg, uint32_t &out) {
-    const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_90), argument = REG(MP1, MP1_SMN_C2PMSG_82);
+bool mailbox(const Gpu &g, uint32_t message, uint32_t argument, uint32_t response, uint32_t msg, uint32_t arg, uint32_t &out) {
     g.wr(response, 0);
     g.wr(argument, arg);
-    g.wr(REG(MP1, MP1_SMN_C2PMSG_66), msg);
+    g.wr(message, msg);
     if (!wait_for([&] { return g.rd(response) != 0; }, 1000)) return false;
     out = g.rd(argument);
-    return g.rd(response) == PPSMC_Result_OK;
+    return g.rd(response) == PPSMC_Result_OK; // DALSMC_Result_OK is the same
+}
+bool smu_message(const Gpu &g, uint32_t msg, uint32_t arg, uint32_t &out) {
+    return mailbox(g, REG(MP1, MP1_SMN_C2PMSG_66), REG(MP1, MP1_SMN_C2PMSG_82), REG(MP1, MP1_SMN_C2PMSG_90), msg, arg, out);
 }
 
 bool load_all_firmware(Gpu &g, const Firmware &fw) {
@@ -787,6 +793,34 @@ bool start_power(const Gpu &g, const Gfx10Power &power) {
     smu_call(g, "disable features", PPSMC_MSG_DisableAllSmuFeatures, 0, &v);
     return false;
 }
+
+// The display driver's own mailbox (dcn32_clk_mgr_smu_msg.c, dalsmc.h).
+bool display_message(const Gpu &g, const char *what, uint32_t msg, uint32_t arg, uint32_t &out) {
+    const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_52);
+    const bool ok = mailbox(g, REG(MP1, MP1_SMN_C2PMSG_74), REG(MP1, MP1_SMN_C2PMSG_51), response, msg, arg, out);
+    if (!ok) printf("  SMU: %s (0x%x, argument 0x%x) FAILED, response 0x%x\n", what, msg, arg, g.rd(response));
+    return ok;
+}
+// Asks for display clocks of `mhz` and the voltage they need (dcn32_update_clocks). Linux has the display fetch its
+// frames at 199 MHz for 1920x1080; 600 leaves room for the largest modes.
+bool display_power(const Gpu &g, uint32_t mhz) {
+    constexpr uint32_t kSetHardMinByFreq = 9, kNumOfDisplays = 0xe;
+    if (!g.psp_runs()) return printf("The SMU does not run: run gfx-init first\n"), false;
+    uint32_t got = 0;
+    if (!display_message(g, "number of displays", kNumOfDisplays, 1, got)) return false;
+    const struct { const char *name; uint32_t clk, mhz; } clocks[] = {
+        {"fetch clock", PPCLK_DCFCLK, mhz > 170 ? 600u : 199u}, {"pipe clock", PPCLK_DPPCLK, mhz}, {"display clock", PPCLK_DISPCLK, mhz}};
+    for (const auto &c : clocks) {
+        if (!display_message(g, c.name, kSetHardMinByFreq, c.clk << 16 | c.mhz, got)) return false;
+        printf("  %s held at %u MHz\n", c.name, got);
+        if (got + c.mhz / 100 < c.mhz) return printf("  this mode needs %u MHz\n", c.mhz), false; // rounding
+    }
+    return true;
+}
+
+#define DCN32 1
+#define OFFSET(name) reg##name
+#include "navi_display.inc"
 
 bool print_metrics(const Gpu &g) {
     if (!table_address(g) || !smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
@@ -1306,6 +1340,15 @@ bool gfx11_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     printf("The card's description %s %s\n", ok ? "is in" : "could not be written to", path);
     return ok;
 }
+
+int gfx11_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const ModeRequest &want) {
+    return modeset(bus, fwDir, vbios, true, want);
+}
+int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds) {
+    return display_watch(bus, fwDir, vbios, host, rounds);
+}
+int gfx11_display_status(const Bus &bus) { return display_status(bus); }
+int gfx11_display_edid(const Bus &bus, const Gfx10Vbios &vbios) { return display_edid(bus, vbios); }
 
 int gfx11_clocks(const Bus &bus, int sclkMHz, int profile) {
     Gpu g(bus);

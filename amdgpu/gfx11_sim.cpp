@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "asic_reg/dcn/dcn_3_2_0_offset.h"
 #include "asic_reg/gc/gc_11_0_3_offset.h"
 #include "asic_reg/gc/gc_11_0_3_sh_mask.h"
 #include "asic_reg/mmhub/mmhub_3_0_0_offset.h"
@@ -34,7 +35,7 @@ constexpr uint64_t kBar = 256u << 20, kMem = 16368ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
 
 // Made-up bases, but for NBIO's and the PSP's first ones, which Linux has as constants: the code must use the card's table.
-enum { GC, MMHUB, NBIO, MP0, MP1, kIps };
+enum { GC, MMHUB, NBIO, MP0, MP1, DMU, kIps };
 struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; };
 const Block kBlocks[kIps] = {
     {11, 11, 0, 3, {0x1270, 0xa100, 0x1c000, 0x2402c00}},
@@ -42,6 +43,7 @@ const Block kBlocks[kIps] = {
     {108, 4, 3, 0, {0, 0x14, 0xd20, 0x10400, 0x241b000}},
     {255, 13, 0, 10, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
     {1, 13, 0, 10, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+    {271, 3, 2, 0, {0x112, 0x1c0, 0x735c0, 0x79100, 0x2403c00}},
 };
 #define REG(ip, name) (kBlocks[ip].base[reg##name##_BASE_IDX] + reg##name)
 
@@ -60,6 +62,10 @@ struct Card {
     std::map<uint64_t, uint32_t> high; // VRAM past the BAR
     std::map<uint32_t, uint32_t> reg;
     std::vector<uint32_t> boot, loaded; // bootloader commands and firmware types, in order
+    std::vector<uint32_t> display; // the display firmware's commands: sub type, size, then the first payload dwords
+    std::vector<uint8_t> i2c;
+    size_t i2cAt = 0;
+    uint32_t held[PPCLK_COUNT] = {}; // the display's clocks
     uint64_t rptr = 0;
     unsigned problems = 0, dispatches = 0, copies = 0;
     bool toc = false, tmr = false, smu = false, autoload = false, tables = false, btc = false, powered = false, reset = false;
@@ -248,6 +254,69 @@ struct Card {
         ++copies;
     }
 
+    // A monitor with 1920x1080 at 60 Hz and 1280x720 behind a passive adapter in the DisplayPort connector on DDC4
+    static std::vector<uint8_t> edid() {
+        std::vector<uint8_t> e(128);
+        const auto put = [&](size_t at, std::initializer_list<int> v) { for (const int x : v) e[at++] = uint8_t(x); };
+        put(0, {0, 255, 255, 255, 255, 255, 255, 0, 0x5c, 0x85, 1, 0});
+        for (unsigned i = 38; i < 54; ++i) e[i] = 1;
+        put(54, {0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0, 0, 0, 0, 0, 0, 0x1e});
+        put(72, {0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0, 0, 0, 0, 0, 0, 0x1a}); // too fast for the adapter
+        put(90, {0x01, 0x1d, 0x00, 0x72, 0x51, 0xd0, 0x1e, 0x20, 0x6e, 0x28, 0x55, 0, 0, 0, 0, 0, 0, 0x1e});
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < 127; ++i) sum = uint8_t(sum + e[i]);
+        e[127] = uint8_t(-sum);
+        return e;
+    }
+    void i2c_transfer(uint32_t control) {
+        const uint32_t first = reg[REG(DMU, DC_I2C_TRANSACTION0)], second = reg[REG(DMU, DC_I2C_TRANSACTION1)];
+        if ((control >> 8 & 7) != 3 || !(reg[REG(DMU, DC_I2C_DDC4_SETUP)] >> 6 & 1)) bad("I2C on a line without a monitor", control);
+        if (!(reg[REG(DMU, DC_GPIO_AUX_CTRL_5)] >> 15 & 1) || reg[REG(DMU, DC_GPIO_DDC4_MASK)] & 0x10101 ||
+            (reg[REG(DMU, PHY_AUX_CNTL)] >> 16 & 3) != 1)
+            bad("I2C on pins that are an AUX channel", control);
+        if (first != 0x11100 || (second & 0xffff) != 0x3101 || i2c[2] != (i2c[0] | 1)) bad("odd I2C transactions", first);
+        const uint8_t to = i2c[0] >> 1;
+        reg[REG(DMU, DC_I2C_SW_STATUS)] = to == 0x50 ? 4 : 0x100; // this adapter doesn't say what it is
+        for (uint32_t i = 0; to == 0x50 && i < second >> 16; ++i) i2c[3 + i] = edid()[(i2c[1] + i) % 128];
+    }
+    void display_engine(uint32_t r, uint32_t v) {
+        if (r == REG(DMU, DC_I2C_ARBITRATION)) reg[r] = v >> 21 & 1 ? 1 : v >> 20 & 1 ? 5 : reg[r];
+        if (r == REG(DMU, DC_I2C_DATA)) {
+            if (v >> 31) i2cAt = v >> 16 & 0x3ff;
+            if (v & 1) return;
+            i2c.resize(300), i2c[i2cAt++] = uint8_t(v >> 8);
+        }
+        if (r == REG(DMU, DC_I2C_CONTROL) && v & 1) i2c_transfer(v);
+        if (r == REG(DMU, DOMAIN0_PG_CONFIG)) {
+            if (!(reg[REG(DMU, DC_IP_REQUEST_CNTL)] & 1)) bad("a pipe's power switched without asking", v);
+            reg[REG(DMU, DOMAIN0_PG_STATUS)] = v >> 8 & 1 ? 2u << 30 : 0;
+        }
+        if (r == REG(DMU, DENTIST_DISPCLK_CNTL)) reg[r] = v | 3u << 19;
+        if (r == REG(DMU, OTG0_OTG_CLOCK_CONTROL)) reg[r] = v | (v & 1) << 8;
+        if (r == REG(DMU, OTG0_OTG_CONTROL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
+        if (r == REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK)) reg[r] = v | (v & 1) << 8;
+        if (r == REG(DMU, DIG0_DIG_FIFO_CTRL0)) reg[r] = v | (v >> 1 & 1) << 20;
+        if (r == REG(DMU, DMCUB_CNTL2) && !(v & 1) && reg[REG(DMU, DMCUB_CNTL)] >> 16 & 1) {
+            if (loaded.empty() || loaded.back() != GFX_FW_TYPE_DMUB) bad("the display controller starts without its firmware", v);
+            if (reg[REG(DMU, MMHUBBUB_SOFT_RESET)] & 1u << 8) bad("the display controller's memory is in reset", v);
+            reg[REG(DMU, DMCUB_SCRATCH0)] = 3;
+        }
+        if (r == REG(DMU, DMCUB_INBOX1_WPTR) && v) {
+            const uint64_t box = uint64_t(reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET_HIGH)]) << 32 | reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET)];
+            const uint32_t *c = at(box + v - 64);
+            if (reg[REG(DMU, DMCUB_SCRATCH0)] != 3 || (c[0] & 0xff) != 128) bad("odd display command", c[0]);
+            for (const uint32_t d : {c[0] >> 8 & 0xff, c[0] >> 24, c[1], c[2], c[3]}) display.push_back(d);
+            reg[REG(DMU, DMCUB_INBOX1_RPTR)] = v;
+        }
+        if (r == REG(MP1, MP1_SMN_C2PMSG_74)) { // the display driver's mailbox
+            const uint32_t arg = reg[REG(MP1, MP1_SMN_C2PMSG_51)], clk = arg >> 16;
+            if (v == 9 && (clk == PPCLK_DCFCLK || clk == PPCLK_DISPCLK || clk == PPCLK_DPPCLK)) held[clk] = arg & 0xffff;
+            else if (v != 0xe || arg != 1) bad("odd display clock message", v << 24 | clk);
+            reg[REG(MP1, MP1_SMN_C2PMSG_51)] = arg & 0xffff;
+            reg[REG(MP1, MP1_SMN_C2PMSG_52)] = smu ? 1 : 0xff;
+        }
+    }
+
     // On the real card a register of an engine that is off may never answer.
     void check_gfx(uint32_t r) {
         if (!powered && ((r >= kBlocks[GC].base[0] && r < 0x3200) || (r >= kBlocks[GC].base[1] && r < 0x10000)))
@@ -260,12 +329,14 @@ struct Card {
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
             return off < kBar ? vram[off / 4] : high.count(off) ? high[off] : 0;
         }
+        if (r == REG(DMU, DC_I2C_DATA)) return i2cAt < i2c.size() ? uint32_t(i2c[i2cAt++]) << 8 : 0;
         if (r == REG(NBIO, BIF_BX_PF0_RSMU_DATA)) return reg[REG(NBIO, BIF_BX_PF0_RSMU_INDEX)] == (0x03b00000 | 0x3010024) ? smu : 0;
         return reg[r];
     }
     void wr(uint32_t r, uint32_t v) {
         check_gfx(r);
         reg[r] = v;
+        display_engine(r, v);
         const uint32_t gcEng = regGCVM_INVALIDATE_ENG1_REQ - regGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = regMMVM_INVALIDATE_ENG1_REQ - regMMVM_INVALIDATE_ENG0_REQ;
         if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
@@ -376,6 +447,9 @@ struct Card {
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK;
         reg[REG(GC, CP_MEC_RS64_CNTL)] = CP_MEC_RS64_CNTL__MEC_HALT_MASK;
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
+        reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12, reg[REG(DMU, DC_I2C_ARBITRATION)] = 1;
+        reg[REG(DMU, DMCUB_CNTL2)] = 1, reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
+        reg[REG(DMU, DC_GPIO_DDC4_MASK)] = 0xcf410101;
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
         // PSP_RUNTIME_DB: a boot configuration entry, then the SCPM one
@@ -445,6 +519,65 @@ void make_firmware(const std::string &dir) {
                                  {49, GFX_FW_TYPE_RLC_V}}; // the dword with the size; the offset follows
     for (const auto &p : parts) r.w[p[0] + 1] = r.image(p[1], 512), r.w[p[0]] = 512;
     r.save(dir, "gc_11_0_3_rlc", 2, 3);
+    File u;
+    u.w[6] = u.image(GFX_FW_TYPE_DMUB, 8192), u.w[8] = 8192;
+    u.save(dir, "dcn_3_2_0_dmcub", 1, 0);
+}
+
+// Two DisplayPort connectors as the VBIOS lists them, the second with the adapter; then a mode as Linux sets it.
+bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pectin::amdgpu::Gfx10Vbios vbios) {
+    std::vector<uint8_t> objects(58), pins(4 + 4 * 8);
+    objects[0] = 58, objects[2] = 1, objects[3] = 5, objects[6] = 2;
+    const uint16_t paths[] = {0x3213, 40, 0x2121, 0, 0, 0, 0x400, 0, 0x3113, 49, 0x211e, 0, 0, 0, 0x400, 0};
+    const uint8_t records[] = {1, 4, 0x94, 0, 2, 4, 1, 0, 0xff, 1, 4, 0x93, 0, 2, 4, 4, 0, 0xff};
+    memcpy(&objects[8], paths, sizeof paths), memcpy(&objects[40], records, sizeof records);
+    const auto pin = [&](unsigned i, uint32_t r, uint8_t shift, uint8_t id) {
+        memcpy(&pins[4 + 8 * i], &r, 4), pins[8 + 8 * i] = shift, pins[10 + 8 * i] = id;
+    };
+    pins[0] = uint8_t(pins.size());
+    pin(0, REG(DMU, DC_GPIO_HPD_A), 0, 1), pin(1, REG(DMU, DC_GPIO_HPD_A), 24, 4);
+    pin(2, REG(DMU, DC_GPIO_DDC4_A), 8, 0x93), pin(3, REG(DMU, DC_GPIO_DDC5_A), 8, 0x94);
+    vbios.connectors = objects.data(), vbios.gpioPins = pins.data(), vbios.rom = objects.data(), vbios.romBytes = 58;
+    if (pectin::amdgpu::gfx11_display_edid(bus, vbios)) return false;
+    // Linux's commands and registers for this monitor on a W7700, where this code means to write the same
+    const std::vector<uint32_t> want{2, 16, 1485000, 0x00031e14, 0, 0, 12, 0x04030f00, 14850, 2, 1, 60, 0x04030100, 14850, 4};
+    const auto is = [&](std::initializer_list<std::pair<uint32_t, uint32_t>> values) {
+        bool ok = true;
+        for (const auto &[r, v] : values)
+            if (c.reg[r] != v) printf("  register 0x%x holds 0x%x, not 0x%x\n", r, c.reg[r], v), ok = false;
+        return ok;
+    };
+    if (pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) || c.display != want || c.held[PPCLK_DCFCLK] != 199 ||
+        c.held[PPCLK_DISPCLK] < 149 ||
+        !is({{REG(DMU, OTG0_OTG_H_TOTAL), 0x897}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0xc00840},
+             {REG(DMU, OTG0_OTG_H_SYNC_A), 0x2c0000}, {REG(DMU, OTG0_OTG_V_TOTAL), 0x464},
+             {REG(DMU, OTG0_OTG_V_BLANK_START_END), 0x290461}, {REG(DMU, OTG0_OTG_V_SYNC_A), 0x50000},
+             {REG(DMU, OTG0_OTG_VSTARTUP_PARAM), 0x2c}, {REG(DMU, OTG0_OTG_VUPDATE_PARAM), 0xf70226},
+             {REG(DMU, OTG0_OTG_VREADY_PARAM), 0x148}, {REG(DMU, VTG0_CONTROL), 0x84610002},
+             {REG(DMU, ODM0_OPTC_DATA_SOURCE_SELECT), 0xfff00000}, {REG(DMU, DPG0_DPG_DIMENSIONS), 0x7800438},
+             {REG(DMU, HUBP0_DCHUBP_REQ_SIZE_CONFIG), 0x33d1b40}, {REG(DMU, HUBPREQ0_BLANK_OFFSET_0), 0x290040},
+             {REG(DMU, HUBPREQ0_BLANK_OFFSET_1), 0x1188}, {REG(DMU, HUBPREQ0_DST_DIMENSIONS), 0x2e4bd},
+             {REG(DMU, HUBPREQ0_DST_AFTER_SCALER), 0x4a}, {REG(DMU, HUBPREQ0_REF_FREQ_TO_PIX_FREQ), 0x2b18f},
+             {REG(DMU, HUBPREQ0_PER_LINE_DELIVERY), 0x286}, {REG(DMU, HUBPREQ0_DCN_TTU_QOS_WM), 0xb920000},
+             {REG(DMU, HUBPREQ0_DCN_SURF0_TTU_CNTL0), 0x8005631}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 0x77f},
+             {REG(DMU, DSCL0_RECOUT_SIZE), 0x4380780}, {REG(DMU, DENTIST_DISPCLK_CNTL), 0x58180058},
+             {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030100}, {REG(DMU, DIG0_HDMI_CONTROL), 0x19},
+             {REG(DMU, DIG0_DIG_FIFO_CTRL0), 0x1d}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0},
+             {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
+        return false;
+    // The adapter carries no more than 165 MHz, so 1440p isn't offered
+    if (!pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {2560, 1440, 0})) return false;
+    unsigned offered = 0, held = 0, asked = 0;
+    pectin::amdgpu::DisplayHost host;
+    host.modes = [&](const wf_display &d) { return ++offered, d.count == 2 && d.modes[1].hdisplay == 1280; };
+    host.wanted = [&]() -> pectin::amdgpu::DisplayPick {
+        return ++asked < 3 ? pectin::amdgpu::DisplayPick{1, 0, 1920, 1080} : pectin::amdgpu::DisplayPick{1, 0, 1024, 768};
+    };
+    host.hold = [&] { ++held; };
+    host.shown = [](uint32_t) {};
+    return !pectin::amdgpu::gfx11_display_watch(bus, dir, vbios, host, 5) && offered == 1 && !held && // it is there already
+           is({{REG(DMU, DSCL0_SCL_MODE), 1}, {REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), 768u << 16 | 1024},
+               {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1023}, {REG(DMU, DSCL0_RECOUT_SIZE), 1080u << 16 | 1440}});
 }
 
 uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
@@ -511,6 +644,7 @@ int main(int argc, char **argv) {
                                  "rb_mask 0xf3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);
+        check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
     }
     printf("%s\n", failed ? "SIMULATION FAILED" : "all simulated cards behaved as expected");
     return failed ? 1 : 0;

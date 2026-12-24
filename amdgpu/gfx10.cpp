@@ -701,6 +701,8 @@ bool display_power(const Gpu &g, uint32_t mhz) {
            hold_display_clock(g, "pipe clock", PPCLK_PIXCLK, mhz) && hold_display_clock(g, "display clock", PPCLK_DISPCLK, mhz);
 }
 
+#define DCN32 0
+#define OFFSET(name) mm##name
 #include "navi_display.inc"
 
 // ---------------------------------------------------------------------------
