@@ -1021,6 +1021,7 @@ bool run(Gpu &g, const char *what, std::vector<uint32_t> p) {
 
 // sdma_v7_0_gfx_resume_instance and _ring_test_ring. Nothing here copies with these engines, but the RLC stops the
 // graphics clock only when they report that they are idle, and they do so only once started.
+constexpr uint32_t kNoPteOverride = 0xaaaa, kNoPteCompressed = 0x15554; // DCC_{RD,WR}_NOPTE_{OVERRIDE,COMP_EN}_0 to _3
 bool start_sdma(Gpu &g, uint32_t i) {
     const uint32_t queue = i * (regSDMA1_QUEUE0_RB_CNTL - regSDMA0_QUEUE0_RB_CNTL);
     const uint32_t mcu = REG(GC, SDMA0_MCU_CNTL) + i * (regSDMA1_MCU_CNTL - regSDMA0_MCU_CNTL);
@@ -1063,6 +1064,11 @@ bool start_sdma(Gpu &g, uint32_t i) {
     g.wr(SDMA(UTCL1_CNTL), SETF(v, SDMA0_UTCL1_CNTL, REDO_DELAY, 9));
     v = g.rd(SDMA(UTCL1_PAGE)) & 0xff0fff;
     g.wr(SDMA(UTCL1_PAGE), v | 2u << 12 | 3u << 14); // sdma_common.h's default policies
+    // Without a page table the engine takes VRAM for compressed (DCC) and reads one value over and over (navi48-6).
+    // amdgpu's ring is in system memory, so it leaves this register alone.
+    const uint32_t dcc = g.rd(SDMA(DCC_CNTL));
+    g.wr(SDMA(DCC_CNTL), (dcc & ~kNoPteCompressed) | kNoPteOverride);
+    printf("Copy engine %u: DCC_CNTL 0x%08x, now 0x%08x\n", i, dcc, g.rd(SDMA(DCC_CNTL)));
     g.wr(mcu, g.rd(mcu) & ~uint32_t(SDMA0_MCU_CNTL__HALT_MASK | SDMA0_MCU_CNTL__RESET_MASK));
     g.wr(SDMA(QUEUE0_RB_CNTL), SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_ENABLE, 1));
     v = g.rd(SDMA(QUEUE0_IB_CNTL));

@@ -269,6 +269,7 @@ struct Card {
         const uint64_t poll = uint64_t(q(REG(GC, SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI))) << 32 | q(REG(GC, SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO));
         if (!(q(REG(GC, SDMA0_QUEUE0_RB_CNTL)) & SDMA0_QUEUE0_RB_CNTL__MCU_WPTR_POLL_ENABLE_MASK) || *at(poll) != bytes)
             return bad("a copy engine that does not poll its write pointer", *at(poll));
+        if ((q(REG(GC, SDMA0_DCC_CNTL)) & 0x1fffe) != 0xaaaa) return bad("a copy engine that takes VRAM for compressed", q(REG(GC, SDMA0_DCC_CNTL)));
         const uint32_t *p = at(ring);
         if (bytes != 64 || p[0] != 2 || p[3] != 7) return bad("not an eight-dword write for the copy engine", p[0]);
         if (p[12] != (5 | 3u << 16)) return bad("not a fence for the copy engine", p[12]);
@@ -352,6 +353,7 @@ struct Card {
             if (fault == NO_FAN) features &= ~(1ull << FEATURE_FAN_CONTROL_BIT);
             powered = true; // the graphics engine gets its power only now
             reg[REG(GC, SDMA0_MCU_CNTL)] = reg[REG(GC, SDMA1_MCU_CNTL)] = 3;
+            reg[REG(GC, SDMA0_DCC_CNTL)] = reg[REG(GC, SDMA1_DCC_CNTL)] = 0x1fffe; // made up, to see it cleared
             if (autoload && fault != RLC_STUCK) reg[REG(GC, RLC_RLCS_BOOTLOAD_STATUS)] = RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK;
             break;
         case PPSMC_MSG_DisableAllSmuFeatures: features = 0; break;
