@@ -129,9 +129,9 @@ static uint32_t card_value(const char *text, const char *name, unsigned value)
    return 0;
 }
 
-/* Replies for Navi 22, filled in as amdgpu_kms.c, gfx_v10_0.c, nv.c and libdrm's amdgpu_gpu_info.c do. False without a
- * whole description. */
-static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
+/* Replies for a Navi card (22 or 32), filled in as amdgpu_kms.c, gfx_v1x_0.c, nv.c, soc21.c and libdrm's
+ * amdgpu_gpu_info.c do. False without a whole description. */
+static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
 {
    const char *path = getenv("AC_PECTIN_CARD");
    if (!path)
@@ -146,15 +146,17 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
    fclose(f);
 #define V(name) card_value(text, name, 0)
    const uint32_t se = V("num_se"), sa = V("num_sa_per_se"), addr_config = V("gb_addr_config");
-   if (V("gc_version") != 10 || card_value(text, "gc_version", 1) != 3 || card_value(text, "gc_version", 2) != 2 || !se ||
-       se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec")) {
-      LOG("%s doesn't describe a Navi 22 card\n", path);
+   const uint32_t gc = V("gc_version") << 16 | card_value(text, "gc_version", 1) << 8 | card_value(text, "gc_version", 2);
+   const bool navi32 = gc == 0x0b0003;
+   if ((gc != 0x0a0302 && !navi32) || !se || se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec") ||
+       (navi32 && !V("gl2c_kib"))) {
+      LOG("%s doesn't describe a card this renderer knows\n", path);
       return false;
    }
    struct drm_amdgpu_info_device d = {
       .device_id = V("device"), .chip_rev = card_value(text, "device", 2),
-      .external_rev = card_value(text, "device", 2) + 0x32, .pci_rev = card_value(text, "device", 1),
-      .family = AMDGPU_FAMILY_NV, .num_shader_engines = se, .num_shader_arrays_per_engine = sa,
+      .external_rev = card_value(text, "device", 2) + (navi32 ? 0x20 : 0x32), .pci_rev = card_value(text, "device", 1),
+      .family = navi32 ? AMDGPU_FAMILY_GC_11_0_0 : AMDGPU_FAMILY_NV, .num_shader_engines = se, .num_shader_arrays_per_engine = sa,
       .gpu_counter_freq = V("clocks_10khz") * 10, .max_engine_clock = card_value(text, "clocks_10khz", 1) * 10ull,
       .max_memory_clock = card_value(text, "clocks_10khz", 2) * 10ull, .enabled_rb_pipes_mask = V("rb_mask"),
       .num_rb_pipes = V("num_rb_per_se") * se, .num_hw_gfx_contexts = 8, .pcie_gen = 1, .pcie_num_lanes = 1,
@@ -166,6 +168,10 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
       .num_tcc_blocks = V("num_gl2c"), .gs_vgt_table_depth = V("gs_table_depth"),
       .gs_prim_buffer_depth = V("gsprim_buff_depth"), .max_gs_waves_per_vgt = V("num_max_gs_thds"),
       .tcc_disabled_mask = V("tcc_disabled"),
+      /* RDNA3 only: Mesa sizes the vertex attribute ring by them, and knows the older chips' itself */
+      .tcp_cache_size = V("tcp_l1_kib"), .num_sqc_per_wgp = V("num_sqc_per_wgp"), .sqc_inst_cache_size = V("sqc_inst_kib"),
+      .sqc_data_cache_size = V("sqc_data_kib"), .gl1c_cache_size = V("gl1c_kib") * V("gl1c_per_sa"),
+      .gl2c_cache_size = V("gl2c_kib"), .mall_size = (uint64_t)V("l3_mib") << 20,
    };
    for (unsigned i = 0; i < se; i++)
       for (unsigned j = 0; j < sa; j++) {
@@ -194,8 +200,8 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
    memcpy(g.cu_bitmap, d.cu_bitmap, sizeof(g.cu_bitmap));
    answer("query_gpu_info", 0, 0, 0, &g, sizeof(g));
 
-   const struct drm_amdgpu_info_hw_ip gfx = {.hw_ip_version_major = 10, .hw_ip_version_minor = 3, .ib_start_alignment = 32,
-                                             .ib_size_alignment = 32, .available_rings = 1, .ip_discovery_version = 0x0a0302};
+   const struct drm_amdgpu_info_hw_ip gfx = {.hw_ip_version_major = gc >> 16, .hw_ip_version_minor = gc >> 8 & 0xff, .ib_start_alignment = 32,
+                                             .ib_size_alignment = 32, .available_rings = 1, .ip_discovery_version = gc};
    answer("query_hw_ip_info", AMDGPU_HW_IP_GFX, 0, 0, &gfx, sizeof(gfx));
    const struct { unsigned id; const char *name; } fws[] = {
       {AMDGPU_INFO_FW_GFX_ME, "fw_me"}, {AMDGPU_INFO_FW_GFX_MEC, "fw_mec"}, {AMDGPU_INFO_FW_GFX_PFP, "fw_pfp"}};
@@ -217,10 +223,10 @@ static bool describe_navi22(uint64_t gtt_size, uint64_t *low_vram)
    answer("query_pci_bus_info", 0, 0, 0, pci, sizeof(pci));
    const uint8_t always_valid = 1;
    answer("query_has_vm_always_valid", 0, 0, 0, &always_valid, 1);
-   static const char name[] = "AMD Radeon RX 6700 XT";
-   answer("get_marketing_name", 0, 0, 0, name, sizeof(name));
+   const char *name = navi32 ? "AMD Radeon PRO W7700" : "AMD Radeon RX 6700 XT";
+   answer("get_marketing_name", 0, 0, 0, name, strlen(name) + 1);
    *low_vram = (uint64_t)V("low_vram_mib") << 20;
-   LOG("Navi 22 as %s describes it: %u CUs, %u MiB\n", path, d.cu_active_number, V("vram_mib"));
+   LOG("Navi %u as %s describes it: %u CUs, %u MiB\n", navi32 ? 32 : 22, path, d.cu_active_number, V("vram_mib"));
 #undef V
    return true;
 }
@@ -903,7 +909,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    };
    the_dev = d;
    if (d->caps & CAP_GFX10) {
-      if (!describe_navi22(d->gtt_size, &d->low_vram))
+      if (!describe_navi(d->gtt_size, &d->low_vram))
          return -ENODEV;
    } else {
       load_replies();

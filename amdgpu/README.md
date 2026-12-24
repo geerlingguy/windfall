@@ -114,6 +114,20 @@ It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bu
 - Shaders don't work in VMID 0: they fetched `0xffffffff` instead of their code, without a fault. They run in VMID 1, from an indirect buffer.
 - The CPU's VRAM mapping must be plain device memory on the Altra: a write-combined one corrupts writes with gaps (`radeonsi/test/vram_store.c`).
 
+### Navi 32 (RX 7700 XT, RX 7800 XT, Radeon PRO W7700)
+
+The tool accepts the W7700 alone (PCI ID 7470), with the commands of the RX 6700 XT and `gfx-reset`. Kernels for it come from `pectin-aco --gfx 11`. The display code sends HDMI, so a DisplayPort connector needs a passive adapter (up to 165 MHz: 1920x1080 at 60 Hz).
+
+What the first card showed:
+
+- The security processor wants 167 MiB of VRAM for itself, and loads the power table: the driver may not.
+- The graphics engine gets its power only when the SMU's features are on, so there is no start without power management.
+- The graphics clock stops at idle only after both copy engines have been started. Until then the card draws 100 to 150 W.
+- The graphics ring needs a queue descriptor in memory (`CP_GFX_MQD_BASE_ADDR`), even an empty one.
+- A bus reset doesn't stop the security processor. `gfx-reset` does (a mode 1 reset through the SMU); scan the PCI bus again afterwards.
+
+`--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
+
 ## Metal kernels
 
 `pectin-aco` compiles a Metal kernel for the card: Pectin's own AIR translator ([air2nir.c](../../../compiler/air2nir.c)) turns the kernel's AIR into NIR, and Mesa's ACO compiler, the back end of the RADV Vulkan driver, turns that into GCN 3 machine code. It runs on the Mac, at build time:

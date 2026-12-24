@@ -1,7 +1,8 @@
 # Windfall
 
-A Metal driver for AMD Polaris GPUs (RX 400 and RX 500 series) and the first RDNA2 card (RX 6700 XT), under macOS on
-hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and the Ampere Altra (Malum).
+A Metal driver for AMD Polaris GPUs (RX 400 and RX 500 series), the RX 6700 XT (RDNA2) and the Radeon PRO W7700
+(RDNA3), under macOS on hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and the Ampere
+Altra (Malum).
 
 <p align="center">
   <img src="docs/images/amd-gpu-raspberry-pi.jpg" alt="A Raspberry Pi 5 next to a Sapphire AMD Radeon graphics card" width="600">
@@ -11,12 +12,12 @@ hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and
 
 No card had an added power limit. Higher is better.
 
-| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
-|---|---:|---:|---:|---:|
-| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
-| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 423.9 | 1179.5 |
-| Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 62.7 | 123.8 |
-| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 | 57-59 |
+| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB |
+|---|---:|---:|---:|---:|---:|
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) |
+| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 423.9 | 1179.5 | 1382.9 |
+| Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 62.7 | 123.8 | 128.9 |
+| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 | 57-59 | 56-59 |
 
 <sup>1</sup> Probably far too low: this run is from before Windfall stopped copying buffers needlessly
 ([#48](https://github.com/geerlingguy/windfall/pull/48), [#56](https://github.com/geerlingguy/windfall/pull/56)), and the
@@ -33,16 +34,18 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 
 Tested cards:
 
-| | RX 460 | RX 580 | RX 6700 XT |
-|---|:---:|:---:|:---:|
-| Raspberry Pi 5 | ✅ | ✅ | ✅ |
-| Ampere Altra | ✅ | ✅ | ✅ |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ |
-| Changing resolution in macOS (Altra only) | ❌ | ❌ | ✅ |
-| Metal compute | ✅ | ✅ | ✅ |
-| Metal textures | ✅ | ✅ | ✅ |
-| Metal graphics in apps | Untested | Untested | ✅ |
-| Power management | ✅ | ✅ | ✅ |
+| | RX 460 | RX 580 | RX 6700 XT | PRO W7700 |
+|---|:---:|:---:|:---:|:---:|
+| Raspberry Pi 5 | ✅ | ✅ | ✅ | Untested |
+| Ampere Altra | ✅ | ✅ | ✅ | ✅ |
+| Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ |
+| Changing resolution in macOS (Altra only) | ❌ | ❌ | ✅ | ✅ |
+| Metal compute | ✅ | ✅ | ✅ | ✅ |
+| Metal textures | ✅ | ✅ | ✅ | ✅ |
+| Metal graphics in apps | Untested | Untested | ✅ | ✅ |
+| Power management | ✅ | ✅ | ✅ | ✅ |
+
+The PRO W7700 has only DisplayPort connectors, so HDMI needs a passive adapter. DisplayPort monitors don't work yet.
 
 Other cards may work but are not yet verified.
 
@@ -55,6 +58,7 @@ Other cards may work but are not yet verified.
 | RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes |
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
+| RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
 
 ## Install
 
@@ -111,7 +115,7 @@ Linux and `amdgpu` loaded:
 git submodule update --init malum/windfall
 harness/astra-machine NAME SERIAL USB GPU    # adds the card's PCI address and BARs to the machine's config
 harness/astra-gpu                            # the renderer without the card (llvmpipe) and the toolchain
-harness/astra-polaris record                 # the card's recording, once per card (not for the RX 6700 XT)
+harness/astra-polaris record                 # the card's recording, once per card (Polaris only)
 harness/astra-polaris build                  # everything from Windfall, and the firmware from linux-firmware
 harness/astra-pack --macos --desktop         # a boot payload that trusts the new Metal bundle
 ```
@@ -129,8 +133,8 @@ Add `MALUM_GPU_SCANOUT_ONLY=1` to `boot` for HDMI only. `harness/astra-polaris b
 ### Card recording
 
 To draw the desktop on a Polaris card, Windfall needs answers recorded once from Linux's amdgpu with the same card model.
-`harness/astra-polaris record` in macos-on-ampere writes `build/polaris/DEVICE-REV.rec`, which works on both hosts. The
-RX 6700 XT needs none. Don't commit recordings, firmware or VBIOS dumps.
+`harness/astra-polaris record` in macos-on-ampere writes `build/polaris/DEVICE-REV.rec`, which works on both hosts. RDNA
+cards need none. Don't commit recordings, firmware or VBIOS dumps.
 
 ## Architecture
 
@@ -151,6 +155,7 @@ metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh w
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
+ci/gfx11_sim.sh            # the same for Navi 32
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 

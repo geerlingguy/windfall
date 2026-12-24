@@ -126,6 +126,7 @@ struct wf_display {
 #define WF_CAP_GFX10 (1u << 8)         /* after HANDOFF: a GFX10.3 card (windfall_gfx10_pm4.h); IBs run in VMID 1 */
 #define WF_CAP_DISPLAY (1u << 9)       /* DISPLAY */
 #define WF_CAP_VGA (1u << 10)          /* VGA */
+#define WF_CAP_GFX11 (1u << 11)        /* with WF_CAP_GFX10: a GFX11 card, whose packets are the same but whose shaders are not */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */

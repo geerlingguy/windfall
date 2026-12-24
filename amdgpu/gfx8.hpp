@@ -24,7 +24,8 @@ struct Bus {
     bool (*wait)(void *cookie, uint32_t fence) = nullptr;
     uint64_t fbMc = 0; // MC address of aperture offset 0
     uint64_t area = 0; // aperture offset of the 4 MiB client area
-    bool gfx10 = false; // a client on Navi 22: its packets differ, and kernels must be compiled for it
+    bool gfx10 = false; // a client on Navi: its packets differ, and kernels must be compiled for it
+    bool gfx11 = false; // with gfx10: a client on Navi 32
     // gfx_init: when set, power management (Linux SMU7 powerplay, pm/) is
     // enabled right after the SMU loads the microcode, as amdgpu orders it.
     const pectin_pm_host *pm = nullptr;
