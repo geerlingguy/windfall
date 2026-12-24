@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT, on both hosts, and a W7700. Its own
+# Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT, on both hosts, a W7700 and an RX 9070 XT. Its own
 # pixel checks fail, as no shader runs; what counts is that the fake card accepts every command buffer.
 # Usage: fake_card.sh PROGRAM
 set -euo pipefail
@@ -76,6 +76,48 @@ fw_pfp 2700 29
 fw_me 2800 29
 fw_mec 600 29
 CARD
+# The same for a Radeon RX 9070 XT, as Mesa's amdgpu_devices.c lists one
+cat > "$tmp/card12" <<'CARD'
+gc_version 12 0 1
+device 0x7550 0xc0 1
+vram_mib 16304
+low_vram_mib 2048
+gb_addr_config 0x8200545
+num_se 4
+num_wgp0_per_sa 4
+num_wgp1_per_sa 0
+num_rb_per_se 4
+num_gl2c 32
+num_gprs 1536
+num_max_gs_thds 32
+gs_table_depth 32
+gsprim_buff_depth 1792
+double_offchip_lds_buffer 1
+wave_size 32
+num_sa_per_se 2
+tcp_l1_kib 32
+num_sqc_per_wgp 1
+sqc_inst_kib 32
+sqc_data_kib 16
+gl1c_per_sa 1
+gl1c_kib 256
+gl2c_kib 8192
+l3_mib 64
+wgps 0 0 0xf
+wgps 0 1 0xf
+wgps 1 0 0xf
+wgps 1 1 0xf
+wgps 2 0 0xf
+wgps 2 1 0xf
+wgps 3 0 0xf
+wgps 3 1 0xf
+rb_mask 0xffff
+tcc_disabled 0x0
+clocks_10khz 10000 246000 125800
+fw_pfp 2630 29
+fw_me 2590 29
+fw_mec 2800 29
+CARD
 run() {
     AC_PECTIN_CARD="$tmp/$card" MESA_SHADER_CACHE_DISABLE=true env "$@" /dev/null > "$tmp/out" 2>&1 || true
     grep -vE 'no recorded reply|pixels wrong|^  ' "$tmp/out"
@@ -86,16 +128,19 @@ card=card
 run "$1"
 card=card11
 run "$1"
+card=card12
+run "$1"
 card=card
 # An app's renderer (macos-on-ampere's settings) beside others' memory: with the card empty it takes little of the VRAM
 # that has 32-bit addresses; it starts and draws when Metal has all it can get; and when nothing is left there, with its
 # buffers in host memory.
 app="AC_PECTIN_STEP_MB=32 AC_PECTIN_GTT_STEP_MB=4 AC_PECTIN_GTT_MB=128"
-for card in card card11; do
+for card in card card11 card12; do
     # shellcheck disable=SC2086
     run $app "$1"
     low=$(sed -n 's/^FAKE CARD: at most \([0-9]*\) MiB in the part.*/\1/p' "$tmp/out")
-    [ "$low" -le 24 ] || { echo "an app takes $low MiB of the VRAM with 32-bit addresses"; exit 1; }
+    # GFX12's vertex shaders also write positions and primitives to a ring there
+    [ "$low" -le "$([ $card = card12 ] && echo 28 || echo 24)" ] || { echo "an app takes $low MiB of the VRAM with 32-bit addresses"; exit 1; }
     # shellcheck disable=SC2086
     run $app FAKE_CARD_TAKEN=0,-1 "$1"
     # shellcheck disable=SC2086
