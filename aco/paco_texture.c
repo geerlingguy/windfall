@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * paco_texture: textures for PectinPolaris. Lays a texture out in VRAM and
- * builds the GFX8, GFX10.3 or GFX11 descriptors that kernels compiled by paco_compile read.
+ * builds the GFX8, GFX10.1, GFX10.3 or GFX11 descriptors that kernels compiled by paco_compile read.
  *
  * Every texture is linear (GFX8: GB_TILE_MODE8, ARRAY_LINEAR_ALIGNED; GFX10: ADDR_SW_LINEAR): rows of texels
  * the plug-in's buffer copies can fill and read, as radeonsi does on macOS,
@@ -116,11 +116,14 @@ paco_format_bytes(uint32_t mtl_format)
    return f == PIPE_FORMAT_NONE ? 0 : util_format_get_blocksize(f);
 }
 
-/* addrlib's rule for linear-aligned surfaces: 64 texels, and 256 bytes */
+/* addrlib's rule for linear-aligned surfaces: 64 texels, and 256 bytes. RDNA1 always takes the width rounded up to 256
+ * bytes (paco_texture_layout), so there an app that rounds up to more would never get it right. */
 uint32_t
 paco_linear_pitch_align(uint32_t mtl_format)
 {
    const uint32_t bpp = paco_format_bytes(mtl_format);
+   if (is_gfx10() && g_tex_info.gfx_level == GFX10)
+      return 256;
    return bpp ? MAX2(64 * bpp, 256) : 256;
 }
 
@@ -189,6 +192,18 @@ paco_texture_layout(struct paco_texture_layout *t, uint32_t bytes_per_row, char 
       if (bytes_per_row % align || bytes_per_row / t->bpp < t->width || bytes_per_row / t->bpp > 16384) {
          snprintf(err, errlen, "%u bytes per row don't suit %u texels of %u bytes: a multiple of %u is needed",
                   bytes_per_row, t->width, t->bpp, align);
+         return false;
+      }
+      struct radeon_surf surf;
+      if (!compute_surface(t, &surf)) {
+         snprintf(err, errlen, "no layout for a %ux%u texture on a buffer", t->width, t->height);
+         return false;
+      }
+      /* GFX10.1 has no field for the pitch: it takes the width's, rounded up (ac_build_texture_descriptor) */
+      const uint32_t own = surf.u.gfx9.surf_pitch * t->bpp;
+      if (g_tex_info.gfx_level == GFX10 && t->height > 1 && bytes_per_row != own) {
+         snprintf(err, errlen, "%u bytes per row: this GPU can only read %u texels of %u bytes in rows of %u bytes",
+                  bytes_per_row, t->width, t->bpp, own);
          return false;
       }
       t->level[0].pitch = bytes_per_row;

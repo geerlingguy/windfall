@@ -103,11 +103,12 @@ int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const
 // The same start and tests; then runs a kernel compiled by pectin-aco --gfx 10, as gfx_run_kernel does.
 int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 
-// RDNA1 (GFX10.1): Navi 14 (Radeon Pro W5500). gfx10.cpp built for its registers; as far as the ring tests.
+// RDNA1 (GFX10.1): Navi 14 (Radeon Pro W5500). gfx10.cpp built for its registers; no power management, display or handoff yet.
 namespace navi14 {
 int gfx10_status(const Bus &bus);
 int gfx10_firmware_check(const char *fwDir);
 int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power = {});
+int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check); // --gfx 10.1
 } // namespace navi14
 
 } // namespace pectin::amdgpu

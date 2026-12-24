@@ -581,8 +581,8 @@ paco_set_gfx(uint32_t gfx)
 bool
 paco_gpu_info(struct radeon_info *info)
 {
-   /* same ISAs; the table only lists a Polaris 10, a Navi 21 and a Navi 31 */
-   const char *name = g_gfx == PACO_GFX11 ? "navi31" : g_gfx == PACO_GFX10 ? "navi21" : "polaris10";
+   /* same ISAs; the table only lists a Polaris 10, a Navi 10, a Navi 21 and a Navi 31 */
+   const char *name = g_gfx == PACO_GFX11 ? "navi31" : g_gfx == PACO_GFX10 ? "navi21" : g_gfx == PACO_GFX10_1 ? "navi10" : "polaris10";
    const struct amdgpu_device *dev = NULL;
    for (int i = 0; i < num_amdgpu_devices; i++)
       if (!strcmp(amdgpu_devices[i].name, name))
@@ -593,7 +593,8 @@ paco_gpu_info(struct radeon_info *info)
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_GFX, &dev->hw_ip_gfx);
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_COMPUTE, &dev->hw_ip_compute);
    ac_identify_chip(info, &dev->dev);
-   info->family = g_gfx == PACO_GFX11 ? CHIP_NAVI32 : g_gfx == PACO_GFX10 ? CHIP_NAVI22 : CHIP_POLARIS11;
+   info->family = g_gfx == PACO_GFX11 ? CHIP_NAVI32 : g_gfx == PACO_GFX10 ? CHIP_NAVI22 :
+                  g_gfx == PACO_GFX10_1 ? CHIP_NAVI14 : CHIP_POLARIS11;
    ac_fill_hw_info(info, &dev->dev);
    ac_fill_feature_info(info, &dev->dev);
    ac_fill_bug_info(info);
@@ -631,7 +632,7 @@ aco_done(void **priv, const aco_callback_params *p)
    else
       h->rsrc1 |= ((cfg->num_sgprs - 1) / 8) << 6;
    /* counted in 512 bytes, allocated in 1024 from GFX10.3 on (ac_shader_encode_lds_size) */
-   const uint32_t lds_granules = h->gfx >= PACO_GFX10 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
+   const uint32_t lds_granules = g_info.gfx_level >= GFX10_3 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
    h->rsrc2 = (h->scratch_bytes_per_wave ? 1u : 0u) | PACO_USER_SGPRS << 1 | 1u << 7 | 1u << 8 | 1u << 9 |
               2u << 11 /* TIDIG_COMP_CNT: x, y, z */ | lds_granules << 15;
    k->code = malloc(p->code_dw * 4u);

@@ -135,7 +135,7 @@ What the first card showed:
 
 ### Navi 14 (Radeon Pro W5500)
 
-The tool accepts the W5500 alone (PCI ID 7341), and so far only with `info`, `regs`, `post`, `gfx-status` and `gfx-test`. There is no power management (the card stays at its boot clocks, 300 MHz engine and 100 MHz memory), display, `gfx-init` or Metal yet. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers.
+The tool accepts the W5500 alone (PCI ID 7341), and so far only with `info`, `regs`, `post`, `gfx-status`, `gfx-test` and `run-kernel`. There is no power management (the card stays at its boot clocks, 300 MHz engine and 100 MHz memory), display or `gfx-init` yet, so nothing in macOS can use it. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers.
 
 `--fw` needs these linux-firmware files: `navi14_` `sos`, `smc`, `sdma`, `sdma1`, `rlc`, and the workstation cards' own `ce_wks`, `pfp_wks`, `me_wks`, `mec_wks` and `mec2_wks` (each `.bin`). `windfall-amdgpu fw-check --chip navi14 --fw DIR` checks them without a card.
 
@@ -145,7 +145,16 @@ On Linux the tool also takes a card that `vfio-pci` holds, as for a virtual mach
 PECTIN_PCI=0000:08:00.0 build/windfall-amdgpu gfx-test --fw DIR
 ```
 
-If Linux can reset the card, it does so before and after each command, so `gfx-status` and `gfx-test` post it themselves. If it cannot, the tool says so, and a second `gfx-test` stops because the PSP already runs. `gfx-test` passed seven times out of seven on a W5500 in an x86 PC (2026-12-24), with the [vendor-reset](https://github.com/gnif/vendor-reset) module doing the resets; without that module it is untested.
+If Linux can reset the card, it does so before and after each command, so `gfx-status`, `gfx-test` and `run-kernel` post it themselves. If it cannot, the tool says so, and a second `gfx-test` stops because the PSP already runs. `gfx-test` passed seven times out of seven on a W5500 in an x86 PC (2026-12-24), with the [vendor-reset](https://github.com/gnif/vendor-reset) module doing the resets; without that module it is untested.
+
+Kernels for it come from `pectin-aco --gfx 10.1`, and both built-in ones pass on the W5500, no Mac needed:
+
+```sh
+build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 10.1 -o copy.paco
+PECTIN_PCI=0000:08:00.0 build/windfall-amdgpu run-kernel copy.paco --check copy-bytes --fw DIR
+```
+
+RDNA1 can't be told a texture's row pitch. A texture on a buffer works only if its rows are its width rounded up to 256 bytes; any other `bytesPerRow` is refused.
 
 ## Metal kernels
 
@@ -160,7 +169,7 @@ The build uses the same pinned Mesa archive and patches as [third_party/mesa/bui
 
 The kernel ABI, in [paco.h](paco.h): buffers bound at Metal `[[buffer(n)]]` slots become global memory accesses through a binding table whose VRAM address the kernel receives in its first two user SGPRs, followed by the grid size in threadgroups. Textures, samplers, threadgroup buffers and imageblocks are not supported yet, and the threadgroup size is fixed at compile time.
 
-`run-kernel` loads the result into the work area next to the ring and checks it. The `fill-buffer` check runs Pectin's `pectin_fill_buffer` kernel (what `-[MTLBlitCommandEncoder fillBuffer:range:value:]` uses) over eight byte ranges, from single bytes at odd offsets to 64 KiB, and compares every byte of a 128 KiB window with the expected result, so stray writes outside the range count as failures too.
+`run-kernel` loads the result into the work area next to the ring and checks it. The `fill-buffer` check runs Pectin's `pectin_fill_buffer` kernel (what `-[MTLBlitCommandEncoder fillBuffer:range:value:]` uses) over eight byte ranges, from single bytes at odd offsets to 64 KiB, and compares every byte of a 128 KiB window with the expected result, so stray writes outside the range count as failures too. `--check copy-bytes` does the same for the `copy_bytes` kernel.
 
 ## Safety
 

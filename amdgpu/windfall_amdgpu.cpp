@@ -2738,7 +2738,7 @@ void usage() {
             "       sudo windfall-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "                                         (Navi 32: --power-limit, --sclk-max)\n"
             "       sudo windfall-amdgpu gfx-reset   (Navi 32: stop everything on the card; then scan its PCI bus again and post it)\n"
-            "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
+            "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer|copy-bytes] [--fw DIR] [--chip NAME]\n"
             "       sudo windfall-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         (--mclk-high: as clocks --mclk-level max, at every start)\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
@@ -2747,7 +2747,7 @@ void usage() {
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       windfall-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
-            "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
+            "       windfall-amdgpu client-run FILE.paco [--check fill-buffer|copy-bytes]   (no sudo; after gfx-init)\n"
             "       windfall-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo windfall-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo windfall-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
@@ -3026,7 +3026,8 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 }
 
 // Navi 14: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp built for GFX10.1).
-int run_navi14(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir) {
+int run_navi14(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
+               const char *check) {
     const pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
@@ -3044,10 +3045,11 @@ int run_navi14(const Device &dev, atom::Context *ctx, const std::string &cmd, co
            "ASIC_Init %u.%u\n",
            frev, crev, vbios.engineClock / 100, vbios.memoryClock / 100, vbios.capability, vbios.reservedKb, f, c);
     if (cmd == "info") return 0;
-    if (cmd != "post" && cmd != "gfx-status" && cmd != "gfx-test")
-        die("'%s' does not support Navi 14 yet (only info, regs, post, gfx-status and gfx-test)", cmd.c_str());
+    if (cmd != "post" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel")
+        die("'%s' does not support Navi 14 yet (only info, regs, post, gfx-status, gfx-test and run-kernel)", cmd.c_str());
     if (const int r = post_navi(dev, ctx, scratch7)) return r; // through VFIO the card has usually just been reset
     if (cmd == "gfx-status") return pectin::amdgpu::navi14::gfx10_status(bus);
+    if (cmd == "run-kernel") return pectin::amdgpu::navi14::gfx10_run_kernel(bus, fwDir, vbios, path, check);
     return cmd == "post" ? 0 : pectin::amdgpu::navi14::gfx10_ring_test(bus, fwDir, vbios);
 }
 
@@ -3194,7 +3196,7 @@ int main(int argc, char **argv) {
     }
 
     if (navi14) {
-        const int r = run_navi14(dev, ctx, cmd, fwDir);
+        const int r = run_navi14(dev, ctx, cmd, fwDir, video.path, check);
         atom::destroy(ctx);
         return r;
     }

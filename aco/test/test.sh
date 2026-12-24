@@ -19,10 +19,12 @@ c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" 
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
 "$OUT/texture_test" 8
 "$OUT/texture_test" 10
+"$OUT/texture_test" 10.1
 
 "$BIN/llvm-as" "$HERE/textures.ll" -o "$OUT/textures.air"
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --all
 "$ROOT/pectin-aco" --gfx 10 --air "$OUT/textures.air" --all
+"$ROOT/pectin-aco" --gfx 10.1 --air "$OUT/textures.air" --all
 "$ROOT/pectin-aco" --gfx 11 --air "$OUT/textures.air" --all
 GFX=8
 # Each kernel's image instructions, in order. "glc" on the reads of accumulate and fenced: they must see its own writes.
@@ -30,6 +32,7 @@ GFX=8
 disassemble() { # $OUT/k.paco
     local cpu=gfx803 wave=()
     [ "$GFX" = 8 ] || { cpu=gfx1031; wave=(-mattr=+wavefrontsize64); }
+    [ "$GFX" != 10.1 ] || cpu=gfx1012
     python3 -I - "$OUT/k.paco" <<'PY' | "$BIN/llvm-mc" -arch=amdgcn -mcpu="$cpu" ${wave[@]+"${wave[@]}"} -disassemble 2>/dev/null
 import struct, sys
 d = open(sys.argv[1], "rb").read()
@@ -59,17 +62,18 @@ expect size_level ""
 expect accumulate "image_load+glc image_store image_load+glc image_store"
 expect fenced "image_load+glc image_store image_load+glc image_store"
 # GFX10 names the dimension in the instruction instead of "da"
-GFX=10
-expect copy_2d "image_load+2D image_store+2D"
-expect copy_half "image_load+2D image_store+2D"
-expect copy_array "image_load+2D_ARRAY image_store+2D_ARRAY"
-expect sample_arg "image_sample_lz+2D image_store+2D"
-expect sample_expr "image_sample_lz+2D image_store+2D"
-expect sample_3d "image_sample_lz+3D image_store+2D"
-expect size_uint ""
-expect size_level ""
-expect accumulate "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
-expect fenced "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
+for GFX in 10 10.1; do
+    expect copy_2d "image_load+2D image_store+2D"
+    expect copy_half "image_load+2D image_store+2D"
+    expect copy_array "image_load+2D_ARRAY image_store+2D_ARRAY"
+    expect sample_arg "image_sample_lz+2D image_store+2D"
+    expect sample_expr "image_sample_lz+2D image_store+2D"
+    expect sample_3d "image_sample_lz+3D image_store+2D"
+    expect size_uint ""
+    expect size_level ""
+    expect accumulate "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
+    expect fenced "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
+done
 GFX=8
 # threads_per_grid is s[5:7] (amdgpu/paco.h), stored as it is
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel grid_size --local 8,8,1 -o "$OUT/k.paco" > /dev/null
@@ -104,7 +108,7 @@ else
     FAILED=1
 fi
 # mix() and dot() need lowering before ACO, which only prints an error for what it can't select and goes on
-for GFX in 8 10; do
+for GFX in 8 10 10.1; do
     for kernel in mix_floats dot_floats; do
         rm -f "$OUT/k.paco"
         "$ROOT/pectin-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > "$OUT/alu.log" 2>&1 || true

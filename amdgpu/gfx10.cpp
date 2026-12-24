@@ -17,7 +17,7 @@
  *  - Power management leaves out most of what needs display watermarks (start_power); no clock gating or interrupts.
  *
  * build.sh compiles this file twice: with GFX10_1=1 it is the GFX10.1 bring-up for Navi 14 (gfxhub_v2_0.c instead of
- * v2_1), in the namespace navi14. That one ends at the ring tests: no power management, display or handoff yet.
+ * v2_1), in the namespace navi14. That one starts the card, tests it and runs kernels: no power management, display or handoff yet.
  */
 #ifndef GFX10_1
 #define GFX10_1 0
@@ -1547,7 +1547,6 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
            shader_test(g, g.memBytes - 64 * kMiB);
 }
 
-#if !GFX10_1
 uint32_t client_submit(void *cookie, uint64_t ib, uint32_t dwords) {
     Gpu &g = *static_cast<Gpu *>(cookie);
     std::vector<uint32_t> p = call(ib, dwords);
@@ -1561,7 +1560,6 @@ bool client_wait(void *cookie, uint32_t fence) {
     if (!ok) print_waves(g), print_state(g);
     return ok;
 }
-#endif
 } // namespace
 
 int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power) {
@@ -1651,6 +1649,7 @@ int gfx10_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     if (mclkMHz >= 0 && !memory_floor(g, uint32_t(mclkMHz), false)) return 1;
     return print_metrics(g) ? 0 : 1;
 }
+#endif // !GFX10_1
 
 int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check) {
     Gpu g(bus);
@@ -1664,9 +1663,9 @@ int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios,
     client.fbMc = g.fbMc;
     client.area = kWorkEnd;
     client.gfx10 = true;
+    client.gfx10_1 = GFX10_1;
     return gfx_client_run_kernel(client, path, check);
 }
-#endif // !GFX10_1
 
 #if GFX10_1
 } // namespace navi14
