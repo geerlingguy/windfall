@@ -462,7 +462,7 @@ def main():
                       0x2003, 12272], 0)
     assert r == 0, hex(r)
     r, got = method(0, [], 9)
-    assert r == 0 and got[0] == 1 and got[1] == 1 << 30 and got[2] == 12272 and got[8] == 0x1A4, got
+    assert r == 0 and got[0] == 1 and got[1] == 1 << 30 and got[2] == 12272 and got[8] == 0x3A4, got
     assert k.props[accel]["VRAM,totalMB"] == 12272
     assert k.run(k.method(client, n["kSlotUCClientMemoryForType"]), client, 0, mem, mem + 8) == 0
     assert k.phys[k.u64(mem + 8)] == (WIN_CPU, 1 << 30), "VRAM mapping"
