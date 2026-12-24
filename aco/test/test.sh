@@ -19,6 +19,7 @@ c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" 
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
 "$OUT/texture_test" 8
 "$OUT/texture_test" 10
+"$OUT/texture_test" 12
 
 "$BIN/llvm-as" "$HERE/textures.ll" -o "$OUT/textures.air"
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --all
