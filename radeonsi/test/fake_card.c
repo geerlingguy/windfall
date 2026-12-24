@@ -77,6 +77,16 @@ static void check_shader(const char *what, uint32_t lo, uint32_t hi)
       bad("a shader without an end", va);
 }
 
+/* The vertex shaders' outputs go through this memory: a share for each of the three shader engines. */
+static void check_attribute_ring(void)
+{
+   const uint64_t bytes = 3 * (G_03111C_MEM_SIZE(reg(R_03111C_SPI_ATTRIBUTE_RING_SIZE)) + 1ull) << 16;
+   if (bytes > 16ull << 20)
+      bad("an attribute ring of a wrong size", bytes);
+   else
+      at((uint64_t)reg(R_031118_SPI_ATTRIBUTE_RING_BASE) << 16, bytes, "an attribute ring outside memory");
+}
+
 static void check_draw(void)
 {
    draws++;
@@ -86,6 +96,8 @@ static void check_draw(void)
       check_shader("an NGG shader outside memory", reg(R_00B320_SPI_SHADER_PGM_LO_ES), reg(R_00B324_SPI_SHADER_PGM_HI_ES));
    else
       check_shader("a vertex shader outside memory", reg(R_00B120_SPI_SHADER_PGM_LO_VS), reg(R_00B124_SPI_SHADER_PGM_HI_VS));
+   if (gfx11)
+      check_attribute_ring();
    for (unsigned i = 0; i < 8; i++)
       if ((gfx11 ? G_028C70_FORMAT_GFX11(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c))
                  : G_028C70_FORMAT_GFX6(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c))) && (reg(R_028238_CB_TARGET_MASK) >> (4 * i) & 0xf))

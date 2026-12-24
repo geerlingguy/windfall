@@ -115,6 +115,8 @@ struct Gpu : Card {
     uint32_t pspFence = 0;
     uint32_t wptr = 0, fence = 0;
     uint32_t gc[17] = {}; // the discovery table's gc_info_v1_0 from gc_num_se on
+    uint32_t caches[7] = {}; // its gc_info_v1_2 from gc_tcp_l1_size on, in KiB where they are sizes
+    uint64_t mall = 0; // bytes of L3 cache
 
     explicit Gpu(const Bus &b) : Card(b) {}
     uint32_t smn(uint32_t addr) const { // amdgpu_device_indirect_rreg through nbio_v4_3's index and data registers
@@ -162,6 +164,7 @@ bool read_discovery(Gpu &g, bool verbose) {
     }
     const uint32_t ipTable = b.u16(12), gcTable = b.u16(20);
     const unsigned dies = b.u16(ipTable + 12);
+    unsigned umcs = 0;
     if (b.u32(ipTable) != 0x53445049 || !dies || dies > 16 || (b.u16(ipTable + 4) >= 4 && b.u8(ipTable + 78) & 1)) {
         printf("The IP discovery table has an unknown layout (version %u, %u dies)\n", b.u16(ipTable + 4), dies);
         return false;
@@ -177,6 +180,7 @@ bool read_discovery(Gpu &g, bool verbose) {
                 for (unsigned k = 0; k < bases; ++k) printf(" 0x%x", b.u32(at + 8 + 4 * k));
                 printf("\n");
             }
+            umcs += hwid == 150; // UMC_HWID
             for (IpInfo &ip : g_ip) {
                 if (ip.hwid != hwid || inst || ip.found) continue;
                 ip.found = true;
@@ -195,7 +199,16 @@ bool read_discovery(Gpu &g, bool verbose) {
     if (gcTable && b.u32(gcTable) == 0x4347) { // gc_info_v1_0, which the later 1.x versions begin with
         for (unsigned i = 0; i < 17; ++i) g.gc[i] = b.u32(gcTable + 12 + 4 * i);
         printf("; %u shader engines, %u arrays each, %u+%u WGPs per array", g.gc[0], g.gc[16], g.gc[1], g.gc[2]);
+        if (b.u16(gcTable + 6) >= 2)
+            for (unsigned i = 0; i < 7; ++i) g.caches[i] = b.u32(gcTable + 12 + 4 * (23 + i));
     }
+    // amdgpu_discovery_get_mall_info: so much L3 at each memory controller that the harvest table leaves
+    const uint32_t harvest = b.u16(28), mallTable = b.u16(44);
+    if (harvest && b.u32(harvest) == 0x56524148) // HARVEST_TABLE_SIGNATURE
+        for (unsigned i = 0; i < 32 && umcs; ++i) umcs -= b.u16(harvest + 8 + 4 * i) == 150;
+    if (mallTable && b.u32(mallTable) == 0x4c4c414d && b.u16(mallTable + 4) == 2) // mall_info_v2_0
+        g.mall = uint64_t(b.u32(mallTable + 12)) * umcs;
+    printf("; L2 %u KiB, L3 %llu MiB", g.caches[6], (unsigned long long)g.mall >> 20);
     printf("\n");
     return all;
 }
@@ -1303,7 +1316,7 @@ bool gfx11_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     Gpu g(bus);
     if (!open_gpu(g, false)) return false;
     const uint32_t se = g.gc[0], wgps = g.gc[1] + g.gc[2], rbPerSe = g.gc[3], sa = g.gc[16];
-    if (!se || se > 4 || !sa || sa > 2 || !wgps || wgps > 16 || !rbPerSe || rbPerSe % sa || rbPerSe * se >= 32) {
+    if (!se || se > 4 || !sa || sa > 2 || !g.caches[6] || !wgps || wgps > 16 || !rbPerSe || rbPerSe % sa || rbPerSe * se >= 32) {
         printf("The IP discovery table doesn't describe the graphics engine\n");
         return false;
     }
@@ -1314,6 +1327,9 @@ bool gfx11_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
                     uint32_t(strap & RCC_STRAP0_RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0_MASK) >>
                         RCC_STRAP0_RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0__SHIFT,
                     g.rd(REG(GC, GB_ADDR_CONFIG)), g.gc);
+    const char *const caches[] = {"tcp_l1_kib", "num_sqc_per_wgp", "sqc_inst_kib", "sqc_data_kib", "gl1c_per_sa", "gl1c_kib", "gl2c_kib"};
+    for (unsigned i = 0; i < 7; ++i) fprintf(f, "%s %u\n", caches[i], g.caches[i]);
+    fprintf(f, "l3_mib %llu\n", (unsigned long long)g.mall >> 20);
     const uint32_t saOff = ((g.rd(REG(GC, CC_GC_SA_UNIT_DISABLE)) | g.rd(REG(GC, GC_USER_SA_UNIT_DISABLE))) &
                             CC_GC_SA_UNIT_DISABLE__SA_DISABLE_MASK) >> CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
     const uint32_t rbOff = ((g.rd(REG(GC, CC_RB_BACKEND_DISABLE)) | g.rd(REG(GC, GC_USER_RB_BACKEND_DISABLE))) &

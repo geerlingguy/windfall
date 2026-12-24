@@ -148,7 +148,8 @@ static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
    const uint32_t se = V("num_se"), sa = V("num_sa_per_se"), addr_config = V("gb_addr_config");
    const uint32_t gc = V("gc_version") << 16 | card_value(text, "gc_version", 1) << 8 | card_value(text, "gc_version", 2);
    const bool navi32 = gc == 0x0b0003;
-   if ((gc != 0x0a0302 && !navi32) || !se || se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec")) {
+   if ((gc != 0x0a0302 && !navi32) || !se || se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec") ||
+       (navi32 && !V("gl2c_kib"))) {
       LOG("%s doesn't describe a card this renderer knows\n", path);
       return false;
    }
@@ -167,6 +168,10 @@ static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
       .num_tcc_blocks = V("num_gl2c"), .gs_vgt_table_depth = V("gs_table_depth"),
       .gs_prim_buffer_depth = V("gsprim_buff_depth"), .max_gs_waves_per_vgt = V("num_max_gs_thds"),
       .tcc_disabled_mask = V("tcc_disabled"),
+      /* RDNA3 only: Mesa sizes the vertex attribute ring by them, and knows the older chips' itself */
+      .tcp_cache_size = V("tcp_l1_kib"), .num_sqc_per_wgp = V("num_sqc_per_wgp"), .sqc_inst_cache_size = V("sqc_inst_kib"),
+      .sqc_data_cache_size = V("sqc_data_kib"), .gl1c_cache_size = V("gl1c_kib") * V("gl1c_per_sa"),
+      .gl2c_cache_size = V("gl2c_kib"), .mall_size = (uint64_t)V("l3_mib") << 20,
    };
    for (unsigned i = 0; i < se; i++)
       for (unsigned j = 0; j < sa; j++) {

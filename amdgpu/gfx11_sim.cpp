@@ -429,11 +429,13 @@ struct Card {
             o += 8 + 4 * uint32_t(b.base.size());
         }
         p16(20, o);
-        p32(o, 0x4347), p16(o + 4, 1);
+        p32(o, 0x4347), p16(o + 4, 1), p16(o + 6, 2);
         const uint32_t gc[] = {3, 5, 0, 4}; // the W7700 has 24 WGPs in three engines; the rest is left out
         for (uint32_t i = 0; i < 4; ++i) p32(o + 12 + 4 * i, gc[i]);
         p32(o + 12 + 4 * 16, 2);
-        o += 12 + 17 * 4;
+        const uint32_t caches[] = {32, 1, 32, 16, 1, 256, 4096}; // KiB where they are sizes
+        for (uint32_t i = 0; i < 7; ++i) p32(o + 12 + 4 * (23 + i), caches[i]);
+        o += 12 + 30 * 4;
         p16(10, o);
         uint32_t sum = 0;
         for (uint32_t i = 10; i < o; ++i) sum += t[i];
@@ -640,7 +642,7 @@ int main(int argc, char **argv) {
             for (int c; (c = fgetc(in)) != EOF;) text += char(c);
             fclose(in);
         }
-        for (const char *line : {"gc_version 11 0 3\n", "vram_mib 16368\n", "low_vram_mib 2636\n", "wgps 1 0 0x1f\n", "wgps 1 1 0x0\n",
+        for (const char *line : {"gc_version 11 0 3\n", "gl1c_kib 256\n", "gl2c_kib 4096\n", "vram_mib 16368\n", "low_vram_mib 2636\n", "wgps 1 0 0x1f\n", "wgps 1 1 0x0\n",
                                  "rb_mask 0xf3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);

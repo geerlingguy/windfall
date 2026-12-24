@@ -54,6 +54,14 @@ gsprim_buff_depth 1792
 double_offchip_lds_buffer 1
 wave_size 32
 num_sa_per_se 2
+tcp_l1_kib 32
+num_sqc_per_wgp 1
+sqc_inst_kib 32
+sqc_data_kib 16
+gl1c_per_sa 1
+gl1c_kib 256
+gl2c_kib 4096
+l3_mib 64
 wgps 0 0 0xf
 wgps 0 1 0xf
 wgps 1 0 0xf
