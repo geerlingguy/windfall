@@ -1,5 +1,5 @@
 /*
- * GFX8 command-processor bring-up for pectin-amdgpu (Polaris, GCN 4).
+ * GFX8 command-processor bring-up for windfall-amdgpu (Polaris, GCN 4).
  *
  * The sequence follows Linux amdgpu at v4.14, the last release whose VI code
  * still carried the direct ("legacy") microcode path that the

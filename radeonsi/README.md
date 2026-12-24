@@ -44,10 +44,10 @@ Metal names textures, samplers and images by index and radeonsi by variable, as 
   - `/private/tmp/malum-gpu.sizes`: the renderer writes each pipeline's constant buffer sizes, and the plug-in sends only that much of each buffer instead of a 4 KB guess.
   - `MG_CAP_SAME`: a constant buffer equal to the last one sent in its slot goes as a flag (`MG_SAME`). With sizes, Safari's draw data fell from ~9 MB to ~0.8 MB a frame.
 - Without `MALUM_GPU_SYNC`, the renderer doesn't wait for the GPU until present: compute dispatches use barriers instead of a wait, and each render pass goes to the GPU when the next starts (`rwa_flush`). `MALUM_GPU_SYNC=1` waits after every draw and dispatch, for debugging.
-- HDMI straight from the GPU: `pectin-amdgpu modeset --hdmi`, `pectin-amdgpu mirror-off`, then `astra-polaris desktop MALUM_GPU_SCANOUT=16`. The shim imports VRAM from 16 MiB (only below the processes' area at 64 MiB, only as root) as a linear texture, and the renderer blits each screen present into it. With the copy off, the kext shows WindowServer's cursor with the card's hardware cursor (VRAM +60 MiB, 128 x 128).
+- HDMI straight from the GPU: `windfall-amdgpu modeset --hdmi`, `windfall-amdgpu mirror-off`, then `astra-polaris desktop MALUM_GPU_SCANOUT=16`. The shim imports VRAM from 16 MiB (only below the processes' area at 64 MiB, only as root) as a linear texture, and the renderer blits each screen present into it. With the copy off, the kext shows WindowServer's cursor with the card's hardware cursor (VRAM +60 MiB, 128 x 128).
   `MALUM_GPU_SCANOUT_ONLY=1` also skips the copy back to the CPU: HDMI only, VGA stops changing. Every 300 presents the renderer logs their mean times (`present times` in `/var/log/malum_gpud.log`).
   Three scanout buffers (VRAM +16, +24 and +32 MiB): each new frame of WindowServer's two framebuffers goes into the one that neither holds, so never into the buffer on screen or waiting for vblank. The plug-in tags the framebuffer surface `MalumScanoutSlot` with it, and while the copy is off the kext points CRTC0 there when it swaps that framebuffer in.
-  `pectin-amdgpu gfx-init` tells the power management which displays are on and programs their watermarks, so the memory clock can follow the load; before that, at 300 MHz, the blit starved the display (boots 49-56). `mirror` after GPU direct copies into the first buffer, the one it shows.
+  `windfall-amdgpu gfx-init` tells the power management which displays are on and programs their watermarks, so the memory clock can follow the load; before that, at 300 MHz, the blit starved the display (boots 49-56). `mirror` after GPU direct copies into the first buffer, the one it shows.
 - With the mirror (`MALUM_GPU_MIRROR=1`), the renderer doesn't wait at present either: the frame is published with its GPU fence, which the mirror checks before showing it, and at most two frames are in flight. `MALUM_GPU_WAIT=1` waits as before, to compare. Once a frame has gone that way, the thread that reads requests answers the next present as soon as it arrives, so WindowServer goes on while the frame is drawn, one frame ahead at most. The mirror learns of that frame at once (`promised` in `include/rx_scanout.h`) and shows it when it is ready. A file `/private/tmp/pectin_rx_scanout_late` turns that off while it exists.
 - On a host whose GPU doesn't snoop the CPU's caches (Pi 5), each submission flushes only the host-memory buffers on its list. `AC_PECTIN_SYNC_ALL=1` flushes the whole GTT block each time, to compare.
 - `mac_stubs.c` fails the libelf, legacy radeon and dma-buf calls radeonsi links against but never makes here.
@@ -58,7 +58,7 @@ Metal names textures, samplers and images by index and radeonsi by variable, as 
 
 The desktop runs on it on the Altra under macOS, copied to VGA or straight to its HDMI port as on Polaris (`modeset`, `mirror-off`, `MALUM_GPU_SCANOUT=16`). Straight to HDMI, window moves run at 57 to 59 fps and Safari's `test/scroll.html` at 60 (December 2026). What differs from Polaris:
 
-- No recording: `pectin-amdgpu gfx-init --card FILE` writes what radeonsi has to know about the card, and `AC_PECTIN_CARD` or `gpu.card` names that file.
+- No recording: `windfall-amdgpu gfx-init --card FILE` writes what radeonsi has to know about the card, and `AC_PECTIN_CARD` or `gpu.card` names that file.
 - Everything runs in VMID 1. VRAM is at its MC address and the host window at its bus address, both as on Polaris. VRAM's first 2 GiB also answer at their offset, for buffers that need a 32-bit address.
 - The kernel flips the surface of the display pipe that is on, and uses that pipe's cursor (DCN 3.0), where Polaris has CRTC0's. After a flip the new buffer shows from the next vertical blank.
 - The kernel invalidates the card's L2 before each command buffer, as Linux does; without that the card runs old commands from a reused address.
@@ -68,7 +68,7 @@ The desktop runs on it on the Altra under macOS, copied to VGA or straight to it
 
 ## On the Pi 5 (Pectin)
 
-`radeonsi/build.sh mac` (on a Mac with the Command Line Tools) or `radeonsi/build.sh zig` (Linux, as CI does) builds `build/radeonsi/si_probe` for Pectin. Then on the Pi, with the card started by `sudo pectin-amdgpu gfx-init --fw polaris-fw --tiling windfall-rx460.rec` (the tiling tables come from the recording and are lost when the dock loses power):
+`radeonsi/build.sh mac` (on a Mac with the Command Line Tools) or `radeonsi/build.sh zig` (Linux, as CI does) builds `build/radeonsi/si_probe` for Pectin. Then on the Pi, with the card started by `sudo windfall-amdgpu gfx-init --fw polaris-fw --tiling windfall-rx460.rec` (the tiling tables come from the recording and are lost when the dock loses power):
 
 ```bash
 AC_PECTIN_GTT_MB=16 AC_DRM_REPLAY=$HOME/windfall-rx460.rec ./si_probe /dev/null
@@ -76,7 +76,7 @@ AC_PECTIN_GTT_MB=16 AC_DRM_REPLAY=$HOME/windfall-rx460.rec ./si_probe /dev/null
 
 - GTT is the kernel's HOSTALLOC memory (WF_CAP_HOSTALLOC). The Pi's PCIe doesn't snoop, so the connector cleans and invalidates it around every submit and wait (`dc civac`). The desktop mirror shares the same 16 MiB, so pause it for a 16 MiB GTT; the default 8 MiB is too small for radeonsi's first draw.
 - radeonsi writes every context default itself (`has_clear_state` off, edited in by `build.sh`): gfx-init's clear state holds only the raster config, and with radeonsi trusting it every draw hung on power-on leftovers (RSI-6/7). `AC_PECTIN_CLEAR_STATE=1` trusts CLEAR_STATE again.
-- `pectin-amdgpu gfx-status` shows the draw state and live waves during a hang; register reads show context 0, not necessarily the one a draw used.
+- `windfall-amdgpu gfx-status` shows the draw state and live waves during a hang; register reads show context 0, not necessarily the one a draw used.
 
 ## Known limits
 

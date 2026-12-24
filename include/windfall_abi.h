@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Windfall's kernel interface: the user client of PectinPolarisAccelerator.
  *
- * One header for the kernel module (windfall/kernel), pectin-amdgpu, the
+ * One header for the kernel module (windfall/kernel), windfall-amdgpu, the
  * PectinPolaris Metal bundle and Mesa's winsys (ac_pectin_drm.c), on every
  * host. Scalars only. Selectors 0-8 keep the numbers the Pi 5 (0-5) and the
  * Ampere Altra (6-8) already used; the Pi's host memory and scanout view

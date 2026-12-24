@@ -513,7 +513,7 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
     kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMCheckErrors", bad, 32);
 }
 
-// Windfall's own tool posts a Navi card and starts it (pectin-amdgpu gfx-init): its registers are elsewhere, and its
+// Windfall's own tool posts a Navi card and starts it (windfall-amdgpu gfx-init): its registers are elsewhere, and its
 // firmware takes seconds. Until then the service has no VRAM size.
 bool navi(const Function &f) { return f.id == 0x73df1002u; }
 

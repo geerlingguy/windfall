@@ -23,7 +23,7 @@ port.
 
 ## The mirror
 
-`mirror on` lets your account run `pectin-amdgpu` as root without a password, because the login item that copies the
+`mirror on` lets your account run `windfall-amdgpu` as root without a password, because the login item that copies the
 picture can't ask for one. It needs a host that shares its display through the slot (the four `scanout` functions).
 
 Keep the mirror on when the card draws the desktop. The mirror also sends the card's picture to the Pi's screen, and

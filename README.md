@@ -25,6 +25,9 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp) (`GGML_METAL_MUL_MM_GCN=2` on the RX 6700 XT).
+- **High clocks:** the PRO W7700 idles in a low-power mode, in which short work is slower. Its Geekbench run had the
+  memory clock held high. For benchmarks, do the same with `sudo windfall-amdgpu clocks --mclk-level max`, which lasts
+  until the next restart. Llama runs as fast without it.
 - **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
   HDMI port shows about 28 of those frames a second.
 - **More results:** the Altra's runs, settings and logs are in macos-on-ampere's
@@ -148,7 +151,7 @@ cards need none. Don't commit recordings, firmware or VBIOS dumps.
 ## Build
 
 ```sh
-amdgpu/build.sh            # pectin-amdgpu (macos on a Mac, linux elsewhere, malum with ZIG=zig)
+amdgpu/build.sh            # windfall-amdgpu (macos on a Mac, linux elsewhere, malum with ZIG=zig)
 aco/build.sh               # pectin-aco and libpaco.a; needs LLVM 21+, meson, ninja, mako
 package/build.sh           # the Pi 5 package on a Mac: everything here and the kernel module
 metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh without Apple's SDK)

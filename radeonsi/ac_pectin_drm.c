@@ -13,7 +13,7 @@
  *   the CPU, so readbacks are fast; buffers that need a 32-bit address stay in VRAM.
  * - Queries replay amdgpu's own replies, recorded on the Astra's Linux by test/si_probe.c ($AC_DRM_REPLAY), except
  *   the few that describe Linux's virtual memory or rings we don't have.
- * - A Navi 22 card (WF_CAP_GFX10) has no recording: the replies are made from the description pectin-amdgpu gfx-init
+ * - A Navi 22 card (WF_CAP_GFX10) has no recording: the replies are made from the description windfall-amdgpu gfx-init
  *   --card wrote ($AC_PECTIN_CARD), by amdgpu's rules. Its buffers are at their MC addresses too, through a page table
  *   that maps all of VRAM and the host window, and it needs no tiling tables.
  * - Everything runs on the one GFX ring the kernel owns: a submission's IBs go to SUBMIT in order, and fences and
@@ -263,7 +263,7 @@ struct ac_drm_device {
    uint8_t *aperture;     /* CPU mapping of the whole VRAM aperture */
    uint64_t fb_mc;        /* MC address of aperture offset 0 */
    uint64_t heap_offset;  /* this process's block, in aperture offsets */
-   uint64_t client_offset; /* where processes' blocks start; below it is pectin-amdgpu's own (scanout at 16 MiB) */
+   uint64_t client_offset; /* where processes' blocks start; below it is windfall-amdgpu's own (scanout at 16 MiB) */
    uint64_t heap_size;
    uint8_t *host;         /* CPU mapping of GTT: the kext's host window (cached; the GPU's DMA snoops), or on a host
                            * without one a HOSTALLOC region (write-combined, so no cache maintenance) */
@@ -826,7 +826,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    uint64_t info[9] = {0};
    uint32_t n = 9;
    if (IOConnectCallScalarMethod(d->conn, SEL_INFO, NULL, 0, info, &n) || !info[0]) {
-      LOG("the GPU is not running: run 'pectin-amdgpu gfx-init' first\n");
+      LOG("the GPU is not running: run 'windfall-amdgpu gfx-init' first\n");
       return -ENODEV;
    }
    d->fb_mc = info[3];
@@ -1503,7 +1503,7 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_typ
    *shared = ((struct amdgpu_bo *)bo.abo)->handle;
    return 0;
 }
-/* An import names VRAM by its offset in MiB: the scanout surface pectin-amdgpu's modeset made (VRAM +16 MiB), which
+/* An import names VRAM by its offset in MiB: the scanout surface windfall-amdgpu's modeset made (VRAM +16 MiB), which
  * the renderer draws the screen into (MALUM_GPU_SCANOUT): only below the processes' area, and only for root. Or this
  * process's own scanout buffers (ac_pectin_scanout_alloc). */
 #define IMPORT_BYTES (32ull << 20)

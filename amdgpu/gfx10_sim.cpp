@@ -749,13 +749,14 @@ int main(int argc, char **argv) {
         pectin::amdgpu::Gfx10Vbios vbios{};
         vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
         const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
-        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, f == NONE ? 5 : -1) != (f == NONE || f == REFUSE_FETCH ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, -1, f == NONE ? 5 : -1) != (f == NONE || f == REFUSE_FETCH ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
         if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
         if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
         if (f == REFUSE_FETCH && (!c.features || c.features >> FEATURE_DPM_DCEFCLK_BIT & 1))
             c.bad("a refused display clock takes the wrong features with it", c.features);
         if (f == NONE && !c.held[PPCLK_DCEFCLK]) c.bad("the fetch clock is not held", 0);
         if (f == NONE && c.memory != 1000) c.bad("the memory clock is not held at its highest", c.memory);
+        if (f == NONE && (pectin::amdgpu::gfx10_clocks(bus, -1, 0, -1) || c.memory != 500)) c.bad("the memory clock is not free", c.memory);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_display(c, bus, argv[1], vbios)) c.bad("the display controller got the wrong commands", c.display.size());
         if (f == NONE && !check_card(bus, argv[1])) c.bad("the card's description is wrong", 0);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* The IOKit user-client calls pectin-amdgpu makes on the Astra, declared for a build without Apple's SDK. */
+/* The IOKit user-client calls windfall-amdgpu makes on the Astra, declared for a build without Apple's SDK. */
 #pragma once
 #include <mach/mach.h>
 #include <stdint.h>

@@ -32,9 +32,9 @@ cp "$1" "$t/pkg/windfall-image"
 cp "$2" "$t/pkg/windfall-kernel.so"
 cp "$root/package/windfall" "$root/renderer/desktop/windfall-desktop" "$root"/amdgpu/desk-a*.sh "$t/pkg/"
 for n in a b; do printf '%s  %s\n' "$(echo "fetched $n.bin" | sha256sum | cut -d' ' -f1)" "$n.bin"; done >"$t/pkg/firmware.sha256"
-printf '#!/bin/sh\n[ "$1" != gfx-ready ] || exit 1\necho "tool $*" >>"%s/calls"\n' "$t" >"$t/pkg/pectin-amdgpu"
-cp "$t/pkg/pectin-amdgpu" "$t/pkg/polaris-metal-test"
-chmod +x "$t/pkg/pectin-amdgpu" "$t/pkg/windfall"
+printf '#!/bin/sh\n[ "$1" != gfx-ready ] || exit 1\necho "tool $*" >>"%s/calls"\n' "$t" >"$t/pkg/windfall-amdgpu"
+cp "$t/pkg/windfall-amdgpu" "$t/pkg/polaris-metal-test"
+chmod +x "$t/pkg/windfall-amdgpu" "$t/pkg/windfall"
 echo 1.0 >"$t/pkg/VERSION"
 export PATH="$t/bin:$PATH" WINDFALL_DESTDIR="$t/dest" WINDFALL_BOOT="$t/boot" SUDO_USER=tester
 inst=$t/dest/usr/local/windfall
@@ -91,8 +91,9 @@ grep -q "disk0s2 is still mounted: in use by mdsync" "$t/out" || fail "no warnin
 rm "$t/bin/sleep" "$t/bin/diskutil" "$t/bin/plutil"
 
 "$inst/windfall" mirror on >/dev/null || fail "mirror on"
-grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/pectin-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
+grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
 "$t/pkg/windfall" install >/dev/null || fail "update with the mirror on"
+[ "$("$inst/pectin-amdgpu" x; tail -1 "$t/calls")" = "tool x" ] || fail "the old name does not run the tool"
 grep -q "sh $inst/desk-agent.sh update" "$t/calls" || fail "the mirror's script was not updated"
 support="$t/home/Library/Application Support/pectin"
 mkdir -p "$support"

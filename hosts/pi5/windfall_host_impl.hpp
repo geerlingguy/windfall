@@ -2,7 +2,7 @@
 #pragma once
 // Windfall's host glue for the Raspberry Pi 5 (kernel/windfall_host.hpp): one module for Pectin and Malum, run
 // through the host's add-on slot (addon_slot.h). The BCM2712's PCIe does not snoop CPU caches; host memory comes
-// from HOSTALLOC; pectin-amdgpu gfx-init programs the AGP aperture; pcie1.cpp posts the card before publish.
+// from HOSTALLOC; windfall-amdgpu gfx-init programs the AGP aperture; pcie1.cpp posts the card before publish.
 
 #include <stddef.h>
 #include "addon_slot.h"
