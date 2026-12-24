@@ -94,7 +94,7 @@ enum Command : int {
     kDIG1TransmitterControl = 76,
     kProcessAuxChannelTransaction = 78,
 };
-enum Data : int { kSmcDpmInfo = 2, kFirmwareInfo = 4, kSmuInfo = 8, kGPIO_Pin_LUT = 12, kPowerPlayInfo = 15, kObject_Header = 22 };
+enum Data : int { kSmcDpmInfo = 2, kFirmwareInfo = 4, kSmuInfo = 8, kGPIO_Pin_LUT = 12, kGfxInfo = 14, kPowerPlayInfo = 15, kObject_Header = 22 };
 
 constexpr uint8_t ATOM_DISABLE = 0, ATOM_ENABLE = 1, ATOM_INIT = 7;
 constexpr uint8_t ATOM_ENCODER_MODE_DP = 0;
@@ -3049,16 +3049,16 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     vbios.engineClock = rom.u32(at + 8u);
     vbios.memoryClock = rom.u32(at + 12u);
     const uint32_t scratch7 = rom.u32(at + 24u) + 7;
-    uint16_t smu = 0;
-    uint8_t smuRev = 0;
-    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &smuRev, nullptr) && (smuRev == 3 || smuRev == 4))
-        vbios.refClock = rom.u32(smu + 16u); // core_refclk_10khz, in the same place in both
+    uint16_t gfx = 0;
+    uint8_t gfxRev = 0;
+    if (atom::data_table(ctx, kGfxInfo, &gfx, nullptr, &gfxRev, nullptr) && gfxRev == 3)
+        vbios.refClock = rom.u32(gfx + 40u); // atom_gfx_info_v3_0: golden_tsc_count_lower_refclk; smu_info's is 0 here
     display_tables(dev, ctx, vbios);
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
-        printf("Navi 48 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved; ASIC_Init %u.%u\n",
-               frev, crev, vbios.capability, vbios.reservedKb, f, c);
+        printf("Navi 48 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved, timer %u kHz; ASIC_Init %u.%u\n",
+               frev, crev, vbios.capability, vbios.reservedKb, vbios.refClock * 10, f, c);
         return dev.offline ? 0 : pectin::amdgpu::gfx12_status(bus);
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx12_status(bus);
