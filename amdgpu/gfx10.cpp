@@ -81,6 +81,7 @@ struct cs_section_def {
 #define mmGCVM_L2_CGTT_CLK_CTRL_NV_BASE_IDX 0
 
 namespace pectin::amdgpu {
+const char *gfx10MemProfile = nullptr;
 namespace {
 
 static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64);
@@ -793,6 +794,32 @@ bool read_profile(const Gpu &g, unsigned workload, DpmActivityMonitorCoeffInt_t 
 bool burst_profile(const Gpu &g) {
     DpmActivityMonitorCoeffInt_t c;
     if (!read_profile(g, WORKLOAD_PPLIB_CUSTOM_BIT, c)) return false;
+    // EXPERIMENT, not for master: the memory's part, from --mem-profile NAME=VALUE,...
+    for (const char *p = gfx10MemProfile; p && *p;) {
+        const char *eq = strchr(p, '=');
+        if (!eq) break;
+        char *end;
+        const long v = strtol(eq + 1, &end, 0);
+        const std::string n(p, eq);
+        if (n == "up") c.Mem_ActiveHystLimit = uint8_t(v);
+        else if (n == "down") c.Mem_IdleHystLimit = uint8_t(v);
+        else if (n == "fps") c.Mem_FPS = uint8_t(v);
+        else if (n == "step") c.Mem_MinFreqStep = uint8_t(v);
+        else if (n == "active") c.Mem_MinActiveFreq = uint16_t(v);
+        else if (n == "activetype") c.Mem_MinActiveFreqType = uint8_t(v);
+        else if (n == "booster") c.Mem_BoosterFreq = uint16_t(v);
+        else if (n == "boostertype") c.Mem_BoosterFreqType = uint8_t(v);
+        else if (n == "tc") c.Mem_PD_Data_time_constant = uint16_t(v);
+        else if (n == "limit") c.Mem_PD_Data_limit_c = uint32_t(v) << 16;
+        else if (n == "error") c.Mem_PD_Data_error_coeff = uint32_t(v * 65536 / 100); // hundredths
+        else if (n == "rate") c.Mem_PD_Data_error_rate_coeff = uint32_t(v * 65536 / 100);
+        else if (n == "threshold") c.Mem_UpThreshold_Limit = uint32_t(v) << 16;
+        else if (n == "uphyst") c.Mem_UpHystLimit = uint8_t(v);
+        else if (n == "downhyst") c.Mem_DownHystLimit = uint8_t(v);
+        else { printf("no memory setting %s\n", n.c_str()); return false; }
+        printf("  memory profile: %s %ld\n", n.c_str(), v);
+        p = *end == ',' ? end + 1 : "";
+    }
     c.Gfx_IdleHystLimit = 1;
     c.Gfx_BoosterFreq = 1000;
     c.Gfx_PD_Data_time_constant = 10;
