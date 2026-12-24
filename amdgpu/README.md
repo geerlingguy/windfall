@@ -133,6 +133,20 @@ What the first card showed:
 
 `--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
 
+### Navi 14 (Radeon Pro W5500)
+
+The tool accepts the W5500 alone (PCI ID 7341), and so far only with `info`, `regs`, `post`, `gfx-status` and `gfx-test`. There is no power management (the card stays at its boot clocks, 300 MHz engine and 100 MHz memory), display, `gfx-init` or Metal yet. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers.
+
+`--fw` needs these linux-firmware files: `navi14_` `sos`, `smc`, `sdma`, `sdma1`, `rlc`, and the workstation cards' own `ce_wks`, `pfp_wks`, `me_wks`, `mec_wks` and `mec2_wks` (each `.bin`). `windfall-amdgpu fw-check --chip navi14 --fw DIR` checks them without a card.
+
+On Linux the tool also takes a card that `vfio-pci` holds, as for a virtual machine. That needs access to the card's group in `/dev/vfio`, but no root:
+
+```sh
+PECTIN_PCI=0000:08:00.0 build/windfall-amdgpu gfx-test --fw DIR
+```
+
+If Linux can reset the card, it does so before and after each command, so `gfx-status` and `gfx-test` post it themselves. If it cannot, the tool says so, and a second `gfx-test` stops because the PSP already runs. `gfx-test` passed seven times out of seven on a W5500 in an x86 PC (2026-12-24), with the [vendor-reset](https://github.com/gnif/vendor-reset) module doing the resets; without that module it is untested.
+
 ## Metal kernels
 
 `pectin-aco` compiles a Metal kernel for the card: Pectin's own AIR translator ([air2nir.c](../../../compiler/air2nir.c)) turns the kernel's AIR into NIR, and Mesa's ACO compiler, the back end of the RADV Vulkan driver, turns that into GCN 3 machine code. It runs on the Mac, at build time:

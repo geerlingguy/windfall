@@ -486,7 +486,7 @@ bool load_firmware(const char *dir, Firmware &fw) {
         }                                                                                                          \
     } while (0)
 
-// gmc_v11_0_flush_gpu_tlb for VMIDs 0 and 1 on engine 17, without the semaphore (power gating is off).
+// gmc_v11_0_flush_gpu_tlb for VMIDs 0 and 1 on engine 17, without the semaphore (power gating is off). Each has its ACK.
 #define FLUSH_HUB(g, IP, P, ok)                                                                                    \
     do {                                                                                                           \
         const uint32_t eng = 17 * (reg##P##VM_INVALIDATE_ENG1_REQ - reg##P##VM_INVALIDATE_ENG0_REQ);               \
@@ -497,7 +497,7 @@ bool load_firmware(const char *dir, Firmware &fw) {
                              FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE2, 1) |                             \
                              FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L1_PTES, 1);                              \
         (g).wr(REG(IP, P##VM_INVALIDATE_ENG0_REQ) + eng, req);                                                     \
-        ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 1, 1, 100);                                     \
+        ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 3, 3, 100);                                     \
     } while (0)
 
 bool start_mmhub(Gpu &g) {
@@ -851,6 +851,7 @@ bool display_power(const Gpu &g, uint32_t mhz) {
 }
 
 #define DCN32 1
+#define DCN20 0
 #define OFFSET(name) reg##name
 #include "navi_display.inc"
 

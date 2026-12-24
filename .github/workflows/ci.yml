@@ -61,7 +61,7 @@ jobs:
         run: amdgpu/build.sh linux
       - name: Power management against a simulated card
         run: ci/pm_sim.sh
-      - name: Navi 22 bring-up against a simulated card
+      - name: Navi 22 and Navi 14 bring-up against simulated cards
         run: ci/gfx10_sim.sh
       - name: Navi 32 bring-up against a simulated card
         run: ci/gfx11_sim.sh

@@ -15,7 +15,13 @@
  *    Clients can also reach the host window, if the kernel has one; bus mastering starts only at HANDOFF.
  *  - The GFX ring runs on CP_RB0 without a doorbell, KIQ or MEC, and in VMID 0.
  *  - Power management leaves out most of what needs display watermarks (start_power); no clock gating or interrupts.
+ *
+ * build.sh compiles this file twice: with GFX10_1=1 it is the GFX10.1 bring-up for Navi 14 (gfxhub_v2_0.c instead of
+ * v2_1), in the namespace navi14. That one ends at the ring tests: no power management, display or handoff yet.
  */
+#ifndef GFX10_1
+#define GFX10_1 0
+#endif
 #include "gfx10.hpp"
 #include "modes.hpp"
 #include "soc15.hpp"
@@ -33,10 +39,17 @@
 #include <string>
 #include <vector>
 
+#if GFX10_1
+#include "asic_reg/dcn/dcn_2_0_0_offset.h"
+#include "asic_reg/gc/gc_10_1_0_offset.h"
+#include "asic_reg/gc/gc_10_1_0_sh_mask.h"
+#include "asic_reg/gc/gc_10_1_0_default.h"
+#else
 #include "asic_reg/dcn/dcn_3_0_0_offset.h"
 #include "asic_reg/gc/gc_10_3_0_offset.h"
 #include "asic_reg/gc/gc_10_3_0_sh_mask.h"
 #include "asic_reg/gc/gc_10_3_0_default.h"
+#endif
 #include "asic_reg/hdp/hdp_5_0_0_offset.h"
 #include "asic_reg/hdp/hdp_5_0_0_sh_mask.h"
 #include "asic_reg/mmhub/mmhub_2_0_0_offset.h"
@@ -61,6 +74,7 @@ struct cs_section_def {
     const enum section_id id;
 };
 #include "amdgpu/clearstate_gfx10.h"
+#if !GFX10_1
 #include "pm/swsmu/inc/pmfw_if/smu11_driver_if_sienna_cichlid.h"
 #include "pm/swsmu/inc/pmfw_if/smu_v11_0_7_ppsmc.h"
 
@@ -79,8 +93,12 @@ struct cs_section_def {
 #define mmGCUTCL2_CGTT_CLK_CTRL_NV_BASE_IDX 0
 #define mmGCVM_L2_CGTT_CLK_CTRL_NV 0x15db
 #define mmGCVM_L2_CGTT_CLK_CTRL_NV_BASE_IDX 0
+#endif
 
 namespace pectin::amdgpu {
+#if GFX10_1
+namespace navi14 {
+#endif
 namespace {
 
 static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64);
@@ -91,7 +109,9 @@ static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64
 constexpr uint64_t kPspBuf = 128 * kMiB; // 1 MiB, 1 MiB aligned: images for the PSP's bootloader
 constexpr uint64_t kPspRing = 129 * kMiB, kPspCmd = kPspRing + 0x1000, kPspFence = kPspRing + 0x2000;
 constexpr uint64_t kFaultPage = kPspRing + 0x3000;
+#if !GFX10_1
 constexpr uint64_t kSmuTable = kPspRing + 0x10000, kSmuTools = kPspRing + 0x20000; // 64 KiB and 100 KiB
+#endif
 constexpr uint64_t kGartTable = 130 * kMiB; // 64 MiB of GART: 16384 entries of 8 bytes
 constexpr uint64_t kGartBytes = 64 * kMiB, kGartTableBytes = kGartBytes / 4096 * 8;
 constexpr uint64_t kVmTable = 132 * kMiB, kVmTableEnd = 136 * kMiB; // VMID 1's page table
@@ -120,9 +140,13 @@ struct IpInfo {
     uint32_t base[6];
     uint8_t major, minor, rev;
 };
-// Bases from sienna_cichlid_ip_offset.h: enough to reach the discovery table.
+// Bases from sienna_cichlid_ip_offset.h: enough to reach the discovery table. navi14_ip_offset.h differs in GC's alone.
 IpInfo g_ip[kIps] = {
+#if GFX10_1
+    {"GC", 11, {0x1260, 0xa000, 0x2402c00}, 0, 0, 0},
+#else
     {"GC", 11, {0x1260, 0xa000, 0x1c000, 0x2402c00}, 0, 0, 0},
+#endif
     {"MMHUB", 34, {0x1a000, 0x2408800}, 0, 0, 0},
     {"HDP", 41, {0xf20, 0x240a400}, 0, 0, 0},
     {"NBIO", 108, {0, 0x14, 0xd20, 0x10400, 0x241b000}, 0, 0, 0},
@@ -188,7 +212,7 @@ bool read_discovery(Gpu &g, bool verbose) {
     const uint32_t ipTable = b.u16(12), gcTable = b.u16(20);
     if (b.u32(ipTable) != 0x53445049) return false;
     unsigned found = 0;
-    const uint32_t die = b.u16(ipTable + 16); // the first die's offset: Navi 22 has one
+    const uint32_t die = b.u16(ipTable + 16); // the first die's offset: these cards have one
     uint32_t at = die + 4;
     for (unsigned i = 0; i < b.u16(die + 2); ++i) {
         const uint16_t hwid = b.u16(at);
@@ -228,7 +252,7 @@ bool read_discovery(Gpu &g, bool verbose) {
 }
 
 bool open_gpu(Gpu &g, bool verbose) {
-    const uint32_t mib = gfx10_memsize(g.bus);
+    const uint32_t mib = g.rd(REG(NBIO, RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE));
     if (!mib || mib == 0xffffffffu) {
         printf("CONFIG_MEMSIZE 0x%x: the card is not posted (run 'post')\n", mib);
         return false;
@@ -280,32 +304,38 @@ struct Firmware {
     std::vector<Image> ip; // for GFX_CMD_ID_LOAD_IP_FW, in Linux's order; RLC_G is last
 };
 
+// Navi 14: the workstation cards' command processor has its own files (gfx_v10_0_init_microcode).
+constexpr const char *kChip = GFX10_1 ? "navi14_" : "navy_flounder_";
+#define CP_FILE(name) (GFX10_1 ? name "_wks" : name)
+
 bool load_firmware(const char *dir, Firmware &fw) {
-    const std::string prefix = std::string(dir) + "/navy_flounder_";
+    const std::string prefix = std::string(dir) + "/" + kChip;
     auto file = [&](const char *name, std::vector<uint8_t> &out, uint16_t major, uint16_t minor) {
         out.clear();
         if (!load_file(prefix + name + ".bin", out)) return false;
         const Bytes b{out};
-        if (b.u16(8) != major || b.u16(10) < minor) {
+        // A later minor version may have more to load. Navi 14's files are read as exactly the version they have.
+        if (b.u16(8) != major || b.u16(10) < minor || (GFX10_1 && b.u16(10) != minor)) {
             printf("%s: header version %u.%u, this code knows %u.%u\n", name, b.u16(8), b.u16(10), major, minor);
             return false;
         }
-        printf("  %-5s version 0x%08x\n", name, b.u32(16));
+        printf("  %-8s version 0x%08x\n", name, b.u32(16));
         return true;
     };
     std::vector<uint8_t> f;
-    // sos: psp_firmware_header_v1_3; each description is version, offset, size
-    if (!file("sos", f, 1, 3)) return false;
+    // sos: psp_firmware_header_v1_3; each description is version, offset, size. Navi 14 has v1_1, without the SPL table.
+    if (!file("sos", f, 1, GFX10_1 ? 1 : 3)) return false;
     {
         const Bytes b{f};
         const uint32_t at = b.u32(24), sos = 32, toc = 44, kdb = 56, spl = 68;
         fw.boot.resize(4);
         if (!cut(f, "PSP key database", 0x80000, at + b.u32(kdb + 4), b.u32(kdb + 8), fw.boot[0]) ||
-            !cut(f, "PSP SPL table", 0x10000000, at + b.u32(spl + 4), b.u32(spl + 8), fw.boot[1]) ||
+            (!GFX10_1 && !cut(f, "PSP SPL table", 0x10000000, at + b.u32(spl + 4), b.u32(spl + 8), fw.boot[1])) ||
             !cut(f, "PSP system driver", 0x10000, at, b.u32(sos + 4), fw.boot[2]) || // it ends where the OS starts
             !cut(f, "PSP secure OS", 0x20000, at + b.u32(sos + 4), b.u32(sos + 8), fw.boot[3]) ||
             !cut(f, "TOC", 0, at + b.u32(toc + 4), b.u32(toc + 8), fw.toc))
             return false;
+        if (GFX10_1) fw.boot.erase(fw.boot.begin() + 1);
     }
     if (!file("smc", f, 2, 0) || !cut(f, "SMU", GFX_FW_TYPE_SMU, Bytes{f}.u32(24), Bytes{f}.u32(20), fw.smu)) return false;
 
@@ -316,9 +346,13 @@ bool load_firmware(const char *dir, Firmware &fw) {
         return true;
     };
     const struct { const char *file, *name; uint32_t type; bool mec; } simple[] = {
-        {"sdma", "SDMA", GFX_FW_TYPE_SDMA0, false}, {"ce", "CP CE", GFX_FW_TYPE_CP_CE, false},
-        {"pfp", "CP PFP", GFX_FW_TYPE_CP_PFP, false}, {"me", "CP ME", GFX_FW_TYPE_CP_ME, false},
-        {"mec", "CP MEC1", GFX_FW_TYPE_CP_MEC, true}, {"mec2", "CP MEC2", GFX_FW_TYPE_CP_MEC, true},
+        {"sdma", "SDMA", GFX_FW_TYPE_SDMA0, false},
+#if GFX10_1 // from GFX10.3 on the PSP gives every copy engine the first one's
+        {"sdma1", "SDMA1", GFX_FW_TYPE_SDMA1, false},
+#endif
+        {CP_FILE("ce"), "CP CE", GFX_FW_TYPE_CP_CE, false},
+        {CP_FILE("pfp"), "CP PFP", GFX_FW_TYPE_CP_PFP, false}, {CP_FILE("me"), "CP ME", GFX_FW_TYPE_CP_ME, false},
+        {CP_FILE("mec"), "CP MEC1", GFX_FW_TYPE_CP_MEC, true}, {CP_FILE("mec2"), "CP MEC2", GFX_FW_TYPE_CP_MEC, true},
     };
     for (const auto &s : simple) {
         if (!file(s.file, f, 1, 0)) return false;
@@ -327,10 +361,11 @@ bool load_firmware(const char *dir, Firmware &fw) {
         const uint32_t jt = s.mec ? b.u32(40) * 4 : 0;
         if (jt >= b.u32(20) || !add(s.name, s.type, b.u32(24), b.u32(20) - jt)) return false;
     }
-    if (!file("rlc", f, 2, 4)) return false;
+    if (!file("rlc", f, 2, GFX10_1 ? 1 : 4)) return false;
     const Bytes b{f};
     // rlc_firmware_header_v2_4: v2_0 is 26 dwords, v2_1 adds 13, v2_2 4, v2_3 8 and v2_4 10
     constexpr uint32_t v21 = 26 * 4, v22 = v21 + 13 * 4, v23 = v22 + 4 * 4, v24 = v23 + 8 * 4;
+    constexpr uint32_t headerEnd = GFX10_1 ? v22 : v24 + 10 * 4; // Navi 14's file is a v2_1
     const struct { const char *name; uint32_t type, size, off; bool optional; } rlc[] = {
         {"global tap delays", GFX_FW_TYPE_GLOBAL_TAP_DELAYS, v24, v24 + 4, true},
         {"SE0 tap delays", GFX_FW_TYPE_SE0_TAP_DELAYS, v24 + 8, v24 + 12, true},
@@ -347,7 +382,7 @@ bool load_firmware(const char *dir, Firmware &fw) {
         {"RLC G", GFX_FW_TYPE_RLC_G, 20, 24, false},
     };
     for (const auto &r : rlc) {
-        if (r.optional && !b.u32(r.size)) continue; // fw_load_skip_check
+        if (r.size >= headerEnd || (r.optional && !b.u32(r.size))) continue; // fw_load_skip_check
         if (!add(r.name, r.type, b.u32(r.off), b.u32(r.size))) return false;
     }
     return true;
@@ -428,7 +463,8 @@ bool load_firmware(const char *dir, Firmware &fw) {
         }                                                                                                          \
     } while (0)
 
-// gmc_v10_0_flush_gpu_tlb for VMIDs 0 and 1 on engine 17, without the semaphore (power gating is off).
+// gmc_v10_0_flush_gpu_tlb for VMIDs 0 and 1 on engine 17, without the semaphore (power gating is off). Each has its ACK.
+// Before GFX10.3 the graphics hub may still show the last flush's ACK until the request has been read back.
 #define FLUSH_HUB(g, IP, P, ok)                                                                                    \
     do {                                                                                                           \
         const uint32_t eng = 17 * (mm##P##VM_INVALIDATE_ENG1_REQ - mm##P##VM_INVALIDATE_ENG0_REQ);                 \
@@ -439,9 +475,11 @@ bool load_firmware(const char *dir, Firmware &fw) {
                              FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE2, 1) |                             \
                              FIELD(P##VM_INVALIDATE_ENG0_REQ, INVALIDATE_L1_PTES, 1);                              \
         (g).wr(REG(IP, P##VM_INVALIDATE_ENG0_REQ) + eng, req);                                                     \
-        ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 1, 1, 100);                                     \
+        if (GFX10_1 && IP == GC) (g).rd(REG(IP, P##VM_INVALIDATE_ENG0_REQ) + eng);                                 \
+        ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 3, 3, 100);                                     \
     } while (0)
 
+#define OFFSET(name) mm##name
 void print_display(const Gpu &g, const char *when); // navi_display.inc
 bool start_memory_hubs(Gpu &g) {
     // The CE reads address 0 when a ring starts, and a fault there halts the CP: every page is one zeroed page of VRAM.
@@ -622,7 +660,7 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     printf("  the PSP wants %u KiB for its trusted memory\n", tmr >> 10);
     if (!tmr || kTmr + tmr > kWorkEnd) return false;
 
-    // On MP0 11.0.11 the SMU comes before the trusted memory (pmfw_centralized_cstate_management).
+    // On MP0 11.0.5 and 11.0.11 the SMU comes before the trusted memory (pmfw_centralized_cstate_management).
     if (!load_ip_firmware(g, fw.smu, kImages)) return false;
     // smnMP1_FIRMWARE_FLAGS in the MP1_Public aperture (smu_v11_0.h)
     const bool alive = wait_for([&] { return g.smn(0x03b00000 | 0x3010024) & 1; }, 1000);
@@ -653,6 +691,16 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     return psp_command(g, "start RLC autoload", cmd);
 }
 
+#if GFX10_1
+#define DCN32 0
+#define DCN20 1
+#include "navi_display.inc"
+// Navi 14's power table and SMU messages (navi10_ppt.c) are not Navi 22's.
+bool start_power(const Gpu &, const Gfx10Vbios &, const Gfx10Power &) {
+    printf("Power management does not support this card yet: it stays at its boot clocks\n");
+    return true;
+}
+#else
 // ---------------------------------------------------------------------------
 // The SMU's messages
 // ---------------------------------------------------------------------------
@@ -761,7 +809,7 @@ bool count_display(const Gpu &g, bool free) {
 }
 
 #define DCN32 0
-#define OFFSET(name) mm##name
+#define DCN20 0
 #include "navi_display.inc"
 
 // ---------------------------------------------------------------------------
@@ -906,6 +954,7 @@ bool print_metrics(const Gpu &g) {
     }
     return true;
 }
+#endif // !GFX10_1
 
 // ---------------------------------------------------------------------------
 // GFX (gfx_v10_0.c)
@@ -913,6 +962,29 @@ bool print_metrics(const Gpu &g) {
 struct Golden { uint32_t reg, mask, value; };
 void golden_settings(const Gpu &g) {
 #define G(name, mask, value) {REG(GC, name), mask, value}
+#if GFX10_1 // without golden_settings_gc_rlc_spm_10_1_nv14, which is for performance counters
+    const Golden table[] = { // golden_settings_gc_10_1_1
+        G(CB_HW_CONTROL_4, 0xffffffff, 0x003c0014), G(CGTT_GS_NGG_CLK_CTRL, 0xffff8fff, 0xffff8100),
+        G(CGTT_IA_CLK_CTRL, 0xffff0fff, 0xffff0100), G(CGTT_SPI_CLK_CTRL, 0xcd000000, 0x0d000100),
+        G(CGTT_SQ_CLK_CTRL, 0xf8ff0fff, 0x60000100), G(CGTT_SQG_CLK_CTRL, 0x40000ff0, 0x40000100),
+        G(CGTT_VGT_CLK_CTRL, 0xffff8fff, 0xffff8100), G(CGTT_WD_CLK_CTRL, 0xffff8fff, 0xffff8100),
+        G(CH_PIPE_STEER, 0xffffffff, 0xe4e4e4e4), G(CH_VC5_ENABLE, 0x00000002, 0),
+        G(CP_SD_CNTL, 0x800007ff, 0x000005ff), G(DB_DEBUG, 0xffffffff, 0x20000000),
+        G(DB_DEBUG2, 0xffffffff, 0x00000420), G(DB_DEBUG3, 0x00000200, 0x00000200),
+        G(DB_DEBUG4, 0xffffffff, 0x04900000), G(DB_DFSM_TILES_IN_FLIGHT, 0x0000ffff, 0x0000003f),
+        G(DB_LAST_OF_BURST_CONFIG, 0xffffffff, 0x03860204), G(GCR_GENERAL_CNTL, 0x1ff0ffff, 0x00000500),
+        G(GE_PRIV_CONTROL, 0x000007ff, 0x000001fe), G(GL1_PIPE_STEER, 0xffffffff, 0xe4e4e4e4),
+        G(GL2A_ADDR_MATCH_MASK, 0xffffffff, 0xffffffe7), G(GL2C_ADDR_MATCH_MASK, 0xffffffff, 0xffffffe7),
+        G(GL2C_CGTT_SCLK_CTRL, 0xffff0fff, 0x10000100), G(GL2C_CTRL2, 0xffffffff, 0x1402002f),
+        G(GL2C_CTRL3, 0xffffbfff, 0x00000188), G(PA_SC_BINNER_TIMEOUT_COUNTER, 0xffffffff, 0x00000800),
+        G(PA_SC_ENHANCE, 0x3fffffff, 0x08000009), G(PA_SC_ENHANCE_1, 0x00400000, 0x04440000),
+        G(PA_SC_ENHANCE_2, 0x00000800, 0x00000820), G(PA_SC_LINE_STIPPLE_STATE, 0x0000ff0f, 0),
+        G(RMI_SPARE, 0xffffffff, 0xffff3101), G(SPI_CONFIG_CNTL_1, 0x001f0000, 0x00070105),
+        G(SQ_ALU_CLK_CTRL, 0xffffffff, 0xffffffff), G(SQ_ARB_CONFIG, 0x00000133, 0x00000130),
+        G(SQ_LDS_CLK_CTRL, 0xffffffff, 0xffffffff), G(TA_CNTL_AUX, 0xfff7ffff, 0x01030000),
+        G(TCP_CNTL, 0x60000010, 0x479c0010), G(UTCL1_CTRL, 0x00c00000, 0x00c00000),
+    };
+#else
     const Golden table[] = { // golden_settings_gc_10_3_2
         G(CGTT_SPI_CS_CLK_CTRL_NV, 0xff7f0fff, 0x78000100), G(CGTT_SPI_PS_CLK_CTRL, 0xff7f0fff, 0x78000100),
         G(CGTT_SPI_RA0_CLK_CTRL_NV, 0xff7f0fff, 0x30000100), G(CGTT_SPI_RA1_CLK_CTRL_NV, 0xff7f0fff, 0x7e000100),
@@ -937,6 +1009,7 @@ void golden_settings(const Gpu &g) {
         G(VGT_GS_MAX_WAVE_ID, 0x00000fff, 0x000003ff),
         G(LDS_CONFIG, 0x00000020, 0x00000020), // Linux: "fixes a GPU hang on Navy Flounder"
     };
+#endif
 #undef G
     for (const Golden &e : table)
         g.wr(e.reg, e.mask == 0xffffffff ? e.value : (g.rd(e.reg) & ~e.mask) | (e.value & e.mask));
@@ -989,6 +1062,37 @@ void set_constants(const Gpu &g) { // gfx_v10_0_constants_init
     }
 }
 
+#if GFX10_1
+// gfx_v10_0_tcp_harvest: cache and TLB invalidations must not wait for the caches of WGPs that are fused off.
+bool harvest_caches(const Gpu &g) {
+    const uint32_t se = g.gc[0], sa = g.gc[16], wgps = g.gc[1] + g.gc[2];
+    if (!se || se > 4 || !sa || sa > 2 || !wgps || wgps > 6) {
+        printf("The IP discovery table doesn't describe the graphics engine\n");
+        return false;
+    }
+    for (uint32_t s = 0; s < se; ++s)
+        for (uint32_t a = 0; a < sa; ++a) {
+            g.wr(REG(GC, GRBM_GFX_INDEX), 1u << 30 | s << 16 | a << 8); // one array, all of its instances
+            const uint32_t off = ((g.rd(REG(GC, CC_GC_SHADER_ARRAY_CONFIG)) | g.rd(REG(GC, GC_USER_SHADER_ARRAY_CONFIG))) &
+                                  CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS_MASK) >> CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT;
+            uint32_t tlbs = 0, caches = 0; // a WGP has two TCPs, then come the SQCs: two in the TLB's register, one in the other
+            for (uint32_t w = 0; w < wgps; ++w) {
+                if (!(off >> w & 1)) continue;
+                tlbs |= 3u << 2 * w | 3u << 2 * (wgps + w);
+                caches |= 3u << 2 * w | 1u << (2 * wgps + w);
+            }
+            const uint32_t tlbReg = REG(GC, UTCL1_UTCL0_INVREQ_DISABLE), cacheReg = REG(GC, GCRD_SA_TARGETS_DISABLE);
+            g.wr(tlbReg, (g.rd(tlbReg) & ~0u << 4 * wgps) | tlbs);
+            g.wr(cacheReg, (g.rd(cacheReg) & ~0u << 3 * wgps) | caches);
+            printf("Shader engine %u, array %u: WGPs 0x%x of 0x%x\n", s, a, ~off & ((1u << wgps) - 1), (1u << wgps) - 1);
+        }
+    g.wr(REG(GC, GRBM_GFX_INDEX), 0xe0000000);
+    return true;
+}
+#endif
+
+// PA_SC_TILE_STEERING_OVERRIDE is 0 on GFX10.3. Before Navi 14 can draw, it needs
+// gfx_v10_0_init_pa_sc_tile_steering_override's value; compute doesn't use it.
 std::vector<uint32_t> clear_state() { // gfx_v10_0_get_csb_buffer
     std::vector<uint32_t> p{PACKET3(PACKET3_PREAMBLE_CNTL, 0), uint32_t(PACKET3_PREAMBLE_BEGIN_CLEAR_STATE),
                             PACKET3(PACKET3_CONTEXT_CONTROL, 1), 0x80000000, 0x80000000};
@@ -1059,6 +1163,9 @@ bool start_gfx(Gpu &g) {
     g.wr(REG(GC, RLC_CSIB_LENGTH), uint32_t(cs.size()));
     g.wr(REG(GC, RLC_SRM_CNTL),
          g.rd(REG(GC, RLC_SRM_CNTL)) | RLC_SRM_CNTL__AUTO_INCR_ADDR_MASK | RLC_SRM_CNTL__SRM_ENABLE_MASK);
+#if GFX10_1
+    if (!harvest_caches(g)) return false;
+#endif
     g.wr(REG(GC, CP_MEC_CNTL), 0); // the PFP waits at its start until the MECs run
 
     // gfx_v10_0_cp_gfx_resume, ring 0
@@ -1151,7 +1258,8 @@ void print_waves(const Gpu &g) {
         return g.rd(REG(GC, SQ_IND_DATA));
     };
     unsigned found = 0;
-    for (uint32_t se = 0; se < 2; ++se)
+    constexpr uint32_t engines = GFX10_1 ? 1 : 2;
+    for (uint32_t se = 0; se < engines; ++se)
         for (uint32_t sa = 0; sa < 2; ++sa)
             for (uint32_t inst = 0; inst < 24; ++inst) { // WGP << 2 | SIMD
                 g.wr(REG(GC, GRBM_GFX_INDEX), se << 16 | sa << 8 | inst);
@@ -1163,7 +1271,7 @@ void print_waves(const Gpu &g) {
                            wave(w, ixSQ_WAVE_INST_DW0), wave(w, ixSQ_WAVE_TRAPSTS), wave(w, ixSQ_WAVE_IB_STS));
                 }
             }
-    for (uint32_t se = 0; se < 2; ++se) {
+    for (uint32_t se = 0; se < engines; ++se) {
         g.wr(REG(GC, GRBM_GFX_INDEX), 0x60000000 | se << 16);
         printf("  SE%u: GRBM 0x%08x SPI active 0x%08x count %x %x %x %x dispatch 0x%08x pgm 0x%08x%08x\n", se,
                g.rd(REG(GC, GRBM_STATUS_SE0) + se), g.rd(REG(GC, SPI_CSQ_WF_ACTIVE_STATUS)), g.rd(REG(GC, SPI_CSQ_WF_ACTIVE_COUNT_0)),
@@ -1217,6 +1325,7 @@ bool shader_test(Gpu &g, uint64_t at) {
 
 } // namespace
 
+#if !GFX10_1
 uint32_t gfx10_memsize(const Bus &bus) { return bus.rd(bus.cookie, REG(NBIO, RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE)); }
 
 bool gfx10_wait_boot(const Bus &bus) { // amdgpu_discovery_read_binary_from_mem
@@ -1257,7 +1366,7 @@ bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     const uint32_t tcc = g.rd(REG(GC, CGTS_TCC_DISABLE)) | g.rd(REG(GC, CGTS_USER_TCC_DISABLE));
     fprintf(f, "tcc_disabled 0x%x\n", uint32_t((tcc & CGTS_TCC_DISABLE__TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__TCC_DISABLE__SHIFT |
                                           (tcc & CGTS_TCC_DISABLE__HI_TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__HI_TCC_DISABLE__SHIFT << 16));
-    const bool ok = write_card_tail(f, vbios, std::string(fwDir) + "/navy_flounder_");
+    const bool ok = write_card_tail(f, vbios, std::string(fwDir) + "/" + kChip);
     printf("The card's description %s %s\n", ok ? "is in" : "could not be written to", path);
     return ok;
 }
@@ -1360,6 +1469,8 @@ int gfx10_display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbio
     return display_link(bus, fwDir, vbios, on);
 }
 
+#endif // !GFX10_1
+
 int gfx10_status(const Bus &bus) {
     Gpu g(bus);
     if (!open_gpu(g, true)) return 1;
@@ -1385,11 +1496,13 @@ int gfx10_firmware_check(const char *fwDir) {
 }
 
 namespace {
+#if !GFX10_1
 // Clients' memory ends below what the card's firmware keeps at the top: training data, discovery table, its own.
 uint64_t client_end(const Gpu &g, const Gfx10Vbios &vbios) {
     const uint64_t top = std::max<uint64_t>(16 * kMiB, (uint64_t(vbios.reservedKb) << 10) + 2 * kMiB);
     return std::min(g.bus.vramSize, g.memBytes - top) & ~(kMiB - 1);
 }
+#endif
 
 bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power) {
     Firmware fw;
@@ -1399,8 +1512,10 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
         return false;
     }
     if (!open_gpu(g, false)) return false;
-    if (g_ip[GC].major != 10 || g_ip[GC].minor != 3 || g_ip[GC].rev != 2) {
-        printf("GC %u.%u.%u is not Navi 22 (10.3.2)\n", g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev);
+    constexpr uint8_t minor = GFX10_1 ? 1 : 3, rev = GFX10_1 ? 1 : 2;
+    if (g_ip[GC].major != 10 || g_ip[GC].minor != minor || g_ip[GC].rev != rev) {
+        printf("GC %u.%u.%u is not %s (10.%u.%u)\n", g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev,
+               GFX10_1 ? "Navi 14" : "Navi 22", minor, rev);
         return false;
     }
     // Linux resets the card here (nv_need_reset_on_init): a second start on a running PSP is not defined.
@@ -1432,6 +1547,7 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
            shader_test(g, g.memBytes - 64 * kMiB);
 }
 
+#if !GFX10_1
 uint32_t client_submit(void *cookie, uint64_t ib, uint32_t dwords) {
     Gpu &g = *static_cast<Gpu *>(cookie);
     std::vector<uint32_t> p = call(ib, dwords);
@@ -1445,6 +1561,7 @@ bool client_wait(void *cookie, uint32_t fence) {
     if (!ok) print_waves(g), print_state(g);
     return ok;
 }
+#endif
 } // namespace
 
 int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power) {
@@ -1458,6 +1575,7 @@ int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, 
     return ok ? 0 : 1;
 }
 
+#if !GFX10_1
 int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power, Handoff &out) {
     Gpu g(bus);
     if (!start_and_test(g, fwDir, vbios, power)) {
@@ -1548,5 +1666,9 @@ int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios,
     client.gfx10 = true;
     return gfx_client_run_kernel(client, path, check);
 }
+#endif // !GFX10_1
 
+#if GFX10_1
+} // namespace navi14
+#endif
 } // namespace pectin::amdgpu

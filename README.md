@@ -61,6 +61,7 @@ Other cards may work but are not yet verified.
 | RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes |
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
+| Radeon Pro W5500 | Navi 14 | 7341 | In progress: its graphics engine [starts](amdgpu/README.md#navi-14-radeon-pro-w5500), but no Metal or display yet |
 | RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
 
 ## Install
@@ -157,7 +158,7 @@ package/build.sh           # the Pi 5 package on a Mac: everything here and the 
 metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh without Apple's SDK)
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
-ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
+ci/gfx10_sim.sh            # Navi 22 and Navi 14 bring-up against simulated cards
 ci/gfx11_sim.sh            # the same for Navi 32
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
