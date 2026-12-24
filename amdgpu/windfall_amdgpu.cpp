@@ -2939,6 +2939,7 @@ int mirror_navi(const Device &dev, const pectin::amdgpu::Bus &bus, pectin::amdgp
 #endif
 }
 
+int g_naviConnector = -1; // --connector
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
@@ -2947,6 +2948,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
                             dev.revision};
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
+    vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
     if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3)
@@ -3015,6 +3017,7 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
+    vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
     if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3 || crev < 4)
@@ -3092,7 +3095,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--rom" && i + 1 < argc) romPath = argv[++i];
-        else if (a == "--connector" && i + 1 < argc) connectorIndex = atoi(argv[++i]);
+        else if (a == "--connector" && i + 1 < argc) connectorIndex = g_naviConnector = atoi(argv[++i]);
         else if (a == "--crtc" && i + 1 < argc) crtcIndex = atoi(argv[++i]);
         else if (a == "--mode" && i + 1 < argc) modeName = argv[++i];
         else if (a == "--hdmi") hdmi = true;

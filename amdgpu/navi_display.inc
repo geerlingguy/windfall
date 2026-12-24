@@ -75,6 +75,7 @@ std::vector<Port> list_ports(const Gfx10Vbios &vbios) {
 bool find_port(const Gpu &g, const Gfx10Vbios &vbios, Port &out) {
     const std::vector<Port> ports = list_ports(vbios);
     const Port *best = nullptr;
+    if (size_t(vbios.connector) < ports.size()) return out = ports[size_t(vbios.connector)], true; // --connector
     for (const Port &p : ports) {
         if (monitor_there(g, p)) return out = p, true;
         if (!best || (best->displayPort && !p.displayPort)) best = &p;
@@ -292,9 +293,11 @@ bool dmub_command(const Gpu &g, const char *what, uint32_t type, uint32_t sub, c
     return ok;
 }
 
+bool init_display(const Gpu &g, bool never);
 // Loads the firmware through the PSP and starts it (dm_dmub_hw_init, dmub_srv_hw_init).
 bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     if (dmub_runs(g)) return true;
+    const bool cold = !(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) >> 12 & 1); // the firmware itself switches the timer on
     std::vector<uint8_t> file;
     if (!load_file(std::string(fwDir) + (DCN32 ? "/dcn_3_2_0_dmcub.bin" : "/navy_flounder_dmcub.bin"), file)) return false;
     const Bytes b{file};
@@ -372,7 +375,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     g.wr(reset, g.rd(reset) & ~inReset);
     const bool ok = wait_reg(g, REG(DMU, DMCUB_SCRATCH0), 3, 3, 100); // dal_fw, mailbox_rdy
     printf("The display firmware %s (SCRATCH0 0x%08x)\n", ok ? "runs" : "DOES NOT START", g.rd(REG(DMU, DMCUB_SCRATCH0)));
-    return ok;
+    return ok && (!cold || init_display(g, true));
 }
 
 constexpr uint32_t kDmubVbios = 128; // DMUB_CMD__VBIOS; its sub types are dmub_cmd_vbios_type
@@ -591,11 +594,11 @@ bool reset_pipe0(const Gpu &g) {
 
 // What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw, dcn32_init_hw,
 // hubbub3_init_dchub_sys_ctx): the firmware's own first setup, where VRAM is, and the hub's timer.
-bool init_display(const Gpu &g) {
+bool init_display(const Gpu &g, bool never) {
     const uint32_t base = REG(DMU, DCN_VM_FB_LOCATION_BASE), top = REG(DMU, DCN_VM_FB_LOCATION_TOP);
     const uint32_t offset = REG(DMU, DCN_VM_FB_OFFSET), timer = REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL);
     const uint32_t first = uint32_t(g.fbMc >> 24), last = uint32_t((g.fbMc + g.memBytes - 1) >> 24);
-    if (g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
+    if (!never && g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
     printf("The display engine was never set up: VRAM 0x%x to 0x%x + 0x%x, timer 0x%x\n", g.rd(base), g.rd(top),
            g.rd(offset), g.rd(timer));
     // enable_disp_power_gating_v2_1: ATOM_INIT for all, then ATOM_DISABLE for each pipe
@@ -883,7 +886,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
         g.wr(otg, g.rd(otg) & ~1u);
         sleep_us(40000);
     }
-    if (!init_display(g)) return false;
+    if (!init_display(g, false)) return false;
     if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
     const bool fast = !port.dp && m.clock > kUnscrambledMax;
     if (!port.dp && monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
@@ -1091,6 +1094,7 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     std::vector<uint8_t> edid;
     bool listed = false;
     [[maybe_unused]] bool ours = false; // this code set the mode, not UEFI
+    if (DCN32 && !start_dmub(g, fwDir, vbios)) return 1; // before the monitor is read: without UEFI the DDC lines need its setup
     if (follow && !want.width && !own) {
         Port port{};
         if (open_port(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {

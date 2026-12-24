@@ -326,6 +326,7 @@ struct Card {
             if (loaded.empty() || loaded.back() != GFX_FW_TYPE_DMUB) bad("the display controller starts without its firmware", v);
             if (reg[REG(DMU, MMHUBBUB_SOFT_RESET)] & 1u << 8) bad("the display controller's memory is in reset", v);
             reg[REG(DMU, DMCUB_SCRATCH0)] = 3;
+            reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002; // the firmware does that
         }
         if (r == REG(DMU, DMCUB_INBOX1_WPTR) && v) {
             const uint64_t box = uint64_t(reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET_HIGH)]) << 32 | reg[REG(DMU, DMCUB_REGION3_CW4_OFFSET)];
@@ -642,7 +643,8 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
     if (!check_screen(c, bus, dir, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
     c.display.clear();
-    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCN_VM_FB_LOCATION_BASE)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0;
+    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0;
+    c.reg[REG(DMU, DMCUB_SCRATCH0)] = 0; // the firmware isn't loaded either, but ASIC_Init has set FB_LOCATION
     std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
     for (uint32_t i = 0; i < 4; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
     first.insert(first.end(), want.begin(), want.end());
