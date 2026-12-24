@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -62,6 +63,13 @@ OSStatus VTEncoderSessionSetPixelBufferAttributes(void *session, CFDictionaryRef
 }
 
 namespace {
+
+// The tables' pointers start 4 bytes in, so the padding puts them on 8-byte boundaries (the linker insists).
+template <class T> struct alignas(8) Aligned {
+    uint32_t padding;
+    T table;
+};
+static_assert(offsetof(Aligned<CMBaseClass>, table.derivedStorageSize) == 8 && offsetof(Aligned<EncoderClass>, table.startSession) == 8);
 
 using namespace windfall;
 
@@ -257,7 +265,7 @@ private:
     OSStatus profile(CFTypeRef v) {
         if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return kVTPropertyNotSupportedErr;
         const auto name = static_cast<CFStringRef>(v);
-        if (hevc_) return CFEqual(name, kVTProfileLevel_HEVC_Main_AutoLevel) ? noErr : kVTPropertyNotSupportedErr;
+        if (hevc_) return CFEqual(name, kVTProfileLevel_HEVC_Main_AutoLevel) ? OSStatus(noErr) : OSStatus(kVTPropertyNotSupportedErr);
         const auto has = [&](CFStringRef part) { return CFStringFind(name, part, 0).location != kCFNotFound; };
         if (has(CFSTR("Baseline"))) format_.profile = 66;
         else if (has(CFSTR("_Main_"))) format_.profile = 77;
@@ -434,7 +442,7 @@ CFDictionaryRef supported() {
     return all;
 }
 
-const CMBaseClass kBase = {
+const Aligned<CMBaseClass> kBase = {0, {
     1, sizeof(Encoder *), nullptr,
     [](CMBaseObjectRef o) -> OSStatus { return self(o) ? self(o)->stop(), noErr : noErr; },
     [](CMBaseObjectRef o) { delete self(o), self(o) = nullptr; },
@@ -444,8 +452,8 @@ const CMBaseClass kBase = {
         *static_cast<CFTypeRef *>(out) = v;
         return v ? OSStatus(noErr) : OSStatus(kVTPropertyNotSupportedErr);
     },
-    [](CMBaseObjectRef o, CFStringRef key, CFTypeRef v) -> OSStatus { return self(o)->set(key, v); }, nullptr, nullptr};
-const EncoderClass kEncoder = {
+    [](CMBaseObjectRef o, CFStringRef key, CFTypeRef v) -> OSStatus { return self(o)->set(key, v); }, nullptr, nullptr}};
+const Aligned<EncoderClass> kEncoder = {0, {
     1, [](CMBaseObjectRef o, void *session, CMVideoDimensions size) -> OSStatus { return self(o)->start(session, size); },
     [](CMBaseObjectRef o, void *frame, CVImageBufferRef image, CMTime pts, CMTime duration, CFDictionaryRef options,
        VTEncodeInfoFlags *flags) -> OSStatus { return self(o)->encode(frame, image, pts, duration, options, flags); },
@@ -454,8 +462,8 @@ const EncoderClass kEncoder = {
         *out = static_cast<CFDictionaryRef>(CFRetain(supported()));
         return noErr;
     },
-    {}};
-const EncoderVTable kTable = {nullptr, &kBase, &kEncoder};
+    {}}};
+const EncoderVTable kTable = {nullptr, &kBase.table, &kEncoder.table};
 
 OSStatus create(FourCharCode codec, CFAllocatorRef allocator, CMBaseObjectRef *out) {
     const OSStatus status = CMDerivedObjectCreate(allocator, &kTable, VTVideoEncoderGetClassID(), out);
