@@ -27,6 +27,8 @@ pick() {
 
 # Sets each display's mode: the first on CRTC 0, the rest as clones on CRTCs 1, 2, ...
 # (the mirror shows the same picture on every CRTC at CRTC 0's size). Turns off ports unplugged since.
+# $mode: edid, or desktop for the size macOS has picked.
+mode=edid
 modeset_all() {
     crtc=0
     for c in $2; do
@@ -35,8 +37,8 @@ modeset_all() {
     done
     crtc=0
     for c in $1; do
-        echo "$(date '+%H:%M:%S') display on connector $c: CRTC $crtc, its preferred mode"
-        sudo "$name" modeset --fw "$fw" --connector "$c" --crtc "$crtc" --mode edid || return 1
+        echo "$(date '+%H:%M:%S') display on connector $c: CRTC $crtc, $([ $mode = edid ] && echo "its preferred mode" || echo "the size picked in macOS")"
+        sudo "$name" modeset --fw "$fw" --connector "$c" --crtc "$crtc" --mode "$mode" || return 1
         crtc=$((crtc + 1))
     done
 }
@@ -75,6 +77,7 @@ while :; do
     if [ "$cons" != "$moded" ]; then
         modeset_all "$cons" "$moded" || { sleep 5; continue; }
         moded=$cons
+        mode=edid
     fi
     echo "$(date '+%H:%M:%S') mirroring the main display"
     started=$(date +%s)
@@ -101,6 +104,11 @@ while :; do
     status=$?
     echo "$(date '+%H:%M:%S') mirror stopped (status $status)"
     last=""
+    if [ $status = 3 ]; then # macOS picked another size
+        mode=desktop
+        moded=""
+        continue
+    fi
     # A mirror that fails at once usually means gfx-init has not run since boot: wait longer.
     if [ $(( $(date +%s) - started )) -lt 5 ]; then sleep 20; else sleep 3; fi
 done
