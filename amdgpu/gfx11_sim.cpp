@@ -7,15 +7,19 @@
 #include "gfx11.hpp"
 #include "modes.hpp"
 #include "vcn_sim.hpp"
+#include "video_server.hpp"
+#include "../video/client.hpp"
 
 #include <algorithm>
 #include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "asic_reg/dcn/dcn_3_2_0_offset.h"
@@ -862,6 +866,96 @@ bool check_video(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir
     return ok && !c.video.powered;
 }
 
+// `windfall-amdgpu video` with two programs at once, one that goes away in the middle, and a block that hangs.
+bool check_video_server(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir) {
+    using namespace windfall;
+    const auto fail = [](const char *what) { return printf("SIM: video service: %s\n", what), false; };
+    const std::string path = dir + "/video.sock";
+    std::map<uint64_t, uint64_t> taken; // offset, bytes
+    int starts = 0, result = -1;
+    VideoHost host;
+    host.vram = bus.vram, host.idleMs = 700;
+    host.start = [&] { return ++starts, pectin::amdgpu::gfx11_video(bus, dir.c_str()); };
+    host.allocate = [&](uint64_t bytes, uint64_t &offset) {
+        offset = 224u << 20;
+        for (const auto &[at, size] : taken) {
+            if (offset + bytes <= at) break;
+            offset = (at + size + 4095) & ~4095ull;
+        }
+        return offset + bytes <= kBar && taken.emplace(offset, bytes).second;
+    };
+    host.release = [&](uint64_t offset) { if (!taken.erase(offset)) c.bad("VRAM is given back twice", offset); };
+    std::thread server([&] { result = serve_video(host, path.c_str()); });
+    const auto wait = [](const std::function<bool()> &what) {
+        for (int i = 0; i < 300; ++i, usleep(10000))
+            if (what()) return true;
+        return false;
+    };
+    const auto program = [&](uint32_t seed, unsigned frames, bool leaves) {
+        vcn::Format f;
+        f.width = 330, f.height = 242, f.profile = 66;
+        video::Client client(bus.vram, kBar);
+        if (!client.open(f, path.c_str())) return false;
+        std::vector<uint8_t> stream = vcn::headers(f), one, shown, last;
+        std::vector<uint8_t> luma(340 * 242), chroma(336 * 121);
+        for (unsigned n = 0; n < frames; ++n) {
+            for (size_t i = 0; i < luma.size(); ++i) luma[i] = uint8_t(i * seed + n + 1);
+            for (size_t i = 0; i < chroma.size(); ++i) chroma[i] = uint8_t(i * seed / 3 + n + 1);
+            client.put(n % video::kSlots, luma.data(), 340, chroma.data(), 336);
+            bool key = false;
+            if (!client.encode(n % video::kSlots, n == 5, one, key) || key != (n == 0 || n == 5)) return false;
+            if (vcn::nal_units(one.data(), one.size()).size() != 1) return false;
+            stream.insert(stream.end(), one.begin(), one.end());
+            if (key) {
+                last.clear();
+                for (size_t y = 0; y < 242; ++y) last.insert(last.end(), &luma[y * 340], &luma[y * 340] + 330);
+                for (size_t y = 0; y < 121; ++y) last.insert(last.end(), &chroma[y * 336], &chroma[y * 336] + 330);
+            }
+            shown.insert(shown.end(), last.begin(), last.end());
+        }
+        if (leaves) return true;
+        const std::string name = dir + "/service" + std::to_string(seed);
+        for (const auto &[suffix, data] : {std::pair{".h264", &stream}, std::pair{".nv12", &shown}}) {
+            FILE *file = fopen((name + suffix).c_str(), "wb");
+            if (!file) return false;
+            fwrite(data->data(), 1, data->size(), file), fclose(file);
+        }
+        return true;
+    };
+    bool ok[3] = {};
+    const bool up = wait([&] { const int fd = video::connect_to(path.c_str()); return fd >= 0 && !close(fd); });
+    if (up) {
+        std::thread a([&] { ok[0] = program(7, 8, false); }), b([&] { ok[1] = program(11, 8, false); });
+        ok[2] = program(13, 2, true);
+        a.join(), b.join();
+    }
+    const bool off = wait([&] { return !c.video.powered; });
+    vcn::Format bad;
+    bad.width = 100;
+    video::Client refused(bus.vram, kBar);
+    const bool strict = !refused.open(bad, path.c_str());
+    const bool again = program(17, 1, true);
+    kill(getpid(), SIGTERM), server.join();
+    if (!up || !ok[0] || !ok[1] || !ok[2]) return fail("a stream fails");
+    if (!off || !strict || !again || starts != 2 || result || c.video.powered || !taken.empty()) return fail("it does not clean up");
+    server = std::thread([&] { result = serve_video(host, path.c_str()); });
+    vcn::Format f;
+    f.width = 640, f.height = 360, f.hevc = 1;
+    bool key = false;
+    std::vector<uint8_t> one;
+    bool hangs = false;
+    {
+        video::Client client(bus.vram, kBar);
+        hangs = wait([&] { const int fd = video::connect_to(path.c_str()); return fd >= 0 && !close(fd); }) && client.open(f, path.c_str()) &&
+                client.encode(0, false, one, key);
+        c.video.hang = true;
+        hangs = hangs && !client.encode(1, false, one, key);
+    }
+    server.join();
+    c.video.hang = false;
+    return hangs && result == 1 ? true : fail("a hang does not end it");
+}
+
 uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
 void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v); }
 
@@ -940,6 +1034,7 @@ int main(int argc, char **argv) {
         check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
         check("a DisplayPort monitor", check_displayport(card, bus, argv[1], vbios) && !card.problems);
         check("the video encoder", check_video(card, bus, argv[1]) && !card.problems);
+        check("the video service", check_video_server(card, bus, argv[1]) && !card.problems);
     }
     printf("%s\n", failed ? "SIMULATION FAILED" : "all simulated cards behaved as expected");
     return failed ? 1 : 0;

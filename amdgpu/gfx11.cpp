@@ -1281,6 +1281,7 @@ bool gfx11_wait_boot(const Bus &bus) { // amdgpu_discovery_read_binary_from_mem
 }
 
 int gfx11_status(const Bus &bus) {
+    const CardLock lock;
     Gpu g(bus);
     if (!open_gpu(g, true)) return 1;
     // The PSP's OS runs only after a start, which goes on to load the graphics engine.
@@ -1406,6 +1407,7 @@ int gfx11_display_status(const Bus &bus) { return display_status(bus); }
 int gfx11_display_edid(const Bus &bus, const Gfx10Vbios &vbios) { return display_edid(bus, vbios); }
 
 int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
+    const CardLock lock;
     Gpu g(bus);
     uint64_t on = 0;
     if (!open_gpu(g, false)) return 1;

@@ -28,7 +28,9 @@
 #include "modes.hpp"
 #include "gfx8.hpp"
 #include "pm/pectin_pm.h"
+#include "video_server.hpp"
 #include "windfall_abi.h"
+#include "../video/client.hpp"
 
 #include <climits>
 #include <cerrno>
@@ -503,6 +505,76 @@ void hand_off(const pectin::amdgpu::Handoff &h) {
     const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
+}
+
+// The accelerator's VRAM aperture, without root.
+volatile uint8_t *map_accel_vram(io_connect_t conn, uint64_t &bytes) {
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(conn, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
+        die("could not map the VRAM aperture");
+    bytes = size;
+    return reinterpret_cast<volatile uint8_t *>(addr);
+}
+
+// `video`: serves the card's encoder. Its VRAM comes from the kernel's allocator, as an app's does.
+int video_service(const pectin::amdgpu::Bus &bus, const char *fwDir) {
+    g_accel = open_accelerator();
+    VideoHost host;
+    host.vram = bus.vram;
+    host.start = [&] { return pectin::amdgpu::gfx11_video(bus, fwDir); };
+    host.allocate = [&](uint64_t bytes, uint64_t &offset) {
+        const uint64_t in[2] = {bytes, 0};
+        uint32_t n = 1;
+        if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, &offset, &n) != KERN_SUCCESS) return false;
+        if (offset % 4096 == 0 && offset + bytes <= bus.vramSize) return true;
+        IOConnectCallScalarMethod(g_accel, WF_SEL_FREE, &offset, 1, nullptr, nullptr);
+        return false;
+    };
+    host.release = [](uint64_t offset) { IOConnectCallScalarMethod(g_accel, WF_SEL_FREE, &offset, 1, nullptr, nullptr); };
+    printf("Serving the video encoder at %s\n", windfall::video::kSocket);
+    fflush(stdout);
+    return serve_video(host, windfall::video::kSocket);
+}
+
+// `encode`: raw NV12 frames through that service, to FILE.h264 and FILE.hevc.
+int encode_file(const char *path, uint32_t width, uint32_t height, double fps) {
+    using namespace windfall;
+    vcn::Format f;
+    f.width = width, f.height = height, f.fpsNum = uint32_t(fps * 1000 + 0.5), f.fpsDen = 1000, f.keyInterval = uint32_t(fps * 2);
+    f.bitrate = uint32_t(std::min(width * height * fps * 0.1, 100e6)), f.peak = f.bitrate / 2 * 3;
+    if (!vcn::usable(f)) die("the encoder does not take %ux%u at %.2f fps", width, height, fps);
+    uint64_t bytes = 0;
+    volatile uint8_t *vram = map_accel_vram(open_accelerator(), bytes);
+    std::vector<uint8_t> frame(size_t(width) * height * 3 / 2), coded;
+    for (const uint32_t hevc : {0u, 1u}) {
+        f.hevc = hevc;
+        const std::string name = std::string(path) + (hevc ? ".hevc" : ".h264");
+        FILE *in = fopen(path, "rb"), *out = fopen(name.c_str(), "wb");
+        if (!in || !out) die("cannot open %s: %s", in ? name.c_str() : path, strerror(errno));
+        video::Client client(vram, bytes);
+        if (!client.open(f)) die("the video service did not take the stream (is 'windfall-amdgpu video' running?)");
+        const std::vector<uint8_t> head = vcn::headers(f);
+        fwrite(head.data(), 1, head.size(), out);
+        uint32_t frames = 0;
+        uint64_t total = head.size();
+        double put = 0, work = 0;
+        const auto now = [] { return double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; };
+        for (; fread(frame.data(), 1, frame.size(), in) == frame.size(); ++frames) {
+            const double t0 = now();
+            client.put(0, frame.data(), width, frame.data() + size_t(width) * height, width);
+            const double t1 = now();
+            bool key = false;
+            if (!client.encode(0, false, coded, key)) die("frame %u failed (see /var/log/windfall.log)", frames);
+            put += t1 - t0, work += now() - t1, total += coded.size();
+            fwrite(coded.data(), 1, coded.size(), out);
+        }
+        fclose(in), fclose(out);
+        if (!frames) die("%s holds no frame of %ux%u", path, width, height);
+        printf("%s: %u frames, %llu KiB; per frame %.2f ms to the card, %.2f ms to encode and fetch\n", name.c_str(), frames,
+               static_cast<unsigned long long>(total >> 10), put / frames, work / frames);
+    }
+    return 0;
 }
 
 // No root needed: maps the VRAM aperture through the accelerator and runs a
@@ -1788,6 +1860,8 @@ uint32_t kernel_caps() { return 0; }
 void offer_monitor(const wf_display &) {}
 bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
+int video_service(const pectin::amdgpu::Bus &, const char *) { die("needs macOS"); }
+int encode_file(const char *, uint32_t, uint32_t, double) { die("needs macOS"); }
 #endif
 
 void load_rom(Device &dev, const char *path) {
@@ -2772,6 +2846,8 @@ void usage() {
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       windfall-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
             "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
+            "       sudo windfall-amdgpu [--fw DIR] video   (Navi 32: share the video encoder; launchd runs it)\n"
+            "       windfall-amdgpu encode FILE.nv12 --size WxH [--fps N]   (no sudo; raw frames to FILE.nv12.h264 and .hevc)\n"
             "       windfall-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo windfall-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo windfall-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
@@ -3043,6 +3119,7 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx11_status(bus);
     if (cmd == "gfx-test") return pectin::amdgpu::gfx11_ring_test(bus, fwDir, vbios, power);
+    if (cmd == "video") return video_service(bus, fwDir);
     if (cmd == "clocks") return pectin::amdgpu::gfx11_clocks(bus, sclkMHz, mclkMHz, profile);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx11_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
@@ -3184,16 +3261,19 @@ int main(int argc, char **argv) {
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
         cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready" &&
         cmd != "display-status" && cmd != "display-edid" && cmd != "display-watch" && cmd != "display-link-on" && cmd != "display-link-off" &&
-        cmd != "power")
+        cmd != "power" && cmd != "video" && cmd != "encode")
         usage();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
-    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
+    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode") != (video.path != nullptr)) usage();
     if (cmd == "fw-check")
         return chip && !strcmp(chip, "navi48")   ? pectin::amdgpu::gfx12_firmware_check(fwDir)
                : chip && !strcmp(chip, "navi32") ? pectin::amdgpu::gfx11_firmware_check(fwDir)
                                                  : pectin::amdgpu::gfx10_firmware_check(fwDir);
     if (cmd == "client-run") return client_run_kernel(video.path, check);
+    if (cmd == "encode") return encode_file(video.path, video.w, video.h, video.fps);
+    if (cmd == "video")
+        while (!gpu_running()) sleep(2); // launchd starts both at once
 
     Device dev;
     if (romPath) {
@@ -3206,6 +3286,7 @@ int main(int argc, char **argv) {
     const bool navi32 = pectin::amdgpu::is_navi32(dev.deviceId);
     const bool navi48 = pectin::amdgpu::is_navi48(dev.deviceId);
     dev.soc15 = navi22 || navi32 || navi48;
+    if (cmd == "video" && !navi32) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that
     if (cmd == "regs") {
         // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
         // shader engine for per-SE registers, then goes back to broadcast.

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 namespace windfall::vcn {
@@ -16,6 +17,7 @@ struct Format {
     uint32_t hevc = 0;
     uint32_t width = 0, height = 0;
     uint32_t fpsNum = 30, fpsDen = 1;
+    uint32_t timing = 1;  // the headers say the frame rate; 0: it is a guess, and they allow for 60
     uint32_t bitrate = 0; // bits per second; 0: constant quality by qp
     uint32_t peak = 0;    // above bitrate: variable up to this; else constant
     uint32_t vbvBits = 0; // 0: one second's worth
@@ -34,7 +36,7 @@ constexpr bool usable(const Format &f) {
     return f.width >= 128 && f.height >= 128 && f.width <= most && f.height <= (f.hevc ? 4352 : 4096) && !(f.width % 2) &&
            !(f.height % 2) && f.fpsNum && f.fpsDen && f.fpsNum <= 1u << 30 && f.fpsNum / f.fpsDen <= 1000 && f.fpsDen / f.fpsNum < 8 &&
            f.bitrate <= 400000000 && f.peak <= 400000000 && f.qp <= 51 && f.preset <= 3 && f.hevc <= 1 &&
-           f.fullRange <= 1 && (f.primaries | f.transfer | f.matrix) <= 255 &&
+           f.fullRange <= 1 && f.timing <= 1 && (f.primaries | f.transfer | f.matrix) <= 255 &&
            (f.hevc || f.profile == 66 || f.profile == 77 || f.profile == 100);
 }
 
@@ -95,8 +97,14 @@ inline void put_nal(std::vector<uint8_t> &out, const Bits &b, unsigned header) {
     }
 }
 
+// The frame rate a level has to allow.
+inline Format at_most(Format f) {
+    if (!f.timing && f.fpsNum / f.fpsDen < 60) f.fpsNum = 60, f.fpsDen = 1;
+    return f;
+}
 // The smallest level that allows the picture size, the rate of blocks and the bit rate (H.264 table A-1, H.265 A.8, A.9).
-inline uint32_t h264_level(const Format &f) {
+inline uint32_t h264_level(const Format &given) {
+    const Format f = at_most(given);
     struct Level { uint32_t idc, blocksPerSecond, blocks, kbits; };
     constexpr Level levels[] = {{30, 40500, 1620, 10000}, {31, 108000, 3600, 14000}, {32, 216000, 5120, 20000},
                                 {40, 245760, 8192, 20000}, {41, 245760, 8192, 50000}, {42, 522240, 8704, 50000},
@@ -111,7 +119,8 @@ inline uint32_t h264_level(const Format &f) {
             return l.idc;
     return 62;
 }
-inline uint32_t hevc_level(const Format &f) {
+inline uint32_t hevc_level(const Format &given) {
+    const Format f = at_most(given);
     struct Level { uint32_t idc, samples; uint64_t samplesPerSecond; uint32_t kbits; };
     constexpr Level levels[] = {{90, 552960, 16588800, 6000}, {93, 983040, 33177600, 10000}, {120, 2228224, 66846720, 12000},
                                 {123, 2228224, 133693440, 20000}, {150, 8912896, 267386880, 25000}, {153, 8912896, 534773760, 40000},
@@ -157,7 +166,8 @@ inline std::vector<uint8_t> headers(const Format &f) {
         s.u(cropX || cropY, 1);
         if (cropX || cropY) s.ue(0), s.ue(cropX), s.ue(0), s.ue(cropY);
         s.u(1, 1), put_vui_start(s, f);
-        s.u(1, 1), s.u(f.fpsDen, 32), s.u(f.fpsNum * 2, 32), s.u(0, 1); // two ticks per frame
+        s.u(f.timing, 1);
+        if (f.timing) s.u(f.fpsDen, 32), s.u(f.fpsNum * 2, 32), s.u(0, 1); // two ticks per frame
         s.u(0, 1), s.u(0, 1), s.u(0, 1);                                // no HRD, no pic_struct
         s.u(1, 1), s.u(1, 1), s.ue(0), s.ue(0), s.ue(16), s.ue(16), s.ue(0), s.ue(1); // nothing is reordered
         s.trailing(), put_nal(out, s, 1);
@@ -193,7 +203,8 @@ inline std::vector<uint8_t> headers(const Format &f) {
     s.u(0, 1), s.u(0, 1), s.u(0, 1);                      // no long-term pictures, temporal vectors or strong smoothing
     s.u(1, 1), put_vui_start(s, f);
     s.u(0, 3), s.u(0, 1);                                         // neutral chroma, fields, frame_field_info; window
-    s.u(1, 1), s.u(f.fpsDen, 32), s.u(f.fpsNum, 32), s.u(0, 2);   // timing, without HRD
+    s.u(f.timing, 1);
+    if (f.timing) s.u(f.fpsDen, 32), s.u(f.fpsNum, 32), s.u(0, 2); // without HRD
     s.u(0, 1), s.u(0, 1);                                         // no restrictions, no extension
     s.trailing(), put_nal(out, s, 2);
     Bits p;
@@ -388,5 +399,20 @@ private:
 
 // The bytes of a frame from what the encoder writes into the feedback buffer; 0: it failed.
 template <class Read> uint32_t coded_bytes(const Read &dword) { return dword(1) ? dword(6) - dword(8) : 0; }
+
+// Where the NAL units of a stream with start codes are: offset and size of each, without its start code.
+inline std::vector<std::pair<size_t, size_t>> nal_units(const uint8_t *p, size_t bytes) {
+    std::vector<std::pair<size_t, size_t>> out;
+    size_t at = 0;
+    bool in = false;
+    const auto end = [&](size_t to) {
+        while (to > at && !p[to - 1]) --to; // a longer start code, or padding
+        if (in && to > at) out.push_back({at, to - at});
+    };
+    for (size_t i = 0; i + 3 <= bytes; ++i)
+        if (!p[i] && !p[i + 1] && p[i + 2] == 1) end(i), in = true, at = i + 3, i += 2;
+    end(bytes);
+    return out;
+}
 
 } // namespace windfall::vcn

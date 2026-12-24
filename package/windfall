@@ -7,6 +7,7 @@
 #   sudo windfall mirror on | off                 show the desktop on the card's own HDMI port too
 #   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop, with a recording of the card
 #   sudo windfall desktop on | off                on: with the last recording, or on a Navi card, which needs none
+#   windfall video COMMAND...                     run a program, such as ffmpeg, with the card's video encoder
 #   sudo windfall uninstall
 #
 # Each takes effect at the next restart, except mirror. A new Pectin or Malum kernel comes without Windfall: run
@@ -19,11 +20,13 @@ DAEMONS=$DEST/Library/LaunchDaemons
 SUDOERS=$DEST/etc/sudoers.d/windfall
 COMMAND=$DEST/usr/local/bin/windfall
 LABEL=org.windfall.card
+VIDEO=org.windfall.video
 LOG=/var/log/windfall.log
 FLAG=$BUNDLES/windfall-desktop.on
 FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amdgpu
 FILES=(windfall windfall-image windfall-kernel.so windfall-desktop windfall-amdgpu polaris-metal-test desk-agent.sh
-    desk-auto.sh firmware.sha256 VERSION PectinPolaris.bundle AddonDesktop.bundle)
+    desk-auto.sh firmware.sha256 VERSION PectinPolaris.bundle AddonDesktop.bundle
+    WindfallVideo.dylib)
 OPTIONAL=(malum_gpud)
 self=${BASH_SOURCE[0]}
 [ ! -L "$self" ] || self=$(readlink "$self")
@@ -123,6 +126,22 @@ fetch_firmware() { # DIR: AMD's, from linux-firmware; only what is missing
     done <"$HERE/firmware.sha256"
 }
 
+launchd_job() { # LABEL ARGUMENTS [MORE KEYS]: runs from the next start on
+    cat >"$DAEMONS/$1.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$1</string>
+<key>ProgramArguments</key><array>$2</array>
+<key>RunAtLoad</key><true/>
+${3:-}
+<key>StandardOutPath</key><string>$LOG</string><key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+EOF
+    chown root:wheel "$DAEMONS/$1.plist"
+    chmod 644 "$DAEMONS/$1.plist"
+}
+
 install_all() {
     local f args=''
     if [ "${1:-}" = --gfx-init ]; then args=${2?--gfx-init needs its arguments in one string}; shift 2; fi
@@ -145,18 +164,10 @@ install_all() {
     fi
     ln -sf windfall-amdgpu "$ROOT/pectin-amdgpu" # its name until 2026-12: an installed mirror still calls it
     [ -z "$args" ] || printf '%s\n' "$args" >"$ROOT/gfx-init.args"
-    cat >"$DAEMONS/$LABEL.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>$LABEL</string>
-<key>ProgramArguments</key><array><string>/usr/local/windfall/windfall</string><string>start</string></array>
-<key>RunAtLoad</key><true/>
-<key>StandardOutPath</key><string>$LOG</string><key>StandardErrorPath</key><string>$LOG</string>
-</dict></plist>
-EOF
-    chown root:wheel "$DAEMONS/$LABEL.plist"
-    chmod 644 "$DAEMONS/$LABEL.plist"
+    launchd_job "$LABEL" "<string>/usr/local/windfall/windfall</string><string>start</string>"
+    launchd_job "$VIDEO" "<string>/usr/local/windfall/windfall-amdgpu</string><string>--fw</string>
+<string>/usr/local/windfall/polaris-fw</string><string>video</string>" \
+        "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
     ln -sf /usr/local/windfall/windfall "$COMMAND"
     for f in PectinPolaris AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
     switch_kernel
@@ -178,7 +189,7 @@ uninstall_all() {
     [ ! -f "$SUDOERS" ] || mirror off
     # What runs now keeps its open files until the restart; stopping it here would freeze a desktop the card draws.
     rm -f "${FLAG:?}" "${COMMAND:?}"
-    rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist"
+    rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist" "${DAEMONS:?}/${VIDEO:?}.plist"
     rm -rf "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${ROOT:?}"
     echo "Removed. Restart to finish."
 }
@@ -241,6 +252,12 @@ desktop() {
     "$ROOT/windfall-desktop" on
 }
 
+video() { # COMMAND...: VideoToolbox finds the card's encoder in that program
+    [ $# -gt 0 ] || die "video COMMAND..., for example: windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox out.mp4"
+    [ -f "$ROOT/WindfallVideo.dylib" ] || die "install Windfall first"
+    DYLD_INSERT_LIBRARIES=$ROOT/WindfallVideo.dylib exec "$@"
+}
+
 status() {
     local rc=0
     if [ -x "$ROOT/windfall-amdgpu" ]; then
@@ -260,8 +277,9 @@ case ${1:-} in
 install) need_root; shift; install_all "$@" ;;
 uninstall) need_root; uninstall_all ;;
 status) status ;;
+video) shift; video "$@" ;;
 start) need_root; start_card ;;
 mirror) need_root; mirror "${2:-}" ;;
 desktop) need_root; [ $# -ge 2 ] || die "desktop on | CARD.REC [PIPELINES] | off"; desktop "$2" "${3:-}" ;;
-*) sed -n '3,13s/^# \{0,1\}//p' "$self"; exit 2 ;;
+*) sed -n '3,14s/^# \{0,1\}//p' "$self"; exit 2 ;;
 esac

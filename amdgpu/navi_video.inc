@@ -29,6 +29,7 @@ struct Vcn4 final : VideoBlock {
     void queue_mode(uint32_t mode) const { g.vw(mem + kQueue, 1 | mode << 8), g.flush(); }
 
     bool start(const char *fwDir) {
+        const CardLock lock;
         if (!open_gpu(g, false)) return false;
         const IpInfo &ip = g_ip[VCN];
         if (!ip.found || ip.major != 4 || ip.minor || ip.rev) return printf("No video encoder this code knows\n"), false;
@@ -163,6 +164,7 @@ struct Vcn4 final : VideoBlock {
 
     void stop() { // vcn_v4_0_stop
         if (!powered) return;
+        const CardLock lock;
         powered = false;
         const uint32_t lmi = REG(VCN, UVD_LMI_STATUS);
         const uint32_t clean = UVD_LMI_STATUS__VCPU_LMI_WRITE_CLEAN_MASK | UVD_LMI_STATUS__READ_CLEAN_MASK |

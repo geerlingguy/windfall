@@ -38,7 +38,7 @@ esac
 linux="${WINDFALL_LINUX_PM:-$root/build/linux-pm-v6.18}"
 "$here/pm/fetch.sh" "$linux"
 amd="$linux/drivers/gpu/drm/amd"
-for src in "$here/windfall_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
+for src in "$here/windfall_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp" "$here/video_server.cpp"; do
     $cxx -std=c++20 $flags -c "$src" -o "$obj/$(basename "$src" .cpp).o"
 done
 for src in gfx10 gfx11 gfx12; do
