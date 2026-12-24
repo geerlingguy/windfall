@@ -43,7 +43,7 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB.
 
 ### DisplayPort
 
-The PRO W7700 (on the Altra) and the RX 6700 XT (on the Pi) drive a real monitor at 3840x2160 and 60 Hz. Active adapters have run only against a simulated monitor (`ci/gfx10_sim.sh`, `ci/gfx11_sim.sh`). On Polaris the code has not run at all.
+The PRO W7700 (on the Altra) and the RX 6700 XT (on the Pi) drive a real monitor at 3840x2160 and 60 Hz, and the PRO W7700 on the Pi one at 2560x1440. Active adapters have run only against a simulated monitor (`ci/gfx10_sim.sh`, `ci/gfx11_sim.sh`). On Polaris the code has not run at all.
 
 - `modeset` reads what the monitor can do and its EDID over the AUX channel, then trains the slowest link that carries the mode, on all lanes. If that fails it tries faster and narrower ones ([dp_link.hpp](dp_link.hpp)).
 - A passive DisplayPort to HDMI adapter gets HDMI, up to 165 MHz unless it says more. An active one is a DisplayPort monitor to the card, and limits the modes to what it carries.
@@ -141,7 +141,10 @@ What the first card showed:
 - The graphics engine gets its power only when the SMU's features are on, so there is no start without power management.
 - The graphics clock stops at idle only after both copy engines have been started. Until then the card draws 100 to 150 W.
 - The graphics ring needs a queue descriptor in memory (`CP_GFX_MQD_BASE_ADDR`), even an empty one.
-- A bus reset doesn't stop the security processor. `gfx-reset` does (a mode 1 reset through the SMU); scan the PCI bus again afterwards.
+- A bus reset doesn't stop the security processor. `gfx-reset` does (a mode 1 reset through the SMU); scan the PCI bus again afterwards. A restart of the Pi 5 stops it too.
+- The VBIOS names no default engine clock. `ASIC_Init` takes 0 for it.
+- Without UEFI (the Pi 5) the display engine needs its one-time setup, or I2C transfers to the monitor never end. The display firmware starts the global timer itself, so look at that before loading it.
+- HDMI takes the clock channel's pattern from the block of the link in use (`DIG_CLOCK_PATTERN`), but the display firmware sets only the front end's. With the default there is no picture.
 
 `--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
 
