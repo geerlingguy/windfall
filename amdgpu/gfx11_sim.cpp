@@ -271,6 +271,7 @@ struct Card {
         e[127] = uint8_t(-sum);
         return e;
     }
+    bool i2cStuck = false; // until a SOFT_RESET
     void i2c_transfer(uint32_t control) {
         const uint32_t first = reg[REG(DMU, DC_I2C_TRANSACTION0)], second = reg[REG(DMU, DC_I2C_TRANSACTION1)];
         if ((control >> 8 & 7) != 3 || !(reg[REG(DMU, DC_I2C_DDC4_SETUP)] >> 6 & 1)) bad("I2C on a line without a monitor", control);
@@ -312,7 +313,11 @@ struct Card {
             if (v & 1) return;
             i2c.resize(300), i2c[i2cAt++] = uint8_t(v >> 8);
         }
-        if (r == REG(DMU, DC_I2C_CONTROL) && v & 1) i2c_transfer(v);
+        if (r == REG(DMU, DC_I2C_CONTROL)) {
+            if (v & 2) i2cStuck = false;
+            if (v & 1 && i2cStuck) reg[REG(DMU, DC_I2C_SW_STATUS)] = 1;
+            else if (v & 1) i2c_transfer(v);
+        }
         if (r == REG(DMU, DOMAIN0_PG_CONFIG)) {
             if (!(reg[REG(DMU, DC_IP_REQUEST_CNTL)] & 1)) bad("a pipe's power switched without asking", v);
             reg[REG(DMU, DOMAIN0_PG_STATUS)] = v >> 8 & 1 ? 2u << 30 : 0;
@@ -637,9 +642,19 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
              {REG(DMU, HUBPREQ0_DCN_SURF0_TTU_CNTL0), 0x8005631}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 0x77f},
              {REG(DMU, DSCL0_RECOUT_SIZE), 0x4380780}, {REG(DMU, DENTIST_DISPCLK_CNTL), 0x58180058},
              {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030100}, {REG(DMU, DIG0_HDMI_CONTROL), 0x19},
-             {REG(DMU, DIG0_DIG_FIFO_CTRL0), 0x1d}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0},
+             {REG(DMU, DIG0_DIG_CLOCK_PATTERN), 0x1f}, {REG(DMU, DIG0_DIG_FIFO_CTRL0), 0x1d}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0},
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
+    // The same adapter on the second link, in front of an I2C block that hangs once
+    std::vector<uint8_t> second(vbios.connectors, vbios.connectors + 58);
+    pectin::amdgpu::Gfx10Vbios moved = vbios;
+    second[29] = 0x22, moved.connectors = second.data();
+    c.reg[REG(DMU, DIG1_DIG_CLOCK_PATTERN)] = 0x63, c.i2cStuck = true;
+    if (pectin::amdgpu::gfx11_display_edid(bus, moved) ||
+        pectin::amdgpu::gfx11_modeset(bus, dir, moved, {1920, 1080, 60}) ||
+        !is({{REG(DMU, DIG1_DIG_BE_CNTL), 0x30030100}, {REG(DMU, DIG1_DIG_CLOCK_PATTERN), 0x1f}, {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030000}}) ||
+        pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}))
+        return printf("SIM: HDMI on the second link is wrong\n"), false;
     if (!check_screen(c, bus, dir, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
     c.display.clear();

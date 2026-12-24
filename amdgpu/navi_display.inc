@@ -172,13 +172,15 @@ windfall::DpChannel aux_channel(const Gpu &g, const Port &port) {
 
 // Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
 // the display engine's I2C block, in the order Linux uses it on this card.
-bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want) {
+bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want,
+                  bool again = true) {
     const uint32_t arb = REG(DMU, DC_I2C_ARBITRATION), control = REG(DMU, DC_I2C_CONTROL), data = REG(DMU, DC_I2C_DATA);
     const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), select = port.ddc << 8, two = want ? 1u << 20 : 0;
     if (DCN32 || port.displayPort) pads_to_i2c(g, port);
     else g.wr(mask, g.rd(mask) | 0x1010);                // CLK_PD_EN, DATA_PD_EN: the pins belong to the I2C block
     g.wr(arb, (g.rd(arb) & ~(1u << 21)) | 1u << 20);     // SW_USE_I2C_REG_REQ
     if (!wait_reg(g, arb, 3u << 2, 1u << 2, 100)) return printf("The I2C block is busy (0x%x)\n", g.rd(arb)), false;
+    g.wr(control, select);                               // ends a SOFT_RESET
     g.wr(DDC(DC_I2C_DDC1_SPEED, DC_I2C_DDC2_SPEED), 500u << 16 | 2u << 8 | 2); // 100 kHz
     g.wr(control, select | 1u << 3);                     // SW_STATUS_RESET
     g.wr(DDC(DC_I2C_DDC1_SETUP, DC_I2C_DDC2_SETUP), 3u << 24 | 1u << 6); // TIME_LIMIT, ENABLE
@@ -194,13 +196,14 @@ bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t 
     const uint32_t status = REG(DMU, DC_I2C_SW_STATUS);
     const bool done = wait_for([&] { return (g.rd(status) & 3) != 1 && g.rd(status) & 0x1f4; }, 200);
     const uint32_t s = g.rd(status);
-    const bool ok = done && s & 4 && !(s & 0x1f0);
+    const bool ok = done && s & 4 && !(s & 0x1f0), stuck = (s & 3) == 1; // by a cable pulled during a transfer, say
     if (ok && want) {
         g.wr(data, 1u << 31 | (count + 2) << 16 | 1); // read from behind the bytes written
         for (unsigned i = 0; i < want; ++i) in[i] = uint8_t(g.rd(data) >> 8);
     }
-    g.wr(control, select | two | 1u << 3);
+    g.wr(control, select | two | 1u << 3 | uint32_t(stuck) << 1); // SW_STATUS_RESET, SOFT_RESET
     g.wr(arb, (g.rd(arb) & ~(1u << 20)) | 1u << 21); // SW_DONE_USING_I2C_REG
+    if (stuck && again) return ddc_transfer(g, port, device, bytes, count, in, want, false);
     if (!ok) printf("No answer from I2C device 0x%x: status 0x%x\n", device, s);
     return ok;
 }
@@ -695,6 +698,9 @@ void connect_link(const Gpu &g, const Port &port) {
     const uint32_t front = REG(DMU, DIG0_DIG_FE_CNTL);
     g.wr(front, (g.rd(front) & ~7u) | 0x100); // DIG_SOURCE_SELECT; bit 8 as amdgpu leaves it
     g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 3u << 16 | 1u << 8);
+    // The clock channel's bits come from the link's own block, and the firmware only sets the first front end's. The default
+    // of 0x63 gives no picture (enc32_stream_encoder_hdmi_set_stream_attribute)
+    g.wr(DCN_REG(DIG, DIG_CLOCK_PATTERN, port.phy), 0x1f);
     g.wr(REG(DMU, DIG0_HDMI_DB_CONTROL), 1u << 12); // HDMI_DB_DISABLE
     restart_fifo(g);
 }
