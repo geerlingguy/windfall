@@ -3,6 +3,8 @@
  * Between an app's Metal device (MalumAppMetal.m) and its renderer process (rwa/malum_appd.c).
  * All memory is global IOSurfaces, the one kind of shared memory that app sandboxes allow. The app creates a control
  * surface and posts MA_HELLO; the daemon finds the surface by its size and magic and starts a renderer for it.
+ * WebKit's GPU process (Safari) may read notifications but not post them. So an app also rings the daemon's door, a
+ * surface whose ID is the state of MA_DOOR, and the daemon posts MA_HELLO itself.
  * One request at a time: the app fills `data`, raises `req` and waits until `rep` has the same value.
  */
 #ifndef MALUM_APP_PROTO_H
@@ -12,6 +14,8 @@
 
 #define MA_HELLO "org.malum.gpu.hello"
 #define MA_READY "org.malum.gpu.ready" /* its state is 1 while the daemon runs */
+#define MA_DOOR "org.malum.gpu.door"
+#define MA_DOOR_ROWS 3u /* never MA_CTL_ROWS */
 #define MA_MAGIC 0x4d475041u
 #define MA_VERSION 1u
 #define MA_ROW 65536u      /* bytes per row of every surface we create */
@@ -31,6 +35,11 @@ struct ma_ctl {
     uint32_t out_len;  /* bytes of reply in data */
     uint32_t server;   /* the renderer's process ID */
     char err[1000];
+};
+
+struct ma_door {
+    uint32_t magic, surface; /* the last caller's control surface */
+    uint32_t rings;          /* counts up, waited on */
 };
 
 /* every command starts on 8 bytes with this; len covers the whole command */

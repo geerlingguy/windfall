@@ -25,6 +25,7 @@ extern id dispatch_queue_create(const char *label, id attr);
 extern void dispatch_async(id queue, void (^block)(void));
 extern id dispatch_data_create(const void *p, size_t n, id queue, id destructor);
 extern void *IOSurfaceCreate(id properties);
+extern void *IOSurfaceLookup(uint32_t id);
 extern uint32_t IOSurfaceGetPixelFormat(void *surface);
 
 @interface NSObject (MalumAppHints)
@@ -140,6 +141,16 @@ static int app_daemon_runs(void) {
     uint64_t v = 0;
     return !notify_register_check(MA_READY, &token) && !notify_get_state(token, &v) && v == 1;
 }
+/* the daemon's door (malum_app_proto.h), or NULL from a daemon that has none */
+static struct ma_door *app_door(void) {
+    int token;
+    uint64_t id = 0;
+    if (notify_register_check(MA_DOOR, &token) || notify_get_state(token, &id) || !id) return NULL;
+    void *s = IOSurfaceLookup((uint32_t)id); /* kept: an app connects once */
+    if (!s || IOSurfaceGetHeight(s) != MA_DOOR_ROWS || IOSurfaceGetBytesPerRow(s) != MA_ROW) return NULL;
+    struct ma_door *d = IOSurfaceGetBaseAddress(s);
+    return d && d->magic == MA_MAGIC ? d : NULL;
+}
 static int app_connect(void) {
     if (gApp.state) return gApp.state;
     gApp.state = -1;
@@ -151,10 +162,16 @@ static int app_connect(void) {
     c->pid = (uint32_t)getpid();
     __atomic_store_n(&c->magic, MA_MAGIC, __ATOMIC_RELEASE);
     if (notify_register_check(MA_HELLO, &token)) return app_log("app: no notifications"), -1;
+    struct ma_door *door = app_door();
     for (int i = 0; i < 40 && c->claimed != 2; i++) {
         if (i % 4 == 0 && !c->claimed) {
             notify_set_state(token, sid);
             notify_post(MA_HELLO);
+            if (door) {
+                __atomic_store_n(&door->surface, sid, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&door->rings, 1, __ATOMIC_RELEASE);
+                os_sync_wake_by_address_all(&door->rings, 4, 1);
+            }
         }
         uint32_t seen = c->claimed;
         if (seen != 2) os_sync_wait_on_address_with_timeout(&c->claimed, seen, 4, 1, 32, 250000000);

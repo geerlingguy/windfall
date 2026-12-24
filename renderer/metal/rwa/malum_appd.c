@@ -37,6 +37,14 @@ extern int IOSurfaceLock(void *s, uint32_t options, uint32_t *seed);
 extern void *IOSurfaceGetBaseAddress(void *s);
 extern size_t IOSurfaceGetAllocSize(void *s), IOSurfaceGetHeight(void *s), IOSurfaceGetBytesPerRow(void *s);
 extern void CFRelease(const void *o);
+extern void *IOSurfaceCreate(const void *properties);
+extern uint32_t IOSurfaceGetID(void *s);
+extern const void *const kCFBooleanTrue;
+extern const char kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks; /* structs, only pointed to */
+extern void *CFDictionaryCreateMutable(const void *allocator, long capacity, const void *keys, const void *values);
+extern void CFDictionarySetValue(void *d, const void *key, const void *value);
+extern const void *CFStringCreateWithCString(const void *allocator, const char *s, uint32_t encoding);
+extern const void *CFNumberCreate(const void *allocator, long type, const void *value);
 extern int os_sync_wait_on_address_with_timeout(void *addr, uint64_t value, size_t size, uint32_t flags, uint32_t clock,
                                                 uint64_t timeout_ns);
 extern int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
@@ -1199,6 +1207,43 @@ static int serve(char **argv, uint32_t id, const char *record) {
 }
 
 #ifdef __APPLE__
+/* the door (malum_app_proto.h), kept for as long as the daemon runs */
+static struct ma_door *open_door(uint32_t *id) {
+    static const char *const key[] = {"IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerElement", "IOSurfaceBytesPerRow",
+                                      "IOSurfaceIsGlobal"};
+    const int32_t val[] = {MA_ROW / 4, MA_DOOR_ROWS, 4, MA_ROW};
+    void *d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!d) return NULL;
+    for (int i = 0; i < 5; i++) {
+        const void *k = CFStringCreateWithCString(NULL, key[i], 0x08000100 /* UTF-8 */);
+        const void *v = i < 4 ? CFNumberCreate(NULL, 3 /* SInt32 */, &val[i]) : kCFBooleanTrue;
+        CFDictionarySetValue(d, k, v);
+        CFRelease(k);
+        if (i < 4) CFRelease(v);
+    }
+    void *s = IOSurfaceCreate(d);
+    CFRelease(d);
+    if (!s || IOSurfaceGetBytesPerRow(s) != MA_ROW) return NULL;
+    struct ma_door *door = IOSurfaceGetBaseAddress(s);
+    if (!door) return NULL;
+    __atomic_store_n(&door->magic, MA_MAGIC, __ATOMIC_RELEASE);
+    *id = IOSurfaceGetID(s);
+    return door;
+}
+static void *answer_door(void *arg) {
+    struct ma_door *door = arg;
+    int hello;
+    if (notify_register_check(MA_HELLO, &hello)) return NULL;
+    for (uint32_t seen = 0, now;;) {
+        if ((now = __atomic_load_n(&door->rings, __ATOMIC_ACQUIRE)) == seen) {
+            wait_word(&door->rings, seen);
+            continue;
+        }
+        seen = now;
+        notify_set_state(hello, __atomic_load_n(&door->surface, __ATOMIC_RELAXED));
+        notify_post(MA_HELLO);
+    }
+}
 static int listen_for_apps(const char *self) {
     int fd, token, ready;
     signal(SIGCHLD, SIG_IGN);
@@ -1206,6 +1251,13 @@ static int listen_for_apps(const char *self) {
         printf("notify registration failed\n");
         return 1;
     }
+    uint32_t id;
+    int bell;
+    pthread_t thread;
+    struct ma_door *door = open_door(&id);
+    if (door && !notify_register_check(MA_DOOR, &bell) && !pthread_create(&thread, NULL, answer_door, door))
+        notify_set_state(bell, id);
+    else printf("no door: Safari's pages get no renderer\n");
     notify_set_state(ready, 1);
     notify_post(MA_READY);
     printf("waiting for apps\n");

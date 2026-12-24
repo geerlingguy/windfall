@@ -5,5 +5,5 @@ targets: [ arm64-macos ]
 install-name: "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _CFRelease ]
+    symbols: [ _CFRelease, _CFDictionaryCreateMutable, _CFDictionarySetValue, _CFNumberCreate, _CFStringCreateWithCString, _kCFBooleanTrue, _kCFTypeDictionaryKeyCallBacks, _kCFTypeDictionaryValueCallBacks ]
 ...

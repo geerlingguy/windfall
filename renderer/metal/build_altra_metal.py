@@ -205,6 +205,7 @@ exports:
   - targets: [ arm64-macos, arm64e-macos ]
     symbols:
       - _IOSurfaceCreate
+      - _IOSurfaceLookup
       - _IOSurfaceGetID
       - _IOSurfaceGetSeed
       - _IOSurfaceLock

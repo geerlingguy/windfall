@@ -5,5 +5,5 @@ targets: [ arm64-macos ]
 install-name: "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface"
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _IOSurfaceLookup, _IOSurfaceLock, _IOSurfaceGetBaseAddress, _IOSurfaceGetAllocSize, _IOSurfaceGetHeight, _IOSurfaceGetBytesPerRow ]
+    symbols: [ _IOSurfaceLookup, _IOSurfaceCreate, _IOSurfaceGetID, _IOSurfaceLock, _IOSurfaceGetBaseAddress, _IOSurfaceGetAllocSize, _IOSurfaceGetHeight, _IOSurfaceGetBytesPerRow ]
 ...
