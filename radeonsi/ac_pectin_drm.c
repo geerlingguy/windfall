@@ -1458,20 +1458,30 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_typ
 #define IMPORT_BYTES (32ull << 20)
 
 /* This process's own scanout buffers, for a mirror to show (renderer/metal/rwa/malum_mirror.h): VRAM from the kernel's
- * allocator, which an import may name without being root. Returns its offset in MiB, 0 for none; *mc is its address. */
-static uint64_t scan_offset, scan_size;
+ * allocator, which an import may name without being root. Asked again, it gives the same block, or a larger one in its
+ * place. Returns its offset in MiB, 0 for none; *mc is its address. */
+static uint64_t scan_offset, scan_size, scan_block;
 unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
 {
-   if (!the_dev || scan_size)
+   if (!the_dev)
       return 0;
+   if (scan_size >= bytes && scan_size) {
+      *mc = the_dev->fb_mc + scan_offset;
+      return (unsigned)(scan_offset >> 20);
+   }
    const uint64_t mib = 1ull << 20, size = (bytes + 2 * mib - 1) & ~(mib - 1); /* room to start on a whole MiB */
    uint64_t in[2] = {size, ALLOC_HIGH}, offset = 0;
-   uint32_t n = 1;
+   uint32_t n = 0;
+   if (scan_size)
+      IOConnectCallScalarMethod(the_dev->conn, SEL_FREE, &scan_block, 1, NULL, &n);
+   scan_size = 0;
+   n = 1;
    if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n)) {
       in[1] = 0, n = 1;
       if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n))
          return 0;
    }
+   scan_block = offset;
    scan_offset = (offset + mib - 1) & ~(mib - 1);
    scan_size = offset + size - scan_offset;
    *mc = the_dev->fb_mc + scan_offset;
