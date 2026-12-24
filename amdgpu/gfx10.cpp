@@ -1239,6 +1239,8 @@ int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios) {
     const bool there = monitor_there(g, port);
     printf("Connector 0: %s, link %u, DDC line %u, HPD %u%s\n    HPD pin %s\n", port.displayPort ? "DisplayPort" : "HDMI", port.phy, port.ddc + 1, port.hpd + 1,
            there ? ", monitor present" : "", there ? "HIGH" : "low");
+    bool answered;
+    if (port.dp) printf("    DisplayPort link %s\n", windfall::dp_link_ok(aux_channel(g, port), answered) ? "trained" : "not trained");
     return 0;
 }
 
