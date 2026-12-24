@@ -148,14 +148,6 @@ struct Gpu : Card {
 // ---------------------------------------------------------------------------
 // IP discovery (discovery.h): the table the card's boot firmware leaves near the end of VRAM
 // ---------------------------------------------------------------------------
-unsigned video_variant() { // experiments: a number in this file
-    unsigned v = 0;
-    if (FILE *f = fopen("/tmp/windfall-video-variant", "r")) {
-        if (fscanf(f, "%u", &v) != 1) v = 0;
-        fclose(f);
-    }
-    return v;
-}
 constexpr uint32_t kDiscoveryBytes = 10u << 10, kDiscoveryFromEnd = 64u << 10;
 
 bool read_discovery(Gpu &g, bool verbose) {
@@ -205,7 +197,7 @@ bool read_discovery(Gpu &g, bool verbose) {
             for (IpInfo &ip : g_ip) {
                 if (ip.hwid != hwid || ip.found) continue;
                 const bool video = &ip == &g_ip[VCN];
-                if (video ? inst > 1 || (video_variant() & 128 && !inst) || missing(hwid, inst) || b.u8(at + 6) >> 6 == 2 : inst) continue; // 2: can't encode
+                if (video ? inst > 1 || missing(hwid, inst) || b.u8(at + 6) >> 6 == 2 : inst) continue; // 2: can't encode
                 ip.found = true, ip.inst = inst;
                 ip.major = b.u8(at + 4), ip.minor = b.u8(at + 5), ip.rev = b.u8(at + 6) & (video ? 0x3f : 0xff);
                 for (unsigned k = 0; k < 6; ++k) ip.base[k] = k < bases ? b.u32(at + 8 + 4 * k) : 0;
@@ -641,7 +633,7 @@ bool create_psp_ring(const Gpu &g) {
     return ok;
 }
 
-bool psp_command(Gpu &g, const char *what, psp_gfx_cmd_resp &cmd, uint32_t *tmrBytes = nullptr, uint64_t *loadedAt = nullptr) {
+bool psp_command(Gpu &g, const char *what, psp_gfx_cmd_resp &cmd, uint32_t *tmrBytes = nullptr) {
     const uint32_t wptrReg = REG(MP0, MP0_SMN_C2PMSG_67), ringDw = kPspRingBytes / 4;
     g.copy(kPspCmd, &cmd, sizeof cmd);
     psp_gfx_rb_frame frame{};
@@ -662,12 +654,11 @@ bool psp_command(Gpu &g, const char *what, psp_gfx_cmd_resp &cmd, uint32_t *tmrB
     constexpr uint64_t resp = kPspCmd + offsetof(psp_gfx_cmd_resp, resp);
     const uint32_t status = g.vr(resp + offsetof(psp_gfx_resp, status));
     if (tmrBytes) *tmrBytes = g.vr(resp + offsetof(psp_gfx_resp, tmr_size));
-    if (loadedAt) *loadedAt = uint64_t(g.vr(resp + offsetof(psp_gfx_resp, fw_addr_hi))) << 32 | g.vr(resp + offsetof(psp_gfx_resp, fw_addr_lo));
     printf("  %-24s %s (status 0x%x)\n", what, status ? "REFUSED" : "ok", status);
     return !status;
 }
 
-bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at, uint64_t *loadedAt = nullptr) {
+bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at) {
     g.copy(at, i.data.data(), i.data.size());
     psp_gfx_cmd_resp cmd{};
     cmd.cmd_id = GFX_CMD_ID_LOAD_IP_FW;
@@ -675,7 +666,7 @@ bool load_ip_firmware(Gpu &g, const Image &i, uint64_t at, uint64_t *loadedAt = 
     cmd.cmd.cmd_load_ip_fw.fw_phy_addr_hi = uint32_t(g.mc(at) >> 32);
     cmd.cmd.cmd_load_ip_fw.fw_size = uint32_t(i.data.size());
     cmd.cmd.cmd_load_ip_fw.fw_type = psp_gfx_fw_type(i.type);
-    return psp_command(g, i.name.c_str(), cmd, nullptr, loadedAt);
+    return psp_command(g, i.name.c_str(), cmd);
 }
 
 bool mailbox(const Gpu &g, uint32_t message, uint32_t argument, uint32_t response, uint32_t msg, uint32_t arg, uint32_t &out) {

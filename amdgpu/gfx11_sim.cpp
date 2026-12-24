@@ -20,6 +20,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "asic_reg/dcn/dcn_3_2_0_offset.h"
@@ -160,6 +161,10 @@ struct Card {
         case GFX_CMD_ID_LOAD_IP_FW: {
             const auto &l = cmd->cmd.cmd_load_ip_fw;
             const uint32_t *image = at(uint64_t(l.fw_phy_addr_hi) << 32 | l.fw_phy_addr_lo);
+            if (l.fw_type == GFX_FW_TYPE_VCN1_RAM) {
+                video.load(image, l.fw_size);
+                break;
+            }
             if (!tmr) bad("firmware loaded before the trusted memory exists", l.fw_type);
             if (l.fw_type == GFX_FW_TYPE_SMU) smu = true;
             else if (!smu) bad("the SMU's firmware must be first", l.fw_type);
@@ -167,10 +172,7 @@ struct Card {
             if (image[0] != 0x1a6e0000u + (stack ? uint32_t(GFX_FW_TYPE_RS64_PFP_P0_STACK) : uint32_t(l.fw_type))) bad("an image under another image's type", image[0]);
             if (fault == REFUSE_FIRMWARE && l.fw_type == GFX_FW_TYPE_RS64_ME) status = 0xffff000d;
             loaded.push_back(l.fw_type);
-            if (l.fw_type == GFX_FW_TYPE_VCN1) {
-                video.firmware = kFbMc + tmrAt + (5u << 20);
-                cmd->resp.fw_addr_lo = uint32_t(video.firmware), cmd->resp.fw_addr_hi = uint32_t(video.firmware >> 32);
-            }
+            if (l.fw_type == GFX_FW_TYPE_VCN1) video.firmware = true;
             break;
         }
         case GFX_CMD_ID_AUTOLOAD_RLC: {
@@ -402,9 +404,9 @@ struct Card {
     }
     void wr(uint32_t r, uint32_t v) {
         check_gfx(r);
-        reg[r] = v;
+        const uint32_t before = std::exchange(reg[r], v);
         display_engine(r, v);
-        video.write(r, v);
+        video.write(r, before, v);
         const uint32_t gcEng = regGCVM_INVALIDATE_ENG1_REQ - regGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = regMMVM_INVALIDATE_ENG1_REQ - regMMVM_INVALIDATE_ENG0_REQ;
         if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
@@ -885,10 +887,9 @@ bool check_video(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir
     if (!(v = pectin::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start again");
     c.video.hang = true;
     if (v->run({0}) || v->run({0})) return fail("a hang is not noticed");
-    c.reg[VcnSim::r(regUVD_LMI_STATUS)] = 0;
     v.reset();
     if (c.video.powered) return fail("a stuck block keeps its power");
-    c.reg[VcnSim::r(regUVD_LMI_STATUS)] = ~0u, c.video.hang = false;
+    c.video.hang = false;
     // Killed: nobody has stopped it
     if (!(v = pectin::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start after a hang");
     auto second = pectin::amdgpu::gfx11_video(bus, dir.c_str());

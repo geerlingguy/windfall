@@ -18,7 +18,7 @@ struct VcnSim {
     std::map<uint32_t, uint32_t> &reg;
     std::function<uint32_t *(uint64_t)> at; // a dword of VRAM
     std::function<void(const char *, uint64_t)> bad;
-    uint64_t firmware = 0; // where the PSP put it
+    bool firmware = false; // the PSP has it
     bool powered = false, running = false, hang = false;
     unsigned frames = 0, sessions = 0;
     uint32_t rptr = 0;
@@ -30,44 +30,52 @@ struct VcnSim {
     void power(bool on, uint32_t arg) {
         if (arg != 1u << 16) bad("power for the wrong video block", arg); // the first one is fused off
         if (on == powered) bad("the video block's power is switched twice", on);
-        if (!on && !hang && (running || (get(regUVD_PGFSM_STATUS) & 0x3f3fffff) != 0x2a2aaaaa)) bad("the video block loses its power while it runs", 0);
-        powered = on;
-        if (on) reg[r(regUVD_STATUS)] = 0, reg[r(regUVD_VCPU_CNTL)] = UVD_VCPU_CNTL__BLK_RST_MASK, reg[r(regUVD_LMI_STATUS)] = ~0u;
+        if (!on && get(regUVD_POWER_STATUS) & UVD_POWER_STATUS__UVD_PG_MODE_MASK) bad("the video block loses its power while it runs", 0);
+        powered = on, running = false;
+        if (on) reg[r(regUVD_STATUS)] = 0, reg[r(regUVD_POWER_STATUS)] = 0, reg[r(regUVD_VCPU_CNTL)] = 0x1ff00000;
     }
     void check(uint32_t x) { // on the real card nothing answers without power
         if (!powered && x >= kBase && x < kBase + 0x1000) bad("a video register without power", x);
     }
 
-    void write(uint32_t x, uint32_t v) {
+    // The real card keeps these for the PSP: a write from outside changes nothing.
+    static bool guarded(uint32_t offset) {
+        for (const uint32_t x : {regUVD_VCPU_CNTL, regUVD_LMI_VCPU_CACHE_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH, regUVD_VCPU_CACHE_SIZE0})
+            if (offset == uint32_t(x)) return true;
+        return false;
+    }
+    void write(uint32_t x, uint32_t before, uint32_t v) {
         check(x);
-        if (x == r(regUVD_PGFSM_CONFIG)) { // 1 is on (status 0), 2 is off
-            uint32_t s = 0;
-            for (unsigned i = 0; i < 32; i += 2) s |= (v >> i & 3) == 2 ? 2u << i : 0;
-            reg[r(regUVD_PGFSM_STATUS)] = s;
-        }
-        if (x == r(regUVD_VCPU_CNTL)) {
-            const bool go = v & UVD_VCPU_CNTL__CLK_EN_MASK && !(v & UVD_VCPU_CNTL__BLK_RST_MASK);
-            if (go && !running) boot();
-            if (!go) running = false;
-        }
+        if (x >= kBase && x < kBase + 0x1000 && guarded(x - kBase)) reg[x] = before;
         if (x == r(regUVD_RB_WPTR) && running) ring(v);
     }
 
+    // The PSP's part: a list of registers, by their addresses within the block, and values
+    void load(const uint32_t *list, uint32_t bytes) {
+        if (!firmware || !powered) return bad("the video registers come too early", 0);
+        const uint32_t mode = UVD_POWER_STATUS__UVD_PG_MODE_MASK | UVD_POWER_STATUS__UVD_PG_EN_MASK;
+        if ((get(regUVD_POWER_STATUS) & (mode | 3)) != (mode | 1)) return bad("the video block's power mode is wrong", get(regUVD_POWER_STATUS));
+        if (bytes % 8 || bytes > 512) return bad("a bad list of video registers", bytes);
+        for (uint32_t i = 0; i < bytes / 4; i += 2) {
+            const uint32_t a = list[i], offset = a >= 0xc000 ? a - 0xc000 : a + 0xc0;
+            if (a >= 0xc0c0 || (a < 0xc000 && a >= 0x980)) return bad("a register outside the video block", a);
+            const bool held = get(regUVD_VCPU_CNTL) & UVD_VCPU_CNTL__BLK_RST_MASK;
+            reg[r(offset)] = list[i + 1];
+            if (offset == regUVD_VCPU_CNTL && held && list[i + 1] == (0x0ff00000 | UVD_VCPU_CNTL__CLK_EN_MASK)) boot();
+        }
+        if (get(regUVD_LMI_CTRL2) & UVD_LMI_CTRL2__STALL_ARB_UMC_MASK || !(get(regUVD_MASTINT_EN) & UVD_MASTINT_EN__VCPU_EN_MASK))
+            bad("the video core's way to memory is shut", 0);
+    }
     void boot() {
-        if (get(regUVD_PGFSM_STATUS) & 3 || get(regUVD_PGFSM_STATUS) >> 12 & 3) return bad("the video core's tiles are off", get(regUVD_PGFSM_STATUS));
-        if (get(regUVD_SOFT_RESET) & (UVD_SOFT_RESET__LMI_SOFT_RESET_MASK | UVD_SOFT_RESET__LMI_UMC_SOFT_RESET_MASK) ||
-            get(regUVD_LMI_CTRL2) & UVD_LMI_CTRL2__STALL_ARB_UMC_MASK || get(regUVD_RB_ARB_CTRL) & UVD_RB_ARB_CTRL__VCPU_DIS_MASK)
-            return bad("the video core's way to memory is shut", 0);
-        const uint64_t code = pair(regUVD_LMI_VCPU_CACHE_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH);
-        if (!firmware || code != firmware || get(regUVD_VCPU_CACHE_SIZE0) != kFirmware + 0x1000) return bad("the video firmware is elsewhere", code);
+        if (pair(regUVD_LMI_VCPU_CACHE_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH) || get(regUVD_VCPU_CACHE_SIZE0) ||
+            pair(regUVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH))
+            return bad("the PSP fills in where the video firmware is", 0);
         const uint64_t shared = pair(regUVD_LMI_VCPU_NC0_64BIT_BAR_LOW, regUVD_LMI_VCPU_NC0_64BIT_BAR_HIGH);
         if (*at(shared) != 0x804 || *at(shared + 16) != 1) return bad("the video firmware's settings are wrong", *at(shared));
-        const uint64_t stack = pair(regUVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH);
         const uint64_t context = pair(regUVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH);
-        if (get(regUVD_VCPU_CACHE_SIZE1) != 128u << 10 || get(regUVD_VCPU_CACHE_SIZE2) != 512u << 10 || *at(stack) || *at(context))
-            return bad("the video firmware's memory is wrong", stack);
-        running = true;
-        reg[r(regUVD_STATUS)] |= 2, rptr = 0;
+        if (get(regUVD_VCPU_CACHE_SIZE1) != 128u << 10 || get(regUVD_VCPU_CACHE_SIZE2) != 512u << 10 || *at(context))
+            return bad("the video firmware's memory is wrong", context);
+        running = true, rptr = 0;
     }
 
     void ring(uint32_t wptr) {
