@@ -38,7 +38,7 @@ Tested cards:
 | Raspberry Pi 5 | ✅ | ✅ | ✅ |
 | Ampere Altra | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ |
-| Changing resolution in macOS | ❌ | ❌ | ✅ |
+| Changing resolution in macOS (Altra only) | ❌ | ❌ | ✅ |
 | Metal compute | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ |
 | Metal graphics in apps | Untested | Untested | ✅ |
@@ -64,7 +64,10 @@ You need:
 
 - A Polaris card or an RX 6700 XT
 - macOS 27.2.1 (26B131) on a Pectin or Malum main branch from Dec 22, 2026 or later
-- For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port
+- For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port. With
+  [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-o0thme) the port can stay empty,
+  and the desktop takes the resolution of the monitor on the card
+  ([details](amdgpu/README.md#mirroring-the-pis-desktop))
 
 Build the package on an Apple silicon Mac (Command Line Tools, and `brew install llvm lld meson ninja`):
 
