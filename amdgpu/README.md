@@ -114,15 +114,17 @@ It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bu
 
 ### Navi 32 (RX 7700 XT, RX 7800 XT, Radeon PRO W7700)
 
-The tool accepts the W7700 alone (PCI ID 7470) and knows `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test` and `fw-check --chip navi32`. There is no display output or macOS desktop.
+The tool accepts the W7700 alone (PCI ID 7470), with the commands of the RX 6700 XT and `gfx-reset`. Kernels for it come from `pectin-aco --gfx 11`. The display code sends HDMI, so a DisplayPort connector needs a passive adapter (up to 165 MHz: 1920x1080 at 60 Hz).
 
 What the first card showed:
 
 - The security processor wants 167 MiB of VRAM for itself, and loads the power table: the driver may not.
 - The graphics engine gets its power only when the SMU's features are on, so there is no start without power management.
+- The graphics clock stops at idle only after both copy engines have been started. Until then the card draws 100 to 150 W.
+- The graphics ring needs a queue descriptor in memory (`CP_GFX_MQD_BASE_ADDR`), even an empty one.
 - A bus reset doesn't stop the security processor. `gfx-reset` does (a mode 1 reset through the SMU); scan the PCI bus again afterwards.
 
-`--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc` (each `.bin`).
+`--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
 
 ## Metal kernels
 
