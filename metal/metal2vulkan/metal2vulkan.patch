@@ -1,0 +1,89 @@
+diff --git a/crates/metal2vulkan-validation/src/gpu/compile.rs b/crates/metal2vulkan-validation/src/gpu/compile.rs
+index 0d7f57e..c5069c9 100644
+--- a/crates/metal2vulkan-validation/src/gpu/compile.rs
++++ b/crates/metal2vulkan-validation/src/gpu/compile.rs
+@@ -165,8 +165,20 @@ pub(crate) fn xcrun(
+     tool: &str,
+     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+ ) -> Result<ToolOutput, ToolError> {
+-    let mut command = xcrun_command();
+-    command.arg(tool).args(args);
++    // M2V_TOOLS names a directory of stand-ins for the toolchain's programs, for a Mac without Xcode.
++    let mut command = match std::env::var_os("M2V_TOOLS") {
++        Some(tools) => {
++            let mut command = Command::new(Path::new(&tools).join(tool));
++            pin_deployment_target(&mut command);
++            command
++        }
++        None => {
++            let mut command = xcrun_command();
++            command.arg(tool);
++            command
++        }
++    };
++    command.args(args);
+     run_tool(command, tool, compile_timeout())
+ }
+ 
+diff --git a/crates/metal2vulkan-validation/src/metal/platform.rs b/crates/metal2vulkan-validation/src/metal/platform.rs
+index 2215394..45e3219 100644
+--- a/crates/metal2vulkan-validation/src/metal/platform.rs
++++ b/crates/metal2vulkan-validation/src/metal/platform.rs
+@@ -109,8 +109,20 @@ struct MetalContext {
+ /// the hang tripwire exists. Public for the crate's binaries (the format scout's Metal side).
+ pub fn system_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>, String> {
+     crate::gpu::tripwire::refuse_if_tripped()?;
+-    MTLCreateSystemDefaultDevice()
+-        .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_string())
++    // M2V_METAL_DEVICE=headless opens the device that drives no display, which is never the default;
++    // any other value opens the first device whose name contains it.
++    match std::env::var("M2V_METAL_DEVICE").as_deref() {
++        Err(_) | Ok("default") => MTLCreateSystemDefaultDevice()
++            .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_string()),
++        Ok("headless") => objc2_metal::MTLCopyAllDevices()
++            .iter()
++            .find(|device| device.isHeadless())
++            .ok_or_else(|| "no headless Metal device".to_string()),
++        Ok(name) => objc2_metal::MTLCopyAllDevices()
++            .iter()
++            .find(|device| device.name().to_string().contains(name))
++            .ok_or_else(|| format!("no Metal device named {name:?}")),
++    }
+ }
+ 
+ impl MetalContext {
+@@ -854,10 +866,16 @@ fn read_identity() -> Result<MetalIdentity, String> {
+             join(ioreg),
+         )
+     });
+-    // The Xcode whose tools `xcrun` runs: the selected developer directory's.
+-    let plist = std::path::Path::new(developer?.trim()).join("../version.plist");
+-    let plist = std::fs::read_to_string(&plist)
+-        .map_err(|error| format!("read {}: {error}", plist.display()))?;
++    // Without Xcode (M2V_TOOLS stands in for its tools) there is no version.plist to read.
++    let xcode_build = if std::env::var_os("M2V_TOOLS").is_some() {
++        "none".to_string()
++    } else {
++        // The Xcode whose tools `xcrun` runs: the selected developer directory's.
++        let plist = std::path::Path::new(developer?.trim()).join("../version.plist");
++        let plist = std::fs::read_to_string(&plist)
++            .map_err(|error| format!("read {}: {error}", plist.display()))?;
++        crate::reference::parse_xcode_build(&plist)?
++    };
+     let nonempty = |what: &str, value: String| {
+         let value = value.trim().to_string();
+         if value.is_empty() {
+@@ -868,10 +886,11 @@ fn read_identity() -> Result<MetalIdentity, String> {
+     };
+     Ok(MetalIdentity {
+         device,
+-        gpu_cores: crate::reference::parse_gpu_cores(&ioreg?)?,
++        // 0: not an Apple GPU, so no AGX accelerator states a core count.
++        gpu_cores: crate::reference::parse_gpu_cores(&ioreg?).unwrap_or(0),
+         os: nonempty("sw_vers -productVersion", os?)?,
+         os_build: nonempty("sw_vers -buildVersion", os_build?)?,
+-        xcode_build: crate::reference::parse_xcode_build(&plist)?,
++        xcode_build,
+         metal_toolchain: crate::reference::parse_metal_toolchain(&metal?)?,
+     })
+ }
