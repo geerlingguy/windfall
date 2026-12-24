@@ -49,5 +49,8 @@ if [ ! -x cargo/bin/cargo ]; then
     ./rustup-init -y -q --no-modify-path --profile minimal --default-toolchain none
 fi
 cd src
+# metal2vulkan's own checks need llvm-as 21 or newer, which Rust's llvm-tools bring.
+rustup component add llvm-tools
+ln -sf "$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/llvm-as" ../tools/llvm-as-new
 CARGO_PROFILE_DEV_DEBUG=0 cargo build -q -p metal2vulkan-validation --bin corpus-metal
 echo "Ready: $ROOT/src/target/debug/corpus-metal"

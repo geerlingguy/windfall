@@ -11,6 +11,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="${M2V_ROOT:-$HOME/m2v}"
 export M2V_METAL_DEVICE="$2" M2V_TOOLS="$ROOT/tools" AIR_LLVM="$ROOT/llvm/bin" AIR_COMPILE="$ROOT/tools/compile-air"
+export METAL2VULKAN_LLVM_AS="$ROOT/tools/llvm-as-new"
 export CARGO_MANIFEST_DIR="$ROOT/src/crates/metal2vulkan-validation"
 tool="$ROOT/src/target/debug/corpus-metal"
 if [ "$1" = identity ]; then exec "$tool" --identity; fi
