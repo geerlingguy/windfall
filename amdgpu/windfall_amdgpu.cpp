@@ -3000,7 +3000,6 @@ int main(int argc, char **argv) {
         }
         else if (a == "--no-pm") noPm = true;
         else if (a == "--mclk-high") mclkHigh = true;
-        else if (a == "--mem-profile" && i + 1 < argc) pectin::amdgpu::gfx10MemProfile = argv[++i]; // EXPERIMENT
         else if (a == "--no-mclk-high") {} // the default now; Malum's scripts still pass it
         else if (a == "--power-limit" && i + 1 < argc) powerLimitW = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--sclk-max" && i + 1 < argc) sclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));

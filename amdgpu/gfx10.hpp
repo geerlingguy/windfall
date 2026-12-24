@@ -10,7 +10,6 @@
 
 namespace pectin::amdgpu {
 
-extern const char *gfx10MemProfile; // EXPERIMENT
 inline bool is_navi22(uint16_t deviceId) { return deviceId == 0x73df; }
 
 // What the start code needs from the VBIOS's firmwareinfo table (atomfirmware.h, atom_firmware_info_v3_x).
