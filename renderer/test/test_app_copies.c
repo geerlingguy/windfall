@@ -3,7 +3,7 @@
  * The renderer of one app with a copy of the app's memory on its own side (as on the graphics card), against the same
  * renderer using that memory in place. Both run on llvmpipe on Linux, get the same random command buffers, and must
  * leave the same bytes in the app's memory after each. Built and run by test_app_copies.sh.
- *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air and plain.air
+ *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air, plain.air and member.air
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -124,6 +124,12 @@ static void setup(uint32_t surface, uint8_t (*air)[65536], const uint32_t *n) {
     memcpy(b, r, sizeof *r + n[1] + n[2]);
     b->h = h, b->id = BLENDS;
     b->color[0] = (struct ma_blend){80, 1, 0, 0, 13, 14, 13, 14, 15}; /* BlendAlpha, OneMinusBlendAlpha */
+    struct ma_render_pipe *m = add(MA_RENDER_PIPE, sizeof *m + n[1] + n[3]);
+    m->id = SETS, m->colors = 1, m->samples = 1;
+    m->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+    code(&m->code, "corner", n[1], "member", n[3]);
+    memcpy(m + 1, air[1], n[1]);
+    memcpy((uint8_t *)(m + 1) + n[1], air[3], n[3]);
 }
 
 /* ---- random work: offsets are multiples of 4, or 16 where a shader reads vectors ---- */
@@ -256,6 +262,62 @@ static int blends(struct side *s) {
         if (t[i] < 190 || t[i] > 192) return printf("a blend color gave %u instead of 191\n", t[i]), 1;
     return 0;
 }
+/* A color that the shader reaches through an argument buffer, and visibility results: of a draw over the whole target, of
+ * none, and of a copy of them in the same command buffer. Twice, for a color that the app changed in between */
+static int arguments(struct side *s, const uint8_t *air, uint32_t n) {
+    enum { SET = 1024, COLOR = 48, RESULTS = 4096 };
+    static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    memcpy(s->mem + at[POINTS], corners, sizeof corners);
+    len = 0;
+    struct ma_args *a = add(MA_ARGS, sizeof *a + n);
+    a->code_len = n, a->index = 25;
+    strcpy(a->name, "member");
+    memcpy(a + 1, air, n);
+    if (post(s)) return 1;
+    const struct ma_args_info *i = (const void *)s->data;
+    if (i->length != 16 || i->alignment != 8 || i->count != 2 || i->member[1].id != 1 || i->member[1].kind)
+        return printf("an argument buffer of %u bytes with %u members\n", i->length, i->count), 1;
+    len = 0;
+    for (uint32_t k = 0; k < 2; k++) {
+        struct ma_encode *e = add(MA_ENCODE, sizeof *e);
+        e->into = BUF0 + SMALL, e->at = SET, e->member = k, e->id = BUF0 + POINTS, e->offset = k ? COLOR : 0;
+    }
+    if (post(s)) return 1;
+    for (int round = 1; round < 3; round++) {
+        const float color[4] = {(float)round / 5, 0.2f, 0.4f, 1};
+        memcpy(s->mem + at[POINTS] + COLOR, color, sizeof color);
+        memset(s->mem + at[SMALL] + RESULTS, 0x55, 32);
+        len = 0;
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_pass *p = add(MA_PASS, sizeof *p);
+        p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+        struct ma_use *u = add(MA_USE, sizeof *u);
+        u->id = BUF0 + POINTS;
+        for (uint32_t k = 0; k < 2; k++) {
+            struct ma_visible *v = add(MA_VISIBLE, sizeof *v);
+            v->buffer = BUF0 + SMALL, v->offset = RESULTS + 8 * k;
+            if (k) break;
+            struct ma_draw *d = add(MA_DRAW, sizeof *d);
+            d->pipe = SETS, d->prim = 3, d->instances = 1, d->index_type = ~0u, d->count = 3;
+            d->v.buf[0].id = BUF0 + POINTS;
+            d->f.buf[25] = (struct ma_bind){BUF0 + SMALL, 0, SET};
+        }
+        add(MA_VISIBLE, sizeof(struct ma_visible));
+        struct ma_copy *c = add(MA_COPY_BB, sizeof *c);
+        c->src = c->dst = BUF0 + SMALL, c->src_offset = RESULTS, c->dst_offset = RESULTS + 16, c->bytes = 16;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        const uint8_t *t = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2); /* BGRA */
+        if (t[0] != 102 || t[1] != 51 || t[2] != 51 * round)
+            return printf("a color from an argument buffer is %u %u %u\n", t[2], t[1], t[0]), 1;
+        uint64_t r[4];
+        memcpy(r, s->mem + at[SMALL] + RESULTS, sizeof r);
+        if (r[0] != W * H || r[1] || r[2] != r[0] || r[3])
+            return printf("visibility results %llu %llu, copied %llu %llu\n", (unsigned long long)r[0], (unsigned long long)r[1],
+                          (unsigned long long)r[2], (unsigned long long)r[3]), 1;
+    }
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1}};
@@ -289,10 +351,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain"};
-    static uint8_t air[3][65536];
-    uint32_t n[3];
-    for (int i = 0; i < 3; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member"};
+    static uint8_t air[4][65536];
+    uint32_t n[4];
+    for (int i = 0; i < 4; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -309,7 +371,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blends(&s[i]))) printf("textures of some kind or blend colors don't work\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3])))
+            printf("textures of some kind, blend colors or argument buffers don't work\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

@@ -42,6 +42,7 @@ extern uint32_t IOSurfaceGetPixelFormat(void *surface);
 - (id)bitcodeData;
 - (void)present;
 - (id)dispatchQueue;
+- (BOOL)isKindOfClass:(id)c;
 @end
 
 static double app_now(void) { return (double)clock_gettime_nsec_np(8) / 1e9; }
@@ -55,6 +56,18 @@ static void app_log(const char *fmt, ...) {
     vsnprintf(b, sizeof b, fmt, ap);
     __builtin_va_end(ap);
     ravyn_public_log(b);
+}
+/* WebKit draws WebGL only for a Mac2 device. That family promises more than works here, so other programs don't see it.
+ * A page's shader that never ends stops the whole desktop: the file turns WebGL off */
+static int app_webgl(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *prog = getprogname();
+        int fd = prog && !strcmp(prog, "com.apple.WebKit.GPU") ? open("/Library/GPUBundles/malum-no-webgl", 0) : 0;
+        on = fd < 0;
+        if (fd > 0) close(fd);
+    }
+    return on;
 }
 /* a property of one of Metal's descriptors, which may lack it */
 static NSUInteger app_u(id o, const char *name, NSUInteger otherwise) {
@@ -453,10 +466,11 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     uint32_t sw = (uint32_t)app_u(desc, "swizzle", 0x05040302u);
     if (sw && sw != 0x05040302u) app_log("app: texture swizzle %08x is not supported", sw);
     t->_id = app_id();
-    /* MTLTextureUsageUnknown allows everything */
+    /* MTLTextureUsageUnknown allows everything; ANGLE asks for shader writes to multisampled textures, which no shader can do */
+    NSUInteger usage = (t->_usage ? t->_usage : 7) & (t->_samples > 1 ? ~2ul : ~0ul);
     struct ma_texture m = {{MA_TEXTURE, sizeof m}, t->_id, (uint32_t)t->_pf, (uint32_t)t->_type, (uint32_t)t->_w,
                            (uint32_t)t->_h, (uint32_t)t->_d, (uint32_t)t->_layers, (uint32_t)t->_levels,
-                           (uint32_t)t->_samples, (uint32_t)(t->_usage ? t->_usage : 7), linear ? linear->_id : 0,
+                           (uint32_t)t->_samples, (uint32_t)usage, linear ? linear->_id : 0,
                            (uint32_t)stride, offset};
     app_setup(&m, sizeof m);
     return t;
@@ -825,10 +839,17 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
 - (void)updateFence:(id)f afterStages:(NSUInteger)s { (void)f; (void)s; }
 - (void)waitForFence:(id)f beforeStages:(NSUInteger)s { (void)f; (void)s; }
 - (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b { (void)a; (void)b; }
-- (void)useResource:(id)r usage:(NSUInteger)u { (void)r; (void)u; }
-- (void)useResource:(id)r usage:(NSUInteger)u stages:(NSUInteger)s { (void)r; (void)u; (void)s; }
-- (void)useResources:(const id *)r count:(NSUInteger)c usage:(NSUInteger)u { (void)r; (void)c; (void)u; }
-- (void)useResources:(const id *)r count:(NSUInteger)c usage:(NSUInteger)u stages:(NSUInteger)s { (void)r; (void)c; (void)u; (void)s; }
+- (void)useResource:(id)r usage:(NSUInteger)u {
+    if (!r) return;
+    struct ma_use m = {{MA_USE, sizeof m}, ((MalumAppObject *)r)->_id, u & 2 ? 1 : 0};
+    [_cb keep:r wrote:(int)m.write];
+    [_cb put:&m size:sizeof m];
+}
+- (void)useResource:(id)r usage:(NSUInteger)u stages:(NSUInteger)s { (void)s; [self useResource:r usage:u]; }
+- (void)useResources:(const id *)r count:(NSUInteger)c usage:(NSUInteger)u {
+    for (NSUInteger i = 0; i < c; i++) [self useResource:r[i] usage:u];
+}
+- (void)useResources:(const id *)r count:(NSUInteger)c usage:(NSUInteger)u stages:(NSUInteger)s { (void)s; [self useResources:r count:c usage:u]; }
 - (void)useHeap:(id)h { (void)h; }
 - (void)useHeap:(id)h stages:(NSUInteger)s { (void)h; (void)s; }
 - (void)useHeaps:(const id *)h count:(NSUInteger)c { (void)h; (void)c; }
@@ -1004,6 +1025,8 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 @public
     struct ma_draw _d;
     struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[8];
+    MalumAppBuffer *_visible; /* for visibility results; the command buffer keeps it */
+    int _counting;
 }
 @end
 @implementation MalumAppRender
@@ -1033,7 +1056,12 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
     _d.blend[0] = r, _d.blend[1] = g, _d.blend[2] = b, _d.blend[3] = a;
 }
-- (void)setVisibilityResultMode:(NSUInteger)m offset:(NSUInteger)o { (void)o; if (m) app_log("app: visibility results are not supported"); }
+- (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)o {
+    if (!_visible || (!mode && !_counting)) return;
+    struct ma_visible m = {{MA_VISIBLE, sizeof m}, mode ? _visible->_id : 0, 0, o};
+    [_cb put:&m size:sizeof m];
+    _counting = mode != 0;
+}
 - (void)setColorStoreAction:(NSUInteger)a atIndex:(NSUInteger)i { (void)a; (void)i; }
 - (void)setDepthStoreAction:(NSUInteger)a { (void)a; }
 - (void)setStencilStoreAction:(NSUInteger)a { (void)a; }
@@ -1113,6 +1141,7 @@ APP_STAGE(Fragment, f)
     [self drawIndexedPrimitives:p indexCount:0 indexType:t indexBuffer:ib indexBufferOffset:io instanceCount:0 baseVertex:0 baseInstance:0];
 }
 - (void)endEncoding {
+    [self setVisibilityResultMode:0 offset:0];
     for (int i = 0; i < 8; i++) {
         MalumAppTexture *s = _resolve[i].from, *d = _resolve[i].to;
         if (!s || !d) continue;
@@ -1232,6 +1261,8 @@ APP_STAGE(Fragment, f)
         [self keep:st wrote:0];
     }
     e->_d.index_type = ~0u;
+    e->_visible = app_o(desc, "visibilityResultBuffer");
+    [self keep:e->_visible wrote:1];
     [self put:&m size:sizeof m];
     return e;
 }
@@ -1511,6 +1542,111 @@ RAVYN_RESOLVE_FALLBACK
 }
 @end
 
+/* ---- argument buffers ---- */
+@interface MalumAppArguments : MalumAppObject {
+@public
+    struct ma_args_info _info;
+    MalumAppBuffer *_into;
+    NSUInteger _at;
+    uint8_t _none[256];
+}
+@end
+@implementation MalumAppArguments
+- (const char *)protocols { return "MTLArgumentEncoder"; }
+- (void)dealloc { [_into release]; [super dealloc]; }
+- (NSUInteger)encodedLength { return _info.length; }
+- (NSUInteger)alignment { return _info.alignment; }
+- (void)setArgumentBuffer:(id)b offset:(NSUInteger)o {
+    [b retain];
+    [_into release];
+    _into = b;
+    _at = o;
+}
+- (void)setArgumentBuffer:(id)b startOffset:(NSUInteger)o arrayElement:(NSUInteger)i {
+    [self setArgumentBuffer:b offset:o + i * _info.length];
+}
+/* A shared buffer's bytes change at once, whatever is still running, and so does this. The app keeps what it encodes
+ * alive, as for Metal, and says what it uses (MA_USE) */
+- (void)put:(MalumAppObject *)o kind:(uint32_t)kind offset:(NSUInteger)off at:(NSUInteger)i {
+    if (!_into || !o) return;
+    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o->_id, _at, off};
+    app_setup(&m, sizeof m);
+}
+- (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self put:b kind:0 offset:o at:i]; }
+- (void)setBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self put:b[i] kind:0 offset:o[i] at:r.location + i];
+}
+- (void)setTexture:(id)t atIndex:(NSUInteger)i { [self put:t kind:1 offset:0 at:i]; }
+- (void)setTextures:(const id *)t withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self put:t[i] kind:1 offset:0 at:r.location + i];
+}
+- (void)setSamplerState:(id)s atIndex:(NSUInteger)i { [self put:s kind:2 offset:0 at:i]; }
+- (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self put:s[i] kind:2 offset:0 at:r.location + i];
+}
+- (void *)constantDataAtIndex:(NSUInteger)i {
+    uint8_t *p = [_into contents];
+    for (uint32_t k = 0; p && k < _info.count; k++) {
+        const struct ma_member *m = &_info.member[k];
+        if (m->id == i && m->kind == 3 && _at + m->offset + m->size <= _into->_len) return p + _at + m->offset;
+    }
+    app_log("app: no constant data at index %lu of an argument buffer", i);
+    return _none;
+}
+- (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)i {
+    app_log("app: an argument buffer inside another, at index %lu, is not supported", i);
+    return nil;
+}
+@end
+static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
+    char err[500] = "no AIR";
+    id bc = app_o(fn, "bitcodeData");
+    const char *name = [[fn name] UTF8String];
+    size_t n = [bc length];
+    int rc = 1;
+    MalumAppArguments *a = [[MalumAppArguments alloc] init];
+    a->_device = dev;
+    if (n) {
+        struct ma_args *m = calloc(1, sizeof *m + n + 8);
+        m->h = (struct ma_cmd){MA_ARGS, (uint32_t)(sizeof *m + n)};
+        m->code_len = (uint32_t)n;
+        m->index = (uint32_t)index;
+        snprintf(m->name, sizeof m->name, "%s", name ? name : "");
+        memcpy(m + 1, [bc bytes], n);
+        rc = app_run((const uint8_t *)m, sizeof *m + n, err, sizeof err, &a->_info, sizeof a->_info);
+        free(m);
+    }
+    if (!rc) return a;
+    app_log("app: no argument encoder for buffer %lu of %s: %s", index, name ? name : "?", err);
+    [a release];
+    return nil;
+}
+/* Functions are Apple's objects. Their own method asks the device's compiler for reflection in a format we don't write,
+ * and stops the app without it */
+typedef id (*AppNewArgs)(id, SEL, NSUInteger);
+typedef id (*AppNewArgsReflect)(id, SEL, NSUInteger, id *);
+static AppNewArgs gAppNewArgs;
+static AppNewArgsReflect gAppNewArgsReflect;
+static int app_ours(id fn) { return [[fn device] isKindOfClass:objc_getClass("MalumAppDevice")]; }
+static id app_new_args(id self, SEL sel, NSUInteger i) {
+    return app_ours(self) ? app_arguments([self device], self, i) : gAppNewArgs(self, sel, i);
+}
+static id app_new_args_reflect(id self, SEL sel, NSUInteger i, id *r) {
+    if (!app_ours(self)) return gAppNewArgsReflect(self, sel, i, r);
+    if (r) *r = nil;
+    return app_arguments([self device], self, i);
+}
+static void app_hook_functions(void) {
+    static uint32_t done;
+    id c = objc_getClass("_MTLFunctionInternal");
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+    void *a = c ? class_getInstanceMethod(c, sel_registerName("newArgumentEncoderWithBufferIndex:")) : NULL;
+    void *b = c ? class_getInstanceMethod(c, sel_registerName("newArgumentEncoderWithBufferIndex:reflection:")) : NULL;
+    if (a) gAppNewArgs = (AppNewArgs)method_setImplementation(a, (MalumIMP)app_new_args);
+    if (b) gAppNewArgsReflect = (AppNewArgsReflect)method_setImplementation(b, (MalumIMP)app_new_args_reflect);
+    if (!a) app_log("app: argument encoders are not supported: no such method");
+}
+
 @interface MalumAppDevice : _MTLDevice { @public mach_port_t _port; uint64_t _reg; id _service, _compiler, _work; } @end
 @implementation MalumAppDevice
 RAVYN_RESOLVE_FALLBACK
@@ -1559,10 +1695,11 @@ RAVYN_RESOLVE_FALLBACK
 - (MTLSize)maxThreadsPerThreadgroup { return (MTLSize){1024, 1024, 1024}; }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (id)counterSets { return nil; }
-/* Only what works: the first common family, and none of the Mac or Apple ones, which promise compressed textures and more */
-- (BOOL)supportsFamily:(NSInteger)f { return f == 3001; }
+/* Only what works: the first common family, and none of the Mac or Apple ones, which promise compressed textures and more.
+ * WebKit is the exception (app_webgl) */
+- (BOOL)supportsFamily:(NSInteger)f { return f == 3001 || (f == 2002 && app_webgl()); }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { (void)f; return NO; }
-- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || (n == 4 && app_webgl()); }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsCounterSampling:(NSUInteger)p { (void)p; return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
@@ -1870,5 +2007,6 @@ static id malum_app_device(mach_port_t port) {
     if (!d) return nil;
     d->_port = port;
     IORegistryEntryGetRegistryEntryID(port, &d->_reg);
+    app_hook_functions();
     return d;
 }
