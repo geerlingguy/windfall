@@ -2,15 +2,13 @@
 
 A Metal driver for AMD Polaris GPUs (RX 400 and RX 500 series), the RX 6700 XT (RDNA2) and the Radeon PRO W7700
 (RDNA3), under macOS on hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and the Ampere
-Altra (Malum).
+Altra (Malum). Support for the RX 9070 XT (RDNA4) is in progress.
 
 <p align="center">
   <img src="docs/images/amd-gpu-raspberry-pi.jpg" alt="A Raspberry Pi 5 next to a Sapphire AMD Radeon graphics card" width="600">
 </p>
 
 ## Benchmark results
-
-No card had an added power limit. Higher is better.
 
 | Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB |
 |---|---:|---:|---:|---:|---:|
@@ -35,21 +33,19 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 
 ## Compatibility
 
-Tested cards:
+| | RX 460 | RX 580 | RX 6700 XT | PRO W7700 | RX 9070 XT |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Raspberry Pi 5 | ✅ | ✅ | ✅ | ✅ | Untested |
+| Ampere Altra | ✅ | ✅ | ✅ | ✅ | Untested |
+| Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ | Untested |
+| Desktop on a DisplayPort monitor | Untested | Untested | ✅ | ✅ | Untested |
+| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | Untested |
+| Metal compute | ✅ | ✅ | ✅ | ✅ | Untested |
+| Metal textures | ✅ | ✅ | ✅ | ✅ | Untested |
+| Metal graphics in apps | Untested | Untested | ✅ | ✅ | Untested |
+| Power management | ✅ | ✅ | ✅ | ✅ | Untested |
 
-| | RX 460 | RX 580 | RX 6700 XT | PRO W7700 |
-|---|:---:|:---:|:---:|:---:|
-| Raspberry Pi 5 | ✅ | ✅ | ✅ | Untested |
-| Ampere Altra | ✅ | ✅ | ✅ | ✅ |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ |
-| Desktop on a DisplayPort monitor | Untested | Untested | Untested | ✅ |
-| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ |
-| Metal compute | ✅ | ✅ | ✅ | ✅ |
-| Metal textures | ✅ | ✅ | ✅ | ✅ |
-| Metal graphics in apps | Untested | Untested | ✅ | ✅ |
-| Power management | ✅ | ✅ | ✅ | ✅ |
-
-The PRO W7700 has only DisplayPort connectors. A DisplayPort monitor (an LG Ultra HD) works at 3840x2160 and 60 Hz, and an HDMI monitor works on a passive adapter. DisplayPort on the other cards and active adapters are untested.
+The PRO W7700 has only DisplayPort connectors. An HDMI monitor needs a passive adapter.
 
 Other cards may work but are not yet verified.
 
@@ -63,6 +59,7 @@ Other cards may work but are not yet verified.
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
 | RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
+| RX 9070 | Navi 48 | 7550 | In progress |
 
 ## Install
 
@@ -70,7 +67,7 @@ Other cards may work but are not yet verified.
 
 You need:
 
-- A Polaris card or an RX 6700 XT
+- A Polaris card, an RX 6700 XT or a PRO W7700
 - macOS 27.2.1 (26B131) on a Pectin or Malum main branch from Dec 22, 2026 or later
 - For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port. With
   [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-o0thme) the port can stay empty,
@@ -101,7 +98,7 @@ Metal compute apps can now use the card. Check it with `/usr/local/windfall/pola
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
 | Show the desktop on the card's HDMI port | `sudo windfall mirror on` |
 | Let the card draw the desktop (needs a [recording](#card-recording); keep the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
-| The same on an RX 6700 XT, which needs no recording | `sudo windfall desktop on`, then restart |
+| The same on an RX 6700 XT or PRO W7700, which need no recording | `sudo windfall desktop on`, then restart |
 | Go back to the Pi's GPU for the desktop | `sudo windfall desktop off`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
 
@@ -160,6 +157,7 @@ ci/kernel/build.sh         # the kernel module for every host configuration, aga
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
 ci/gfx11_sim.sh            # the same for Navi 32
+ci/gfx12_sim.sh            # the same for Navi 48
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 
