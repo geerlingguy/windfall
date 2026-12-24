@@ -123,6 +123,8 @@
             const uint32_t *c = at(box + v - 64);
             if (reg[REG(DMU, DMCUB_SCRATCH0)] != 3 || (c[0] & 0xff) != 128) bad("odd display command", c[0]);
             for (const uint32_t d : {c[0] >> 8 & 0xff, c[0] >> 24, c[1], c[2], c[3]}) display.push_back(d);
+            if (DCN41 && (c[0] >> 8 & 0xff) == 1 && (c[1] & 0xffff) == kHdmiLink && reg[REG(DMU, OTG0_OTG_CONTROL)] >> 16 & 1)
+                bad("the link goes off under a running timing generator", c[1]);
             if ((c[0] >> 8 & 0xff) == 1) dp_command(c);
             if ((c[0] >> 8 & 0xff) == 1) reg[(c[1] & 0xff) == kLink ? LINK(DIG, _DIG_BE_CNTL) : HDMI(DIG, _DIG_BE_CNTL)] &= ~0x7f00u; // as the card did
             reg[REG(DMU, DMCUB_INBOX1_RPTR)] = v;

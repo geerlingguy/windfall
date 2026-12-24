@@ -971,9 +971,12 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
         g.wr(hub, g.rd(hub) | 1u); // HUBP_BLANK_EN
         sleep_us(40000);
         blank_dp(g);
-        if (!switch_link_off(g, port)) return false;
+        if (!DCN41 && !switch_link_off(g, port)) return false;
         g.wr(otg, g.rd(otg) & ~1u);
-        sleep_us(40000);
+        // It ends its frame only while the link's clock runs. Stopped halfway, Navi 48's next mode was black in 38 of 165 changes
+        if (!DCN41) sleep_us(40000);
+        else if (!wait_reg(g, otg, 1u << 16, 0, 100)) printf("The timing generator does not stop\n"); // OTG_CURRENT_MASTER_EN_STATE
+        if (DCN41 && !switch_link_off(g, port)) return false;
     }
 #if !DCN32
     if (!init_display(g)) return false;
