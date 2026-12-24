@@ -33,16 +33,20 @@ public:
             const auto from = Clock::now();
             uint32_t frames = 0;
             uint64_t bytes = 0;
+            double busy = 0; // seconds in the encoder
             if (r.ok)
                 printf("Video: %s, %ux%u at %.2f fps, %u kbit/s\n", q.format.hevc ? "HEVC" : "H.264", q.format.width, q.format.height,
                        double(q.format.fpsNum) / q.format.fpsDen, q.format.bitrate / 1000);
             while (send_all(fd, &r, sizeof r) && r.ok && receive_all(fd, &q, sizeof q) && q.version == video::kVersion &&
                    q.what == video::ENCODE && q.slot < video::kSlots) {
+                const auto began = Clock::now();
                 r = encode(s, q);
+                busy += std::chrono::duration<double>(Clock::now() - began).count();
                 frames += r.ok, bytes += r.bytes;
             }
             const double seconds = std::chrono::duration<double>(Clock::now() - from).count();
-            if (frames) printf("Video: %u frames in %.1f s, %llu KiB\n", frames, seconds, static_cast<unsigned long long>(bytes >> 10));
+            if (frames) printf("Video: %u frames in %.1f s, %.2f ms each to encode, %llu KiB\n", frames, seconds, busy * 1000 / frames,
+                               static_cast<unsigned long long>(bytes >> 10));
         }
         end(s);
         close(fd);

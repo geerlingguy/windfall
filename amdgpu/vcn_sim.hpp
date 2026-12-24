@@ -189,7 +189,7 @@ struct VcnSim {
                     if (b.count() % 8) b.u(0, 8 - b.count() % 8);
                     for (uint32_t i = 0; i < 256; ++i) b.u(sample(luma + (my + i / 16) * s.params[6] + mx + i % 16), 8);
                     for (uint32_t c = 0; c < 2; ++c)
-                        for (uint32_t i = 0; i < 64; ++i) b.u(sample(chroma + (my / 2 + i / 8) * s.params[7] + mx + i % 8 * 2 + c), 8);
+                        for (uint32_t i = 0; i < 64; ++i) b.u(sample(chroma + (my / 2 + i / 8) * s.params[7] * 2 + mx + i % 8 * 2 + c), 8);
                 }
         }
         const bool cabac = h264 && s.spec[1];

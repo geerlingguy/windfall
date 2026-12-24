@@ -522,11 +522,6 @@ volatile uint8_t *map_accel_vram(io_connect_t conn, uint64_t &bytes) {
 // `video`: serves the card's encoder. Its VRAM comes from the kernel's allocator, as an app's does.
 int video_service(const pectin::amdgpu::Bus &bus, const char *fwDir) {
     g_accel = open_accelerator();
-    if (!access("/tmp/windfall-video-variant", F_OK)) { // an experiment: start it once
-        const bool ok = pectin::amdgpu::gfx11_video(bus, fwDir) != nullptr;
-        printf("EXPERIMENT %s\n", ok ? "WORKS" : "fails");
-        return !ok;
-    }
     VideoHost host;
     host.vram = bus.vram;
     host.start = [&] { return pectin::amdgpu::gfx11_video(bus, fwDir); };

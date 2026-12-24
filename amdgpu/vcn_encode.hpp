@@ -270,7 +270,8 @@ public:
         }
         put(0xb, f_.hevc ? hevc_slice(key) : h264_slice(key));
         const uint64_t chroma = b.input + uint64_t(l_.pitch) * l_.height;
-        put(0xf, {key ? 2u : 1u, l_.bitstream - b.offset, hi(b.input), lo(b.input), hi(chroma), lo(chroma), l_.pitch, l_.pitch, 0,
+        // The second pitch counts pairs of U and V
+        put(0xf, {key ? 2u : 1u, l_.bitstream - b.offset, hi(b.input), lo(b.input), hi(chroma), lo(chroma), l_.pitch, l_.pitch / 2, 0,
                   key ? ~0u : recon ^ 1, recon});
         if (!f_.hevc)
             put(0x200003, {0, poc, 0, key ? 0u : sinceKey_ == 1 ? 2u : 1u, 0, 0, key ? 0 : poc - 2, ~0u, 0, 0, 0, 0, ~0u, 0, 0, 0, 0, 1});

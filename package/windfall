@@ -170,7 +170,8 @@ install_all() {
     launchd_job "$LABEL" "<string>/usr/local/windfall/windfall</string><string>start</string>"
     launchd_job "$VIDEO" "<string>/usr/local/windfall/windfall-amdgpu</string><string>--fw</string>
 <string>/usr/local/windfall/polaris-fw</string><string>video</string>" \
-        "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+        "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ProcessType</key><string>Interactive</string>"
     launchd_job "$SOUND" "<string>/usr/local/windfall/windfall-amdgpu</string><string>audio</string>" \
         "<key>MachServices</key><dict><key>$SOUND</key><true/></dict>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
