@@ -43,11 +43,12 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB.
 
 ### DisplayPort
 
-The PRO W7700 drives a real monitor at 3840x2160 and 60 Hz. The RX 6700 XT's code and active adapters have run only against a simulated monitor (`ci/gfx10_sim.sh`, `ci/gfx11_sim.sh`). On Polaris the code has not run at all.
+The PRO W7700 (on the Altra) and the RX 6700 XT (on the Pi) drive a real monitor at 3840x2160 and 60 Hz. Active adapters have run only against a simulated monitor (`ci/gfx10_sim.sh`, `ci/gfx11_sim.sh`). On Polaris the code has not run at all.
 
 - `modeset` reads what the monitor can do and its EDID over the AUX channel, then trains the slowest link that carries the mode, on all lanes. If that fails it tries faster and narrower ones ([dp_link.hpp](dp_link.hpp)).
 - A passive DisplayPort to HDMI adapter gets HDMI, up to 165 MHz unless it says more. An active one is a DisplayPort monitor to the card, and limits the modes to what it carries.
 - The fastest rate used is 5.4 Gbit/s a lane: 715 MHz with four lanes, enough for 3840x2160 at 60 Hz. On Polaris modes stop at 340 MHz.
+- On the Pi, `modeset --mode edid` picks the largest size up to 340 MHz, because the Pi's own display gets the same mode: 2560x1440 on a 4K monitor. `modeset --mode 3840x2160@60` sets 4K by hand.
 - `info` (Polaris) and `display-edid` (Navi) tell what is connected and whether the link is trained.
 - On Navi `display-watch` looks at the link once a second and trains it again when the monitor lost it, or came back on another connector. On Polaris `desk-auto.sh` does that when a cable is plugged in.
 - Missing: 8.1 Gbit/s, compression (DSC), several monitors on one connector (MST), and audio.
@@ -143,6 +144,19 @@ What the first card showed:
 - A bus reset doesn't stop the security processor. `gfx-reset` does (a mode 1 reset through the SMU); scan the PCI bus again afterwards.
 
 `--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
+
+### Navi 48 (RX 9070, RX 9070 XT)
+
+`gfx-test` passes on an RX 9070 XT under Linux on an Ampere Altra (2026-12-24, `navi48-7` and `-8`), each time from a reset, and `run-kernel` passes too (`navi48-9`, once); nothing has run under macOS. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `run-kernel`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal plug-in or `gfx-init` yet. Kernels for it come from `pectin-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
+
+- The security processor reserves its memory while the card boots; the tool asks where it is and stays below it.
+- Page table entries have another format, and the clear state is a list that only the RLC reads.
+- Compute shaders find their workgroup's number in `ttmp9` instead of an SGPR.
+- The copy engines read VRAM as compressed when they use it without a page table: the data of a write came out as one repeated value. The two `COMP_EN` bits that are set in `SDMA0_DCC_CNTL` and `SDMA1_DCC_CNTL` have to be cleared.
+- After `gfx-reset`, don't reset the bus above the card as well: its link stayed down until a power cycle. Removing the card from Linux and scanning the bus again is enough.
+- Until clock gating runs, the card draws 300 W with nothing to do. After a failed start the tool holds the engine clock at its lowest; with the start complete it idles at 9 to 10 W.
+
+`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc` (each `.bin`).
 
 ## Metal kernels
 

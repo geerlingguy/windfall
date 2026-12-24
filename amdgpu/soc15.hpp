@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// What the Navi bring-up files (gfx10.cpp, gfx11.cpp) share: waiting, VRAM access and amdgpu's firmware files.
+// What the Navi bring-up files (gfx10.cpp to gfx12.cpp) share: waiting, VRAM access and amdgpu's firmware files.
 #include "gfx10.hpp"
 
 #include <algorithm>
@@ -82,9 +82,10 @@ inline uint64_t low_vram(const Card &g) {
     return most < g.memBytes ? most : g.memBytes;
 }
 
-inline bool fill_client_table(const Card &g, uint64_t table, uint64_t tableEnd) {
+// leaf: the bit that ends the walk at a 2 MiB page (AMDGPU_PDE_PTE; GFX12 has it elsewhere).
+inline bool fill_client_table(const Card &g, uint64_t table, uint64_t tableEnd, uint64_t leaf = 1ull << 54) {
     // Shaders run in VMID 1, whose table maps all of VRAM at its MC address, so one address works in both VMIDs. One
-    // level of 2 MiB pages (AMDGPU_PDE_PTE, fragment 9), MTYPE_NC as Linux has it; everything else faults.
+    // level of 2 MiB pages (fragment 9), MTYPE_NC as Linux has it; everything else faults.
     const uint64_t vmEnd = g.fbMc + g.memBytes;
     if (table + vmEnd / kHugePage * 8 > tableEnd) {
         printf("VRAM lies too high for the page table (MC 0x%llx)\n", (unsigned long long)g.fbMc);
@@ -99,7 +100,7 @@ inline bool fill_client_table(const Card &g, uint64_t table, uint64_t tableEnd) 
     }
     const uint64_t low = low_vram(g);
     for (uint64_t va = 0; va < vmEnd; va += kHugePage) {
-        constexpr uint64_t bits = 0x71 | 9u << 7 | 1ull << 54;
+        const uint64_t bits = 0x71 | 9u << 7 | leaf;
         const uint64_t e = va >= g.fbMc                 ? g.pa(va - g.fbMc) | bits
                            : va >= host && va < hostEnd ? va | bits | 6
                            : va && va < low             ? g.pa(va) | bits

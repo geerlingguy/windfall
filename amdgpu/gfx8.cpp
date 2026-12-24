@@ -1486,7 +1486,7 @@ struct Kernel {
 };
 
 bool load_paco(const char *path, Kernel &k, const Bus &bus) {
-    const uint32_t gfx = bus.gfx11 ? PACO_GFX11 : bus.gfx10 ? PACO_GFX10 : PACO_GFX8;
+    const uint32_t gfx = bus.gfx12 ? PACO_GFX12 : bus.gfx11 ? PACO_GFX11 : bus.gfx10 ? PACO_GFX10 : PACO_GFX8;
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
