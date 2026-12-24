@@ -520,6 +520,7 @@ int client_run_kernel(const char *path, const char *check) {
     bus.area = info[4];
     bus.gfx10 = kernel_caps() & WF_CAP_GFX10;
     bus.gfx11 = kernel_caps() & WF_CAP_GFX11;
+    bus.gfx12 = kernel_caps() & WF_CAP_GFX12;
     return pectin::amdgpu::gfx_client_run_kernel(bus, path, check);
 }
 
@@ -3034,8 +3035,9 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 
 // Navi 48: posting, the state of its blocks, and the graphics engine's first tests (gfx12.cpp).
 int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir,
-               const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile, const char *path, const char *check) {
-    const pectin::amdgpu::Bus bus = navi_bus(dev);
+               const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile, const char *path, const char *check,
+               const char *card) {
+    pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
     uint16_t at = 0;
@@ -3044,7 +3046,13 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         die("the VBIOS has no firmware information table of version 3.4 or later");
     vbios.capability = rom.u32(at + 16u); // the same places in atom_firmware_info_v3_4 and v3_5
     vbios.reservedKb = rom.u32(at + 84u);
+    vbios.engineClock = rom.u32(at + 8u);
+    vbios.memoryClock = rom.u32(at + 12u);
     const uint32_t scratch7 = rom.u32(at + 24u) + 7;
+    uint16_t smu = 0;
+    uint8_t smuRev = 0;
+    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &smuRev, nullptr) && (smuRev == 3 || smuRev == 4))
+        vbios.refClock = rom.u32(smu + 16u); // core_refclk_10khz, in the same place in both
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -3056,8 +3064,14 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "gfx-test") return pectin::amdgpu::gfx12_ring_test(bus, fwDir, vbios, power);
     if (cmd == "clocks") return pectin::amdgpu::gfx12_clocks(bus, sclkMHz, mclkMHz, profile);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx12_run_kernel(bus, fwDir, vbios, path, check);
+    if (cmd == "gfx-init") {
+        host_window(bus);
+        pectin::amdgpu::Handoff h{};
+        if (const int r = pectin::amdgpu::gfx12_init(bus, fwDir, vbios, power, h)) return r;
+        return start_done(h, !card || pectin::amdgpu::gfx12_write_card(bus, fwDir, vbios, card));
+    }
     if (cmd == "gfx-reset") return pectin::amdgpu::gfx12_reset(bus);
-    if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, clocks, gfx-status, gfx-test, run-kernel and gfx-reset)", cmd.c_str());
+    if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
 
@@ -3213,7 +3227,7 @@ int main(int argc, char **argv) {
 
     if (navi48) {
         const int r = run_navi48(dev, ctx, cmd, fwDir, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
-                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, video.path, check);
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, video.path, check, cardFile);
         atom::destroy(ctx);
         return r;
     }

@@ -266,7 +266,8 @@ void set_vram_size(Accel *a, uint32_t mib) {
 
 IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     const uint64_t dwords = in[1];
-    const bool gfx10 = inputs >= 14 && (in[8] == 10 || in[8] == 11), gfx11 = gfx10 && in[8] == 11;
+    const bool gfx10 = inputs >= 14 && in[8] >= 10 && in[8] <= 12;
+    const uint32_t newer = !gfx10 ? 0u : in[8] == 11 ? WF_CAP_GFX11 : in[8] == 12 ? WF_CAP_GFX12 : 0u;
     if (gfx10) {
         for (unsigned i = 9; i <= 12; ++i)
             if (in[i] >= 0xffff) return kIOReturnBadArgument; // 256 KiB: the smallest register BAR of these cards
@@ -288,7 +289,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->dcnPipe = a->dcnRate = 0;
     a->dcnHeld = false;
 #endif
-    a->caps = (a->caps & ~(WF_CAP_GFX10 | WF_CAP_GFX11)) | (gfx10 ? WF_CAP_GFX10 : 0u) | (gfx11 ? WF_CAP_GFX11 : 0u);
+    a->caps = (a->caps & ~(WF_CAP_GFX10 | WF_CAP_GFX11 | WF_CAP_GFX12)) | (gfx10 ? WF_CAP_GFX10 : 0u) | newer;
     a->rptrReg = gfx10 ? uint32_t(in[9]) : kRb0Rptr;
     a->wptrReg = gfx10 ? uint32_t(in[10]) : kRb0Wptr;
     a->hdpFlushReg = gfx10 ? uint32_t(in[11]) : kHdpFlush;
@@ -345,7 +346,7 @@ IOReturn submit(Accel *a, uint64_t ib, uint64_t dwords, uint64_t *seq) {
     *seq = ++a->seq;
     if (a->gfx10) {
         uint32_t release[WF10_PACKET_DWORDS];
-        const unsigned n = wf10_release(release, WF10_CACHE_FLUSH_AND_INV_TS, 1, fence, a->seq);
+        const unsigned n = (a->caps & WF_CAP_GFX12 ? wf12_release : wf10_release)(release, WF10_CACHE_FLUSH_AND_INV_TS, 1, fence, a->seq);
         for (unsigned i = 0; i < n; ++i) emit(release[i]);
     } else {
         emit(packet3(kEventWriteEop, 4));
@@ -619,7 +620,8 @@ constexpr uint8_t kName[][2] = { // revision, device index << 5 | suffix index
     {0xc7, 77}, {0xcf, 78}, {0xd7, 78}, {0xe0, 79}, {0xe1, 80}, {0xe3, 67}, {0xe7, 75}, {0xeb, 74}, {0xef, 76},
     {0xf7, 81}, {0xff, 79}, {0xe7, 114}, {0xef, 115}};
 void model_name(char *out, uint16_t device, uint8_t revision) {
-    const char *suffix = device == 0x73df && revision == 0xc1 ? "RX 6700 XT" : device == 0x7470 ? "PRO W7700" : kSuffix[9];
+    const char *suffix = device == 0x73df && revision == 0xc1 ? "RX 6700 XT" : device == 0x7470 ? "PRO W7700"
+                       : device == 0x7550 && revision == 0xc0 ? "RX 9070 XT" : device == 0x7550 && revision == 0xc3 ? "RX 9070" : kSuffix[9];
     for (const auto &n : kName)
         if (n[0] == revision && device == kDevice[n[1] >> 5]) suffix = kSuffix[n[1] & 0x1f];
     const char *prefix = "AMD Radeon ";
@@ -693,7 +695,7 @@ constexpr uint32_t kCnvcCurMode = 7u << 4, kCnvcCurPremultiplied = 2u << 4;
 
 // Finds the pipe windfall-amdgpu's modeset switched on.
 bool dcn_ready(Accel *a) {
-    if (a->dcnHeld) return false;
+    if (a->dcnHeld || a->caps & WF_CAP_GFX12) return false; // Navi 48's display registers are elsewhere
     const bool navi32 = a->caps & WF_CAP_GFX11;
     for (uint32_t p = 0; !a->dcnPipe && p < (navi32 ? kDcn32Pipes : kDcnPipes); ++p) {
         if (!(rd(a, kOtgControl + p * kOtgStride) & kOtgCurrentMasterEn) || !rd(a, kHubpViewport + p * kHubpStride))

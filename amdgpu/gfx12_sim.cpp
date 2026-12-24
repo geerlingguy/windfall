@@ -390,12 +390,18 @@ struct Card {
             for (size_t k = 0; k < b.base.size(); ++k) p32(o + 8 + wide * k, b.base[k]);
             o += 8 + wide * uint32_t(b.base.size());
         }
+        for (uint32_t i = 0; i < 16; ++i, o += 8) p16(o, 150), t[o + 2] = uint8_t(i), t[o + 4] = 8; // memory controllers
         p16(20, o);
         p32(o, 0x4347), p16(o + 4, 1), p16(o + 6, 2);
-        const uint32_t gc[] = {4, 4, 0, 8}; // four engines of eight WGPs; the rest is left out
+        const uint32_t gc[] = {4, 4, 0, 4}; // four engines of eight WGPs; the rest is left out
         for (uint32_t i = 0; i < 4; ++i) p32(o + 12 + 4 * i, gc[i]);
         p32(o + 12 + 4 * 16, 2);
+        const uint32_t caches[] = {32, 1, 32, 16, 1, 256, 8192}; // KiB where they are sizes
+        for (uint32_t i = 0; i < 7; ++i) p32(o + 12 + 4 * (23 + i), caches[i]);
         o += 12 + 30 * 4;
+        p16(44, o);
+        p32(o, 0x4c4c414d), p16(o + 4, 1), p32(o + 12, 0x400000);
+        o += 48;
         p16(10, o);
         uint32_t sum = 0;
         for (uint32_t i = 10; i < o; ++i) sum += t[i];
@@ -522,6 +528,34 @@ int main(int argc, char **argv) {
         Card card{NONE};
         const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
         check("a client's command buffer", !pectin::amdgpu::gfx12_run_kernel(bus, argv[1], vbios, "", "") && !card.problems);
+    }
+    { // What the kernel and radeonsi get
+        Card card{NONE};
+        pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
+        bus.hostBus = 0xa4c00000, bus.hostBytes = 768ull << 20;
+        pectin::amdgpu::Handoff h{};
+        const std::string path = std::string(argv[1]) + "/card";
+        vbios.refClock = 10000;
+        bool pass = !pectin::amdgpu::gfx12_init(bus, argv[1], vbios, {}, h) && h.gfx == 12 && h.fbMc == kFbMc &&
+                    h.clientOffset + h.clientBytes <= kBar && *card.at(kFbMc + h.fenceOffset) == h.fence;
+        pass = pass && uint64_t(h.vramMiB) << 20 <= kReservedMoreAt; // the kernel gives out VRAM up to there
+        // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
+        pass = pass && card.virt(1, 512ull << 20) == card.at(kFbMc + (512ull << 20));
+        const uint32_t lo = REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32);
+        const uint64_t entry = ((uint64_t(card.reg[lo + 1]) << 32 | card.reg[lo]) & ~0xfffull) - kFbPa + kFbMc + (bus.hostBus >> 21) * 8;
+        pass = pass && (*card.at(entry) & ~0xf80u) == (uint32_t(bus.hostBus) | 0x77) && *card.at(entry + 4) == 1u << 31;
+        // Array 3 is off, and with it its two render backends
+        card.reg[REG(GC, GRBM_CC_GC_SA_UNIT_DISABLE)] = 1u << 3 << GRBM_CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
+        pass = pass && pectin::amdgpu::gfx12_write_card(bus, argv[1], vbios, path.c_str()) && !card.problems;
+        std::string text;
+        if (FILE *in = fopen(path.c_str(), "r")) {
+            for (int c; (c = fgetc(in)) != EOF;) text += char(c);
+            fclose(in);
+        }
+        for (const char *line : {"gc_version 12 0 1\n", "gl2c_kib 8192\n", "l3_mib 64\n", "vram_mib 16368\n", "low_vram_mib 2636\n",
+                                 "wgps 1 0 0xf\n", "wgps 1 1 0x0\n", "wgps 3 1 0xf\n", "rb_mask 0xff3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
+            if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
+        check("the hand-over to the kernel", pass && !card.problems);
     }
     { // Looking at a card that is only posted must not touch its graphics engine.
         Card card{NONE};
