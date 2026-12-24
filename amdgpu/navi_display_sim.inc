@@ -6,10 +6,19 @@
 #define LINK(block, name) REG(DMU, block##2##name)
 #define DP_PINS(name) REG(DMU, DC_GPIO_DDC3_##name)
     static constexpr uint32_t kLink = 2;
+#define HDMI(block, name) REG(DMU, block##3##name) // the adapter is on link D
+    static constexpr uint32_t kHdmiLink = 3;
 #else
 #define LINK(block, name) REG(DMU, block##4##name)
 #define DP_PINS(name) REG(DMU, DC_GPIO_DDC5_##name)
     static constexpr uint32_t kLink = 4;
+#define HDMI(block, name) REG(DMU, block##0##name) // the adapter is on link A
+    static constexpr uint32_t kHdmiLink = 0;
+#endif
+#if DCN41 // the front end that sends to the DisplayPort monitor
+#define FRONT LINK
+#else
+#define FRONT(block, name) REG(DMU, block##0##name)
 #endif
     std::vector<uint32_t> display; // the display firmware's commands: sub type, size, then the first payload dwords
     std::vector<uint8_t> i2c;
@@ -51,16 +60,16 @@
             bad("an AUX request on pins that are DDC lines", v);
         const uint32_t back = reg[LINK(DIG, _DIG_BE_CNTL)];
 #if DCN41
-        const uint32_t ends[] = {reg[LINK(DIG, _DIG_BE_CLK_CNTL)], reg[REG(DMU, DIG0_DIG_FE_CLK_CNTL)]}; // mode 0 with a clock
-        dp.fed = back >> 8 & 1 && (ends[0] & 0x17) == 0x10 && (ends[1] & 0x17) == 0x10 && reg[LINK(DIG, _DIG_BE_EN_CNTL)] & 1 &&
-                 reg[REG(DMU, DIG0_DIG_FE_EN_CNTL)] & 1 && reg[REG(DMU, DIG0_STREAM_MAPPER_CONTROL)] == kLink &&
-                 (reg[REG(DMU, SYMCLKA_CLOCK_ENABLE)] & 0x710) == (kLink << 8 | 0x10);
+        const uint32_t ends[] = {reg[LINK(DIG, _DIG_BE_CLK_CNTL)], reg[FRONT(DIG, _DIG_FE_CLK_CNTL)]}; // mode 0 with a clock
+        dp.fed = back >> (8 + kLink) & 1 && (ends[0] & 0x17) == 0x10 && (ends[1] & 0x17) == 0x10 && reg[LINK(DIG, _DIG_BE_EN_CNTL)] & 1 &&
+                 reg[FRONT(DIG, _DIG_FE_EN_CNTL)] & 1 && reg[FRONT(DIG, _STREAM_MAPPER_CONTROL)] == kLink &&
+                 (reg[REG(DMU, SYMCLKA_CLOCK_ENABLE) + kLink] & 0x710) == (kLink << 8 | 0x10);
 #else
         dp.fed = back >> 8 & 1 && !(back >> 16 & 7);
 #endif
         dp.pattern = reg[LINK(DP, _DP_LINK_CNTL)] >> 4 & 1 ? 0 : uint8_t(reg[LINK(DP, _DP_DPHY_TRAINING_PATTERN_SEL)] + 1);
         dp.write(aux(), reg, r, v);
-        if (r == REG(DMU, DP0_DP_VID_STREAM_CNTL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
+        if (r == FRONT(DP, _DP_VID_STREAM_CNTL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
     }
     void dp_command(const uint32_t *c) { // the display firmware's transmitter command
         const uint8_t link = c[1] & 0xff, action = c[1] >> 8 & 0xff, what = c[1] >> 16 & 0xff, lanes = uint8_t(c[1] >> 24);
@@ -86,7 +95,7 @@
         if (r == REG(DMU, OTG0_OTG_CLOCK_CONTROL)) reg[r] = v | (v & 1) << 8;
         if (r == REG(DMU, OTG0_OTG_CONTROL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
         if (r == REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK)) reg[r] = v | (v & 1) << 8;
-        if (r == REG(DMU, DIG0_DIG_FIFO_CTRL0)) reg[r] = v | (v >> 1 & 1) << 20;
+        if (r == HDMI(DIG, _DIG_FIFO_CTRL0) || r == FRONT(DIG, _DIG_FIFO_CTRL0)) reg[r] = v | (v >> 1 & 1) << 20;
         if (r == REG(DMU, DMCUB_CNTL2) && !(v & 1) && reg[REG(DMU, DMCUB_CNTL)] >> 16 & 1) {
             if (std::find(loaded.begin(), loaded.end(), GFX_FW_TYPE_DMUB) == loaded.end()) bad("the display controller starts without its firmware", v);
             if (reg[REG(DMU, MMHUBBUB_SOFT_RESET)] & 1u << 8) bad("the display controller's memory is in reset", v);
@@ -98,7 +107,7 @@
             if (reg[REG(DMU, DMCUB_SCRATCH0)] != 3 || (c[0] & 0xff) != 128) bad("odd display command", c[0]);
             for (const uint32_t d : {c[0] >> 8 & 0xff, c[0] >> 24, c[1], c[2], c[3]}) display.push_back(d);
             if ((c[0] >> 8 & 0xff) == 1) dp_command(c);
-            if ((c[0] >> 8 & 0xff) == 1) reg[c[1] & 0xff ? LINK(DIG, _DIG_BE_CNTL) : REG(DMU, DIG0_DIG_BE_CNTL)] &= ~0x100u; // as the card did
+            if ((c[0] >> 8 & 0xff) == 1) reg[(c[1] & 0xff) == kLink ? LINK(DIG, _DIG_BE_CNTL) : HDMI(DIG, _DIG_BE_CNTL)] &= ~0x7f00u; // as the card did
             reg[REG(DMU, DMCUB_INBOX1_RPTR)] = v;
         }
         if (r == REG(MP1, MP1_SMN_C2PMSG_74)) { // the display driver's mailbox
@@ -115,7 +124,7 @@
 void put_connectors(pectin::amdgpu::Gfx10Vbios &vbios) {
     static std::vector<uint8_t> objects(58), pins(4 + 4 * 8);
     objects[0] = 58, objects[2] = 1, objects[3] = 5, objects[6] = 2;
-    const uint16_t paths[] = {0x3213, 40, DCN41 ? 0x2120 : 0x2121, 0, 0, 0, 0x400, 0, 0x3113, 49, 0x211e, 0, 0, 0, 0x400, 0};
+    const uint16_t paths[] = {0x3213, 40, DCN41 ? 0x2120 : 0x2121, 0, 0, 0, 0x400, 0, 0x3113, 49, DCN41 ? 0x2220 : 0x211e, 0, 0, 0, 0x400, 0};
     const uint8_t records[] = {1, 4, 0x94, 0, 2, 4, 1, 0, 0xff, 1, 4, 0x93, 0, 2, 4, 4, 0, 0xff};
     memcpy(&objects[8], paths, sizeof paths), memcpy(&objects[40], records, sizeof records);
     const auto pin = [&](unsigned i, uint32_t r, uint8_t shift, uint8_t id) {
@@ -127,13 +136,15 @@ void put_connectors(pectin::amdgpu::Gfx10Vbios &vbios) {
     vbios.connectors = objects.data(), vbios.gpioPins = pins.data(), vbios.rom = objects.data(), vbios.romBytes = 58;
 }
 
-constexpr uint32_t kHdmiBack = DCN41 ? 0 : 3u << 16; // DIG_MODE, elsewhere on DCN 4.0.1
+constexpr uint32_t kHdmiMode = DCN41 ? 0 : 3u << 16; // elsewhere on DCN 4.0.1
+constexpr uint32_t kHdmiBack = 0x100u << Card::kHdmiLink | kHdmiMode; // the front end with the link's number, or the first
 
 // A mode as Linux sets it for that adapter.
 bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
     if (pectin::amdgpu::NAVI(display_edid)(bus, vbios)) return false;
     // Linux's commands and registers for this monitor on a W7700 or RX 9070 XT, where this code means to write the same
-    const std::vector<uint32_t> want{2, 16, 1485000, 0x00031e14, 0, 0, 12, 0x04030f00, 14850, 2, 1, 60, 0x04030100, 14850, 4};
+    const std::vector<uint32_t> want{2, 16, 1485000, DCN41 ? 0x00032017u : 0x00031e14u, 0,
+                                     0, 12, 0x04030f00 | Card::kHdmiLink, 14850, 2, 1, 60, 0x04030100 | Card::kHdmiLink, 14850, 4};
     const auto is = [&](std::initializer_list<std::pair<uint32_t, uint32_t>> values) {
         bool ok = true;
         for (const auto &[r, v] : values)
@@ -154,8 +165,8 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
              {REG(DMU, HUBPREQ0_PER_LINE_DELIVERY), 0x286}, {REG(DMU, HUBPREQ0_DCN_TTU_QOS_WM), 0xb920000},
              {REG(DMU, HUBPREQ0_DCN_SURF0_TTU_CNTL0), 0x8005631}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 0x77f},
              {REG(DMU, DSCL0_RECOUT_SIZE), 0x4380780}, {REG(DMU, DENTIST_DISPCLK_CNTL), 0x58180058},
-             {REG(DMU, DIG0_DIG_BE_CNTL), (0x30000100 | kHdmiBack)}, {REG(DMU, DIG0_HDMI_CONTROL), 0x19},
-             {REG(DMU, DIG0_DIG_FIFO_CTRL0), 0x1d}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0},
+             {HDMI(DIG, _DIG_BE_CNTL), 0x30000000 | kHdmiBack}, {HDMI(DIG, _HDMI_CONTROL), 0x19},
+             {HDMI(DIG, _DIG_FIFO_CTRL0), 0x1d}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0},
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
     // The adapter carries no more than 165 MHz, so 1440p isn't offered
@@ -189,16 +200,16 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
     plug(true);
     if (NAVI(display_edid)(bus, vbios)) return fail("no EDID");
     c.display.clear();
-    const std::vector<uint32_t> want{1, 60, 0x04030000, 0, 4, // the adapter's link off, then 4 lanes at 2.7 Gbit/s and their drive
+    const std::vector<uint32_t> want{1, 60, 0x04030000 | Card::kHdmiLink, 0, 4, // the adapter's link off, then 4 lanes at 2.7 Gbit/s and their drive
                                      1, 60, 0x04000100 | Card::kLink, 27000, 1, 1, 60, 0x04000b00 | Card::kLink, 27000, 1, 1, 60, 0x04090b00 | Card::kLink, 27000, 1,
                                      1, 60, 0x04090b00 | Card::kLink, 27000, 1};
     if (NAVI(modeset)(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives() || c.display != want ||
         !is({{REG(DMU, DP_DTO0_PHASE), 241500000}, {REG(DMU, DP_DTO0_MODULO), DCN41 ? 720000000 : 716666000}, {REG(DMU, OTG0_PIXEL_RATE_CNTL), 0x1010},
-             {REG(DMU, OTG_PIXEL_RATE_DIV), DCN41 ? 1 : 6}, {LINK(DIG, _DIG_BE_CNTL), 0x100}, {REG(DMU, DIG0_DIG_BE_CNTL), (0x30000000 | kHdmiBack)},
-             {LINK(DP, _DP_CONFIG), 3}, {REG(DMU, DP0_DP_MSA_TIMING_PARAM1), 2720u << 16 | 1481},
-             {REG(DMU, DP0_DP_MSA_TIMING_PARAM2), 112u << 16 | 38}, {REG(DMU, DP0_DP_MSA_TIMING_PARAM3), 32u << 16 | 1u << 15 | 5},
-             {REG(DMU, DP0_DP_MSA_TIMING_PARAM4), 2560u << 16 | 1440}, {REG(DMU, DP0_DP_VID_N), 0x8000},
-             {REG(DMU, DP0_DP_VID_M), 29309}, {REG(DMU, DP0_DP_VID_STREAM_CNTL), 0x10001}, {REG(DMU, DP0_DP_STEER_FIFO), DCN41}}))
+             {REG(DMU, OTG_PIXEL_RATE_DIV), DCN41 ? 1 : 6}, {LINK(DIG, _DIG_BE_CNTL), DCN41 ? 0x400 : 0x100}, {HDMI(DIG, _DIG_BE_CNTL), 0x30000000 | kHdmiMode},
+             {LINK(DP, _DP_CONFIG), 3}, {FRONT(DP, _DP_MSA_TIMING_PARAM1), 2720u << 16 | 1481},
+             {FRONT(DP, _DP_MSA_TIMING_PARAM2), 112u << 16 | 38}, {FRONT(DP, _DP_MSA_TIMING_PARAM3), 32u << 16 | 1u << 15 | 5},
+             {FRONT(DP, _DP_MSA_TIMING_PARAM4), 2560u << 16 | 1440}, {FRONT(DP, _DP_VID_N), 0x8000},
+             {FRONT(DP, _DP_VID_M), 29309}, {FRONT(DP, _DP_VID_STREAM_CNTL), 0x10001}, {FRONT(DP, _DP_STEER_FIFO), DCN41}}))
         return fail("2560x1440 is not set as it should be");
 
     // The picture is there already. Then the monitor loses the link, is unplugged (the adapter takes over), and comes back.
@@ -212,7 +223,7 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
         ++rounds;
         if (rounds == 5) wrong |= held != 0, c.dp.forget();                         // the poll in round 11 finds that
         if (rounds == 14) wrong |= held != 1 || !c.dp.receives(), plug(false);
-        if (rounds == 18) wrong |= c.reg[REG(DMU, DIG0_DIG_BE_CNTL)] != (0x30000100 | kHdmiBack) || c.reg[LINK(DIG, _DIG_BE_CNTL)] & 0x7f00;
+        if (rounds == 18) wrong |= c.reg[HDMI(DIG, _DIG_BE_CNTL)] != (0x30000000 | kHdmiBack) || c.reg[LINK(DIG, _DIG_BE_CNTL)] & 0x7f00;
         return {0, 0, 0, 0};
     };
     if (NAVI(display_watch)(bus, dir, vbios, host, 20) || wrong || held != 2 || offered != 2) return fail("lost links and cables");
@@ -250,7 +261,7 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
     // Back to the passive adapter
     plug(false), c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
     return !NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60}) && !c.dp.problems &&
-           is({{REG(DMU, OTG0_PIXEL_RATE_CNTL), 0}, {REG(DMU, DIG0_DIG_BE_CNTL), (0x30000100 | kHdmiBack)}, {LINK(DIG, _DIG_BE_CNTL), 0},
-               {REG(DMU, DP0_DP_VID_STREAM_CNTL), 0x200}});
+           is({{REG(DMU, OTG0_PIXEL_RATE_CNTL), 0}, {HDMI(DIG, _DIG_BE_CNTL), 0x30000000 | kHdmiBack}, {LINK(DIG, _DIG_BE_CNTL), 0},
+               {FRONT(DP, _DP_VID_STREAM_CNTL), 0x200}});
 }
 #endif

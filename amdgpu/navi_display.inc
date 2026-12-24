@@ -412,8 +412,13 @@ bool set_pixel_clock(const Gpu &g, const Port &port, uint32_t khz) { // set_pixe
     p[5] = port.encoder, p[6] = uint8_t(encoder_mode(khz));
     return dmub_command(g, "pixel clock", kDmubVbios, 2, p, sizeof p); // crtc_id 0, no deep color
 }
-bool set_up_encoder(const Gpu &g, uint32_t khz) { // encoder_control_digx_v1_5
-    uint8_t p[12] = {0, 0x0f, uint8_t(encoder_mode(khz)), 4};  // DIG0, ATOM_ENCODER_CMD_STREAM_SETUP, 4 lanes
+// The front end that sends to a link: the first, but on DCN 4.0.1 the one with the link's number, as in Linux. There
+// HDMI on link D was noise or nothing with the first one (navi48-13, -14).
+constexpr uint32_t front_of(uint32_t phy) { return DCN41 ? phy : 0; }
+#define FRONT(block, name) DCN_REG(block, name, front_of(port.phy))
+
+bool set_up_encoder(const Gpu &g, const Port &port, uint32_t khz) { // encoder_control_digx_v1_5
+    uint8_t p[12] = {uint8_t(front_of(port.phy)), 0x0f, uint8_t(encoder_mode(khz)), 4}; // ATOM_ENCODER_CMD_STREAM_SETUP, 4 lanes
     const uint32_t clk = khz / 10;
     memcpy(p + 4, &clk, 4);
     p[8] = 2; // PANEL_8BIT_PER_COLOR
@@ -423,7 +428,7 @@ bool transmitter(const Gpu &g, const Port &port, bool on, uint32_t khz) { // tra
     uint8_t p[60] = {uint8_t(port.phy), on, uint8_t(encoder_mode(khz)), 4};
     const uint32_t clk = khz / 10;
     memcpy(p + 4, &clk, 4);
-    p[8] = uint8_t(port.hpd + 1), p[9] = !DCN32; // front end DIG0; on DCN 3.2 the driver connects it (connect_link)
+    p[8] = uint8_t(port.hpd + 1), p[9] = !DCN32; // front end DIG0; from DCN 3.2 on the driver connects it (connect_link)
     return dmub_command(g, on ? "transmitter on" : "transmitter off", kDmubVbios, 1, p, sizeof p);
 }
 // The same for DisplayPort: 0 off, 1 on, 11 with the drive for each lane (ATOM_TRANSMITTER_ACTION_SETUP_VSEMPH).
@@ -683,9 +688,9 @@ bool set_display_clocks(const Gpu &g, uint32_t khz) {
 }
 
 // HDMI mode's own packets, and scrambling above 340 MHz (enc3_stream_encoder_hdmi_set_stream_attribute, vpg3).
-void set_up_hdmi(const Gpu &g, const windfall::Mode &m) {
-    const uint32_t control = REG(DMU, DIG0_HDMI_CONTROL), vbi = REG(DMU, DIG0_HDMI_VBI_PACKET_CONTROL);
-    const uint32_t generic = REG(DMU, DIG0_HDMI_GENERIC_PACKET_CONTROL0), gc = REG(DMU, DIG0_HDMI_GC);
+void set_up_hdmi(const Gpu &g, const Port &port, const windfall::Mode &m) {
+    const uint32_t control = FRONT(DIG, HDMI_CONTROL), vbi = FRONT(DIG, HDMI_VBI_PACKET_CONTROL);
+    const uint32_t generic = FRONT(DIG, HDMI_GENERIC_PACKET_CONTROL0), gc = FRONT(DIG, HDMI_GC);
     const bool hdmi = encoder_mode(m.clock) == kHdmi, fast = m.clock > kUnscrambledMax;
     // KEEPOUT_MODE, NO_EXTRA_NULL_PACKET_FILLED, PACKET_GEN_VERSION; DATA_SCRAMBLE_EN, CLOCK_CHANNEL_RATE
     g.wr(control, (g.rd(control) & ~0x31000006u) | 0x19 | (fast ? 6 : 0));
@@ -703,14 +708,14 @@ void set_up_hdmi(const Gpu &g, const windfall::Mode &m) {
     uint8_t sum = 0;
     for (const uint8_t v : p) sum = uint8_t(sum + v);
     p[4] = uint8_t(-sum);
-    g.wr(REG(DMU, VPG0_VPG_GENERIC_PACKET_ACCESS_CTRL), 0);
+    g.wr(FRONT(VPG, VPG_GENERIC_PACKET_ACCESS_CTRL), 0);
     for (unsigned i = 0; i < 9; ++i) {
         uint32_t v;
         memcpy(&v, p + 4 * i, 4);
-        g.wr(REG(DMU, VPG0_VPG_GENERIC_PACKET_DATA), v);
+        g.wr(FRONT(VPG, VPG_GENERIC_PACKET_DATA), v);
     }
-    g.wr(REG(DMU, VPG0_VPG_GSP_IMMEDIATE_UPDATE_CTRL), 1);
-    const uint32_t line = REG(DMU, DIG0_HDMI_GENERIC_PACKET_CONTROL1);
+    g.wr(FRONT(VPG, VPG_GSP_IMMEDIATE_UPDATE_CTRL), 1);
+    const uint32_t line = FRONT(DIG, HDMI_GENERIC_PACKET_CONTROL1);
     g.wr(line, (g.rd(line) & 0xffff0000u) | 2);
     g.wr(generic, g.rd(generic) | 3); // GENERIC0_SEND, _CONT
 }
@@ -719,12 +724,12 @@ void update(const Gpu &g, uint32_t reg, uint32_t clear, uint32_t set) { g.wr(reg
 
 #if DCN32
 // The front end's buffer between the pixel clock and the link's (enc32_reset_fifo, enc32_enable_fifo).
-void restart_fifo(const Gpu &g) {
-    const uint32_t r = REG(DMU, DIG0_DIG_FIFO_CTRL0), level = 7u << 2; // READ_START_LEVEL
+void restart_fifo(const Gpu &g, const Port &port) {
+    const uint32_t r = FRONT(DIG, DIG_FIFO_CTRL0), level = 7u << 2; // READ_START_LEVEL
 #if DCN41
-    const bool clocked = g.rd(REG(DMU, DIG0_DIG_FE_CLK_CNTL)) >> 11 & 1; // DIG_FE_SYMCLK_FE_G_CLOCK_ON
+    const bool clocked = g.rd(FRONT(DIG, DIG_FE_CLK_CNTL)) >> 11 & 1; // DIG_FE_SYMCLK_FE_G_CLOCK_ON
 #else
-    const bool clocked = g.rd(REG(DMU, DIG0_DIG_FE_CNTL)) >> 24 & 1;   // DIG_SYMCLK_FE_ON
+    const bool clocked = g.rd(FRONT(DIG, DIG_FE_CNTL)) >> 24 & 1;   // DIG_SYMCLK_FE_ON
 #endif
     for (const uint32_t reset : {2u, 0u}) {
         g.wr(r, level | reset);
@@ -737,12 +742,12 @@ void restart_fifo(const Gpu &g) {
 // Both ends have clocks, modes and switches of their own (dcn401_link_encoder_setup, dccg401_enable_symclk_se,
 // enc401_stream_encoder_enable, _map_to_link).
 void connect_ends(const Gpu &g, const Port &port, uint32_t mode) {
-    update(g, REG(DMU, SYMCLKA_CLOCK_ENABLE), 7u << 8, port.phy << 8 | 1u << 4); // SYMCLKA_FE_SRC_SEL, _EN
-    update(g, REG(DMU, DIG0_STREAM_MAPPER_CONTROL), 7, port.phy);
-    update(g, REG(DMU, DIG0_DIG_FE_CNTL), 7, 1u << 8);          // DIG_SOURCE_SELECT; bit 8 as in connect_link
-    update(g, REG(DMU, DIG0_DIG_FE_CLK_CNTL), 7, mode | 1u << 4); // DIG_FE_MODE, _CLK_EN
-    g.wr(REG(DMU, DIG0_DIG_FE_EN_CNTL), 1);
-    g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 1u << 8);
+    update(g, REG(DMU, SYMCLKA_CLOCK_ENABLE) + front_of(port.phy), 7u << 8, port.phy << 8 | 1u << 4); // SYMCLKA_FE_SRC_SEL, _EN
+    update(g, FRONT(DIG, STREAM_MAPPER_CONTROL), 7, port.phy);
+    update(g, FRONT(DIG, DIG_FE_CNTL), 7, 1u << 8);          // DIG_SOURCE_SELECT; bit 8 as in connect_link
+    update(g, FRONT(DIG, DIG_FE_CLK_CNTL), 7, mode | 1u << 4); // DIG_FE_MODE, _CLK_EN
+    g.wr(FRONT(DIG, DIG_FE_EN_CNTL), 1);
+    g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 1u << (8 + front_of(port.phy)));
     update(g, DCN_REG(DIG, DIG_BE_CLK_CNTL, port.phy), 7, mode | 1u << 4);
     g.wr(DCN_REG(DIG, DIG_BE_EN_CNTL, port.phy), 1);
 }
@@ -752,12 +757,12 @@ void connect_link(const Gpu &g, const Port &port) {
 #if DCN41
     connect_ends(g, port, 3);
 #else
-    const uint32_t front = REG(DMU, DIG0_DIG_FE_CNTL);
+    const uint32_t front = FRONT(DIG, DIG_FE_CNTL);
     g.wr(front, (g.rd(front) & ~7u) | 0x100); // DIG_SOURCE_SELECT; bit 8 as amdgpu leaves it
     g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 3u << 16 | 1u << 8);
 #endif
-    g.wr(REG(DMU, DIG0_HDMI_DB_CONTROL), 1u << 12); // HDMI_DB_DISABLE
-    restart_fifo(g);
+    g.wr(FRONT(DIG, HDMI_DB_CONTROL), 1u << 12); // HDMI_DB_DISABLE
+    restart_fifo(g, port);
 }
 #endif
 
@@ -779,29 +784,29 @@ void set_dp_clock(const Gpu &g, uint32_t khz) {
 }
 
 // What the picture is, for the monitor (enc1_stream_encoder_dp_set_stream_attribute): RGB, 8 bits, the timing.
-void set_up_dp(const Gpu &g, const windfall::Mode &m) {
+void set_up_dp(const Gpu &g, const Port &port, const windfall::Mode &m) {
     const uint32_t hsync = m.hsync_end - m.hsync_start, vsync = m.vsync_end - m.vsync_start;
-    if (DCN41) update(g, REG(DMU, DP0_DP_PIXEL_FORMAT), 0x10731, 1u << 8);
-    else update(g, REG(DMU, DP0_DP_PIXEL_FORMAT), 0x47000007, 1u << 24);
-    g.wr(REG(DMU, DP0_DP_MSA_COLORIMETRY), 0x20u << 24); // MISC0
-    update(g, REG(DMU, DP0_DP_MSA_MISC), 0xc0, 0);
-    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM1), uint32_t(m.htotal) << 16 | m.vtotal);
-    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM2), uint32_t(m.htotal - m.hsync_start) << 16 | (m.vtotal - m.vsync_start));
-    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM3), uint32_t(m.nhsync) << 31 | hsync << 16 | uint32_t(m.nvsync) << 15 | vsync);
-    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM4), uint32_t(m.hdisplay) << 16 | m.vdisplay);
-    update(g, REG(DMU, DP0_DP_SEC_FRAMING4), 1, 0); // DP_SST_SDP_SPLITTING
+    if (DCN41) update(g, FRONT(DP, DP_PIXEL_FORMAT), 0x10731, 1u << 8);
+    else update(g, FRONT(DP, DP_PIXEL_FORMAT), 0x47000007, 1u << 24);
+    g.wr(FRONT(DP, DP_MSA_COLORIMETRY), 0x20u << 24); // MISC0
+    update(g, FRONT(DP, DP_MSA_MISC), 0xc0, 0);
+    g.wr(FRONT(DP, DP_MSA_TIMING_PARAM1), uint32_t(m.htotal) << 16 | m.vtotal);
+    g.wr(FRONT(DP, DP_MSA_TIMING_PARAM2), uint32_t(m.htotal - m.hsync_start) << 16 | (m.vtotal - m.vsync_start));
+    g.wr(FRONT(DP, DP_MSA_TIMING_PARAM3), uint32_t(m.nhsync) << 31 | hsync << 16 | uint32_t(m.nvsync) << 15 | vsync);
+    g.wr(FRONT(DP, DP_MSA_TIMING_PARAM4), uint32_t(m.hdisplay) << 16 | m.vdisplay);
+    update(g, FRONT(DP, DP_SEC_FRAMING4), 1, 0); // DP_SST_SDP_SPLITTING
 }
 
-// The first front end sends DisplayPort to the port's link.
+// The front end sends DisplayPort to the port's link.
 void connect_dp(const Gpu &g, const Port &port) {
 #if DCN41
     connect_ends(g, port, kDp);
 #else
-    update(g, REG(DMU, DIG0_DIG_FE_CNTL), 7, DCN32 ? 0x100 : 0); // DIG_SOURCE_SELECT; bit 8 as in connect_link
+    update(g, FRONT(DIG, DIG_FE_CNTL), 7, DCN32 ? 0x100 : 0); // DIG_SOURCE_SELECT; bit 8 as in connect_link
     g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | kDp << 16 | 1u << 8);
 #endif
 #if DCN32
-    restart_fifo(g);
+    restart_fifo(g, port);
 #endif
 }
 
@@ -841,7 +846,7 @@ bool train_dp(const Gpu &g, const Port &port, uint32_t khz, windfall::DpLink &li
     phy.send = [&](uint8_t pattern) { send_pattern(g, port, pattern); };
     phy.drive = [&](uint8_t set) {
         const bool ok = dp_transmitter(g, port, 11, set, now.rate, now.lanes);
-        if (!(g.rd(DCN_REG(DIG, DIG_BE_CNTL, port.phy)) >> 8 & 1)) connect_dp(g, port); // in case it disconnects here too
+        if (!(g.rd(DCN_REG(DIG, DIG_BE_CNTL, port.phy)) >> (8 + front_of(port.phy)) & 1)) connect_dp(g, port); // in case it disconnects here too
         return ok;
     };
     if (sink.adapter && sink.hdmi && sink.revision >= 0x13) windfall::dp_write(aux, 0x3050, uint8_t(1)); // HDMI, not DVI
@@ -850,40 +855,33 @@ bool train_dp(const Gpu &g, const Port &port, uint32_t khz, windfall::DpLink &li
 }
 
 constexpr uint32_t kSteerReset = DCN41 ? 2 : 1; // DP_STEER_FIFO_RESET
-// The picture on the trained link, and off it (enc1_stream_encoder_dp_unblank, _blank).
-void show_dp(const Gpu &g, uint32_t khz, const windfall::DpLink &link) {
-    const uint32_t stream = REG(DMU, DP0_DP_VID_STREAM_CNTL), steer = REG(DMU, DP0_DP_STEER_FIFO);
+// The picture on the trained link (enc1_stream_encoder_dp_unblank); blank_dp takes it off.
+void show_dp(const Gpu &g, const Port &port, uint32_t khz, const windfall::DpLink &link) {
+    const uint32_t stream = FRONT(DP, DP_VID_STREAM_CNTL), steer = FRONT(DP, DP_STEER_FIFO);
     constexpr uint32_t kN = 0x8000;
-    g.wr(REG(DMU, DP0_DP_VID_N), kN);
-    g.wr(REG(DMU, DP0_DP_VID_M), uint32_t(uint64_t(kN) * khz / (link.rate * 27000u)));
-    update(g, REG(DMU, DP0_DP_VID_TIMING), DCN41 ? 3u << 14 : 3u << 10, 1u << 8); // N_INTERVAL or N_MUL: 1; M_N_GEN_EN: it measures M itself from here on
+    g.wr(FRONT(DP, DP_VID_N), kN);
+    g.wr(FRONT(DP, DP_VID_M), uint32_t(uint64_t(kN) * khz / (link.rate * 27000u)));
+    update(g, FRONT(DP, DP_VID_TIMING), DCN41 ? 3u << 14 : 3u << 10, 1u << 8); // N_INTERVAL or N_MUL: 1; M_N_GEN_EN: it measures M itself from here on
     update(g, stream, 1, 0);
     wait_reg(g, stream, 1u << 16, 0, 10); // DP_VID_STREAM_STATUS
     update(g, steer, 0, kSteerReset);
     sleep_us(10);
     update(g, steer, kSteerReset, DCN41); // DP_STEER_FIFO_ENABLE
 #if DCN32
-    restart_fifo(g);
+    restart_fifo(g, port);
 #else
-    update(g, REG(DMU, DIG0_DIG_FE_CNTL), 0, 1u << 10); // DIG_START
-    update(g, REG(DMU, DIG0_DIG_FE_CNTL), 1u << 10, 0);
+    update(g, FRONT(DIG, DIG_FE_CNTL), 0, 1u << 10); // DIG_START
+    update(g, FRONT(DIG, DIG_FE_CNTL), 1u << 10, 0);
 #endif
     sleep_us(100);
     update(g, stream, 0, 1); // DP_VID_STREAM_ENABLE
 }
-void blank_dp(const Gpu &g) {
-    const uint32_t stream = REG(DMU, DP0_DP_VID_STREAM_CNTL);
-    if (!(g.rd(stream) & 1)) return;
-    update(g, stream, 3u << 8 | 1, 2u << 8); // DP_VID_STREAM_DIS_DEFER: at the end of the frame
-    if (!wait_reg(g, stream, 1u << 16, 0, 102)) printf("The picture does not leave the link\n");
-    update(g, REG(DMU, DP0_DP_STEER_FIFO), 0, kSteerReset);
-}
 
-// The link that the first front end feeds now. False if there is none.
+// The link that gets the picture now. False if there is none.
 bool link_in_use(const Gpu &g, Port &out) {
     for (uint32_t phy = 0; phy < kPins; ++phy) {
         const uint32_t v = g.rd(DCN_REG(DIG, DIG_BE_CNTL, phy));
-        if (!(v >> 8 & 1)) continue;
+        if (!(v >> (8 + front_of(phy)) & 1)) continue;
 #if DCN41
         const uint32_t mode = g.rd(DCN_REG(DIG, DIG_BE_CLK_CNTL, phy)) & 7;
 #else
@@ -893,6 +891,15 @@ bool link_in_use(const Gpu &g, Port &out) {
         return true;
     }
     return false;
+}
+void blank_dp(const Gpu &g) {
+    Port port{};
+    link_in_use(g, port);
+    const uint32_t stream = FRONT(DP, DP_VID_STREAM_CNTL);
+    if (!(g.rd(stream) & 1)) return;
+    update(g, stream, 3u << 8 | 1, 2u << 8); // DP_VID_STREAM_DIS_DEFER: at the end of the frame
+    if (!wait_reg(g, stream, 1u << 16, 0, 102)) printf("The picture does not leave the link\n");
+    update(g, FRONT(DP, DP_STEER_FIFO), 0, kSteerReset);
 }
 // Whether the card sends to this port, and what the port takes. A DisplayPort monitor also has to receive it.
 bool port_is_fed(const Gpu &g, const Port &port) {
@@ -991,12 +998,12 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
     if (port.dp) {
         windfall::DpLink link;
         connect_dp(g, port);
-        set_up_dp(g, m);
+        set_up_dp(g, port, m);
         if (!train_dp(g, port, m.clock, link)) return false;
-        show_dp(g, m.clock, link);
+        show_dp(g, port, m.clock, link);
     } else {
-        if (!set_up_encoder(g, m.clock)) return false;
-        set_up_hdmi(g, m);
+        if (!set_up_encoder(g, port, m.clock)) return false;
+        set_up_hdmi(g, port, m);
 #if DCN32
         connect_link(g, port);
 #endif
@@ -1395,7 +1402,7 @@ int display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, boo
     if (on) {
         ok = set_pixel_clock(g, port, kHz);
         g.wr(otg, g.rd(otg) | 1u); // OTG_MASTER_EN
-        ok = ok && set_up_encoder(g, kHz) && transmitter(g, port, true, kHz);
+        ok = ok && set_up_encoder(g, port, kHz) && transmitter(g, port, true, kHz);
     } else {
         ok = transmitter(g, port, false, 0);
         g.wr(otg, g.rd(otg) & ~1u);
