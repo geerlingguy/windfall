@@ -15,8 +15,8 @@ No card had an added power limit. Higher is better.
 | Benchmark | Pi 5, RX 580 8 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB |
 |---|---:|---:|---:|---:|
 | Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) |
-| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 423.9 | 1179.5 | 1350.8 |
-| Llama 3.2 3B token generation (tokens/s) | 59.0 | 62.7 | 123.8 | 128.3 |
+| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 423.9 | 1179.5 | 1382.9 |
+| Llama 3.2 3B token generation (tokens/s) | 59.0 | 62.7 | 123.8 | 128.9 |
 | Desktop frames while a window moves (capped at 60 fps) | About 60 | 57-58 | 57-59 | 56-59 |
 
 <sup>1</sup> Probably far too low: this run is from before Windfall stopped copying buffers needlessly

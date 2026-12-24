@@ -763,6 +763,19 @@ bool scpm_enabled(const Gpu &g) {
     return false;
 }
 
+// The memory's lowest clock, within the card's own range.
+bool memory_floor(const Gpu &g, uint32_t mhz) {
+    const uint32_t clk = uint32_t(PPCLK_UCLK) << 16;
+    uint32_t lo = 0, hi = 0;
+    if (!smu_call(g, "lowest memory clock", PPSMC_MSG_GetMinDpmFreq, clk, &lo) ||
+        !smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, clk, &hi) || lo > hi)
+        return false;
+    mhz = std::clamp(mhz, lo, hi);
+    if (!smu_call(g, "set the memory clock", PPSMC_MSG_SetHardMinByFreq, clk | mhz)) return false;
+    printf("  memory clock %u to %u MHz\n", mhz, hi);
+    return true;
+}
+
 // smu_smc_hw_setup with SCPM on. The SMU also powers the graphics engine up here: without its features the RLC never
 // finishes its autoload, so there is no start without power management.
 bool start_power(const Gpu &g, const Gfx10Power &power) {
@@ -791,13 +804,8 @@ bool start_power(const Gpu &g, const Gfx10Power &power) {
         printf("  a power, temperature or fan limit did not come on\n");
         ok = false;
     }
-    // The memory stays at its highest clock, as on Navi 22: a change without display watermarks can disturb the picture.
-    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) {
-        const uint32_t clk = uint32_t(PPCLK_UCLK) << 16;
-        ok = smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, clk, &v) &&
-             smu_call(g, "hold the memory clock", PPSMC_MSG_SetHardMinByFreq, clk | (v & 0xffff));
-        if (ok) printf("  memory held at %u MHz\n", v);
-    }
+    // The SMU raises the memory clock under load. A change stalls memory for less than the display's buffer lasts.
+    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) ok = memory_floor(g, power.memoryHigh ? ~0u : 0);
     // PPT0 on mains power; the card's own limit is the most this asks for
     if (ok && power.limitW)
         ok = smu_call(g, "power limit", PPSMC_MSG_SetPptLimit, std::min(power.limitW, watts));
@@ -825,7 +833,7 @@ bool display_power(const Gpu &g, uint32_t mhz) {
     constexpr uint32_t kSetHardMinByFreq = 9, kNumOfDisplays = 0xe, kSetAlwaysWaitDmcubResp = 0x14, kReturnHardMinStatus = 0x15;
     if (!g.psp_runs()) return printf("The SMU does not run: run gfx-init first\n"), false;
     uint32_t got = 0;
-    // With one display the SMU hangs within seconds, for a reason not known yet. The memory clock is held anyway.
+    // With one display the SMU hangs within seconds, for a reason not known yet.
     if (!display_message(g, "display firmware", kSetAlwaysWaitDmcubResp, 0, got) ||
         !display_message(g, "number of displays", kNumOfDisplays, 0, got)) return false;
     const struct { const char *name; uint32_t clk, mhz; } clocks[] = {
@@ -1376,7 +1384,7 @@ int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
 int gfx11_display_status(const Bus &bus) { return display_status(bus); }
 int gfx11_display_edid(const Bus &bus, const Gfx10Vbios &vbios) { return display_edid(bus, vbios); }
 
-int gfx11_clocks(const Bus &bus, int sclkMHz, int profile) {
+int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     Gpu g(bus);
     uint64_t on = 0;
     if (!open_gpu(g, false)) return 1;
@@ -1400,6 +1408,7 @@ int gfx11_clocks(const Bus &bus, int sclkMHz, int profile) {
         printf("The engine clock may be %u to %u MHz\n", lo, hi);
         sleep_us(100000);
     }
+    if (mclkMHz >= 0 && !memory_floor(g, uint32_t(mclkMHz))) return 1;
     return print_metrics(g) ? 0 : 1;
 }
 

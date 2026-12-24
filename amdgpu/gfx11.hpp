@@ -31,7 +31,8 @@ int gfx11_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
 int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);
 int gfx11_display_status(const Bus &bus);
 int gfx11_display_edid(const Bus &bus, const Gfx10Vbios &vbios);
-int gfx11_clocks(const Bus &bus, int sclkMHz, int profile);
+// mclkMHz: the memory's lowest clock from now on, 0 for the card's own. -1 leaves either clock alone.
+int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
 int gfx11_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 
 } // namespace pectin::amdgpu
