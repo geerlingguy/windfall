@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+// RDNA4 (GFX12) bring-up for windfall-amdgpu: Navi 48 from posted to a compute shader.
+// As with Navi 32, everything it touches lives in VRAM: no bus mastering, no interrupts.
+#include "gfx10.hpp"
+
+namespace pectin::amdgpu {
+
+// Radeon RX 9070 XT; the RX 9070 has the same chip and the same ID.
+inline bool is_navi48(uint16_t deviceId) { return deviceId == 0x7550; }
+
+// These do what their gfx11 counterparts do.
+uint32_t gfx12_memsize(const Bus &bus);
+bool gfx12_wait_boot(const Bus &bus);
+int gfx12_status(const Bus &bus);
+int gfx12_firmware_check(const char *fwDir);
+int gfx12_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power = {});
+int gfx12_reset(const Bus &bus);
+int gfx12_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
+
+} // namespace pectin::amdgpu

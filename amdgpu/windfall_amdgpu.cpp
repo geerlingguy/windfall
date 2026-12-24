@@ -24,6 +24,7 @@
 #include "dp_link.hpp"
 #include "gfx10.hpp"
 #include "gfx11.hpp"
+#include "gfx12.hpp"
 #include "modes.hpp"
 #include "gfx8.hpp"
 #include "pm/pectin_pm.h"
@@ -2742,8 +2743,8 @@ void usage() {
             "           with --own-mode; or one that display-edid lists)\n"
             "       sudo windfall-amdgpu [--fw DIR] display-link-off | display-link-on (Navi 22, HDMI at 1920x1080)\n"
             "       sudo windfall-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
-            "                                         (Navi 32: --power-limit, --sclk-max)\n"
-            "       sudo windfall-amdgpu gfx-reset   (Navi 32: stop everything on the card; then scan its PCI bus again and post it)\n"
+            "                                         (Navi 32 and 48: --power-limit, --sclk-max)\n"
+            "       sudo windfall-amdgpu gfx-reset   (Navi 32 and 48: stop everything on the card; then scan its PCI bus again and post it)\n"
             "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
             "       sudo windfall-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         (--mclk-high: as clocks --mclk-level max, at every start)\n"
@@ -2763,7 +2764,7 @@ void usage() {
             "       sudo windfall-amdgpu clocks --mclk-level max|auto|N   (max: memory at its highest clock, for benchmarks, until\n"
             "                                         the next boot; auto: the card chooses, for less power; N: Polaris level N only)\n"
             "       windfall-amdgpu --rom FILE info\n"
-            "       windfall-amdgpu fw-check --fw DIR [--chip navi32]   (no card; list Navi 22's or Navi 32's firmware images)\n"
+            "       windfall-amdgpu fw-check --fw DIR [--chip navi32|navi48]   (no card; list a Navi card's firmware images; Navi 22 without --chip)\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
@@ -3031,6 +3032,34 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     return post_navi(dev, ctx, scratch7);
 }
 
+// Navi 48: posting, the state of its blocks, and the graphics engine's first tests (gfx12.cpp).
+int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir,
+               const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile) {
+    const pectin::amdgpu::Bus bus = navi_bus(dev);
+    const Rom rom{dev.rom};
+    pectin::amdgpu::Gfx10Vbios vbios{};
+    uint16_t at = 0;
+    uint8_t frev = 0, crev = 0;
+    if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3 || crev < 4)
+        die("the VBIOS has no firmware information table of version 3.4 or later");
+    vbios.capability = rom.u32(at + 16u); // the same places in atom_firmware_info_v3_4 and v3_5
+    vbios.reservedKb = rom.u32(at + 84u);
+    const uint32_t scratch7 = rom.u32(at + 24u) + 7;
+    if (cmd == "info") {
+        uint8_t f = 0, c = 0;
+        atom::command_revision(ctx, 0, &f, &c);
+        printf("Navi 48 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved; ASIC_Init %u.%u\n",
+               frev, crev, vbios.capability, vbios.reservedKb, f, c);
+        return dev.offline ? 0 : pectin::amdgpu::gfx12_status(bus);
+    }
+    if (cmd == "gfx-status") return pectin::amdgpu::gfx12_status(bus);
+    if (cmd == "gfx-test") return pectin::amdgpu::gfx12_ring_test(bus, fwDir, vbios, power);
+    if (cmd == "clocks") return pectin::amdgpu::gfx12_clocks(bus, sclkMHz, mclkMHz, profile);
+    if (cmd == "gfx-reset") return pectin::amdgpu::gfx12_reset(bus);
+    if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, clocks, gfx-status, gfx-test and gfx-reset)", cmd.c_str());
+    return post_navi(dev, ctx, scratch7);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3121,7 +3150,9 @@ int main(int argc, char **argv) {
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
     if (cmd == "fw-check")
-        return chip && !strcmp(chip, "navi32") ? pectin::amdgpu::gfx11_firmware_check(fwDir) : pectin::amdgpu::gfx10_firmware_check(fwDir);
+        return chip && !strcmp(chip, "navi48")   ? pectin::amdgpu::gfx12_firmware_check(fwDir)
+               : chip && !strcmp(chip, "navi32") ? pectin::amdgpu::gfx11_firmware_check(fwDir)
+                                                 : pectin::amdgpu::gfx10_firmware_check(fwDir);
     if (cmd == "client-run") return client_run_kernel(video.path, check);
 
     Device dev;
@@ -3133,7 +3164,8 @@ int main(int argc, char **argv) {
     }
     const bool navi22 = pectin::amdgpu::is_navi22(dev.deviceId);
     const bool navi32 = pectin::amdgpu::is_navi32(dev.deviceId);
-    dev.soc15 = navi22 || navi32;
+    const bool navi48 = pectin::amdgpu::is_navi48(dev.deviceId);
+    dev.soc15 = navi22 || navi32 || navi48;
     if (cmd == "regs") {
         // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
         // shader engine for per-SE registers, then goes back to broadcast.
@@ -3162,7 +3194,7 @@ int main(int argc, char **argv) {
     atom::Card card{&dev, card_rd, card_wr};
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
-    if ((navi22 || navi32) && mclkLevel >= 0 && mclkLevel < kMclkLevelMax) die("--mclk-level takes only max or auto on this card");
+    if (dev.soc15 && mclkLevel >= 0 && mclkLevel < kMclkLevelMax) die("--mclk-level takes only max or auto on this card");
     const int naviMclk = mclkLevel == kMclkLevelMax ? INT_MAX : mclkLevel == kMclkLevelAuto ? 0 : mclkSet ? int(mclkMHz) : -1;
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
@@ -3174,6 +3206,13 @@ int main(int argc, char **argv) {
     if (navi32) {
         const int r = run_navi32(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
                                  sclkSet ? int(sclkMHz) : -1, naviMclk, profile, modeName);
+        atom::destroy(ctx);
+        return r;
+    }
+
+    if (navi48) {
+        const int r = run_navi48(dev, ctx, cmd, fwDir, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile);
         atom::destroy(ctx);
         return r;
     }

@@ -63,6 +63,7 @@ Other cards may work but are not yet verified.
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
 | RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
+| RX 9070, 9070 XT | Navi 48 | 7550 | In progress: starts and runs a compute shader under Linux; no Metal, display or macOS yet |
 
 ## Install
 
@@ -160,6 +161,7 @@ ci/kernel/build.sh         # the kernel module for every host configuration, aga
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
 ci/gfx11_sim.sh            # the same for Navi 32
+ci/gfx12_sim.sh            # the same for Navi 48
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 
