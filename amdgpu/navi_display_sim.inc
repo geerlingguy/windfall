@@ -88,7 +88,7 @@
         if (r == REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK)) reg[r] = v | (v & 1) << 8;
         if (r == REG(DMU, DIG0_DIG_FIFO_CTRL0)) reg[r] = v | (v >> 1 & 1) << 20;
         if (r == REG(DMU, DMCUB_CNTL2) && !(v & 1) && reg[REG(DMU, DMCUB_CNTL)] >> 16 & 1) {
-            if (loaded.empty() || loaded.back() != GFX_FW_TYPE_DMUB) bad("the display controller starts without its firmware", v);
+            if (std::find(loaded.begin(), loaded.end(), GFX_FW_TYPE_DMUB) == loaded.end()) bad("the display controller starts without its firmware", v);
             if (reg[REG(DMU, MMHUBBUB_SOFT_RESET)] & 1u << 8) bad("the display controller's memory is in reset", v);
             reg[REG(DMU, DMCUB_SCRATCH0)] = 3;
         }

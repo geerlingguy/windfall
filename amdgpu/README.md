@@ -156,7 +156,7 @@ What the first card showed:
 - The display engine is Navi 32's with more switches: each end of a link has its own clock and enable register, and the SMU says separately when a display clock is reached. The settings come from recordings of amdgpu at 1920x1080 over HDMI and 3840x2160 over DisplayPort.
 - Until clock gating runs, the card draws 300 W with nothing to do. After a failed start the tool holds the engine clock at its lowest; with the start complete it idles at 9 to 10 W.
 
-`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc`, and `dcn_4_0_1_dmcub` for the display (each `.bin`).
+`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc`, and `dcn_4_0_1_dmcub` (each `.bin`).
 
 ## Metal kernels
 

@@ -334,7 +334,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     g.wr(REG(DMU, DMCUB_OUTBOX0_WPTR), 0);
 #endif
     g.pspFence = g.fresh(kPspFence); // an earlier process counted it up
-    if (!load_ip_firmware(g, image, kPspBuf)) return false;
+    if (!DCN41 && !load_ip_firmware(g, image, kPspBuf)) return false; // Navi 48 has had it since its start
 
     // dmub_dcn30_setup_windows; the PSP set up windows 0 and 1 (code and stack) itself
     g.fill(kDmub, 5 * kDmubWindow, 0);

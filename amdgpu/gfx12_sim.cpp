@@ -160,6 +160,7 @@ struct Card {
                 regList = true;
                 break;
             }
+            if (l.fw_type == GFX_FW_TYPE_DMUB && (!autoload || features)) bad("the display controller's firmware belongs between the autoload and the SMU's features", features);
             loaded.push_back(l.fw_type);
             break;
         }

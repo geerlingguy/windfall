@@ -293,7 +293,7 @@ void print_state(const Gpu &g, bool gfx) {
 struct Start { uint32_t lo = 0, hi = 0; }; // where an RS64 core begins
 struct Firmware {
     std::vector<Image> boot; // for the PSP's bootloader, in order
-    Image toc, smu, regList;
+    Image toc, smu, regList, dmub;
     std::vector<Image> ip; // for GFX_CMD_ID_LOAD_IP_FW, in Linux's order; RLC_G is last
     Start pfp, me, mec;
 };
@@ -342,6 +342,10 @@ bool load_firmware(const char *dir, Firmware &fw) {
         if (!find(4, "TOC", 0, fw.toc)) return printf("The PSP's firmware lacks the TOC\n"), false;
     }
     if (!file("smu_14_0_3", 2, 0) || !cut(f, "SMU", GFX_FW_TYPE_SMU, Bytes{f}.u32(24), Bytes{f}.u32(20), fw.smu)) return false;
+    // dmcub_firmware_header_v1_0; navi_display.inc starts it
+    if (!file("dcn_4_0_1_dmcub", 1, 0) ||
+        !cut(f, "display controller", GFX_FW_TYPE_DMUB, Bytes{f}.u32(24), Bytes{f}.u32(32), fw.dmub))
+        return false;
     if (!file("sdma_7_0_1", 3, 0) || // sdma_firmware_header_v3_0: one image for both engines
         !add("SDMA", GFX_FW_TYPE_SDMA_UCODE_TH0, Bytes{f}.u32(36), Bytes{f}.u32(40)))
         return false;
@@ -718,6 +722,8 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     cmd = {};
     cmd.cmd_id = GFX_CMD_ID_AUTOLOAD_RLC;
     if (!psp_command(g, "start RLC autoload", cmd)) return false;
+    // Before the SMU's features run, as in Linux: loaded later, it doesn't start (navi48-11)
+    if (at + fw.dmub.data.size() > kImagesEnd || !load_ip_firmware(g, fw.dmub, at)) return false;
     return fw.regList.data.empty() || load_ip_firmware(g, fw.regList, kPspBuf); // psp_rl_load
 }
 
