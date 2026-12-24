@@ -1,0 +1,10 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -3306,6 +3306,7 @@
+       .target = target, .format = fmt->pipe,
+       .width0 = width, .height0 = height, .depth0 = depth,
+       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
++      .nr_storage_samples = query_samples, /* RDNA3 has no fewer: without it radeonsi refuses the texture */
+       .bind = bind, .usage = PIPE_USAGE_DEFAULT };
+ 
+    if (import) {
