@@ -78,7 +78,11 @@ A monitor without a readable EDID counts as 1080p only. The limit is 340 MHz on 
 fit, 4K at 60 Hz does not) and 165 MHz on DVI. `modeset` then tells the kernel the size of CRTC 0, and Pectin runs the
 desktop at it while HDMI0 is empty, also after `--mode 720p`. A monitor in HDMI0 keeps its own size.
 
-Known gaps: macOS cannot pick another of the card monitor's modes, and there are no separate desktops per monitor.
+System Settings > Displays offers smaller sizes. macOS then keeps the display's timing and draws smaller frames, which an
+RX 6700 XT enlarges to the monitor's mode.
+
+Known gaps: a Polaris card doesn't enlarge them (they are in the corner), macOS cannot set another of the card monitor's
+modes, and there are no separate desktops per monitor.
 The real fix is to make the card a native
 display, an IOMobileFramebuffer service with mode setting in the kernel.
 

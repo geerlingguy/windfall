@@ -558,7 +558,7 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
     const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
     if (pectin::amdgpu::gfx10_display_port(bus, vbios) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.pipe || s.hpd != 3 ||
         s.width != 1920 || s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home ||
-        s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536)) // the hub's timer runs at 50 MHz
+        s.modeWidth != 1920 || s.modeHeight != 1080 || s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536)) // the hub's timer runs at 50 MHz
         return false;
     uint32_t &inUse = c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE)];
     inUse = uint32_t(home);
@@ -574,6 +574,16 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
                        c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] == 600 && c.reg[REG(DMU, CURSOR0_0_CURSOR_HOT_SPOT)] == 5u << 16;
     pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
     if (!drawn || c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 || c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] & 1) return false;
+    // A desktop of 1024x768, enlarged, and its cursor in its own pixels; a mirror that starts then still knows the mode
+    if (!pectin::amdgpu::gfx10_frame(bus, s, 1024, 768) || pectin::amdgpu::gfx10_frame(bus, s, 2560, 1440)) return false;
+    pectin::amdgpu::gfx10_cursor(bus, s, other, 512, 100);
+    if (c.reg[REG(DMU, DSCL0_RECOUT_SIZE)] != (1080u << 16 | 1440) || c.reg[REG(DMU, DSCL0_RECOUT_START)] != 240 ||
+        c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH)] != 1024 || c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] != (512u << 16 | 100) ||
+        c.reg[REG(DMU, CURSOR0_0_CURSOR_DST_OFFSET)] != uint32_t(uint64_t(720) * s.hubPerPixel >> 16) ||
+        !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.width != 1024 || s.height != 768 || s.modeWidth != 1920 ||
+        s.modeHeight != 1080 || !pectin::amdgpu::gfx10_frame(bus, s, 1920, 1080) || s.width != 1920 || s.pitch != 1920)
+        return false;
+    pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
     uint32_t &pin = c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)];
     const uint32_t before = pin;
     pin = 0;

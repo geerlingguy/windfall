@@ -132,7 +132,7 @@ static int mirror_setup(const struct tex *e) {
     }
     RvRxsFile *f = mir.file = m;
     __atomic_store_n(&f->active, 0u, __ATOMIC_SEQ_CST);
-    f->head = f->promised = 0;
+    f->head = f->promised = f->other = 0;
     memset(f->ring, 0, sizeof f->ring);
     memset(f->rect, 0, sizeof f->rect);
     memset(f->surface, 0, sizeof f->surface);
@@ -151,11 +151,15 @@ static int mirror_setup(const struct tex *e) {
     return 1;
 }
 
-/* The card's monitor got another size: new buffers for it. Only while the mirror follows none of ours, so nothing on
- * screen is taken away, and a second screen of another size doesn't take the buffers from the first. */
-static int mirror_resize(const struct tex *e) {
+/* The desktop got another size: new buffers for it. Only while the mirror follows none of ours, so nothing on screen is
+ * taken away, and a second screen of another size doesn't take the buffers from the first: the mirror looks whether
+ * `surface` is what the host's display shows, and lets go of them then. */
+static int mirror_resize(const struct tex *e, uint32_t surface) {
     char why[300] = "";
-    if (__atomic_load_n(&mir.ack->generation, __ATOMIC_ACQUIRE) == mir.file->generation) return 0;
+    if (__atomic_load_n(&mir.ack->generation, __ATOMIC_ACQUIRE) == mir.file->generation) {
+        __atomic_store_n(&mir.file->other, (uint64_t)surface, __ATOMIC_RELEASE);
+        return 0;
+    }
     __atomic_store_n(&mir.file->active, 0u, __ATOMIC_SEQ_CST);
     if (rwa_finish(dev, why, sizeof why)) printf("mirror: %s\n", why);
     for (unsigned i = 0; i < RV_RXS_BUFFERS; i++) {
@@ -194,7 +198,7 @@ static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, uns
         want = v && v[0] == '1';
     }
     if (!want || mir.state < 0 || !mirror_alive() || (!mir.state && !mirror_setup(e)) ||
-        ((e->w != mir.w || e->h != mir.h) && !mirror_resize(e))) {
+        ((e->w != mir.w || e->h != mir.h) && !mirror_resize(e, surface))) {
         missed = 1;
         return 0;
     }
@@ -256,6 +260,7 @@ static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, uns
     missed = 0;
     __atomic_store_n(&r->seq, seq, __ATOMIC_SEQ_CST);
     __atomic_store_n(&f->head, seq, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&f->other, 0ull, __ATOMIC_RELEASE); /* this size after all */
     mir.seq = seq;
     /* a mirror whose display has another size shows the host's screen instead: that needs the pixels too */
     return follows || now_ms() - mir.at < 1000;
