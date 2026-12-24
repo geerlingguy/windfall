@@ -817,14 +817,19 @@ bool display_message(const Gpu &g, const char *what, uint32_t msg, uint32_t arg,
 // Asks for display clocks of `mhz` and the voltage they need (dcn32_update_clocks). Linux has the display fetch its
 // frames at 199 MHz for 1920x1080; 600 leaves room for the largest modes.
 bool display_power(const Gpu &g, uint32_t mhz) {
-    constexpr uint32_t kSetHardMinByFreq = 9, kNumOfDisplays = 0xe;
+    constexpr uint32_t kSetHardMinByFreq = 9, kNumOfDisplays = 0xe, kSetAlwaysWaitDmcubResp = 0x14, kReturnHardMinStatus = 0x15;
     if (!g.psp_runs()) return printf("The SMU does not run: run gfx-init first\n"), false;
     uint32_t got = 0;
-    if (!display_message(g, "number of displays", kNumOfDisplays, 1, got)) return false;
+    // With one display the SMU hangs within seconds, for a reason not known yet. The memory clock is held anyway.
+    if (!display_message(g, "display firmware", kSetAlwaysWaitDmcubResp, 0, got) ||
+        !display_message(g, "number of displays", kNumOfDisplays, 0, got)) return false;
     const struct { const char *name; uint32_t clk, mhz; } clocks[] = {
         {"fetch clock", PPCLK_DCFCLK, mhz > 170 ? 600u : 199u}, {"pipe clock", PPCLK_DPPCLK, mhz}, {"display clock", PPCLK_DISPCLK, mhz}};
     for (const auto &c : clocks) {
         if (!display_message(g, c.name, kSetHardMinByFreq, c.clk << 16 | c.mhz, got)) return false;
+        got /= 1000; // the reply is in kHz
+        uint32_t reached = 0;
+        if (!display_message(g, "clock status", kReturnHardMinStatus, 0, reached)) return false;
         printf("  %s held at %u MHz\n", c.name, got);
         if (got + c.mhz / 100 < c.mhz) return printf("  this mode needs %u MHz\n", c.mhz), false; // rounding
     }

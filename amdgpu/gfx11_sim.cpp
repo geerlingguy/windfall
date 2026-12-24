@@ -306,13 +306,14 @@ struct Card {
             const uint32_t *c = at(box + v - 64);
             if (reg[REG(DMU, DMCUB_SCRATCH0)] != 3 || (c[0] & 0xff) != 128) bad("odd display command", c[0]);
             for (const uint32_t d : {c[0] >> 8 & 0xff, c[0] >> 24, c[1], c[2], c[3]}) display.push_back(d);
+            if ((c[0] >> 8 & 0xff) == 1) reg[REG(DMU, DIG0_DIG_BE_CNTL)] &= ~0x100u; // as the card did
             reg[REG(DMU, DMCUB_INBOX1_RPTR)] = v;
         }
         if (r == REG(MP1, MP1_SMN_C2PMSG_74)) { // the display driver's mailbox
             const uint32_t arg = reg[REG(MP1, MP1_SMN_C2PMSG_51)], clk = arg >> 16;
             if (v == 9 && (clk == PPCLK_DCFCLK || clk == PPCLK_DISPCLK || clk == PPCLK_DPPCLK)) held[clk] = arg & 0xffff;
-            else if (v != 0xe || arg != 1) bad("odd display clock message", v << 24 | clk);
-            reg[REG(MP1, MP1_SMN_C2PMSG_51)] = arg & 0xffff;
+            else if ((v != 0xe && v != 0x14 && v != 0x15) || arg) bad("odd display clock message", v << 24 | clk);
+            reg[REG(MP1, MP1_SMN_C2PMSG_51)] = (arg & 0xffff) * 1000;
             reg[REG(MP1, MP1_SMN_C2PMSG_52)] = smu ? 1 : 0xff;
         }
     }

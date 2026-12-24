@@ -511,7 +511,7 @@ void restart_fifo(const Gpu &g) {
 // The link's back end takes the first front end, in HDMI mode (dcn10_link_encoder_setup, _connect_dig_be_to_fe).
 void connect_link(const Gpu &g, const Hdmi &port) {
     const uint32_t front = REG(DMU, DIG0_DIG_FE_CNTL);
-    g.wr(front, g.rd(front) & ~7u); // DIG_SOURCE_SELECT
+    g.wr(front, (g.rd(front) & ~7u) | 0x100); // DIG_SOURCE_SELECT; bit 8 as amdgpu leaves it
     g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 3u << 16 | 1u << 8);
     g.wr(REG(DMU, DIG0_HDMI_DB_CONTROL), 1u << 12); // HDMI_DB_DISABLE
     restart_fifo(g);
@@ -559,7 +559,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall
 #endif
     if (!transmitter(g, port, true, m.clock)) return false;
 #if DCN32
-    restart_fifo(g);
+    connect_link(g, port); // the display firmware has just disconnected it
     // The hub's registers count from the next frame on, so once more now that there are frames
     const uint32_t lock = REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK);
     g.wr(lock, 1);
