@@ -436,6 +436,9 @@ uint32_t kernel_caps() {
     return ok ? uint32_t(info[8]) : 0;
 }
 
+// The size offer_monitor last gave the host. It keeps that size when the card goes to a mode too fast to offer.
+constexpr const char *kDesktopSize = "/var/run/windfall-desktop-size";
+
 // Tells the kernel which monitor the card has, for a host that takes its size (WF_CAP_DISPLAY).
 void offer_monitor(const wf_display &d) {
     if (!(kernel_caps() & WF_CAP_DISPLAY)) return;
@@ -445,8 +448,15 @@ void offer_monitor(const wf_display &d) {
     uint32_t n = 2;
     const kern_return_t kr = IOConnectCallMethod(conn, WF_SEL_DISPLAY, in, 2, &d, sizeof d, out, &n, nullptr, nullptr);
     IOServiceClose(conn);
-    if (kr != KERN_SUCCESS) printf("  the kernel did not take the monitor's size: 0x%x\n", kr);
-    else printf("  a desktop without a monitor of its own now takes %ux%u\n", d.modes[0].hdisplay, d.modes[0].vdisplay);
+    if (kr != KERN_SUCCESS) {
+        printf("  the kernel did not take the monitor's size: 0x%x\n", kr);
+        return;
+    }
+    printf("  a desktop without a monitor of its own now takes %ux%u\n", d.modes[0].hdisplay, d.modes[0].vdisplay);
+    if (FILE *f = fopen(kDesktopSize, "w")) {
+        fprintf(f, "%u %u\n", d.modes[0].hdisplay, d.modes[0].vdisplay);
+        fclose(f);
+    }
 }
 
 // True once gfx-init has given the kernel a running GPU (INFO out[0]).
@@ -1434,6 +1444,12 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     bool pendingSeen = false;
     uint32_t seenW = g.W, seenH = g.H; // the Pi's size in the last frame
     uint32_t piW = 0, piH = 0;         // the Pi's display
+    uint32_t aloneW = cardW, aloneH = cardH; // and without a monitor of its own
+    if (FILE *f = fopen(kDesktopSize, "r")) {
+        uint32_t w = 0, h = 0;
+        if (fscanf(f, "%u %u", &w, &h) == 2 && w && h) aloneW = w, aloneH = h;
+        fclose(f);
+    }
     unsigned toClear = 0;              // surfaces with old pixels around a smaller desktop
     uint64_t lateFlips = 0;
     // cells the previous copy wrote (all ones: it was a full copy, or there was none)
@@ -1497,9 +1513,9 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         const double t = double(now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9;
         const bool flipped = v[0] != last[0] || v[3] != last[1];
         if (flipped && frames) flips = true;
-        // The Pi's display: v[1] is smaller while it enlarges frames. Without a monitor it has the card's size.
+        // The Pi's display: v[1] is smaller while it enlarges frames.
         piW = std::max(piW, uint32_t(v[1])), piH = std::max(piH, uint32_t(v[1] >> 32));
-        if (pi.idle && !pi.taken) piW = cardW, piH = cardH;
+        if (pi.idle && !pi.taken) piW = aloneW, piH = aloneH;
         // A size picked in macOS: the Pi's display would enlarge the smaller frames, so the card does. Black in between.
         uint32_t frameW = uint32_t(v[1]), frameH = uint32_t(v[1] >> 32);
         rxs.size(frameW, frameH);
