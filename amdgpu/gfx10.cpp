@@ -17,11 +17,12 @@
  *  - Power management leaves out most of what needs display watermarks (start_power); no clock gating or interrupts.
  *
  * build.sh compiles this file twice: with GFX10_1=1 it is the GFX10.1 bring-up for Navi 14 (gfxhub_v2_0.c instead of
- * v2_1), in the namespace navi14. That one starts the card, tests it and runs kernels: no power management, display or handoff yet.
+ * v2_1), in the namespace navi14. That one has no display or handoff yet.
  */
 #ifndef GFX10_1
 #define GFX10_1 0
 #endif
+#include "dp_link.hpp"
 #include "gfx10.hpp"
 #include "modes.hpp"
 #include "soc15.hpp"
@@ -1439,18 +1440,20 @@ int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios) { return display_edid(bus, vbios); }
 int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios) {
     Gpu g(bus);
-    Hdmi port{};
-    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return 1;
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return 1;
     const bool there = monitor_there(g, port);
-    printf("Connector 0: HDMI, link %u, DDC line %u, HPD %u%s\n    HPD pin %s\n", port.phy, port.ddc + 1, port.hpd + 1,
+    printf("Connector 0: %s, link %u, DDC line %u, HPD %u%s\n    HPD pin %s\n", port.displayPort ? "DisplayPort" : "HDMI", port.phy, port.ddc + 1, port.hpd + 1,
            there ? ", monitor present" : "", there ? "HIGH" : "low");
+    bool answered;
+    if (port.dp) printf("    DisplayPort link %s\n", windfall::dp_link_ok(aux_channel(g, port), answered) ? "trained" : "not trained");
     return 0;
 }
 
 bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
     Gpu g(bus);
-    Hdmi port{};
-    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return false;
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return false;
     uint32_t pipe = 0;
     while (pipe < 6 && !(g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1)) ++pipe; // OTG_CURRENT_MASTER_EN_STATE
     if (pipe == 6) return printf("The card shows no picture: run 'modeset' first\n"), false;

@@ -89,8 +89,9 @@ inline bool edid_block_ok(const uint8_t *b) {
     return !sum;
 }
 
-// `size` bytes of EDID, whole blocks. False without a valid first block; a bad extension is skipped.
-inline bool read_monitor(const uint8_t *e, size_t size, Monitor &out) {
+// `size` bytes of EDID, whole blocks. False without a valid first block; a bad extension is skipped. `link`: what a
+// DisplayPort link carries, in kHz; what the EDID says of HDMI's limits does not count there.
+inline bool read_monitor(const uint8_t *e, size_t size, Monitor &out, uint32_t link = 0) {
     static constexpr uint8_t kHeader[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
     if (size < 128 || !edid_block_ok(e)) return false;
     for (unsigned i = 0; i < 8; ++i)
@@ -154,6 +155,7 @@ inline bool read_monitor(const uint8_t *e, size_t size, Monitor &out) {
         add_size(w, ratio == 0 ? w * 10 / 16 : ratio == 1 ? w * 3 / 4 : ratio == 2 ? w * 4 / 5 : w * 9 / 16);
     }
     if (!out.scdc && out.maxClock > 340000) out.maxClock = 340000; // above that the link needs scrambling
+    if (link) out.maxClock = link;
     for (const Mode &a : all) {
         bool seen = false;
         for (const Mode &b : out.modes)

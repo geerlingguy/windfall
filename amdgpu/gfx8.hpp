@@ -27,6 +27,7 @@ struct Bus {
     bool gfx10 = false; // a client on Navi: its packets differ, and kernels must be compiled for it
     bool gfx11 = false; // with gfx10: a client on Navi 32
     bool gfx10_1 = false; // with gfx10: a client on Navi 14
+    bool gfx12 = false; // with gfx10: a client on Navi 48
     // gfx_init: when set, power management (Linux SMU7 powerplay, pm/) is
     // enabled right after the SMU loads the microcode, as amdgpu orders it.
     const pectin_pm_host *pm = nullptr;

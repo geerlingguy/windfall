@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Checks aco/paco_texture.c on the host: layouts that the plug-in's row copies rely on, and the fields of the
- * descriptors as the GPU decodes them (SQ_IMG_RSRC_WORD*, SQ_IMG_SAMP_WORD* of GFX8, or GFX10.3 with argument 10).
+ * descriptors as the GPU decodes them (SQ_IMG_RSRC_WORD*, SQ_IMG_SAMP_WORD* of GFX8, or GFX10.3, GFX10.1 or GFX12 with argument 10, 10.1 or 12).
  * Run by test.sh. */
 #include <stdio.h>
 #include <string.h>
@@ -9,7 +9,7 @@
 #include "paco_texture.h"
 
 static int failures, checks;
-static bool navi;
+static bool navi, gfx12;
 #define CHECK(c, ...)                                                                                                  \
    do {                                                                                                                \
       checks++;                                                                                                        \
@@ -31,6 +31,11 @@ static const uint32_t formats[] = {1,  10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 3
                                    65, 70, 71, 72, 73, 74, 80, 81, 90, 91, 92, 93, 94, 103, 104, 105, 110, 112, 113, 114, 115,
                                    123, 124, 125, 250, 252};
 
+static void check_levels(const uint32_t *r, uint32_t first, uint32_t last, uint32_t max, const char *what) {
+   if (gfx12) CHECK(bits(r, 1, 25, 5) == first && bits(r, 3, 15, 5) == last && bits(r, 1, 12, 5) == max, "%s: levels", what);
+   else CHECK(bits(r, 3, 12, 4) == first && bits(r, 3, 16, 4) == last && bits(r, 5, 4, 4) == max, "%s: levels", what);
+}
+
 static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h, uint32_t d, uint32_t layers, uint32_t levels) {
    char err[200] = "", what[100];
    snprintf(what, sizeof what, "format %u type %u %ux%ux%u, %u layers, %u levels", format, type, w, h, d, layers, levels);
@@ -43,7 +48,7 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
    if (navi) { /* a slice holds every level, without overlaps */
       for (uint32_t l = 0; l < levels; ++l) {
          const uint64_t from = t.level[l].offset, to = from + (uint64_t)t.level[l].pitch * mip(h, l);
-         CHECK(from % 256 == 0 && t.level[l].pitch % 256 == 0 && t.level[l].pitch >= mip(w, l) * t.bpp, "%s: level %u at %llu, pitch %u",
+         CHECK(from % (gfx12 ? 128 : 256) == 0 && t.level[l].pitch % (gfx12 ? 128 : 256) == 0 && t.level[l].pitch >= mip(w, l) * t.bpp, "%s: level %u at %llu, pitch %u",
                what, l, (unsigned long long)from, t.level[l].pitch);
          CHECK(to <= t.level[l].slice_bytes && t.level[l].slice_bytes == t.level[0].slice_bytes, "%s: level %u ends at %llu", what, l,
                (unsigned long long)to);
@@ -80,8 +85,8 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
    CHECK(bits(r, 6, 21, 1) == 0, "%s: DCC on", what);
    if (navi) {
       CHECK((bits(r, 1, 30, 2) | bits(r, 2, 0, 12) << 2) == w - 1 && bits(r, 2, 14, 14) == h - 1, "%s: size", what);
-      CHECK(bits(r, 1, 20, 9), "%s: no hardware format", what);
-      CHECK(bits(r, 3, 12, 4) == 0 && bits(r, 3, 16, 4) == levels - 1 && bits(r, 5, 4, 4) == levels - 1, "%s: levels", what);
+      CHECK(gfx12 ? bits(r, 1, 17, 8) : bits(r, 1, 20, 9), "%s: no hardware format", what);
+      check_levels(r, 0, levels - 1, levels - 1, what);
       CHECK(bits(r, 3, 20, 5) == 0, "%s: swizzle mode %u, not linear", what, bits(r, 3, 20, 5));
       CHECK(bits(r, 4, 0, 13) == (type == PACO_TEX_3D ? d : layers) - 1 && bits(r, 4, 16, 13) == 0, "%s: slices", what);
       return;
@@ -96,8 +101,9 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
 
 int main(int argc, char **argv) {
    const bool navi14 = argc > 1 && !strcmp(argv[1], "10.1");
-   navi = navi14 || (argc > 1 && !strcmp(argv[1], "10"));
-   paco_set_gfx(navi14 ? PACO_GFX10_1 : navi ? PACO_GFX10 : PACO_GFX8);
+   gfx12 = argc > 1 && !strcmp(argv[1], "12");
+   navi = gfx12 || navi14 || (argc > 1 && !strcmp(argv[1], "10"));
+   paco_set_gfx(gfx12 ? PACO_GFX12 : navi14 ? PACO_GFX10_1 : navi ? PACO_GFX10 : PACO_GFX8);
    for (unsigned i = 0; i < sizeof formats / sizeof *formats; ++i) {
       const uint32_t f = formats[i];
       CHECK(paco_format_bytes(f), "format %u", f);
@@ -139,11 +145,11 @@ int main(int argc, char **argv) {
    CHECK(paco_texture_layout(&t, 0, err, sizeof err), "%s", err);
    CHECK(paco_texture_descriptor(&t, &v, 0, r), "view");
    if (navi) {
-      CHECK(bits(r, 3, 12, 4) == 2 && bits(r, 3, 16, 4) == 3 && bits(r, 5, 4, 4) == 4, "view levels");
+      check_levels(r, 2, 3, 4, "view");
       CHECK(bits(r, 0, 0, 32) == 4 * t.level[0].slice_bytes >> 8 && (bits(r, 1, 30, 2) | bits(r, 2, 0, 12) << 2) == 255 &&
                bits(r, 2, 14, 14) == 127 && bits(r, 4, 0, 14) == 0 && bits(r, 4, 16, 13) == 0,
             "a 2D view starts at its slice and has the size of level 0");
-      CHECK(bits(r, 1, 20, 9) == 22, "R32F is GFX10_FORMAT_32_FLOAT, not %u", bits(r, 1, 20, 9));
+      CHECK((gfx12 ? bits(r, 1, 17, 8) : bits(r, 1, 20, 9)) == 22, "R32F is GFX10_FORMAT_32_FLOAT and GFX11_FORMAT_32_FLOAT");
       v.type = PACO_TEX_2D_ARRAY, v.first_layer = 3, v.layers = 2;
       CHECK(paco_texture_descriptor(&t, &v, 0, r) && !bits(r, 0, 0, 32) && bits(r, 4, 0, 13) == 4 && bits(r, 4, 16, 13) == 3,
             "an array view keeps the address, and names its first and last layer");
@@ -185,7 +191,8 @@ int main(int argc, char **argv) {
    uint32_t s[4];
    paco_sampler_descriptor(&linear, s);
    CHECK(bits(s, 0, 0, 3) == 0 && bits(s, 0, 3, 3) == 2 && bits(s, 0, 6, 3) == 6, "address modes");
-   CHECK(bits(s, 1, 0, 12) == 384 && bits(s, 1, 12, 12) >= 14 * 256, "LOD clamps %u %u", bits(s, 1, 0, 12), bits(s, 1, 12, 12));
+   const unsigned lod = gfx12 ? 13 : 12; /* bits of each clamp */
+   CHECK(bits(s, 1, 0, lod) == 384 && bits(s, 1, lod, lod) >= 14 * 256, "LOD clamps %u %u", bits(s, 1, 0, lod), bits(s, 1, lod, lod));
    CHECK(bits(s, 2, 20, 2) == 1 && bits(s, 2, 22, 2) == 1 && bits(s, 2, 26, 2) == 2, "filters");
    printf("%d checks, %d failed\n", checks, failures);
    return failures != 0;

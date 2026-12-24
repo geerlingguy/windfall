@@ -20,12 +20,14 @@ c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" 
 "$OUT/texture_test" 8
 "$OUT/texture_test" 10
 "$OUT/texture_test" 10.1
+"$OUT/texture_test" 12
 
 "$BIN/llvm-as" "$HERE/textures.ll" -o "$OUT/textures.air"
 "$ROOT/pectin-aco" --air "$OUT/textures.air" --all
 "$ROOT/pectin-aco" --gfx 10 --air "$OUT/textures.air" --all
 "$ROOT/pectin-aco" --gfx 10.1 --air "$OUT/textures.air" --all
 "$ROOT/pectin-aco" --gfx 11 --air "$OUT/textures.air" --all
+"$ROOT/pectin-aco" --gfx 12 --air "$OUT/textures.air" --all
 GFX=8
 # Each kernel's image instructions, in order. "glc" on the reads of accumulate and fenced: they must see its own writes.
 # No "d16" anywhere: Polaris returns 16-bit texels unpacked, which this ACO doesn't expect.

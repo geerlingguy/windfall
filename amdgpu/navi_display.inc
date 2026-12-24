@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // The display engines of Navi 22 (DCN 3.0, part of gfx10.cpp) and Navi 32 (DCN 3.2, part of gfx11.cpp): the monitor's
-// EDID, and the display controller's own firmware (DMUB), which programs the pixel clock and the HDMI transmitter. These
-// cards' VBIOSes have no tables for those.
+// EDID, and the display controller's own firmware (DMUB), which programs the pixel clock and the transmitter. These
+// cards' VBIOSes have no tables for those. DisplayPort's link is trained here, with dp_link.hpp.
 // After Linux v6.18 (MIT, Copyright Advanced Micro Devices, Inc.): dce_i2c_hw.c, hw_ddc.c, dmub_dcn20.c, dmub_dcn30.c,
-// dmub_dcn32.c, dmub_srv.c, dmub_cmd.h, command_table2.c, dcn32_hwseq.c and dcn32_dio_stream_encoder.c.
+// dmub_dcn32.c, dmub_srv.c, dmub_cmd.h, command_table2.c, dcn32_hwseq.c, dcn32_dio_stream_encoder.c; for
+// DisplayPort dce_aux.c, dcn10_link_encoder.c, dcn10_stream_encoder.c, dcn20_stream_encoder.c and dce_clock_source.c.
 //
 // The file that includes this defines DCN32 and DCN20 (0 or 1) and OFFSET(name), a register's offset in its block. With
 // DCN20 (Navi 14, DCN 2.0) only print_display is there so far: that chip has no DMUB. What Navi 32
@@ -32,27 +33,28 @@ void print_display(const Gpu &g, const char *when) {
 #if !DCN20
 constexpr uint32_t kPins = DCN32 ? 5 : 6;
 
-// Where the HDMI port hangs, from the VBIOS's object table. All from 0. On Navi 32 it may be a DisplayPort connector
-// with a passive adapter, which makes the card send HDMI.
-struct Hdmi {
+// Where the monitor's port hangs, from the VBIOS's object table. All from 0. A DisplayPort connector sends HDMI to a passive
+// adapter, and DisplayPort to anything else.
+struct Port {
     uint32_t phy, hpd, ddc;
-    uint8_t encoder; // object ID
-    bool adapter;
+    uint8_t encoder;  // object ID
+    bool displayPort; // the connector
+    bool dp;          // what to send; look_at_port finds out
+    bool adapter() const { return displayPort && !dp; }
 };
-bool monitor_there(const Gpu &g, const Hdmi &port) { return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, port.hpd)) >> 1 & 1; }
+bool monitor_there(const Gpu &g, const Port &port) { return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, port.hpd)) >> 1 & 1; }
 
-// atomfirmware.h: display_object_info_table_v1_4 (v1_5 begins the same) and atom_gpio_pin_lut_v2_1. The first port with
-// a monitor, or else the first one.
-bool find_hdmi(const Gpu &g, const Gfx10Vbios &vbios, Hdmi &out) {
+// atomfirmware.h: display_object_info_table_v1_4 (v1_5 begins the same) and atom_gpio_pin_lut_v2_1.
+std::vector<Port> list_ports(const Gfx10Vbios &vbios) {
     const uint8_t *t = vbios.connectors, *lut = vbios.gpioPins;
     const auto u16 = [](const uint8_t *p) { return uint32_t(p[0] | p[1] << 8); };
-    bool found = false;
+    std::vector<Port> out;
     const uint32_t size = t ? u16(t) : 0, pins = lut ? (u16(lut) - 4) / 8 : 0;
     for (uint32_t i = 0; size > 8 && i < t[6] && 8 + 16 * (i + 1) <= size; ++i) {
         const uint8_t *path = t + 8 + 16 * i;
         const uint32_t encoder = u16(path + 4), id = encoder & 0xff, second = (encoder >> 8 & 7) == 2;
-        const bool adapter = DCN32 && path[0] == 0x13;     // CONNECTOR_OBJECT_ID_DISPLAYPORT
-        if (path[0] != 0x0c && !adapter) continue;         // CONNECTOR_OBJECT_ID_HDMI_TYPE_A
+        const bool displayPort = path[0] == 0x13;          // CONNECTOR_OBJECT_ID_DISPLAYPORT
+        if (path[0] != 0x0c && !displayPort) continue;     // CONNECTOR_OBJECT_ID_HDMI_TYPE_A
         // ENCODER_OBJECT_ID_INTERNAL_UNIPHY, UNIPHY1 and UNIPHY2, each with two links
         const uint32_t block = id == 0x1e ? 0 : id == 0x20 ? 1 : id == 0x21 ? 2 : 3;
         uint32_t hpd = ~0u, ddc = ~0u;
@@ -67,43 +69,117 @@ bool find_hdmi(const Gpu &g, const Gfx10Vbios &vbios, Hdmi &out) {
             }
         }
         if (block > 2 || hpd >= kPins || ddc >= kPins) continue;
-        const Hdmi port{block * 2 + second, hpd, ddc, uint8_t(id), adapter};
-        const bool there = monitor_there(g, port);
-        if (!found || there) out = port, found = true;
-        if (there) break;
+        out.push_back({block * 2 + second, hpd, ddc, uint8_t(id), displayPort, false});
     }
-    if (found) return true;
-    printf("The VBIOS lists no HDMI port this code can use\n");
+    return out;
+}
+
+// The first port with a monitor. Without one the first HDMI port, or else the first DisplayPort connector, ready for the
+// passive adapter that needs no training.
+bool find_port(const Gpu &g, const Gfx10Vbios &vbios, Port &out) {
+    const std::vector<Port> ports = list_ports(vbios);
+    const Port *best = nullptr;
+    for (const Port &p : ports) {
+        if (monitor_there(g, p)) return out = p, true;
+        if (!best || (best->displayPort && !p.displayPort)) best = &p;
+    }
+    if (best) return out = *best, true;
+    printf("The VBIOS lists no display port this code can use\n");
     return false;
 }
 
-// The port, with its hot-plug pin switched on: without UEFI nothing else does it (dcn10_link_encoder_enable_hpd).
-bool open_hdmi(const Gpu &g, const Gfx10Vbios &vbios, Hdmi &out) {
-    if (!find_hdmi(g, vbios, out)) return false;
-    const uint32_t control = DCN_REG(HPD, DC_HPD_CONTROL, out.hpd), on = 1u << 28; // DC_HPD_EN
-    if (!(g.rd(control) & on)) {
-        g.wr(control, g.rd(control) | on);
-        sleep_us(20000);
-    }
-    return true;
-}
-
-// Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
-// the display engine's I2C block, in the order Linux uses it on this card.
-bool ddc_transfer(const Gpu &g, const Hdmi &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want) {
 #define DDC(name1, name2) (REG(DMU, name1) + port.ddc * (OFFSET(name2) - OFFSET(name1)))
-    const uint32_t arb = REG(DMU, DC_I2C_ARBITRATION), control = REG(DMU, DC_I2C_CONTROL), data = REG(DMU, DC_I2C_DATA);
-    const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), select = port.ddc << 8, two = want ? 1u << 20 : 0;
-#if DCN32 // a DisplayPort connector's pins are its AUX channel until told otherwise
-    const uint32_t pads = REG(DMU, DC_GPIO_AUX_CTRL_5), rx = REG(DMU, PHY_AUX_CNTL), before = g.rd(mask);
+// A DisplayPort connector's pins are the monitor's DDC lines, or its AUX channel (hw_ddc.c set_config).
+void pads_to_i2c(const Gpu &g, const Port &port) {
+    const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), before = g.rd(mask);
+    const uint32_t pads = REG(DMU, DC_GPIO_AUX_CTRL_5), rx = REG(DMU, PHY_AUX_CNTL);
     g.wr(mask, before | 0x1010); // CLK_PD_EN, DATA_PD_EN
     if ((before & 0x1010) != 0x1010) sleep_us(3000);
     g.wr(mask, (before | 0x1010) & ~0x10101u); // AUX_PAD_MODE; CLK_MASK, DATA_MASK: the pins belong to the I2C block
     g.wr(pads, g.rd(pads) | 1u << (12 + port.ddc)); // DDC_PAD_I2CMODE
     g.wr(rx, (g.rd(rx) & ~(3u << (10 + 2 * port.ddc))) | 1u << (10 + 2 * port.ddc)); // AUX_PAD_RXSEL
-#else
-    g.wr(mask, g.rd(mask) | 0x1010);                     // CLK_PD_EN, DATA_PD_EN: the pins belong to the I2C block
-#endif
+}
+void pads_to_aux(const Gpu &g, const Port &port) {
+    const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), pads = REG(DMU, DC_GPIO_AUX_CTRL_5);
+    g.wr(mask, (g.rd(mask) & ~0x101u) | 1u << 16);
+    g.wr(pads, g.rd(pads) & ~(1u << (12 + port.ddc)));
+}
+
+// What hangs on a DisplayPort connector: a passive adapter pulls the clock line up, and a DisplayPort sink pulls it down
+// (dp_is_sink_present). The pins are read as plain inputs for that.
+bool takes_dp(const Gpu &g, const Port &port) {
+    const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), en = DDC(DC_GPIO_DDC1_EN, DC_GPIO_DDC2_EN);
+    pads_to_i2c(g, port);
+    const uint32_t before = g.rd(mask), driven = g.rd(en);
+    g.wr(en, driven & ~0x101u);
+    g.wr(mask, before | 0x101);
+    bool high = false;
+    for (unsigned i = 0; i < 4 && !high; ++i) {
+        sleep_us(1000);
+        high = g.rd(DDC(DC_GPIO_DDC1_Y, DC_GPIO_DDC2_Y)) & 1;
+    }
+    g.wr(en, driven);
+    g.wr(mask, before);
+    return !high;
+}
+
+// One request on the AUX channel (dce_aux.c), whose blocks belong to the DDC lines.
+windfall::DpReply aux_transfer(const Gpu &g, const Port &port, uint8_t command, uint32_t address, uint8_t *bytes, uint32_t count) {
+#define AUX(name) (REG(DMU, DP_AUX0_AUX_##name) + port.ddc * (OFFSET(DP_AUX1_AUX_CONTROL) - OFFSET(DP_AUX0_AUX_CONTROL)))
+    const uint32_t control = AUX(CONTROL), arb = AUX(ARB_CONTROL), data = AUX(SW_DATA), status = AUX(SW_STATUS), go = AUX(SW_CONTROL);
+    const bool write = !(command & 0x10);
+    windfall::DpReply reply;
+    if ((g.rd(arb) >> 2 & 3) == 2) return reply; // the display firmware has it
+    const uint32_t wanted = (g.rd(control) & ~(7u << 20 | 1u << 8)) | port.hpd << 20; // HPD_SEL; LS_READ_EN
+    if (!(wanted & 1)) {
+        g.wr(AUX(DPHY_RX_CONTROL0), 0x103d1010); // dcn32_link_encoder_hw_init's, with dcn10_aux_initialize's receive window
+        g.wr(AUX(DPHY_TX_CONTROL), 0x21c7a);
+        g.wr(control, wanted | 0x11); // EN, RESET
+        wait_reg(g, control, 1u << 5, 1u << 5, 1);
+        g.wr(control, wanted | 1);
+        wait_reg(g, control, 1u << 5, 0, 1);
+    } else g.wr(control, wanted);
+    g.wr(arb, g.rd(arb) | 1u << 16); // SW_USE_AUX_REG_REQ
+    if (wait_reg(g, arb, 3u << 2, 1u << 2, 5)) {
+        g.wr(AUX(INTERRUPT_CONTROL), g.rd(AUX(INTERRUPT_CONTROL)) | 2); // SW_DONE_ACK
+        wait_reg(g, status, 1, 0, 5);
+        const uint32_t send = (g.rd(go) & ~(0x1fu << 16 | 0xfu << 4 | 1)) | (3 + (count ? 1 : 0) + (write ? count : 0)) << 16; // WR_BYTES
+        g.wr(go, send);
+        g.wr(data, 1u << 31 | uint32_t(command | (address >> 16 & 0xf)) << 8); // from the buffer's start on
+        g.wr(data, (address >> 8 & 0xff) << 8);
+        g.wr(data, (address & 0xff) << 8);
+        if (count) g.wr(data, (count - 1) << 8);
+        for (uint32_t i = 0; write && i < count; ++i) g.wr(data, uint32_t(bytes[i]) << 8);
+        g.wr(go, send | 1);
+        wait_reg(g, status, 1, 1, 5);
+        const uint32_t s = g.rd(status), got = s >> 24 & 0x1f;
+        // Timeouts, HPD_DISCON, and replies that are not one: INVALID_STOP, RECV_NO_DET, RECV_INVALID_H and _L
+        if (s & 1 && !(s & 0xd042f0) && got) {
+            g.wr(data, 1u << 31 | 1);
+            reply = {true, uint8_t(g.rd(data) >> 12 & 0xf), 0};
+            if (!reply.code && got - 1 <= count && !write)
+                for (; reply.bytes < got - 1; ++reply.bytes) bytes[reply.bytes] = uint8_t(g.rd(data) >> 8);
+        }
+    }
+    g.wr(arb, (g.rd(arb) & ~(1u << 16)) | 1u << 17); // SW_DONE_USING_AUX_REG
+#undef AUX
+    return reply;
+}
+windfall::DpChannel aux_channel(const Gpu &g, const Port &port) {
+    pads_to_aux(g, port);
+    return {[&g, port](uint8_t command, uint32_t address, uint8_t *data, uint32_t count) {
+                return aux_transfer(g, port, command, address, data, count);
+            },
+            [](uint32_t us) { sleep_us(us); }};
+}
+
+// Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
+// the display engine's I2C block, in the order Linux uses it on this card.
+bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want) {
+    const uint32_t arb = REG(DMU, DC_I2C_ARBITRATION), control = REG(DMU, DC_I2C_CONTROL), data = REG(DMU, DC_I2C_DATA);
+    const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), select = port.ddc << 8, two = want ? 1u << 20 : 0;
+    if (DCN32 || port.displayPort) pads_to_i2c(g, port);
+    else g.wr(mask, g.rd(mask) | 0x1010);                // CLK_PD_EN, DATA_PD_EN: the pins belong to the I2C block
     g.wr(arb, (g.rd(arb) & ~(1u << 21)) | 1u << 20);     // SW_USE_I2C_REG_REQ
     if (!wait_reg(g, arb, 3u << 2, 1u << 2, 100)) return printf("The I2C block is busy (0x%x)\n", g.rd(arb)), false;
     g.wr(DDC(DC_I2C_DDC1_SPEED, DC_I2C_DDC2_SPEED), 500u << 16 | 2u << 8 | 2); // 100 kHz
@@ -128,24 +204,61 @@ bool ddc_transfer(const Gpu &g, const Hdmi &port, uint8_t device, const uint8_t 
     }
     g.wr(control, select | two | 1u << 3);
     g.wr(arb, (g.rd(arb) & ~(1u << 20)) | 1u << 21); // SW_DONE_USING_I2C_REG
-#undef DDC
     if (!ok) printf("No answer from I2C device 0x%x: status 0x%x\n", device, s);
     return ok;
 }
-bool read_edid(const Gpu &g, const Hdmi &port, uint32_t block, uint8_t *out) {
+#undef DDC
+bool read_edid(const Gpu &g, const Port &port, uint32_t block, uint8_t *out) {
+    if (port.dp) return windfall::dp_read_edid(aux_channel(g, port), block, out);
     const uint8_t from = uint8_t(block * 128);
     return ddc_transfer(g, port, 0x50, &from, 1, out, 128);
 }
+// Finds out what a DisplayPort connector has to send. Nothing connected: as for a passive adapter.
+void look_at_port(const Gpu &g, Port &port) {
+    port.dp = false;
+    if (!port.displayPort || !monitor_there(g, port)) return;
+    windfall::DpSink sink;
+    port.dp = takes_dp(g, port);
+    if (!port.dp || windfall::dp_read_sink(aux_channel(g, port), sink)) return;
+    uint8_t edid[128];
+    port.dp = false;
+    port.dp = !read_edid(g, port, 0, edid); // on the DDC lines: a passive adapter after all
+    printf("The clock line says DisplayPort, but the AUX channel is silent: taken for %s\n", port.dp ? "DisplayPort" : "a passive adapter");
+}
+
+// The port, with the hot-plug pins switched on: without UEFI nothing else does it (dcn10_link_encoder_enable_hpd).
+bool open_port(const Gpu &g, const Gfx10Vbios &vbios, Port &out) {
+    bool woken = false;
+    for (const Port &p : list_ports(vbios)) {
+        const uint32_t control = DCN_REG(HPD, DC_HPD_CONTROL, p.hpd), on = 1u << 28; // DC_HPD_EN
+        if (g.rd(control) & on) continue;
+        g.wr(control, g.rd(control) | on);
+        woken = true;
+    }
+    if (woken) sleep_us(20000);
+    if (!find_port(g, vbios, out)) return false;
+    look_at_port(g, out);
+    return true;
+}
+
 // The monitor's EDID (the first two blocks) and what it says.
-bool read_monitor(const Gpu &g, const Hdmi &port, windfall::Monitor &m, std::vector<uint8_t> &e) {
+bool read_monitor(const Gpu &g, const Port &port, windfall::Monitor &m, std::vector<uint8_t> &e) {
+    uint32_t link = 0; // the most DisplayPort carries
+    if (port.dp) {
+        windfall::DpSink sink;
+        if (!windfall::dp_read_sink(aux_channel(g, port), sink)) return printf("No answer on the AUX channel\n"), false;
+        if (!sink.monitor) return false; // only an adapter
+        link = windfall::dp_capacity(sink.rate, sink.lanes);
+        if (sink.adapterClock) link = std::min(link, sink.adapterClock);
+    }
     e.assign(128, 0);
-    if (!read_edid(g, port, 0, e.data())) return false;
+    if (!read_edid(g, port, 0, e.data())) return port.dp && printf("No EDID on the AUX channel\n"), false;
     if (e[126]) {
         e.resize(256);
         if (!read_edid(g, port, 1, e.data() + 128)) e.resize(128);
     }
-    if (!windfall::read_monitor(e.data(), e.size(), m)) return printf("The EDID is damaged\n"), false;
-    if (port.adapter) { // detect_dp: the adapter's own limit, 165 MHz for the kind that doesn't say
+    if (!windfall::read_monitor(e.data(), e.size(), m, link)) return printf("The EDID is damaged\n"), false;
+    if (port.adapter()) { // detect_dp: the adapter's own limit, 165 MHz for the kind that doesn't say
         uint8_t id[32] = {};
         const uint8_t from = 0;
         uint32_t most = 165000;
@@ -272,8 +385,9 @@ constexpr uint32_t kDmubVbios = 128; // DMUB_CMD__VBIOS; its sub types are dmub_
 constexpr uint32_t kDvi = 2, kHdmi = 3;
 constexpr uint32_t kDviMax = 165000, kUnscrambledMax = 340000; // kHz
 constexpr uint32_t encoder_mode(uint32_t khz) { return DCN32 || khz > kDviMax ? kHdmi : kDvi; }
+constexpr uint32_t kDp = 0; // ATOM_ENCODER_MODE_DP
 
-bool set_pixel_clock(const Gpu &g, const Hdmi &port, uint32_t khz) { // set_pixel_clock_v7
+bool set_pixel_clock(const Gpu &g, const Port &port, uint32_t khz) { // set_pixel_clock_v7
     uint8_t p[16] = {};
     const uint32_t clk = khz * 10;
     memcpy(p, &clk, 4);
@@ -288,12 +402,20 @@ bool set_up_encoder(const Gpu &g, uint32_t khz) { // encoder_control_digx_v1_5
     p[8] = 2; // PANEL_8BIT_PER_COLOR
     return dmub_command(g, "encoder", kDmubVbios, 0, p, sizeof p);
 }
-bool transmitter(const Gpu &g, const Hdmi &port, bool on, uint32_t khz) { // transmitter_control_v1_6
+bool transmitter(const Gpu &g, const Port &port, bool on, uint32_t khz) { // transmitter_control_v1_6
     uint8_t p[60] = {uint8_t(port.phy), on, uint8_t(encoder_mode(khz)), 4};
     const uint32_t clk = khz / 10;
     memcpy(p + 4, &clk, 4);
     p[8] = uint8_t(port.hpd + 1), p[9] = !DCN32; // front end DIG0; on DCN 3.2 the driver connects it (connect_link)
     return dmub_command(g, on ? "transmitter on" : "transmitter off", kDmubVbios, 1, p, sizeof p);
+}
+// The same for DisplayPort: 0 off, 1 on, 11 with the drive for each lane (ATOM_TRANSMITTER_ACTION_SETUP_VSEMPH).
+bool dp_transmitter(const Gpu &g, const Port &port, uint8_t action, uint8_t drive, uint8_t rate, uint8_t lanes) {
+    uint8_t p[60] = {uint8_t(port.phy), action, action == 11 ? drive : uint8_t(kDp), lanes};
+    const uint32_t clk = rate * 2700u; // the symbol clock, in 10 kHz
+    memcpy(p + 4, &clk, 4);
+    p[8] = uint8_t(port.hpd + 1), p[9] = !DCN32;
+    return dmub_command(g, action == 11 ? "link drive" : action ? "link on" : "link off", kDmubVbios, 1, p, sizeof p);
 }
 
 // Any mode on pipe 0, as a linear 32-bit surface shown 1:1. The values without a formula are UEFI's on a RX 6700 XT at
@@ -572,7 +694,7 @@ void restart_fifo(const Gpu &g) {
     g.wr(r, level | 1);
 }
 // The link's back end takes the first front end, in HDMI mode (dcn10_link_encoder_setup, _connect_dig_be_to_fe).
-void connect_link(const Gpu &g, const Hdmi &port) {
+void connect_link(const Gpu &g, const Port &port) {
     const uint32_t front = REG(DMU, DIG0_DIG_FE_CNTL);
     g.wr(front, (g.rd(front) & ~7u) | 0x100); // DIG_SOURCE_SELECT; bit 8 as amdgpu leaves it
     g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 3u << 16 | 1u << 8);
@@ -581,9 +703,150 @@ void connect_link(const Gpu &g, const Hdmi &port) {
 }
 #endif
 
+void update(const Gpu &g, uint32_t reg, uint32_t clear, uint32_t set) { g.wr(reg, (g.rd(reg) & ~clear) | set); }
+
+// The pixel clock of DisplayPort is a fraction of the display engine's reference, not the PHY's (dcn20_program_pix_clk).
+void set_dp_clock(const Gpu &g, uint32_t khz) {
+    constexpr uint32_t kReference = DCN32 ? 4300000 / 6 : 3650000 / 5; // kHz
+    g.wr(REG(DMU, DP_DTO0_PHASE), khz * 1000);
+    g.wr(REG(DMU, DP_DTO0_MODULO), kReference * 1000);
+#if DCN32
+    update(g, REG(DMU, OTG_PIXEL_RATE_DIV), 7, 3u << 1); // K1 by 1, K2 by 4: one pixel a clock
+#endif
+    g.wr(REG(DMU, OTG0_PIXEL_RATE_CNTL), 1u << 4 | uint32_t(DCN32) << 12); // DP_DTO0_ENABLE, PIPE0_DTO_SRC_SEL
+}
+
+// What the picture is, for the monitor (enc1_stream_encoder_dp_set_stream_attribute): RGB, 8 bits, the timing.
+void set_up_dp(const Gpu &g, const windfall::Mode &m) {
+    const uint32_t hsync = m.hsync_end - m.hsync_start, vsync = m.vsync_end - m.vsync_start;
+    update(g, REG(DMU, DP0_DP_PIXEL_FORMAT), 0x47000007, 1u << 24);
+    g.wr(REG(DMU, DP0_DP_MSA_COLORIMETRY), 0x20u << 24); // MISC0
+    update(g, REG(DMU, DP0_DP_MSA_MISC), 0xc0, 0);
+    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM1), uint32_t(m.htotal) << 16 | m.vtotal);
+    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM2), uint32_t(m.htotal - m.hsync_start) << 16 | (m.vtotal - m.vsync_start));
+    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM3), uint32_t(m.nhsync) << 31 | hsync << 16 | uint32_t(m.nvsync) << 15 | vsync);
+    g.wr(REG(DMU, DP0_DP_MSA_TIMING_PARAM4), uint32_t(m.hdisplay) << 16 | m.vdisplay);
+    update(g, REG(DMU, DP0_DP_SEC_FRAMING4), 1, 0); // DP_SST_SDP_SPLITTING
+}
+
+// The first front end sends DisplayPort to the port's link.
+void connect_dp(const Gpu &g, const Port &port) {
+    update(g, REG(DMU, DIG0_DIG_FE_CNTL), 7, DCN32 ? 0x100 : 0); // DIG_SOURCE_SELECT; bit 8 as in connect_link
+    g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | kDp << 16 | 1u << 8);
+#if DCN32
+    restart_fifo(g);
+#endif
+}
+
+// dcn10_link_encoder_dp_set_phy_pattern: a training pattern, or 0: what the front end sends, idle or a picture.
+void send_pattern(const Gpu &g, const Port &port, uint8_t pattern) {
+#define BE(name) DCN_REG(DP, name, port.phy)
+    if (pattern) {
+        g.wr(BE(DP_DPHY_TRAINING_PATTERN_SEL), pattern - 1u);
+        update(g, BE(DP_LINK_CNTL), 1u << 4, 0); // DP_LINK_TRAINING_COMPLETE
+    } else {
+        g.wr(BE(DP_DPHY_INTERNAL_CTRL), 0);
+        update(g, BE(DP_LINK_FRAMING_CNTL), 0x103ffff, 1u << 28 | 0x2000); // IDLE_BS_INTERVAL, VBID_DISABLE, ENHANCED_FRAME
+        update(g, BE(DP_DPHY_SCRAM_CNTL), 0x3ffu << 8, 0x1ffu << 8);        // SCRAMBLER_BS_COUNT
+        update(g, BE(DP_LINK_CNTL), 0, 1u << 4);
+    }
+    update(g, BE(DP_DPHY_CNTL), 1u << 16, 0);  // DPHY_BYPASS
+    update(g, BE(DP_DPHY_PRBS_CNTL), 1, 0);    // DPHY_PRBS_EN
+}
+bool train_dp(const Gpu &g, const Port &port, uint32_t khz, windfall::DpLink &link) {
+    const windfall::DpChannel aux = aux_channel(g, port);
+    windfall::DpSink sink;
+    if (!windfall::dp_read_sink(aux, sink)) return printf("The DisplayPort monitor does not answer\n"), false;
+    windfall::DpLink now;
+    windfall::DpPhy phy;
+    phy.on = [&](uint8_t rate, uint8_t lanes) {
+        now = {rate, lanes};
+#if !DCN32 // dcn30_notify_link_rate_change
+        hold_display_clock(g, "link clock", PPCLK_PHYCLK, rate * 27u);
+#endif
+        g.wr(BE(DP_CONFIG), lanes - 1u);
+        update(g, BE(DP_DPHY_SCRAM_CNTL), 0, 1u << 4); // SCRAMBLER_ADVANCE
+        const bool ok = dp_transmitter(g, port, 1, 0, rate, lanes);
+        connect_dp(g, port); // the display firmware has just disconnected it
+        return ok;
+    };
+    phy.off = [&] { dp_transmitter(g, port, 0, 0, now.rate, now.lanes); };
+    phy.send = [&](uint8_t pattern) { send_pattern(g, port, pattern); };
+    phy.drive = [&](uint8_t set) {
+        const bool ok = dp_transmitter(g, port, 11, set, now.rate, now.lanes);
+        if (!(g.rd(DCN_REG(DIG, DIG_BE_CNTL, port.phy)) >> 8 & 1)) connect_dp(g, port); // in case it disconnects here too
+        return ok;
+    };
+    if (sink.adapter && sink.hdmi && sink.revision >= 0x13) windfall::dp_write(aux, 0x3050, uint8_t(1)); // HDMI, not DVI
+    return windfall::dp_train(aux, sink, phy, khz, link);
+#undef BE
+}
+
+// The picture on the trained link, and off it (enc1_stream_encoder_dp_unblank, _blank).
+void show_dp(const Gpu &g, uint32_t khz, const windfall::DpLink &link) {
+    const uint32_t stream = REG(DMU, DP0_DP_VID_STREAM_CNTL), steer = REG(DMU, DP0_DP_STEER_FIFO);
+    constexpr uint32_t kN = 0x8000;
+    g.wr(REG(DMU, DP0_DP_VID_N), kN);
+    g.wr(REG(DMU, DP0_DP_VID_M), uint32_t(uint64_t(kN) * khz / (link.rate * 27000u)));
+    update(g, REG(DMU, DP0_DP_VID_TIMING), 3u << 10, 1u << 8); // N_MUL 1; M_N_GEN_EN: from here on it measures M itself
+    update(g, stream, 1, 0);
+    wait_reg(g, stream, 1u << 16, 0, 10); // DP_VID_STREAM_STATUS
+    update(g, steer, 0, 1);
+    sleep_us(10);
+    update(g, steer, 1, 0);
+#if DCN32
+    restart_fifo(g);
+#else
+    update(g, REG(DMU, DIG0_DIG_FE_CNTL), 0, 1u << 10); // DIG_START
+    update(g, REG(DMU, DIG0_DIG_FE_CNTL), 1u << 10, 0);
+#endif
+    sleep_us(100);
+    update(g, stream, 0, 1); // DP_VID_STREAM_ENABLE
+}
+void blank_dp(const Gpu &g) {
+    const uint32_t stream = REG(DMU, DP0_DP_VID_STREAM_CNTL);
+    if (!(g.rd(stream) & 1)) return;
+    update(g, stream, 3u << 8 | 1, 2u << 8); // DP_VID_STREAM_DIS_DEFER: at the end of the frame
+    if (!wait_reg(g, stream, 1u << 16, 0, 102)) printf("The picture does not leave the link\n");
+    update(g, REG(DMU, DP0_DP_STEER_FIFO), 0, 1);
+}
+
+// The link that the first front end feeds now. False if there is none.
+bool link_in_use(const Gpu &g, Port &out) {
+    for (uint32_t phy = 0; phy < kPins; ++phy) {
+        const uint32_t v = g.rd(DCN_REG(DIG, DIG_BE_CNTL, phy));
+        if (!(v >> 8 & 1)) continue;
+        out = {phy, v >> 28 & 7, 0, 0, false, (v >> 16 & 7) == kDp};
+        return true;
+    }
+    return false;
+}
+// Whether the card sends to this port, and what the port takes. A DisplayPort monitor also has to receive it.
+bool port_is_fed(const Gpu &g, const Port &port) {
+    Port now{};
+    if (!link_in_use(g, now)) return !port.dp; // can't tell; for HDMI the picture was set at the start
+    if (now.phy != port.phy || now.dp != port.dp) return false;
+    bool answered;
+    return !port.dp || windfall::dp_link_ok(aux_channel(g, port), answered);
+}
+bool switch_link_off(const Gpu &g, const Port &port) {
+    Port old{};
+    const bool any = link_in_use(g, old), dp = any && old.dp;
+    if (!any || old.phy == port.phy) old = port, old.dp = dp;
+    if (!old.dp) {
+        if (!transmitter(g, old, false, 0)) return false;
+    } else {
+        if (!dp_transmitter(g, old, 0, 0, 0, uint8_t((g.rd(DCN_REG(DP, DP_CONFIG, old.phy)) & 3) + 1))) return false;
+        g.wr(DCN_REG(DP, DP_DPHY_TRAINING_PATTERN_SEL, old.phy), 0);
+        update(g, DCN_REG(DP, DP_LINK_CNTL, old.phy), 1u << 4, 0);
+    }
+    if (old.phy != port.phy) update(g, DCN_REG(DIG, DIG_BE_CNTL, old.phy), 0x7fu << 8, 0); // DIG_FE_SOURCE_SELECT
+    return true;
+}
+
 // Scrambling is on both ends or on neither (link_ddc.c write_scdc_data).
 constexpr uint8_t kScdc = 0x54;
-bool set_monitor_scrambling(const Gpu &g, const Hdmi &port, bool on) {
+bool set_monitor_scrambling(const Gpu &g, const Port &port, bool on) {
     const uint8_t source[] = {0x02, 1}, config[] = {0x20, uint8_t(on ? 3 : 0)}; // SCRAMBLING_ENABLE, a clock of 1/40
     return ddc_transfer(g, port, kScdc, source, 2, nullptr, 0) && ddc_transfer(g, port, kScdc, config, 2, nullptr, 0);
 }
@@ -609,11 +872,11 @@ bool allow_memory_changes(const Gpu &g, const windfall::Mode &m) {
 }
 #endif
 
-bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall::Mode &m, const windfall::Monitor *monitor) {
-    Hdmi port{};
-    if (!open_hdmi(g, vbios, port) || !start_dmub(g, fwDir, vbios)) return false;
+bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &port, const windfall::Mode &m,
+              const windfall::Monitor *monitor) {
+    if (!start_dmub(g, fwDir, vbios)) return false;
     printf("Setting %ux%u at %.2f Hz, %.2f MHz, %s\n", m.hdisplay, m.vdisplay, m.millihertz() / 1000.0, m.clock / 1000.0,
-           monitor_there(g, port) ? "for the connected monitor" : "without a monitor");
+           monitor_there(g, port) ? (port.dp ? "for the connected DisplayPort monitor" : "for the connected monitor") : "without a monitor");
 #if !DCN32
     if (!hold_memory_clock(g)) return false;
 #endif
@@ -621,7 +884,8 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall
     if (g.rd(otg) & 1) {
         g.wr(hub, g.rd(hub) | 1u); // HUBP_BLANK_EN
         sleep_us(40000);
-        if (!transmitter(g, port, false, 0)) return false;
+        blank_dp(g);
+        if (!switch_link_off(g, port)) return false;
         g.wr(otg, g.rd(otg) & ~1u);
         sleep_us(40000);
     }
@@ -629,27 +893,41 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall
     if (!init_display(g)) return false;
 #endif
     if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
-    const bool fast = m.clock > kUnscrambledMax;
-    if (monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
-    g.wr(REG(DMU, OTG0_PIXEL_RATE_CNTL), 0); // from the PHY's PLL
+    const bool fast = !port.dp && m.clock > kUnscrambledMax;
+    if (!port.dp && monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
+    if (!port.dp) g.wr(REG(DMU, OTG0_PIXEL_RATE_CNTL), 0); // from the PHY's PLL
 #if DCN32
     const uint32_t fabric = REG(DMU, DCHUBBUB_SDPIF_CFG0);
     g.wr(fabric, g.rd(fabric) | 1u << 15); // SDPIF_PORT_CONTROL (hubbub32_init)
 #endif
-    if (!set_pixel_clock(g, port, m.clock)) return false;
+    if (port.dp) set_dp_clock(g, m.clock);
+    else if (!set_pixel_clock(g, port, m.clock)) return false;
     g.wr(REG(DMU, ODM0_OPTC_INPUT_CLOCK_CONTROL), 2 + DCN32); // OPTC_INPUT_CLK_EN; Navi 32: not gated
     g.wr(clock, 1 + 2 * DCN32);                                // OTG_CLOCK_EN, the same
     if (!wait_reg(g, clock, 1u << 8, 1u << 8, 10)) return printf("The timing generator's clock does not start\n"), false;
     write_pipe0(g, m);
     g.wr(otg, DCN32 ? 0x201 : 0x301); // OTG_MASTER_EN
-    if (!set_up_encoder(g, m.clock)) return false;
-    set_up_hdmi(g, m);
+    if (port.dp) {
+        windfall::DpLink link;
+        connect_dp(g, port);
+        set_up_dp(g, m);
+        if (!train_dp(g, port, m.clock, link)) return false;
+        show_dp(g, m.clock, link);
+    } else {
+        if (!set_up_encoder(g, m.clock)) return false;
+        set_up_hdmi(g, m);
 #if DCN32
-    connect_link(g, port);
+        connect_link(g, port);
 #endif
-    if (!transmitter(g, port, true, m.clock)) return false;
+        if (!transmitter(g, port, true, m.clock)) return false;
 #if DCN32
-    connect_link(g, port); // the display firmware has just disconnected it
+        connect_link(g, port); // the display firmware has just disconnected it
+#else
+        const uint32_t back = DCN_REG(DIG, DIG_BE_CNTL, port.phy);
+        if ((g.rd(back) >> 16 & 7) == kDp) update(g, back, 7u << 16, encoder_mode(m.clock) << 16); // left from DisplayPort
+#endif
+    }
+#if DCN32
     // The hub's registers count from the next frame on, so once more now that there are frames
     const uint32_t lock = REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK);
     g.wr(lock, 1);
@@ -822,8 +1100,8 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     bool listed = false;
     [[maybe_unused]] bool ours = false; // this code set the mode, not UEFI
     if (follow && !want.width && !own) {
-        Hdmi port{};
-        if (open_hdmi(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {
+        Port port{};
+        if (open_port(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {
             windfall::Monitor fits = monitor;
             fits.modes.clear();
             for (const windfall::Mode &m : usable_modes(monitor)) // the host's own port has no scrambling without a monitor
@@ -832,8 +1110,8 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
         }
     }
     if (want.width) {
-        Hdmi port{};
-        if (!open_hdmi(g, vbios, port) || !monitor_there(g, port) || !read_monitor(g, port, monitor, edid))
+        Port port{};
+        if (!open_port(g, vbios, port) || !monitor_there(g, port) || !read_monitor(g, port, monitor, edid))
             return printf("No monitor to take a mode from\n"), 1;
         for (const windfall::Mode &m : usable_modes(monitor)) {
             const uint32_t hz = (m.millihertz() + 500) / 1000;
@@ -846,7 +1124,8 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     if (DCN32) own = true, pipe = -1; // UEFI's setup of Navi 32 isn't one this code goes on with
     if (own || listed || pipe < 0 || !shown()) {
         if (pipe > 0) return printf("UEFI's mode runs on pipe %d, not pipe 0\n", pipe), 1;
-        if (!set_mode(g, fwDir, vbios, mode, listed ? &monitor : nullptr)) return 1;
+        Port port{};
+        if (!open_port(g, vbios, port) || !set_mode(g, fwDir, vbios, port, mode, listed ? &monitor : nullptr)) return 1;
         pipe = 0;
         if (!shown()) return 1;
         ours = true;
@@ -883,8 +1162,8 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
 
 int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds) {
     Gpu g(bus);
-    Hdmi port{};
-    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return 1;
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return 1;
     std::vector<uint8_t> known;
     std::vector<windfall::Mode> modes;
     windfall::Monitor monitor;
@@ -896,7 +1175,7 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
     };
     const auto set = [&](const windfall::Mode &m) {
         host.hold();
-        const bool ok = set_mode(g, fwDir, vbios, m, &monitor);
+        const bool ok = set_mode(g, fwDir, vbios, port, m, &monitor);
         if (ok) show_scanout(g, 0), now = m, frameW = m.hdisplay, frameH = m.vdisplay;
         host.shown(now.millihertz());
         if (ok) {
@@ -913,18 +1192,36 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
     };
     bool there = false;
     uint32_t served = 0;
+    unsigned poll = 0, lost = 0; // rounds since the last look at a DisplayPort link; attempts to bring it back
     for (unsigned round = 0; !rounds || round < rounds; ++round, sleep_us(100000)) {
-        const bool connected = monitor_there(g, port);
+        if (!there && !monitor_there(g, port)) find_port(g, vbios, port); // it may come back on another port
+        bool connected = monitor_there(g, port);
+        if (connected && there && port.dp && ++poll >= 10) { // once a second
+            poll = 0;
+            const windfall::DpChannel aux = aux_channel(g, port);
+            uint8_t count = 1;
+            bool answered = false;
+            if (windfall::dp_link_ok(aux, answered)) lost = 0;
+            else if (answered && now.clock && lost < 3) { // a monitor that sleeps may drop the link: don't keep at it
+                ++lost;
+                printf("The monitor lost the DisplayPort link\n");
+                set(now);
+            }
+            // An adapter stays connected when its own monitor goes
+            if (windfall::dp_read(aux, 0x200, &count, 1) && !(count & 0x3f)) connected = false;
+        }
         if (!connected && there) printf("The monitor was unplugged\n"), fflush(stdout), there = false;
         if (connected && !there) {
             sleep_us(500000); // the plug may still bounce, and the monitor's memory wake up
             std::vector<uint8_t> edid;
             windfall::Monitor m;
+            look_at_port(g, port);
             if (!monitor_there(g, port) || !read_monitor(g, port, m, edid)) continue;
-            there = true;
-            if (edid == known) { // it forgot that its signal is scrambled
+            there = true, poll = lost = 0;
+            const bool fed = port_is_fed(g, port);
+            if (edid == known && m.maxClock == monitor.maxClock) { // it forgot that its signal is scrambled, or its DisplayPort link
                 printf("The same monitor is back\n"), fflush(stdout);
-                if (now.clock > kUnscrambledMax) set(now);
+                if (now.clock > kUnscrambledMax || (now.clock && !fed)) set(now);
                 continue;
             }
             std::vector<windfall::Mode> list = usable_modes(m);
@@ -949,6 +1246,11 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
                 d.modes[i] = {a.clock, a.hdisplay, a.hsync_start, a.hsync_end, a.htotal, a.vdisplay, a.vsync_start, a.vsync_end,
                               a.vtotal, uint32_t(a.nhsync) | uint32_t(a.nvsync) << 1};
             }
+            // The host picks a mode only if it wants another one, so the link has to be right first
+            if (!fed) {
+                const bool listed = std::any_of(modes.begin(), modes.end(), [&](const windfall::Mode &a) { return same(a, now); });
+                set(listed ? now : *windfall::cta_mode(16));
+            }
             if (!host.modes(d)) return printf("The host takes no display modes\n"), 1;
         }
         const DisplayPick pick = host.wanted();
@@ -971,10 +1273,21 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
 
 int display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
     Gpu g(bus);
-    Hdmi port{};
-    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return 1;
-    printf("%s port: link %u, hot-plug pin %u, DDC line %u; %s\n", port.adapter ? "DisplayPort" : "HDMI", port.phy, port.hpd + 1, port.ddc + 1,
-           monitor_there(g, port) ? "a monitor is connected" : "no monitor");
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return 1;
+    const bool there = monitor_there(g, port);
+    printf("%s port: link %u, hot-plug pin %u, DDC line %u; %s%s\n", port.displayPort ? "DisplayPort" : "HDMI", port.phy, port.hpd + 1,
+           port.ddc + 1, there ? "a monitor is connected" : "no monitor",
+           !there || !port.displayPort ? "" : port.dp ? ", by DisplayPort" : ", by a passive adapter");
+    windfall::DpSink sink;
+    if (port.dp && windfall::dp_read_sink(aux_channel(g, port), sink)) {
+        printf("DisplayPort %u.%u, %u lanes at %.2f Gbit/s: up to %u MHz\n", sink.revision >> 4, sink.revision & 15, sink.lanes,
+               sink.rate * 0.27, windfall::dp_capacity(sink.rate, sink.lanes) / 1000);
+        if (sink.adapter) printf("It is an adapter%s%s\n", sink.hdmi ? " to HDMI" : "", sink.monitor ? "" : " without a monitor");
+        if (sink.adapterClock) printf("The adapter takes up to %u MHz\n", sink.adapterClock / 1000);
+        bool answered;
+        printf("The link is %s\n", windfall::dp_link_ok(aux_channel(g, port), answered) ? "trained" : "not trained");
+    }
     windfall::Monitor m;
     std::vector<uint8_t> e;
     const bool ok = read_monitor(g, port, m, e);
@@ -992,8 +1305,9 @@ int display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
 #if !DCN32
 int display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on) {
     Gpu g(bus);
-    Hdmi port{};
-    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port) || !start_dmub(g, fwDir, vbios)) return 1;
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port) || !start_dmub(g, fwDir, vbios)) return 1;
+    if (port.dp) return printf("This only switches HDMI\n"), 1;
     constexpr uint32_t kHz = 148500; // CEA-861 1920x1080 at 60 Hz, UEFI's mode
     const uint32_t otg = REG(DMU, OTG0_OTG_CONTROL);
     bool ok;
