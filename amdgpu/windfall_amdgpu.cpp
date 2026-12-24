@@ -3025,14 +3025,16 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     vbios.memoryClock = rom.u32(at + 12u);
     const uint32_t scratch7 = rom.u32(at + 24u) + 7;
     uint16_t smu = 0;
-    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && (frev == 3 || frev == 4))
+    uint8_t smuRev = 0;
+    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &smuRev, nullptr) && (smuRev == 3 || smuRev == 4))
         vbios.refClock = rom.u32(smu + 16u); // core_refclk_10khz, in the same place in both
     display_tables(dev, ctx, vbios);
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
-        printf("Navi 32 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved; ASIC_Init %u.%u\n",
-               frev, crev, vbios.capability, vbios.reservedKb, f, c);
+        printf("Navi 32 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, "
+               "%u KiB reserved; ASIC_Init %u.%u\n",
+               frev, crev, vbios.engineClock / 100, vbios.memoryClock / 100, vbios.capability, vbios.reservedKb, f, c);
         return dev.offline ? 0 : pectin::amdgpu::gfx11_display_port(bus, vbios); // desk-auto.sh asks every few seconds
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx11_status(bus);

@@ -29,7 +29,7 @@ void destroy(Context *ctx) noexcept;
 int execute_table(Context *ctx, int index, uint32_t *params, int params_size) noexcept;
 
 // Runs ASIC_Init with the default engine and memory clocks from the
-// FirmwareInfo table, as amdgpu_atom_asic_init() does. Returns 0 on success.
+// FirmwareInfo table, as amdgpu_atom_asic_init() and amdgpu_atomfirmware_asic_init() do. Returns 0 on success.
 int asic_init(Context *ctx) noexcept;
 
 // Default engine and memory clocks from FirmwareInfo, in 10 kHz units.
