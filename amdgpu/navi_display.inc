@@ -708,11 +708,13 @@ void connect_link(const Gpu &g, const Port &port) {
 
 void update(const Gpu &g, uint32_t reg, uint32_t clear, uint32_t set) { g.wr(reg, (g.rd(reg) & ~clear) | set); }
 
+constexpr uint32_t kDpReference = DCN32 ? 4300000 / 6 : 3650000 / 5; // kHz
+#include "navi_sound.inc"
+
 // The pixel clock of DisplayPort is a fraction of the display engine's reference, not the PHY's (dcn20_program_pix_clk).
 void set_dp_clock(const Gpu &g, uint32_t khz) {
-    constexpr uint32_t kReference = DCN32 ? 4300000 / 6 : 3650000 / 5; // kHz
     g.wr(REG(DMU, DP_DTO0_PHASE), khz * 1000);
-    g.wr(REG(DMU, DP_DTO0_MODULO), kReference * 1000);
+    g.wr(REG(DMU, DP_DTO0_MODULO), kDpReference * 1000);
 #if DCN32
     update(g, REG(DMU, OTG_PIXEL_RATE_DIV), 7, 3u << 1); // K1 by 1, K2 by 4: one pixel a clock
 #endif
@@ -887,6 +889,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
     if (g.rd(otg) & 1) {
         g.wr(hub, g.rd(hub) | 1u); // HUBP_BLANK_EN
         sleep_us(40000);
+        stop_sound(g);
         blank_dp(g);
         if (!switch_link_off(g, port)) return false;
         g.wr(otg, g.rd(otg) & ~1u);
@@ -936,6 +939,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
     write_pipe0(g, m);
     g.wr(lock, 0);
 #endif
+    if (monitor) start_sound(g, port, m.clock, *monitor);
     if (fast) {
         sleep_us(200000);
         const uint8_t at = 0x21; // SCRAMBLER_STATUS
@@ -1127,7 +1131,9 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     if (own || listed || pipe < 0 || !shown()) {
         if (pipe > 0) return printf("UEFI's mode runs on pipe %d, not pipe 0\n", pipe), 1;
         Port port{};
-        if (!open_port(g, vbios, port) || !set_mode(g, fwDir, vbios, port, mode, listed ? &monitor : nullptr)) return 1;
+        if (!open_port(g, vbios, port)) return 1;
+        if (edid.empty() && monitor_there(g, port) && !read_monitor(g, port, monitor, edid)) edid.clear();
+        if (!set_mode(g, fwDir, vbios, port, mode, edid.empty() ? nullptr : &monitor)) return 1;
         pipe = 0;
         if (!shown()) return 1;
         ours = true;
@@ -1212,7 +1218,7 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
             // An adapter stays connected when its own monitor goes
             if (windfall::dp_read(aux, 0x200, &count, 1) && !(count & 0x3f)) connected = false;
         }
-        if (!connected && there) printf("The monitor was unplugged\n"), fflush(stdout), there = false;
+        if (!connected && there) stop_sound(g), printf("The monitor was unplugged\n"), fflush(stdout), there = false;
         if (connected && !there) {
             sleep_us(500000); // the plug may still bounce, and the monitor's memory wake up
             std::vector<uint8_t> edid;
@@ -1224,6 +1230,7 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
             if (edid == known && m.maxClock == monitor.maxClock) { // it forgot that its signal is scrambled, or its DisplayPort link
                 printf("The same monitor is back\n"), fflush(stdout);
                 if (now.clock > kUnscrambledMax || (now.clock && !fed)) set(now);
+                else if (now.clock) start_sound(g, port, now.clock, monitor), fflush(stdout);
                 continue;
             }
             std::vector<windfall::Mode> list = usable_modes(m);
@@ -1252,7 +1259,7 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
             if (!fed) {
                 const bool listed = std::any_of(modes.begin(), modes.end(), [&](const windfall::Mode &a) { return same(a, now); });
                 set(listed ? now : *windfall::cta_mode(16));
-            }
+            } else if (now.clock && !sound_is_on(g)) start_sound(g, port, now.clock, monitor);
             if (!host.modes(d)) return printf("The host takes no display modes\n"), 1;
         }
         const DisplayPick pick = host.wanted();
@@ -1295,8 +1302,8 @@ int display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
     const bool ok = read_monitor(g, port, m, e);
     for (size_t i = 0; i < e.size(); ++i) printf("%02x%s", e[i], i % 32 == 31 ? "\n" : "");
     if (!ok) return 1;
-    printf("%s: %s, up to %u MHz%s\nModes (* the preferred one):\n", m.name[0] ? m.name : "Unnamed", m.hdmi ? "HDMI" : "DVI",
-           m.maxClock / 1000, m.scdc ? ", scrambling" : "");
+    printf("%s: %s, up to %u MHz%s%s\nModes (* the preferred one):\n", m.name[0] ? m.name : "Unnamed", m.hdmi ? "HDMI" : "DVI",
+           m.maxClock / 1000, m.scdc ? ", scrambling" : "", m.pcm ? ", sound" : "");
     for (const windfall::Mode &a : usable_modes(m))
         printf("  %ux%u@%u%s  (%.2f MHz, %.2f Hz)\n", a.hdisplay, a.vdisplay, (a.millihertz() + 500) / 1000,
                a.clock == m.modes[0].clock && a.htotal == m.modes[0].htotal ? " *" : "", a.clock / 1000.0,
