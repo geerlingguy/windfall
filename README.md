@@ -1,7 +1,8 @@
 # Windfall
 
-A Metal driver for AMD Polaris GPUs (RX 400 and RX 500 series) and the first RDNA2 card (RX 6700 XT), under macOS on
-hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and the Ampere Altra (Malum).
+A Metal driver for AMD Polaris GPUs (RX 400 and RX 500 series), the RX 6700 XT (RDNA2) and the Radeon PRO W7700
+(RDNA3), under macOS on hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and the Ampere
+Altra (Malum).
 
 <p align="center">
   <img src="docs/images/amd-gpu-raspberry-pi.jpg" alt="A Raspberry Pi 5 next to a Sapphire AMD Radeon graphics card" width="600">
@@ -33,16 +34,18 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 
 Tested cards:
 
-| | RX 460 | RX 580 | RX 6700 XT |
-|---|:---:|:---:|:---:|
-| Raspberry Pi 5 | ✅ | ✅ | Untested |
-| Ampere Altra | ✅ | ✅ | ✅ |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ |
-| Changing resolution in macOS | ❌ | ❌ | ✅ |
-| Metal compute | ✅ | ✅ | ✅ |
-| Metal textures | ✅ | ✅ | ✅ |
-| Metal graphics in apps | Untested | Untested | ✅ |
-| Power management | ✅ | ✅ | ✅ |
+| | RX 460 | RX 580 | RX 6700 XT | PRO W7700 |
+|---|:---:|:---:|:---:|:---:|
+| Raspberry Pi 5 | ✅ | ✅ | Untested | Untested |
+| Ampere Altra | ✅ | ✅ | ✅ | ✅ |
+| Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ |
+| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ |
+| Metal compute | ✅ | ✅ | ✅ | ✅ |
+| Metal textures | ✅ | ✅ | ✅ | ✅ |
+| Metal graphics in apps | Untested | Untested | ✅ | ✅ |
+| Power management | ✅ | ✅ | ✅ | ✅ |
+
+The PRO W7700 has only DisplayPort connectors, so HDMI needs a passive adapter. DisplayPort monitors don't work yet.
 
 Other cards may work but are not yet verified.
 
@@ -55,6 +58,7 @@ Other cards may work but are not yet verified.
 | RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes |
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
+| RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
 
 ## Install
 
@@ -107,7 +111,7 @@ Linux and `amdgpu` loaded:
 git submodule update --init malum/windfall
 harness/astra-machine NAME SERIAL USB GPU    # adds the card's PCI address and BARs to the machine's config
 harness/astra-gpu                            # the renderer without the card (llvmpipe) and the toolchain
-harness/astra-polaris record                 # the card's recording, once per card (not for the RX 6700 XT)
+harness/astra-polaris record                 # the card's recording, once per card (Polaris only)
 harness/astra-polaris build                  # everything from Windfall, and the firmware from linux-firmware
 harness/astra-pack --macos --desktop         # a boot payload that trusts the new Metal bundle
 ```
@@ -125,8 +129,8 @@ Add `MALUM_GPU_SCANOUT_ONLY=1` to `boot` for HDMI only. `harness/astra-polaris b
 ### Card recording
 
 To draw the desktop on a Polaris card, Windfall needs answers recorded once from Linux's amdgpu with the same card model.
-`harness/astra-polaris record` in macos-on-ampere writes `build/polaris/DEVICE-REV.rec`, which works on both hosts. The
-RX 6700 XT needs none. Don't commit recordings, firmware or VBIOS dumps.
+`harness/astra-polaris record` in macos-on-ampere writes `build/polaris/DEVICE-REV.rec`, which works on both hosts. RDNA
+cards need none. Don't commit recordings, firmware or VBIOS dumps.
 
 ## Architecture
 
