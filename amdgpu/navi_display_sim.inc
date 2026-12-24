@@ -81,6 +81,11 @@
     void display_engine(uint32_t r, uint32_t v) {
         dp_link(r, v);
         if (r == REG(DMU, DC_I2C_ARBITRATION)) reg[r] = v >> 21 & 1 ? 1 : v >> 20 & 1 ? 5 : reg[r];
+#if DCN41
+        const bool i2cClock = reg[REG(DMU, DC_I2C_DDC4_SETUP)] >> 3 & 1; // without it the block reads 0 and takes nothing
+        if (!i2cClock) reg[REG(DMU, DC_I2C_ARBITRATION)] = 0;
+        else if (r == REG(DMU, DC_I2C_DDC4_SETUP) && !reg[REG(DMU, DC_I2C_ARBITRATION)]) reg[REG(DMU, DC_I2C_ARBITRATION)] = 1;
+#endif
         if (r == REG(DMU, DC_I2C_DATA)) {
             if (v >> 31) i2cAt = v >> 16 & 0x3ff;
             if (v & 1) return;
