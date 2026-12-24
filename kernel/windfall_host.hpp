@@ -56,6 +56,19 @@
  *                                         the size of the host's frames
  *     void display_shown()                a mode change is over: the cursor
  *                                         has to be set again
+ *   With WF_CAP_VGA (needs HOST_WINDOW):
+ *     IOReturn vga_frame(uint64_t window, uint64_t bytes, uint64_t offset,
+ *                        uint32_t w, uint32_t h, uint32_t pitch,
+ *                        uint32_t fence, void *ctx, uint64_t &held)
+ *                                         a BGRA8 frame at `offset` of the
+ *                                         host window (its CPU physical
+ *                                         address and size) for the second
+ *                                         screen, ready once
+ *                                         windfall::frame_done(ctx, fence);
+ *                                         w 0: no more frames, and none is
+ *                                         read after it returns. held: the
+ *                                         offset the host may still read,
+ *                                         ~0 for none
  *
  * And the KPI layer (vma2_kpi.hpp: kpi_* calls, MmioRegion,
  * CustomMetaClass, clone_vtable, set_vslot, install_vptr, mem_zero, klog),

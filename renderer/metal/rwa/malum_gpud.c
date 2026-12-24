@@ -1827,6 +1827,9 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
 #ifdef WINDFALL_MIRROR
 #include "malum_mirror.h"
 #endif
+#if TARGET_ALTRA && defined(GALLIUM_RADEONSI)
+#include "malum_vga.h"
+#endif
 
 /* shown_ahead: set when the mirror got the frame before the GPU finished it */
 static void on_present(const struct mg_present *m, struct mg_reply *rep, int *shown_ahead) {
@@ -1919,6 +1922,12 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep, int *sh
     const unsigned shown = m->dw ? 0 : scanout_copy(e, m->slot, x, y, w, h);
     rep->slot = shown;
     int to_cpu = m->dw || !scanout_only; /* else WindowServer keeps its old pixels: the screen is the card's */
+#ifdef GALLIUM_RADEONSI
+    if (shown && to_cpu && vga_setup(e)) { /* the VGA gets the frame from the card, after the reply */
+        to_cpu = 0;
+        vga_due = e;
+    }
+#endif
 #ifdef WINDFALL_MIRROR
     static unsigned stale; /* WindowServer's framebuffers (by slot) that missed pixels while the mirror showed ours */
     uint64_t fence = 0; /* not 0: the frame is still on the GPU */
@@ -2554,6 +2563,14 @@ static int serve(int rfd, int fd, int keeper) {
             struct mg_hdr rh = {MG_MAGIC, MG_REPLY, sizeof rep, h.seq};
             if (write_full(fd, &rh, sizeof rh) || write_full(fd, &rep, sizeof rep)) return 0;
         }
+#if TARGET_ALTRA && defined(GALLIUM_RADEONSI)
+        if (vga_due) {
+            pipe_enter();
+            vga_send(vga_due);
+            pipe_leave();
+            vga_due = NULL;
+        }
+#endif
     }
 }
 

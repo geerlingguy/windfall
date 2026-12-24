@@ -3741,6 +3741,39 @@ static uint64_t malum_gpu_hash(const void *p, size_t n) {
     return h;
 }
 #include "malum_texel_hash.h"
+#if TARGET_ALTRA
+static uint32_t gHashN, gHashBig[3]; /* checks since the last "gpu present" line; the largest one's size and format */
+static uint64_t gHashBytes, gHashNs;
+/* As malum_texel_hash, with the pieces of a large texture on many cores: a wallpaper in five passes a frame was 40 MB,
+ * most of WindowServer's time */
+static uint64_t malum_texel_check(RavynV3DMTLTexture *t) {
+    enum { PIECE = 1u << 17, PIECES = 256 };
+    const uint8_t *p = (const uint8_t *)t->_contents;
+    const size_t n = t->_bytesLen;
+    const uint64_t t0 = malum_gpu_now();
+    uint64_t r;
+    if (n <= 2u * PIECE) {
+        r = malum_texel_hash(p, n);
+    } else {
+        uint64_t sum[PIECES], *s = sum;
+        size_t piece = (n + PIECES - 1u) / PIECES;
+        piece = piece < PIECE ? PIECE : (piece + 63u) & ~(size_t)63u;
+        const size_t k = (n + piece - 1u) / piece;
+        dispatch_apply(k, NULL, ^(size_t i) {
+            const size_t at = i * piece;
+            s[i] = malum_texel_hash(p + at, n - at < piece ? n - at : piece);
+        });
+        r = malum_texel_hash(sum, k * sizeof sum[0]);
+    }
+    gHashNs += malum_gpu_now() - t0;
+    if (n > (size_t)gHashBig[0] * gHashBig[1] * 4u)
+        gHashBig[0] = (uint32_t)t->_width, gHashBig[1] = (uint32_t)t->_height, gHashBig[2] = (uint32_t)t->_pixelFormat;
+    ++gHashN, gHashBytes += n;
+    return r;
+}
+#else
+#define malum_texel_check(t) malum_texel_hash((t)->_contents, (t)->_bytesLen)
+#endif
 
 /* make sure the daemon has t, either as a target it rendered or as texture contents of the moment; 1 target, 2 texture, 0 no */
 #if TARGET_ALTRA
@@ -3831,7 +3864,7 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
         tok = (uint64_t)IOSurfaceGetSeed(t->_iosurface) | (1ull << 40);
     else if (t->_bytesLen <= (1u << 20) || root->_parentBuf) { /* a buffer changes without a call to the texture */
         if (t->_gpuTX == gGpuEpoch && t->_gpuCheck == check && t->_gpuWrites == writes) return 2;
-        tok = malum_texel_hash(t->_contents, t->_bytesLen);
+        tok = malum_texel_check(t);
     } else
         tok = (uint64_t)writes | (2ull << 40);
     if (t->_gpuTX == gGpuEpoch && t->_gpuTok == tok) {
@@ -4310,13 +4343,15 @@ extern void IOSurfaceRemoveValue(void *surface, void *key);
 /* Which of WindowServer's two display framebuffers this is. The renderer copies each of its frames into an RX 460
  * scanout buffer neither framebuffer holds (MALUM_GPU_SCANOUT) and says which; the tag tells the display driver
  * which buffer to show when it swaps this framebuffer to the screen. */
-static uint32_t gScanoutTag[2] = {~0u, ~0u};
+static uint32_t gScanoutTag[2] = {~0u, ~0u}, gScanoutCopied[2];
 static void malum_scanout_tag(RavynV3DMTLTexture *tex, uint32_t fb, uint32_t slot, int copied) {
     if (!fb || fb > 2 || slot > 3) return;
     /* the frame is in the surface too, for a second screen (without MALUM_GPU_SCANOUT_ONLY) */
-    if (gScanoutTag[fb - 1] == ~0u && slot && copied)
+    if (slot && copied && !gScanoutCopied[fb - 1]) {
+        gScanoutCopied[fb - 1] = 1;
         IOSurfaceSetValue(tex->_iosurface, (void *)[NSString stringWithUTF8String:"MalumScanoutCopied"],
                           (void *)[NSString stringWithUTF8String:"1"]);
+    }
     if (gScanoutTag[fb - 1] == slot - 1) return;
     gScanoutTag[fb - 1] = slot - 1;
     if (!slot) { /* this renderer has no scanout buffers: the driver shows the framebuffer itself */
@@ -4359,6 +4394,7 @@ static uint32_t malum_scanout_slot(RavynV3DMTLTexture *tex) {
                  (unsigned long)tex->_height);
         ravyn_public_log(b);
         gScanoutTag[s] = ~0u;
+        gScanoutCopied[s] = 0;
     }
     last = s;
     return s + 1;
@@ -4422,12 +4458,15 @@ static int malum_gpu_present(RavynV3DMTLTexture *tex, uint32_t epoch) {
         ok = 1;
         if (((++gGpuStat[2]) % 20) == 1) {
 #if TARGET_ALTRA
-            char b[240];
+            char b[360];
             /* wait: the renderer finishing the frame; copy: into the drawable; gap: WindowServer between presents */
-            snprintf(b, sizeof b, "gpu present #%u rect %u,%u %ux%u draws %u ok %u refused %u texsent %u; avg us wait %llu copy %llu gap %llu",
+            snprintf(b, sizeof b, "gpu present #%u rect %u,%u %ux%u draws %u ok %u refused %u texsent %u; avg us wait %llu copy %llu gap %llu; texture checks %u, %llu KiB, %llu us, largest %ux%u format %u",
                      gGpuStat[2], r.x, r.y, r.w, r.h, r.draws, r.drawn, r.refused, gGpuStat[0],
-                     (unsigned long long)tWait / 20u, (unsigned long long)tCopy / 20u, (unsigned long long)tGap / 20u);
+                     (unsigned long long)tWait / 20u, (unsigned long long)tCopy / 20u, (unsigned long long)tGap / 20u,
+                     gHashN / 20u, (unsigned long long)gHashBytes / 20480u, (unsigned long long)gHashNs / 20000u, gHashBig[0],
+                     gHashBig[1], gHashBig[2]);
             tWait = tCopy = tGap = 0;
+            gHashN = 0, gHashBytes = gHashNs = 0, gHashBig[0] = gHashBig[1] = 0;
 #else
             char b[160];
             snprintf(b, sizeof b, "gpu present #%u rect %u,%u %ux%u draws %u ok %u refused %u texsent %u",
