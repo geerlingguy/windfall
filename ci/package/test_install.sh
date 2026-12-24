@@ -92,6 +92,13 @@ rm "$t/bin/sleep" "$t/bin/diskutil" "$t/bin/plutil"
 
 "$inst/windfall" mirror on >/dev/null || fail "mirror on"
 grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/pectin-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
+"$t/pkg/windfall" install >/dev/null || fail "update with the mirror on"
+grep -q "sh $inst/desk-agent.sh update" "$t/calls" || fail "the mirror's script was not updated"
+support="$t/home/Library/Application Support/pectin"
+mkdir -p "$support"
+echo old >"$support/desk-auto.sh"
+HOME="$t/home" sh "$inst/desk-agent.sh" update || fail "desk-agent update"
+cmp "$support/desk-auto.sh" "$inst/desk-auto.sh" || fail "desk-agent update left the old script"
 
 head -c 2000000 /dev/zero >"$t/pkg/windfall-kernel.so" # a bad package changes nothing
 cp "$t/boot/kernel_2712.img" "$t/before.img"

@@ -2,6 +2,7 @@
 # Runs desk-auto.sh as a background login item (a LaunchAgent), so the card mirrors the
 # Pi's desktop with no Terminal window open:
 #   sh desk-agent.sh install [--gfx-init "ARGS"] [path to pectin-amdgpu, default ~/pectin-amdgpu]
+#   sh desk-agent.sh update      new desk-auto.sh for an installed item, used from its next start
 #   sh desk-agent.sh uninstall | restart | status
 # The agent uses `desktop --scanout`, which needs no Screen Recording permission, so it
 # works outside Terminal. With --gfx-init, the agent runs `sudo pectin-amdgpu gfx-init ARGS`
@@ -12,11 +13,12 @@ label=org.pectin.desk-mirror
 plist=$HOME/Library/LaunchAgents/$label.plist
 domain=gui/$(id -u)
 here=$(cd "$(dirname "$0")" && pwd)
+support="$HOME/Library/Application Support/pectin"
+script=$support/desk-auto.sh
 
 case ${1:-status} in
 install)
     shift
-    support="$HOME/Library/Application Support/pectin"
     mkdir -p "$support"
     if [ "${1:-}" = --gfx-init ]; then
         printf '%s\n' "${2:?--gfx-init needs its arguments in one string}" >"$support/gfx-init.args"
@@ -26,8 +28,7 @@ install)
     fi
     tool=${1:-$HOME/pectin-amdgpu}
     case $tool in /*) ;; *) tool=$(pwd)/$tool ;; esac
-    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$HOME/Library/Application Support/pectin"
-    script="$HOME/Library/Application Support/pectin/desk-auto.sh"
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
     cp "$here/desk-auto.sh" "$script"
     cat >"$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -55,6 +56,11 @@ EOF
     launchctl bootstrap "$domain" "$plist"
     echo "installed $label ($plist)"
     ;;
+update)
+    [ -f "$script" ] || exit 0
+    cp "$here/desk-auto.sh" "$script.new"
+    mv "$script.new" "$script" # a running sh goes on reading the old file
+    ;;
 uninstall)
     launchctl bootout "$domain/$label" 2>/dev/null || true
     rm -f "$plist"
@@ -68,7 +74,7 @@ status)
     tail -n 5 "$HOME/Library/Logs/pectin-desk.log" 2>/dev/null || true
     ;;
 *)
-    echo "usage: $0 install [pectin-amdgpu path] | uninstall | restart | status" >&2
+    echo "usage: $0 install [pectin-amdgpu path] | update | uninstall | restart | status" >&2
     exit 2
     ;;
 esac
