@@ -46,7 +46,7 @@ const char *const kFaultNames[] = {"a good card", "a card that is not posted", "
                                    "an unknown memory hub", "a refused PSP driver", "a refused image",
                                    "an RLC that never finishes", "a shader with one wrong result",
                                    "a fan control that stays off", "a refused start of the SMU's features", "a card that wants its power table from the driver",
-                                   "a power table of another size"};
+                                   "a power table that is too short"};
 constexpr uint32_t kPfpStart = 0x3000, kMeStart = 0x4000, kMecStart = 0x5000, kStartHi = 5;
 
 struct Card {
@@ -225,6 +225,8 @@ struct Card {
         for (int i = 0; i < 3; ++i)
             if (started[i] != want[i]) return bad("a core of the command processor starts at the wrong address", started[i]);
         if (!(reg[REG(GC, GCVM_CONTEXT0_CNTL)] & 1)) return bad("the ring runs before the memory hub", 0);
+        const uint64_t mqd = uint64_t(reg[REG(GC, CP_GFX_MQD_BASE_ADDR_HI)]) << 32 | reg[REG(GC, CP_GFX_MQD_BASE_ADDR)];
+        if (!mqd || mqd & 0xff || *at(mqd)) return bad("the graphics queue has no empty descriptor", mqd);
         const uint64_t ring = (uint64_t(reg[REG(GC, CP_RB0_BASE_HI)]) << 32 | reg[REG(GC, CP_RB0_BASE)]) << 8;
         const uint32_t dwords = 2u << (reg[REG(GC, CP_RB0_CNTL)] & CP_RB0_CNTL__RB_BUFSZ_MASK);
         uint64_t left = wptr - rptr;
@@ -284,7 +286,7 @@ struct Card {
             uint32_t *to = at(driver);
             if (arg == TABLE_COMBO_PPTABLE) {
                 memset(to, 0, 832 + sizeof(PPTable_t));
-                to[0] = uint32_t(832 + sizeof(PPTable_t)) + (fault == OTHER_TABLE ? 4 : 0);
+                to[0] = uint32_t(832 + sizeof(PPTable_t)) + (fault == OTHER_TABLE ? -4 : 16);
                 auto *t = reinterpret_cast<PPTable_t *>(to + 832 / 4);
                 t->SkuTable.SocketPowerLimitAc[0] = 190;
             } else if (arg == TABLE_SMU_METRICS) {

@@ -78,6 +78,7 @@ constexpr uint64_t kGfxWb = kGfxRing + kRingBytes; // +0 read pointer, +64 write
 constexpr uint64_t kCsb = kGfxWb + 0x1000;
 constexpr uint64_t kShader = kCsb + 0x4000, kShaderOut = kShader + 0x1000;
 constexpr uint64_t kIb = kShaderOut + 0x8000;
+constexpr uint64_t kMqd = 180 * kMiB, kMqdBytes = 0x2000; // the graphics queue's descriptor
 constexpr uint64_t kWorkEnd = 224 * kMiB;
 constexpr uint64_t kTmr = 256 * kMiB; // the PSP's own memory, maybe past the BAR; the TOC gives its size (167 MiB on a W7700)
 
@@ -762,7 +763,8 @@ bool start_power(const Gpu &g, const Gfx10Power &power) {
         !smu_call(g, "read the power table", PPSMC_MSG_TransferTableSmu2Dram, TABLE_COMBO_PPTABLE))
         return false;
     const uint32_t bytes = g.fresh(kSmuTable) & 0xffff; // atom_common_table_header.structuresize
-    if (bytes != kPowerTableHeader + sizeof t) return printf("  the SMU's power table has an unknown size (%u bytes)\n", bytes), false;
+    // A W7700's (interface 0x40) has 620 bytes more than the header file's; amdgpu ignores them as well
+    if (bytes < kPowerTableHeader + sizeof t) return printf("  the SMU's power table is too short (%u bytes)\n", bytes), false;
     read_table(g, kSmuTable + kPowerTableHeader, t);
     const uint32_t watts = t.SkuTable.SocketPowerLimitAc[PPT_THROTTLER_PPT0];
     printf("Power management: %u W, %u C hotspot\n", watts, t.SkuTable.TemperatureLimit[TEMP_HOTSPOT]);
@@ -944,6 +946,12 @@ void start_ring(Gpu &g) {
     g.wr(REG(GC, CP_RB_ACTIVE), 1);
     v = g.rd(REG(GC, CP_RB_DOORBELL_CONTROL));
     g.wr(REG(GC, CP_RB_DOORBELL_CONTROL), SETF(v, CP_RB_DOORBELL_CONTROL, DOORBELL_EN, 0));
+
+    // The first submit sends the PFP to address 0 without a descriptor (measured on a W7700)
+    g.fill(kMqd, kMqdBytes, 0);
+    g.flush();
+    g.wr(REG(GC, CP_GFX_MQD_BASE_ADDR), uint32_t(g.mc(kMqd)));
+    g.wr(REG(GC, CP_GFX_MQD_BASE_ADDR_HI), uint32_t(g.mc(kMqd) >> 32));
 
     // gfx_v11_0_cp_gfx_start
     g.wr(REG(GC, CP_MAX_CONTEXT), 7);
