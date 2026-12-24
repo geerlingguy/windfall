@@ -1,0 +1,66 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+Let corpus-metal run without Xcode: M2V_TOOLS names a directory with stand-ins for its tools.
+Apply after corpus-metal.patch. For steelbrain/metal2vulkan at b9a5308.
+
+diff --git a/crates/metal2vulkan-validation/src/gpu/compile.rs b/crates/metal2vulkan-validation/src/gpu/compile.rs
+index 0d7f57e..c5069c9 100644
+--- a/crates/metal2vulkan-validation/src/gpu/compile.rs
++++ b/crates/metal2vulkan-validation/src/gpu/compile.rs
+@@ -165,8 +165,20 @@ pub(crate) fn xcrun(
+     tool: &str,
+     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+ ) -> Result<ToolOutput, ToolError> {
+-    let mut command = xcrun_command();
+-    command.arg(tool).args(args);
++    // M2V_TOOLS names a directory of stand-ins for the toolchain's programs, for a Mac without Xcode.
++    let mut command = match std::env::var_os("M2V_TOOLS") {
++        Some(tools) => {
++            let mut command = Command::new(Path::new(&tools).join(tool));
++            pin_deployment_target(&mut command);
++            command
++        }
++        None => {
++            let mut command = xcrun_command();
++            command.arg(tool);
++            command
++        }
++    };
++    command.args(args);
+     run_tool(command, tool, compile_timeout())
+ }
+ 
+diff --git a/crates/metal2vulkan-validation/src/metal/platform.rs b/crates/metal2vulkan-validation/src/metal/platform.rs
+index 1b68b3a..06a00c5 100644
+--- a/crates/metal2vulkan-validation/src/metal/platform.rs
++++ b/crates/metal2vulkan-validation/src/metal/platform.rs
+@@ -901,10 +901,16 @@ fn read_identity() -> Result<MetalIdentity, String> {
+             join(ioreg),
+         )
+     });
+-    // The Xcode whose tools `xcrun` runs: the selected developer directory's.
+-    let plist = std::path::Path::new(developer?.trim()).join("../version.plist");
+-    let plist = std::fs::read_to_string(&plist)
+-        .map_err(|error| format!("read {}: {error}", plist.display()))?;
++    // Without Xcode (M2V_TOOLS stands in for its tools) there is no version.plist to read.
++    let xcode_build = if std::env::var_os("M2V_TOOLS").is_some() {
++        "none".to_string()
++    } else {
++        // The Xcode whose tools `xcrun` runs: the selected developer directory's.
++        let plist = std::path::Path::new(developer?.trim()).join("../version.plist");
++        let plist = std::fs::read_to_string(&plist)
++            .map_err(|error| format!("read {}: {error}", plist.display()))?;
++        crate::reference::parse_xcode_build(&plist)?
++    };
+     let nonempty = |what: &str, value: String| {
+         let value = value.trim().to_string();
+         if value.is_empty() {
+@@ -924,7 +930,7 @@ fn read_identity() -> Result<MetalIdentity, String> {
+         },
+         os: nonempty("sw_vers -productVersion", os?)?,
+         os_build: nonempty("sw_vers -buildVersion", os_build?)?,
+-        xcode_build: crate::reference::parse_xcode_build(&plist)?,
++        xcode_build,
+         metal_toolchain: crate::reference::parse_metal_toolchain(&metal?)?,
+     })
+ }
