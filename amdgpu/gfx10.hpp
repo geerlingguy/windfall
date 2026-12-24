@@ -64,6 +64,7 @@ struct DisplayHost {
 int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);
 // The port with the monitor, as desk-auto.sh reads it.
 int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios);
+bool gfx10_sound_connected(const Bus &bus, bool &dp); // for `windfall-amdgpu audio`: a monitor is on the link in use
 // The picture gfx10_modeset put up, for a mirror that runs outside the kernel (the Pi's).
 struct Gfx10Screen {
     uint32_t pipe = 0, hpd = 0;

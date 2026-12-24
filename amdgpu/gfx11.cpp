@@ -1381,6 +1381,7 @@ int gfx11_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
     return modeset(bus, fwDir, vbios, false, want, follow);
 }
 int gfx11_display_port(const Bus &bus, const Gfx10Vbios &vbios) { return display_port(bus, vbios); }
+bool gfx11_sound_connected(const Bus &bus, bool &dp) { return sound_connected(bus, dp); }
 bool gfx11_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) { return screen(bus, vbios, out); }
 const ScreenCalls kGfx11ScreenCalls = {screen_frame, screen_flip, screen_flip_pending, screen_cursor, screen_plugged};
 int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds) {

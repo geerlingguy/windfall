@@ -7,8 +7,8 @@ has the commands.
 
 macOS on the Pi loads no kexts at run time and runs system plug-ins only when the kernel's trust
 cache lists them. The host therefore leaves an empty 64 KiB slot and 32 spare trust cache entries in its
-`kernel_2712.img`. The installer links the driver to that kernel's own functions, writes it into the slot, and gives
-the spare entries to Windfall's two Metal bundles. [include/addon_slot.h](../include/addon_slot.h) is the whole
+`kernel_2712.img`. The installer links the driver to that kernel's own functions, writes it into the slot, and gives the
+spare entries to Windfall's two Metal bundles and its sound plug-in. [include/addon_slot.h](../include/addon_slot.h) is the whole
 interface, and nothing in it is about Windfall.
 
 Uninstalling gives back the host's `kernel_2712.img` byte for byte. Windfall hasn't been tried on a Pi with Malum yet:
@@ -31,6 +31,18 @@ without it the CPU copies every frame: window drags on an RX 460 run at 52-60 fp
 without.
 
 [amdgpu/README.md](../amdgpu/README.md#extending-the-desktop) has more on the mirror.
+
+## Sound
+
+On a Navi card, a monitor that lists sound in its EDID shows up as a sound output while it is connected: stereo at
+48 kHz, over HDMI, DisplayPort or a passive adapter. Two parts do that, and both start by themselves:
+
+- `/Library/Audio/Plug-Ins/HAL/WindfallSound.driver`, a Core Audio plug-in, hands the samples over
+- `windfall-amdgpu audio` (launchd's `org.windfall.audio`) has the card's HD Audio controller, and logs to
+  `/var/log/windfall.log`
+
+It has not played on any card yet. The RX 6700 XT sends sound over HDMI only in modes above 165 MHz (not at 1920x1080
+and 60 Hz), and Polaris cards have none.
 
 ## The desktop drawn by the card
 

@@ -16,6 +16,7 @@ mkdir -p "$OUT"
 "$PROJECT/amdgpu/build.sh" macos "$OUT/windfall-amdgpu"
 "$PROJECT/aco/build.sh"
 "$PROJECT/metal/build.sh"
+"$PROJECT/sound/build.sh" "$OUT/WindfallSound.driver"
 MALUM_OUT_DIR="$PROJECT/build/addon-desktop" python3 "$PROJECT/renderer/metal/build_altra_metal.py" --addon
 if [ "${1:-}" != --no-desktop ]; then
     "$PROJECT/renderer/build.sh" mac
