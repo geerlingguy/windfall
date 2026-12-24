@@ -62,21 +62,73 @@ struct Vcn4 final : VideoBlock {
         return boot(code, (bytes + 8 + 0xfff) & ~0xfffu) && test();
     }
 
+    // For a start that fails: what the block, its memory hub and its clocks look like.
+    void report(uint64_t code) const {
+        const struct { const char *name; uint32_t reg; } all[] = {
+            {"status", REG(VCN, UVD_STATUS)},       {"processor", REG(VCN, UVD_VCPU_CNTL)},   {"reset", REG(VCN, UVD_SOFT_RESET)},
+            {"power", REG(VCN, UVD_POWER_STATUS)},  {"tiles", REG(VCN, UVD_PGFSM_STATUS)},    {"gating", REG(VCN, UVD_CGC_CTRL)},
+            {"gates", REG(VCN, UVD_CGC_GATE)},      {"memory", REG(VCN, UVD_LMI_STATUS)},     {"memory control", REG(VCN, UVD_LMI_CTRL)},
+            {"memory control 2", REG(VCN, UVD_LMI_CTRL2)}, {"arbiter", REG(VCN, UVD_RB_ARB_CTRL)},
+            {"code low", REG(VCN, UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW)}, {"code high", REG(VCN, UVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH)},
+            {"code bytes", REG(VCN, UVD_VCPU_CACHE_SIZE0)}, {"hub fault", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_STATUS)},
+            {"fault page low", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_ADDR_LO32)}, {"fault page high", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_ADDR_HI32)}};
+        printf("  firmware at 0x%llx;", (unsigned long long)code);
+        for (const auto &r : all) printf(" %s 0x%x,", r.name, g.rd(r.reg));
+        unsigned stack = 0, context = 0; // what its processor wrote
+        for (uint32_t i = 0; i < kStackBytes; i += 4) stack += g.fresh(mem + kStack + i) != 0;
+        for (uint32_t i = 0; i < kContextBytes; i += 4) context += g.fresh(mem + kContext + i) != 0;
+        printf(" stack %u, context %u dwords\n  shared:", stack, context);
+        for (uint32_t i = 0; i < 0x80; i += 4) printf(" %x", g.fresh(mem + kShared + i));
+        uint64_t on = 0;
+        if (smu_features(g, on)) printf("\n  power features 0x%llx", (unsigned long long)on);
+        if (table_address(g) && smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) {
+            SmuMetricsExternal_t e;
+            read_table(g, kSmuTable, e);
+            const auto &c = e.SmuMetrics.CurrClock;
+            printf("; clocks: video %u and %u, %u and %u, SoC %u, fabric %u, memory %u MHz", c[PPCLK_VCLK_0], c[PPCLK_DCLK_0], c[PPCLK_VCLK_1],
+                   c[PPCLK_DCLK_1], c[PPCLK_SOCCLK], c[PPCLK_FCLK], c[PPCLK_UCLK]);
+        }
+        printf("\n");
+    }
+
     bool boot(uint64_t code, uint32_t codeBytes) {
+        const unsigned v = video_variant();
+        printf("Variant %u\n", v);
+        if (v & 1)
+            for (const uint32_t clk : {uint32_t(PPCLK_VCLK_0), uint32_t(PPCLK_DCLK_0), uint32_t(PPCLK_VCLK_1), uint32_t(PPCLK_DCLK_1)}) {
+                uint32_t lo = 0, hi = 0;
+                smu_call(g, "lowest video clock", PPSMC_MSG_GetMinDpmFreq, clk << 16, &lo);
+                smu_call(g, "highest video clock", PPSMC_MSG_GetMaxDpmFreq, clk << 16, &hi);
+                printf("  clock %u: %u to %u MHz\n", clk, lo, hi);
+                if (hi) smu_call(g, "hold the video clock", PPSMC_MSG_SetHardMinByFreq, clk << 16 | (hi & 0xffff));
+            }
         // vcn_v4_0_disable_static_power_gating
         uint32_t tiles = 0;
         for (const uint32_t shift : {4, 6, 8, 10, 14, 16, 18, 20, 24, 26, 28}) tiles |= 2u << shift;
         g.wr(REG(VCN, UVD_PGFSM_CONFIG), tiles | FIELD(UVD_PGFSM_CONFIG, UVDM_PWR_CONFIG, 1) | FIELD(UVD_PGFSM_CONFIG, UVDS_PWR_CONFIG, 1) |
                                              FIELD(UVD_PGFSM_CONFIG, UVDLM_PWR_CONFIG, 1));
-        if (!wait_reg(g, REG(VCN, UVD_PGFSM_STATUS), 0x3f3fffff, 0x2a2a8aa0, 100)) // UVDM_UVDU_UVDLM_PWR_ON_3_0
+        if (v & 2) {
+            tiles = 0;
+            for (uint32_t shift = 0; shift <= 28; shift += 2) tiles |= shift == 22 ? 0 : 1u << shift;
+            g.wr(REG(VCN, UVD_PGFSM_CONFIG), tiles);
+            if (!wait_reg(g, REG(VCN, UVD_PGFSM_STATUS), 0x3f3fffff, g_ip[VCN].inst ? 0x2200800 : 0, 100)) printf("  tiles 0x%x\n", g.rd(REG(VCN, UVD_PGFSM_STATUS)));
+        } else if (!wait_reg(g, REG(VCN, UVD_PGFSM_STATUS), 0x3f3fffff, 0x2a2a8aa0, 100)) // UVDM_UVDU_UVDLM_PWR_ON_3_0
             return printf("The video block has no power (0x%x)\n", g.rd(REG(VCN, UVD_PGFSM_STATUS))), false;
-        change(REG(VCN, UVD_POWER_STATUS), 0x103, 2 | UVD_POWER_STATUS__UVD_PG_EN_MASK);
+        change(REG(VCN, UVD_POWER_STATUS), 0x103, v & 2 ? 0 : 2 | UVD_POWER_STATUS__UVD_PG_EN_MASK);
         change(REG(VCN, UVD_STATUS), 0, 4); // UVD_BUSY
+        if (v & 4) { // vcn_v4_0_disable_clock_gating
+            change(REG(VCN, UVD_CGC_CTRL), UVD_CGC_CTRL__DYN_CLOCK_MODE_MASK, FIELD(UVD_CGC_CTRL, CLK_GATE_DLY_TIMER, 1) | FIELD(UVD_CGC_CTRL, CLK_OFF_DELAY, 4));
+            g.wr(REG(VCN, UVD_CGC_GATE), 0);
+            g.wr(REG(VCN, UVD_CGC_CTRL), g.rd(REG(VCN, UVD_CGC_CTRL)) & (UVD_CGC_CTRL__CLK_GATE_DLY_TIMER_MASK | UVD_CGC_CTRL__CLK_OFF_DELAY_MASK));
+        }
         // Linux leaves this card's clock gating to the block itself (AMD_CG_SUPPORT_VCN_MGCG)
         change(REG(VCN, UVD_VCPU_CNTL), 0, UVD_VCPU_CNTL__CLK_EN_MASK);
         change(REG(VCN, UVD_MASTINT_EN), UVD_MASTINT_EN__VCPU_EN_MASK, 0);
         change(REG(VCN, UVD_LMI_CTRL2), UVD_LMI_CTRL2__STALL_ARB_UMC_MASK, 0);
         change(REG(VCN, UVD_SOFT_RESET), UVD_SOFT_RESET__LMI_SOFT_RESET_MASK | UVD_SOFT_RESET__LMI_UMC_SOFT_RESET_MASK, 0);
+        if (v & 8) g.wr(REG(VCN, UVD_SOFT_RESET), 0);
+        if (v & 16) change(REG(VCN, UVD_LMI_CTRL), 0, UVD_LMI_CTRL__REQ_MODE_MASK | UVD_LMI_CTRL__CRC_RESET_MASK | 8 | 0x100000);
+        if (v & 32) change(REG(VCN, UVD_VCPU_CNTL), 0, 0xffu << UVD_VCPU_CNTL__PRB_TIMEOUT_VAL__SHIFT);
         change(REG(VCN, UVD_LMI_CTRL), 0,
                UVD_LMI_CTRL__WRITE_CLEAN_TIMER_EN_MASK | UVD_LMI_CTRL__MASK_MC_URGENT_MASK | UVD_LMI_CTRL__DATA_COHERENCY_EN_MASK |
                    UVD_LMI_CTRL__VCPU_DATA_COHERENCY_EN_MASK);
@@ -92,6 +144,11 @@ struct Vcn4 final : VideoBlock {
         };
         window(REG(VCN, UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW), REG(VCN, UVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH), code,
                REG(VCN, UVD_VCPU_CACHE_OFFSET0), REG(VCN, UVD_VCPU_CACHE_SIZE0), codeBytes);
+        if (v & 64) { // the unsigned copy the PSP read, as Linux without the PSP
+            g.wr(REG(VCN, UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW), uint32_t(g.mc(mem + kImage) - 256));
+            g.wr(REG(VCN, UVD_LMI_VCPU_CACHE_64BIT_BAR_HIGH), uint32_t(g.mc(mem + kImage) >> 32));
+            g.wr(REG(VCN, UVD_VCPU_CACHE_OFFSET0), 256 >> 3);
+        }
         window(REG(VCN, UVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW), REG(VCN, UVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH), g.mc(mem + kStack),
                REG(VCN, UVD_VCPU_CACHE_OFFSET1), REG(VCN, UVD_VCPU_CACHE_SIZE1), kStackBytes);
         window(REG(VCN, UVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW), REG(VCN, UVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH), g.mc(mem + kContext),
@@ -103,10 +160,11 @@ struct Vcn4 final : VideoBlock {
         const uint32_t cntl = REG(VCN, UVD_VCPU_CNTL), status = REG(VCN, UVD_STATUS);
         change(cntl, UVD_VCPU_CNTL__BLK_RST_MASK, 0);
         bool up = false;
-        for (int i = 0; i < 3 && !(up = wait_reg(g, status, 2, 2, 1000)); ++i) {
+        for (int i = 0; i < (v ? 1 : 3) && !(up = wait_reg(g, status, 2, 2, 1000)); ++i) {
             change(cntl, 0, UVD_VCPU_CNTL__BLK_RST_MASK), sleep_us(10000);
             change(cntl, UVD_VCPU_CNTL__BLK_RST_MASK, 0), sleep_us(10000);
         }
+        report(code);
         if (!up) return stuck = true, printf("The video firmware does not start (status 0x%x)\n", g.rd(status)), false;
         change(REG(VCN, UVD_MASTINT_EN), 0, UVD_MASTINT_EN__VCPU_EN_MASK);
         change(status, 2u << UVD_STATUS__VCPU_REPORT__SHIFT, 0);
@@ -176,7 +234,7 @@ struct Vcn4 final : VideoBlock {
             change(REG(VCN, UVD_LMI_CTRL2), 0, UVD_LMI_CTRL2__STALL_ARB_UMC_MASK);
             ok = wait_reg(g, lmi, raw, raw, 100);
         }
-        if (ok) {
+        { // a block that hangs as well: the reset is what stops it
             change(REG(VCN, UVD_RB_ARB_CTRL), 0, UVD_RB_ARB_CTRL__VCPU_DIS_MASK);
             change(REG(VCN, UVD_VCPU_CNTL), 0, UVD_VCPU_CNTL__BLK_RST_MASK);
             change(REG(VCN, UVD_VCPU_CNTL), UVD_VCPU_CNTL__CLK_EN_MASK, 0);
@@ -187,7 +245,7 @@ struct Vcn4 final : VideoBlock {
             uint32_t tiles = 0;
             for (uint32_t shift = 0; shift <= 28; shift += 2) tiles |= shift == 22 ? 0 : 2u << shift; // but for UVDJ
             g.wr(REG(VCN, UVD_PGFSM_CONFIG), tiles);
-            ok = wait_reg(g, REG(VCN, UVD_PGFSM_STATUS), 0x3f3fffff, tiles & 0x3f3fffff, 100);
+            ok = wait_reg(g, REG(VCN, UVD_PGFSM_STATUS), 0x3f3fffff, tiles & 0x3f3fffff, 100) && ok;
         }
         if (!ok) printf("The video block did not stop cleanly (status 0x%x, memory 0x%x)\n", g.rd(REG(VCN, UVD_STATUS)), g.rd(lmi));
         smu_call(g, "power down the video block", PPSMC_MSG_PowerDownVcn, uint32_t(g_ip[VCN].inst) << 16);

@@ -148,6 +148,14 @@ struct Gpu : Card {
 // ---------------------------------------------------------------------------
 // IP discovery (discovery.h): the table the card's boot firmware leaves near the end of VRAM
 // ---------------------------------------------------------------------------
+unsigned video_variant() { // experiments: a number in this file
+    unsigned v = 0;
+    if (FILE *f = fopen("/tmp/windfall-video-variant", "r")) {
+        if (fscanf(f, "%u", &v) != 1) v = 0;
+        fclose(f);
+    }
+    return v;
+}
 constexpr uint32_t kDiscoveryBytes = 10u << 10, kDiscoveryFromEnd = 64u << 10;
 
 bool read_discovery(Gpu &g, bool verbose) {
@@ -197,7 +205,7 @@ bool read_discovery(Gpu &g, bool verbose) {
             for (IpInfo &ip : g_ip) {
                 if (ip.hwid != hwid || ip.found) continue;
                 const bool video = &ip == &g_ip[VCN];
-                if (video ? inst > 1 || missing(hwid, inst) || b.u8(at + 6) >> 6 == 2 : inst) continue; // 2: can't encode
+                if (video ? inst > 1 || (video_variant() & 128 && !inst) || missing(hwid, inst) || b.u8(at + 6) >> 6 == 2 : inst) continue; // 2: can't encode
                 ip.found = true, ip.inst = inst;
                 ip.major = b.u8(at + 4), ip.minor = b.u8(at + 5), ip.rev = b.u8(at + 6) & (video ? 0x3f : 0xff);
                 for (unsigned k = 0; k < 6; ++k) ip.base[k] = k < bases ? b.u32(at + 8 + 4 * k) : 0;
