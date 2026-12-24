@@ -89,6 +89,8 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
       check_levels(r, 0, levels - 1, levels - 1, what);
       CHECK(bits(r, 3, 20, 5) == 0, "%s: swizzle mode %u, not linear", what, bits(r, 3, 20, 5));
       CHECK(bits(r, 4, 0, 13) == (type == PACO_TEX_3D ? d : layers) - 1 && bits(r, 4, 16, 13) == 0, "%s: slices", what);
+      const uint32_t row = gfx12 ? 128 : 256; /* bytes the GPU pads a row to, if the descriptor names no pitch */
+      if (levels == 1) CHECK(t.level[0].pitch == (w * t.bpp + row - 1) / row * row, "%s: pitch %u", what, t.level[0].pitch);
       return;
    }
    CHECK(bits(r, 2, 0, 14) == w - 1 && bits(r, 2, 14, 14) == h - 1, "%s: size", what);
