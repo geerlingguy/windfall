@@ -133,6 +133,16 @@ What the first card showed:
 
 `--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
 
+### Navi 48 (RX 9070, RX 9070 XT)
+
+This code has only run against a simulated card (`ci/gfx12_sim.sh`), never a real one. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal or `gfx-init` yet. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
+
+- The security processor reserves its memory while the card boots; the tool asks where it is and stays below it.
+- Page table entries have another format, and the clear state is a list that only the RLC reads.
+- Compute shaders find their workgroup's number in `ttmp9` instead of an SGPR.
+
+`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc` (each `.bin`).
+
 ## Metal kernels
 
 `pectin-aco` compiles a Metal kernel for the card: Pectin's own AIR translator ([air2nir.c](../../../compiler/air2nir.c)) turns the kernel's AIR into NIR, and Mesa's ACO compiler, the back end of the RADV Vulkan driver, turns that into GCN 3 machine code. It runs on the Mac, at build time:

@@ -65,6 +65,8 @@ jobs:
         run: ci/gfx10_sim.sh
       - name: Navi 32 bring-up against a simulated card
         run: ci/gfx11_sim.sh
+      - name: Navi 48 bring-up against a simulated card
+        run: ci/gfx12_sim.sh
       - uses: actions/cache@v4
         with:
           path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
