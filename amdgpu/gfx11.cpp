@@ -857,7 +857,7 @@ bool print_metrics(const Gpu &g) {
            m.AverageTotalBoardPower, m.AvgTemperature[TEMP_EDGE], m.AvgTemperature[TEMP_HOTSPOT], m.AvgTemperature[TEMP_MEM],
            m.AvgFanRpm, m.AvgFanPwm);
     for (unsigned i = 0; i < THROTTLER_COUNT; ++i)
-        if (m.ThrottlingPercentage[i]) printf("  held back by its limit THROTTLER bit %u, %u%%\n", i, m.ThrottlingPercentage[i]);
+        if (m.ThrottlingPercentage[i] >= 100) printf("  held back by its limit THROTTLER bit %u, %u%%\n", i, m.ThrottlingPercentage[i]);
     return true;
 }
 
