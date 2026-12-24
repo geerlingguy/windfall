@@ -1,4 +1,4 @@
-# pectin-amdgpu
+# windfall-amdgpu
 
 An experimental display bring-up tool for an AMD Polaris card (tested target: Radeon RX 460, DCE 11.2) on the Pi 5's external PCIe lane. It runs on the Pi as root and drives the card's own AtomBIOS display tables through the same interpreter the kernel uses to post the card ([kernel/atom_bios.cpp](../../../kernel/atom_bios.cpp)).
 
@@ -10,24 +10,24 @@ Requirements: a kernel with `pcie1_devices.cpp` that posts the card at boot and 
 amdgpu/build.sh
 ```
 
-The binary lands in `build/pectin-amdgpu`. Copy it to the Pi.
+The binary lands in `build/windfall-amdgpu`. Copy it to the Pi.
 
 ## Run
 
 | Command | What it does |
 | --- | --- |
-| `pectin-amdgpu --rom rx460.rom info` | Parses a VBIOS dump on any machine: connectors, encoders, I2C lines, HPD pins. Touches no hardware. |
-| `sudo pectin-amdgpu info` | Same, from the attached card, plus hot-plug state and each monitor's EDID. |
-| `sudo pectin-amdgpu modeset` | Sets the best mode for the monitors on the card, usually the preferred one, on the first connector with a monitor, and shows a test pattern. |
-| `sudo pectin-amdgpu pattern` | Redraws the test pattern into the scanout buffer. |
-| `sudo pectin-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
-| `sudo pectin-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
-| `sudo pectin-amdgpu off` | Blanks the CRTC and turns the transmitter off. |
-| `sudo pectin-amdgpu gfx-status` | Prints the memory-controller, command-processor and RLC registers. Changes nothing. |
-| `sudo pectin-amdgpu gfx-test` | Loads the graphics microcode, starts the GFX command ring in VRAM, runs three ring tests and dispatches a compute shader. See [Graphics engine](#graphics-engine). |
-| `sudo pectin-amdgpu run-kernel FILE.paco` | Brings the ring up as `gfx-test` does, then runs a Metal kernel compiled by `pectin-aco` and checks its results (`--check fill-buffer`). See [Metal kernels](#metal-kernels). |
-| `sudo pectin-amdgpu gfx-init` | Brings the GPU up like `gfx-test`, without the tests, then hands the GFX ring to the kernel's `PectinPolarisAccelerator`. Run it again after `gfx-test` or `run-kernel`, which restart the ring behind the kernel's back. |
-| `pectin-amdgpu client-run FILE.paco` | No root needed. After `gfx-init`, runs the same checks as `run-kernel` through `PectinPolarisAccelerator`: the tool maps only VRAM, writes indirect buffers into a 4 MiB client area and submits them to the kernel's ring. |
+| `windfall-amdgpu --rom rx460.rom info` | Parses a VBIOS dump on any machine: connectors, encoders, I2C lines, HPD pins. Touches no hardware. |
+| `sudo windfall-amdgpu info` | Same, from the attached card, plus hot-plug state and each monitor's EDID. |
+| `sudo windfall-amdgpu modeset` | Sets the best mode for the monitors on the card, usually the preferred one, on the first connector with a monitor, and shows a test pattern. |
+| `sudo windfall-amdgpu pattern` | Redraws the test pattern into the scanout buffer. |
+| `sudo windfall-amdgpu play FILE` | Plays raw video frames into the screen `modeset` set up, scaled by a whole number and centred. Only rows that change are rewritten. |
+| `sudo windfall-amdgpu desktop` | Adds a virtual display the size of the current mode, so macOS extends the desktop onto it, and copies what WindowServer draws there into VRAM. Runs until Ctrl-C. |
+| `sudo windfall-amdgpu off` | Blanks the CRTC and turns the transmitter off. |
+| `sudo windfall-amdgpu gfx-status` | Prints the memory-controller, command-processor and RLC registers. Changes nothing. |
+| `sudo windfall-amdgpu gfx-test` | Loads the graphics microcode, starts the GFX command ring in VRAM, runs three ring tests and dispatches a compute shader. See [Graphics engine](#graphics-engine). |
+| `sudo windfall-amdgpu run-kernel FILE.paco` | Brings the ring up as `gfx-test` does, then runs a Metal kernel compiled by `pectin-aco` and checks its results (`--check fill-buffer`). See [Metal kernels](#metal-kernels). |
+| `sudo windfall-amdgpu gfx-init` | Brings the GPU up like `gfx-test`, without the tests, then hands the GFX ring to the kernel's `PectinPolarisAccelerator`. Run it again after `gfx-test` or `run-kernel`, which restart the ring behind the kernel's back. |
+| `windfall-amdgpu client-run FILE.paco` | No root needed. After `gfx-init`, runs the same checks as `run-kernel` through `PectinPolarisAccelerator`: the tool maps only VRAM, writes indirect buffers into a 4 MiB client area and submits them to the kernel's ring. |
 
 Options: `--connector N`, `--mode edid|desktop|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
 
@@ -48,12 +48,12 @@ The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB. DisplayPort is not 
 `desktop --scanout` mirrors the Pi's own display instead: the card's DMA engine reads the Pi's scanout buffer straight out of Pi RAM (the kernel's accelerator names it) and shows the Pi's cursor as the card's hardware cursor. It needs `gfx-init` first, but no virtual display, no Screen Recording permission and no work from WindowServer. [desk-auto.sh](desk-auto.sh) waits for displays on the HDMI and DVI ports, sets their modes (the first on CRTC 0, the others as clones on CRTCs 1, 2, ... at the same size) and mirrors to all of them; plugging, moving or pulling a cable ends the mirror, which reads the ports' hot-plug pins once a second, and the script starts it again with the new set within about 5 seconds. To keep it running without a Terminal window, install it as a login item (a LaunchAgent in `~/Library/LaunchAgents`, no admin rights needed):
 
 ```
-sh desk-agent.sh install ~/pectin-amdgpu
+sh desk-agent.sh install ~/windfall-amdgpu
 sh desk-agent.sh status
 sh desk-agent.sh uninstall
 ```
 
-The agent waits until `gfx-init` has run after each boot, or runs it itself when installed with its arguments, for example `sh desk-agent.sh install --gfx-init "--fw polaris-fw --power-limit 110 --sclk-max 1100" ~/pectin-amdgpu` (paths relative to the tool's folder; `pectin-amdgpu gfx-ready` tells whether it has run). Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo pectin-amdgpu`, so that command must not ask for a password.
+The agent waits until `gfx-init` has run after each boot, or runs it itself when installed with its arguments, for example `sh desk-agent.sh install --gfx-init "--fw polaris-fw --power-limit 110 --sclk-max 1100" ~/windfall-amdgpu` (paths relative to the tool's folder; `windfall-amdgpu gfx-ready` tells whether it has run). Its log is `~/Library/Logs/pectin-desk.log`. It calls `sudo windfall-amdgpu`, so that command must not ask for a password.
 
 ### Mirroring the Pi's desktop
 
@@ -105,7 +105,7 @@ The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/lin
 
 ### Navi 22 (RX 6700 XT)
 
-`info`, `regs`, `post`, `modeset`, `desktop --scanout`, `mirror-off`, `display-status`, `display-edid`, `display-watch`, `gfx-status`, `gfx-test`, `fw-check`, `run-kernel`, `gfx-init` and `client-run` know this card; the other commands stop with a message. Kernels for it come from `pectin-aco --gfx 10`; a `.paco` file for the wrong generation is refused. [gfx10.cpp](gfx10.cpp) follows Linux 6.18's amdgpu: it reads the card's IP discovery table, sets up the memory hubs for VMID 0, starts the PSP's own firmware, has the PSP check and load the rest (`navy_flounder_*.bin`: `sos`, `smc`, `sdma`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`), waits for the RLC, then starts the GFX ring. The tests are a register write from the ring, a fence, and a wave32 compute shader whose 4096 threads each store their number. The tests stay in the first 224 MiB of VRAM, except for a second shader run 64 MiB below its end. Shaders reach all of VRAM through a page table for VMID 1, one level of 2 MiB pages, and nothing outside it. `gfx-init` then hands the ring to the kernel driver, as on Polaris. Before the ring starts, `gfx-init` gives the SMU the power table from the card's own VBIOS and turns on its engine, fabric, SoC and memory clock control, fan control and power, current and temperature limits. The memory is held at its highest clock, since changing it needs display watermarks that nothing here computes. GFXOFF, deep sleep and PCIe link levels stay off. `--no-pm` keeps the boot clocks (500 MHz engine), `--power-limit W` and `--sclk-max MHZ` lower the card's limits, `power` starts it later, and `clocks` prints clocks, watts, temperatures and the fan (`--sclk MHZ` holds the engine clock, 0 releases it). The page table also maps the host window at its bus address (snooped) and VRAM's first 2 GiB at their offset, for 32-bit addresses; address 0 stays unmapped. `gfx-init` posts the card first if nothing has. `gfx-init --card FILE` writes what radeonsi has to know about the card.
+`info`, `regs`, `post`, `modeset`, `desktop --scanout`, `mirror-off`, `display-status`, `display-edid`, `display-watch`, `gfx-status`, `gfx-test`, `fw-check`, `run-kernel`, `gfx-init` and `client-run` know this card; the other commands stop with a message. Kernels for it come from `pectin-aco --gfx 10`; a `.paco` file for the wrong generation is refused. [gfx10.cpp](gfx10.cpp) follows Linux 6.18's amdgpu: it reads the card's IP discovery table, sets up the memory hubs for VMID 0, starts the PSP's own firmware, has the PSP check and load the rest (`navy_flounder_*.bin`: `sos`, `smc`, `sdma`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`), waits for the RLC, then starts the GFX ring. The tests are a register write from the ring, a fence, and a wave32 compute shader whose 4096 threads each store their number. The tests stay in the first 224 MiB of VRAM, except for a second shader run 64 MiB below its end. Shaders reach all of VRAM through a page table for VMID 1, one level of 2 MiB pages, and nothing outside it. `gfx-init` then hands the ring to the kernel driver, as on Polaris. Before the ring starts, `gfx-init` gives the SMU the power table from the card's own VBIOS and turns on its engine, fabric, SoC and memory clock control, fan control and power, current and temperature limits. The memory is held at its highest clock, since changing it needs display watermarks that nothing here computes. GFXOFF, deep sleep and PCIe link levels stay off. `--no-pm` keeps the boot clocks (500 MHz engine), `--power-limit W` and `--sclk-max MHZ` lower the card's limits, `power` starts it later, and `clocks` prints clocks, watts, temperatures and the fan (`--sclk MHZ` holds the engine clock, 0 releases it; `--mclk-level auto` lets the memory clock drop, `max` holds it again). The page table also maps the host window at its bus address (snooped) and VRAM's first 2 GiB at their offset, for 32-bit addresses; address 0 stays unmapped. `gfx-init` posts the card first if nothing has. `gfx-init --card FILE` writes what radeonsi has to know about the card.
 
 `modeset` shows a test pattern (VRAM +16 MiB) in the mode UEFI set. Starting the PSP only switches UEFI's timing generator off, so pointing the pipe at our surface and setting OTG_MASTER_EN brings the picture back. If UEFI set no mode (no monitor at power-on), or with `--own-mode`, it sets 1920x1080 at 60 Hz itself through AMD's display firmware (`navy_flounder_dmcub.bin`), and a monitor connected later shows the desktop. On the Pi, a plain `modeset` sets the monitor's best mode up to 340 MHz instead, and any mode set there also becomes the desktop's size while the Pi's own HDMI0 is empty. `--mode WxH[@HZ]` sets any mode that `display-edid` lists: up to 340 MHz over plain HDMI, and up to 600 MHz (3840x2160 at 60 Hz) with HDMI 2.0 scrambling. Modes above about 160 MHz need the display clock control that `gfx-init` turns on. `display-status` prints the display's registers and changes nothing.
 
@@ -127,6 +127,7 @@ The tool accepts the W7700 alone (PCI ID 7470), with the commands of the RX 6700
 What the first card showed:
 
 - The security processor wants 167 MiB of VRAM for itself, and loads the power table: the driver may not.
+- The memory clock is left to the SMU, which raises it only after half a second or more of work. `clocks --mclk-level max` holds it at its highest until the next boot (Geekbench 7 Metal 115410 instead of 97906, 20 W more at idle); `gfx-init --mclk-high` does so at every start.
 - The graphics engine gets its power only when the SMU's features are on, so there is no start without power management.
 - The graphics clock stops at idle only after both copy engines have been started. Until then the card draws 100 to 150 W.
 - The graphics ring needs a queue descriptor in memory (`CP_GFX_MQD_BASE_ADDR`), even an empty one.

@@ -8,7 +8,7 @@ For the Ampere session. macos-on-ampere `b8e63fc` is the baseline; Windfall's fi
 - **ABI 1** (`include/windfall_abi.h`): selectors 0-8 keep the Altra's numbers (6 IDS, 7 MIRROR, 8 HOST). INFO
   returns 9 outputs: `[7]` = ABI version, `[8]` = `WF_CAP_*` bits. User space no longer assumes a host: the bundle
   skips cache maintenance when `WF_CAP_COHERENT` is set and uses the host window when `WF_CAP_HOST_WINDOW` is set;
-  `pectin-amdgpu gfx-init` leaves the memory clock to DPM on both hosts (`clocks --mclk-level max` pins it).
+  `windfall-amdgpu gfx-init` leaves the memory clock to DPM on both hosts (`clocks --mclk-level max` pins it).
 - **Kernel module**: `kernel/windfall_accel.cpp` replaces `polaris_accel.cpp`. Its entry point is
   `windfall::publish(const windfall::Card &)` (same fields as the old `publish` arguments, in a struct).
   `hw_cursor()` and `flip()` are the same functions in namespace `windfall` (built with `WF_CAP_CURSOR_FLIP`).
@@ -16,7 +16,7 @@ For the Ampere session. macos-on-ampere `b8e63fc` is the baseline; Windfall's fi
   HOST_WINDOW|COHERENT|IDS|MIRROR|CURSOR_FLIP, IOAccelerator only, kernel-programmed AGP, late post,
   IOGraphicsFamily loaded before registering, `altra::KextLock` held while registering, bus address = physical.
   Please check it, especially the log prefix and that nothing machine-specific is compiled in.
-- **pectin-amdgpu**: one `amdgpu/build.sh` with modes `macos`, `malum` (zig, no SDK) and `linux` (sysfs). The
+- **windfall-amdgpu**: one `amdgpu/build.sh` with modes `macos`, `malum` (zig, no SDK) and `linux` (sysfs). The
   Linux backend, `post`, `mirror`, `regs`, the chip list and refusal are all kept.
 - **Metal bundle**: `metal/build-zig.sh` (needs `MALUM_METAL` = Malum's malum-metal directory for the arm64e slice).
   `metal/device.m` is now the Pi's newer one (heaps, host ring, async submission, etc.); `metal/sdk/` stubs may need

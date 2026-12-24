@@ -1,11 +1,11 @@
 #!/bin/sh
 # Runs desk-auto.sh as a background login item (a LaunchAgent), so the card mirrors the
 # Pi's desktop with no Terminal window open:
-#   sh desk-agent.sh install [--gfx-init "ARGS"] [path to pectin-amdgpu, default ~/pectin-amdgpu]
+#   sh desk-agent.sh install [--gfx-init "ARGS"] [path to windfall-amdgpu, default ~/windfall-amdgpu]
 #   sh desk-agent.sh update      new desk-auto.sh for an installed item, used from its next start
 #   sh desk-agent.sh uninstall | restart | status
 # The agent uses `desktop --scanout`, which needs no Screen Recording permission, so it
-# works outside Terminal. With --gfx-init, the agent runs `sudo pectin-amdgpu gfx-init ARGS`
+# works outside Terminal. With --gfx-init, the agent runs `sudo windfall-amdgpu gfx-init ARGS`
 # (from the tool's folder) once the card is up after each boot; without it, run gfx-init by hand
 # and the agent waits. Log: ~/Library/Logs/pectin-desk.log
 set -eu
@@ -26,7 +26,7 @@ install)
     else
         rm -f "$support/gfx-init.args"
     fi
-    tool=${1:-$HOME/pectin-amdgpu}
+    tool=${1:-$HOME/windfall-amdgpu}
     case $tool in /*) ;; *) tool=$(pwd)/$tool ;; esac
     mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
     cp "$here/desk-auto.sh" "$script"
@@ -74,7 +74,7 @@ status)
     tail -n 5 "$HOME/Library/Logs/pectin-desk.log" 2>/dev/null || true
     ;;
 *)
-    echo "usage: $0 install [pectin-amdgpu path] | update | uninstall | restart | status" >&2
+    echo "usage: $0 install [windfall-amdgpu path] | update | uninstall | restart | status" >&2
     exit 2
     ;;
 esac

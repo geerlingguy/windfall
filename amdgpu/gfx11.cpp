@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * GFX11 bring-up for pectin-amdgpu (Navi 32: GC 11.0.3, PSP and SMU 13.0.10).
+ * GFX11 bring-up for windfall-amdgpu (Navi 32: GC 11.0.3, PSP and SMU 13.0.10).
  *
  * The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.):
  * amdgpu_discovery.c, mmhub_v3_0.c and gfxhub_v3_0_3.c (memory hubs), psp_v13_0.c and amdgpu_psp.c (PSP),
@@ -804,8 +804,9 @@ bool start_power(const Gpu &g, const Gfx10Power &power) {
         printf("  a power, temperature or fan limit did not come on\n");
         ok = false;
     }
-    // Held at its highest clock: the SMU raises it too late for short work (Geekbench Metal 97906 instead of 115410).
-    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) ok = memory_floor(g, ~0u);
+    // Free, the memory saves 20 W at idle; held at its highest clock, short work is faster (Geekbench Metal 115410
+    // instead of 97906), as the SMU raises it late.
+    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) ok = memory_floor(g, power.highMemory ? ~0u : 0);
     // PPT0 on mains power; the card's own limit is the most this asks for
     if (ok && power.limitW)
         ok = smu_call(g, "power limit", PPSMC_MSG_SetPptLimit, std::min(power.limitW, watts));

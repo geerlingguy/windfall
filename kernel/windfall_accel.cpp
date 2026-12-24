@@ -5,13 +5,14 @@
 // parts are behind WF_HOST_* (windfall_host.hpp).
 #include "windfall_accel.hpp"
 #include "windfall_abi.h"
+#include "windfall_blocks.h"
 #include "windfall_gfx10_pm4.h"
 
 namespace windfall {
 namespace {
 
 // GFX8 register offsets (dword index) and packets, from amdgpu's VI headers
-// (gfx_8_0_d.h, oss_3_0_d.h, vid.h); pectin-amdgpu's gfx8.cpp uses the same.
+// (gfx_8_0_d.h, oss_3_0_d.h, vid.h); windfall-amdgpu's gfx8.cpp uses the same.
 constexpr uint32_t kHdpDebug0 = 0xbcc;          // mmHDP_DEBUG0: invalidate the HDP read cache
 constexpr uint32_t kHdpFlush = 0x1520;          // mmHDP_MEM_COHERENCY_FLUSH_CNTL
 constexpr uint32_t kRb0Rptr = 0x21c0;           // mmCP_RB0_RPTR
@@ -32,13 +33,6 @@ constexpr uint32_t kEopFlush = 1u << 15 | 1u << 16 | 1u << 17 | 0x14u | 5u << 8;
 constexpr IOReturn kIOReturnTimeout = static_cast<IOReturn>(0xe00002d6U); // IOReturn.h
 constexpr unsigned kSvcBytes = 0x400, kClientBytes = 0x200;
 constexpr unsigned kClientRoot = 0x1f8; // after the IOUserClient fields
-
-// A VRAM (or host window) range a client allocated, kept sorted by offset.
-struct Block {
-    uint64_t offset, size;
-    const void *owner; // the user client
-};
-constexpr unsigned kMaxBlocks = 4096; // every client together (WindowServer keeps hundreds of small buffers)
 
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
 // Host memory a client got with HOSTALLOC: contiguous RAM the GPU reaches at its PCIe bus
@@ -66,7 +60,7 @@ struct Accel {
     uint32_t blockCount, caps;
     const void *hostCtx;
     void (*startDma)();
-    Block *blocks; // kMaxBlocks
+    wf_block *blocks; // WF_MAX_BLOCKS, sorted by offset
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     Host *hosts; // kMaxHosts
 #endif
@@ -92,7 +86,7 @@ struct Accel {
     uint32_t dcnPipe;   // GFX10: 1 + the display pipe that is on, 0 until it is known
     uint32_t dcnScale;  // GFX10: display hub clocks per pixel, 16.16
     uint32_t dcnRate;   // GFX10: the mode's rate in mHz, 0 for 60 Hz
-    volatile bool dcnHeld; // GFX10: pectin-amdgpu is changing the mode
+    volatile bool dcnHeld; // GFX10: windfall-amdgpu is changing the mode
 #endif
 };
 // The Pi kext's RW section is full: state lives on the heap, reached through
@@ -124,7 +118,8 @@ void client_dtor_d0(void *self) {
 // VRAM the VBIOS may keep for itself at the top (ATOM firmware scratch).
 constexpr uint64_t kTopReserve = 16u << 20;
 // First fit in the client area, with WF_ALLOC_HIGH in the VRAM above the CPU's aperture (GPU-only), or with
-// WF_ALLOC_HOST in the host window (offsets from WF_HOST_OFFSET); 64 KiB granules.
+// WF_ALLOC_HOST in the host window (offsets from WF_HOST_OFFSET); 64 KiB granules. WF_ALLOC_TOP: last fit in the
+// client area, whose start it leaves to those who need 32-bit addresses.
 IOReturn alloc(Accel *a, const void *client, uint64_t bytes, uint64_t flags, uint64_t *offset) {
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
     const uint64_t vramEnd = uint64_t(a->vramMiB) << 20;
@@ -134,24 +129,13 @@ IOReturn alloc(Accel *a, const void *client, uint64_t bytes, uint64_t flags, uin
 #if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
     if (flags & WF_ALLOC_HOST) lo = WF_HOST_OFFSET, hi = WF_HOST_OFFSET + a->hostBytes;
 #endif
-    if (!bytes || size > hi - lo || a->blockCount == kMaxBlocks) return kIOReturnNoMemory;
-    uint64_t at = lo;
-    unsigned i = 0;
-    while (i < a->blockCount && a->blocks[i].offset < lo) ++i;
-    for (; i < a->blockCount && a->blocks[i].offset < hi && a->blocks[i].offset - at < size; ++i)
-        at = a->blocks[i].offset + a->blocks[i].size;
-    if (hi - at < size) return kIOReturnNoMemory;
-    for (unsigned j = a->blockCount++; j > i; --j) a->blocks[j] = a->blocks[j - 1];
-    a->blocks[i] = {at, size, client};
-    *offset = at;
-    return kIOReturnSuccess;
+    const bool top = (flags & (WF_ALLOC_HIGH | WF_ALLOC_HOST | WF_ALLOC_TOP)) == WF_ALLOC_TOP;
+    if (top) lo += wf_reserve(a->clientBytes);
+    return bytes && wf_blocks_alloc(a->blocks, &a->blockCount, client, size, lo, hi, top, offset) ? kIOReturnSuccess
+                                                                                                  : kIOReturnNoMemory;
 }
-// Frees the client's block at offset, or with all, every block it holds.
 void release(Accel *a, const void *client, uint64_t offset, bool all) {
-    unsigned kept = 0;
-    for (unsigned i = 0; i < a->blockCount; ++i)
-        if (a->blocks[i].owner != client || (!all && a->blocks[i].offset != offset)) a->blocks[kept++] = a->blocks[i];
-    a->blockCount = kept;
+    wf_blocks_free(a->blocks, &a->blockCount, client, offset, all);
 }
 
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
@@ -309,7 +293,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->wptrReg = gfx10 ? uint32_t(in[10]) : kRb0Wptr;
     a->hdpFlushReg = gfx10 ? uint32_t(in[11]) : kHdpFlush;
     a->hdpInvalidateReg = gfx10 ? uint32_t(in[12]) : kHdpDebug0;
-    if (gfx10) { // pectin-amdgpu built its page table; none of the registers below exist there
+    if (gfx10) { // windfall-amdgpu built its page table; none of the registers below exist there
         const uint64_t bytes = in[13] << 20;
         if (a->vramBytes > bytes) a->vramBytes = bytes; // the BAR is the next power of two
         set_vram_size(a, uint32_t(in[13]));
@@ -477,7 +461,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     args->scalarOutputCount = kOut[selector];
 #if WF_HOST_CAPS & WF_CAP_MIRROR
     if (selector == WF_SEL_MIRROR) {
-        // The display needs no ring: pectin-amdgpu modeset programs it from user space.
+        // The display needs no ring: windfall-amdgpu modeset programs it from user space.
         uint64_t offset = in[0];
         const uint64_t width = in[1], height = in[2], pitch = in[3];
         // After GPU direct the CRTC may be on any scanout buffer; mirror() shows the first, so copy there.
@@ -509,7 +493,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
                     return kIOReturnBadArgument;
             }
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
-            a->dcnHeld = false; // of a pectin-amdgpu that ended in a mode change
+            a->dcnHeld = false; // of a windfall-amdgpu that ended in a mode change
 #endif
             host::display_modes(a->hostCtx, *d);
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
@@ -707,7 +691,7 @@ constexpr uint32_t kHubpCurOn = 1u | 2u << 8 | 1u << 16 | 3u << 24, kHubpCurChun
 constexpr uint32_t kHubpCurReqMode32 = 1u << 2; // on Navi 32, as Linux leaves it
 constexpr uint32_t kCnvcCurMode = 7u << 4, kCnvcCurPremultiplied = 2u << 4;
 
-// Finds the pipe pectin-amdgpu's modeset switched on.
+// Finds the pipe windfall-amdgpu's modeset switched on.
 bool dcn_ready(Accel *a) {
     if (a->dcnHeld) return false;
     const bool navi32 = a->caps & WF_CAP_GFX11;
@@ -821,7 +805,7 @@ void publish(const Card &card) noexcept {
     const bool gpu = false;
 #endif
     a->lock = kpi_IOLockAlloc();
-    a->blocks = static_cast<Block *>(kpi_IOMallocData(kMaxBlocks * sizeof(Block)));
+    a->blocks = static_cast<wf_block *>(kpi_IOMallocData(WF_MAX_BLOCKS * sizeof(wf_block)));
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     a->hosts = static_cast<Host *>(kpi_IOMallocData(kMaxHosts * sizeof(Host)));
     if (a->hosts) mem_zero(a->hosts, kMaxHosts * sizeof(Host));
@@ -870,7 +854,7 @@ void publish(const Card &card) noexcept {
     kpi_IORegistryEntry_setPropStr(svc, "IOMatchCategory", "IOAccelerator");
     // Metal loads /Library/GPUBundles/PectinPolaris.bundle for this service.
     // The device it makes is headless and removable, so it is never the
-    // system default, and it is nil until pectin-amdgpu gfx-init has run.
+    // system default, and it is nil until windfall-amdgpu gfx-init has run.
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "PectinPolaris");
     kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "PectinPolarisDevice");
 #if WF_HOST_LATE_POST

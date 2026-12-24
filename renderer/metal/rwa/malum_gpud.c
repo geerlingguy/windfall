@@ -1743,7 +1743,7 @@ static void dump_textures(void) {
 
 #if TARGET_ALTRA
 /* MALUM_GPU_SCANOUT=MIB (radeonsi): the screen also goes, GPU to GPU, into one of three display surfaces from VRAM +MIB
- * on (the first is what pectin-amdgpu's modeset scans out), MALUM_GPU_SCANOUT_STEP MiB apart, 8 without it. That comes
+ * on (the first is what windfall-amdgpu's modeset scans out), MALUM_GPU_SCANOUT_STEP MiB apart, 8 without it. That comes
  * before the copy to the CPU that WindowServer
  * gets. Each new frame of one of WindowServer's two framebuffers goes into the buffer neither holds now: never the
  * one on screen, nor the one waiting for the next vertical blank. The plug-in tags the framebuffer with it, and the
@@ -1775,7 +1775,7 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
         scanout_only = scanout_mib && v && v[0] == '1';
     }
     if (!scanout_mib || !fb || fb > 2) return 0; /* only WindowServer's display framebuffers */
-    const unsigned pitch = (e->w + 63) / 64 * 64 * 4; /* as pectin-amdgpu's modeset sets it */
+    const unsigned pitch = (e->w + 63) / 64 * 64 * 4; /* as windfall-amdgpu's modeset sets it */
     if ((uint64_t)pitch * e->h > (uint64_t)scanout_step << 20) return 0;
     fb--;
     int full = 0;

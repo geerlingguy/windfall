@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Builds pectin-amdgpu, the card's bring-up tool (posting, firmware, GFX ring, power management, display).
+# Builds windfall-amdgpu, the card's bring-up tool (posting, firmware, GFX ring, power management, display).
 # Usage: amdgpu/build.sh [macos|malum|linux] [OUT]
 #   macos  on a Mac with the Command Line Tools (the default there): everything, the desktop command too
 #   malum  for macOS from Linux, without Apple's SDK (ZIG=path/to/zig): no desktop command (Malum, the Altra)
@@ -9,7 +9,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 if [ "$(uname)" = Darwin ]; then mode=${1:-macos}; else mode=${1:-linux}; fi
-out=${2:-"$root/build/pectin-amdgpu"}
+out=${2:-"$root/build/windfall-amdgpu"}
 obj=$(mktemp -d)
 trap 'rm -rf "$obj"' EXIT
 mkdir -p "$(dirname "$out")"
@@ -38,7 +38,7 @@ esac
 linux="${WINDFALL_LINUX_PM:-$root/build/linux-pm-v6.18}"
 "$here/pm/fetch.sh" "$linux"
 amd="$linux/drivers/gpu/drm/amd"
-for src in "$here/pectin_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
+for src in "$here/windfall_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
     $cxx -std=c++20 $flags -c "$src" -o "$obj/$(basename "$src" .cpp).o"
 done
 for src in gfx10 gfx11; do

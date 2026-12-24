@@ -6,7 +6,7 @@
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# What pectin-amdgpu --card writes, with the numbers of the Astra's card where they are known
+# What windfall-amdgpu --card writes, with the numbers of the Astra's card where they are known
 cat > "$tmp/card" <<'CARD'
 gc_version 10 3 2
 device 0x73df 0xc1 0
@@ -86,6 +86,21 @@ card=card
 run "$1"
 card=card11
 run "$1"
+card=card
+# An app's renderer (macos-on-ampere's settings) beside others' memory: with the card empty it takes little of the VRAM
+# that has 32-bit addresses; it starts and draws when Metal has all it can get; and when nothing is left there, with its
+# buffers in host memory.
+app="AC_PECTIN_STEP_MB=32 AC_PECTIN_GTT_STEP_MB=4 AC_PECTIN_GTT_MB=128"
+for card in card card11; do
+    # shellcheck disable=SC2086
+    run $app "$1"
+    low=$(sed -n 's/^FAKE CARD: at most \([0-9]*\) MiB in the part.*/\1/p' "$tmp/out")
+    [ "$low" -le 24 ] || { echo "an app takes $low MiB of the VRAM with 32-bit addresses"; exit 1; }
+    # shellcheck disable=SC2086
+    run $app FAKE_CARD_TAKEN=0,-1 "$1"
+    # shellcheck disable=SC2086
+    run $app FAKE_CARD_TAKEN=1824,0 "$1"
+done
 card=card
 # The Pi 5, with windfall-desktop's settings: a small heap, and host memory above 4 GiB
 run FAKE_CARD_HOST=pi5 AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=160 AC_PECTIN_GTT_MB=16 "$1"

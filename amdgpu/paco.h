@@ -1,6 +1,6 @@
 /*
  * PACO: a compiled compute kernel, as pectin-aco writes it and
- * `pectin-amdgpu run-kernel` loads it. Little-endian; the header is followed
+ * `windfall-amdgpu run-kernel` loads it. Little-endian; the header is followed
  * by code_dw dwords of machine code for the GPU family in `gfx`.
  *
  * Kernel ABI (see aco/pectin_aco.c):

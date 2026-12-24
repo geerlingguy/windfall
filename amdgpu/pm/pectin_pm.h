@@ -1,4 +1,4 @@
-/* Interface between pectin-amdgpu (C++) and Linux's powerplay (C) for SMU7 DPM. */
+/* Interface between windfall-amdgpu (C++) and Linux's powerplay (C) for SMU7 DPM. */
 #pragma once
 #include <stdint.h>
 #ifdef __cplusplus
