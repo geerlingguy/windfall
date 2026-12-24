@@ -6,6 +6,7 @@
 #include "gfx11.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -612,8 +613,8 @@ int main(int argc, char **argv) {
         bool pass = !card.problems && (r == 0) == (f == NONE);
         if ((f == NONE)) pass = pass && card.dispatches == 3 && card.copies == 2;
         if (f == NONE)
-            pass = pass && card.memory == 1124 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
-                   !pectin::amdgpu::gfx11_clocks(bus, -1, -1, -1) && !card.problems &&
+            pass = pass && card.memory == 96 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
+                   !pectin::amdgpu::gfx11_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
                    !pectin::amdgpu::gfx11_reset(bus) && card.reset;
         if (f >= NO_FAN) pass = pass && !card.features; // no clocks above the boot clocks without every limit
         check(kFaultNames[f], pass);
