@@ -35,6 +35,7 @@ public:
         return double(now - moved) < nominal * WF_SOUND_RATE * 3;
     }
     uint64_t frames() const { return played; }
+    uint64_t written() const { return copied; } // up to here `out` has samples
 
 private:
     wf_sound *shared = nullptr;

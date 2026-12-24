@@ -12,10 +12,11 @@ namespace windfall {
 
 struct HdaBus {
     volatile uint8_t *regs;  // BAR0
-    volatile uint8_t *ram;   // kRamBytes the controller reaches at `bus`, not cached
+    volatile uint8_t *ram;   // kRamBytes the controller reaches at `bus`; it doesn't see the CPU's caches
     uint64_t bus;
     std::function<void(uint32_t us)> sleep;
-    std::function<void()> barrier; // keeps accesses to `ram` and the registers in their order
+    // Writes these bytes of `ram` back and drops them from the caches, before any later access
+    std::function<void(const volatile void *at, uint32_t bytes)> clean;
 };
 
 class Hda {
@@ -82,7 +83,7 @@ public:
             put(kBdl + 16 * i, uint32_t(at)), put(kBdl + 16 * i + 4, uint32_t(at >> 32));
             put(kBdl + 16 * i + 8, kRingBytes / kParts), put(kBdl + 16 * i + 12, 0);
         }
-        bus.barrier();
+        bus.clean(bus.ram, kRingBytes + 16 * kParts);
         w8(stream + 3, 0x1c);                   // SDSTS: clear what is left
         w8(stream + 2, kTag << 4);
         w32(stream + 8, kRingBytes);            // SDCBL
@@ -116,6 +117,14 @@ public:
     // Where the controller is in the ring, in frames.
     uint32_t position() const { return r32(stream + 4) / kFrameBytes % kFrames; }
     volatile int16_t *ring() const { return reinterpret_cast<volatile int16_t *>(bus.ram); }
+    // Frames `from` to `to`, counted without end, are written: the controller may read them.
+    void written(uint64_t from, uint64_t to) const {
+        if (to - from >= kFrames) return bus.clean(bus.ram, kRingBytes);
+        const uint32_t a = uint32_t(from % kFrames), b = uint32_t(to % kFrames);
+        if (a > b) bus.clean(bus.ram + a * kFrameBytes, (kFrames - a) * kFrameBytes);
+        const uint32_t first = a > b ? 0 : a;
+        if (b > first) bus.clean(bus.ram + first * kFrameBytes, (b - first) * kFrameBytes);
+    }
     bool lost() const { return gone; } // it stopped answering: open() again
 
 private:
@@ -169,15 +178,17 @@ private:
         if (gone) return 0;
         const uint32_t next = (asked + 1) & 255;
         put(kCorb + 4 * next, codec << 28 | node << 20 | (id > 15 ? id << 8 : id << 16) | payload);
-        put(kRirb + 8 * next + 4, ~0u); // no answer has this
-        bus.barrier();
+        const uint32_t answer = kRirb + 8 * next;
+        put(answer + 4, ~0u); // no answer has this
+        bus.clean(bus.ram + answer, 8);
+        bus.clean(bus.ram + kCorb + 4 * next, 4);
         w16(kCorbWp, next);
         // Without unsolicited answers the answers' ring moves with the commands'
         const bool answered = wait([&] {
             if (r8(kRirbSts) & 5) w8(kRirbSts, 5); // the controller stops at its count of answers until this is clear
             if ((r16(kRirbWp) & 255) != next) return false;
-            bus.barrier();
-            return get(kRirb + 8 * next + 4) != ~0u;
+            bus.clean(bus.ram + answer, 8);
+            return get(answer + 4) != ~0u;
         });
         if (!answered) {
             printf("Sound: no answer to command %u (node %u, 0x%x, 0x%x): CORB %u of %u, control %02x, status %02x; RIRB %u, "
@@ -187,8 +198,7 @@ private:
             return fail("the codec does not answer"), 0;
         }
         asked = next;
-        bus.barrier();
-        return get(kRirb + 8 * next);
+        return get(answer);
     }
     uint32_t parameter(uint32_t node, uint32_t which) { return verb(node, 0xf00, which); }
 

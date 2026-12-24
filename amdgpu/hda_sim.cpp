@@ -17,6 +17,17 @@ namespace {
 struct Controller {
     alignas(4096) uint8_t regs[16384] = {};
     alignas(4096) uint8_t ram[windfall::Hda::kRamBytes] = {};
+    // The driver's view goes through a CPU cache that the controller doesn't snoop: `cpu`, and what of it is not dirty
+    alignas(4096) uint8_t cpu[sizeof ram] = {}, same[sizeof ram] = {};
+    void clean(const volatile void *p, uint32_t bytes) {
+        const size_t from = size_t(static_cast<const volatile uint8_t *>(p) - cpu);
+        if (from + bytes > sizeof ram) return bad("cleaning outside the memory", uint32_t(from));
+        for (size_t l = from & ~size_t(63); l < from + bytes; l += 64) {
+            if (memcmp(cpu + l, same + l, 64)) memcpy(ram + l, cpu + l, 64);
+            memcpy(same + l, ram + l, 64), memcpy(cpu + l, same + l, 64);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     static constexpr uint64_t kBus = 0x1080000000; // above 4 GiB, as on the Pi
     std::atomic<bool> quit{false}, dead{false}, monitor{true};
     std::atomic<int> problems{0};
@@ -89,8 +100,8 @@ struct Controller {
 
 bool check_controller() {
     auto c = std::make_unique<Controller>();
-    windfall::Hda hda({c->regs, c->ram, Controller::kBus, [](uint32_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); },
-                       [] { std::atomic_thread_fence(std::memory_order_seq_cst); }});
+    windfall::Hda hda({c->regs, c->cpu, Controller::kBus, [](uint32_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); },
+                       [&](const volatile void *p, uint32_t n) { c->clean(p, n); }});
     if (!hda.open()) return false;
     for (int i = 0; i < 300; ++i) // more commands than the ring holds
         if (hda.monitor() != 1) return printf("the monitor is on the second output\n"), false;
@@ -109,6 +120,10 @@ bool check_controller() {
         ok &= (uint64_t(d[4 * i + 1]) << 32 | d[4 * i]) == Controller::kBus + 16384 * i && d[4 * i + 2] == 16384 && !d[4 * i + 3];
     if (!ok) return printf("the stream is set up wrong\n"), false;
     if (!is(4, 2, 0x11) || !is(4, 0x706, 0x10) || !is(4, 0x70d, 1) || !is(5, 0x707, 0x40) || !is(5, 0x777, 1) || !is(5, 0x701, 0)) return false;
+    for (uint32_t i = 0; i < 40; ++i) hda.ring()[(16370 + i) % 16384 * 2] = int16_t(i + 1);
+    hda.written(16384 * 5 + 16370, 16384 * 6 + 26); // across the ring's end
+    for (uint32_t i = 0; i < 40; ++i)
+        if (reinterpret_cast<int16_t *>(c->ram)[(16370 + i) % 16384 * 2] != int16_t(i + 1)) return printf("sample %u is not in RAM\n", i), false;
     c->r32(sd + 4) = 65532;
     if (hda.position() != 16383) return false;
     hda.stop();

@@ -25,10 +25,17 @@ namespace {
 
 constexpr uid_t kCoreAudio = 202; // _coreaudiod, which runs the plug-in
 
+// The Pi's PCIe doesn't snoop, and macOS maps HOSTALLOC's memory cached even when asked for write-combining
+void clean(const volatile void *p, uint32_t bytes) {
+    const uintptr_t end = uintptr_t(p) + bytes;
+    for (uintptr_t a = uintptr_t(p) & ~uintptr_t(63); a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 class Sound {
 public:
     explicit Sound(const SoundCard &c)
-        : card(c), hda({c.regs, c.ram, c.bus, [](uint32_t us) { usleep(us); }, [] { __asm__ volatile("dsb sy" ::: "memory"); }}) {
+        : card(c), hda({c.regs, c.ram, c.bus, [](uint32_t us) { usleep(us); }, clean}) {
         mach_timebase_info_data_t base;
         mach_timebase_info(&base);
         ticks = 1e9 * base.denom / base.numer;
@@ -187,8 +194,9 @@ private:
         uint64_t next = mach_absolute_time();
         while (run) {
             const uint64_t now = mach_absolute_time();
+            const uint64_t before = clock.written();
             const bool moves = clock.tick(hda.position(), now, hda.ring());
-            __asm__ volatile("dsb st" ::: "memory"); // out of the write-combining buffers
+            hda.written(before, clock.written());
             if (!moves) {
                 stalled = true;
                 return;
