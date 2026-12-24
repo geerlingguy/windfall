@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT. Its own pixel checks fail, as no shader
-# runs; what counts is that the fake card accepts every command buffer. Usage: fake_card.sh PROGRAM
+# runs; what counts is that the fake card accepts every command buffer, on both hosts. Usage: fake_card.sh PROGRAM
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -35,6 +35,12 @@ fw_pfp 109 44
 fw_me 64 44
 fw_mec 132 44
 CARD
-AC_PECTIN_CARD="$tmp/card" MESA_SHADER_CACHE_DISABLE=true "$1" /dev/null > "$tmp/out" 2>&1 || true
-grep -vE 'no recorded reply|pixels wrong|^  ' "$tmp/out"
-grep -q '^FAKE CARD: PASS' "$tmp/out"
+run() {
+    AC_PECTIN_CARD="$tmp/card" MESA_SHADER_CACHE_DISABLE=true env "$@" /dev/null > "$tmp/out" 2>&1 || true
+    grep -vE 'no recorded reply|pixels wrong|^  ' "$tmp/out"
+    grep -q '^FAKE CARD: PASS' "$tmp/out"
+    ! grep -E 'no 32-bit address|no room for a 32-bit|failed to (allocate|upload)' "$tmp/out"
+}
+run "$1"
+# The Pi 5, with windfall-desktop's settings: a small heap, and host memory above 4 GiB
+run FAKE_CARD_HOST=pi5 AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=160 AC_PECTIN_GTT_MB=16 "$1"
