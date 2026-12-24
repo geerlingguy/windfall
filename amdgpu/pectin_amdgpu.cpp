@@ -458,7 +458,7 @@ void hand_off(const pectin::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
     const uint64_t in[14] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
                              h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB};
-    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.gfx == 10 ? 14 : 8, nullptr, nullptr);
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
 }
@@ -487,6 +487,7 @@ int client_run_kernel(const char *path, const char *check) {
     bus.fbMc = info[3];
     bus.area = info[4];
     bus.gfx10 = kernel_caps() & WF_CAP_GFX10;
+    bus.gfx11 = kernel_caps() & WF_CAP_GFX11;
     return pectin::amdgpu::gfx_client_run_kernel(bus, path, check);
 }
 

@@ -23,6 +23,7 @@
 #define PACO_VERSION 4u
 #define PACO_GFX8 8u    /* Polaris: gfx803 */
 #define PACO_GFX10 10u  /* Navi 22: gfx1031, wave64 */
+#define PACO_GFX11 11u  /* Navi 32: gfx1101, wave64 */
 #define PACO_USER_SGPRS 8u
 #define PACO_TABLE_SLOTS 32u
 #define PACO_TABLE_ENTRY_BYTES 16u
@@ -50,7 +51,7 @@ struct paco_header {
    uint32_t texture_mask;   /* Metal texture slots the kernel uses */
    uint32_t texture_write_mask; /* ... of those, the ones it stores to */
    uint32_t sampler_mask;   /* Metal sampler slots the kernel uses (constexpr samplers are in the code) */
-   uint32_t gfx;            /* PACO_GFX8 or PACO_GFX10 */
+   uint32_t gfx;            /* PACO_GFX8, PACO_GFX10 or PACO_GFX11 */
 };
 
 /* The binding table holds only what the kernel uses, since the CPU writes it over PCIe for every

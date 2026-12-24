@@ -201,7 +201,8 @@ static struct {
     uint64_t vramTotal;       /* all VRAM; vramBytes is the aperture's share */
     uint64_t highBytes;       /* GPU-only VRAM above the aperture, 0 with an older kernel */
     uint64_t priv;            /* this process's block: IB, code, arena */
-    int gfx10;                /* WF_CAP_GFX10: Navi 22, not Polaris */
+    int gfx10;                /* WF_CAP_GFX10: Navi, not Polaris */
+    int gfx11;                /* WF_CAP_GFX11: Navi 32 */
     uint32_t abi, caps;       /* windfall_abi.h: WF_ABI_VERSION, WF_CAP_* (0 with a kernel before ABI 1) */
     char model[64];           /* the accelerator's model property */
     os_unfair_lock heapLock;  /* allocated */
@@ -1525,7 +1526,8 @@ static int polaris_open(io_service_t service) {
     gPol.abi = n >= 9 ? (uint32_t)info[7] : 0;
     gPol.caps = n >= 9 ? (uint32_t)info[8] : 0;
     gPol.gfx10 = (gPol.caps & WF_CAP_GFX10) != 0;
-    paco_set_gfx(gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
+    gPol.gfx11 = (gPol.caps & WF_CAP_GFX11) != 0;
+    paco_set_gfx(gPol.gfx11 ? PACO_GFX11 : gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
     gPol.apertureBytes = size;
     gPol.vramBytes = info[1];
     gPol.fbMc = info[3];
@@ -1560,7 +1562,9 @@ static int polaris_open(io_service_t service) {
         }
     }
     uint64_t code = gPol.priv + kCodeOffset;
-    if (gPol.gfx10 ? !load_kernel(&gPol.fill, kNaviFillPaco, sizeof kNaviFillPaco / 4, &code) ||
+    if (gPol.gfx11 ? !load_kernel(&gPol.fill, kNavi3FillPaco, sizeof kNavi3FillPaco / 4, &code) ||
+                         !load_kernel(&gPol.copy, kNavi3CopyPaco, sizeof kNavi3CopyPaco / 4, &code)
+        : gPol.gfx10 ? !load_kernel(&gPol.fill, kNaviFillPaco, sizeof kNaviFillPaco / 4, &code) ||
                          !load_kernel(&gPol.copy, kNaviCopyPaco, sizeof kNaviCopyPaco / 4, &code)
                    : !load_kernel(&gPol.fill, kPolarisFillPaco, sizeof kPolarisFillPaco / 4, &code) ||
                          !load_kernel(&gPol.copy, kPolarisCopyPaco, sizeof kPolarisCopyPaco / 4, &code)) {

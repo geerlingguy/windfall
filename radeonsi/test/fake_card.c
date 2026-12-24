@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: MIT
- * fake_card: stands in for macOS's IOKit, Windfall's kernel module and a Navi 22 card, so that radeonsi over
+ * fake_card: stands in for macOS's IOKit, Windfall's kernel module and a Navi 22 or 32 card (as AC_PECTIN_CARD says), so that radeonsi over
  * ac_pectin_drm.c runs on any Linux machine (radeonsi/build.sh linux). It has the memory (VRAM and the host window at
  * the addresses the page table gives them) and reads the command buffers as the card's command processor would: every
  * packet must be whole and known, and every address must be in that memory. It follows waits, fences, writes and copies,
@@ -35,6 +35,7 @@ static uint32_t seq;
 static uint32_t regs[0x10000]; /* by dword offset: SH, context and uconfig registers */
 static unsigned problems, draws, dispatches, copies;
 static FILE *dump;
+static bool gfx11;
 
 unsigned mach_task_self_;
 void vram_fixup_install(void *base, uint64_t size) { (void)base, (void)size; } /* Linux maps this memory as normal */
@@ -65,12 +66,12 @@ static uint32_t reg(unsigned byte_offset) { return regs[byte_offset / 4]; }
 static void check_shader(const char *what, uint32_t lo, uint32_t hi)
 {
    const uint64_t va = (uint64_t)(hi & 0xff) << 40 | (uint64_t)lo << 8;
-   const uint32_t *code = at(va, 4, what);
+   const uint32_t *code = at(va, 4, what), end = gfx11 ? 0xbfb00000 : 0xbf810000;
    if (dump && code)
-      for (unsigned i = 0; i < 1024 && (!i || code[i - 1] != 0xbf810000); i++)
+      for (unsigned i = 0; i < 1024 && (!i || code[i - 1] != end); i++)
          fprintf(dump, "%s %08x", i % 8 ? "" : "\n  code", code[i]);
    for (unsigned i = 0; code && i < 65536; i++)
-      if (code[i] == 0xbf810000)
+      if (code[i] == end)
          return;
    if (code)
       bad("a shader without an end", va);
@@ -81,12 +82,13 @@ static void check_draw(void)
    draws++;
    check_shader("a pixel shader outside memory", reg(R_00B020_SPI_SHADER_PGM_LO_PS), reg(R_00B024_SPI_SHADER_PGM_HI_PS));
    const uint32_t stages = reg(R_028B54_VGT_SHADER_STAGES_EN);
-   if (G_028B54_PRIMGEN_EN(stages))
+   if (gfx11 || G_028B54_PRIMGEN_EN(stages))
       check_shader("an NGG shader outside memory", reg(R_00B320_SPI_SHADER_PGM_LO_ES), reg(R_00B324_SPI_SHADER_PGM_HI_ES));
    else
       check_shader("a vertex shader outside memory", reg(R_00B120_SPI_SHADER_PGM_LO_VS), reg(R_00B124_SPI_SHADER_PGM_HI_VS));
    for (unsigned i = 0; i < 8; i++)
-      if (G_028C70_FORMAT_GFX6(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c)) && (reg(R_028238_CB_TARGET_MASK) >> (4 * i) & 0xf))
+      if ((gfx11 ? G_028C70_FORMAT_GFX11(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c))
+                 : G_028C70_FORMAT_GFX6(reg(R_028C70_CB_COLOR0_INFO + i * 0x3c))) && (reg(R_028238_CB_TARGET_MASK) >> (4 * i) & 0xf))
          at((uint64_t)reg(R_028C60_CB_COLOR0_BASE + i * 0x3c) << 8 | (uint64_t)(reg(R_028E40_CB_COLOR0_BASE_EXT + i * 4) & 0xff) << 40,
             256, "a color buffer outside memory");
    if (G_028040_FORMAT(reg(R_028040_DB_Z_INFO)))
@@ -130,6 +132,14 @@ static void packet(uint32_t header, const uint32_t *b, unsigned n, unsigned dept
             bad("a register out of range", first + i - 1);
       break;
    }
+   case PKT3_SET_CONTEXT_REG_PAIRS_PACKED:
+      if (!gfx11 || b[0] & 1 || n != 1 + b[0] / 2 * 3)
+         bad("a malformed SET_CONTEXT_REG_PAIRS_PACKED", header);
+      else
+         for (unsigned i = 1; i < n; i += 3)
+            for (unsigned k = 0; k < 2; k++)
+               regs[SI_CONTEXT_REG_OFFSET / 4 + (b[i] >> 16 * k & 0xffff)] = b[i + 1 + k];
+      break;
    case PKT3_CLEAR_STATE:
       memset(&regs[SI_CONTEXT_REG_OFFSET / 4], 0, 0x1000);
       break;
@@ -214,8 +224,8 @@ static void walk(uint64_t va, uint32_t dwords, unsigned depth)
       return;
    }
    if (dump) {
-      struct ac_ib_parser parser = {.f = dump, .ib = (uint32_t *)ib, .num_dw = dwords, .gfx_level = GFX10_3,
-                                    .family = CHIP_NAVI22, .ip_type = AMD_IP_GFX};
+      struct ac_ib_parser parser = {.f = dump, .ib = (uint32_t *)ib, .num_dw = dwords, .gfx_level = gfx11 ? GFX11 : GFX10_3,
+                                    .family = gfx11 ? CHIP_NAVI32 : CHIP_NAVI22, .ip_type = AMD_IP_GFX};
       fprintf(dump, "\nIB at 0x%" PRIx64 ", %u dwords, submission %u\n", va, dwords, seq + 1);
       ac_parse_ib(&parser, "IB");
       fflush(dump);
@@ -273,6 +283,12 @@ int IOServiceOpen(unsigned service, unsigned task, uint32_t type, unsigned *conn
    if (!vram) {
       vram = map(VRAM_BYTES);
       host = map(HOST_BYTES);
+      char line[32] = "";
+      FILE *card = getenv("AC_PECTIN_CARD") ? fopen(getenv("AC_PECTIN_CARD"), "r") : NULL;
+      if (card) {
+         gfx11 = fgets(line, sizeof(line), card) && !strncmp(line, "gc_version 11 ", 14);
+         fclose(card);
+      }
       if (getenv("FAKE_CARD_DUMP"))
          dump = fopen(getenv("FAKE_CARD_DUMP"), "w");
    }
@@ -298,7 +314,8 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
    switch (sel) {
    case WF_SEL_INFO: {
       const uint64_t info[9] = {1, VRAM_BYTES, VRAM_BYTES >> 20, FB_MC, CLIENT_OFFSET, VRAM_BYTES - CLIENT_OFFSET, seq,
-                                WF_ABI_VERSION, WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_GFX10};
+                                WF_ABI_VERSION, WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_GFX10 |
+                                   (gfx11 ? WF_CAP_GFX11 : 0)};
       memcpy(out, info, *nout * 8);
       return 0;
    }

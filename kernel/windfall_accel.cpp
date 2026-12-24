@@ -270,7 +270,7 @@ void set_vram_size(Accel *a, uint32_t mib) {
 
 IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     const uint64_t dwords = in[1];
-    const bool gfx10 = inputs >= 14 && in[8] == 10;
+    const bool gfx10 = inputs >= 14 && (in[8] == 10 || in[8] == 11), gfx11 = gfx10 && in[8] == 11;
     if (gfx10) {
         for (unsigned i = 9; i <= 12; ++i)
             if (in[i] >= 0xffff) return kIOReturnBadArgument; // 256 KiB: the smallest register BAR of these cards
@@ -292,7 +292,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->dcnPipe = a->dcnRate = 0;
     a->dcnHeld = false;
 #endif
-    a->caps = gfx10 ? a->caps | WF_CAP_GFX10 : a->caps & ~WF_CAP_GFX10;
+    a->caps = (a->caps & ~(WF_CAP_GFX10 | WF_CAP_GFX11)) | (gfx10 ? WF_CAP_GFX10 : 0u) | (gfx11 ? WF_CAP_GFX11 : 0u);
     a->rptrReg = gfx10 ? uint32_t(in[9]) : kRb0Rptr;
     a->wptrReg = gfx10 ? uint32_t(in[10]) : kRb0Wptr;
     a->hdpFlushReg = gfx10 ? uint32_t(in[11]) : kHdpFlush;
@@ -667,7 +667,7 @@ constexpr uint32_t kCnvcCurMode = 7u << 4, kCnvcCurPremultiplied = 2u << 4;
 
 // Finds the pipe pectin-amdgpu's modeset switched on.
 bool dcn_ready(Accel *a) {
-    if (a->dcnHeld) return false;
+    if (a->dcnHeld || a->caps & WF_CAP_GFX11) return false; // Navi 32's display engine has other registers
     for (uint32_t p = 0; !a->dcnPipe && p < kDcnPipes; ++p) {
         if (!(rd(a, kOtgControl + p * kOtgStride) & kOtgCurrentMasterEn) || !rd(a, kHubpViewport + p * kHubpStride))
             continue;

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * paco_texture: textures for PectinPolaris. Lays a texture out in VRAM and
- * builds the GFX8 or GFX10.3 descriptors that kernels compiled by paco_compile read.
+ * builds the GFX8, GFX10.3 or GFX11 descriptors that kernels compiled by paco_compile read.
  *
  * Every texture is linear (GFX8: GB_TILE_MODE8, ARRAY_LINEAR_ALIGNED; GFX10: ADDR_SW_LINEAR): rows of texels
  * the plug-in's buffer copies can fill and read, as radeonsi does on macOS,
@@ -336,7 +336,7 @@ paco_sampler_descriptor(const struct paco_sampler *s, uint32_t desc[4])
       .min_lod = s->lod_min > 0 ? s->lod_min : 0,
       .max_lod = s->lod_max > 0 ? s->lod_max : 0,
    };
-   ac_build_sampler_descriptor(is_gfx10() ? GFX10_3 : GFX8, &st, desc);
+   ac_build_sampler_descriptor(is_gfx10() ? g_tex_info.gfx_level : GFX8, &st, desc);
 }
 
 void

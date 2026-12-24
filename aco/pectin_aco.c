@@ -94,7 +94,7 @@ static void
 usage(void)
 {
    fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--nir] "
-                   "[--disasm] [--gfx 8|10] -o OUT.paco\n"
+                   "[--disasm] [--gfx 8|10|11] -o OUT.paco\n"
                    "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
    exit(2);
 }
@@ -138,9 +138,9 @@ main(int argc, char **argv)
          out = argv[++i];
       else if (!strcmp(argv[i], "--gfx") && i + 1 < argc) {
          const char *gfx = argv[++i];
-         if (strcmp(gfx, "8") && strcmp(gfx, "10"))
+         if (strcmp(gfx, "8") && strcmp(gfx, "10") && strcmp(gfx, "11"))
             usage();
-         paco_set_gfx(!strcmp(gfx, "10") ? PACO_GFX10 : PACO_GFX8);
+         paco_set_gfx((uint32_t)atoi(gfx));
       } else if (!strcmp(argv[i], "--nir"))
          print_nir = true;
       else if (!strcmp(argv[i], "--disasm"))
