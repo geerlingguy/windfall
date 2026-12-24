@@ -266,6 +266,9 @@ struct Card {
         const auto q = [&](uint32_t r) { return reg[r + 0x600 * i]; };
         if (reg[REG(GC, SDMA0_MCU_CNTL) + 0x20 * i] & 3 || !(q(REG(GC, SDMA0_QUEUE0_RB_CNTL)) & 1)) return;
         const uint64_t ring = (uint64_t(q(REG(GC, SDMA0_QUEUE0_RB_BASE_HI))) << 32 | q(REG(GC, SDMA0_QUEUE0_RB_BASE))) << 8;
+        const uint64_t poll = uint64_t(q(REG(GC, SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_HI))) << 32 | q(REG(GC, SDMA0_QUEUE0_RB_WPTR_POLL_ADDR_LO));
+        if (!(q(REG(GC, SDMA0_QUEUE0_RB_CNTL)) & SDMA0_QUEUE0_RB_CNTL__MCU_WPTR_POLL_ENABLE_MASK) || *at(poll) != bytes)
+            return bad("a copy engine that does not poll its write pointer", *at(poll));
         const uint32_t *p = at(ring);
         if (bytes != 20 || p[0] != 2 || p[3]) return bad("not a one-dword write for the copy engine", p[0]);
         *at(uint64_t(p[2]) << 32 | p[1]) = p[4];
@@ -359,7 +362,7 @@ struct Card {
             memory = arg & 0xffff;
             break;
         case PPSMC_MSG_SetSoftMaxByFreq:
-            if (arg != (uint32_t(PPCLK_GFXCLK) << 16 | 2000)) bad("odd clock limit", arg);
+            if (arg != (uint32_t(PPCLK_GFXCLK) << 16 | 2000) && arg != (uint32_t(PPCLK_GFXCLK) << 16 | 500)) bad("odd clock limit", arg);
             break;
         case PPSMC_MSG_SetPptLimit: watts = arg; break;
         default: bad("unknown SMU message", msg); return PPSMC_Result_UnknownCmd;

@@ -992,7 +992,7 @@ bool start_sdma(const Gpu &g, uint32_t i) {
     g.wr(SDMA(QUEUE0_RB_RPTR_ADDR_LO), uint32_t(rptr));
     SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RPTR_WRITEBACK_ENABLE, 1);
     SETF(cntl, SDMA0_QUEUE0_RB_CNTL, WPTR_POLL_ENABLE, 0);
-    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 0); // no doorbell, so the registers alone count
+    SETF(cntl, SDMA0_QUEUE0_RB_CNTL, MCU_WPTR_POLL_ENABLE, 1); // without it the engine never saw the packet (navi48-3)
     g.wr(SDMA(QUEUE0_RB_BASE), uint32_t(ring >> 8));
     g.wr(SDMA(QUEUE0_RB_BASE_HI), uint32_t(ring >> 40));
     g.wr(SDMA(QUEUE0_MINOR_PTR_UPDATE), 1);
@@ -1012,11 +1012,20 @@ bool start_sdma(const Gpu &g, uint32_t i) {
     g.wr(SDMA(QUEUE0_RB_CNTL), SETF(cntl, SDMA0_QUEUE0_RB_CNTL, RB_ENABLE, 1));
     v = g.rd(SDMA(QUEUE0_IB_CNTL));
     g.wr(SDMA(QUEUE0_IB_CNTL), SETF(v, SDMA0_QUEUE0_IB_CNTL, IB_ENABLE, 1));
-    g.wr(SDMA(QUEUE0_RB_WPTR), sizeof write); // in bytes
+    const uint32_t end[] = {sizeof write, 0}; // in bytes, 64 bits, for the engine to poll
+    g.copy(at + 0x1040, end, sizeof end);
+    g.flush();
+    g.wr(SDMA(QUEUE0_RB_WPTR), sizeof write);
     g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
-#undef SDMA
     const bool ok = wait_for([&] { return g.fresh(at + kTest) == 0xdeadbeef; }, 1000);
     printf("Copy engine %u: %s\n", i, ok ? "passed" : "FAILED");
+    if (!ok)
+        printf("  RB_CNTL 0x%08x RB_RPTR 0x%x RB_WPTR 0x%x DOORBELL 0x%08x MCU_CNTL 0x%08x\n  STATUS 0x%08x 0x%08x 0x%08x "
+               "0x%08x QUEUE_STATUS0 0x%08x UTCL1 read 0x%08x write 0x%08x\n",
+               g.rd(SDMA(QUEUE0_RB_CNTL)), g.rd(SDMA(QUEUE0_RB_RPTR)), g.rd(SDMA(QUEUE0_RB_WPTR)), g.rd(SDMA(QUEUE0_DOORBELL)),
+               g.rd(mcu), g.rd(SDMA(STATUS_REG)), g.rd(SDMA(STATUS1_REG)), g.rd(SDMA(STATUS2_REG)), g.rd(SDMA(STATUS3_REG)),
+               g.rd(SDMA(QUEUE_STATUS0)), g.rd(SDMA(UTCL1_RD_STATUS)), g.rd(SDMA(UTCL1_WR_STATUS)));
+#undef SDMA
     return ok;
 }
 
@@ -1230,6 +1239,12 @@ int gfx12_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, 
         printf("State after the %s:\n", ok ? "tests" : "failure");
         print_state(g, gfx);
     }
+    // Without its clock gating the card draws 300 W with nothing to do (navi48-3)
+    uint32_t lowest = 0;
+    const uint32_t clk = uint32_t(PPCLK_GFXCLK) << 16;
+    if (gfx && !ok && smu_call(g, "lowest engine clock", PPSMC_MSG_GetMinDpmFreq, clk, &lowest) &&
+        smu_call(g, "set highest", PPSMC_MSG_SetSoftMaxByFreq, clk | lowest))
+        printf("The engine clock stays at %u MHz until the next start\n", lowest);
     printf("\n===== Results =====\nRESULT: %s\n", ok ? "the ring, fence and compute shader tests passed" : "FAILED");
     return ok ? 0 : 1;
 }
