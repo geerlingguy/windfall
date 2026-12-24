@@ -113,7 +113,7 @@ inline bool fill_client_table(const Card &g, uint64_t table, uint64_t tableEnd) 
 // One "name value..." line per fact, for radeonsi's ac_pectin_drm.c. gc: the discovery table's gc_info_v1_0 from gc_num_se on.
 inline void write_card_head(FILE *f, const Card &g, unsigned major, unsigned minor, unsigned rev, uint32_t chipRev,
                             uint32_t gbAddrConfig, const uint32_t (&gc)[17]) {
-    fprintf(f, "# written by pectin-amdgpu: what the card, its VBIOS and its firmware files say\n");
+    fprintf(f, "# written by windfall-amdgpu: what the card, its VBIOS and its firmware files say\n");
     fprintf(f, "gc_version %u %u %u\n", major, minor, rev);
     fprintf(f, "device 0x%x 0x%x %u\n", g.bus.deviceId, g.bus.revision, chipRev);
     fprintf(f, "vram_mib %llu\nlow_vram_mib %llu\n", (unsigned long long)g.memBytes >> 20,

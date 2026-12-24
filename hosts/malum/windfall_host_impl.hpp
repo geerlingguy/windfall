@@ -3,7 +3,7 @@
 // Windfall's host glue for Malum on the Ampere Altra (kernel/windfall_host.hpp). DRAFT: written from
 // macos-on-ampere b8e63fc's malum-kext/polaris_accel.cpp; the Ampere side checks and owns it.
 // PCIe snoops CPU caches (coherent); host memory is the loader's 256 MiB window below 4 GiB; the kernel
-// programs the AGP aperture at HANDOFF; pectin-amdgpu posts the card after publish.
+// programs the AGP aperture at HANDOFF; windfall-amdgpu posts the card after publish.
 
 #include "windfall_abi.h"
 #include "kext_lock_altra.hpp"

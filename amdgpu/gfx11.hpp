@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// RDNA3 (GFX11) bring-up for pectin-amdgpu: Navi 32 (Radeon PRO W7700) from posted to a compute shader.
+// RDNA3 (GFX11) bring-up for windfall-amdgpu: Navi 32 (Radeon PRO W7700) from posted to a compute shader.
 // As with Navi 22, everything it touches lives in VRAM: no bus mastering, no interrupts.
 #include "gfx10.hpp"
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * GFX10.3 bring-up for pectin-amdgpu (Navi 22, "navy_flounder").
+ * GFX10.3 bring-up for windfall-amdgpu (Navi 22, "navy_flounder").
  *
  * The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.):
  * amdgpu_discovery.c (IP discovery table), gfxhub_v2_1.c, mmhub_v2_0.c and hdp_v5_0.c (memory hubs),

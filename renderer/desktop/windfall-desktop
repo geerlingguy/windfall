@@ -17,7 +17,7 @@ FLAG=/Library/GPUBundles/windfall-desktop.on # WindowServer's sandbox lets it re
 LOG=/var/log/windfall-desktop.log
 # the card's firmware, a radeonsi recording from the card (its tiling tables and facts; an RX 6700 XT has card.txt from
 # gfx-init instead), and pipelines to build early
-FILES=(malum_gpud pectin-amdgpu polaris-fw card.rec pipelines.bin)
+FILES=(malum_gpud windfall-amdgpu polaris-fw card.rec pipelines.bin)
 
 die() { echo "windfall-desktop: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run it with sudo"
@@ -80,8 +80,8 @@ run) # launchd's job
     echo "$(date '+%F %T') starting"
     if [ -x ./windfall ]; then # the package's command, which also starts the card at boot without this renderer
         ./windfall start || { sleep 5; exit 1; }
-    elif ! ./pectin-amdgpu gfx-ready; then
-        ./pectin-amdgpu gfx-init --fw polaris-fw --tiling card.rec || { sleep 5; exit 1; }
+    elif ! ./windfall-amdgpu gfx-ready; then
+        ./windfall-amdgpu gfx-init --fw polaris-fw --tiling card.rec || { sleep 5; exit 1; }
     fi
     rm -f /private/tmp/malum-gpu.* /private/tmp/pectin_rx_scanout # another user's would be in the way
     q=/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib

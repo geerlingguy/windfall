@@ -2,7 +2,7 @@
  * malum_mirror.h - the renderer's frames on the card's own outputs, without a copy to the CPU (WINDFALL_MIRROR).
  *
  * The protocol of include/rx_scanout.h: each finished screen is converted
- * into one of five BGRA buffers in this process's VRAM and published, and pectin-amdgpu's mirror (`desktop --scanout`,
+ * into one of five BGRA buffers in this process's VRAM and published, and windfall-amdgpu's mirror (`desktop --scanout`,
  * root) flips the display to it. While no mirror is alive, frames go to WindowServer through the CPU as before.
  * Needs no root here. Included by malum_gpud.c. */
 #include "rx_scanout.h"

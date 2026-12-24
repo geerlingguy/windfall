@@ -148,7 +148,7 @@ cards need none. Don't commit recordings, firmware or VBIOS dumps.
 ## Build
 
 ```sh
-amdgpu/build.sh            # pectin-amdgpu (macos on a Mac, linux elsewhere, malum with ZIG=zig)
+amdgpu/build.sh            # windfall-amdgpu (macos on a Mac, linux elsewhere, malum with ZIG=zig)
 aco/build.sh               # pectin-aco and libpaco.a; needs LLVM 21+, meson, ninja, mako
 package/build.sh           # the Pi 5 package on a Mac: everything here and the kernel module
 metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh without Apple's SDK)

@@ -13,7 +13,7 @@ VERSION="$(cd "$PROJECT" && git describe --always --dirty --tags 2>/dev/null || 
 rm -rf "${PROJECT:?}/build/windfall-pi5"
 mkdir -p "$OUT"
 "$PROJECT/hosts/pi5/build.sh" "$PROJECT/build/pi5-module"
-"$PROJECT/amdgpu/build.sh" macos "$OUT/pectin-amdgpu"
+"$PROJECT/amdgpu/build.sh" macos "$OUT/windfall-amdgpu"
 "$PROJECT/aco/build.sh"
 "$PROJECT/metal/build.sh"
 MALUM_OUT_DIR="$PROJECT/build/addon-desktop" python3 "$PROJECT/renderer/metal/build_altra_metal.py" --addon

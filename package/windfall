@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Installs Windfall on a Raspberry Pi 5 that runs macOS with Pectin or Malum, without rebuilding either.
 #
-#   sudo ./windfall install [--gfx-init "ARGS"]   install or update; ARGS: extra pectin-amdgpu gfx-init arguments
+#   sudo ./windfall install [--gfx-init "ARGS"]   install or update; ARGS: extra windfall-amdgpu gfx-init arguments
 #   windfall status
 #   sudo windfall mirror on | off                 show the desktop on the card's own HDMI port too
 #   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop, with a recording of the card
@@ -22,7 +22,7 @@ LABEL=org.windfall.card
 LOG=/var/log/windfall.log
 FLAG=$BUNDLES/windfall-desktop.on
 FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amdgpu
-FILES=(windfall windfall-image windfall-kernel.so windfall-desktop pectin-amdgpu polaris-metal-test desk-agent.sh
+FILES=(windfall windfall-image windfall-kernel.so windfall-desktop windfall-amdgpu polaris-metal-test desk-agent.sh
     desk-auto.sh firmware.sha256 VERSION PectinPolaris.bundle AddonDesktop.bundle)
 OPTIONAL=(malum_gpud)
 self=${BASH_SOURCE[0]}
@@ -143,6 +143,7 @@ install_all() {
             [ ! -e "$HERE/$f" ] || put "$HERE/$f" "$ROOT/$f"
         done
     fi
+    ln -sf windfall-amdgpu "$ROOT/pectin-amdgpu" # its name until 2026-12: an installed mirror still calls it
     [ -z "$args" ] || printf '%s\n' "$args" >"$ROOT/gfx-init.args"
     cat >"$DAEMONS/$LABEL.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -193,27 +194,27 @@ start_card() {
     done
     # shellcheck disable=SC2064
     trap "rmdir '$lock'" EXIT
-    ! ./pectin-amdgpu gfx-ready || { echo "the card is running"; return; }
+    ! ./windfall-amdgpu gfx-ready || { echo "the card is running"; return; }
     [ ! -f card.rec ] || args=(--tiling card.rec)
     echo "$(date '+%F %T') starting the card"
     # shellcheck disable=SC2046 # the file holds several arguments
     # card.txt: what the desktop's renderer has to know about a Navi card, which needs no recording
-    ./pectin-amdgpu gfx-init --fw polaris-fw --card card.txt ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
+    ./windfall-amdgpu gfx-init --fw polaris-fw --card card.txt ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
 }
 
 mirror() { # on|off, for the user who ran sudo
     local user=${SUDO_USER:?run it with sudo from the account whose desktop it is}
     case $1 in
     on)
-        [ -x "$ROOT/pectin-amdgpu" ] || die "install Windfall first"
+        [ -x "$ROOT/windfall-amdgpu" ] || die "install Windfall first"
         # the login item reads the card's connectors and copies the picture as root, with nobody there to type a password
         mkdir -p "$(dirname "$SUDOERS")"
-        printf '%s ALL=(root) NOPASSWD: /usr/local/windfall/pectin-amdgpu\n' "$user" >"$SUDOERS.new"
+        printf '%s ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu\n' "$user" >"$SUDOERS.new"
         chmod 440 "$SUDOERS.new"
-        visudo -cqf "$SUDOERS.new" || { rm -f "${SUDOERS:?}.new"; die "cannot allow $user to run pectin-amdgpu"; }
+        visudo -cqf "$SUDOERS.new" || { rm -f "${SUDOERS:?}.new"; die "cannot allow $user to run windfall-amdgpu"; }
         mv "$SUDOERS.new" "$SUDOERS"
-        sudo -H -u "$user" sh "$ROOT/desk-agent.sh" install /usr/local/windfall/pectin-amdgpu
-        echo "$user may now run pectin-amdgpu as root without a password; mirror off takes that back"
+        sudo -H -u "$user" sh "$ROOT/desk-agent.sh" install /usr/local/windfall/windfall-amdgpu
+        echo "$user may now run windfall-amdgpu as root without a password; mirror off takes that back"
         ;;
     off)
         sudo -H -u "$user" sh "$ROOT/desk-agent.sh" uninstall
@@ -242,9 +243,9 @@ desktop() {
 
 status() {
     local rc=0
-    if [ -x "$ROOT/pectin-amdgpu" ]; then
+    if [ -x "$ROOT/windfall-amdgpu" ]; then
         echo "Windfall $(cat "$ROOT/VERSION") is in /usr/local/windfall"
-        if "$ROOT/pectin-amdgpu" gfx-ready; then echo "the card is running"; else echo "the card is not running (see $LOG)"; fi
+        if "$ROOT/windfall-amdgpu" gfx-ready; then echo "the card is running"; else echo "the card is not running (see $LOG)"; fi
         echo "desktop drawn by the card: $([ -e "$FLAG" ] && echo on || echo off)"
     else
         echo "Windfall is not installed"

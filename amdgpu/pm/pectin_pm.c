@@ -1,6 +1,6 @@
 /*
  * Glue that runs Linux's SMU7 powerplay (drivers/gpu/drm/amd/pm/powerplay,
- * MIT licensed, fetched unmodified by fetch.sh) from pectin-amdgpu in user
+ * MIT licensed, fetched unmodified by fetch.sh) from windfall-amdgpu in user
  * space. It stands in for amdgpu's device structure, CGS register access, the
  * ATOM interpreter entry points and the few kernel services powerplay calls,
  * then follows amd_powerplay.c / hwmgr.c: amd_powerplay_create,

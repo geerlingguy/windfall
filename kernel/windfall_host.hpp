@@ -14,7 +14,7 @@
  *                       WindowServer).
  *   WF_HOST_PROGRAM_AGP 1: HANDOFF points the MC's AGP aperture at the host
  *                       window and opens the system aperture to all 40 bits
- *                       (Altra). 0: pectin-amdgpu gfx-init does it (Pi 5).
+ *                       (Altra). 0: windfall-amdgpu gfx-init does it (Pi 5).
  *   WF_HOST_LATE_POST   1: the card may be posted after publish, so HANDOFF
  *                       reads CONFIG_MEMSIZE again.
  *   WF_HOST_LOG         klog prefix, e.g. "[pectin:pci] ".

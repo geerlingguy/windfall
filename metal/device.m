@@ -3,7 +3,7 @@
  * Polaris 11) on PCIe1, stage 4c of the RX 460 Metal plan.
  *
  * The kernel's PectinPolarisAccelerator (kernel/windfall_accel.cpp) owns
- * the GFX ring that `sudo pectin-amdgpu gfx-init` started; this plug-in opens
+ * the GFX ring that `sudo windfall-amdgpu gfx-init` started; this plug-in opens
  * it as any user, maps the VRAM aperture and submits indirect buffers:
  *
  *   selector 0 INFO   -> ready, VRAM bytes, VRAM MiB, VRAM MC base,
@@ -1509,7 +1509,7 @@ static int polaris_open(io_service_t service) {
     uint64_t info[9] = {0};
     uint32_t n = 9;
     if (IOConnectCallScalarMethod(gPol.conn, WF_SEL_INFO, NULL, 0, info, &n) != KERN_SUCCESS || !info[0]) {
-        polaris_log("the GPU is not running; run 'sudo pectin-amdgpu gfx-init' first");
+        polaris_log("the GPU is not running; run 'sudo windfall-amdgpu gfx-init' first");
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
         return 0;
