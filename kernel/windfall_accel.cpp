@@ -100,8 +100,10 @@ uint8_t &is_root(void *self) { return static_cast<uint8_t *>(self)[kClientRoot];
 uint32_t rd(Accel *a, uint32_t reg) { return a->regs.rd32(reg * 4); }
 void wr(Accel *a, uint32_t reg, uint32_t v) { a->regs.wr32(reg * 4, v); }
 uint32_t fence_value(Accel *a) {
-    wr(a, a->hdpInvalidateReg, 1);
-    (void)rd(a, a->hdpInvalidateReg);
+    if (a->hdpInvalidateReg) { // GFX11 has none
+        wr(a, a->hdpInvalidateReg, 1);
+        (void)rd(a, a->hdpInvalidateReg);
+    }
     return a->fence.rd32(0);
 }
 
@@ -595,7 +597,7 @@ constexpr uint8_t kName[][2] = { // revision, device index << 5 | suffix index
     {0xc7, 77}, {0xcf, 78}, {0xd7, 78}, {0xe0, 79}, {0xe1, 80}, {0xe3, 67}, {0xe7, 75}, {0xeb, 74}, {0xef, 76},
     {0xf7, 81}, {0xff, 79}, {0xe7, 114}, {0xef, 115}};
 void model_name(char *out, uint16_t device, uint8_t revision) {
-    const char *suffix = device == 0x73df && revision == 0xc1 ? "RX 6700 XT" : kSuffix[9];
+    const char *suffix = device == 0x73df && revision == 0xc1 ? "RX 6700 XT" : device == 0x7470 ? "PRO W7700" : kSuffix[9];
     for (const auto &n : kName)
         if (n[0] == revision && device == kDevice[n[1] >> 5]) suffix = kSuffix[n[1] & 0x1f];
     const char *prefix = "AMD Radeon ";

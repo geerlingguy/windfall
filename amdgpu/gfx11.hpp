@@ -23,7 +23,11 @@ int gfx11_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, 
 // Resets the whole card through its SMU if its PSP runs; a bus reset does not stop the PSP on this chip. Afterwards the
 // card needs its PCI configuration restored, and posting.
 int gfx11_reset(const Bus &bus);
-// Prints clocks, load, temperatures, power and fan of a started card.
-int gfx11_clocks(const Bus &bus);
+// The same start and tests; then fills in what the kernel needs to take over the ring.
+int gfx11_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power, Handoff &out);
+// These do what their gfx10 counterparts do; the custom profile is Navi 22's alone.
+bool gfx11_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
+int gfx11_clocks(const Bus &bus, int sclkMHz, int profile);
+int gfx11_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 
 } // namespace pectin::amdgpu

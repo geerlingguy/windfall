@@ -88,7 +88,6 @@ static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64
 // ---------------------------------------------------------------------------
 // VRAM layout: 128 MiB up, clear of the scanout (16 MiB) and of memory training (the bottom 32 MiB)
 // ---------------------------------------------------------------------------
-constexpr uint64_t kMiB = 1u << 20;
 constexpr uint64_t kPspBuf = 128 * kMiB; // 1 MiB, 1 MiB aligned: images for the PSP's bootloader
 constexpr uint64_t kPspRing = 129 * kMiB, kPspCmd = kPspRing + 0x1000, kPspFence = kPspRing + 0x2000;
 constexpr uint64_t kFaultPage = kPspRing + 0x3000;
@@ -96,7 +95,6 @@ constexpr uint64_t kSmuTable = kPspRing + 0x10000, kSmuTools = kPspRing + 0x2000
 constexpr uint64_t kGartTable = 130 * kMiB; // 64 MiB of GART: 16384 entries of 8 bytes
 constexpr uint64_t kGartBytes = 64 * kMiB, kGartTableBytes = kGartBytes / 4096 * 8;
 constexpr uint64_t kVmTable = 132 * kMiB, kVmTableEnd = 136 * kMiB; // VMID 1's page table
-constexpr uint64_t kHugePage = 2 * kMiB;
 constexpr uint64_t kImages = 136 * kMiB, kImagesEnd = 160 * kMiB;
 constexpr uint64_t kGfxRing = 160 * kMiB;
 constexpr uint32_t kRingBytes = 64u << 10;
@@ -444,13 +442,6 @@ bool load_firmware(const char *dir, Firmware &fw) {
         ok = wait_reg(g, REG(IP, P##VM_INVALIDATE_ENG0_ACK) + eng, 1, 1, 100);                                     \
     } while (0)
 
-// The start of VRAM is also at its offset, for radeonsi's buffers with 32-bit addresses; address 0 stays a fault.
-uint64_t low_vram(const Gpu &g) {
-    // As far as the host window: every app's renderer needs a piece, and with ten apps open 2 GiB was too little.
-    const uint64_t most = !g.bus.hostBytes ? 2048 * kMiB : g.bus.hostBus < 4096 * kMiB ? g.bus.hostBus : 4096 * kMiB;
-    return most < g.memBytes ? most : g.memBytes;
-}
-
 // The display engine, read only: which timing generators run, and what the hubs scan out. dcn_3_0_0_offset.h;
 // instances 0 to 5 are evenly spaced.
 #define DCN_REG(block, name, i) (REG(DMU, block##0_##name) + (i) * (mm##block##1_##name - mm##block##0_##name))
@@ -477,30 +468,7 @@ bool start_memory_hubs(Gpu &g) {
         g.vw(kGartTable + i, uint32_t(pte));
         g.vw(kGartTable + i + 4, uint32_t(pte >> 32));
     }
-    // Shaders run in VMID 1, whose table maps all of VRAM at its MC address, so one address works in both VMIDs. One
-    // level of 2 MiB pages (AMDGPU_PDE_PTE, fragment 9), MTYPE_NC as Linux has it; everything else faults.
-    const uint64_t vmEnd = g.fbMc + g.memBytes;
-    if (kVmTable + vmEnd / kHugePage * 8 > kVmTableEnd) {
-        printf("VRAM lies too high for the page table (MC 0x%llx)\n", (unsigned long long)g.fbMc);
-        return false;
-    }
-    // The host window is there too, at its bus address: AMDGPU_PTE_SYSTEM and SNOOPED, as Linux maps cached host memory.
-    const uint64_t host = g.bus.hostBus, hostEnd = host + g.bus.hostBytes;
-    if ((host | hostEnd) % kHugePage || hostEnd < host || hostEnd > g.fbMc) {
-        printf("The host window 0x%llx+0x%llx does not fit the page table\n", (unsigned long long)host,
-               (unsigned long long)g.bus.hostBytes);
-        return false;
-    }
-    const uint64_t low = low_vram(g);
-    for (uint64_t va = 0; va < vmEnd; va += kHugePage) {
-        constexpr uint64_t bits = 0x71 | 9u << 7 | 1ull << 54;
-        const uint64_t e = va >= g.fbMc                 ? g.pa(va - g.fbMc) | bits
-                           : va >= host && va < hostEnd ? va | bits | 6
-                           : va && va < low             ? g.pa(va) | bits
-                                                        : 0;
-        g.vw(kVmTable + va / kHugePage * 8, uint32_t(e));
-        g.vw(kVmTable + va / kHugePage * 8 + 4, uint32_t(e >> 32));
-    }
+    if (!fill_client_table(g, kVmTable, kVmTableEnd)) return false;
     g.fill(kFaultPage, 0x1000, 0);
     g.wr(REG(NBIO, BIF_FB_EN), BIF_FB_EN__FB_READ_EN_MASK | BIF_FB_EN__FB_WRITE_EN_MASK);
     g.flush();
@@ -510,7 +478,7 @@ bool start_memory_hubs(Gpu &g) {
     g.wr(REG(HDP, HDP_MISC_CNTL), v | HDP_MISC_CNTL__FLUSH_INVALIDATE_CACHE_MASK);
     g.flush();
     // gfxhub_v2_1_setup_vmid_config; a fault reads zeros from the fault page and goes on
-    const uint64_t pt = g.pa(kVmTable) | 1, end = (vmEnd - 1) >> 12;
+    const uint64_t pt = g.pa(kVmTable) | 1, end = (g.fbMc + g.memBytes - 1) >> 12;
     v = g.rd(REG(GC, GCVM_CONTEXT1_CNTL));
     SETF(v, GCVM_CONTEXT1_CNTL, ENABLE_CONTEXT, 1);
     SETF(v, GCVM_CONTEXT1_CNTL, PAGE_TABLE_DEPTH, 1);
@@ -1235,18 +1203,9 @@ bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     FILE *f = fopen(path, "w");
     if (!f) return perror(path), false;
     const uint32_t strap = g.rd(REG(NBIO, RCC_DEV0_EPF0_STRAP0));
-    fprintf(f, "# written by pectin-amdgpu: what the card, its VBIOS and its firmware files say\n");
-    fprintf(f, "gc_version %u %u %u\n", g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev);
-    fprintf(f, "device 0x%x 0x%x %u\n", bus.deviceId, bus.revision,
-            uint32_t(strap & RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0_MASK) >> RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0__SHIFT);
-    fprintf(f, "vram_mib %llu\nlow_vram_mib %llu\n", (unsigned long long)g.memBytes >> 20,
-            (unsigned long long)low_vram(g) >> 20);
-    fprintf(f, "gb_addr_config 0x%x\n", g.rd(REG(GC, GB_ADDR_CONFIG)));
-    const char *const names[] = {"num_se", "num_wgp0_per_sa", "num_wgp1_per_sa", "num_rb_per_se", "num_gl2c", "num_gprs",
-                                 "num_max_gs_thds", "gs_table_depth", "gsprim_buff_depth", "parameter_cache_depth",
-                                 "double_offchip_lds_buffer", "wave_size", "max_waves_per_simd", "max_scratch_slots_per_cu",
-                                 "lds_size", "num_sc_per_se", "num_sa_per_se"};
-    for (unsigned i = 0; i < 17; ++i) fprintf(f, "%s %u\n", names[i], g.gc[i]);
+    write_card_head(f, g, g_ip[GC].major, g_ip[GC].minor, g_ip[GC].rev,
+                    uint32_t(strap & RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0_MASK) >> RCC_DEV0_EPF0_STRAP0__STRAP_ATI_REV_ID_DEV0_F0__SHIFT,
+                    g.rd(REG(GC, GB_ADDR_CONFIG)), g.gc);
     uint32_t rbs = 0;
     for (uint32_t s = 0; s < se; ++s)
         for (uint32_t a = 0; a < sa; ++a) {
@@ -1265,16 +1224,7 @@ bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     const uint32_t tcc = g.rd(REG(GC, CGTS_TCC_DISABLE)) | g.rd(REG(GC, CGTS_USER_TCC_DISABLE));
     fprintf(f, "tcc_disabled 0x%x\n", uint32_t((tcc & CGTS_TCC_DISABLE__TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__TCC_DISABLE__SHIFT |
                                           (tcc & CGTS_TCC_DISABLE__HI_TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__HI_TCC_DISABLE__SHIFT << 16));
-    fprintf(f, "clocks_10khz %u %u %u\n", vbios.refClock, vbios.engineClock, vbios.memoryClock);
-    bool ok = true;
-    for (const char *name : {"pfp", "me", "mec"}) { // common_firmware_header's ucode_version, and the feature version
-        std::vector<uint8_t> raw;
-        ok = ok && load_file(std::string(fwDir) + "/navy_flounder_" + name + ".bin", raw);
-        const Bytes b{raw};
-        fprintf(f, "fw_%s %u %u\n", name, b.u32(16), b.u32(32));
-    }
-    ok = !ferror(f) && ok;
-    ok = !fclose(f) && ok;
+    const bool ok = write_card_tail(f, vbios, std::string(fwDir) + "/navy_flounder_");
     printf("The card's description %s %s\n", ok ? "is in" : "could not be written to", path);
     return ok;
 }

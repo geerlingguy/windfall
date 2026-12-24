@@ -5,6 +5,7 @@
 // Usage: gfx11_sim DIR   (DIR receives the firmware files)
 #include "gfx11.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,10 @@
 #include "amdgpu/psp_gfx_if.h"
 #include "pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_0.h"
 #include "pm/swsmu/inc/pmfw_if/smu_v13_0_0_ppsmc.h"
+
+namespace pectin::amdgpu {
+int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; } // gfx8.cpp's; nothing here compiles kernels
+}
 
 namespace {
 
@@ -58,7 +63,7 @@ struct Card {
     uint64_t rptr = 0;
     unsigned problems = 0, dispatches = 0;
     bool toc = false, tmr = false, smu = false, autoload = false, tables = false, btc = false, powered = false, reset = false;
-    uint64_t features = 0, driver = 0;
+    uint64_t features = 0, driver = 0, tmrAt = 0;
     uint32_t memory = 0, watts = 0; // the clock it is held at, the power limit
     uint32_t started[3] = {};       // where PFP, ME and MEC begin, latched by a reset
 
@@ -127,7 +132,7 @@ struct Card {
             if (!toc || smu) bad("trusted memory belongs between the TOC and the SMU", cmd->cmd_id);
             if (mc & 0xfffff || t.buf_size != 0xa700000) bad("trusted memory misplaced", mc);
             if (pa - kFbPa != mc - kFbMc) bad("trusted memory's physical address is wrong", pa);
-            tmr = true;
+            tmr = true, tmrAt = mc - kFbMc;
             break;
         }
         case GFX_CMD_ID_LOAD_IP_FW: {
@@ -339,8 +344,8 @@ struct Card {
         }
         p16(20, o);
         p32(o, 0x4347), p16(o + 4, 1);
-        const uint32_t gc[] = {3, 5, 0}; // the W7700 has 24 WGPs in three engines; the rest is left out
-        for (uint32_t i = 0; i < 3; ++i) p32(o + 12 + 4 * i, gc[i]);
+        const uint32_t gc[] = {3, 5, 0, 4}; // the W7700 has 24 WGPs in three engines; the rest is left out
+        for (uint32_t i = 0; i < 4; ++i) p32(o + 12 + 4 * i, gc[i]);
         p32(o + 12 + 4 * 16, 2);
         o += 12 + 17 * 4;
         p16(10, o);
@@ -452,7 +457,7 @@ int main(int argc, char **argv) {
         if ((f == NONE)) pass = pass && card.dispatches == 2;
         if (f == NONE)
             pass = pass && card.memory == 1124 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
-                   !pectin::amdgpu::gfx11_clocks(bus) && !card.problems &&
+                   !pectin::amdgpu::gfx11_clocks(bus, -1, -1) && !card.problems &&
                    !pectin::amdgpu::gfx11_reset(bus) && card.reset;
         if (f >= NO_FAN) pass = pass && !card.features; // no clocks above the boot clocks without every limit
         check(kFaultNames[f], pass);
@@ -463,6 +468,34 @@ int main(int argc, char **argv) {
         check("the state of a card that is only posted", !pectin::amdgpu::gfx11_status(bus) && !card.problems);
         const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {true, 0, 0, 0});
         check("a refused start without power management", r && !card.problems && !card.features && !card.dispatches);
+    }
+    { // What the kernel and radeonsi get
+        Card card{NONE};
+        pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
+        bus.hostBus = 0xa4c00000, bus.hostBytes = 768ull << 20;
+        pectin::amdgpu::Handoff h{};
+        const std::string path = std::string(argv[1]) + "/card";
+        vbios.refClock = 10000;
+        bool pass = !pectin::amdgpu::gfx11_init(bus, argv[1], vbios, {}, h) && h.gfx == 11 && h.fbMc == kFbMc &&
+                    h.clientOffset + h.clientBytes <= std::min(kBar, card.tmrAt) && h.vramMiB == kMem >> 20 &&
+                    *card.at(kFbMc + h.fenceOffset) == h.fence;
+        // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
+        pass = pass && card.virt(1, 512ull << 20) == card.at(kFbMc + (512ull << 20));
+        const uint64_t table = (uint64_t(card.reg[REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_HI32)]) << 32 |
+                                card.reg[REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32)]) - 1 - kFbPa + kFbMc;
+        pass = pass && (*card.at(table + (bus.hostBus >> 21) * 8) & ~0xf80u) == (uint32_t(bus.hostBus) | 0x77);
+        // Array 3 is off, and with it its two render backends
+        card.reg[REG(GC, CC_GC_SA_UNIT_DISABLE)] = 1u << 3 << CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
+        pass = pass && pectin::amdgpu::gfx11_write_card(bus, argv[1], vbios, path.c_str()) && !card.problems;
+        std::string text;
+        if (FILE *in = fopen(path.c_str(), "r")) {
+            for (int c; (c = fgetc(in)) != EOF;) text += char(c);
+            fclose(in);
+        }
+        for (const char *line : {"gc_version 11 0 3\n", "vram_mib 16368\n", "low_vram_mib 2636\n", "wgps 1 0 0x1f\n", "wgps 1 1 0x0\n",
+                                 "rb_mask 0xf3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
+            if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
+        check("the hand-over to the kernel", pass && !card.problems);
     }
     printf("%s\n", failed ? "SIMULATION FAILED" : "all simulated cards behaved as expected");
     return failed ? 1 : 0;

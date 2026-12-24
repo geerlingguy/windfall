@@ -2620,6 +2620,13 @@ int post_navi(const Device &dev, atom::Context *ctx, uint32_t scratch7) {
     return r;
 }
 
+int start_done(const pectin::amdgpu::Handoff &h, bool described) {
+    hand_off(h);
+    printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
+           "  ./pectin-amdgpu client-run fill%llu.paco\n", (unsigned long long)h.gfx);
+    return described ? 0 : 1;
+}
+
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile,
@@ -2685,11 +2692,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         pectin::amdgpu::Handoff h{};
         if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, power, h)) return r;
         // Without it only radeonsi is missing: Metal still works
-        const bool described = !card || pectin::amdgpu::gfx10_write_card(bus, fwDir, vbios, card);
-        hand_off(h);
-        printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
-               "  ./pectin-amdgpu client-run fill10.paco\n");
-        return described ? 0 : 1;
+        return start_done(h, !card || pectin::amdgpu::gfx10_write_card(bus, fwDir, vbios, card));
     }
     if (cmd != "post")
         die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
@@ -2697,8 +2700,9 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 }
 
 // Navi 32: posting, the state of its blocks, and the graphics engine's first tests (gfx11.cpp).
-int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const pectin::amdgpu::Gfx10Power &power) {
-    const pectin::amdgpu::Bus bus = navi_bus(dev);
+int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
+               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile) {
+    pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
     uint16_t at = 0;
@@ -2707,7 +2711,12 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         die("the VBIOS has no firmware information table of version 3.4 or later");
     vbios.capability = rom.u32(at + 16u); // the same places in atom_firmware_info_v3_4 and v3_5
     vbios.reservedKb = rom.u32(at + 84u);
+    vbios.engineClock = rom.u32(at + 8u);
+    vbios.memoryClock = rom.u32(at + 12u);
     const uint32_t scratch7 = rom.u32(at + 24u) + 7;
+    uint16_t smu = 0;
+    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &frev, nullptr) && (frev == 3 || frev == 4))
+        vbios.refClock = rom.u32(smu + 16u); // core_refclk_10khz, in the same place in both
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -2717,9 +2726,16 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx11_status(bus);
     if (cmd == "gfx-test") return pectin::amdgpu::gfx11_ring_test(bus, fwDir, vbios, power);
-    if (cmd == "clocks") return pectin::amdgpu::gfx11_clocks(bus);
+    if (cmd == "clocks") return pectin::amdgpu::gfx11_clocks(bus, sclkMHz, profile);
+    if (cmd == "run-kernel") return pectin::amdgpu::gfx11_run_kernel(bus, fwDir, vbios, path, check);
+    if (cmd == "gfx-init") {
+        host_window(bus);
+        pectin::amdgpu::Handoff h{};
+        if (const int r = pectin::amdgpu::gfx11_init(bus, fwDir, vbios, power, h)) return r;
+        return start_done(h, !card || pectin::amdgpu::gfx11_write_card(bus, fwDir, vbios, card));
+    }
     if (cmd == "gfx-reset") return pectin::amdgpu::gfx11_reset(bus);
-    if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, clocks, gfx-status, gfx-test and gfx-reset)", cmd.c_str());
+    if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
 
@@ -2862,7 +2878,8 @@ int main(int argc, char **argv) {
     }
 
     if (navi32) {
-        const int r = run_navi32(dev, ctx, cmd, fwDir, {noPm, powerLimitW, sclkMaxMHz, ppFeature});
+        const int r = run_navi32(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
+                                 sclkSet ? int(sclkMHz) : -1, profile);
         atom::destroy(ctx);
         return r;
     }

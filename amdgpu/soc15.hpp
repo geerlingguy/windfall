@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 // What the Navi bring-up files (gfx10.cpp, gfx11.cpp) share: waiting, VRAM access and amdgpu's firmware files.
-#include "gfx8.hpp"
+#include "gfx10.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -72,6 +72,60 @@ inline bool wait_reg(const Card &g, uint32_t reg, uint32_t mask, uint32_t want, 
     return wait_for([&] { return (g.rd(reg) & mask) == want; }, ms);
 }
 
+constexpr uint64_t kMiB = 1u << 20;
+constexpr uint64_t kHugePage = 2 * kMiB;
+
+// The start of VRAM is also at its offset, for radeonsi's buffers with 32-bit addresses; address 0 stays a fault.
+inline uint64_t low_vram(const Card &g) {
+    // As far as the host window: every app's renderer needs a piece, and with ten apps open 2 GiB was too little.
+    const uint64_t most = !g.bus.hostBytes ? 2048 * kMiB : g.bus.hostBus < 4096 * kMiB ? g.bus.hostBus : 4096 * kMiB;
+    return most < g.memBytes ? most : g.memBytes;
+}
+
+inline bool fill_client_table(const Card &g, uint64_t table, uint64_t tableEnd) {
+    // Shaders run in VMID 1, whose table maps all of VRAM at its MC address, so one address works in both VMIDs. One
+    // level of 2 MiB pages (AMDGPU_PDE_PTE, fragment 9), MTYPE_NC as Linux has it; everything else faults.
+    const uint64_t vmEnd = g.fbMc + g.memBytes;
+    if (table + vmEnd / kHugePage * 8 > tableEnd) {
+        printf("VRAM lies too high for the page table (MC 0x%llx)\n", (unsigned long long)g.fbMc);
+        return false;
+    }
+    // The host window is there too, at its bus address: AMDGPU_PTE_SYSTEM and SNOOPED, as Linux maps cached host memory.
+    const uint64_t host = g.bus.hostBus, hostEnd = host + g.bus.hostBytes;
+    if ((host | hostEnd) % kHugePage || hostEnd < host || hostEnd > g.fbMc) {
+        printf("The host window 0x%llx+0x%llx does not fit the page table\n", (unsigned long long)host,
+               (unsigned long long)g.bus.hostBytes);
+        return false;
+    }
+    const uint64_t low = low_vram(g);
+    for (uint64_t va = 0; va < vmEnd; va += kHugePage) {
+        constexpr uint64_t bits = 0x71 | 9u << 7 | 1ull << 54;
+        const uint64_t e = va >= g.fbMc                 ? g.pa(va - g.fbMc) | bits
+                           : va >= host && va < hostEnd ? va | bits | 6
+                           : va && va < low             ? g.pa(va) | bits
+                                                        : 0;
+        g.vw(table + va / kHugePage * 8, uint32_t(e));
+        g.vw(table + va / kHugePage * 8 + 4, uint32_t(e >> 32));
+    }
+    return true;
+}
+
+// One "name value..." line per fact, for radeonsi's ac_pectin_drm.c. gc: the discovery table's gc_info_v1_0 from gc_num_se on.
+inline void write_card_head(FILE *f, const Card &g, unsigned major, unsigned minor, unsigned rev, uint32_t chipRev,
+                            uint32_t gbAddrConfig, const uint32_t (&gc)[17]) {
+    fprintf(f, "# written by pectin-amdgpu: what the card, its VBIOS and its firmware files say\n");
+    fprintf(f, "gc_version %u %u %u\n", major, minor, rev);
+    fprintf(f, "device 0x%x 0x%x %u\n", g.bus.deviceId, g.bus.revision, chipRev);
+    fprintf(f, "vram_mib %llu\nlow_vram_mib %llu\n", (unsigned long long)g.memBytes >> 20,
+            (unsigned long long)low_vram(g) >> 20);
+    fprintf(f, "gb_addr_config 0x%x\n", gbAddrConfig);
+    const char *const names[] = {"num_se", "num_wgp0_per_sa", "num_wgp1_per_sa", "num_rb_per_se", "num_gl2c", "num_gprs",
+                                 "num_max_gs_thds", "gs_table_depth", "gsprim_buff_depth", "parameter_cache_depth",
+                                 "double_offchip_lds_buffer", "wave_size", "max_waves_per_simd", "max_scratch_slots_per_cu",
+                                 "lds_size", "num_sc_per_se", "num_sa_per_se"};
+    for (unsigned i = 0; i < 17; ++i) fprintf(f, "%s %u\n", names[i], gc[i]);
+}
+
 // Little-endian fields; reads past the end give 0.
 struct Bytes {
     const std::vector<uint8_t> &b;
@@ -102,6 +156,19 @@ inline bool load_file(const std::string &path, std::vector<uint8_t> &out) {
         return false;
     }
     return true;
+}
+// The clocks, and each firmware file's ucode_version and feature version; closes f.
+inline bool write_card_tail(FILE *f, const Gfx10Vbios &vbios, const std::string &firmware) {
+    fprintf(f, "clocks_10khz %u %u %u\n", vbios.refClock, vbios.engineClock, vbios.memoryClock);
+    bool ok = true;
+    for (const char *name : {"pfp", "me", "mec"}) {
+        std::vector<uint8_t> raw;
+        ok = ok && load_file(firmware + name + ".bin", raw);
+        const Bytes b{raw};
+        fprintf(f, "fw_%s %u %u\n", name, b.u32(16), b.u32(32));
+    }
+    ok = !ferror(f) && ok;
+    return !fclose(f) && ok;
 }
 inline bool cut(const std::vector<uint8_t> &file, const std::string &name, uint32_t type, uint32_t off, uint32_t bytes,
                 Image &out) {
