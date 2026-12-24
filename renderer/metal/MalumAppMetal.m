@@ -1594,7 +1594,8 @@ RAVYN_RESOLVE_FALLBACK
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
 - (BOOL)supportsP3DisplaySpace { return YES; }
-- (BOOL)isFramebufferReadSupported { return NO; }
+/* without it CoreAnimation's blend modes (Books' covers) come as shaders whose color is undefined */
+- (BOOL)isFramebufferReadSupported { return YES; }
 - (NSUInteger)readWriteTextureSupport { return 1; }
 - (NSUInteger)argumentBuffersSupport { return 0; }
 - (NSUInteger)maxArgumentBufferSamplerCount { return 16; }
