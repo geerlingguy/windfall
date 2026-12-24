@@ -78,8 +78,20 @@
         else dp.on = action && !what, dp.lanes = lanes, dp.rate = uint8_t(c[2] / 2700), dp.drive = 0;
         if (dp.on && lanes != reg[LINK(DP, _DP_CONFIG)] + 1) bad("the link has another number of lanes", lanes);
     }
+#if DCN41
+    std::vector<uint32_t> packet; // what the HDMI front end has of its info frame
+    void hdmi_packet(uint32_t r, uint32_t v) {
+        if (r == HDMI(VPG, _VPG_MEM_PWR) && v & 1) reg[r] = 1; // awake
+        if (r == HDMI(VPG, _VPG_GENERIC_PACKET_ACCESS_CTRL)) packet.clear();
+        const bool takes = reg[HDMI(DIG, _DIG_FE_CLK_CNTL)] >> 4 & 1 && !(reg[HDMI(VPG, _VPG_MEM_PWR)] >> 8 & 3);
+        if (r == HDMI(VPG, _VPG_GENERIC_PACKET_DATA) && takes) packet.push_back(v);
+    }
+#endif
     void display_engine(uint32_t r, uint32_t v) {
         dp_link(r, v);
+#if DCN41
+        hdmi_packet(r, v);
+#endif
         if (r == REG(DMU, DC_I2C_ARBITRATION)) reg[r] = v >> 21 & 1 ? 1 : v >> 20 & 1 ? 5 : reg[r];
 #if DCN41
         const bool i2cClock = reg[REG(DMU, DC_I2C_DDC4_SETUP)] >> 3 & 1; // without it the block reads 0 and takes nothing
@@ -174,6 +186,9 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
              {HDMI(DIG, _DIG_FIFO_CTRL0), 0x1d}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0},
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
+#if DCN41
+    if (c.packet.size() != 9 || c.packet[0] != 0x000d0282) return printf("  the info frame has %zu words\n", c.packet.size()), false;
+#endif
     // The adapter carries no more than 165 MHz, so 1440p isn't offered
     if (!pectin::amdgpu::NAVI(modeset)(bus, dir, vbios, {2560, 1440, 0})) return false;
     unsigned offered = 0, held = 0, asked = 0;

@@ -428,7 +428,7 @@ struct Card {
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK;
         reg[REG(GC, CP_MEC_RS64_CNTL)] = CP_MEC_RS64_CNTL__MEC_HALT_MASK;
         reg[REG(MP0, MPASP_SMN_C2PMSG_35)] = 0x80000000;
-        reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
+        reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12; reg[REG(DMU, VPG3_VPG_MEM_PWR)] = 0x200;
         reg[REG(DMU, DMCUB_CNTL2)] = 1, reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
         reg[REG(DMU, DC_GPIO_DDC4_MASK)] = 0xcf410101, reg[REG(DMU, DC_GPIO_DDC4_Y)] = 0x101; // the adapter's pull-ups
         if (f == PSP_RUNS) reg[REG(MP0, MPASP_SMN_C2PMSG_81)] = 1;

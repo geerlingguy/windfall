@@ -710,6 +710,10 @@ void set_up_hdmi(const Gpu &g, const Port &port, const windfall::Mode &m) {
     uint8_t sum = 0;
     for (const uint8_t v : p) sum = uint8_t(sum + v);
     p[4] = uint8_t(-sum);
+#if DCN41
+    const uint32_t power = FRONT(VPG, VPG_MEM_PWR);
+    if (g.rd(power) >> 8 & 3) g.wr(power, 1); // the packets' memory sleeps (vpg31_poweron)
+#endif
     g.wr(FRONT(VPG, VPG_GENERIC_PACKET_ACCESS_CTRL), 0);
     for (unsigned i = 0; i < 9; ++i) {
         uint32_t v;
@@ -1012,6 +1016,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
         if (!transmitter(g, port, true, m.clock)) return false;
 #if DCN32
         connect_link(g, port); // the display firmware has just disconnected it
+        if (DCN41) set_up_hdmi(g, port, m); // the front end has its clock only now, and takes no packets without it
 #else
         const uint32_t back = DCN_REG(DIG, DIG_BE_CNTL, port.phy);
         if ((g.rd(back) >> 16 & 7) == kDp) update(g, back, 7u << 16, encoder_mode(m.clock) << 16); // left from DisplayPort
