@@ -3034,7 +3034,7 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 
 // Navi 48: posting, the state of its blocks, and the graphics engine's first tests (gfx12.cpp).
 int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir,
-               const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile) {
+               const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile, const char *path, const char *check) {
     const pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
@@ -3055,8 +3055,9 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "gfx-status") return pectin::amdgpu::gfx12_status(bus);
     if (cmd == "gfx-test") return pectin::amdgpu::gfx12_ring_test(bus, fwDir, vbios, power);
     if (cmd == "clocks") return pectin::amdgpu::gfx12_clocks(bus, sclkMHz, mclkMHz, profile);
+    if (cmd == "run-kernel") return pectin::amdgpu::gfx12_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-reset") return pectin::amdgpu::gfx12_reset(bus);
-    if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, clocks, gfx-status, gfx-test and gfx-reset)", cmd.c_str());
+    if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, clocks, gfx-status, gfx-test, run-kernel and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
 
@@ -3212,7 +3213,7 @@ int main(int argc, char **argv) {
 
     if (navi48) {
         const int r = run_navi48(dev, ctx, cmd, fwDir, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
-                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile);
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, video.path, check);
         atom::destroy(ctx);
         return r;
     }

@@ -1220,9 +1220,23 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
     // The second output is near the end of the card's free memory: it shows that the page table reaches all of it.
     if (!ring || !run(g, "Fence test", {}) || !shader_test(g, kShaderOut) || !shader_test(g, g.top - 64 * kMiB)) return false;
     // Only the clock gating needs these engines so far, so go on without a right copy.
-    const bool copies = start_sdma(g, 0) & start_sdma(g, 1);
+    const bool copy0 = start_sdma(g, 0), copy1 = start_sdma(g, 1);
     gate_clocks(g);
-    return shader_test(g, kShaderOut) && copies; // the clock comes back for work
+    return shader_test(g, kShaderOut) && copy0 && copy1; // the clock comes back for work
+}
+
+uint32_t client_submit(void *cookie, uint64_t ib, uint32_t dwords) {
+    Gpu &g = *static_cast<Gpu *>(cookie);
+    std::vector<uint32_t> p = call(ib, dwords);
+    add_fence(g, p);
+    submit(g, std::move(p));
+    return g.fence;
+}
+bool client_wait(void *cookie, uint32_t fence) {
+    const Gpu &g = *static_cast<Gpu *>(cookie);
+    const bool ok = wait_for([&] { return int32_t(g.fresh(kGfxWb + 128) - fence) >= 0; }, 2000);
+    if (!ok) print_waves(g), print_state(g, true);
+    return ok;
 }
 
 } // namespace
@@ -1274,6 +1288,22 @@ int gfx12_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, 
         printf("The engine clock stays at %u MHz until the next start\n", lowest);
     printf("\n===== Results =====\nRESULT: %s\n", ok ? "the ring, fence and compute shader tests passed" : "FAILED");
     return ok ? 0 : 1;
+}
+
+int gfx12_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check) {
+    Gpu g(bus);
+    bool gfx = false;
+    if (!start_and_test(g, fwDir, vbios, {}, gfx)) return 1;
+    Bus client{};
+    client.cookie = &g;
+    client.vram = bus.vram;
+    client.vramSize = bus.vramSize;
+    client.submit = client_submit;
+    client.wait = client_wait;
+    client.fbMc = g.fbMc;
+    client.area = kWorkEnd;
+    client.gfx10 = client.gfx12 = true;
+    return gfx_client_run_kernel(client, path, check);
 }
 
 int gfx12_reset(const Bus &bus) {

@@ -482,6 +482,17 @@ void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v)
 
 } // namespace
 
+// In place of gfx8.cpp's: nothing here compiles kernels, so this only sends an empty command buffer.
+namespace pectin::amdgpu {
+int gfx_client_run_kernel(const Bus &bus, const char *, const char *) {
+    if (!bus.gfx10 || !bus.gfx12 || bus.rd || bus.wr) return 1;
+    auto *ib = reinterpret_cast<volatile uint32_t *>(bus.vram + bus.area);
+    for (uint32_t i = 0; i < 8; ++i) ib[i] = 0xffff1000; // PACKET3_NOP, one dword
+    const uint32_t fence = bus.submit(bus.cookie, bus.fbMc + bus.area, 8);
+    return fence && bus.wait(bus.cookie, fence) ? 0 : 1;
+}
+} // namespace pectin::amdgpu
+
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx12_sim DIR\n"), 2;
     make_firmware(argv[1]);
@@ -506,6 +517,11 @@ int main(int argc, char **argv) {
                    !pectin::amdgpu::gfx12_reset(bus) && card.reset;
         if (f >= NO_FAN && r) pass = pass && !card.features; // no clocks above the boot clocks without every limit
         check(kFaultNames[f], pass);
+    }
+    {
+        Card card{NONE};
+        const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
+        check("a client's command buffer", !pectin::amdgpu::gfx12_run_kernel(bus, argv[1], vbios, "", "") && !card.problems);
     }
     { // Looking at a card that is only posted must not touch its graphics engine.
         Card card{NONE};
