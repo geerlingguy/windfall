@@ -777,6 +777,19 @@ bool burst_profile(const Gpu &g) {
            smu_call(g, "set the burst profile", PPSMC_MSG_SetWorkloadMask, 1u << WORKLOAD_PPLIB_CUSTOM_BIT);
 }
 
+// The memory's lowest clock, within the card's own range.
+bool memory_floor(const Gpu &g, uint32_t mhz) {
+    const uint32_t clk = uint32_t(PPCLK_UCLK) << 16;
+    uint32_t lo = 0, hi = 0;
+    if (!smu_call(g, "lowest memory clock", PPSMC_MSG_GetMinDpmFreq, clk, &lo) ||
+        !smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, clk, &hi) || lo > hi)
+        return false;
+    mhz = std::clamp(mhz, lo, hi);
+    if (!smu_call(g, "set the memory clock", PPSMC_MSG_SetHardMinByFreq, clk | mhz)) return false;
+    printf("  memory clock %u to %u MHz\n", mhz, hi);
+    return true;
+}
+
 // False only when the SMU has stopped answering: without power management the card runs on at its boot clocks.
 bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power) {
     PPTable_t t;
@@ -813,12 +826,7 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
     }
     // The memory stays at its highest clock: a change without display watermarks can disturb the picture. Without this
     // feature the SMU leaves the memory at a low clock (measured: a fifth of the copy speed at boot).
-    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) {
-        const uint32_t clk = uint32_t(PPCLK_UCLK) << 16;
-        ok = smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, clk, &v) &&
-             smu_call(g, "hold the memory clock", PPSMC_MSG_SetHardMinByFreq, clk | (v & 0xffff));
-        if (ok) printf("  memory held at %u MHz\n", v);
-    }
+    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) ok = memory_floor(g, ~0u);
     // Nor may the display's fetch clock fall below what the running mode needs. Without a hold it stays at its boot clock.
     if (ok && (on & f(FEATURE_DPM_DCEFCLK_BIT)) &&
         !(smu_call(g, "highest fetch clock", PPSMC_MSG_GetMaxDpmFreq, uint32_t(PPCLK_DCEFCLK) << 16, &v) &&
@@ -1435,7 +1443,7 @@ void print_profiles(const Gpu &g) {
     }
 }
 
-int gfx10_clocks(const Bus &bus, int sclkMHz, int profile) {
+int gfx10_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
     uint64_t on = 0;
@@ -1464,6 +1472,7 @@ int gfx10_clocks(const Bus &bus, int sclkMHz, int profile) {
         printf("The engine clock may be %u to %u MHz\n", lo, hi);
         sleep_us(100000);
     }
+    if (mclkMHz >= 0 && !memory_floor(g, uint32_t(mclkMHz))) return 1;
     return print_metrics(g) ? 0 : 1;
 }
 
