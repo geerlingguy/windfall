@@ -61,7 +61,7 @@ Other cards may work but are not yet verified.
 | RX 6600, 6650 XT | Navi 23 | 73ff, 73ef | Needs driver changes |
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
-| Radeon Pro W5500 | Navi 14 | 7341 | In progress: its graphics engine [starts](amdgpu/README.md#navi-14-radeon-pro-w5500), and it runs compiled Metal kernels under Linux, but nothing in macOS yet |
+| Radeon Pro W5500 | Navi 14 | 7341 | In progress: its graphics engine [starts](amdgpu/README.md#navi-14-radeon-pro-w5500), and it runs compiled Metal kernels under Linux with power management, but nothing in macOS yet |
 | RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
 
 ## Install

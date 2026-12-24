@@ -3027,7 +3027,7 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 
 // Navi 14: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp built for GFX10.1).
 int run_navi14(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check) {
+               const char *check, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile) {
     const pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
@@ -3045,12 +3045,24 @@ int run_navi14(const Device &dev, atom::Context *ctx, const std::string &cmd, co
            "ASIC_Init %u.%u\n",
            frev, crev, vbios.engineClock / 100, vbios.memoryClock / 100, vbios.capability, vbios.reservedKb, f, c);
     if (cmd == "info") return 0;
-    if (cmd != "post" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel")
-        die("'%s' does not support Navi 14 yet (only info, regs, post, gfx-status, gfx-test and run-kernel)", cmd.c_str());
+    uint16_t table = 0, size = 0;
+    uint8_t tf = 0, tc = 0;
+    const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
+    if (atom::data_table(ctx, kPowerPlayInfo, &table, &size, nullptr, nullptr) && whole()) vbios.powerPlay = dev.rom.data() + table;
+    if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, &tf, &tc) && whole() && tf == 4 && tc == 5)
+        vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_v4_5
+    if (cmd != "post" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "clocks" && cmd != "power")
+        die("'%s' does not support Navi 14 yet (only info, regs, post, gfx-status, gfx-test, run-kernel, clocks and power)", cmd.c_str());
     if (const int r = post_navi(dev, ctx, scratch7)) return r; // through VFIO the card has usually just been reset
     if (cmd == "gfx-status") return pectin::amdgpu::navi14::gfx10_status(bus);
     if (cmd == "run-kernel") return pectin::amdgpu::navi14::gfx10_run_kernel(bus, fwDir, vbios, path, check);
-    return cmd == "post" ? 0 : pectin::amdgpu::navi14::gfx10_ring_test(bus, fwDir, vbios);
+    if (cmd == "power") return pectin::amdgpu::navi14::gfx10_power(bus, vbios, power);
+    if (cmd == "clocks") { // after a reset, through VFIO before every command, there is nothing to ask yet
+        if (!pectin::amdgpu::navi14::gfx10_runs(bus))
+            if (const int r = pectin::amdgpu::navi14::gfx10_ring_test(bus, fwDir, vbios, power)) return r;
+        return pectin::amdgpu::navi14::gfx10_clocks(bus, sclkMHz, mclkMHz, profile);
+    }
+    return cmd == "post" ? 0 : pectin::amdgpu::navi14::gfx10_ring_test(bus, fwDir, vbios, power);
 }
 
 } // namespace
@@ -3186,7 +3198,7 @@ int main(int argc, char **argv) {
     atom::Card card{&dev, card_rd, card_wr};
     atom::Context *ctx = atom::parse(card, dev.rom.data(), uint32_t(dev.rom.size()));
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
-    if ((navi22 || navi32) && mclkLevel >= 0 && mclkLevel < kMclkLevelMax) die("--mclk-level takes only max or auto on this card");
+    if ((navi14 || navi22 || navi32) && mclkLevel >= 0 && mclkLevel < kMclkLevelMax) die("--mclk-level takes only max or auto on this card");
     const int naviMclk = mclkLevel == kMclkLevelMax ? INT_MAX : mclkLevel == kMclkLevelAuto ? 0 : mclkSet ? int(mclkMHz) : -1;
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
@@ -3196,7 +3208,8 @@ int main(int argc, char **argv) {
     }
 
     if (navi14) {
-        const int r = run_navi14(dev, ctx, cmd, fwDir, video.path, check);
+        const int r = run_navi14(dev, ctx, cmd, fwDir, video.path, check, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile);
         atom::destroy(ctx);
         return r;
     }

@@ -135,7 +135,7 @@ What the first card showed:
 
 ### Navi 14 (Radeon Pro W5500)
 
-The tool accepts the W5500 alone (PCI ID 7341), and so far only with `info`, `regs`, `post`, `gfx-status`, `gfx-test` and `run-kernel`. There is no power management (the card stays at its boot clocks, 300 MHz engine and 100 MHz memory), display or `gfx-init` yet, so nothing in macOS can use it. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers.
+The tool accepts the W5500 alone (PCI ID 7341), and so far only with `info`, `regs`, `post`, `gfx-status`, `gfx-test`, `run-kernel`, `clocks` and `power`. There is no display or `gfx-init` yet, so nothing in macOS can use it. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers.
 
 `--fw` needs these linux-firmware files: `navi14_` `sos`, `smc`, `sdma`, `sdma1`, `rlc`, and the workstation cards' own `ce_wks`, `pfp_wks`, `me_wks`, `mec_wks` and `mec2_wks` (each `.bin`). `windfall-amdgpu fw-check --chip navi14 --fw DIR` checks them without a card.
 
@@ -145,7 +145,7 @@ On Linux the tool also takes a card that `vfio-pci` holds, as for a virtual mach
 PECTIN_PCI=0000:08:00.0 build/windfall-amdgpu gfx-test --fw DIR
 ```
 
-If Linux can reset the card, it does so before and after each command, so `gfx-status`, `gfx-test` and `run-kernel` post it themselves. If it cannot, the tool says so, and a second `gfx-test` stops because the PSP already runs. `gfx-test` passed seven times out of seven on a W5500 in an x86 PC (2026-12-24), with the [vendor-reset](https://github.com/gnif/vendor-reset) module doing the resets; without that module it is untested.
+If Linux can reset the card, it does so before and after each command, so `gfx-status`, `gfx-test` and `run-kernel` post it themselves, and `clocks` starts it. If it cannot, the tool says so, and a second `gfx-test` stops because the PSP already runs. `gfx-test` passed seven times out of seven on a W5500 in an x86 PC (2026-12-24), with the [vendor-reset](https://github.com/gnif/vendor-reset) module doing the resets; without that module it is untested.
 
 Kernels for it come from `pectin-aco --gfx 10.1`, and both built-in ones pass on the W5500, no Mac needed:
 
@@ -153,6 +153,8 @@ Kernels for it come from `pectin-aco --gfx 10.1`, and both built-in ones pass on
 build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 10.1 -o copy.paco
 PECTIN_PCI=0000:08:00.0 build/windfall-amdgpu run-kernel copy.paco --check copy-bytes --fw DIR
 ```
+
+Power management works as on the RX 6700 XT, with Navi 14's own power table and without the display's clocks. On the W5500 (105 W limit) the engine held about 1840 MHz under load for half a minute: 5.1 TFLOPS of multiply-adds at 90 W, 84 C hotspot, fan at 3400 rpm. The SMU raises the memory clock from 100 to 875 MHz when a kernel uses the memory (170 GB/s written, no errors in the samples checked); at rest the card takes 8 to 9 W, or 17 W with `--mclk-level max`. If a picture is on the display already, the memory clock is held at its highest, which has only run in the simulator.
 
 RDNA1 can't be told a texture's row pitch. A texture on a buffer works only if its rows are its width rounded up to 256 bytes; any other `bytesPerRow` is refused.
 

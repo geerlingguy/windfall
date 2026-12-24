@@ -100,3 +100,6 @@ bd5e5dfb7e65cd6c985e13afd42e41ec2881aa923310a48e32a7179fc298fa38  drivers/gpu/dr
 a0ad8bffb3c07ec3824d306aff49c77bc40057f8760aec7a76ee58a60cc8e6a2  drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_offset.h
 cba20414ecf02e91bafdcfbff7d4ba686326f0bdaf236d1a883364f08410c167  drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_sh_mask.h
 b32d5cbbf34bb39a93ff7513314db9a44352c9ba7b68d66a265b8b78490360cf  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_0_0_offset.h
+44edd47e4e9fd94cd5dc62c4de754f586507b90beceb9cb860a9983466b5191f  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu11_driver_if_navi10.h
+b0901c743de3ff44ec42d7321a7715d52f901e7a45f3f96ba0e1e2e73b204ae9  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_0_ppsmc.h
+46d70c8e8ba2f24528e8da191bf36bb37c55699fd2d6a530fc15deb2624ac2eb  drivers/gpu/drm/amd/pm/swsmu/inc/smu_11_0_cdr_table.h

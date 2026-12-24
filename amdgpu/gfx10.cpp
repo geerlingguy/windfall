@@ -74,9 +74,12 @@ struct cs_section_def {
     const enum section_id id;
 };
 #include "amdgpu/clearstate_gfx10.h"
+#include "smu11.hpp"
+#if GFX10_1
+#include "pm/swsmu/inc/smu_11_0_cdr_table.h"
+static_assert(sizeof NoDbiPrbs7 == 0x1000 && sizeof DbiPrbs7 == 0x1000);
+#endif
 #if !GFX10_1
-#include "pm/swsmu/inc/pmfw_if/smu11_driver_if_sienna_cichlid.h"
-#include "pm/swsmu/inc/pmfw_if/smu_v11_0_7_ppsmc.h"
 
 // Registers missing from gc_10_3_0_offset.h; values from gfx_v10_0.c and gc_10_1_0_offset.h.
 #define mmCGTT_SPI_CS_CLK_CTRL_NV 0x507c
@@ -109,8 +112,9 @@ static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64
 constexpr uint64_t kPspBuf = 128 * kMiB; // 1 MiB, 1 MiB aligned: images for the PSP's bootloader
 constexpr uint64_t kPspRing = 129 * kMiB, kPspCmd = kPspRing + 0x1000, kPspFence = kPspRing + 0x2000;
 constexpr uint64_t kFaultPage = kPspRing + 0x3000;
-#if !GFX10_1
 constexpr uint64_t kSmuTable = kPspRing + 0x10000, kSmuTools = kPspRing + 0x20000; // 64 KiB and 100 KiB
+#if GFX10_1
+constexpr uint64_t kDummyReads = kPspRing + 0x40000, kDummyReadBytes = 0x40000; // patterns for the memory (umc_workaround)
 #endif
 constexpr uint64_t kGartTable = 130 * kMiB; // 64 MiB of GART: 16384 entries of 8 bytes
 constexpr uint64_t kGartBytes = 64 * kMiB, kGartTableBytes = kGartBytes / 4096 * 8;
@@ -691,16 +695,6 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     return psp_command(g, "start RLC autoload", cmd);
 }
 
-#if GFX10_1
-#define DCN32 0
-#define DCN20 1
-#include "navi_display.inc"
-// Navi 14's power table and SMU messages (navi10_ppt.c) are not Navi 22's.
-bool start_power(const Gpu &, const Gfx10Vbios &, const Gfx10Power &) {
-    printf("Power management does not support this card yet: it stays at its boot clocks\n");
-    return true;
-}
-#else
 // ---------------------------------------------------------------------------
 // The SMU's messages
 // ---------------------------------------------------------------------------
@@ -719,6 +713,7 @@ bool smu_features(const Gpu &g, uint64_t &on) {
     on = uint64_t(hi) << 32 | lo;
     return true;
 }
+#if !GFX10_1
 // Asks for the voltage that display clocks of `mhz` need. The display's own clocks and its fetch clock (DCEFCLK) are one
 // feature of the SMU's; the fetch clock is held at its highest.
 // The SMU takes the display's clocks only through the display driver's own mailbox (dcn30_clk_mgr_smu_msg.c, dalsmc.h):
@@ -749,6 +744,7 @@ bool display_power(const Gpu &g, uint32_t mhz) {
     return hold_display_clock(g, "fetch clock", PPCLK_DCEFCLK, fetch & 0xffff) &&
            hold_display_clock(g, "pipe clock", PPCLK_PIXCLK, mhz) && hold_display_clock(g, "display clock", PPCLK_DISPCLK, mhz);
 }
+#endif // !GFX10_1
 
 // The memory's lowest clock, within the card's own range. The display's part is the hard limit and the user's the soft
 // one, so neither undoes the other: the higher counts.
@@ -765,8 +761,7 @@ bool memory_floor(const Gpu &g, uint32_t mhz, bool display) {
     return true;
 }
 
-// The layout is that of Navi 22 firmware from 65.45.0 on (sienna_cichlid_get_smu_metrics_data).
-bool read_metrics(const Gpu &g, SmuMetrics_V2_t &m) {
+bool read_metrics(const Gpu &g, Metrics &m) {
     if (!smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
     g.invalidate();
     for (size_t i = 0; i < sizeof m; i += 4) {
@@ -776,11 +771,16 @@ bool read_metrics(const Gpu &g, SmuMetrics_V2_t &m) {
     return true;
 }
 
+#if GFX10_1
+#define DCN32 0
+#define DCN20 1
+#include "navi_display.inc"
+#else
 // Under a mode that never gives its permission, the SMU would wait for ever with a change it had begun (seen at 720p120).
 bool wait_highest_memory(const Gpu &g) {
     uint32_t hi = 0;
     if (!smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, uint32_t(PPCLK_UCLK) << 16, &hi)) return false;
-    SmuMetrics_V2_t m{};
+    Metrics m{};
     for (unsigned i = 0; i < 100; ++i, sleep_us(10000)) {
         if (!read_metrics(g, m)) return false;
         if (m.CurrClock[PPCLK_UCLK] + hi / 100 >= hi) return true;
@@ -811,9 +811,10 @@ bool count_display(const Gpu &g, bool free) {
 #define DCN32 0
 #define DCN20 0
 #include "navi_display.inc"
+#endif // !GFX10_1
 
 // ---------------------------------------------------------------------------
-// Power management (amdgpu_smu.c, smu_v11_0.c and sienna_cichlid_ppt.c): the SMU gets the card's power table and
+// Power management (amdgpu_smu.c, smu_v11_0.c and sienna_cichlid_ppt.c, for Navi 14 navi10_ppt.c): the SMU gets the card's power table and
 // then sets clocks, voltages and the fan by itself.
 // ---------------------------------------------------------------------------
 constexpr uint64_t f(unsigned bit) { return 1ull << bit; }
@@ -821,6 +822,15 @@ constexpr uint64_t f(unsigned bit) { return 1ull << bit; }
 // - data fabric or display sleep: nothing here gives the display engine watermarks for them.
 // - GFXOFF and deep sleep: the kernel driver writes the ring's registers without waking the engine first.
 // - PCIe link levels, video and BACO: unused.
+#if GFX10_1
+// - the display's clocks (DCEFCLK): they stay as they are until this card's display is supported.
+constexpr uint64_t kSmuFeatures =
+    f(FEATURE_DPM_PREFETCHER_BIT) | f(FEATURE_DPM_GFXCLK_BIT) | f(FEATURE_DPM_UCLK_BIT) | f(FEATURE_MEM_VDDCI_SCALING_BIT) |
+    f(FEATURE_MEM_MVDD_SCALING_BIT) | f(FEATURE_DPM_SOCCLK_BIT) | f(FEATURE_DPM_MP0CLK_BIT) | f(FEATURE_PPT_BIT) |
+    f(FEATURE_TDC_BIT) | f(FEATURE_GFX_EDC_BIT) | f(FEATURE_APCC_PLUS_BIT) | f(FEATURE_VR0HOT_BIT) | f(FEATURE_FW_CTF_BIT) |
+    f(FEATURE_FAN_CONTROL_BIT) | f(FEATURE_THERMAL_BIT) | f(FEATURE_GFX_SS_BIT) | f(FEATURE_APCC_DFLL_BIT) |
+    f(FEATURE_TEMP_DEPENDENT_VMIN_BIT);
+#else
 constexpr uint64_t kSmuFeatures =
     f(FEATURE_DPM_PREFETCHER_BIT) | f(FEATURE_DPM_GFXCLK_BIT) | f(FEATURE_DPM_GFX_GPO_BIT) | f(FEATURE_DPM_UCLK_BIT) |
     f(FEATURE_MEM_VDDCI_SCALING_BIT) | f(FEATURE_MEM_MVDD_SCALING_BIT) | f(FEATURE_DPM_FCLK_BIT) |
@@ -828,18 +838,19 @@ constexpr uint64_t kSmuFeatures =
     f(FEATURE_TDC_BIT) |
     f(FEATURE_VR0HOT_BIT) | f(FEATURE_FW_CTF_BIT) | f(FEATURE_FAN_CONTROL_BIT) | f(FEATURE_THERMAL_BIT) |
     f(FEATURE_GFX_SS_BIT) | f(FEATURE_APCC_DFLL_BIT);
+#endif
 // Without these the card must not leave its boot clocks: they limit power and heat, and run the fan.
 constexpr uint64_t kSmuGuards =
     f(FEATURE_PPT_BIT) | f(FEATURE_TDC_BIT) | f(FEATURE_FW_CTF_BIT) | f(FEATURE_FAN_CONTROL_BIT) | f(FEATURE_THERMAL_BIT);
 constexpr uint32_t kSmuToolBytes = 0x19000; // smu_v11_0.h SMU11_TOOL_SIZE
-static_assert(sizeof(PPTable_t) == 1668 && kSmuTable + sizeof(PPTable_t) <= kSmuTools);
+static_assert(sizeof(PPTable_t) == (GFX10_1 ? 1192 : 1668) && kSmuTable + sizeof(PPTable_t) <= kSmuTools);
 
 // The SKU part comes from powerplayinfo, the board part from smc_dpm_info (sienna_cichlid_append_powerplay_table).
 bool power_table(const Gfx10Vbios &vbios, PPTable_t &t) {
     const uint8_t *p = vbios.powerPlay, *b = vbios.board;
     if (!p || !b) return false;
     const auto u16 = [](const uint8_t *at) { return uint32_t(at[0] | at[1] << 8); };
-    const uint32_t bytes = u16(p), at = u16(p + 5); // smu_11_0_7_powerplay_table: size, then table_size
+    const uint32_t bytes = u16(p), at = u16(p + 5); // smu_11_0_7_powerplay_table, smu_11_0_powerplay_table: size, then table_size
     constexpr size_t kBoard = offsetof(PPTable_t, I2cControllers);
     constexpr size_t kBoardBytes = offsetof(PPTable_t, BoardReserved) + sizeof t.BoardReserved - kBoard;
     if (at < 7 || bytes != at + sizeof t || u16(b) != 4 + kBoardBytes) {
@@ -864,7 +875,8 @@ bool read_profile(const Gpu &g, unsigned workload, DpmActivityMonitorCoeffInt_t 
 }
 // Short bursts of compute (Geekbench, llama.cpp with layers on the CPU) never pass the default profile's target of 70%
 // load, so the engine stays at 500 MHz; the SMU's compute profile holds it high when idle too, 107 W. This one aims for
-// 10% and reacts four times as strongly: full clocks for the bursts, 35 W at rest.
+// 10% and reacts four times as strongly: full clocks for the bursts, 35 W at rest. On a Radeon Pro W5500, jobs after a
+// pause of 0.3 s take 4.0 ms instead of 9.5, and it rests at 9 W instead of 8.
 bool burst_profile(const Gpu &g) {
     DpmActivityMonitorCoeffInt_t c;
     if (!read_profile(g, WORKLOAD_PPLIB_CUSTOM_BIT, c)) return false;
@@ -884,6 +896,28 @@ bool burst_profile(const Gpu &g) {
            smu_call(g, "set the burst profile", PPSMC_MSG_SetWorkloadMask, 1u << WORKLOAD_PPLIB_CUSTOM_BIT);
 }
 
+#if GFX10_1
+// navi10_run_umc_cdr_workaround: memory firmware up to version 136 may need patterns to read while its clock changes.
+bool umc_workaround(const Gpu &g) {
+    uint32_t state = 0;
+    if (!smu_call(g, "memory firmware", PPSMC_MSG_GetUMCFWWA, 0, &state)) return false;
+    printf("  memory firmware: state 0x%x%s\n", state, state & 3 ? "" : ", needs patterns to read");
+    if (state & 3) return true; // newer, or with the part switched off that needs them
+    for (uint64_t at = 0; at < kDummyReadBytes; at += 0x2000) {
+        g.copy(kDummyReads + at, NoDbiPrbs7, 0x1000);
+        g.copy(kDummyReads + at + 0x1000, DbiPrbs7, 0x1000);
+    }
+    g.flush();
+    return smu_call(g, "patterns' address", PPSMC_MSG_SetDriverDummyTableDramAddrHigh, uint32_t(g.mc(kDummyReads) >> 32)) &&
+           smu_call(g, "patterns' address", PPSMC_MSG_SetDriverDummyTableDramAddrLow, uint32_t(g.mc(kDummyReads)));
+}
+bool shows_picture(const Gpu &g) {
+    for (uint32_t i = 0; i < kPipes; ++i)
+        if (g.rd(DCN_REG(OTG, OTG_CONTROL, i)) >> 16 & 1) return true; // OTG_CURRENT_MASTER_EN_STATE
+    return false;
+}
+#endif
+
 // False only when the SMU has stopped answering: without power management the card runs on at its boot clocks.
 bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power) {
     PPTable_t t;
@@ -897,8 +931,18 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
                (unsigned long long)kSmuGuards);
         return true;
     }
-    printf("Power management: up to %u MHz engine, %u W, %u C hotspot\n", t.FreqTableGfx[1], t.SocketPowerLimitAc[0],
-           t.TemperatureLimit[TEMP_HOTSPOT]);
+#if GFX10_1
+    const uint32_t hotspot = t.ThotspotLimit;
+    uint32_t firmware = 0;
+    if (!smu_call(g, "firmware version", PPSMC_MSG_GetSmuVersion, 0, &firmware) || firmware <= 0x351f00) {
+        printf("Power management is off: it needs SMU firmware after 53.31.0. The card stays at its boot clocks\n");
+        return true;
+    }
+    if (!smu_call(g, "number of displays", PPSMC_MSG_NumOfDisplays, 0)) return true;
+#else
+    const uint32_t hotspot = t.TemperatureLimit[TEMP_HOTSPOT];
+#endif
+    printf("Power management: up to %u MHz engine, %u W, %u C hotspot\n", t.FreqTableGfx[1], t.SocketPowerLimitAc[0], hotspot);
     g.fill(kSmuTools, kSmuToolBytes, 0);
     g.copy(kSmuTable, &t, sizeof t);
     g.flush();
@@ -918,6 +962,11 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
         printf("  a power, temperature or fan limit did not come on\n");
         ok = false;
     }
+#if GFX10_1
+    // A picture that UEFI put up has no part in the memory clock's changes: the clock goes up once and stays there.
+    if (ok && (on & f(FEATURE_DPM_UCLK_BIT)))
+        ok = umc_workaround(g) && (!(power.highMemory || shows_picture(g)) || memory_floor(g, ~0u, false));
+#else
     // The SMU chooses the memory clock, which saves 17 W at idle, unless the display's mode forbids it (set_mode).
     if (ok && (on & f(FEATURE_DPM_UCLK_BIT)) && power.highMemory) ok = memory_floor(g, ~0u, false);
     // Nor may the display's fetch clock fall below what the running mode needs. Without a hold it stays at its boot clock.
@@ -927,6 +976,7 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
         printf("  no display clock control: modes above 1080p60 will be refused\n");
         ok = smu_call(g, "disable display clock control", PPSMC_MSG_DisableSmuFeaturesLow, uint32_t(f(FEATURE_DPM_DCEFCLK_BIT)));
     }
+#endif
     // PPT0 on mains power (smu_v11_0_set_power_limit); the card's own limit is the most this asks for
     if (ok && power.limitW)
         ok = smu_call(g, "power limit", PPSMC_MSG_SetPptLimit, std::min<uint32_t>(power.limitW, t.SocketPowerLimitAc[0]));
@@ -940,8 +990,15 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
 }
 
 bool print_metrics(const Gpu &g) {
-    SmuMetrics_V2_t m;
+    Metrics m;
     if (!read_metrics(g, m)) return false;
+#if GFX10_1
+    printf("engine %u MHz (average %u), memory %u, SoC %u; load %u%%, memory %u%%\n", m.CurrClock[PPCLK_GFXCLK],
+           m.AverageGfxclkFrequencyPreDs, m.CurrClock[PPCLK_UCLK], m.CurrClock[PPCLK_SOCCLK], m.AverageGfxActivity, m.AverageUclkActivity);
+    printf("%u W; edge %u C, hotspot %u C, memory %u C, regulator %u C; fan %u rpm\n", m.AverageSocketPower, m.TemperatureEdge,
+           m.TemperatureHotspot, m.TemperatureMem, m.TemperatureVrGfx, m.CurrFanSpeed);
+    if (m.ThrottlerStatus) printf("  held back by its limits: THROTTLER bits 0x%x\n", m.ThrottlerStatus);
+#else
     printf("engine %u MHz (average %u), memory %u, fabric %u, SoC %u; load %u%%, memory %u%%\n", m.CurrClock[PPCLK_GFXCLK],
            m.AverageGfxclkFrequencyPreDs, m.CurrClock[PPCLK_UCLK], m.CurrClock[PPCLK_FCLK], m.CurrClock[PPCLK_SOCCLK],
            m.AverageGfxActivity, m.AverageUclkActivity);
@@ -952,9 +1009,9 @@ bool print_metrics(const Gpu &g) {
                            i == THROTTLER_TEMP_HOTSPOT_BIT ? "hotspot temperature" : "THROTTLER bit";
         if (m.ThrottlingPercentage[i]) printf("  held back by its limit: %s (%u), %u%%\n", what, i, m.ThrottlingPercentage[i]);
     }
+#endif
     return true;
 }
-#endif // !GFX10_1
 
 // ---------------------------------------------------------------------------
 // GFX (gfx_v10_0.c)
@@ -1586,6 +1643,8 @@ int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const
     return 0;
 }
 
+#endif // !GFX10_1
+
 int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
@@ -1649,7 +1708,9 @@ int gfx10_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     if (mclkMHz >= 0 && !memory_floor(g, uint32_t(mclkMHz), false)) return 1;
     return print_metrics(g) ? 0 : 1;
 }
-#endif // !GFX10_1
+#if GFX10_1
+bool gfx10_runs(const Bus &bus) { return Gpu(bus).rd(REG(MP0, MP0_SMN_C2PMSG_81)) != 0; }
+#endif
 
 int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check) {
     Gpu g(bus);
