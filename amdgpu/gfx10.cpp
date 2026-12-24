@@ -1460,7 +1460,8 @@ uint32_t clear_underflow(const Gpu &g, uint32_t pipe) {
 // generator off; UEFI's timing, HDMI link and scaler setup all stay (macos-on-ampere navi-si-10). Without a mode of UEFI's
 // (no monitor at power-on), or with one this code can't show, or if own is true, it sets 1920x1080 itself: a monitor
 // connected later then just shows the desktop.
-int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want) {
+int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want,
+                  wf_display *follow) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
     int pipe = -1;
@@ -1478,10 +1479,20 @@ int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bo
     if (pipe < 0) printf("UEFI set no display mode on this card\n");
     windfall::Mode mode = *windfall::cta_mode(16); // 1920x1080 at 60 Hz
     windfall::Monitor monitor;
+    std::vector<uint8_t> edid;
     bool listed = false;
+    if (follow && !want.width && !own) {
+        Hdmi port{};
+        if (find_hdmi(vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {
+            windfall::Monitor fits = monitor;
+            fits.modes.clear();
+            for (const windfall::Mode &m : usable_modes(monitor)) // the host's own port has no scrambling without a monitor
+                if (m.clock <= kUnscrambledMax) fits.modes.push_back(m);
+            listed = windfall::shared_mode({fits}, 0, mode);
+        }
+    }
     if (want.width) {
         Hdmi port{};
-        std::vector<uint8_t> edid;
         if (!find_hdmi(vbios, port) || !monitor_there(g, port) || !read_monitor(g, port, monitor, edid))
             return printf("No monitor to take a mode from\n"), 1;
         for (const windfall::Mode &m : usable_modes(monitor)) {
@@ -1497,6 +1508,14 @@ int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bo
         if (!set_mode(g, fwDir, vbios, mode, listed ? &monitor : nullptr)) return 1;
         pipe = 0;
         if (!shown()) return 1;
+        if (follow && mode.clock <= kUnscrambledMax) {
+            *follow = {};
+            follow->count = 1;
+            follow->modes[0] = {mode.clock, mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal,
+                                mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal,
+                                uint32_t(mode.nhsync) | uint32_t(mode.nvsync) << 1};
+            windfall::one_mode_edid(edid.empty() ? nullptr : edid.data(), mode, follow->edid);
+        }
     }
     const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
     for (uint32_t y = 0; y < h; ++y)

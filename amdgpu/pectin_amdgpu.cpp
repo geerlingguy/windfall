@@ -2707,7 +2707,14 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         else if (!strcmp(modeName, "720p")) want = {1280, 720, 60};
         else if (strcmp(modeName, "edid") && sscanf(modeName, "%ux%u@%u", &want.width, &want.height, &want.hz) < 2)
             die("--mode takes WIDTHxHEIGHT[@HZ], one that display-edid lists");
+#ifdef PECTIN_MALUM
         return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want);
+#else
+        wf_display follow{};
+        const int r = pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want, &follow);
+        if (!r && follow.count) offer_monitor(follow);
+        return r;
+#endif
     }
 #ifdef PECTIN_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);

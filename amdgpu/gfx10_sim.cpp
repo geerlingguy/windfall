@@ -607,6 +607,21 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
              {REG(DMU, DSCL0_SCL_HORZ_FILTER_SCALE_RATIO), uint32_t((1280ull << 19) / 2700) << 5},
              {REG(DMU, DSCL0_SCL_TAP_CONTROL), 0x1111}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0}}))
         return false;
+    // A host whose desktop takes the size: the best mode without scrambling, a chosen one, 1080p, and none without a change
+    const auto follows = [&](bool own, const pectin::amdgpu::ModeRequest &r, uint32_t width, uint32_t clock) {
+        wf_display d{};
+        windfall::Mode m{};
+        const int failed = pectin::amdgpu::gfx10_modeset(bus, dir, vbios, own, r, &d);
+        return !failed && d.count == (width ? 1 : 0) &&
+               (!width || (d.modes[0].hdisplay == width && d.modes[0].clock == clock &&
+                           windfall::detailed_timing(d.edid + 54, m) && m.hdisplay == width && m.clock == clock));
+    };
+    if (!follows(false, {}, 2560, 241500) || c.scdc[0x20] || !follows(false, {1920, 1080, 60}, 1920, 148500) ||
+        !follows(true, {}, 1920, 148500) || !follows(false, {3840, 2160, 60}, 0, 0))
+        return false;
+    c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0;
+    if (!follows(false, {}, 0, 0)) return false;
+    c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
     // 1440p, whose vertical sync is negative, unscrambled again; then a mode the monitor doesn't list
     return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
            is({{REG(DMU, OTG0_OTG_H_SYNC_A_CNTL), 0}, {REG(DMU, OTG0_OTG_V_SYNC_A_CNTL), 1},

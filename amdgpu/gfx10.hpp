@@ -39,10 +39,13 @@ bool gfx10_wait_boot(const Bus &bus);
 int gfx10_status(const Bus &bus);
 // The requested one of the monitor's modes (hz 0: its fastest rate). Without a request (width 0) UEFI's mode again, or
 // 1920x1080 if it set none (own: always). With a test pattern 16 MiB into VRAM.
+// follow: for a host whose desktop takes the size (WF_CAP_DISPLAY without CURSOR_FLIP). Without a request the monitor's
+// best mode up to 340 MHz, and *follow becomes what to offer the host; its count stays 0 if the mode is unknown.
 struct ModeRequest {
     uint32_t width = 0, height = 0, hz = 0;
 };
-int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want = {});
+int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want = {},
+                  wf_display *follow = nullptr);
 // The mode the host wants: serial changes with each pick, index is among those offered. Its frames may be smaller.
 struct DisplayPick {
     uint32_t serial = 0, index = 0, width = 0, height = 0;
