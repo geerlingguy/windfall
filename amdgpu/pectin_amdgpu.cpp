@@ -1410,12 +1410,14 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     for (uint32_t &r : prevRows) r = ~0u;
     signal(SIGINT, on_quit);
     signal(SIGTERM, on_quit);
-    // VRAM for the cursor image: 128 x 128 BGRA, rows 512 bytes apart
-    constexpr uint32_t kCurSide = 128;
+    // VRAM for cursor images: 128 x 128 BGRA, rows 512 bytes apart. Eight in turn, so none on screen is written.
+    constexpr uint32_t kCurSide = 128, kCurBytes = kCurSide * kCurSide * 4, kCurs = 8;
     uint64_t curMc = 0;
-    uint32_t curW = kCurSide, curH = kCurSide; // of the image there; unknown at first
+    uint32_t curAt = 0, curSize[kCurs];
+    for (uint32_t &size : curSize) size = kCurSide << 16 | kCurSide; // unknown at first
+    double lastCurCopy = -1;
     {
-        uint64_t in[2] = {kCurSide * kCurSide * 4, 0}, out[2] = {};
+        uint64_t in[2] = {kCurBytes * kCurs, 0}, out[2] = {};
         uint32_t n = 1;
         if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, out, &n) == KERN_SUCCESS) curMc = g.fbMc + out[0];
     }
@@ -1549,22 +1551,26 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             wGpuMs += g.gpuMs - ms0;
         }
         // The Pi's cursor is its own display plane: show it as the card's hardware cursor.
-        if (curMc && n >= 7 && (v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2])) {
+        // With nothing on the Pi's own HDMI, new images come at the same address, and near the screen's edges WindowServer
+        // moves the pointer inside its image: copy it with every move, and now and then without one.
+        const bool curChanged = v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2];
+        if (curMc && n >= 7 && (curChanged || (v[4] && t - lastCurCopy >= 0.1))) {
             const uint32_t cw = uint32_t(v[6]) & 0xffff, ch = uint32_t(v[6] >> 16) & 0xffff, cp = uint32_t(v[6] >> 32);
             const int32_t cx = int32_t(uint32_t(v[5])), cy = int32_t(uint32_t(v[5] >> 32));
+            lastCurCopy = t;
             const bool show = v[4] && cw && ch && cw <= kCurSide && ch <= kCurSide && cx > -int32_t(cw) &&
                               cy > -int32_t(ch);
-            if (show && (v[4] != lastCur[0] || (v[6] != lastCur[2]))) {
-                // new image: copy its rows into the 128-pixel-pitched cursor surface
+            if (show) { // its rows into the next 128-pixel-pitched cursor surface
+                curAt = (curAt + 1) % kCurs;
                 const uint64_t from = g.scanMc; // packet() writes relative to the scanout surface
-                g.scanMc = curMc;
-                if (g_navi && (cw < curW || ch < curH)) { // it shows the whole square: clear what a larger image left
-                    packet(0, 0, kCurSide * kCurSide * 4);
+                g.scanMc = curMc + curAt * kCurBytes;
+                if (g_navi && (cw < (curSize[curAt] & 0xffff) || ch < curSize[curAt] >> 16)) { // it shows the whole square: clear what a larger image left
+                    packet(0, 0, kCurBytes);
                     g.ib[g.n - 6] = 3u << 20 | 2u << 29; // SRC_SEL: the data below
                     g.ib[g.n - 5] = g.ib[g.n - 4] = 0;
                     if (!flush()) return 1;
                 }
-                curW = cw, curH = ch;
+                curSize[curAt] = ch << 16 | cw;
                 for (uint32_t r = 0; r < ch; ++r) {
                     if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
                     packet(v[4] + uint64_t(r) * cp - g.hostMc, uint64_t(r) * kCurSide * 4, cw * 4);
@@ -1572,9 +1578,9 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                 const bool ok = flush();
                 g.scanMc = from;
                 if (!ok) return 1;
-                ++cursorImages;
+                if (v[4] != lastCur[0] || v[6] != lastCur[2]) ++cursorImages;
             }
-            show_cursor(dev, show ? curMc : 0, cw, ch, cx, cy);
+            show_cursor(dev, show ? curMc + curAt * kCurBytes : 0, cw, ch, cx, cy);
             lastCur[0] = v[4];
             lastCur[1] = v[5];
             lastCur[2] = v[6];
