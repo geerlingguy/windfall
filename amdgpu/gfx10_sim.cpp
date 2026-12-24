@@ -584,6 +584,7 @@ bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
 // What the Pi's mirror does with the 1920x1080 picture: flips, the cursor, and the hot-plug pin.
 bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu::Gfx10Vbios &vbios) {
     pectin::amdgpu::Gfx10Screen s;
+    const pectin::amdgpu::ScreenCalls &calls = pectin::amdgpu::kGfx10ScreenCalls;
     const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
     if (pectin::amdgpu::gfx10_display_port(bus, vbios) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.pipe || s.hpd != 3 ||
         s.width != 1920 || s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home ||
@@ -591,34 +592,34 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
         return false;
     uint32_t &inUse = c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE)];
     inUse = uint32_t(home);
-    if (pectin::amdgpu::gfx10_flip_pending(bus, s)) return false;
-    pectin::amdgpu::gfx10_flip(bus, s, other);
-    if (!pectin::amdgpu::gfx10_flip_pending(bus, s) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.shown != other) return false;
+    if (calls.flip_pending(bus, s)) return false;
+    calls.flip(bus, s, other);
+    if (!calls.flip_pending(bus, s) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.shown != other) return false;
     inUse = uint32_t(other);
-    if (pectin::amdgpu::gfx10_flip_pending(bus, s)) return false;
-    pectin::amdgpu::gfx10_flip(bus, s, home), inUse = uint32_t(home);
-    pectin::amdgpu::gfx10_cursor(bus, s, other, -5, 600);
+    if (calls.flip_pending(bus, s)) return false;
+    calls.flip(bus, s, home), inUse = uint32_t(home);
+    calls.cursor(bus, s, other, -5, 600);
     const bool drawn = c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 && c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] == 0x21 &&
                        c.reg[REG(DMU, CURSOR0_0_CURSOR_SURFACE_ADDRESS)] == uint32_t(other) &&
                        c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] == 600 && c.reg[REG(DMU, CURSOR0_0_CURSOR_HOT_SPOT)] == 5u << 16;
-    pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
+    calls.cursor(bus, s, 0, 0, 0);
     if (!drawn || c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 || c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] & 1) return false;
     // A desktop of 1024x768, enlarged, and its cursor in its own pixels; a mirror that starts then still knows the mode
-    if (!pectin::amdgpu::gfx10_frame(bus, s, 1024, 768) || pectin::amdgpu::gfx10_frame(bus, s, 2560, 1440)) return false;
-    pectin::amdgpu::gfx10_cursor(bus, s, other, 512, 100);
+    if (!calls.frame(bus, s, 1024, 768) || calls.frame(bus, s, 2560, 1440)) return false;
+    calls.cursor(bus, s, other, 512, 100);
     if (c.reg[REG(DMU, DSCL0_RECOUT_SIZE)] != (1080u << 16 | 1440) || c.reg[REG(DMU, DSCL0_RECOUT_START)] != 240 ||
         c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH)] != 1024 || c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] != (512u << 16 | 100) ||
         c.reg[REG(DMU, CURSOR0_0_CURSOR_DST_OFFSET)] != uint32_t(uint64_t(720) * s.hubPerPixel >> 16) ||
         !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.width != 1024 || s.height != 768 || s.modeWidth != 1920 ||
-        s.modeHeight != 1080 || !pectin::amdgpu::gfx10_frame(bus, s, 1920, 1080) || s.width != 1920 || s.pitch != 1920)
+        s.modeHeight != 1080 || !calls.frame(bus, s, 1920, 1080) || s.width != 1920 || s.pitch != 1920)
         return false;
-    pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
+    calls.cursor(bus, s, 0, 0, 0);
     uint32_t &pin = c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)];
     const uint32_t before = pin;
     pin = 0;
-    const bool gone = !pectin::amdgpu::gfx10_plugged(bus, s);
+    const bool gone = !calls.plugged(bus, s);
     pin = before;
-    return gone && pectin::amdgpu::gfx10_plugged(bus, s);
+    return gone && calls.plugged(bus, s);
 }
 
 // The HDMI port as this card's VBIOS lists it, then the display firmware and its commands.

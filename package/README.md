@@ -17,9 +17,9 @@ Malum's slot has only been tested there with a small test driver.
 The desktop needs a host that shares its display through the slot: Pectin since `72c8b22`, Malum since `d4f64e3`. Without
 that, `windfall mirror` doesn't work, and a desktop drawn by the card is slow.
 
-The RX 6700 XT is new on the Pi. The kernel module numbers the buses of the switch on its board, enlarges its VRAM
-window to 1 GiB and publishes it; `windfall start` then posts it and loads its firmware. It drives one display, on its HDMI
-port.
+Navi cards (the RX 6700 XT and the PRO W7700) have a PCIe switch on their board. The kernel module numbers its buses,
+enlarges the card's VRAM window to 1 GiB and publishes the card; `windfall start` then posts it and loads its firmware.
+Such a card drives one display: the RX 6700 XT's HDMI port, or a DisplayPort monitor or passive HDMI adapter on either.
 
 ## The mirror
 
@@ -35,7 +35,7 @@ without.
 ## The desktop drawn by the card
 
 It is drawn by radeonsi (tested on the RX 460, RX 580 and RX 6700 XT). A Polaris card needs `card.rec`, a
-[recording](../README.md#card-recording) of the same card model; an RX 6700 XT needs none. `pipelines.bin` is optional:
+[recording](../README.md#card-recording) of the same card model; a Navi card needs none. `pipelines.bin` is optional:
 it lists the shaders to build at boot, as an earlier run logged them, and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
 such line without `pipelines.bin`).
 

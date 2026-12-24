@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT, on both hosts, and a W7700. Its own
+# Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT and a W7700, on both hosts. Its own
 # pixel checks fail, as no shader runs; what counts is that the fake card accepts every command buffer.
 # Usage: fake_card.sh PROGRAM
 set -euo pipefail
@@ -101,6 +101,7 @@ for card in card card11; do
     # shellcheck disable=SC2086
     run $app FAKE_CARD_TAKEN=1824,0 "$1"
 done
-card=card
 # The Pi 5, with windfall-desktop's settings: a small heap, and host memory above 4 GiB
-run FAKE_CARD_HOST=pi5 AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=160 AC_PECTIN_GTT_MB=16 "$1"
+for card in card card11; do
+    run FAKE_CARD_HOST=pi5 AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=160 AC_PECTIN_GTT_MB=16 "$1"
+done

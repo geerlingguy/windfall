@@ -5,6 +5,7 @@
 // Usage: gfx11_sim DIR   (DIR receives the firmware files)
 #include "dp_sim.hpp"
 #include "gfx11.hpp"
+#include "modes.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -575,6 +576,39 @@ void put_connectors(pectin::amdgpu::Gfx10Vbios &vbios) {
     vbios.connectors = objects.data(), vbios.gpioPins = pins.data(), vbios.rom = objects.data(), vbios.romBytes = 58;
 }
 
+// The picture for a mirror outside the kernel, on the 1080p mode of check_display, and what a host that follows it hears.
+bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
+    using namespace pectin::amdgpu;
+    const ScreenCalls &calls = kGfx11ScreenCalls;
+    const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
+    Gfx10Screen s;
+    if (gfx11_display_port(bus, vbios) || !gfx11_screen(bus, vbios, s) || s.pipe || s.hpd != 3 || s.width != 1920 ||
+        s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home || s.modeWidth != 1920 || s.modeHeight != 1080 ||
+        s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536))
+        return printf("SIM: %ux%u, pitch %u, mode %ux%u, 0x%x\n", s.width, s.height, s.pitch, s.modeWidth, s.modeHeight, s.hubPerPixel), false;
+    uint32_t &inUse = c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE)];
+    calls.flip(bus, s, other);
+    if (!calls.flip_pending(bus, s) || !gfx11_screen(bus, vbios, s) || s.shown != other) return false;
+    inUse = uint32_t(other);
+    if (calls.flip_pending(bus, s)) return false;
+    calls.flip(bus, s, home), inUse = uint32_t(home);
+    // The same registers and values as the kernel's cursor, which has run on a W7700
+    calls.cursor(bus, s, other, -5, 600);
+    if (c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] != 0x3010205 || c.reg[REG(DMU, HUBPREQ0_CURSOR_SETTINGS)] != 0x300 ||
+        c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] != 0x21 || c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] != 600 ||
+        c.reg[REG(DMU, CURSOR0_0_CURSOR_HOT_SPOT)] != 5u << 16)
+        return printf("SIM: the cursor is wrong\n"), false;
+    calls.cursor(bus, s, 0, 0, 0);
+    if (c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1) return false;
+    if (!calls.frame(bus, s, 1024, 768) || c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH)] != 1023 || !gfx11_screen(bus, vbios, s) ||
+        s.width != 1024 || s.pitch != 1024 || s.modeWidth != 1920 || !calls.frame(bus, s, 1920, 1080))
+        return printf("SIM: a smaller desktop is wrong\n"), false;
+    wf_display d{};
+    windfall::Mode m{};
+    return calls.plugged(bus, s) && !gfx11_modeset(bus, dir, vbios, {}, &d) && d.count == 1 && d.modes[0].hdisplay == 1920 &&
+           d.modes[0].clock == 148500 && windfall::detailed_timing(d.edid + 54, m) && m.hdisplay == 1920;
+}
+
 // A mode as Linux sets it for that adapter.
 bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
     if (pectin::amdgpu::gfx11_display_edid(bus, vbios)) return false;
@@ -604,6 +638,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
              {REG(DMU, DIG0_DIG_FIFO_CTRL0), 0x1d}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0},
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
+    if (!check_screen(c, bus, dir, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // The adapter carries no more than 165 MHz, so 1440p isn't offered
     if (!pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {2560, 1440, 0})) return false;
     unsigned offered = 0, held = 0, asked = 0;
@@ -722,7 +757,7 @@ int main(int argc, char **argv) {
         printf("--- %s\n", kFaultNames[f]);
         const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
         bool pass = !card.problems && (r == 0) == (f == NONE);
-        if ((f == NONE)) pass = pass && card.dispatches == 3 && card.copies == 2;
+        if (f == NONE) pass = pass && card.dispatches == 3 && card.copies == 2;
         if (f == NONE)
             pass = pass && card.memory == 96 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
                    !pectin::amdgpu::gfx11_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
@@ -764,6 +799,16 @@ int main(int argc, char **argv) {
                                  "rb_mask 0xf3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);
+        Card pi{NONE}; // the Pi 5's RAM: 16 GiB from 64 GiB on the bus, so more of VRAM has 32-bit addresses
+        pectin::amdgpu::Bus piBus = bus;
+        piBus.cookie = &pi, piBus.vram = reinterpret_cast<volatile uint8_t *>(pi.vram.data());
+        piBus.hostBus = 1ull << 36, piBus.hostBytes = 16ull << 30;
+        pass = !pectin::amdgpu::gfx11_init(piBus, argv[1], vbios, {}, h) && !pi.problems &&
+               pi.virt(1, 3ull << 30) == pi.at(kFbMc + (3ull << 30));
+        for (const uint64_t at : {piBus.hostBus, piBus.hostBus + piBus.hostBytes - (2u << 20)})
+            pass = pass && (*pi.at(table + (at >> 21) * 8) & ~0xf80u) == (uint32_t(at) | 0x77) && 
+                   *pi.at(table + (at >> 21) * 8 + 4) == (uint32_t(at >> 32) | 1u << 22);
+        check("the hand-over on the Pi 5", pass);
         put_connectors(vbios);
         check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
         check("a DisplayPort monitor", check_displayport(card, bus, argv[1], vbios) && !card.problems);

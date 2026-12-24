@@ -515,7 +515,7 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
 
 // Windfall's own tool posts a Navi card and starts it (windfall-amdgpu gfx-init): its registers are elsewhere, and its
 // firmware takes seconds. Until then the service has no VRAM size.
-bool navi(const Function &f) { return f.id == 0x73df1002u; }
+bool navi(const Function &f) { return f.id == 0x73df1002u || f.id == 0x74701002u; } // RX 6700 XT, PRO W7700
 
 constexpr uint32_t kDisplayCaps = WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP;
 

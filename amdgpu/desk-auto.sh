@@ -14,7 +14,7 @@ tool=${1:-$HOME/windfall-amdgpu}
 dir=$(dirname "$tool")
 name=./$(basename "$tool")
 cd "$dir" || exit 1
-fw=firmware # an RX 6700 XT sets modes through its own firmware
+fw=firmware # a Navi card sets modes through its own firmware
 [ ! -d polaris-fw ] || fw=polaris-fw # the package's folder
 
 pick() {
@@ -78,7 +78,7 @@ while :; do
         sleep 3
         continue
     fi
-    gfx_init # first: an RX 6700 XT sets no mode before it
+    gfx_init # first: a Navi card sets no mode before it
     if [ "$cons" != "$moded" ]; then
         cons=$(echo "$cons" | tr -d '!')
         modeset_all "$cons" "$moded" || { sleep 5; continue; }

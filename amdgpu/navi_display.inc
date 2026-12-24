@@ -1298,6 +1298,99 @@ int display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
     return 0;
 }
 
+// What desk-auto.sh reads of `info`, and the picture for a mirror outside the kernel (gfx10.hpp).
+int display_port(const Bus &bus, const Gfx10Vbios &vbios) {
+    Gpu g(bus);
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return 1;
+    const bool there = monitor_there(g, port);
+    uint32_t index = 0; // among the VBIOS's: desk-auto.sh sets the mode again when the monitor moves to another one
+    for (const Port &p : list_ports(vbios)) {
+        if (p.phy == port.phy) break;
+        ++index;
+    }
+    printf("Connector %u: %s, link %u, DDC line %u, HPD %u%s\n    HPD pin %s\n", index, port.displayPort ? "DisplayPort" : "HDMI", port.phy, port.ddc + 1, port.hpd + 1,
+           there ? ", monitor present" : "", there ? "HIGH" : "low");
+    bool answered;
+    if (port.dp) printf("    DisplayPort link %s\n", windfall::dp_link_ok(aux_channel(g, port), answered) ? "trained" : "not trained");
+    return 0;
+}
+
+bool screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
+    Gpu g(bus);
+    Port port{};
+    if (!open_gpu(g, false) || !open_port(g, vbios, port)) return false;
+    uint32_t pipe = 0;
+    while (pipe < kPipes && !(g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1)) ++pipe; // OTG_CURRENT_MASTER_EN_STATE
+    if (pipe == kPipes) return printf("The card shows no picture: run 'modeset' first\n"), false;
+    const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
+    const auto active = [&](uint32_t startEnd) { return (startEnd & 0x7fff) - (startEnd >> 16 & 0x7fff); };
+    out = {pipe, port.hpd, size & 0xffff, size >> 16, (g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff) + DCN32,
+           active(g.rd(DCN_REG(OTG, OTG_H_BLANK_START_END, pipe))), active(g.rd(DCN_REG(OTG, OTG_V_BLANK_START_END, pipe))),
+           g.rd(DCN_REG(HUBPREQ, REF_FREQ_TO_PIX_FREQ, pipe)) >> 3, // from 2.19
+           g.mc(kScanout), uint64_t(g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe))) << 32 |
+                               g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe))};
+    if (out.width && out.height && out.pitch >= out.width) return true;
+    printf("The card's picture has an odd size: %ux%u, pitch %u\n", out.width, out.height, out.pitch);
+    return false;
+}
+
+bool screen_frame(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h) {
+    const Gpu g(bus);
+    windfall::Mode m{};
+    m.hdisplay = uint16_t(s.modeWidth), m.vdisplay = uint16_t(s.modeHeight);
+    if (s.pipe || !set_frame(g, m, w, h)) return false; // it knows pipe 0 only
+    s.width = w, s.height = h, s.pitch = (w + 63) & ~63u;
+    return true;
+}
+
+void screen_flip(const Bus &bus, const Gfx10Screen &s, uint64_t mc) {
+    const Gpu g(bus);
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, s.pipe), uint32_t(mc >> 32)); // the low half latches both
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, s.pipe), uint32_t(mc));
+}
+
+bool screen_flip_pending(const Bus &bus, const Gfx10Screen &s) { // hubp2_is_flip_pending
+    const Gpu g(bus);
+    return (g.rd(DCN_REG(HUBPREQ, DCSURF_FLIP_CONTROL, s.pipe)) >> 8 & 1) || // SURFACE_FLIP_PENDING
+           g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_EARLIEST_INUSE, s.pipe)) !=
+               g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, s.pipe));
+}
+
+// The values of kernel/windfall_accel.cpp's hw_cursor, after dcn20_hubp.c and dcn20_dpp.c.
+void screen_cursor(const Bus &bus, const Gfx10Screen &s, uint64_t mc, int32_t x, int32_t y) {
+    const Gpu g(bus);
+#define CURSOR(name) (REG(DMU, CURSOR0_0_##name) + s.pipe * (OFFSET(CURSOR0_1_CURSOR_CONTROL) - OFFSET(CURSOR0_0_CURSOR_CONTROL)))
+    // CURSOR_ENABLE, premultiplied, 128 pixels a row, CURSOR_LINES_PER_CHUNK; on Navi 32 CURSOR_REQ_MODE, as Linux leaves it
+    constexpr uint32_t on = 1u | uint32_t(DCN32) << 2 | 2u << 8 | 1u << 16 | 3u << 24, mode = 7u << 4, premultiplied = 2u << 4;
+    constexpr int32_t last = int32_t(kGfx10CursorSide) - 1;
+    const uint32_t blend = DCN_REG(CNVC_CUR, CURSOR0_CONTROL, s.pipe);
+    if (!mc) {
+        g.wr(CURSOR(CURSOR_CONTROL), on & ~1u);
+        g.wr(blend, g.rd(blend) & ~1u);
+        return;
+    }
+    // The position is unsigned: a cursor past the left or top edge moves its hot spot instead
+    const uint32_t hx = uint32_t(std::clamp(-x, 0, last)), hy = uint32_t(std::clamp(-y, 0, last));
+    const uint32_t px = uint32_t(std::max(x, 0)), py = uint32_t(std::max(y, 0));
+    g.wr(CURSOR(CURSOR_SURFACE_ADDRESS_HIGH), uint32_t(mc >> 32));
+    g.wr(CURSOR(CURSOR_SURFACE_ADDRESS), uint32_t(mc));
+    g.wr(CURSOR(CURSOR_SIZE), kGfx10CursorSide << 16 | kGfx10CursorSide);
+    g.wr(DCN_REG(HUBPREQ, CURSOR_SETTINGS, s.pipe), 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST
+    g.wr(CURSOR(CURSOR_POSITION), px << 16 | py);
+    g.wr(CURSOR(CURSOR_HOT_SPOT), hx << 16 | hy);
+    const uint32_t wide = std::min(s.modeWidth, s.width * s.modeHeight / s.height); // the picture on the monitor
+    g.wr(CURSOR(CURSOR_DST_OFFSET), uint32_t(uint64_t(px) * wide / s.width * s.hubPerPixel >> 16));
+    g.wr(blend, (g.rd(blend) & ~mode) | premultiplied | 1u);
+    g.wr(CURSOR(CURSOR_CONTROL), on);
+#undef CURSOR
+}
+
+bool screen_plugged(const Bus &bus, const Gfx10Screen &s) {
+    const Gpu g(bus);
+    return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, s.hpd)) >> 1 & 1;
+}
+
 #if !DCN32
 int display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on) {
     Gpu g(bus);

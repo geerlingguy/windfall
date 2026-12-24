@@ -61,7 +61,7 @@ struct DisplayHost {
 // Offers the connected monitor's modes to the host, each time one is connected, and sets those it picks. The picture is
 // the host's: this sets the size, and has the card enlarge smaller frames. Ends after `rounds` looks a tenth of a second apart, 0: never.
 int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);
-// One line for the HDMI port, as desk-auto.sh reads it: is a monitor connected.
+// The port with the monitor, as desk-auto.sh reads it.
 int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios);
 // The picture gfx10_modeset put up, for a mirror that runs outside the kernel (the Pi's).
 struct Gfx10Screen {
@@ -72,14 +72,18 @@ struct Gfx10Screen {
     uint64_t home = 0, shown = 0;              // GPU addresses: gfx10_modeset's surface, and the one shown now
 };
 bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out);
-void gfx10_flip(const Bus &bus, const Gfx10Screen &s, uint64_t mc); // at the next vertical blank
-// Shows pictures of w x h, enlarged to the mode with their shape kept, rows of whole 64 pixels. False: it can't.
-bool gfx10_frame(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h);
-bool gfx10_flip_pending(const Bus &bus, const Gfx10Screen &s);
-// 128 x 128 premultiplied BGRA pixels at mc, their corner at x, y (may be negative); mc 0: none.
+// What a mirror does with it, on either Navi.
+struct ScreenCalls {
+    // Shows pictures of w x h, enlarged to the mode with their shape kept, rows of whole 64 pixels. False: it can't.
+    bool (*frame)(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h);
+    void (*flip)(const Bus &bus, const Gfx10Screen &s, uint64_t mc); // at the next vertical blank
+    bool (*flip_pending)(const Bus &bus, const Gfx10Screen &s);
+    // 128 x 128 premultiplied BGRA pixels at mc, their corner at x, y (may be negative); mc 0: none.
+    void (*cursor)(const Bus &bus, const Gfx10Screen &s, uint64_t mc, int32_t x, int32_t y);
+    bool (*plugged)(const Bus &bus, const Gfx10Screen &s);
+};
+extern const ScreenCalls kGfx10ScreenCalls;
 constexpr uint32_t kGfx10CursorSide = 128;
-void gfx10_cursor(const Bus &bus, const Gfx10Screen &s, uint64_t mc, int32_t x, int32_t y);
-bool gfx10_plugged(const Bus &bus, const Gfx10Screen &s);
 int gfx10_display_status(const Bus &bus); // what the display engine shows; read only
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios); // is a monitor connected, its EDID and modes
 // Switches the HDMI link and its pixel clock off, or on again for 1920x1080 at 60 Hz, through the display controller's
