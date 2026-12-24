@@ -33,6 +33,7 @@ bool gfx11_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
 int gfx11_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const ModeRequest &want = {},
                   wf_display *follow = nullptr); // never UEFI's mode
 int gfx11_display_port(const Bus &bus, const Gfx10Vbios &vbios);
+bool gfx11_sound_connected(const Bus &bus, bool &dp); // for `windfall-amdgpu audio`: a monitor is on the link in use
 bool gfx11_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out);
 extern const ScreenCalls kGfx11ScreenCalls;
 int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);

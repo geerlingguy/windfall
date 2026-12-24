@@ -26,6 +26,8 @@
 #include "gfx11.hpp"
 #include "gfx12.hpp"
 #include "modes.hpp"
+#include "hda.hpp"
+#include "sound_mac.hpp"
 #include "gfx8.hpp"
 #include "pm/pectin_pm.h"
 #include "video_server.hpp"
@@ -2828,6 +2830,7 @@ void usage() {
             "                                          after gfx-init, else or with --cpu-copy by CPU stores)\n"
             "       sudo windfall-amdgpu mirror | mirror-off   (the Astra, after modeset: show its screen on the card)\n"
             "       sudo windfall-amdgpu [--fw DIR] display-watch   (the Astra, Navi cards: macOS offers the monitor's modes and sets them)\n"
+            "       sudo windfall-amdgpu audio   (Navi cards on the Pi, started by launchd: sound for the Core Audio plug-in)\n"
             "       sudo windfall-amdgpu regs [--write OFFSET=VALUE,...] --reg OFFSET[:COUNT],... [--se N]   (dwords)\n"
             "       sudo windfall-amdgpu display-status | display-edid (Navi cards, read only)\n"
             "       sudo windfall-amdgpu [--fw DIR] [--own-mode | --mode WxH[@HZ]] modeset (Navi cards; Navi 22 without options: UEFI's mode; 1920x1080 without one or\n"
@@ -2862,7 +2865,7 @@ void usage() {
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
             "  --mode M        edid (default), 1080p, 720p or 1024x768\n"
-            "  --hdmi          HDMI encoder mode instead of DVI (no audio either way)\n"
+            "  --hdmi          HDMI encoder mode instead of DVI (Polaris; no audio either way)\n"
             "  --rom FILE      parse a VBIOS dump instead of the attached card (info only)\n"
             "  -v              trace every AtomBIOS command table\n"
             "  --fw DIR        linux-firmware amdgpu files for gfx-test (default ./firmware)\n"
@@ -3088,6 +3091,51 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 }
 
 // Navi 32: posting, the state of its blocks, and the graphics engine's first tests (gfx11.cpp).
+// `audio`: the background program behind the Core Audio plug-in. It waits for the card to run, and leaves for good (launchd
+// starts it again only after a failure) on a card whose display code has no sound.
+int play_sound() {
+#if defined(__APPLE__) && !defined(PECTIN_MALUM)
+    while (!gpu_running()) sleep(2); // before the first look at the card: gfx-init may be posting it
+    static Device dev;
+    open_hardware(dev);
+    const bool navi22 = pectin::amdgpu::is_navi22(dev.deviceId);
+    if (!navi22 && !pectin::amdgpu::is_navi32(dev.deviceId)) return printf("Sound: not on this card yet\n"), 0;
+    dev.soc15 = true;
+    io_iterator_t it = 0;
+    io_connect_t conn = 0;
+    IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("PectinPCIe1Device"), &it);
+    while (io_service_t s = IOIteratorNext(it)) {
+        uint32_t code = 0;
+        CFTypeRef d = IORegistryEntryCreateCFProperty(s, CFSTR("class-code"), kCFAllocatorDefault, 0);
+        if (d && CFGetTypeID(d) == CFDataGetTypeID() && CFDataGetLength(static_cast<CFDataRef>(d)) >= 4)
+            CFDataGetBytes(static_cast<CFDataRef>(d), CFRangeMake(0, 4), reinterpret_cast<UInt8 *>(&code));
+        if (d) CFRelease(d);
+        if (code >> 8 == 0x0403 && !conn) IOServiceOpen(s, mach_task_self(), 0, &conn);
+        IOObjectRelease(s);
+    }
+    IOObjectRelease(it);
+    if (!conn) die("the card has no HD Audio function");
+    const auto map = [](io_connect_t from, uint32_t type, const char *what) {
+        mach_vm_address_t at = 0;
+        mach_vm_size_t size = 0;
+        if (IOConnectMapMemory64(from, type, mach_task_self(), &at, &size, kIOMapAnywhere) != KERN_SUCCESS) die("could not map %s", what);
+        return reinterpret_cast<volatile uint8_t *>(at);
+    };
+    const io_connect_t accel = open_accelerator(); // stays open: the memory belongs to it
+    const uint64_t bytes = windfall::Hda::kRamBytes;
+    uint64_t ram[2] = {};
+    uint32_t n = 2;
+    if (IOConnectCallScalarMethod(accel, WF_SEL_HOSTALLOC, &bytes, 1, ram, &n) != KERN_SUCCESS) die("no memory for the sound (HOSTALLOC)");
+    static pectin::amdgpu::Bus bus = navi_bus(dev);
+    run_sound({map(conn, 0, "the HD Audio registers"), map(accel, uint32_t(WF_MAP_HOSTALLOC + ram[1]), "the sound's memory"), ram[0],
+               navi22 ? +[](void *, bool &dp) { return pectin::amdgpu::gfx10_sound_connected(bus, dp); }
+                      : +[](void *, bool &dp) { return pectin::amdgpu::gfx11_sound_connected(bus, dp); },
+               nullptr});
+#else
+    die("sound needs macOS on the Pi 5");
+#endif
+}
+
 int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
                int profile, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
@@ -3261,8 +3309,9 @@ int main(int argc, char **argv) {
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
         cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready" &&
         cmd != "display-status" && cmd != "display-edid" && cmd != "display-watch" && cmd != "display-link-on" && cmd != "display-link-off" &&
-        cmd != "power" && cmd != "video" && cmd != "encode")
+        cmd != "power" && cmd != "audio" && cmd != "video" && cmd != "encode")
         usage();
+    if (cmd == "audio") return play_sound();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode") != (video.path != nullptr)) usage();

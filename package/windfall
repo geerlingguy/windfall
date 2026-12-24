@@ -19,14 +19,16 @@ BUNDLES=$DEST/Library/GPUBundles
 DAEMONS=$DEST/Library/LaunchDaemons
 SUDOERS=$DEST/etc/sudoers.d/windfall
 COMMAND=$DEST/usr/local/bin/windfall
+HAL=$DEST/Library/Audio/Plug-Ins/HAL
 LABEL=org.windfall.card
 VIDEO=org.windfall.video
+SOUND=org.windfall.audio
 LOG=/var/log/windfall.log
 FLAG=$BUNDLES/windfall-desktop.on
 FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amdgpu
 FILES=(windfall windfall-image windfall-kernel.so windfall-desktop windfall-amdgpu polaris-metal-test desk-agent.sh
     desk-auto.sh firmware.sha256 VERSION PectinPolaris.bundle AddonDesktop.bundle
-    WindfallVideo.dylib)
+    WindfallSound.driver WindfallVideo.dylib)
 OPTIONAL=(malum_gpud)
 self=${BASH_SOURCE[0]}
 [ ! -L "$self" ] || self=$(readlink "$self")
@@ -151,9 +153,10 @@ install_all() {
     work=$(mktemp -d)
     # Everything that can fail comes before the first change to what runs now.
     "$HERE/windfall-image" install "$KERNEL" "$work/kernel" "$HERE/windfall-kernel.so" "$(cat "$HERE/VERSION")" \
-        "$HERE/PectinPolaris.bundle/Contents/MacOS/PectinPolaris" "$HERE/AddonDesktop.bundle/Contents/MacOS/AddonDesktop"
+        "$HERE/PectinPolaris.bundle/Contents/MacOS/PectinPolaris" "$HERE/AddonDesktop.bundle/Contents/MacOS/AddonDesktop" \
+        "$HERE/WindfallSound.driver/Contents/MacOS/WindfallSound"
     stage_kernel "$work/kernel"
-    mkdir -p "$ROOT" "$BUNDLES" "$DAEMONS" "$(dirname "$COMMAND")"
+    mkdir -p "$ROOT" "$BUNDLES" "$HAL" "$DAEMONS" "$(dirname "$COMMAND")"
     chown root:wheel "$ROOT"
     chmod 755 "$ROOT"
     fetch_firmware "$ROOT/polaris-fw"
@@ -168,8 +171,13 @@ install_all() {
     launchd_job "$VIDEO" "<string>/usr/local/windfall/windfall-amdgpu</string><string>--fw</string>
 <string>/usr/local/windfall/polaris-fw</string><string>video</string>" \
         "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+    launchd_job "$SOUND" "<string>/usr/local/windfall/windfall-amdgpu</string><string>audio</string>" \
+        "<key>MachServices</key><dict><key>$SOUND</key><true/></dict>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ProcessType</key><string>Interactive</string>"
     ln -sf /usr/local/windfall/windfall "$COMMAND"
     for f in PectinPolaris AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
+    put "$ROOT/WindfallSound.driver" "$HAL/WindfallSound.driver"
     switch_kernel
     # the mirror's login item runs its own copy of desk-auto.sh
     if [ -f "$SUDOERS" ] && [ -n "${SUDO_USER:-}" ]; then
@@ -189,8 +197,9 @@ uninstall_all() {
     [ ! -f "$SUDOERS" ] || mirror off
     # What runs now keeps its open files until the restart; stopping it here would freeze a desktop the card draws.
     rm -f "${FLAG:?}" "${COMMAND:?}"
-    rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist" "${DAEMONS:?}/${VIDEO:?}.plist"
-    rm -rf "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${ROOT:?}"
+    rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist" "${DAEMONS:?}/${SOUND:?}.plist" \
+        "${DAEMONS:?}/${VIDEO:?}.plist"
+    rm -rf "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${ROOT:?}"
     echo "Removed. Restart to finish."
 }
 

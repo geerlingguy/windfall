@@ -147,16 +147,19 @@ void host_free(Host &h) { h.owner = nullptr; }
 IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out) {
     if (!a->hosts || !bytes || bytes > kHostMax) return kIOReturnBadArgument;
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
-    unsigned pick = kMaxHosts;
+    unsigned pick = kMaxHosts, large = kMaxHosts;
     for (unsigned i = 0; i < kMaxHosts; ++i) {
         const Host &h = a->hosts[i];
         if (h.owner) continue;
         if (h.dma.size_bytes >= size) { // a kept region that fits
+            large = i; // the 16 MiB one is for the Metal driver: a much smaller request takes it last
+            if (h.dma.size_bytes >> 6 > size) continue;
             pick = i;
             break;
         }
         if (!h.dma.desc && pick == kMaxHosts) pick = i;
     }
+    if (pick == kMaxHosts) pick = large;
     if (pick == kMaxHosts) return kIOReturnNoMemory;
     Host &h = a->hosts[pick];
     if (!h.dma.desc) {
