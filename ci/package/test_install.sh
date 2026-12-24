@@ -45,7 +45,7 @@ cmp -s "$t/boot/kernel_2712.img" "$t/host.img" && fail "the kernel did not chang
 [ -f "$t/dest/Library/GPUBundles/AddonDesktop.bundle/Contents/MacOS/AddonDesktop" ] || fail "no bundle"
 says "Windfall 1.0 is installed" || fail status
 "$inst/windfall" start >/dev/null
-grep -q -- "tool gfx-init --fw polaris-fw --power-limit 110" "$t/calls" || fail "start: $(cat "$t/calls")"
+grep -q -- "tool gfx-init --fw polaris-fw --card card.txt --power-limit 110" "$t/calls" || fail "start: $(cat "$t/calls")"
 [ ! -e "$t/dest/var/run/windfall-start.lock" ] || fail "lock left behind"
 
 echo 1.1 >"$t/pkg/VERSION"

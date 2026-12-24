@@ -17,6 +17,10 @@ Malum's slot has only been tested there with a small test driver.
 The desktop needs a host that shares its display through the slot: Pectin since `72c8b22`, Malum since `d4f64e3`. Without
 that, `windfall mirror` doesn't work, and a desktop drawn by the card is slow.
 
+The RX 6700 XT is new on the Pi. The kernel module numbers the buses of the switch on its board, enlarges its VRAM
+window to 1 GiB and publishes it; `windfall start` then posts it and loads its firmware. It drives one display, on its HDMI
+port.
+
 ## The mirror
 
 `mirror on` lets your account run `pectin-amdgpu` as root without a password, because the login item that copies the
@@ -30,8 +34,8 @@ without.
 
 ## The desktop drawn by the card
 
-It is drawn by radeonsi (tested on the RX 460 and RX 580) and needs `card.rec`, a
-[recording](../README.md#card-recording) of the same card model. `pipelines.bin` is optional: it lists the shaders to build at boot, as an earlier run logged them,
+It is drawn by radeonsi (tested on the RX 460 and RX 580). A Polaris card needs `card.rec`, a
+[recording](../README.md#card-recording) of the same card model; an RX 6700 XT needs none. `pipelines.bin` is optional: it lists the shaders to build at boot, as an earlier run logged them,
 and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
 such line without `pipelines.bin`).
 
@@ -47,7 +51,7 @@ sudo reboot
 To let the card draw it again, with the recording and pipelines already installed:
 
 ```sh
-sudo /usr/local/windfall/windfall-desktop on
+sudo windfall desktop on
 sudo reboot
 ```
 
