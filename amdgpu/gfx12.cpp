@@ -1025,11 +1025,14 @@ bool start_sdma(Gpu &g, uint32_t i) {
     const uint32_t queue = i * (regSDMA1_QUEUE0_RB_CNTL - regSDMA0_QUEUE0_RB_CNTL);
     const uint32_t mcu = REG(GC, SDMA0_MCU_CNTL) + i * (regSDMA1_MCU_CNTL - regSDMA0_MCU_CNTL);
     const uint64_t at = kSdma + i * kSdmaBytes, ring = g.mc(at), rptr = g.mc(at + 0x1000), wptr = g.mc(at + 0x1040);
-    constexpr uint64_t kTest = 0x1080;
+    constexpr uint64_t kTest = 0x1800, kFence = 0x1900;
     g.fill(at, kSdmaBytes, 0);
     const uint64_t test = g.mc(at + kTest);
-    // Padded with NOPs to 16 dwords as Linux does (align_mask): the engine skipped a 5-dword write (navi48-4)
-    const uint32_t write[16] = {2, uint32_t(test), uint32_t(test >> 32), 0, 0xdeadbeef}; // SDMA_PKT_WRITE_UNTILED
+    const uint64_t fence = g.mc(at + kFence);
+    // SDMA_PKT_WRITE_UNTILED with 8 dwords, then SDMA_PKT_FENCE (uncached): 16 dwords, as much as Linux always submits
+    uint32_t write[16] = {2, uint32_t(test), uint32_t(test >> 32), 7};
+    for (uint32_t k = 0; k < 8; ++k) write[4 + k] = 0xdeadbee0 + k;
+    write[12] = 5 | 3u << 16, write[13] = uint32_t(fence), write[14] = uint32_t(fence >> 32), write[15] = 0xfe9ce001;
     g.copy(at, write, sizeof write);
     g.flush();
 #define SDMA(name) (REG(GC, SDMA0_##name) + queue)
@@ -1069,7 +1072,12 @@ bool start_sdma(Gpu &g, uint32_t i) {
     g.flush();
     g.wr(SDMA(QUEUE0_RB_WPTR), sizeof write);
     g.wr(SDMA(QUEUE0_RB_WPTR_HI), 0);
-    const bool ok = wait_for([&] { return g.fresh(at + kTest) == 0xdeadbeef; }, 1000);
+    const auto right = [&] {
+        bool all = g.fresh(at + kFence) == write[15];
+        for (uint32_t k = 0; k < 8; ++k) all = all && g.vr(at + kTest + 4 * k) == write[4 + k];
+        return all;
+    };
+    const bool ok = wait_for(right, 1000);
     printf("Copy engine %u: %s\n", i, ok ? "passed" : "FAILED");
     if (!ok) {
         printf("  RB_CNTL 0x%08x RB_RPTR 0x%x RB_WPTR 0x%x DOORBELL 0x%08x MCU_CNTL 0x%08x\n  STATUS 0x%08x 0x%08x 0x%08x "
@@ -1077,8 +1085,15 @@ bool start_sdma(Gpu &g, uint32_t i) {
                g.rd(SDMA(QUEUE0_RB_CNTL)), g.rd(SDMA(QUEUE0_RB_RPTR)), g.rd(SDMA(QUEUE0_RB_WPTR)), g.rd(SDMA(QUEUE0_DOORBELL)),
                g.rd(mcu), g.rd(SDMA(STATUS_REG)), g.rd(SDMA(STATUS1_REG)), g.rd(SDMA(STATUS2_REG)), g.rd(SDMA(STATUS3_REG)),
                g.rd(SDMA(QUEUE_STATUS0)), g.rd(SDMA(UTCL1_RD_STATUS)), g.rd(SDMA(UTCL1_WR_STATUS)));
-        printf("  read pointer in memory 0x%x, target 0x%08x\n", g.fresh(at + 0x1000), g.fresh(at + kTest));
-        if (run(g, "  Cache flush", {})) printf("  target after it 0x%08x\n", g.fresh(at + kTest));
+        const auto dump = [&](const char *what, uint64_t off) {
+            printf("  %s:", what);
+            for (uint32_t k = 0; k < 16; ++k) printf(" %08x", g.fresh(off + 4 * k));
+            printf("\n");
+        };
+        printf("  read pointer in memory 0x%x, fence 0x%08x (want 0x%08x)\n", g.fresh(at + 0x1000), g.fresh(at + kFence), write[15]);
+        dump("ring", at);
+        dump("target", at + kTest);
+        if (run(g, "  Cache flush", {})) dump("target after it", at + kTest);
     }
 #undef SDMA
     return ok;
@@ -1197,9 +1212,10 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
     printf("Ring test: %s (SCRATCH_REG0 0x%08x)\n", ring ? "passed" : "FAILED", g.rd(scratch));
     // The second output is near the end of the card's free memory: it shows that the page table reaches all of it.
     if (!ring || !run(g, "Fence test", {}) || !shader_test(g, kShaderOut) || !shader_test(g, g.top - 64 * kMiB)) return false;
-    if (!start_sdma(g, 0) || !start_sdma(g, 1)) return false;
+    // Only the clock gating needs these engines so far, so go on without a right copy.
+    const bool copies = start_sdma(g, 0) & start_sdma(g, 1);
     gate_clocks(g);
-    return shader_test(g, kShaderOut); // the clock comes back for work
+    return shader_test(g, kShaderOut) && copies; // the clock comes back for work
 }
 
 } // namespace

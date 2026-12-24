@@ -270,8 +270,10 @@ struct Card {
         if (!(q(REG(GC, SDMA0_QUEUE0_RB_CNTL)) & SDMA0_QUEUE0_RB_CNTL__MCU_WPTR_POLL_ENABLE_MASK) || *at(poll) != bytes)
             return bad("a copy engine that does not poll its write pointer", *at(poll));
         const uint32_t *p = at(ring);
-        if (bytes != 64 || p[0] != 2 || p[3]) return bad("not a one-dword write for the copy engine", p[0]);
-        *at(uint64_t(p[2]) << 32 | p[1]) = p[4];
+        if (bytes != 64 || p[0] != 2 || p[3] != 7) return bad("not an eight-dword write for the copy engine", p[0]);
+        if (p[12] != (5 | 3u << 16)) return bad("not a fence for the copy engine", p[12]);
+        for (uint32_t k = 0; k < 8; ++k) *at((uint64_t(p[2]) << 32 | p[1]) + 4 * k) = p[4 + k];
+        *at(uint64_t(p[14]) << 32 | p[13]) = p[15];
         ++copies;
     }
 
