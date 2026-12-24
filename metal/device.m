@@ -1296,7 +1296,7 @@ static int batch_cp_dma(uint64_t dst, uint64_t src, uint64_t length, int tcl2) {
         ib_emit((uint32_t)((src + done) >> 32));
         ib_emit((uint32_t)(dst + done));
         ib_emit((uint32_t)((dst + done) >> 32));
-        ib_emit((uint32_t)n | (last ? 0u : 1u << 21)); /* BYTE_COUNT, DISABLE_WR_CONFIRM */
+        ib_emit((uint32_t)n | (last ? 0u : 1u << (gPol.gfx10 ? 31 : 21))); /* BYTE_COUNT, DISABLE_WR_CONFIRM */
         gBatch.dispatches++;
         done += n;
     }

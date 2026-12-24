@@ -1458,20 +1458,30 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_typ
 #define IMPORT_BYTES (32ull << 20)
 
 /* This process's own scanout buffers, for a mirror to show (renderer/metal/rwa/malum_mirror.h): VRAM from the kernel's
- * allocator, which an import may name without being root. Returns its offset in MiB, 0 for none; *mc is its address. */
-static uint64_t scan_offset, scan_size;
+ * allocator, which an import may name without being root. Asked again, it gives the same block, or a larger one in its
+ * place. Returns its offset in MiB, 0 for none; *mc is its address. */
+static uint64_t scan_offset, scan_size, scan_block;
 unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
 {
-   if (!the_dev || scan_size)
+   if (!the_dev)
       return 0;
+   if (scan_size >= bytes && scan_size) {
+      *mc = the_dev->fb_mc + scan_offset;
+      return (unsigned)(scan_offset >> 20);
+   }
    const uint64_t mib = 1ull << 20, size = (bytes + 2 * mib - 1) & ~(mib - 1); /* room to start on a whole MiB */
    uint64_t in[2] = {size, ALLOC_HIGH}, offset = 0;
-   uint32_t n = 1;
+   uint32_t n = 0;
+   if (scan_size)
+      IOConnectCallScalarMethod(the_dev->conn, SEL_FREE, &scan_block, 1, NULL, &n);
+   scan_size = 0;
+   n = 1;
    if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n)) {
       in[1] = 0, n = 1;
       if (IOConnectCallScalarMethod(the_dev->conn, SEL_ALLOC, in, 2, &offset, &n))
          return 0;
    }
+   scan_block = offset;
    scan_offset = (offset + mib - 1) & ~(mib - 1);
    scan_size = offset + size - scan_offset;
    *mc = the_dev->fb_mc + scan_offset;
@@ -1582,15 +1592,18 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
        * half address32_hi names (VRAM's, or the host window's with AC_PECTIN_LOW32), so it moves there while it
        * has no contents yet */
       uint64_t offset;
-      const bool want_host = low32(dev);
-      const bool low = (flags & AMDGPU_VA_RANGE_32_BIT) && pending->offset + pending->size <= dev->low_vram;
-      if ((flags & AMDGPU_VA_RANGE_32_BIT) && !low && (pending->offset >= HOST_OFFSET) != want_host) {
+      /* on Navi 22 a host window above 4 GiB (Pi 5) has no 32-bit addresses, VRAM's start does */
+      const bool want_host = low32(dev) && !(dev->low_vram && dev->host_mc >> 32);
+      bool low = (flags & AMDGPU_VA_RANGE_32_BIT) && pending->offset + pending->size <= dev->low_vram;
+      const bool misplaced = dev->low_vram && !want_host ? !low : (pending->offset >= HOST_OFFSET) != want_host;
+      if ((flags & AMDGPU_VA_RANGE_32_BIT) && !low && misplaced) {
          if (vram_alloc(dev, want_host ? HEAP_GTT : HEAP_VRAM, pending->size, pending->align, &offset)) {
             heap_free(dev, pending->offset, pending->size);
             pending->offset = offset;
+            low = offset + pending->size <= dev->low_vram;
          } else {
-            LOG("no room for a 32-bit buffer of %llu bytes in GTT (AC_PECTIN_GTT_MB)\n",
-                (unsigned long long)pending->size);
+            LOG("no room for a 32-bit buffer of %llu bytes in %s\n", (unsigned long long)pending->size,
+                want_host ? "GTT (AC_PECTIN_GTT_MB)" : "VRAM (AC_PECTIN_HEAP_MB)");
             pending = NULL;
             free(va);
             return -ENOMEM;

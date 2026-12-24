@@ -15,7 +15,8 @@ LABEL=org.windfall.desktop
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 FLAG=/Library/GPUBundles/windfall-desktop.on # WindowServer's sandbox lets it read this folder
 LOG=/var/log/windfall-desktop.log
-# the card's firmware, a radeonsi recording from the card (its tiling tables and facts), and pipelines to build early
+# the card's firmware, a radeonsi recording from the card (its tiling tables and facts; an RX 6700 XT has card.txt from
+# gfx-init instead), and pipelines to build early
 FILES=(malum_gpud pectin-amdgpu polaris-fw card.rec pipelines.bin)
 
 die() { echo "windfall-desktop: $*" >&2; exit 1; }
@@ -38,7 +39,9 @@ take() { # DIR: copies what is there, whole files only
 case ${1:-status} in
 install)
     dir=${2:?windfall-desktop install DIR}
-    for f in "${FILES[@]}"; do [ -e "$dir/$f" ] || die "$dir/$f is missing"; done
+    for f in "${FILES[@]}"; do
+        [ -e "$dir/$f" ] || { [ "$f" = card.rec ] && [ -e "$ROOT/card.txt" ]; } || die "$dir/$f is missing"
+    done
     mkdir -p "$ROOT/cache"
     chown root:wheel "$ROOT"
     chmod 755 "$ROOT"
@@ -86,6 +89,7 @@ run) # launchd's job
     m=/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSImage.framework/Versions/A/Resources/default.metallib
     # WindowServer's own account: the renderer needs no root, and both sides can replace the shared files
     exec sudo -n -u _windowserver /usr/bin/env RWA_RADEONSI=/dev/null AC_DRM_REPLAY="$ROOT/card.rec" \
+        AC_PECTIN_CARD="$ROOT/card.txt" \
         AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=160 AC_PECTIN_GTT_MB=16 MALUM_GPU_MIRROR=1 \
         MESA_SHADER_CACHE_DIR="$ROOT/cache" "$ROOT/malum_gpud" "$q" "$ROOT/pipelines.bin" "$s" "$m"
     ;;

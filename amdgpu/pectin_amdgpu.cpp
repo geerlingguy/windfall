@@ -203,6 +203,13 @@ enum : uint32_t {
     mmCRTC_STATUS = 0x1ba3,
     mmCRTC_STATUS_POSITION = 0x1ba4,
     mmCRTC_STATUS_FRAME_COUNT = 0x1ba6,
+    // DIG 0
+    mmHDMI_CONTROL = 0x4a09,
+    mmHDMI_VBI_PACKET_CONTROL = 0x4a0d,
+    mmHDMI_INFOFRAME_CONTROL0 = 0x4a0e,
+    mmHDMI_INFOFRAME_CONTROL1 = 0x4a0f,
+    mmHDMI_GC = 0x4a13,
+    mmAFMT_AVI_INFO0 = 0x4a1e,
     mmCRTC_MASTER_UPDATE_MODE = 0x1bbe,
     mmDC_GPIO_HPD_A = 0x488d,
 };
@@ -422,6 +429,19 @@ uint32_t kernel_caps() {
     return ok ? uint32_t(info[8]) : 0;
 }
 
+// Tells the kernel which monitor the card has, for a host that takes its size (WF_CAP_DISPLAY).
+void offer_monitor(const wf_display &d) {
+    if (!(kernel_caps() & WF_CAP_DISPLAY)) return;
+    const io_connect_t conn = open_accelerator();
+    const uint64_t in[2] = {WF_DISPLAY_MODES, 0};
+    uint64_t out[2] = {};
+    uint32_t n = 2;
+    const kern_return_t kr = IOConnectCallMethod(conn, WF_SEL_DISPLAY, in, 2, &d, sizeof d, out, &n, nullptr, nullptr);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS) printf("  the kernel did not take the monitor's size: 0x%x\n", kr);
+    else printf("  a desktop without a monitor of its own now takes %ux%u\n", d.modes[0].hdisplay, d.modes[0].vdisplay);
+}
+
 // True once gfx-init has given the kernel a running GPU (INFO out[0]).
 bool gpu_running() {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
@@ -439,7 +459,13 @@ bool gpu_running() {
 
 // The host window (HOST), or nothing. A GFX10 page table must map it before the kernel lets the card use it.
 void host_window(pectin::amdgpu::Bus &bus) {
-    if (!(kernel_caps() & WF_CAP_HOST_WINDOW)) return;
+    const uint32_t caps = kernel_caps();
+    if (caps & WF_CAP_HOSTALLOC) { // regions anywhere in RAM: all of it, as gfx8.cpp's AGP aperture has it
+        bus.hostBus = uint64_t(1) << 36;
+        bus.hostBytes = uint64_t(16) << 30;
+        return;
+    }
+    if (!(caps & WF_CAP_HOST_WINDOW)) return;
     const io_connect_t conn = open_accelerator();
     uint64_t out[2] = {};
     uint32_t n = 2;
@@ -647,6 +673,9 @@ int host_test(int steps) {
 // BAR run at ~100 MB/s; GPU DMA from Pi RAM at ~490 MB/s on a Gen 3 link (gfx-init
 // retrains it). Needs gfx-init (the kernel owns the ring); any user may do this.
 namespace dmadesk {
+// Navi 22's picture; null on Polaris, whose registers this file has itself.
+const pectin::amdgpu::Gfx10Screen *g_navi = nullptr;
+pectin::amdgpu::Bus g_naviBus{};
 constexpr uint32_t kDmaData = 0x50, kNop = 0x10, kIbBytes = 64u << 10, kPiece = 1u << 20;
 constexpr uint32_t pk3(uint32_t op, uint32_t n) { return 3u << 30 | (n & 0x3fff) << 16 | op << 8; }
 struct State {
@@ -724,7 +753,9 @@ void packet(uint64_t hostOff, uint64_t to, uint32_t bytes) {
     o[3] = uint32_t(src >> 32);
     o[4] = uint32_t(dst);
     o[5] = uint32_t(dst >> 32);
-    o[6] = bytes | 1u << 21;
+    o[6] = bytes;
+    if (g_navi) o[1] = 3u << 20 | 3u << 29; // through L2, which submissions invalidate and write back
+    else o[6] |= 1u << 21;                  // GFX10 counts bytes in this bit
     g.n += 7;
     ++g.packets;
 }
@@ -907,6 +938,16 @@ bool queue_region(uint64_t src, uint32_t spitch, uint32_t x0, uint32_t y0, uint3
     return true;
 }
 
+// Paints the card's scanout black, so nothing old shows around a smaller desktop.
+bool clear_scanout() {
+    if (!flush()) return false;
+    std::fill_n(reinterpret_cast<uint32_t *>(g.host), kPiece / 4, 0xff000000u);
+    g.used = kPiece; // submit() cleans that much from the CPU's cache
+    for (uint64_t off = 0, total = uint64_t(g.pitch) * 4 * g.H; off < total; off += kPiece)
+        packet(0, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
+    return flush(); // before the copies that go on top
+}
+
 volatile sig_atomic_t g_quit = 0;
 void on_quit(int) { g_quit = 1; }
 
@@ -938,19 +979,42 @@ void wr_crtcs(const Device &dev, uint32_t reg, uint32_t v) {
     for (uint32_t o : g_crtcs) dev.wr(reg + o, v);
 }
 void flip_to(const Device &dev, uint64_t mc) {
+    if (g_navi) return pectin::amdgpu::gfx10_flip(g_naviBus, *g_navi, mc);
     for (uint32_t o : g_crtcs) {
         dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH + o, uint32_t(mc >> 32));
         dev.wr(mmGRPH_PRIMARY_SURFACE_ADDRESS + o, uint32_t(mc));
     }
     (void)dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
 }
+bool flip_pending(const Device &dev) {
+    if (g_navi) return pectin::amdgpu::gfx10_flip_pending(g_naviBus, *g_navi);
+    return dev.rd(mmGRPH_UPDATE) & kSurfacePending;
+}
 // Waits up to 50 ms for a flip to be taken; false if it never was.
 bool flip_taken(const Device &dev) {
     for (int i = 0; i < 200; ++i) {
-        if (!(dev.rd(mmGRPH_UPDATE) & kSurfacePending)) return true;
+        if (!flip_pending(dev)) return true;
         usleep(250);
     }
     return false;
+}
+
+// The card's hardware cursor: w x h pixels at mc, 128 to a row, their corner at x, y; mc 0 hides it.
+void show_cursor(const Device &dev, uint64_t mc, uint32_t w, uint32_t h, int32_t x, int32_t y) {
+    if (g_navi) return pectin::amdgpu::gfx10_cursor(g_naviBus, *g_navi, mc, x, y);
+    wr_crtcs(dev, mmCUR_UPDATE, 0x10000); // CURSOR_UPDATE_LOCK: the changes below land together
+    if (mc) {
+        const uint32_t hx = x < 0 ? uint32_t(-x) : 0, hy = y < 0 ? uint32_t(-y) : 0;
+        wr_crtcs(dev, mmCUR_SURFACE_ADDRESS_HIGH, uint32_t(mc >> 32));
+        wr_crtcs(dev, mmCUR_SURFACE_ADDRESS, uint32_t(mc));
+        wr_crtcs(dev, mmCUR_SIZE, (w - 1) << 16 | (h - 1));
+        wr_crtcs(dev, mmCUR_HOT_SPOT, hx << 16 | hy);
+        wr_crtcs(dev, mmCUR_POSITION, uint32_t(x < 0 ? 0 : x) << 16 | uint32_t(y < 0 ? 0 : y));
+        wr_crtcs(dev, mmCUR_CONTROL, 1u | 2u << 8); // CURSOR_EN, 32-bit premultiplied alpha
+    } else {
+        wr_crtcs(dev, mmCUR_CONTROL, 0);
+    }
+    wr_crtcs(dev, mmCUR_UPDATE, 0);
 }
 
 // WindowServer's own scanout buffers in VRAM (include/rx_scanout.h, /private/tmp/pectin_ws_rx_scanout):
@@ -1085,7 +1149,7 @@ struct RxsFollower {
                 if ((k > head ? f->surface[k % RV_RXS_RING] : surface(k)) == uint32_t(swap)) { due = k; break; }
         }
         if (pending) { // one flip at a time: a flip replaced before it latched could not be told apart
-            if (dev.rd(mmGRPH_UPDATE) & kSurfacePending) return on;
+            if (flip_pending(dev)) return on;
             __atomic_store_n(&ack->taken, pending, __ATOMIC_SEQ_CST);
             __atomic_store_n(&ack->pending, 0ull, __ATOMIC_SEQ_CST);
             pending = 0;
@@ -1311,11 +1375,11 @@ struct PiCopy {
 // caller (desk-auto.sh) can set the modes again.
 int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage, const std::vector<uint32_t> &pins) {
     if (!g.aperture) return 1;
-    find_clones(dev);
+    if (!g_navi) find_clones(dev);
     const uint64_t rowBytes = uint64_t(g.pitch) * 4;
     // modeset puts the scanout 16 MiB into VRAM; anything else was left by a mirror that
     // was killed while it showed its second surface (freed when it exited)
-    const uint64_t home = (uint64_t(dev.rd(mmMC_VM_FB_LOCATION) & 0xffff) << 24) + (16u << 20);
+    const uint64_t home = g_navi ? g_navi->home : (uint64_t(dev.rd(mmMC_VM_FB_LOCATION) & 0xffff) << 24) + (16u << 20);
     if (g.scanMc != home) {
         printf("  the card showed 0x%llx, not modeset's surface: going back to 0x%llx\n",
                (unsigned long long)g.scanMc, (unsigned long long)home);
@@ -1338,17 +1402,22 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     else printf("  no VRAM for a second surface: copying into the shown one\n");
     unsigned shown = 0;
     bool pendingSeen = false;
+    uint32_t seenW = g.W, seenH = g.H; // the Pi's size in the last frame
+    unsigned toClear = 0;              // surfaces with old pixels around a smaller desktop
     uint64_t lateFlips = 0;
     // cells the previous copy wrote (all ones: it was a full copy, or there was none)
     uint32_t prevRows[RV_DMG_ROWS];
     for (uint32_t &r : prevRows) r = ~0u;
     signal(SIGINT, on_quit);
     signal(SIGTERM, on_quit);
-    // VRAM for the cursor image: 128 x 128 BGRA, rows 512 bytes apart
-    constexpr uint32_t kCurSide = 128;
+    // VRAM for cursor images: 128 x 128 BGRA, rows 512 bytes apart. Eight in turn, so none on screen is written.
+    constexpr uint32_t kCurSide = 128, kCurBytes = kCurSide * kCurSide * 4, kCurs = 8;
     uint64_t curMc = 0;
+    uint32_t curAt = 0, curSize[kCurs];
+    for (uint32_t &size : curSize) size = kCurSide << 16 | kCurSide; // unknown at first
+    double lastCurCopy = -1;
     {
-        uint64_t in[2] = {kCurSide * kCurSide * 4, 0}, out[2] = {};
+        uint64_t in[2] = {kCurBytes * kCurs, 0}, out[2] = {};
         uint32_t n = 1;
         if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, out, &n) == KERN_SUCCESS) curMc = g.fbMc + out[0];
     }
@@ -1362,6 +1431,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     uint64_t wFrames = 0, wFull = 0, wBytes = 0;
     double wGpuMs = 0, lastCopy = -1, lastFull = -1, reportAt = 5, windowStart = 0;
     const auto plugged = [&] {
+        if (g_navi) return uint32_t(pectin::amdgpu::gfx10_plugged(g_naviBus, *g_navi));
         uint32_t m = 0;
         for (size_t i = 0; i < pins.size(); ++i) m |= (dev.rd(mmDC_HPD_INT_STATUS + pins[i]) >> 1 & 1u) << i;
         return m;
@@ -1402,6 +1472,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             pi.release();
             flip_taken(dev);
             lastCopy = lastFull = -10;
+            seenW = g.W, seenH = g.H; // clear around a smaller desktop again
             last[0] = last[1] = ~0ull;
         }
         wasRxs = rxsOn;
@@ -1428,6 +1499,14 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (surf[1]) { // into the hidden surface, once the last flip has been taken
                 if (!flip_taken(dev)) ++lateFlips;
                 g.scanMc = surf[shown ^ 1];
+            }
+            if (sw != seenW || sh != seenH) {
+                seenW = sw, seenH = sh;
+                toClear = sw < g.W || sh < g.H ? (surf[1] ? 2 : 1) : 0;
+            }
+            if (toClear) { // one surface per frame: the hidden one
+                --toClear;
+                if (!clear_scanout()) return 1;
             }
             const double ms0 = g.gpuMs;
             uint64_t bytes = 0;
@@ -1457,7 +1536,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (surf[1]) {
                 shown ^= 1;
                 flip_to(dev, surf[shown]);
-                if (dev.rd(mmGRPH_UPDATE) & kSurfacePending) pendingSeen = true;
+                if (flip_pending(dev)) pendingSeen = true;
             }
             last[0] = v[0];
             last[1] = v[3];
@@ -1472,15 +1551,26 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             wGpuMs += g.gpuMs - ms0;
         }
         // The Pi's cursor is its own display plane: show it as the card's hardware cursor.
-        if (curMc && n >= 7 && (v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2])) {
+        // With nothing on the Pi's own HDMI, new images come at the same address, and near the screen's edges WindowServer
+        // moves the pointer inside its image: copy it with every move, and now and then without one.
+        const bool curChanged = v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2];
+        if (curMc && n >= 7 && (curChanged || (v[4] && t - lastCurCopy >= 0.1))) {
             const uint32_t cw = uint32_t(v[6]) & 0xffff, ch = uint32_t(v[6] >> 16) & 0xffff, cp = uint32_t(v[6] >> 32);
             const int32_t cx = int32_t(uint32_t(v[5])), cy = int32_t(uint32_t(v[5] >> 32));
+            lastCurCopy = t;
             const bool show = v[4] && cw && ch && cw <= kCurSide && ch <= kCurSide && cx > -int32_t(cw) &&
                               cy > -int32_t(ch);
-            if (show && (v[4] != lastCur[0] || (v[6] != lastCur[2]))) {
-                // new image: copy its rows into the 128-pixel-pitched cursor surface
+            if (show) { // its rows into the next 128-pixel-pitched cursor surface
+                curAt = (curAt + 1) % kCurs;
                 const uint64_t from = g.scanMc; // packet() writes relative to the scanout surface
-                g.scanMc = curMc;
+                g.scanMc = curMc + curAt * kCurBytes;
+                if (g_navi && (cw < (curSize[curAt] & 0xffff) || ch < curSize[curAt] >> 16)) { // it shows the whole square: clear what a larger image left
+                    packet(0, 0, kCurBytes);
+                    g.ib[g.n - 6] = 3u << 20 | 2u << 29; // SRC_SEL: the data below
+                    g.ib[g.n - 5] = g.ib[g.n - 4] = 0;
+                    if (!flush()) return 1;
+                }
+                curSize[curAt] = ch << 16 | cw;
                 for (uint32_t r = 0; r < ch; ++r) {
                     if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) return 1;
                     packet(v[4] + uint64_t(r) * cp - g.hostMc, uint64_t(r) * kCurSide * 4, cw * 4);
@@ -1488,21 +1578,9 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                 const bool ok = flush();
                 g.scanMc = from;
                 if (!ok) return 1;
-                ++cursorImages;
+                if (v[4] != lastCur[0] || v[6] != lastCur[2]) ++cursorImages;
             }
-            wr_crtcs(dev, mmCUR_UPDATE, 0x10000); // CURSOR_UPDATE_LOCK: the changes below land together
-            if (show) {
-                const uint32_t hx = cx < 0 ? uint32_t(-cx) : 0, hy = cy < 0 ? uint32_t(-cy) : 0;
-                wr_crtcs(dev, mmCUR_SURFACE_ADDRESS_HIGH, uint32_t(curMc >> 32));
-                wr_crtcs(dev, mmCUR_SURFACE_ADDRESS, uint32_t(curMc));
-                wr_crtcs(dev, mmCUR_SIZE, (cw - 1) << 16 | (ch - 1));
-                wr_crtcs(dev, mmCUR_HOT_SPOT, hx << 16 | hy);
-                wr_crtcs(dev, mmCUR_POSITION, uint32_t(cx < 0 ? 0 : cx) << 16 | uint32_t(cy < 0 ? 0 : cy));
-                wr_crtcs(dev, mmCUR_CONTROL, 1u | 2u << 8); // CURSOR_EN, 32-bit premultiplied alpha
-            } else {
-                wr_crtcs(dev, mmCUR_CONTROL, 0);
-            }
-            wr_crtcs(dev, mmCUR_UPDATE, 0);
+            show_cursor(dev, show ? curMc + curAt * kCurBytes : 0, cw, ch, cx, cy);
             lastCur[0] = v[4];
             lastCur[1] = v[5];
             lastCur[2] = v[6];
@@ -1544,7 +1622,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (pinsChanged == 2) printf("  a display was plugged in or pulled: stopping\n");
         }
         if (g_quit || pinsChanged >= 2 || (seconds > 0 && t >= seconds)) {
-            wr_crtcs(dev, mmCUR_CONTROL, 0);
+            show_cursor(dev, 0, 0, 0, 0, 0);
             rxs.close();
             pi.release();
             if (rxsOn) { // WindowServer's picture onto modeset's surface: its buffers may go away
@@ -1633,6 +1711,7 @@ void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"
 void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
 void host_window(pectin::amdgpu::Bus &) {}
 uint32_t kernel_caps() { return 0; }
+void offer_monitor(const wf_display &) {}
 bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
 #endif
@@ -1813,18 +1892,20 @@ bool i2c(atom::Context *ctx, uint8_t line, uint8_t flags, uint8_t reg, uint8_t c
     return a.get8(1) == HW_ASSISTED_I2C_STATUS_SUCCESS; // ucStatus shares the byte with ucRegIndex
 }
 
-bool read_edid(atom::Context *ctx, const Connector &c, uint8_t edid[128]) {
-    if (!c.hasI2c || !command_crev(ctx, kProcessI2cChannelTransaction)) return false;
-    if (!i2c(ctx, c.i2cLine, HW_I2C_WRITE, 0, 0)) return false;
-    if (!i2c(ctx, c.i2cLine, HW_I2C_READ, 0, 128)) return false;
+// The first block, and the second if there is one; returns the bytes read, 0 without a monitor.
+size_t read_edid(atom::Context *ctx, const Connector &c, uint8_t edid[256]) {
+    if (!c.hasI2c || !command_crev(ctx, kProcessI2cChannelTransaction)) return 0;
+    if (!i2c(ctx, c.i2cLine, HW_I2C_WRITE, 0, 0)) return 0;
+    if (!i2c(ctx, c.i2cLine, HW_I2C_READ, 0, 128)) return 0;
     uint32_t bytes = 0;
     const uint8_t *scratch = atom::scratch(ctx, &bytes);
-    if (bytes < 128) return false;
+    if (bytes < 128) return 0;
     memcpy(edid, scratch, 128);
     static const uint8_t header[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
-    uint8_t sum = 0;
-    for (int i = 0; i < 128; ++i) sum = uint8_t(sum + edid[i]);
-    return !memcmp(edid, header, 8) && sum == 0;
+    if (memcmp(edid, header, 8) || !windfall::edid_block_ok(edid)) return 0;
+    if (!edid[126] || !i2c(ctx, c.i2cLine, HW_I2C_WRITE, 128, 0) || !i2c(ctx, c.i2cLine, HW_I2C_READ, 0, 128)) return 128;
+    memcpy(edid + 128, scratch, 128);
+    return 256;
 }
 
 // ---------------------------------------------------------------------------
@@ -1930,6 +2011,29 @@ int dig_encoder(atom::Context *ctx, const Plan &p, uint8_t action) { // DIG_ENCO
         a.u8(2, 0); // DP_PANEL_MODE_EXTERNAL_DP_MODE
     }
     return run(ctx, kDIGxEncoderControl, a);
+}
+
+// HDMI mode's own packets (dce_v10_0_afmt_setmode, without audio): the AVI info frame says RGB with the full range.
+void hdmi_packets(const Device &d, const Plan &p) {
+    const uint32_t o = p.dig == 6 ? 0xa00 : 0x100u * uint32_t(p.dig);
+    d.mask(mmHDMI_CONTROL + o, 0x31000000, 0);      // no deep color
+    d.mask(mmHDMI_VBI_PACKET_CONTROL + o, 0, 0x31); // NULL_SEND, GC_SEND, GC_CONT
+    d.wr(mmHDMI_GC + o, 0);                         // AVMUTE off
+    uint8_t f[14] = {0, 0x02, 0x08, 0x08};          // checksum, then CTA-861's bytes 1 to 13
+    for (const windfall::CtaMode &c : windfall::kCta)
+        if (c.mode.clock == p.mode.clock && c.mode.hdisplay == p.mode.hdisplay && c.mode.vdisplay == p.mode.vdisplay &&
+            c.mode.htotal == p.mode.htotal && p.mode.vdisplay != 2160) // up to 30 Hz, HDMI wants 0 for 4K
+            f[4] = c.vic;
+    uint8_t sum = 0x82 + 2 + 13;
+    for (const uint8_t v : f) sum = uint8_t(sum + v);
+    f[0] = uint8_t(-sum);
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint32_t v = i == 3 ? 2u << 24 : 0; // the frame's version
+        memcpy(&v, f + 4 * i, i == 3 ? 2 : 4);
+        d.wr(mmAFMT_AVI_INFO0 + o + i, v);
+    }
+    d.mask(mmHDMI_INFOFRAME_CONTROL1 + o, 0x3f, 2); // AVI_INFO_LINE
+    d.mask(mmHDMI_INFOFRAME_CONTROL0 + o, 0, 0x3);  // AVI_INFO_SEND, AVI_INFO_CONT
 }
 
 int crtc_cmd(atom::Context *ctx, int index, uint8_t crtc, uint8_t value) {
@@ -2177,6 +2281,7 @@ int modeset(const Device &d, atom::Context *ctx, Plan &p) {
     // encoder commit: DIG stream setup, panel mode, transmitter on.
     dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP);
     dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP_PANEL_MODE);
+    if (p.encoderMode == ATOM_ENCODER_MODE_HDMI) hdmi_packets(d, p);
     transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_ENABLE);
 
     report_crtc(d, p.crtc);
@@ -2596,7 +2701,7 @@ uint32_t vram_width(const Device &dev) {
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
                const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int profile,
-               bool ownMode, const char *modeName) {
+               bool ownMode, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
     pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                             dev.revision};
     const Rom rom{dev.rom};
@@ -2630,7 +2735,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         printf("Navi 22 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, "
                "%u KiB reserved; ASIC_Init %u.%u\n",
                frev, crev, rom.u32(at + 8u) / 100, rom.u32(at + 12u) / 100, vbios.capability, vbios.reservedKb, f, c);
-        return dev.offline ? 0 : pectin::amdgpu::gfx10_status(bus);
+        return dev.offline ? 0 : pectin::amdgpu::gfx10_display_port(bus, vbios);
     }
     if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
     if (cmd == "modeset") {
@@ -2639,12 +2744,34 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         else if (!strcmp(modeName, "720p")) want = {1280, 720, 60};
         else if (strcmp(modeName, "edid") && sscanf(modeName, "%ux%u@%u", &want.width, &want.height, &want.hz) < 2)
             die("--mode takes WIDTHxHEIGHT[@HZ], one that display-edid lists");
+#ifdef PECTIN_MALUM
         return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want);
+#else
+        wf_display follow{};
+        const int r = pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want, &follow);
+        if (!r && follow.count) offer_monitor(follow);
+        return r;
+#endif
     }
 #ifdef PECTIN_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
     if (cmd == "display-watch") return display_watch(bus, fwDir, vbios);
 #endif
+    if (cmd == "desktop") {
+        if (!scanout) die("Navi 22 mirrors the desktop with --scanout only");
+#ifdef __APPLE__
+        pectin::amdgpu::Gfx10Screen screen;
+        if (!pectin::amdgpu::gfx10_screen(bus, vbios, screen) ||
+            !dmadesk::open(screen.shown, screen.width, screen.height, screen.pitch))
+            return 1;
+        dmadesk::g_navi = &screen;
+        dmadesk::g_naviBus = bus;
+        return dmadesk::scanout_mirror(dev, video.fps, video.seconds, !fullFrames, {});
+#else
+        (void)video, (void)fullFrames;
+        die("desktop needs macOS");
+#endif
+    }
     if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
     if (cmd == "display-edid") return pectin::amdgpu::gfx10_display_edid(bus, vbios);
     if (cmd == "display-link-on" || cmd == "display-link-off")
@@ -2653,7 +2780,25 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz, profile);
     if (cmd == "power") return pectin::amdgpu::gfx10_power(bus, vbios, power);
     if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
+    const auto post = [&]() -> int {
+        // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
+        // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
+        const uint32_t posted = dev.rd(scratch7);
+        printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
+        if (posted == 0xffffffffu) die("the card does not answer");
+        if (posted & 0x200) {
+            printf("The card is already posted\n");
+            return 0;
+        }
+        if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
+        const int r = atom::asic_init(ctx);
+        printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
+               r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
+               dev.rd(scratch7));
+        return r;
+    };
     if (cmd == "gfx-init") {
+        if (const int r = post()) return r; // nothing else does it on the Pi
         host_window(bus);
         pectin::amdgpu::Handoff h{};
         if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, power, h)) return r;
@@ -2665,22 +2810,8 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         return described ? 0 : 1;
     }
     if (cmd != "post")
-        die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
-    // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
-    // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
-    const uint32_t posted = dev.rd(scratch7);
-    printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
-    if (posted == 0xffffffffu) die("the card does not answer");
-    if (posted & 0x200) {
-        printf("The card is already posted\n");
-        return 0;
-    }
-    if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
-    const int r = atom::asic_init(ctx);
-    printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
-           r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
-           dev.rd(scratch7));
-    return r;
+        die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, desktop --scanout, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
+    return post();
 }
 
 } // namespace
@@ -2814,7 +2945,7 @@ int main(int argc, char **argv) {
     if (!ctx) die("the VBIOS is not a usable AtomBIOS image");
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature},
-                                 sclkSet ? int(sclkMHz) : -1, profile, ownMode, modeName);
+                                 sclkSet ? int(sclkMHz) : -1, profile, ownMode, modeName, video, scanout, fullFrames);
         atom::destroy(ctx);
         return r;
     }
@@ -2976,8 +3107,9 @@ int main(int argc, char **argv) {
 
     const auto cons = connectors(dev, ctx);
     std::vector<bool> monitor(cons.size());
-    std::vector<Mode> preferred(cons.size());
-    std::vector<bool> hasPreferred(cons.size());
+    std::vector<std::vector<uint8_t>> edids(cons.size());
+    std::vector<windfall::Monitor> sinks; // on the TMDS ports, for one size that suits them all
+    std::vector<int> sinkOf(cons.size(), -1);
 
     if (cmd == "info") {
         static const int tables[] = {kSetPixelClock, kSetDCEClock, kDIGxEncoderControl, kDIG1TransmitterControl,
@@ -2994,10 +3126,27 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < cons.size(); ++i) {
         const auto &c = cons[i];
-        uint8_t edid[128];
-        if (!dev.offline && read_edid(ctx, c, edid)) {
-            monitor[i] = true;
-            hasPreferred[i] = edid_preferred(edid, preferred[i]);
+        uint8_t edid[256];
+        const size_t got = dev.offline ? 0 : read_edid(ctx, c, edid);
+        monitor[i] = got != 0;
+        edids[i].assign(edid, edid + got);
+        windfall::Monitor sink;
+        if (got && !is_dp(c.id()) && windfall::read_monitor(edid, got, sink)) {
+            // Above 165 MHz a link needs HDMI, and above 340 MHz scrambling, which this path does not set up.
+            const uint32_t most = std::min<uint32_t>(is_hdmi(c.id()) && sink.hdmi ? 340000 : 165000, sink.maxClock);
+            sink.modes.erase(std::remove_if(sink.modes.begin(), sink.modes.end(),
+                                            [most](const Mode &k) { return k.clock > most; }), sink.modes.end());
+            sinkOf[i] = int(sinks.size());
+            sinks.push_back(sink);
+        }
+        if (cmd == "modeset" && !dev.offline && !got && !is_dp(c.id()) && c.hpd >= 0) {
+            dev.mask(mmDC_HPD_CONTROL + kHpdOffset[c.hpd], 0, 0x10000000); // the pin reads low without it
+            usleep(20000);
+            if (dev.rd(mmDC_HPD_INT_STATUS + kHpdOffset[c.hpd]) & 2u) { // a monitor without an EDID gets 1080p
+                sink.modes = {k1080p};
+                sinkOf[i] = int(sinks.size());
+                sinks.push_back(sink);
+            }
         }
         if (cmd == "info") {
             printf("Connector %zu: %s (object 0x%04x), encoder 0x%02x link %c, DDC line 0x%02x, HPD %d%s\n", i,
@@ -3035,24 +3184,26 @@ int main(int argc, char **argv) {
     p.crtc = uint8_t(crtcIndex);
     if (is_dp(p.con.id())) die("connector %d is DisplayPort; this tool only drives TMDS (DVI/HDMI) so far", connectorIndex);
     p.encoderMode = hdmi && is_hdmi(p.con.id()) ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
+    const int sink = sinkOf[size_t(connectorIndex)];
     const std::string m = modeName;
     if (m == "1080p") p.mode = k1080p;
     else if (m == "720p") p.mode = k720p;
     else if (m == "1024x768") p.mode = k1024x768;
     else if (m == "edid") {
         p.mode = k1080p;
-        if (hasPreferred[size_t(connectorIndex)] && preferred[size_t(connectorIndex)].clock <= 165000)
-            p.mode = preferred[size_t(connectorIndex)];
-        else if (hasPreferred[size_t(connectorIndex)])
-            printf("EDID prefers a mode above 165 MHz; using 1080p60 instead\n");
+        if (sink >= 0 && !windfall::shared_mode(sinks, size_t(sink), p.mode))
+            printf("No size suits every monitor on the card; using 1080p60\n");
     } else usage();
     if (cmd == "modeset" && p.crtc != 0 && !dev.offline && (dev.rd(mmCRTC_CONTROL) & 1)) {
         // a clone shows CRTC 0's surface, so it needs CRTC 0's size
         const uint32_t w = dev.rd(mmGRPH_X_END), h = dev.rd(mmGRPH_Y_END);
         if (p.mode.hdisplay != w || p.mode.vdisplay != h) {
             const Mode *same = nullptr;
+            if (sink >= 0)
+                for (const Mode &k : sinks[size_t(sink)].modes)
+                    if (!same && k.hdisplay == w && k.vdisplay == h) same = &k;
             for (const Mode *k : {&k1080p, &k720p, &k1024x768})
-                if (k->hdisplay == w && k->vdisplay == h) same = k;
+                if (!same && k->hdisplay == w && k->vdisplay == h) same = k;
             if (same) {
                 printf("CRTC 0 shows %ux%u: using that size here too, so both show the same surface\n", w, h);
                 p.mode = *same;
@@ -3060,8 +3211,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (p.mode.clock > 165000 && is_hdmi(p.con.id())) p.encoderMode = ATOM_ENCODER_MODE_HDMI;
+
     int r = 0;
-    if (cmd == "modeset") r = modeset(dev, ctx, p);
+    if (cmd == "modeset") {
+        r = modeset(dev, ctx, p);
+        if (!r && p.crtc == 0) {
+            wf_display d{};
+            const std::vector<uint8_t> &e = edids[size_t(connectorIndex)];
+            windfall::one_mode_edid(e.empty() ? nullptr : e.data(), p.mode, d.edid);
+            d.count = 1;
+            d.modes[0] = {p.mode.clock, p.mode.hdisplay, p.mode.hsync_start, p.mode.hsync_end, p.mode.htotal,
+                          p.mode.vdisplay, p.mode.vsync_start, p.mode.vsync_end, p.mode.vtotal,
+                          uint32_t(p.mode.nhsync) | uint32_t(p.mode.nvsync) << 1};
+            offer_monitor(d);
+        }
+    }
     else if (cmd == "pattern") draw_pattern(dev, p);
     else if (cmd == "off") r = disable(dev, ctx, p);
     atom::destroy(ctx);

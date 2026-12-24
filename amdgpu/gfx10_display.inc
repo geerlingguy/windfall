@@ -39,6 +39,16 @@ bool find_hdmi(const Gfx10Vbios &vbios, Hdmi &out) {
     printf("The VBIOS lists no HDMI port this code can use\n");
     return false;
 }
+// The port, with its hot-plug pin switched on: without UEFI nothing else does it (dcn10_link_encoder_enable_hpd).
+bool open_hdmi(const Gpu &g, const Gfx10Vbios &vbios, Hdmi &out) {
+    if (!find_hdmi(vbios, out)) return false;
+    const uint32_t control = DCN_REG(HPD, DC_HPD_CONTROL, out.hpd), on = 1u << 28; // DC_HPD_EN
+    if (!(g.rd(control) & on)) {
+        g.wr(control, g.rd(control) | on);
+        sleep_us(20000);
+    }
+    return true;
+}
 bool monitor_there(const Gpu &g, const Hdmi &port) { return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, port.hpd)) >> 1 & 1; }
 
 // Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
@@ -304,6 +314,31 @@ bool reset_pipe0(const Gpu &g) {
     return ok;
 }
 
+// What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw,
+// hubbub3_init_dchub_sys_ctx): the firmware's own first setup, where VRAM is, and the hub's timer.
+bool init_display(const Gpu &g) {
+    const uint32_t base = REG(DMU, DCN_VM_FB_LOCATION_BASE), top = REG(DMU, DCN_VM_FB_LOCATION_TOP);
+    const uint32_t offset = REG(DMU, DCN_VM_FB_OFFSET), timer = REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL);
+    const uint32_t first = uint32_t(g.fbMc >> 24), last = uint32_t((g.fbMc + g.memBytes - 1) >> 24);
+    if (g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
+    printf("The display engine was never set up: VRAM 0x%x to 0x%x + 0x%x, timer 0x%x\n", g.rd(base), g.rd(top),
+           g.rd(offset), g.rd(timer));
+    // enable_disp_power_gating_v2_1: ATOM_INIT for all, then ATOM_DISABLE for each pipe
+    for (int pipe = -1; pipe < 5; ++pipe) {
+        const uint8_t p[20] = {uint8_t(std::max(pipe, 0)), uint8_t(pipe < 0 ? 7 : 0)};
+        if (!dmub_command(g, pipe < 0 ? "display engine" : "pipe", kDmubVbios, 3, p, sizeof p)) return false;
+    }
+    g.wr(base, first);
+    g.wr(top, std::max(g.rd(top), last)); // ASIC_Init may count the reserved end too
+    g.wr(offset, uint32_t(g.fbPa >> 24));
+    g.wr(REG(DMU, DCN_VM_AGP_BOT), 0xffffff); // none
+    g.wr(REG(DMU, DCN_VM_AGP_TOP), 0);
+    g.wr(REG(DMU, DCN_VM_AGP_BASE), 0);
+    if (!(g.rd(timer) >> 12 & 1)) g.wr(timer, 1u << 12 | 2); // 100 MHz over 2
+    g.wr(REG(DMU, DIO_MEM_PWR_CTRL), 0);
+    return true;
+}
+
 // The display and pixel pipe clocks are one PLL's, divided (dcn20_update_clocks_update_dentist). The firmware leaves
 // 166 MHz. DIDs count from 8 in steps of 1/4 from 2, and from 64 in steps of 1/2 from 16.
 constexpr uint32_t kDisplayPllMHz = 3650, kBootDid = 76;
@@ -370,7 +405,7 @@ bool set_monitor_scrambling(const Gpu &g, const Hdmi &port, bool on) {
 
 bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall::Mode &m, const windfall::Monitor *monitor) {
     Hdmi port{};
-    if (!find_hdmi(vbios, port) || !start_dmub(g, fwDir, vbios)) return false;
+    if (!open_hdmi(g, vbios, port) || !start_dmub(g, fwDir, vbios)) return false;
     printf("Setting %ux%u at %.2f Hz, %.2f MHz, %s\n", m.hdisplay, m.vdisplay, m.millihertz() / 1000.0, m.clock / 1000.0,
            monitor_there(g, port) ? "for the connected monitor" : "without a monitor");
     const uint32_t hub = REG(DMU, HUBP0_DCHUBP_CNTL), otg = REG(DMU, OTG0_OTG_CONTROL), clock = REG(DMU, OTG0_OTG_CLOCK_CONTROL);
@@ -381,7 +416,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const windfall
         g.wr(otg, g.rd(otg) & ~1u);
         sleep_us(40000);
     }
-    if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
+    if (!init_display(g) || !reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
     const bool fast = m.clock > kUnscrambledMax;
     if (monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
     g.wr(REG(DMU, OTG0_PIXEL_RATE_CNTL), 0); // from the PHY's PLL

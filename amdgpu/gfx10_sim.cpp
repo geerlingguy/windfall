@@ -31,7 +31,7 @@ namespace {
 
 constexpr uint64_t kBar = 256u << 20, kMem = 12272ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
-constexpr uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the host window
+uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the Altra's host window; "pi": the Pi 5's whole RAM
 
 // The card's own bases. HDP is not where Linux's header has it, to show that the discovery table is used.
 enum { GC, MMHUB, HDP, NBIO, MP0, MP1, DMU, kIps };
@@ -94,7 +94,7 @@ struct Card {
             const uint32_t *e = at(table + (va >> 21) * 8);
             const uint64_t pte = uint64_t(e[1]) << 32 | e[0];
             const bool in = va >= kHost && va < kHost + kHostBytes;
-            const bool low = va && va < kHost;
+            const bool low = va && va < std::min<uint64_t>(kHost, 4ull << 30);
             if (in || low ? (pte & 0xfffffffff077ull) != (in ? va | 0x77 : (va + kFbPa) | 0x71) || !(pte >> 54 & 1) : pte != 0)
                 return bad("wrong page table entry below VRAM", va);
         }
@@ -312,6 +312,7 @@ struct Card {
                 reg[state] = v >> 8 & 1 ? 2u << 30 : 0;
             }
         if (r == REG(DMU, DENTIST_DISPCLK_CNTL)) reg[r] = v | 3u << 19;
+        if (r == REG(DMU, HPD3_DC_HPD_CONTROL)) reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = v >> 28 & 1 ? 0x12 : 0;
         if (r == REG(DMU, OTG0_OTG_CLOCK_CONTROL)) reg[r] = v | (v & 1) << 8;
         if (r == REG(DMU, OTG0_OTG_CONTROL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
         if (r == REG(DMU, DMCUB_GPINT_DATAIN1) && v == 0x10020000) reg[REG(DMU, DMCUB_SCRATCH7)] = 0xdeaddead;
@@ -460,7 +461,7 @@ struct Card {
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK | CP_ME_CNTL__CE_HALT_MASK;
         reg[REG(GC, CP_MEC_CNTL)] = CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK;
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
-        reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12, reg[REG(DMU, DC_I2C_ARBITRATION)] = 1, reg[REG(DMU, DMCUB_CNTL)] = 0x1900c6;
+        reg[REG(DMU, DC_I2C_ARBITRATION)] = 1, reg[REG(DMU, DMCUB_CNTL)] = 0x1900c6;
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
     }
@@ -517,16 +518,47 @@ int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; }
 bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
     const std::string path = std::string(dir) + "/card";
     if (!pectin::amdgpu::gfx10_write_card(bus, dir, {0x400, 0, 10000, 50000, 80000}, path.c_str())) return false;
+    const std::string low = "\nvram_mib 12272\nlow_vram_mib " + std::to_string(std::min<uint64_t>(kHost >> 20, 4096)) + "\n";
     std::string text;
     char line[256];
     FILE *f = fopen(path.c_str(), "r");
     while (f && fgets(line, sizeof line, f)) text += line;
     if (f) fclose(f);
-    for (const char *want : {"\ngc_version 10 3 2\n", "\ndevice 0x73df 0xc1 0\n", "\nvram_mib 12272\nlow_vram_mib 2892\n", "\nnum_gl2c 12\n",
+    for (const char *want : {"\ngc_version 10 3 2\n", "\ndevice 0x73df 0xc1 0\n", low.c_str(), "\nnum_gl2c 12\n",
                              "\nnum_sa_per_se 2\n", "\nwgps 0 0 0x1f\n", "\nwgps 0 1 0x17\n", "\nwgps 1 1 0x1f\n",
                              "\nrb_mask 0xffdf\n", "\ntcc_disabled 0x20000\n", "\nclocks_10khz 10000 50000 80000\n"})
         if (text.find(want) == std::string::npos) return printf("SIM: the description lacks%s%s", want, text.c_str()), false;
     return true;
+}
+
+// What the Pi's mirror does with the 1920x1080 picture: flips, the cursor, and the hot-plug pin.
+bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu::Gfx10Vbios &vbios) {
+    pectin::amdgpu::Gfx10Screen s;
+    const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
+    if (pectin::amdgpu::gfx10_display_port(bus, vbios) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.pipe || s.hpd != 3 ||
+        s.width != 1920 || s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home ||
+        s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536)) // the hub's timer runs at 50 MHz
+        return false;
+    uint32_t &inUse = c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE)];
+    inUse = uint32_t(home);
+    if (pectin::amdgpu::gfx10_flip_pending(bus, s)) return false;
+    pectin::amdgpu::gfx10_flip(bus, s, other);
+    if (!pectin::amdgpu::gfx10_flip_pending(bus, s) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.shown != other) return false;
+    inUse = uint32_t(other);
+    if (pectin::amdgpu::gfx10_flip_pending(bus, s)) return false;
+    pectin::amdgpu::gfx10_flip(bus, s, home), inUse = uint32_t(home);
+    pectin::amdgpu::gfx10_cursor(bus, s, other, -5, 600);
+    const bool drawn = c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 && c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] == 0x21 &&
+                       c.reg[REG(DMU, CURSOR0_0_CURSOR_SURFACE_ADDRESS)] == uint32_t(other) &&
+                       c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] == 600 && c.reg[REG(DMU, CURSOR0_0_CURSOR_HOT_SPOT)] == 5u << 16;
+    pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
+    if (!drawn || c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 || c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] & 1) return false;
+    uint32_t &pin = c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)];
+    const uint32_t before = pin;
+    pin = 0;
+    const bool gone = !pectin::amdgpu::gfx10_plugged(bus, s);
+    pin = before;
+    return gone && pectin::amdgpu::gfx10_plugged(bus, s);
 }
 
 // The HDMI port as this card's VBIOS lists it, then the display firmware and its commands.
@@ -560,8 +592,13 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     c.display.clear();
     c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
     c.reg[REG(DMU, DENTIST_DISPCLK_CNTL)] = 0x4c194c4c, c.reg[REG(DMU, DIG0_HDMI_CONTROL)] = 0x00010011;
-    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) || c.display != std::vector<uint32_t>(want.begin() + 5, want.end()) ||
-        !is({{REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0x00c00840},
+    // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
+    std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
+    for (uint32_t i = 0; i < 5; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
+    first.insert(first.end(), want.begin() + 5, want.end());
+    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) || c.display != first ||
+        !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
+             {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0x00c00840},
              {REG(DMU, OTG0_OTG_H_SYNC_A), 0x002c0000}, {REG(DMU, OTG0_OTG_V_TOTAL), 1124},
              {REG(DMU, OTG0_OTG_V_BLANK_START_END), 0x00290461}, {REG(DMU, OTG0_OTG_V_SYNC_A), 0x00050000},
              {REG(DMU, OTG0_OTG_VSTARTUP_PARAM), 13}, {REG(DMU, OTG0_OTG_VUPDATE_PARAM), 0x01400226},
@@ -571,6 +608,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
              {REG(DMU, DPG0_DPG_DIMENSIONS), 0x07800438}, {REG(DMU, DSCL0_RECOUT_SIZE), 0x04380780},
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
+    if (!check_screen(c, bus, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // 4K at 60 Hz: 594 MHz, HDMI mode, scrambled at both ends, the display clocks raised with the SMU's consent
     c.display.clear();
     const std::vector<uint32_t> fast{1, 60, 0x04020000, 0, 0x104, 2, 16, 5940000, 0x00031e14, 0,
@@ -607,6 +645,21 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
              {REG(DMU, DSCL0_SCL_HORZ_FILTER_SCALE_RATIO), uint32_t((1280ull << 19) / 2700) << 5},
              {REG(DMU, DSCL0_SCL_TAP_CONTROL), 0x1111}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0}}))
         return false;
+    // A host whose desktop takes the size: the best mode without scrambling, a chosen one, 1080p, and none without a change
+    const auto follows = [&](bool own, const pectin::amdgpu::ModeRequest &r, uint32_t width, uint32_t clock) {
+        wf_display d{};
+        windfall::Mode m{};
+        const int failed = pectin::amdgpu::gfx10_modeset(bus, dir, vbios, own, r, &d);
+        return !failed && d.count == (width ? 1 : 0) &&
+               (!width || (d.modes[0].hdisplay == width && d.modes[0].clock == clock &&
+                           windfall::detailed_timing(d.edid + 54, m) && m.hdisplay == width && m.clock == clock));
+    };
+    if (!follows(false, {}, 2560, 241500) || c.scdc[0x20] || !follows(false, {1920, 1080, 60}, 1920, 148500) ||
+        !follows(true, {}, 1920, 148500) || !follows(false, {3840, 2160, 60}, 0, 0))
+        return false;
+    c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0;
+    if (!follows(false, {}, 0, 0)) return false;
+    c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
     // 1440p, whose vertical sync is negative, unscrambled again; then a mode the monitor doesn't list
     return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
            is({{REG(DMU, OTG0_OTG_H_SYNC_A_CNTL), 0}, {REG(DMU, OTG0_OTG_V_SYNC_A_CNTL), 1},
@@ -631,8 +684,48 @@ bool check_modes() {
     return !windfall::read_monitor(old.data(), old.size(), m);
 }
 
+// Which size several monitors share, and the EDID that hands it to a host.
+bool check_shared_mode() {
+    using windfall::Mode;
+    const Mode hd = {148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, false, false};
+    const Mode hd50 = {148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, false, false};
+    const Mode qhd = {241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, false, true};
+    const Mode uhd30 = {297000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, false, false};
+    windfall::Monitor full, quad, ultra, plain;
+    full.width = 1920, full.height = 1080, full.modes = {hd50, hd};
+    quad.width = 2560, quad.height = 1440, quad.modes = {qhd, hd50};
+    ultra.width = 3840, ultra.height = 2160, ultra.modes = {uhd30, hd, qhd};
+    plain.modes = {hd};
+    Mode m{};
+    const auto is = [&](const std::vector<windfall::Monitor> &all, size_t mine, const Mode &want) {
+        return windfall::shared_mode(all, mine, m) && m.clock == want.clock && m.htotal == want.htotal;
+    };
+    if (!is({full}, 0, hd) || !is({quad}, 0, qhd) || !is({ultra}, 0, qhd) || !is({plain, quad}, 1, hd50)) return false;
+    if (!is({full, quad}, 0, hd) || !is({full, quad}, 1, hd50) || !is({quad, ultra}, 1, qhd)) return false;
+    quad.modes = {qhd};
+    if (windfall::shared_mode({full, quad}, 0, m)) return false;
+    const std::vector<uint8_t> own = Card::edid();
+    for (const uint8_t *e : {static_cast<const uint8_t *>(nullptr), own.data()}) {
+        uint8_t out[128];
+        windfall::Monitor back;
+        windfall::one_mode_edid(e, qhd, out);
+        if (!windfall::read_monitor(out, sizeof out, back) || back.width != 2560 || !out[8]) return false;
+        if (e && (memcmp(out + 8, e + 8, 4) || strcmp(back.name, "Sim 4K"))) return false;
+        Mode same;
+        if (!windfall::detailed_timing(out + 54, same) || same.clock != qhd.clock || same.hsync_end != qhd.hsync_end ||
+            same.htotal != qhd.htotal || same.vsync_start != qhd.vsync_start || same.vsync_end != qhd.vsync_end ||
+            same.vtotal != qhd.vtotal || same.nhsync || !same.nvsync) return false;
+        Mode smaller = qhd;
+        smaller.vdisplay = 1080;
+        uint8_t other[128];
+        windfall::one_mode_edid(e, smaller, other);
+        if (memcmp(out + 8, other + 8, 4) || !memcmp(out + 12, other + 12, 4)) return false; // another serial number
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 2) return fprintf(stderr, "usage: gfx10_sim DIR\n"), 2;
+    if (argc < 2 || argc > 3) return fprintf(stderr, "usage: gfx10_sim DIR [pi]\n"), 2;
     make_firmware(argv[1]);
     if (pectin::amdgpu::gfx10_firmware_check(argv[1])) return 1;
     // The VBIOS's power tables with one value each to look for: sizes as on a RX 6700 XT, the rest made up
@@ -643,7 +736,9 @@ int main(int argc, char **argv) {
     memcpy(&sku[802 + offsetof(PPTable_t, SocketPowerLimitAc)], &watts, sizeof watts);
     board[0] = 296 & 0xff, board[1] = 296 >> 8;
     board[4 + offsetof(PPTable_t, GpioScl) - offsetof(PPTable_t, I2cControllers)] = 0x5c;
+    if (argc > 2 && !strcmp(argv[2], "pi")) kHost = 1ull << 36, kHostBytes = 16ull << 30;
     unsigned failed = 0;
+    if (!check_shared_mode()) printf("SIM FAIL: one size for several monitors\n"), ++failed;
     if (!check_modes()) printf("SIM FAIL: the modes of an EDID\n"), ++failed;
     for (int f = 0; f < kFaults; ++f) {
         printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);

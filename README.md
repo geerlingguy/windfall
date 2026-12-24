@@ -11,12 +11,12 @@ hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and
 
 No card had an added power limit. Higher is better.
 
-| Benchmark | Pi 5, RX 580 8 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
-|---|---:|---:|---:|
-| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
-| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 423.9 | 1179.5 |
-| Llama 3.2 3B token generation (tokens/s) | 59.0 | 62.7 | 123.8 |
-| Desktop frames while a window moves (capped at 60 fps) | About 60 | 57-58 | 57-59 |
+| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB |
+|---|---:|---:|---:|---:|
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) |
+| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 423.9 | 1179.5 |
+| Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 62.7 | 123.8 |
+| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 | 57-59 |
 
 <sup>1</sup> Probably far too low: this run is from before Windfall stopped copying buffers needlessly
 ([#48](https://github.com/geerlingguy/windfall/pull/48), [#56](https://github.com/geerlingguy/windfall/pull/56)), and the
@@ -35,7 +35,7 @@ Tested cards:
 
 | | RX 460 | RX 580 | RX 6700 XT |
 |---|:---:|:---:|:---:|
-| Raspberry Pi 5 | ✅ | ✅ | Untested |
+| Raspberry Pi 5 | ✅ | ✅ | ✅ |
 | Ampere Altra | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ |
 | Changing resolution in macOS | ❌ | ❌ | ✅ |
@@ -62,7 +62,7 @@ Other cards may work but are not yet verified.
 
 You need:
 
-- A Polaris card
+- A Polaris card or an RX 6700 XT
 - macOS 27.2.1 (26B131) on a Pectin or Malum main branch from Dec 22, 2026 or later
 - For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port
 
@@ -90,6 +90,7 @@ Metal compute apps can now use the card. Check it with `/usr/local/windfall/pola
 | Put it back after a Pectin or Malum update | `sudo windfall install`, then restart |
 | Show the desktop on the card's HDMI port | `sudo windfall mirror on` |
 | Let the card draw the desktop (needs a [recording](#card-recording); keep the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
+| The same on an RX 6700 XT, which needs no recording | `sudo windfall desktop on`, then restart |
 | Go back to the Pi's GPU for the desktop | `sudo windfall desktop off`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
 

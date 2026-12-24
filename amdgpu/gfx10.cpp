@@ -1460,7 +1460,8 @@ uint32_t clear_underflow(const Gpu &g, uint32_t pipe) {
 // generator off; UEFI's timing, HDMI link and scaler setup all stay (macos-on-ampere navi-si-10). Without a mode of UEFI's
 // (no monitor at power-on), or with one this code can't show, or if own is true, it sets 1920x1080 itself: a monitor
 // connected later then just shows the desktop.
-int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want) {
+int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want,
+                  wf_display *follow) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
     int pipe = -1;
@@ -1478,11 +1479,21 @@ int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bo
     if (pipe < 0) printf("UEFI set no display mode on this card\n");
     windfall::Mode mode = *windfall::cta_mode(16); // 1920x1080 at 60 Hz
     windfall::Monitor monitor;
+    std::vector<uint8_t> edid;
     bool listed = false;
+    if (follow && !want.width && !own) {
+        Hdmi port{};
+        if (open_hdmi(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {
+            windfall::Monitor fits = monitor;
+            fits.modes.clear();
+            for (const windfall::Mode &m : usable_modes(monitor)) // the host's own port has no scrambling without a monitor
+                if (m.clock <= kUnscrambledMax) fits.modes.push_back(m);
+            listed = windfall::shared_mode({fits}, 0, mode);
+        }
+    }
     if (want.width) {
         Hdmi port{};
-        std::vector<uint8_t> edid;
-        if (!find_hdmi(vbios, port) || !monitor_there(g, port) || !read_monitor(g, port, monitor, edid))
+        if (!open_hdmi(g, vbios, port) || !monitor_there(g, port) || !read_monitor(g, port, monitor, edid))
             return printf("No monitor to take a mode from\n"), 1;
         for (const windfall::Mode &m : usable_modes(monitor)) {
             const uint32_t hz = (m.millihertz() + 500) / 1000;
@@ -1497,6 +1508,14 @@ int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bo
         if (!set_mode(g, fwDir, vbios, mode, listed ? &monitor : nullptr)) return 1;
         pipe = 0;
         if (!shown()) return 1;
+        if (follow && mode.clock <= kUnscrambledMax) {
+            *follow = {};
+            follow->count = 1;
+            follow->modes[0] = {mode.clock, mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal,
+                                mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal,
+                                uint32_t(mode.nhsync) | uint32_t(mode.nvsync) << 1};
+            windfall::one_mode_edid(edid.empty() ? nullptr : edid.data(), mode, follow->edid);
+        }
     }
     const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
     for (uint32_t y = 0; y < h; ++y)
@@ -1520,7 +1539,7 @@ int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bo
 int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds) {
     Gpu g(bus);
     Hdmi port{};
-    if (!open_gpu(g, false) || !find_hdmi(vbios, port)) return 1;
+    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return 1;
     std::vector<uint8_t> known;
     std::vector<windfall::Mode> modes;
     windfall::Monitor monitor;
@@ -1605,7 +1624,7 @@ int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
     Gpu g(bus);
     Hdmi port{};
-    if (!open_gpu(g, false) || !find_hdmi(vbios, port)) return 1;
+    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return 1;
     printf("HDMI port: link %u, hot-plug pin %u, DDC line %u; %s\n", port.phy, port.hpd + 1, port.ddc + 1,
            monitor_there(g, port) ? "a monitor is connected" : "no monitor");
     windfall::Monitor m;
@@ -1622,10 +1641,83 @@ int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios) {
     return 0;
 }
 
+int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios) {
+    Gpu g(bus);
+    Hdmi port{};
+    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return 1;
+    const bool there = monitor_there(g, port);
+    printf("Connector 0: HDMI, link %u, DDC line %u, HPD %u%s\n    HPD pin %s\n", port.phy, port.ddc + 1, port.hpd + 1,
+           there ? ", monitor present" : "", there ? "HIGH" : "low");
+    return 0;
+}
+
+bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
+    Gpu g(bus);
+    Hdmi port{};
+    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port)) return false;
+    uint32_t pipe = 0;
+    while (pipe < 6 && !(g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1)) ++pipe; // OTG_CURRENT_MASTER_EN_STATE
+    if (pipe == 6) return printf("The card shows no picture: run 'modeset' first\n"), false;
+    const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
+    out = {pipe, port.hpd, size & 0xffff, size >> 16, g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff,
+           g.rd(DCN_REG(HUBPREQ, REF_FREQ_TO_PIX_FREQ, pipe)) >> 3, // from 2.19
+           g.mc(kScanout), uint64_t(g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe))) << 32 |
+                               g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe))};
+    if (out.width && out.height && out.pitch >= out.width) return true;
+    printf("The card's picture has an odd size: %ux%u, pitch %u\n", out.width, out.height, out.pitch);
+    return false;
+}
+
+void gfx10_flip(const Bus &bus, const Gfx10Screen &s, uint64_t mc) {
+    const Gpu g(bus);
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, s.pipe), uint32_t(mc >> 32)); // the low half latches both
+    g.wr(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, s.pipe), uint32_t(mc));
+}
+
+bool gfx10_flip_pending(const Bus &bus, const Gfx10Screen &s) { // hubp2_is_flip_pending
+    const Gpu g(bus);
+    return (g.rd(DCN_REG(HUBPREQ, DCSURF_FLIP_CONTROL, s.pipe)) >> 8 & 1) || // SURFACE_FLIP_PENDING
+           g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_EARLIEST_INUSE, s.pipe)) !=
+               g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, s.pipe));
+}
+
+// The values of kernel/windfall_accel.cpp's hw_cursor, after dcn20_hubp.c and dcn20_dpp.c.
+void gfx10_cursor(const Bus &bus, const Gfx10Screen &s, uint64_t mc, int32_t x, int32_t y) {
+    const Gpu g(bus);
+#define CURSOR(name) (REG(DMU, CURSOR0_0_##name) + s.pipe * (mmCURSOR0_1_CURSOR_CONTROL - mmCURSOR0_0_CURSOR_CONTROL))
+    // CURSOR_ENABLE, premultiplied, 128 pixels a row, CURSOR_LINES_PER_CHUNK
+    constexpr uint32_t on = 1u | 2u << 8 | 1u << 16 | 3u << 24, mode = 7u << 4, premultiplied = 2u << 4;
+    constexpr int32_t last = int32_t(kGfx10CursorSide) - 1;
+    const uint32_t blend = DCN_REG(CNVC_CUR, CURSOR0_CONTROL, s.pipe);
+    if (!mc) {
+        g.wr(CURSOR(CURSOR_CONTROL), on & ~1u);
+        g.wr(blend, g.rd(blend) & ~1u);
+        return;
+    }
+    // The position is unsigned: a cursor past the left or top edge moves its hot spot instead
+    const uint32_t hx = uint32_t(std::clamp(-x, 0, last)), hy = uint32_t(std::clamp(-y, 0, last));
+    const uint32_t px = uint32_t(std::max(x, 0)), py = uint32_t(std::max(y, 0));
+    g.wr(CURSOR(CURSOR_SURFACE_ADDRESS_HIGH), uint32_t(mc >> 32));
+    g.wr(CURSOR(CURSOR_SURFACE_ADDRESS), uint32_t(mc));
+    g.wr(CURSOR(CURSOR_SIZE), kGfx10CursorSide << 16 | kGfx10CursorSide);
+    g.wr(DCN_REG(HUBPREQ, CURSOR_SETTINGS, s.pipe), 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST
+    g.wr(CURSOR(CURSOR_POSITION), px << 16 | py);
+    g.wr(CURSOR(CURSOR_HOT_SPOT), hx << 16 | hy);
+    g.wr(CURSOR(CURSOR_DST_OFFSET), uint32_t(uint64_t(px) * s.hubPerPixel >> 16));
+    g.wr(blend, (g.rd(blend) & ~mode) | premultiplied | 1u);
+    g.wr(CURSOR(CURSOR_CONTROL), on);
+#undef CURSOR
+}
+
+bool gfx10_plugged(const Bus &bus, const Gfx10Screen &s) {
+    const Gpu g(bus);
+    return g.rd(DCN_REG(HPD, DC_HPD_INT_STATUS, s.hpd)) >> 1 & 1;
+}
+
 int gfx10_display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on) {
     Gpu g(bus);
     Hdmi port{};
-    if (!open_gpu(g, false) || !find_hdmi(vbios, port) || !start_dmub(g, fwDir, vbios)) return 1;
+    if (!open_gpu(g, false) || !open_hdmi(g, vbios, port) || !start_dmub(g, fwDir, vbios)) return 1;
     constexpr uint32_t kHz = 148500; // CEA-861 1920x1080 at 60 Hz, UEFI's mode
     const uint32_t otg = REG(DMU, OTG0_OTG_CONTROL);
     bool ok;
