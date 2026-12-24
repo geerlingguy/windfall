@@ -29,7 +29,7 @@ The binary lands in `build/windfall-amdgpu`. Copy it to the Pi.
 | `sudo windfall-amdgpu gfx-init` | Brings the GPU up like `gfx-test`, without the tests, then hands the GFX ring to the kernel's `PectinPolarisAccelerator`. Run it again after `gfx-test` or `run-kernel`, which restart the ring behind the kernel's back. |
 | `windfall-amdgpu client-run FILE.paco` | No root needed. After `gfx-init`, runs the same checks as `run-kernel` through `PectinPolarisAccelerator`: the tool maps only VRAM, writes indirect buffers into a 4 MiB client area and submits them to the kernel's ring. |
 
-Options: `--connector N`, `--mode edid|desktop|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
+Options: `--connector N`, `--mode edid|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
 
 For `play`, convert a video you have on the Mac with ffmpeg. The default input is 480×360, 1 bit per pixel at 30 fps:
 
@@ -78,13 +78,11 @@ A monitor without a readable EDID counts as 1080p only. The limit is 340 MHz on 
 fit, 4K at 60 Hz does not) and 165 MHz on DVI. `modeset` then tells the kernel the size of CRTC 0, and Pectin runs the
 desktop at it while HDMI0 is empty, also after `--mode 720p`. A monitor in HDMI0 keeps its own size.
 
-System Settings > Displays then offers the monitor's sizes. Picking one ends the mirror with status 3, and `desk-auto.sh`
-runs `modeset --mode desktop`, which sets the card to the desktop's size. If the monitor doesn't list that size, an
-RX 6700 XT enlarges the picture in the monitor's best mode, and a Polaris card shows it in the corner. Replugging the
-monitor goes back to the best size.
+System Settings > Displays offers smaller sizes. macOS then keeps the display's timing and draws smaller frames, which an
+RX 6700 XT enlarges to the monitor's mode.
 
-Known gaps: the Pi's desktop keeps the refresh rate `modeset` chose for a size, and there are no separate desktops per
-monitor.
+Known gaps: a Polaris card doesn't enlarge them (they are in the corner), macOS cannot set another of the card monitor's
+modes, and there are no separate desktops per monitor.
 The real fix is to make the card a native
 display, an IOMobileFramebuffer service with mode setting in the kernel.
 

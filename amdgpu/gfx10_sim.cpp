@@ -537,7 +537,7 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
     const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
     if (pectin::amdgpu::gfx10_display_port(bus, vbios) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.pipe || s.hpd != 3 ||
         s.width != 1920 || s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home ||
-        s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536)) // the hub's timer runs at 50 MHz
+        s.modeWidth != 1920 || s.modeHeight != 1080 || s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536)) // the hub's timer runs at 50 MHz
         return false;
     uint32_t &inUse = c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE)];
     inUse = uint32_t(home);
@@ -553,6 +553,16 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
                        c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] == 600 && c.reg[REG(DMU, CURSOR0_0_CURSOR_HOT_SPOT)] == 5u << 16;
     pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
     if (!drawn || c.reg[REG(DMU, CURSOR0_0_CURSOR_CONTROL)] & 1 || c.reg[REG(DMU, CNVC_CUR0_CURSOR0_CONTROL)] & 1) return false;
+    // A desktop of 1024x768, enlarged, and its cursor in its own pixels; a mirror that starts then still knows the mode
+    if (!pectin::amdgpu::gfx10_frame(bus, s, 1024, 768) || pectin::amdgpu::gfx10_frame(bus, s, 2560, 1440)) return false;
+    pectin::amdgpu::gfx10_cursor(bus, s, other, 512, 100);
+    if (c.reg[REG(DMU, DSCL0_RECOUT_SIZE)] != (1080u << 16 | 1440) || c.reg[REG(DMU, DSCL0_RECOUT_START)] != 240 ||
+        c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH)] != 1024 || c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] != (512u << 16 | 100) ||
+        c.reg[REG(DMU, CURSOR0_0_CURSOR_DST_OFFSET)] != uint32_t(uint64_t(720) * s.hubPerPixel >> 16) ||
+        !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.width != 1024 || s.height != 768 || s.modeWidth != 1920 ||
+        s.modeHeight != 1080 || !pectin::amdgpu::gfx10_frame(bus, s, 1920, 1080) || s.width != 1920 || s.pitch != 1920)
+        return false;
+    pectin::amdgpu::gfx10_cursor(bus, s, 0, 0, 0);
     uint32_t &pin = c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)];
     const uint32_t before = pin;
     pin = 0;
@@ -650,24 +660,13 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
         wf_display d{};
         windfall::Mode m{};
         const int failed = pectin::amdgpu::gfx10_modeset(bus, dir, vbios, own, r, &d);
-        return !failed && (d.count != 0) == (width != 0) &&
+        return !failed && d.count == (width ? 1 : 0) &&
                (!width || (d.modes[0].hdisplay == width && d.modes[0].clock == clock &&
                            windfall::detailed_timing(d.edid + 54, m) && m.hdisplay == width && m.clock == clock));
     };
     if (!follows(false, {}, 2560, 241500) || c.scdc[0x20] || !follows(false, {1920, 1080, 60}, 1920, 148500) ||
         !follows(true, {}, 1920, 148500) || !follows(false, {3840, 2160, 60}, 0, 0))
         return false;
-    // The size macOS picked: a mode of the monitor, or frames enlarged in its best one; the monitor's ID stays
-    wf_display best{}, listed{}, enlarged{};
-    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {}, &best) ||
-        pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1080, 0, true}, &listed) ||
-        !is({{REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, DSCL0_RECOUT_SIZE), 1080u << 16 | 1920}}) ||
-        pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1024, 768, 0, true}, &enlarged) ||
-        !is({{REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), 768u << 16 | 1024}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1024},
-             {REG(DMU, DSCL0_RECOUT_SIZE), 1440u << 16 | 1920}, {REG(DMU, DSCL0_RECOUT_START), 320}}) ||
-        best.count < 2 || listed.modes[0].hdisplay != 1920 || enlarged.modes[0].hdisplay != 1024 ||
-        memcmp(best.edid + 8, listed.edid + 8, 10) || memcmp(best.edid + 8, enlarged.edid + 8, 10))
-        return printf("SIM: a size picked in macOS\n"), false;
     c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0;
     if (!follows(false, {}, 0, 0)) return false;
     c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
@@ -709,19 +708,17 @@ bool check_shared_mode() {
     plain.modes = {hd};
     Mode m{};
     const auto is = [&](const std::vector<windfall::Monitor> &all, size_t mine, const Mode &want) {
-        const std::vector<Mode> sizes = windfall::shared_modes(all, mine);
-        if (!sizes.empty()) m = sizes[0];
-        return !sizes.empty() && m.clock == want.clock && m.htotal == want.htotal;
+        return windfall::shared_mode(all, mine, m) && m.clock == want.clock && m.htotal == want.htotal;
     };
     if (!is({full}, 0, hd) || !is({quad}, 0, qhd) || !is({ultra}, 0, qhd) || !is({plain, quad}, 1, hd50)) return false;
     if (!is({full, quad}, 0, hd) || !is({full, quad}, 1, hd50) || !is({quad, ultra}, 1, qhd)) return false;
     quad.modes = {qhd};
-    if (!windfall::shared_modes({full, quad}, 0).empty()) return false;
+    if (windfall::shared_mode({full, quad}, 0, m)) return false;
     const std::vector<uint8_t> own = Card::edid();
     for (const uint8_t *e : {static_cast<const uint8_t *>(nullptr), own.data()}) {
         uint8_t out[128];
         windfall::Monitor back;
-        windfall::monitor_edid(e, {qhd}, windfall::size_id(qhd), out);
+        windfall::one_mode_edid(e, qhd, out);
         if (!windfall::read_monitor(out, sizeof out, back) || back.width != 2560 || !out[8]) return false;
         if (e && (memcmp(out + 8, e + 8, 4) || strcmp(back.name, "Sim 4K"))) return false;
         Mode same;
@@ -731,23 +728,8 @@ bool check_shared_mode() {
         Mode smaller = qhd;
         smaller.vdisplay = 1080;
         uint8_t other[128];
-        windfall::monitor_edid(e, {smaller}, windfall::size_id(smaller), other);
+        windfall::one_mode_edid(e, smaller, other);
         if (memcmp(out + 8, other + 8, 4) || !memcmp(out + 12, other + 12, 4)) return false; // another serial number
-        // Several sizes; then macOS picks one of them, and one that isn't listed: the same monitor, that size first
-        const wf_display all = windfall::monitor_offer(e, qhd, {qhd, hd, windfall::kDmt[4], windfall::kCta[0].mode}, 7);
-        const auto offers = [&](const wf_display &d, uint32_t w, uint32_t h, size_t count) {
-            windfall::Monitor t;
-            uint8_t sum = 0;
-            for (const uint8_t b : d.edid) sum = uint8_t(sum + b);
-            return !sum && d.count == count && d.modes[0].hdisplay == w && d.modes[0].vdisplay == h &&
-                   windfall::read_monitor(d.edid, sizeof d.edid, t) && t.width == w && t.height == h &&
-                   windfall::mode_of_size(t.modes, 1920, 1080) &&
-                   windfall::mode_of_size(t.modes, 1600, 900) && windfall::mode_of_size(t.modes, 1280, 720) &&
-                   !memcmp(d.edid + 8, all.edid + 8, 10) && (!e || !strcmp(t.name, "Sim 4K"));
-        };
-        if (!offers(all, 2560, 1440, 4) || !offers(windfall::picked_offer(all, 1280, 720), 1280, 720, 4) ||
-            !offers(windfall::picked_offer(all, 1024, 768), 1024, 768, 5))
-            return printf("SIM: the sizes offered to macOS\n"), false;
     }
     return true;
 }

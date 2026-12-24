@@ -770,22 +770,18 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     windfall::Mode mode = *windfall::cta_mode(16); // 1920x1080 at 60 Hz
     windfall::Monitor monitor;
     std::vector<uint8_t> edid;
-    bool listed = false, enlarge = false;
-    std::vector<windfall::Mode> sizes; // for the host's desktop
-    if (follow && !own) {
+    bool listed = false;
+    if (follow && !want.width && !own) {
         Hdmi port{};
         if (open_hdmi(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {
             windfall::Monitor fits = monitor;
             fits.modes.clear();
             for (const windfall::Mode &m : usable_modes(monitor)) // the host's own port has no scrambling without a monitor
                 if (m.clock <= kUnscrambledMax) fits.modes.push_back(m);
-            sizes = windfall::shared_modes({fits}, 0);
+            listed = windfall::shared_mode({fits}, 0, mode);
         }
-        const windfall::Mode *picked = want.picked ? windfall::mode_of_size(sizes, want.width, want.height) : nullptr;
-        if (!sizes.empty() && (want.picked || !want.width)) mode = picked ? *picked : sizes[0], listed = true;
-        enlarge = want.picked && !picked;
     }
-    if (want.width && !want.picked) {
+    if (want.width) {
         Hdmi port{};
         if (!open_hdmi(g, vbios, port) || !monitor_there(g, port) || !read_monitor(g, port, monitor, edid))
             return printf("No monitor to take a mode from\n"), 1;
@@ -798,16 +794,19 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
         if (!listed) return printf("The monitor does not list %ux%u%s\n", want.width, want.height, want.hz ? " at that rate" : ""), 1;
     }
     if (DCN32) own = true, pipe = -1; // UEFI's setup of Navi 32 isn't one this code goes on with
-    if (own || listed || enlarge || pipe < 0 || !shown()) {
+    if (own || listed || pipe < 0 || !shown()) {
         if (pipe > 0) return printf("UEFI's mode runs on pipe %d, not pipe 0\n", pipe), 1;
         if (!set_mode(g, fwDir, vbios, mode, listed ? &monitor : nullptr)) return 1;
         pipe = 0;
-        enlarge = enlarge && set_frame(g, mode, want.width, want.height);
         if (!shown()) return 1;
-        if (follow && mode.clock <= kUnscrambledMax)
-            *follow = windfall::monitor_offer(edid.empty() ? nullptr : edid.data(),
-                                              enlarge ? windfall::plain_mode(want.width, want.height) : mode, sizes,
-                                              windfall::size_id(want.picked && !sizes.empty() ? sizes[0] : mode));
+        if (follow && mode.clock <= kUnscrambledMax) {
+            *follow = {};
+            follow->count = 1;
+            follow->modes[0] = {mode.clock, mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal,
+                                mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal,
+                                uint32_t(mode.nhsync) | uint32_t(mode.nvsync) << 1};
+            windfall::one_mode_edid(edid.empty() ? nullptr : edid.data(), mode, follow->edid);
+        }
     }
     const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
     for (uint32_t y = 0; y < h; ++y)

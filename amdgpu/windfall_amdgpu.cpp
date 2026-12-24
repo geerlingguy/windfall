@@ -431,23 +431,9 @@ uint32_t kernel_caps() {
     return ok ? uint32_t(info[8]) : 0;
 }
 
-// Tells the kernel which monitor the card has, for a host that takes its size (WF_CAP_DISPLAY). The mirror reads the last
-// offer from kOffer: it has to renew it as soon as macOS picks a size.
-constexpr const char *kOffer = "/var/run/windfall-monitor";
-bool last_offer(wf_display &d) {
-    FILE *f = fopen(kOffer, "rb");
-    const bool ok = f && fread(&d, sizeof d, 1, f) == 1 && d.count && d.count <= WF_DISPLAY_MAX_MODES;
-    if (f) fclose(f);
-    return ok;
-}
+// Tells the kernel which monitor the card has, for a host that takes its size (WF_CAP_DISPLAY).
 void offer_monitor(const wf_display &d) {
     if (!(kernel_caps() & WF_CAP_DISPLAY)) return;
-    unlink(kOffer);
-    if (!d.count) return;
-    if (FILE *f = fopen(kOffer, "wb")) {
-        const bool ok = fwrite(&d, sizeof d, 1, f) == 1;
-        if (fclose(f) || !ok) unlink(kOffer);
-    }
     const io_connect_t conn = open_accelerator();
     const uint64_t in[2] = {WF_DISPLAY_MODES, 0};
     uint64_t out[2] = {};
@@ -455,19 +441,7 @@ void offer_monitor(const wf_display &d) {
     const kern_return_t kr = IOConnectCallMethod(conn, WF_SEL_DISPLAY, in, 2, &d, sizeof d, out, &n, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) printf("  the kernel did not take the monitor's size: 0x%x\n", kr);
-    else printf("  a desktop without a monitor of its own now takes %ux%u; %u sizes to pick from\n", d.modes[0].hdisplay,
-                d.modes[0].vdisplay, d.count);
-}
-
-// The size of the host's desktop now; false if the host does not say.
-bool desktop_size(uint32_t &w, uint32_t &h) {
-    const io_connect_t conn = open_accelerator();
-    uint64_t v[8] = {};
-    uint32_t n = 8;
-    const bool ok = IOConnectCallScalarMethod(conn, WF_SEL_SCANOUT, nullptr, 0, v, &n) == KERN_SUCCESS;
-    IOServiceClose(conn);
-    w = uint32_t(v[1]), h = uint32_t(v[1] >> 32);
-    return ok && w && h;
+    else printf("  a desktop without a monitor of its own now takes %ux%u\n", d.modes[0].hdisplay, d.modes[0].vdisplay);
 }
 
 // True once gfx-init has given the kernel a running GPU (INFO out[0]).
@@ -703,7 +677,7 @@ int host_test(int steps) {
 // retrains it). Needs gfx-init (the kernel owns the ring); any user may do this.
 namespace dmadesk {
 // Navi 22's picture; null on Polaris, whose registers this file has itself.
-const pectin::amdgpu::Gfx10Screen *g_navi = nullptr;
+pectin::amdgpu::Gfx10Screen *g_navi = nullptr;
 pectin::amdgpu::Bus g_naviBus{};
 constexpr uint32_t kDmaData = 0x50, kNop = 0x10, kIbBytes = 64u << 10, kPiece = 1u << 20;
 constexpr uint32_t pk3(uint32_t op, uint32_t n) { return 3u << 30 | (n & 0x3fff) << 16 | op << 8; }
@@ -1103,8 +1077,16 @@ struct RxsFollower {
         }
     }
 
+    // The size of the frames WindowServer publishes, if they are the desktop's
+    bool size(uint32_t &W, uint32_t &H) const {
+        if (!live(f ? f->width : 0, f ? f->height : 0, f ? f->pitch / 4 : 0)) return false;
+        W = f->width, H = f->height;
+        return true;
+    }
+    uint64_t leftGen = 0, leftHead = 0; // buffers let go of, for a desktop of another size
     // WindowServer publishes frames for a display of this size, and its process is alive
     bool live(uint32_t W, uint32_t H, uint32_t pitchPx) const {
+        if (f && leftGen && f->generation == leftGen && f->head == leftHead) return false;
         if (!f || f->magic != RV_RXS_MAGIC || f->version != RV_RXS_VERSION || !f->active) return false;
         if (f->width != W || f->height != H || f->pitch != pitchPx * 4 || f->format != 0) return false;
         const int pid = f->pid;
@@ -1148,7 +1130,15 @@ struct RxsFollower {
         }
         open(now);
         if (ack) __atomic_store_n(&ack->beat, mach_absolute_time(), __ATOMIC_RELEASE);
+        if (f && gen && swap && f->other && f->other == (swap & 0xffffffff) && !(leftGen == gen && leftHead == f->head)) {
+            printf("  WindowServer draws the desktop at another size\n");
+            leftGen = gen, leftHead = f->head;
+        }
         if (!ack || !live(W, H, pitchPx)) {
+            if (!on && gen && !flip_pending(dev)) { // nothing of theirs is on screen any more: they may go
+                gen = 0;
+                if (ack) __atomic_store_n(&ack->generation, 0ull, __ATOMIC_RELEASE);
+            }
             if (on) printf("  WindowServer stopped showing its own frames: mirroring the Pi's display again\n");
             on = false;
             pending = 0;
@@ -1401,12 +1391,15 @@ struct PiCopy {
 // vertical blank, so no copy is seen half done. The hidden surface is two frames old, so
 // a partial copy covers this frame's cells and the previous copy's.
 // pins: the HDMI/DVI connectors' hot-plug pins. The mirror ends when one changes, so the
-// caller (desk-auto.sh) can set the modes again. It also ends, with 3, when macOS picks another size: `modeset --mode
-// desktop` then sets the card to it.
-constexpr int kPicked = 3;
+// caller (desk-auto.sh) can set the modes again.
 int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage, const std::vector<uint32_t> &pins) {
     if (!g.aperture) return 1;
     if (!g_navi) find_clones(dev);
+    else if (g.W != g_navi->modeWidth || g.H != g_navi->modeHeight) { // left enlarged by the last mirror
+        if (pectin::amdgpu::gfx10_frame(g_naviBus, *g_navi, g_navi->modeWidth, g_navi->modeHeight))
+            g.W = g_navi->width, g.H = g_navi->height, g.pitch = g_navi->pitch;
+    }
+    const uint32_t cardW = g.W, cardH = g.H, cardPitch = g.pitch; // both surfaces have room for this
     const uint64_t rowBytes = uint64_t(g.pitch) * 4;
     // modeset puts the scanout 16 MiB into VRAM; anything else was left by a mirror that
     // was killed while it showed its second surface (freed when it exited)
@@ -1434,6 +1427,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     unsigned shown = 0;
     bool pendingSeen = false;
     uint32_t seenW = g.W, seenH = g.H; // the Pi's size in the last frame
+    uint32_t piW = 0, piH = 0;         // the Pi's display
     unsigned toClear = 0;              // surfaces with old pixels around a smaller desktop
     uint64_t lateFlips = 0;
     // cells the previous copy wrote (all ones: it was a full copy, or there was none)
@@ -1470,12 +1464,8 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     for (const uint32_t p : pins) dev.mask(mmDC_HPD_CONTROL + p, 0, 0x10000000); // the pins read low without it
     if (!pins.empty()) usleep(20000);
     const uint32_t pluggedAtStart = plugged();
-    double pinsAt = 0, sizeAt = 0;
+    double pinsAt = 0;
     unsigned pinsChanged = 0;
-    uint64_t size = 0; // the Pi's, width and height
-    bool resized = false, picked = false;
-    wf_display offered{};
-    const bool follows = (kernel_caps() & WF_CAP_DISPLAY) && last_offer(offered);
     DamageReader damage;
     RxsFollower rxs;
     PiCopy pi;
@@ -1501,18 +1491,28 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         const double t = double(now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9;
         const bool flipped = v[0] != last[0] || v[3] != last[1];
         if (flipped && frames) flips = true;
-        if (v[1] != size) {
-            const uint32_t w = uint32_t(v[1]), h = uint32_t(v[1] >> 32);
-            resized = size != 0;
-            size = v[1], sizeAt = t;
-            if (resized && follows && (w != offered.modes[0].hdisplay || h != offered.modes[0].vdisplay)) {
-                printf("  macOS changed the desktop to %ux%u\n", w, h);
-                offered = windfall::picked_offer(offered, w, h);
-                offer_monitor(offered);
-            }
+        // The Pi's display: v[1] is smaller while it enlarges frames. Without a monitor it has the card's size.
+        piW = std::max(piW, uint32_t(v[1])), piH = std::max(piH, uint32_t(v[1] >> 32));
+        if (pi.idle && !pi.taken) piW = cardW, piH = cardH;
+        // A size picked in macOS: the Pi's display would enlarge the smaller frames, so the card does. Black in between.
+        uint32_t frameW = uint32_t(v[1]), frameH = uint32_t(v[1] >> 32);
+        rxs.size(frameW, frameH);
+        if (frameW < 320 || frameH < 200 || frameW > cardW || frameH > cardH) frameW = cardW, frameH = cardH;
+        if (g_navi && !g_navi->pipe && surf[1] && (frameW != g.W || frameH != g.H)) {
+            pi.release();
+            show_cursor(dev, 0, 0, 0, 0, 0);
+            flip_taken(dev);
+            g.W = cardW, g.H = cardH, g.pitch = cardPitch;
+            g.scanMc = surf[shown ^= 1];
+            if (!clear_scanout()) return 1;
+            flip_to(dev, surf[shown]);
+            flip_taken(dev);
+            if (!pectin::amdgpu::gfx10_frame(g_naviBus, *g_navi, frameW, frameH)) return 1;
+            g.W = g_navi->width, g.H = g_navi->height, g.pitch = g_navi->pitch;
+            seenW = g.W, seenH = g.H, toClear = 0;
+            lastCopy = lastFull = -10;
+            last[0] = last[1] = lastCur[0] = ~0ull;
         }
-        // Another size than the card's that stays: not one on the way to the monitor's
-        picked = resized && follows && size != (g.W | uint64_t(g.H) << 32) && t - sizeAt >= 0.5;
         // WindowServer's own frames in VRAM: nothing to copy. Once they stop, a whole copy of the Pi's display.
         const bool rxsOn = surf[1] && rxs.step(dev, t, g.W, g.H, g.pitch, v[0], n >= 8 ? v[7] : 0);
         if (wasRxs && !rxsOn) {
@@ -1603,7 +1603,12 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         const bool curChanged = v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2];
         if (curMc && n >= 7 && (curChanged || (v[4] && t - lastCurCopy >= 0.1))) {
             const uint32_t cw = uint32_t(v[6]) & 0xffff, ch = uint32_t(v[6] >> 16) & 0xffff, cp = uint32_t(v[6] >> 32);
-            const int32_t cx = int32_t(uint32_t(v[5])), cy = int32_t(uint32_t(v[5] >> 32));
+            int32_t cx = int32_t(uint32_t(v[5])), cy = int32_t(uint32_t(v[5] >> 32));
+            if (g_navi && (g.W != piW || g.H != piH)) { // it comes in pixels of the Pi's display, after enlarging
+                const uint32_t wide = std::min(piW, g.W * piH / g.H), high = std::min(piH, g.H * piW / g.W);
+                cx = (cx - int32_t(piW - wide) / 2) * int32_t(g.W) / int32_t(wide);
+                cy = (cy - int32_t(piH - high) / 2) * int32_t(g.H) / int32_t(high);
+            }
             lastCurCopy = t;
             const bool show = v[4] && cw && ch && cw <= kCurSide && ch <= kCurSide && cx > -int32_t(cw) &&
                               cy > -int32_t(ch);
@@ -1668,26 +1673,26 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             pinsChanged = plugged() == pluggedAtStart ? 0 : pinsChanged + 1;
             if (pinsChanged == 2) printf("  a display was plugged in or pulled: stopping\n");
         }
-        if (g_quit || pinsChanged >= 2 || picked || (seconds > 0 && t >= seconds)) {
+        if (g_quit || pinsChanged >= 2 || (seconds > 0 && t >= seconds)) {
             show_cursor(dev, 0, 0, 0, 0, 0);
             rxs.close();
             pi.release();
             if (rxsOn) { // WindowServer's picture onto modeset's surface: its buffers may go away
                 flip_taken(dev);
                 g.scanMc = home;
-                for (uint64_t off = 0, total = uint64_t(g.H) * rowBytes; off < total; off += kPiece) {
+                for (uint64_t off = 0, total = uint64_t(g.H) * g.pitch * 4; off < total; off += kPiece) {
                     if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) break;
                     packet(rxs.shownMc + off - g.hostMc, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
                 }
                 flush();
                 flip_to(dev, home);
                 flip_taken(dev);
-                return picked ? kPicked : 0;
+                return 0;
             }
             if (shown) { // leave the picture on modeset's surface: the second one is freed at exit
                 flip_taken(dev);
                 g.scanMc = home; // VRAM to VRAM: the shown surface into modeset's
-                for (uint64_t off = 0, total = uint64_t(g.H) * rowBytes; off < total; off += kPiece) {
+                for (uint64_t off = 0, total = uint64_t(g.H) * g.pitch * 4; off < total; off += kPiece) {
                     if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) break;
                     packet(surf[1] + off - g.hostMc, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
                 }
@@ -1695,7 +1700,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
                 flip_to(dev, home);
                 flip_taken(dev);
             }
-            return picked ? kPicked : 0;
+            return 0;
         }
     }
 }
@@ -1759,7 +1764,6 @@ void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
 void host_window(pectin::amdgpu::Bus &) {}
 uint32_t kernel_caps() { return 0; }
 void offer_monitor(const wf_display &) {}
-bool desktop_size(uint32_t &, uint32_t &) { return false; }
 bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
 #endif
@@ -2799,11 +2803,6 @@ void display_tables(const Device &dev, atom::Context *ctx, pectin::amdgpu::Gfx10
 }
 pectin::amdgpu::ModeRequest wanted_mode(const char *name) {
     pectin::amdgpu::ModeRequest want;
-    if (!strcmp(name, "desktop")) {
-        want.picked = desktop_size(want.width, want.height);
-        if (!want.picked) want = {};
-        return want;
-    }
     if (!strcmp(name, "1080p")) want = {1920, 1080, 60};
     else if (!strcmp(name, "720p")) want = {1280, 720, 60};
     else if (strcmp(name, "edid") && sscanf(name, "%ux%u@%u", &want.width, &want.height, &want.hz) < 2)
@@ -2854,7 +2853,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 #else
         wf_display follow{};
         const int r = pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want, &follow);
-        if (!r) offer_monitor(follow);
+        if (!r && follow.count) offer_monitor(follow);
         return r;
 #endif
     }
@@ -3330,17 +3329,13 @@ int main(int argc, char **argv) {
     p.encoderMode = hdmi && is_hdmi(p.con.id()) ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
     const int sink = sinkOf[size_t(connectorIndex)];
     const std::string m = modeName;
-    const std::vector<Mode> sizes = sink >= 0 ? windfall::shared_modes(sinks, size_t(sink)) : std::vector<Mode>();
-    uint32_t deskW = 0, deskH = 0;
-    if (cmd == "modeset" && m == "desktop" && !desktop_size(deskW, deskH)) deskW = deskH = 0;
     if (m == "1080p") p.mode = k1080p;
     else if (m == "720p") p.mode = k720p;
     else if (m == "1024x768") p.mode = k1024x768;
-    else if (m == "edid" || m == "desktop") {
-        const Mode *picked = windfall::mode_of_size(sizes, deskW, deskH);
-        if (deskW && !picked) printf("Not every monitor on the card lists %ux%u\n", deskW, deskH);
-        p.mode = picked ? *picked : sizes.empty() ? k1080p : sizes[0];
-        if (sink >= 0 && sizes.empty()) printf("No size suits every monitor on the card; using 1080p60\n");
+    else if (m == "edid") {
+        p.mode = k1080p;
+        if (sink >= 0 && !windfall::shared_mode(sinks, size_t(sink), p.mode))
+            printf("No size suits every monitor on the card; using 1080p60\n");
     } else usage();
     if (cmd == "modeset" && p.crtc != 0 && !dev.offline && (dev.rd(mmCRTC_CONTROL) & 1)) {
         // a clone shows CRTC 0's surface, so it needs CRTC 0's size
@@ -3365,11 +3360,14 @@ int main(int argc, char **argv) {
     if (cmd == "modeset") {
         r = modeset(dev, ctx, p);
         if (!r && p.crtc == 0) {
+            wf_display d{};
             const std::vector<uint8_t> &e = edids[size_t(connectorIndex)];
-            const bool other = deskW && (deskW != p.mode.hdisplay || deskH != p.mode.vdisplay);
-            offer_monitor(windfall::monitor_offer(e.empty() ? nullptr : e.data(),
-                                                  other ? windfall::plain_mode(deskW, deskH) : p.mode, sizes,
-                                                  windfall::size_id(deskW && !sizes.empty() ? sizes[0] : p.mode)));
+            windfall::one_mode_edid(e.empty() ? nullptr : e.data(), p.mode, d.edid);
+            d.count = 1;
+            d.modes[0] = {p.mode.clock, p.mode.hdisplay, p.mode.hsync_start, p.mode.hsync_end, p.mode.htotal,
+                          p.mode.vdisplay, p.mode.vsync_start, p.mode.vsync_end, p.mode.vtotal,
+                          uint32_t(p.mode.nhsync) | uint32_t(p.mode.nvsync) << 1};
+            offer_monitor(d);
         }
     }
     else if (cmd == "pattern") draw_pattern(dev, p);

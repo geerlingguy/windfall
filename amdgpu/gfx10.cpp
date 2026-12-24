@@ -1249,13 +1249,24 @@ bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
     while (pipe < 6 && !(g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1)) ++pipe; // OTG_CURRENT_MASTER_EN_STATE
     if (pipe == 6) return printf("The card shows no picture: run 'modeset' first\n"), false;
     const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
+    const auto active = [&](uint32_t startEnd) { return (startEnd & 0x7fff) - (startEnd >> 16 & 0x7fff); };
     out = {pipe, port.hpd, size & 0xffff, size >> 16, g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff,
+           active(g.rd(DCN_REG(OTG, OTG_H_BLANK_START_END, pipe))), active(g.rd(DCN_REG(OTG, OTG_V_BLANK_START_END, pipe))),
            g.rd(DCN_REG(HUBPREQ, REF_FREQ_TO_PIX_FREQ, pipe)) >> 3, // from 2.19
            g.mc(kScanout), uint64_t(g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe))) << 32 |
                                g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe))};
     if (out.width && out.height && out.pitch >= out.width) return true;
     printf("The card's picture has an odd size: %ux%u, pitch %u\n", out.width, out.height, out.pitch);
     return false;
+}
+
+bool gfx10_frame(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h) {
+    const Gpu g(bus);
+    windfall::Mode m{};
+    m.hdisplay = uint16_t(s.modeWidth), m.vdisplay = uint16_t(s.modeHeight);
+    if (s.pipe || !set_frame(g, m, w, h)) return false; // it knows pipe 0 only
+    s.width = w, s.height = h, s.pitch = (w + 63) & ~63u;
+    return true;
 }
 
 void gfx10_flip(const Bus &bus, const Gfx10Screen &s, uint64_t mc) {
@@ -1293,7 +1304,8 @@ void gfx10_cursor(const Bus &bus, const Gfx10Screen &s, uint64_t mc, int32_t x, 
     g.wr(DCN_REG(HUBPREQ, CURSOR_SETTINGS, s.pipe), 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST
     g.wr(CURSOR(CURSOR_POSITION), px << 16 | py);
     g.wr(CURSOR(CURSOR_HOT_SPOT), hx << 16 | hy);
-    g.wr(CURSOR(CURSOR_DST_OFFSET), uint32_t(uint64_t(px) * s.hubPerPixel >> 16));
+    const uint32_t wide = std::min(s.modeWidth, s.width * s.modeHeight / s.height); // the picture on the monitor
+    g.wr(CURSOR(CURSOR_DST_OFFSET), uint32_t(uint64_t(px) * wide / s.width * s.hubPerPixel >> 16));
     g.wr(blend, (g.rd(blend) & ~mode) | premultiplied | 1u);
     g.wr(CURSOR(CURSOR_CONTROL), on);
 #undef CURSOR

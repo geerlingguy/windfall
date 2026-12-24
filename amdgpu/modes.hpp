@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 // Display modes, and the ones a monitor lists in its EDID (VESA E-EDID 1.4, CTA-861, HDMI 1.4b and 2.0).
-#include "windfall_abi.h"
-
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -167,9 +164,9 @@ inline bool read_monitor(const uint8_t *e, size_t size, Monitor &out) {
     return true;
 }
 
-// The sizes for one picture on several monitors: those that all of them show at 50 Hz or more, and that none has to
-// shrink, the largest first. Each at monitors[mine]'s rate nearest to 60 Hz.
-inline std::vector<Mode> shared_modes(const std::vector<Monitor> &monitors, size_t mine) {
+// One picture for several monitors: the largest size that all of them show at 50 Hz or more, and that none has to
+// shrink. False if there is none. `out` is that size's mode nearest to 60 Hz on monitors[mine].
+inline bool shared_mode(const std::vector<Monitor> &monitors, size_t mine, Mode &out) {
     const auto find = [](const Monitor &t, uint32_t w, uint32_t h) {
         const Mode *best = nullptr;
         const auto off = [](const Mode &m) { return m.millihertz() > 60000 ? m.millihertz() - 60000 : 60000 - m.millihertz(); };
@@ -177,115 +174,49 @@ inline std::vector<Mode> shared_modes(const std::vector<Monitor> &monitors, size
             if (m.hdisplay == w && m.vdisplay == h && m.millihertz() >= 49500 && (!best || off(m) < off(*best))) best = &m;
         return best;
     };
-    std::vector<Mode> out;
+    const Mode *best = nullptr;
     for (const Mode &m : monitors[mine].modes) {
-        bool all = true;
-        for (const Mode &o : out) all = all && (o.hdisplay != m.hdisplay || o.vdisplay != m.vdisplay);
+        bool all = !best || uint32_t(m.hdisplay) * m.vdisplay > uint32_t(best->hdisplay) * best->vdisplay;
         for (const Monitor &t : monitors)
             all = all && (!t.width || (m.hdisplay <= t.width && m.vdisplay <= t.height)) && find(t, m.hdisplay, m.vdisplay);
-        if (all) out.push_back(*find(monitors[mine], m.hdisplay, m.vdisplay));
+        if (all) best = find(monitors[mine], m.hdisplay, m.vdisplay);
     }
-    std::stable_sort(out.begin(), out.end(), [](const Mode &a, const Mode &b) {
-        return uint32_t(a.hdisplay) * a.vdisplay > uint32_t(b.hdisplay) * b.vdisplay;
-    });
-    return out;
+    if (best) out = *best;
+    return best != nullptr;
 }
 
-// The mode in `list` with that size, or null.
-inline const Mode *mode_of_size(const std::vector<Mode> &list, uint32_t w, uint32_t h) {
-    for (const Mode &m : list)
-        if (m.hdisplay == w && m.vdisplay == h) return &m;
-    return nullptr;
-}
-
-// A 60 Hz timing for a size no monitor lists. Only for the host's own port, with nothing plugged in.
-inline Mode plain_mode(uint32_t w, uint32_t h) {
-    const uint32_t ht = w + 160, vt = h + 30;
-    return {std::max(ht * vt * 6 / 1000 * 10, 25200u), uint16_t(w), uint16_t(w + 48), uint16_t(w + 80), uint16_t(ht),
-            uint16_t(h), uint16_t(h + 3), uint16_t(h + 8), uint16_t(vt), false, true};
-}
-
-// A first EDID block for a host that is to run at the size of `modes[0]` and may offer the others: as many as fit, in
-// order. `e`: the monitor's own first block, for its name and identity, or null. Pectin and macOS take equal IDs for the
-// same monitor and keep its size, so `id` goes into the serial number: another one makes them take the new size.
-inline void monitor_edid(const uint8_t *e, const std::vector<Mode> &modes, uint32_t id, uint8_t out[128]) {
+// A first EDID block with `m` as the only mode, for a host that is to run at that size. `e`: the monitor's own first
+// block, for its name and identity, or null.
+inline void one_mode_edid(const uint8_t *e, const Mode &m, uint8_t out[128]) {
     static constexpr uint8_t kPlain[54] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0x5c, 0xc4, 1, 0, 0, 0, 0, 0, 0, 30, // "WFD"
                                            1, 3, 0x80, 0, 0, 120, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54};
-    uint8_t name[18] = {}, size[3] = {}; // copied first: e may be out
-    for (unsigned from = 54; e && from < 126; from += 18)
-        if (!e[from] && !e[from + 1] && e[from + 3] == 0xfc && !name[3])
-            for (unsigned i = 0; i < 18; ++i) name[i] = e[from + i];
-    for (unsigned i = 0; e && i < 3; ++i) size[i] = e[66 + i]; // the picture's size in mm
     for (unsigned i = 0; i < 128; ++i) out[i] = i < 54 ? (e ? e[i] : kPlain[i]) : 0;
-    for (unsigned i = 0; i < 4; ++i) out[12 + i] ^= uint8_t(id >> 8 * i);
+    // Pectin and macOS take equal IDs for the same monitor and keep its size: the serial number differs by size.
+    const uint32_t size = m.hdisplay | uint32_t(m.vdisplay) << 16;
+    for (unsigned i = 0; i < 4; ++i) out[12 + i] ^= uint8_t(size >> 8 * i);
     out[24] = uint8_t((out[24] | 2) & ~1); // the first timing is the preferred one; no others by formula
-    for (unsigned i = 35; i < 54; ++i) out[i] = i < 38 ? 0 : 1; // no established and standard timings yet
-    for (unsigned at = 54; at < 126; at += 18) out[at + 3] = 0x10; // unused
-    const auto detailed = [&](unsigned at, const Mode &m) {
-        const uint32_t hbl = m.htotal - m.hdisplay, vbl = m.vtotal - m.vdisplay;
-        const uint32_t hso = m.hsync_start - m.hdisplay, hsw = m.hsync_end - m.hsync_start;
-        const uint32_t vso = m.vsync_start - m.vdisplay, vsw = m.vsync_end - m.vsync_start, clock = m.clock / 10;
-        const uint8_t d[18] = {uint8_t(clock), uint8_t(clock >> 8),
-                               uint8_t(m.hdisplay), uint8_t(hbl), uint8_t((m.hdisplay >> 8) << 4 | hbl >> 8),
-                               uint8_t(m.vdisplay), uint8_t(vbl), uint8_t((m.vdisplay >> 8) << 4 | vbl >> 8),
-                               uint8_t(hso), uint8_t(hsw), uint8_t(vso << 4 | (vsw & 15)),
-                               uint8_t((hso >> 8) << 6 | (hsw >> 8) << 4 | (vso >> 4) << 2 | vsw >> 4),
-                               size[0], size[1], size[2], 0, 0,
-                               uint8_t(0x18 | (m.nvsync ? 0 : 4) | (m.nhsync ? 0 : 2))};
-        for (unsigned i = 0; i < 18; ++i) out[at + i] = d[i];
-    };
-    detailed(54, modes[0]);
-    unsigned at = 72, standard = 38;
-    if (name[3]) {
-        for (unsigned i = 0; i < 18; ++i) out[at + i] = name[i];
-        at += 18;
-    }
-    for (size_t k = 1; k < modes.size(); ++k) {
-        const Mode &m = modes[k];
-        const uint32_t w = m.hdisplay, h = m.vdisplay, hz = m.millihertz();
-        const int ratio = h == w * 10 / 16 ? 0 : h == w * 3 / 4 ? 1 : h == w * 4 / 5 ? 2 : h == w * 9 / 16 ? 3 : -1;
-        if (ratio >= 0 && w % 8 == 0 && w >= 256 && w <= 2288 && hz >= 59500 && hz < 60500 && standard < 54) {
-            out[standard++] = uint8_t(w / 8 - 31);
-            out[standard++] = uint8_t(ratio << 6);
-        } else if (at < 126) {
-            detailed(at, m);
+    for (unsigned i = 35; i < 54; ++i) out[i] = i < 38 ? 0 : 1; // no established and standard timings
+    const uint32_t hbl = m.htotal - m.hdisplay, vbl = m.vtotal - m.vdisplay;
+    const uint32_t hso = m.hsync_start - m.hdisplay, hsw = m.hsync_end - m.hsync_start;
+    const uint32_t vso = m.vsync_start - m.vdisplay, vsw = m.vsync_end - m.vsync_start, clock = m.clock / 10;
+    const uint8_t d[12] = {uint8_t(clock), uint8_t(clock >> 8),
+                           uint8_t(m.hdisplay), uint8_t(hbl), uint8_t((m.hdisplay >> 8) << 4 | hbl >> 8),
+                           uint8_t(m.vdisplay), uint8_t(vbl), uint8_t((m.vdisplay >> 8) << 4 | vbl >> 8),
+                           uint8_t(hso), uint8_t(hsw), uint8_t(vso << 4 | (vsw & 15)),
+                           uint8_t((hso >> 8) << 6 | (hsw >> 8) << 4 | (vso >> 4) << 2 | vsw >> 4)};
+    for (unsigned i = 0; i < 12; ++i) out[54 + i] = d[i];
+    if (e)
+        for (unsigned i = 66; i < 69; ++i) out[i] = e[i]; // the picture's size in mm
+    out[71] = uint8_t(0x18 | (m.nvsync ? 0 : 4) | (m.nhsync ? 0 : 2));
+    for (unsigned at = 72; at < 126; at += 18) out[at + 3] = 0x10; // unused
+    for (unsigned from = 54, at = 72; e && from < 126; from += 18) // name and serial number
+        if (!e[from] && !e[from + 1] && (e[from + 3] == 0xfc || e[from + 3] == 0xff) && at < 126) {
+            for (unsigned i = 0; i < 18; ++i) out[at + i] = e[from + i];
             at += 18;
         }
-    }
     uint8_t sum = 0;
     for (unsigned i = 0; i < 127; ++i) sum = uint8_t(sum + out[i]);
-    out[126] = 0;
     out[127] = uint8_t(-sum);
-}
-
-// What the host is told about the card's monitor: it runs at the size of `now`, and macOS may pick the others in `list`.
-inline wf_display monitor_offer(const uint8_t *e, const Mode &now, const std::vector<Mode> &list, uint32_t id) {
-    std::vector<Mode> modes = {now};
-    for (const Mode &m : list)
-        if ((m.hdisplay != now.hdisplay || m.vdisplay != now.vdisplay) && modes.size() < WF_DISPLAY_MAX_MODES) modes.push_back(m);
-    wf_display d{};
-    d.count = uint32_t(modes.size());
-    for (size_t i = 0; i < modes.size(); ++i) {
-        const Mode &a = modes[i];
-        d.modes[i] = {a.clock, a.hdisplay, a.hsync_start, a.hsync_end, a.htotal, a.vdisplay, a.vsync_start, a.vsync_end,
-                      a.vtotal, uint32_t(a.nhsync) | uint32_t(a.nvsync) << 1};
-    }
-    monitor_edid(e, modes, id, d.edid);
-    return d;
-}
-inline uint32_t size_id(const Mode &m) { return m.hdisplay | uint32_t(m.vdisplay) << 16; }
-
-// The same monitor after macOS has picked w x h: without this, the host would go back to the old size.
-inline wf_display picked_offer(const wf_display &d, uint32_t w, uint32_t h) {
-    std::vector<Mode> list;
-    for (uint32_t i = 0; i < d.count && i < WF_DISPLAY_MAX_MODES; ++i) {
-        const wf_mode &a = d.modes[i];
-        list.push_back({a.clock, uint16_t(a.hdisplay), uint16_t(a.hsync_start), uint16_t(a.hsync_end), uint16_t(a.htotal),
-                        uint16_t(a.vdisplay), uint16_t(a.vsync_start), uint16_t(a.vsync_end), uint16_t(a.vtotal),
-                        (a.negative & 1) != 0, (a.negative & 2) != 0});
-    }
-    const Mode *m = mode_of_size(list, w, h);
-    return monitor_offer(d.edid, m ? *m : plain_mode(w, h), list, 0);
 }
 
 } // namespace windfall
