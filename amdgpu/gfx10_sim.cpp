@@ -710,11 +710,16 @@ bool check_shared_mode() {
         windfall::Monitor back;
         windfall::one_mode_edid(e, qhd, out);
         if (!windfall::read_monitor(out, sizeof out, back) || back.width != 2560 || !out[8]) return false;
-        if (e && (memcmp(out + 8, e + 8, 10) || strcmp(back.name, "Sim 4K"))) return false;
+        if (e && (memcmp(out + 8, e + 8, 4) || strcmp(back.name, "Sim 4K"))) return false;
         Mode same;
         if (!windfall::detailed_timing(out + 54, same) || same.clock != qhd.clock || same.hsync_end != qhd.hsync_end ||
             same.htotal != qhd.htotal || same.vsync_start != qhd.vsync_start || same.vsync_end != qhd.vsync_end ||
             same.vtotal != qhd.vtotal || same.nhsync || !same.nvsync) return false;
+        Mode smaller = qhd;
+        smaller.vdisplay = 1080;
+        uint8_t other[128];
+        windfall::one_mode_edid(e, smaller, other);
+        if (memcmp(out + 8, other + 8, 4) || !memcmp(out + 12, other + 12, 4)) return false; // another serial number
     }
     return true;
 }

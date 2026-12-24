@@ -191,6 +191,9 @@ inline void one_mode_edid(const uint8_t *e, const Mode &m, uint8_t out[128]) {
     static constexpr uint8_t kPlain[54] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0x5c, 0xc4, 1, 0, 0, 0, 0, 0, 0, 30, // "WFD"
                                            1, 3, 0x80, 0, 0, 120, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54};
     for (unsigned i = 0; i < 128; ++i) out[i] = i < 54 ? (e ? e[i] : kPlain[i]) : 0;
+    // Pectin and macOS take equal IDs for the same monitor and keep its size: the serial number differs by size.
+    const uint32_t size = m.hdisplay | uint32_t(m.vdisplay) << 16;
+    for (unsigned i = 0; i < 4; ++i) out[12 + i] ^= uint8_t(size >> 8 * i);
     out[24] = uint8_t((out[24] | 2) & ~1); // the first timing is the preferred one; no others by formula
     for (unsigned i = 35; i < 54; ++i) out[i] = i < 38 ? 0 : 1; // no established and standard timings
     const uint32_t hbl = m.htotal - m.hdisplay, vbl = m.vtotal - m.vdisplay;
