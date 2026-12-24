@@ -14,6 +14,8 @@ tool=${1:-$HOME/pectin-amdgpu}
 dir=$(dirname "$tool")
 name=./$(basename "$tool")
 cd "$dir" || exit 1
+fw=firmware # an RX 6700 XT sets modes through its own firmware
+[ ! -d polaris-fw ] || fw=polaris-fw # the package's folder
 
 pick() {
     # Prints the indexes of the HDMI/DVI connectors with a sink, space separated.
@@ -34,7 +36,7 @@ modeset_all() {
     crtc=0
     for c in $1; do
         echo "$(date '+%H:%M:%S') display on connector $c: CRTC $crtc, its preferred mode"
-        sudo "$name" modeset --connector "$c" --crtc "$crtc" --mode edid || return 1
+        sudo "$name" modeset --fw "$fw" --connector "$c" --crtc "$crtc" --mode edid || return 1
         crtc=$((crtc + 1))
     done
 }

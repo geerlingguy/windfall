@@ -592,8 +592,13 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     c.display.clear();
     c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
     c.reg[REG(DMU, DENTIST_DISPCLK_CNTL)] = 0x4c194c4c, c.reg[REG(DMU, DIG0_HDMI_CONTROL)] = 0x00010011;
-    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) || c.display != std::vector<uint32_t>(want.begin() + 5, want.end()) ||
-        !is({{REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0x00c00840},
+    // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
+    std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
+    for (uint32_t i = 0; i < 5; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
+    first.insert(first.end(), want.begin() + 5, want.end());
+    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) || c.display != first ||
+        !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
+             {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0x00c00840},
              {REG(DMU, OTG0_OTG_H_SYNC_A), 0x002c0000}, {REG(DMU, OTG0_OTG_V_TOTAL), 1124},
              {REG(DMU, OTG0_OTG_V_BLANK_START_END), 0x00290461}, {REG(DMU, OTG0_OTG_V_SYNC_A), 0x00050000},
              {REG(DMU, OTG0_OTG_VSTARTUP_PARAM), 13}, {REG(DMU, OTG0_OTG_VUPDATE_PARAM), 0x01400226},
