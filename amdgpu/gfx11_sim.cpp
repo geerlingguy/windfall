@@ -349,8 +349,10 @@ struct Card {
         if (!powered && ((r >= kBlocks[GC].base[0] && r < 0x3200) || (r >= kBlocks[GC].base[1] && r < 0x10000)))
             bad("a graphics register before the graphics engine runs", r);
     }
+    std::map<uint32_t, unsigned> flushes; // ACK registers of TLB flushes under way, and how often each was read
     uint32_t rd(uint32_t r) {
         check_gfx(r);
+        if (const auto f = flushes.find(r); f != flushes.end()) return f->second++ ? 3 : 1; // VMID 1 is done later
         if (r == 1) { // MM_DATA
             const uint64_t off = uint64_t(reg[6]) << 31 | (reg[0] & 0x7fffffff);
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
@@ -363,12 +365,15 @@ struct Card {
     }
     void wr(uint32_t r, uint32_t v) {
         check_gfx(r);
+        for (const auto &[ack, looks] : flushes)
+            if (looks < 2) bad("goes on before both VMIDs' TLB flush is done", ack);
+        flushes.clear();
         reg[r] = v;
         display_engine(r, v);
         const uint32_t gcEng = regGCVM_INVALIDATE_ENG1_REQ - regGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = regMMVM_INVALIDATE_ENG1_REQ - regMMVM_INVALIDATE_ENG0_REQ;
-        if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
-        if (r == REG(MMHUB, MMVM_INVALIDATE_ENG0_REQ) + 17 * mmEng) reg[REG(MMHUB, MMVM_INVALIDATE_ENG0_ACK) + 17 * mmEng] = 1;
+        if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) flushes[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 0;
+        if (r == REG(MMHUB, MMVM_INVALIDATE_ENG0_REQ) + 17 * mmEng) flushes[REG(MMHUB, MMVM_INVALIDATE_ENG0_ACK) + 17 * mmEng] = 0;
         if (r == REG(MP0, MP0_SMN_C2PMSG_35)) bootloader(v);
         if (r == REG(MP0, MP0_SMN_C2PMSG_64)) reg[r] = 0x80000000;
         if (r == REG(MP0, MP0_SMN_C2PMSG_67)) psp_ring(v);

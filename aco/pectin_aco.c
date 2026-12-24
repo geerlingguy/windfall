@@ -94,7 +94,7 @@ static void
 usage(void)
 {
    fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--nir] "
-                   "[--disasm] [--gfx 8|10|11|12] -o OUT.paco\n"
+                   "[--disasm] [--gfx 8|10|10.1|11|12] -o OUT.paco\n"
                    "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
    exit(2);
 }
@@ -138,9 +138,14 @@ main(int argc, char **argv)
          out = argv[++i];
       else if (!strcmp(argv[i], "--gfx") && i + 1 < argc) {
          const char *gfx = argv[++i];
-         if (strcmp(gfx, "8") && strcmp(gfx, "10") && strcmp(gfx, "11") && strcmp(gfx, "12"))
+         const uint32_t known[] = {PACO_GFX8, PACO_GFX10, PACO_GFX10_1, PACO_GFX11, PACO_GFX12};
+         const unsigned count = sizeof(known) / sizeof(known[0]);
+         unsigned n = 0;
+         while (n < count && strcmp(gfx, paco_gfx_name(known[n])))
+            n++;
+         if (n == count)
             usage();
-         paco_set_gfx((uint32_t)atoi(gfx));
+         paco_set_gfx(known[n]);
       } else if (!strcmp(argv[i], "--nir"))
          print_nir = true;
       else if (!strcmp(argv[i], "--disasm"))
@@ -204,9 +209,9 @@ main(int argc, char **argv)
       perror(out);
       return 1;
    }
-   printf("%s: %u dwords of GFX%u code, %u SGPRs, %u VGPRs, %u bytes threadgroup memory, scratch %u bytes/wave, "
+   printf("%s: %u dwords of GFX%s code, %u SGPRs, %u VGPRs, %u bytes threadgroup memory, scratch %u bytes/wave, "
           "RSRC1 0x%08x RSRC2 0x%08x\n",
-          out, k.h.code_dw, k.h.gfx, k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes, k.h.scratch_bytes_per_wave, k.h.rsrc1,
+          out, k.h.code_dw, paco_gfx_name(k.h.gfx), k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes, k.h.scratch_bytes_per_wave, k.h.rsrc1,
           k.h.rsrc2);
    if (k.h.scratch_bytes_per_wave)
       fprintf(stderr, "warning: the kernel needs scratch memory, which run-kernel does not set up yet\n");

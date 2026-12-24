@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Checks aco/paco_texture.c on the host: layouts that the plug-in's row copies rely on, and the fields of the
- * descriptors as the GPU decodes them (SQ_IMG_RSRC_WORD*, SQ_IMG_SAMP_WORD* of GFX8, or GFX10.3 or GFX12 with argument 10 or 12).
+ * descriptors as the GPU decodes them (SQ_IMG_RSRC_WORD*, SQ_IMG_SAMP_WORD* of GFX8, or GFX10.3, GFX10.1 or GFX12 with argument 10, 10.1 or 12).
  * Run by test.sh. */
 #include <stdio.h>
 #include <string.h>
@@ -100,9 +100,10 @@ static void check_texture(uint32_t format, uint32_t type, uint32_t w, uint32_t h
 }
 
 int main(int argc, char **argv) {
+   const bool navi14 = argc > 1 && !strcmp(argv[1], "10.1");
    gfx12 = argc > 1 && !strcmp(argv[1], "12");
-   navi = gfx12 || (argc > 1 && !strcmp(argv[1], "10"));
-   paco_set_gfx(gfx12 ? PACO_GFX12 : navi ? PACO_GFX10 : PACO_GFX8);
+   navi = gfx12 || navi14 || (argc > 1 && !strcmp(argv[1], "10"));
+   paco_set_gfx(gfx12 ? PACO_GFX12 : navi14 ? PACO_GFX10_1 : navi ? PACO_GFX10 : PACO_GFX8);
    for (unsigned i = 0; i < sizeof formats / sizeof *formats; ++i) {
       const uint32_t f = formats[i];
       CHECK(paco_format_bytes(f), "format %u", f);
@@ -122,8 +123,18 @@ int main(int argc, char **argv) {
    struct paco_texture_layout t = {.format = 125, .type = PACO_TEX_2D, .width = 100, .height = 10, .depth = 1, .layers = 1, .levels = 1};
    uint32_t r[8];
    struct paco_texture_view v = {.format = 125, .type = PACO_TEX_2D, .levels = 1, .layers = 1, .swizzle = {2, 3, 4, 5}};
-   CHECK(paco_texture_layout(&t, 4096, err, sizeof err) && t.size == 9 * 4096 + 1600, "%s", err);
-   CHECK(paco_texture_descriptor(&t, &v, 0x100000, r) && (navi ? bits(r, 4, 0, 14) : bits(r, 4, 13, 14)) == 255, "pitch");
+   if (navi14) { /* which it can't on RDNA1, unless it is the one the GPU takes anyway */
+      CHECK(!paco_texture_layout(&t, 4096, err, sizeof err) && strstr(err, "1792"), "a pitch this GPU can't use: %s", err);
+      CHECK(paco_linear_pitch_align(125) == 256, "the pitch's alignment");
+      CHECK(paco_texture_layout(&t, 1792, err, sizeof err) && t.size == 9 * 1792 + 1600, "%s", err);
+      CHECK(paco_texture_descriptor(&t, &v, 0x100000, r) && bits(r, 4, 0, 14) == 0, "a pitch in the descriptor");
+      t.height = 1;
+      CHECK(paco_texture_layout(&t, 4096, err, sizeof err), "one row has no pitch: %s", err);
+      t.height = 10;
+   } else {
+      CHECK(paco_texture_layout(&t, 4096, err, sizeof err) && t.size == 9 * 4096 + 1600, "%s", err);
+      CHECK(paco_texture_descriptor(&t, &v, 0x100000, r) && (navi ? bits(r, 4, 0, 14) : bits(r, 4, 13, 14)) == 255, "pitch");
+   }
    CHECK(!paco_texture_layout(&t, 1600, err, sizeof err), "a pitch the GPU can't use");
 
    /* a view: levels 2-3 of layer 4 as 2D, another format of the same size, channels swapped, alpha one */

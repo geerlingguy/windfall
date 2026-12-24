@@ -6,12 +6,13 @@
 // dmub_dcn32.c, dmub_srv.c, dmub_cmd.h, command_table2.c, dcn32_hwseq.c, dcn32_dio_stream_encoder.c; for
 // DisplayPort dce_aux.c, dcn10_link_encoder.c, dcn10_stream_encoder.c, dcn20_stream_encoder.c and dce_clock_source.c.
 //
-// The file that includes this defines DCN32 (0 or 1) and OFFSET(name), a register's offset in its block. What Navi 32
+// The file that includes this defines DCN32 and DCN20 (0 or 1) and OFFSET(name), a register's offset in its block. With
+// DCN20 (Navi 14, DCN 2.0) only print_display is there so far: that chip has no DMUB. What Navi 32
 // needs beyond Navi 22 is what Linux wrote for 1920x1080 on a W7700.
 
 // The display engine, read only: which timing generators run, and what the hubs scan out. dcn_3_0_0_offset.h and
 // dcn_3_2_0_offset.h; the instances are evenly spaced.
-constexpr uint32_t kPipes = DCN32 ? 4 : 6, kPins = DCN32 ? 5 : 6;
+constexpr uint32_t kPipes = DCN32 ? 4 : DCN20 ? 5 : 6;
 #define DCN_REG(block, name, i) (REG(DMU, block##0_##name) + (i) * (OFFSET(block##1_##name) - OFFSET(block##0_##name)))
 void print_display(const Gpu &g, const char *when) {
     uint32_t running = 0, before[kPipes], after[kPipes];
@@ -28,6 +29,9 @@ void print_display(const Gpu &g, const char *when) {
     }
     if (running) printf("VM fault 0x%x\n", g.rd(REG(DMU, DCN_VM_FAULT_STATUS)));
 }
+
+#if !DCN20
+constexpr uint32_t kPins = DCN32 ? 5 : 6;
 
 // Where the monitor's port hangs, from the VBIOS's object table. All from 0. A DisplayPort connector sends HDMI to a passive
 // adapter, and DisplayPort to anything else.
@@ -1320,3 +1324,4 @@ int display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, boo
     return ok ? 0 : 1;
 }
 #endif
+#endif // !DCN20

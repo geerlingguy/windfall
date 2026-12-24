@@ -23,6 +23,7 @@
 #define PACO_VERSION 4u
 #define PACO_GFX8 8u    /* Polaris: gfx803 */
 #define PACO_GFX10 10u  /* Navi 22: gfx1031, wave64 */
+#define PACO_GFX10_1 101u /* Navi 14: gfx1012, wave64. RDNA1 lacks some of RDNA2's instructions and has hazards of its own */
 #define PACO_GFX11 11u  /* Navi 32: gfx1101, wave64 */
 #define PACO_GFX12 12u  /* Navi 48: gfx1201, wave64 */
 #define PACO_USER_SGPRS 8u
@@ -52,8 +53,13 @@ struct paco_header {
    uint32_t texture_mask;   /* Metal texture slots the kernel uses */
    uint32_t texture_write_mask; /* ... of those, the ones it stores to */
    uint32_t sampler_mask;   /* Metal sampler slots the kernel uses (constexpr samplers are in the code) */
-   uint32_t gfx;            /* PACO_GFX8, PACO_GFX10, PACO_GFX11 or PACO_GFX12 */
+   uint32_t gfx;            /* PACO_GFX8, PACO_GFX10, PACO_GFX10_1, PACO_GFX11 or PACO_GFX12 */
 };
+
+/* As pectin-aco --gfx takes it. */
+static inline const char *paco_gfx_name(uint32_t gfx) {
+   return gfx == PACO_GFX12 ? "12" : gfx == PACO_GFX11 ? "11" : gfx == PACO_GFX10_1 ? "10.1" : gfx == PACO_GFX10 ? "10" : gfx == PACO_GFX8 ? "8" : "?";
+}
 
 /* The binding table holds only what the kernel uses, since the CPU writes it over PCIe for every
  * dispatch: buffer entries up to the highest slot used, then a descriptor for each texture slot

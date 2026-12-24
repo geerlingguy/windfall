@@ -96,6 +96,13 @@ b0ddff6c2f9f36ce4708d5a6ad3e66c4b8ce565cb68a141323f4556ce6f5315c  drivers/gpu/dr
 18df5043b0a75e29054a87b709236dbbf9002b9b28c459d468c8e465fd03f1db  drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_4_3_0_sh_mask.h
 bf54808b8033b9a7cc5e568fbb3043394e5c31d8ff15962ef7a68f4f6c5a985b  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_0.h
 bd5e5dfb7e65cd6c985e13afd42e41ec2881aa923310a48e32a7179fc298fa38  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v13_0_0_ppsmc.h
+71591e59bdc749504017499be70483851534d8c17c76a724f48fdf1ecd0b9124  drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_default.h
+a0ad8bffb3c07ec3824d306aff49c77bc40057f8760aec7a76ee58a60cc8e6a2  drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_offset.h
+cba20414ecf02e91bafdcfbff7d4ba686326f0bdaf236d1a883364f08410c167  drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_sh_mask.h
+b32d5cbbf34bb39a93ff7513314db9a44352c9ba7b68d66a265b8b78490360cf  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_0_0_offset.h
+44edd47e4e9fd94cd5dc62c4de754f586507b90beceb9cb860a9983466b5191f  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu11_driver_if_navi10.h
+b0901c743de3ff44ec42d7321a7715d52f901e7a45f3f96ba0e1e2e73b204ae9  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_0_ppsmc.h
+46d70c8e8ba2f24528e8da191bf36bb37c55699fd2d6a530fc15deb2624ac2eb  drivers/gpu/drm/amd/pm/swsmu/inc/smu_11_0_cdr_table.h
 ace91dadd24ae703291608d68433016b6e923f818fff51f27c750bd192cdcce2  drivers/gpu/drm/amd/amdgpu/clearstate_gfx12.h
 f8d6635bda0624f5c4d5a2690c41cbd17ae92e24cde1203d69cc314860011e93  drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_offset.h
 571b966b6b65668522cceab66ea4addab6ed5c6599e3dbfbc1ea6308b9cee339  drivers/gpu/drm/amd/include/asic_reg/gc/gc_12_0_0_sh_mask.h

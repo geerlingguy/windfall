@@ -3,10 +3,15 @@
 // enough of the PSP, SMU, RLC and command processor to answer it. It checks the order of the steps, the
 // addresses and the packets; it can't tell whether real hardware agrees. The firmware files are made up.
 // Usage: gfx10_sim DIR   (DIR receives the firmware files)
+// Built with GFX10_1=1, as gfx10.cpp is then, it is a Navi 14 instead, without the display.
+#ifndef GFX10_1
+#define GFX10_1 0
+#endif
 #include "dp_sim.hpp"
 #include "gfx10.hpp"
 #include "modes.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -18,20 +23,31 @@
 #include <vector>
 
 #include "asic_reg/dcn/dcn_3_0_0_offset.h"
+#if GFX10_1
+#include "asic_reg/gc/gc_10_1_0_offset.h"
+#include "asic_reg/gc/gc_10_1_0_sh_mask.h"
+#else
 #include "asic_reg/gc/gc_10_3_0_offset.h"
 #include "asic_reg/gc/gc_10_3_0_sh_mask.h"
+#endif
 #include "asic_reg/hdp/hdp_5_0_0_offset.h"
 #include "asic_reg/mmhub/mmhub_2_0_0_offset.h"
 #include "asic_reg/mp/mp_11_0_offset.h"
 #include "asic_reg/nbio/nbio_2_3_offset.h"
 #include "amdgpu/nvd.h"
 #include "amdgpu/psp_gfx_if.h"
-#include "pm/swsmu/inc/pmfw_if/smu11_driver_if_sienna_cichlid.h"
-#include "pm/swsmu/inc/pmfw_if/smu_v11_0_7_ppsmc.h"
+#include "smu11.hpp"
+#if GFX10_1 // a field of the power table's board part, and one of a workload profile that is not the engine's
+#define BOARD_FIELD MaxVoltageStepGfx
+#define OTHER_FIELD Soc_PD_Data_limit_c
+#else
+#define BOARD_FIELD GpioScl
+#define OTHER_FIELD Fclk_PD_Data_limit_c
+#endif
 
 namespace {
 
-constexpr uint64_t kBar = 256u << 20, kMem = 12272ull << 20;
+constexpr uint64_t kBar = 256u << 20, kMem = (GFX10_1 ? 8176ull : 12272ull) << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
 uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the Altra's host window; "pi": the Pi 5's whole RAM
 
@@ -39,13 +55,18 @@ uint64_t kHost = 0xb4c00000, kHostBytes = 256u << 20; // the Altra's host window
 enum { GC, MMHUB, HDP, NBIO, MP0, MP1, DMU, kIps };
 struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; };
 const Block kBlocks[kIps] = {
+#if GFX10_1
+    {11, 10, 1, 1, {0x1260, 0xa000, 0x2402c00}},
+    {34, 2, 0, 2, {0x1a000, 0x2408800}},
+#else
     {11, 10, 3, 2, {0x1260, 0xa000, 0x1c000, 0x2402c00}},
     {34, 2, 1, 0, {0x1a000, 0x2408800}},
+#endif
     {41, 5, 0, 3, {0xf30, 0x240a400}},
     {108, 3, 3, 1, {0, 0x14, 0xd20, 0x10400, 0x241b000}},
-    {255, 11, 0, 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
-    {1, 11, 0, 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
-    {271, 3, 0, 0, {0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00}},
+    {255, 11, 0, GFX10_1 ? 5 : 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+    {1, 11, 0, GFX10_1 ? 5 : 11, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+    {271, GFX10_1 ? 2 : 3, 0, GFX10_1 ? 2 : 0, {0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00}},
 };
 #define REG(ip, name) (kBlocks[ip].base[mm##name##_BASE_IDX] + mm##name)
 
@@ -71,6 +92,19 @@ struct Card {
     uint32_t memory = 500, userMemory = 500; // MHz it is held at, for the display and for the user
     uint32_t clock = 500, displays = 0, looks = 0; // the clock moves a step with each look at the metrics
     uint32_t held[PPCLK_COUNT] = {}; // the display's clocks
+#if GFX10_1
+    uint32_t memoryFirmware = 3; // GetUMCFWWA's answer, a W5500's; 0: it needs patterns to read
+    uint64_t patterns = 0;
+    bool counted = false, asked = false;
+    bool patterns_there() { // smu_11_0_cdr_table.h: two of 4 KiB, by turns, 256 KiB in all
+        if (!patterns) return false;
+        for (uint64_t i = 0; i < 0x40000; i += 0x2000)
+            if (*at(patterns + i) != 0x0f0f0f0f || *at(patterns + i + 0x1ffc) == 0xa5a5a5a5 || memcmp(at(patterns + i), at(patterns), 0x2000) ||
+                !memcmp(at(patterns + i), at(patterns + i + 0x1000), 0x1000))
+                return false;
+        return true;
+    }
+#endif
     std::vector<uint8_t> i2c; // the I2C block's buffer
     uint32_t i2cAt = 0, i2cWritten = 0;
     std::vector<uint32_t> display; // the display firmware's commands: sub type, then the first payload dwords
@@ -128,11 +162,13 @@ struct Card {
             high[kMem - 0x8000] = 0x54534942;
         } else {
             const uint32_t *image = at(buf);
-            if (image[0] != 0x1a6e0000u + boot.size() - 1) bad("the bootloader got the wrong image", image[0]);
+            const uint32_t number = cmd == 0x80000 ? 1 : cmd == 0x10000000 ? 2 : cmd == 0x10000 ? 3 : 4; // make_firmware's
+            if (image[0] != 0x1a6e0000u + number) bad("the bootloader got the wrong image", image[0]);
         }
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
         if (cmd == 0x20000) {
-            const std::vector<uint32_t> want{0x100000, 0x80000, 0x10000000, 0x10000, 0x20000};
+            std::vector<uint32_t> want{0x100000, 0x80000, 0x10000000, 0x10000, 0x20000};
+            if (GFX10_1) want.erase(want.begin() + 2); // no SPL table
             if (boot != want) bad("bootloader steps out of order", boot.size());
             reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 0x1234;
             reg[REG(MP0, MP0_SMN_C2PMSG_64)] = 0x80000000;
@@ -173,6 +209,7 @@ struct Card {
         }
         case GFX_CMD_ID_AUTOLOAD_RLC:
             if (loaded.empty() || loaded.back() != GFX_FW_TYPE_RLC_G) bad("the RLC's own firmware must be last", 0);
+            if (std::count(loaded.begin(), loaded.end(), GFX_FW_TYPE_SDMA1) != GFX10_1) bad("wrong copy engine firmware", loaded.size());
             autoload = true;
             if (fault != RLC_STUCK)
                 reg[REG(GC, RLC_RLCS_BOOTLOAD_STATUS)] = RLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK;
@@ -239,6 +276,18 @@ struct Card {
         }
     }
 
+#if GFX10_1
+    // The caches of WGP 3 in array 1 (see rd) are left out of invalidations; the bits above the WGPs' stay as they were.
+    void check_harvest() {
+        const uint32_t tlb = REG(GC, UTCL1_UTCL0_INVREQ_DISABLE), cache = REG(GC, GCRD_SA_TARGETS_DISABLE);
+        const std::map<std::pair<uint32_t, uint32_t>, uint32_t> want{
+            {{0x40000000, tlb}, 0x11000000}, {{0x40000100, tlb}, 0x110c00c0 | 0x11000000},
+            {{0x40000000, cache}, 0x240000}, {{0x40000100, cache}, 0x240000 | 0x80c0}};
+        if (harvest != want) bad("the wrong caches are left out", harvest.size());
+        if (reg[REG(GC, GRBM_GFX_INDEX)] != 0xe0000000) bad("one shader array stays selected", reg[REG(GC, GRBM_GFX_INDEX)]);
+    }
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> harvest;
+#endif
     void command_processor(uint32_t wptr) {
         if (reg[REG(GC, CP_MEC_CNTL)]) return; // the real PFP waits for the MECs
         if (!autoload || reg[REG(GC, CP_ME_CNTL)] & (CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK)) return;
@@ -250,7 +299,15 @@ struct Card {
         packets(0, left, [&] { --left; return *at(ring + (rptr++ % dwords) * 4); });
     }
 
+    bool staleAck = false;
+    std::map<uint32_t, unsigned> flushes; // ACK registers of TLB flushes under way, and how often each was read
     uint32_t rd(uint32_t r) {
+#if GFX10_1 // before GFX10.3 the last flush's ACK stays until the request has been read back
+        constexpr uint32_t eng = 17 * (mmGCVM_INVALIDATE_ENG1_REQ - mmGCVM_INVALIDATE_ENG0_REQ);
+        if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + eng) staleAck = false;
+        if (r == REG(GC, GCVM_INVALIDATE_ENG0_ACK) + eng && staleAck) bad("an old TLB flush's ACK taken for the new one's", r);
+#endif
+        if (const auto f = flushes.find(r); f != flushes.end()) return f->second++ ? 3 : 1; // VMID 1 is done later
         if (r == 1) { // MM_DATA
             const uint64_t off = uint64_t(reg[6]) << 31 | (reg[0] & 0x7fffffff);
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
@@ -366,13 +423,21 @@ struct Card {
     }
 
     void wr(uint32_t r, uint32_t v) {
+        for (const auto &[ack, looks] : flushes)
+            if (looks < 2) bad("goes on before both VMIDs' TLB flush is done", ack);
+        flushes.clear();
+#if GFX10_1
+        if (r == REG(GC, UTCL1_UTCL0_INVREQ_DISABLE) || r == REG(GC, GCRD_SA_TARGETS_DISABLE)) {
+            harvest[{reg[REG(GC, GRBM_GFX_INDEX)], r}] = v; // each array has its own
+            return;
+        }
+#endif
         reg[r] = v;
         display_engine(r, v);
         const uint32_t gcEng = mmGCVM_INVALIDATE_ENG1_REQ - mmGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = mmMMVM_INVALIDATE_ENG1_REQ - mmMMVM_INVALIDATE_ENG0_REQ;
-        if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
-        if (r == REG(MMHUB, MMVM_INVALIDATE_ENG0_REQ) + 17 * mmEng)
-            reg[REG(MMHUB, MMVM_INVALIDATE_ENG0_ACK) + 17 * mmEng] = 1;
+        if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) flushes[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 0, staleAck = true;
+        if (r == REG(MMHUB, MMVM_INVALIDATE_ENG0_REQ) + 17 * mmEng) flushes[REG(MMHUB, MMVM_INVALIDATE_ENG0_ACK) + 17 * mmEng] = 0;
         if (r == REG(MP0, MP0_SMN_C2PMSG_35)) bootloader(v);
         if (r == REG(MP0, MP0_SMN_C2PMSG_64)) reg[r] = 0x80000000;
         if (r == REG(MP0, MP0_SMN_C2PMSG_67)) psp_ring(v);
@@ -402,7 +467,7 @@ struct Card {
         if (!smu) return PPSMC_Result_Failed;
         const auto half = [arg](uint64_t &v, bool high) { v = high ? (v & 0xffffffff) | uint64_t(arg) << 32 : v >> 32 << 32 | arg; };
         switch (msg) {
-        case PPSMC_MSG_GetSmuVersion: answer = 0x00413f00; break;
+        case PPSMC_MSG_GetSmuVersion: answer = GFX10_1 ? 0x00352600 : 0x00413f00; break;
         case PPSMC_MSG_GetDriverIfVersion: answer = 0x3b; break;
         case PPSMC_MSG_SetDriverDramAddrHigh: half(driver, true); break;
         case PPSMC_MSG_SetDriverDramAddrLow: half(driver, false); break;
@@ -411,13 +476,13 @@ struct Card {
             if (arg == kBurstTable) {
                 memcpy(&burst, at(driver), sizeof burst);
                 if (!features || burst.Gfx_PD_Data_limit_c != 10u << 16 || burst.Gfx_PD_Data_error_coeff != 0xfffc0000 ||
-                    burst.Fclk_PD_Data_limit_c != 0x1234)
+                    burst.OTHER_FIELD != 0x1234)
                     bad("odd burst profile", burst.Gfx_PD_Data_limit_c);
                 break;
             }
             const auto *t = reinterpret_cast<const PPTable_t *>(at(driver));
             if (arg != TABLE_PPTABLE || features) bad("a table the SMU does not expect", arg);
-            if (t->FreqTableGfx[1] != 2854 || t->GpioScl != 0x5c) bad("the power table's SKU or board part is wrong", t->GpioScl);
+            if (t->FreqTableGfx[1] != 2854 || t->BOARD_FIELD != 0x5c) bad("the power table's SKU or board part is wrong", t->BOARD_FIELD);
             if (fault == REFUSE_POWER) return PPSMC_Result_Failed;
             table = true;
             break;
@@ -456,18 +521,30 @@ struct Card {
         case PPSMC_MSG_SetWorkloadMask:
             if (arg != 1u << 5 && (arg != 1u << WORKLOAD_PPLIB_CUSTOM_BIT || !burst.Gfx_PD_Data_limit_c)) bad("odd workload profile", arg);
             break;
+#if GFX10_1
+        case PPSMC_MSG_NumOfDisplays:
+            if (arg || table) bad("odd number of displays, or too late", arg);
+            counted = true;
+            break;
+        case PPSMC_MSG_GetUMCFWWA:
+            if (!(features >> FEATURE_DPM_UCLK_BIT & 1)) bad("asked for the memory's firmware too early", features);
+            answer = memoryFirmware, asked = true;
+            break;
+        case PPSMC_MSG_SetDriverDummyTableDramAddrHigh: half(patterns, true); break;
+        case PPSMC_MSG_SetDriverDummyTableDramAddrLow: half(patterns, false); break;
+#endif
         case PPSMC_MSG_SetPptLimit:
             if (arg != 150) bad("odd power limit", arg);
             break;
         case PPSMC_MSG_TransferTableSmu2Dram: {
             if (arg == kBurstTable) { // only the engine's part may change
                 DpmActivityMonitorCoeffInt_t c{};
-                c.Fclk_PD_Data_limit_c = 0x1234;
+                c.OTHER_FIELD = 0x1234;
                 memcpy(at(driver), &c, sizeof c);
                 break;
             }
             if (arg != TABLE_SMU_METRICS) bad("a table the SMU does not have", arg);
-            auto *m = reinterpret_cast<SmuMetrics_V2_t *>(at(driver));
+            auto *m = reinterpret_cast<Metrics *>(at(driver));
             memset(m, 0, sizeof *m);
             clock = std::min(clock + 100, std::max(memory, userMemory));
             m->CurrClock[PPCLK_UCLK] = clock;
@@ -495,7 +572,11 @@ struct Card {
         }
         p16(20, o); // GC table: what a RX 6700 XT has, except the made-up last fields
         p32(o, 0x4347), p16(o + 4, 1);
+#if GFX10_1 // one engine with two arrays of 6 WGPs, as in Linux's gfx_v10_0_tcp_harvest
+        const uint32_t gc[] = {1, 3, 3, 8, 8, 1024, 32, 32, 1792, 512, 1, 64, 20, 32, 65536, 2, 2};
+#else
         const uint32_t gc[] = {2, 5, 0, 8, 12, 1024, 32, 32, 1792, 1024, 1, 64, 16, 32, 65536, 2, 2};
+#endif
         for (uint32_t i = 0; i < 17; ++i) p32(o + 12 + 4 * i, gc[i]);
         o += 12 + sizeof gc;
         p16(10, o);
@@ -511,6 +592,9 @@ struct Card {
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK | CP_ME_CNTL__CE_HALT_MASK;
         reg[REG(GC, CP_MEC_CNTL)] = CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK;
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
+#if GFX10_1
+        reg[REG(GC, UTCL1_UTCL0_INVREQ_DISABLE)] = 0x11000fff, reg[REG(GC, GCRD_SA_TARGETS_DISABLE)] = 0x240fff;
+#endif
         reg[REG(DMU, DC_I2C_ARBITRATION)] = 1, reg[REG(DMU, DMCUB_CNTL)] = 0x1900c6;
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
@@ -529,7 +613,7 @@ struct File {
     void save(const std::string &dir, const char *name, uint32_t major, uint32_t minor) {
         w[0] = uint32_t(w.size()) * 4;
         w[2] = major | minor << 16;
-        FILE *f = fopen((dir + "/navy_flounder_" + name + ".bin").c_str(), "wb");
+        FILE *f = fopen((dir + (GFX10_1 ? "/navi14_" : "/navy_flounder_") + name + ".bin").c_str(), "wb");
         if (!f || fwrite(w.data(), 4, w.size(), f) != w.size()) exit((perror(dir.c_str()), 1));
         fclose(f);
     }
@@ -541,8 +625,13 @@ void make_firmware(const std::string &dir) {
     s.w[6] = base;
     const auto put = [&](uint32_t at, uint32_t image, uint32_t bytes) { s.w[at / 4 + 1] = image - base, s.w[at / 4 + 2] = bytes; };
     put(32, os, 4096), put(44, toc, 512), put(56, kdb, 4096), put(68, spl, 512);
-    s.save(dir, "sos", 1, 3);
+    if (GFX10_1) memset(&s.w[17], 0xff, 12); // a v1_1 header ends before the SPL table's description
+    s.save(dir, "sos", 1, GFX10_1 ? 1 : 3);
+#if GFX10_1
+    for (const char *name : {"smc", "sdma", "sdma1", "ce_wks", "pfp_wks", "me_wks", "mec_wks", "mec2_wks"}) {
+#else
     for (const char *name : {"smc", "sdma", "ce", "pfp", "me", "mec", "mec2", "dmcub"}) {
+#endif
         File f;
         f.w[6] = f.image(16, 8192), f.w[5] = 8192;
         if (!strncmp(name, "mec", 3)) f.w[10] = 64;
@@ -552,7 +641,8 @@ void make_firmware(const std::string &dir) {
     File r;
     r.w[6] = r.image(32, 8192), r.w[5] = 8192;
     for (uint32_t dword : {29u, 33u, 37u}) r.w[dword + 1] = r.image(33, 512), r.w[dword] = 512; // restore lists
-    r.save(dir, "rlc", 2, 4);
+    if (GFX10_1) memset(&r.w[39], 0xff, 22 * 4); // a v2_1 header ends here; what a later one has is not to be read
+    r.save(dir, "rlc", 2, GFX10_1 ? 1 : 4);
 }
 
 uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
@@ -564,6 +654,7 @@ namespace pectin::amdgpu {
 int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; } // gfx8.cpp's; nothing here compiles kernels
 }
 
+#if !GFX10_1
 // The description for radeonsi names what the registers above say is fused off.
 bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
     const std::string path = std::string(dir) + "/card";
@@ -819,20 +910,68 @@ bool check_shared_mode() {
     }
     return true;
 }
+#endif // !GFX10_1
 
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return fprintf(stderr, "usage: gfx10_sim DIR [pi]\n"), 2;
     make_firmware(argv[1]);
-    if (pectin::amdgpu::gfx10_firmware_check(argv[1])) return 1;
-    // The VBIOS's power tables with one value each to look for: sizes as on a RX 6700 XT, the rest made up
-    std::vector<uint8_t> sku(802 + sizeof(PPTable_t)), board(296);
-    sku[0] = uint8_t(sku.size()), sku[1] = uint8_t(sku.size() >> 8), sku[5] = uint8_t(802), sku[6] = 802 >> 8;
-    const uint16_t clocks[2] = {500, 2854}, watts = 186;
-    memcpy(&sku[802 + offsetof(PPTable_t, FreqTableGfx)], clocks, sizeof clocks);
-    memcpy(&sku[802 + offsetof(PPTable_t, SocketPowerLimitAc)], &watts, sizeof watts);
-    board[0] = 296 & 0xff, board[1] = 296 >> 8;
-    board[4 + offsetof(PPTable_t, GpioScl) - offsetof(PPTable_t, I2cControllers)] = 0x5c;
     if (argc > 2 && !strcmp(argv[2], "pi")) kHost = 1ull << 36, kHostBytes = 16ull << 30;
+    // The VBIOS's power tables with one value each to look for: sizes as on a RX 6700 XT or a Pro W5500, the rest made up
+    constexpr unsigned kSku = GFX10_1 ? 482 : 802, kBoard = GFX10_1 ? 200 : 296;
+    std::vector<uint8_t> sku(kSku + sizeof(PPTable_t)), board(kBoard);
+    sku[0] = uint8_t(sku.size()), sku[1] = uint8_t(sku.size() >> 8), sku[5] = uint8_t(kSku), sku[6] = kSku >> 8;
+    const uint16_t clocks[2] = {500, 2854}, watts = 186;
+    memcpy(&sku[kSku + offsetof(PPTable_t, FreqTableGfx)], clocks, sizeof clocks);
+    memcpy(&sku[kSku + offsetof(PPTable_t, SocketPowerLimitAc)], &watts, sizeof watts);
+    board[0] = kBoard & 0xff, board[1] = kBoard >> 8;
+    board[4 + offsetof(PPTable_t, BOARD_FIELD) - offsetof(PPTable_t, I2cControllers)] = 0x5c;
+#if GFX10_1 // no display or handoff yet
+    namespace navi14 = pectin::amdgpu::navi14;
+    if (navi14::gfx10_firmware_check(argv[1])) return 1;
+    unsigned failed = 0;
+    for (const auto &[name, minor] : {std::pair{"sos", 1}, std::pair{"rlc", 1}}) { // a newer header may have more to load
+        const std::string path = std::string(argv[1]) + "/navi14_" + name + ".bin";
+        const auto put = [&](int v) {
+            FILE *f = fopen(path.c_str(), "r+b");
+            if (!f || fseek(f, 10, SEEK_SET) || fputc(v, f) != v || fclose(f)) exit((perror(path.c_str()), 1));
+        };
+        put(minor + 2);
+        if (!navi14::gfx10_firmware_check(argv[1])) printf("SIM FAIL: %s with an unknown header version is accepted\n", name), ++failed;
+        put(minor);
+    }
+    for (const Fault f : {NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN, REFUSE_POWER}) {
+        // the good card three times: also with memory firmware that needs patterns, and with a picture UEFI put up
+        for (int kind = 0; kind < (f == NONE ? 3 : 1); ++kind) {
+            const char *const kinds[] = {"", ", old memory firmware", ", with a picture"};
+            printf("\n===== Simulated Navi 14: %s%s =====\n", kFaultNames[f], kinds[kind]);
+            Card c{f};
+            if (kind == 1) c.memoryFirmware = 0;
+            if (kind == 2) c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 1u << 16;
+            pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar, 0x7341, 0};
+            bus.hostBus = kHost, bus.hostBytes = kHostBytes;
+            pectin::amdgpu::Gfx10Vbios vbios{};
+            vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
+            const int r = navi14::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
+            if (!r && navi14::gfx10_clocks(bus, 2000, -1, f == NONE ? 5 : -1) != (f == NONE ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+            if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
+            if (f == NONE) {
+                c.check_host(), c.check_harvest();
+                if (!c.counted || !c.asked || !c.burst.Gfx_PD_Data_limit_c) c.bad("a step of power management is missing", c.counted | c.asked << 1);
+                if (c.features >> FEATURE_DPM_DCEFCLK_BIT & 1) c.bad("the display's clocks may change", c.features);
+                if (c.patterns_there() != (kind == 1)) c.bad("the memory's patterns are wrong, or not needed", c.patterns);
+                if (c.userMemory != (kind == 2 ? 1000 : 500)) c.bad("the memory clock is wrongly free or held", c.userMemory);
+                if (navi14::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
+                if (navi14::gfx10_clocks(bus, -1, INT_MAX, -1) || c.userMemory != 1000) c.bad("the memory clock is not held at its highest", c.userMemory);
+                if (navi14::gfx10_clocks(bus, -1, 0, -1) || c.userMemory != 500) c.bad("the memory clock is not free again", c.userMemory);
+            }
+            const bool ok = !c.problems && (goes_on(f) ? r == 0 && c.dispatches == 2 : r != 0);
+            printf("SIM %s: %s%s\n", ok ? "PASS" : "FAIL", kFaultNames[f], kinds[kind]);
+            failed += !ok;
+        }
+    }
+    return failed ? 1 : 0;
+#else
+    if (pectin::amdgpu::gfx10_firmware_check(argv[1])) return 1;
     unsigned failed = 0;
     if (!check_shared_mode()) printf("SIM FAIL: one size for several monitors\n"), ++failed;
     if (!check_modes()) printf("SIM FAIL: the modes of an EDID\n"), ++failed;
@@ -863,4 +1002,5 @@ int main(int argc, char **argv) {
         failed += !ok;
     }
     return failed ? 1 : 0;
+#endif
 }

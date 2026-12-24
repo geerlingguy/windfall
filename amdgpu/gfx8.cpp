@@ -1486,7 +1486,7 @@ struct Kernel {
 };
 
 bool load_paco(const char *path, Kernel &k, const Bus &bus) {
-    const uint32_t gfx = bus.gfx12 ? PACO_GFX12 : bus.gfx11 ? PACO_GFX11 : bus.gfx10 ? PACO_GFX10 : PACO_GFX8;
+    const uint32_t gfx = bus.gfx12 ? PACO_GFX12 : bus.gfx11 ? PACO_GFX11 : bus.gfx10_1 ? PACO_GFX10_1 : bus.gfx10 ? PACO_GFX10 : PACO_GFX8;
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
@@ -1505,7 +1505,7 @@ bool load_paco(const char *path, Kernel &k, const Bus &bus) {
     } else if (!ok) {
         fprintf(stderr, "%s: not a pectin-aco kernel (version %u)\n", path, PACO_VERSION);
     } else if (k.h.gfx != gfx) {
-        fprintf(stderr, "%s: compiled for GFX%u; use pectin-aco --gfx %u\n", path, k.h.gfx, gfx);
+        fprintf(stderr, "%s: compiled for GFX%s; use pectin-aco --gfx %s\n", path, paco_gfx_name(k.h.gfx), paco_gfx_name(gfx));
         ok = false;
     } else if (k.h.user_sgprs != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
         fprintf(stderr, "%s: needs scratch, more threadgroup memory or another ABI than run-kernel provides\n", path);
@@ -1654,20 +1654,78 @@ int check_fill_buffer(Runner &r, bool isolate) {
     return failures;
 }
 
-} // namespace
-
-namespace {
-int run_checks(Gpu &g, Ring &ring, const Kernel &k);
+// pectin_copy_bytes (compiler/mfcs_copy_bytes.metal), one row: buffers 0 (destination) and 1 (source) are bound at the
+// words holding their first bytes, buffer 2 = uint4 {first byte in each word, length, rows}, uint4 {row pitches, threads}.
+// Partly covered words are written with atomics, sources at another alignment put together from two words.
+int check_copy_bytes(Runner &r, bool isolate) {
+    struct Case { uint32_t to, from, length; };
+    static const Case cases[] = {{0, 0, 4096}, {1, 1, 13}, {43, 6, 1}, {14, 3, 1000}, {5, 8, 2}, {31, 0, 2}, {0, 2, 65536}, {403, 101, 40001}};
+    static_assert(sizeof cases / sizeof cases[0] * 512 <= kParamOffset - kTableOffset);
+    constexpr uint32_t kSpan = 68u << 10; // bytes of each buffer; the destination's are all checked
+    static_assert(2 * kSpan <= kBufferSpace);
+    const auto source = [](uint64_t i) { return uint8_t(uint32_t(i) * 2654435761u >> 24); };
+    const auto before = [](uint64_t i) { return uint8_t(i * 7 + 3); };
+    int failures = 0;
+    for (uint32_t n = 0; n < sizeof cases / sizeof cases[0]; ++n) {
+        const Case &c = cases[n];
+        r.tableOffset = kTableOffset + (isolate ? 512u * n : 0);
+        const uint64_t params = kParamOffset + (isolate ? 256u * n : 0);
+        for (uint32_t i = 0; i < kSpan; i += 4) {
+            uint32_t to = 0, from = 0;
+            for (uint32_t b = 0; b < 4; ++b) to |= uint32_t(before(i + b)) << (8 * b), from |= uint32_t(source(i + b)) << (8 * b);
+            *r.g.cpu(kBufferOffset + i) = to;
+            *r.g.cpu(kBufferOffset + kSpan + i) = from;
+        }
+        const uint32_t threads = (c.to % 4 + c.length + 3) / 4;
+        const uint32_t p[8] = {c.to % 4, c.from % 4, c.length, 1, 0, 0, threads, 0};
+        for (uint32_t i = 0; i < 8; ++i) r.g.cpu(params)[i] = p[i];
+        r.bind(0, kBufferOffset + (c.to & ~3u), kSpan - (c.to & ~3u));
+        r.bind(1, kBufferOffset + kSpan + (c.from & ~3u), kSpan - (c.from & ~3u));
+        r.bind(2, params, sizeof p);
+        const bool ran = r.dispatch(threads);
+        uint32_t wrong = 0;
+        uint64_t firstBad = 0;
+        for (uint64_t i = 0; i < kSpan; ++i) {
+            const uint8_t want = i >= c.to && i < c.to + c.length ? source(i - c.to + c.from) : before(i);
+            if (vram_byte(r.g, kBufferOffset + i) != want && !wrong++) firstBad = i;
+        }
+        const bool pass = ran && !wrong;
+        printf("  copy %u bytes from %u to %u: %u threads, %s", c.length, c.from, c.to, threads, pass ? "PASS" : "FAIL");
+        if (wrong) printf(" (%u wrong bytes, the first at %llu)", wrong, (unsigned long long)firstBad);
+        printf("\n");
+        failures += !pass;
+    }
+    return failures;
 }
+
+// The checks run-kernel and client-run know: the kernel each is for tells by its buffers.
+struct Check {
+    const char *name, *title;
+    uint32_t buffers;
+    int (*run)(Runner &r, bool isolate);
+};
+constexpr Check kChecks[] = {{"fill-buffer", "Fill buffer", 3, check_fill_buffer}, {"copy-bytes", "Copy bytes", 7, check_copy_bytes}};
+const Check *find_check(const char *name) {
+    for (const Check &c : kChecks)
+        if (!strcmp(c.name, name)) return &c;
+    fprintf(stderr, "unknown check %s (have: fill-buffer, copy-bytes)\n", name);
+    return nullptr;
+}
+bool suits(const Check &c, const Kernel &k, const char *path) {
+    if (k.h.buffer_mask == c.buffers) return true;
+    fprintf(stderr, "%s: not the kernel that --check %s is for (buffers 0x%x, not 0x%x)\n", path, c.name, k.h.buffer_mask, c.buffers);
+    return false;
+}
+
+int run_checks(Gpu &g, Ring &ring, const Kernel &k, const Check &check);
+} // namespace
 
 int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool direct, const char *path,
                    const char *check) {
-    if (strcmp(check, "fill-buffer") != 0) {
-        fprintf(stderr, "unknown check %s (have: fill-buffer)\n", check);
-        return 2;
-    }
+    const Check *c = find_check(check);
+    if (!c) return 2;
     Kernel k;
-    if (!load_paco(path, k, bus)) return 1;
+    if (!load_paco(path, k, bus) || !suits(*c, k, path)) return 1;
     static_assert(kBufferOffset + (128u << 10) <= kTocOffset, "buffers overlap the SMU table");
     static_assert(kBufferSpace >= (128u << 10));
     printf("%s: %u dwords, threadgroup %ux%ux%u, buffers 0x%x, RSRC1 0x%08x RSRC2 0x%08x\n", path, k.h.code_dw,
@@ -1675,16 +1733,14 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     Gpu g{bus};
     Ring ring{g};
     if (!bring_up(g, ring, fwDir, chip, direct)) return 1;
-    return run_checks(g, ring, k);
+    return run_checks(g, ring, k, *c);
 }
 
 int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check) {
-    if (strcmp(check, "fill-buffer") != 0) {
-        fprintf(stderr, "unknown check %s (have: fill-buffer)\n", check);
-        return 2;
-    }
+    const Check *c = find_check(check);
+    if (!c) return 2;
     Kernel k;
-    if (!load_paco(path, k, bus)) return 1;
+    if (!load_paco(path, k, bus) || !suits(*c, k, path)) return 1;
     Gpu g{bus};
     g.fbStart = bus.fbMc;
     g.area = bus.area;
@@ -1692,7 +1748,7 @@ int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check) {
     ring.ib = true;
     printf("Client area at aperture offset 0x%llx (MC 0x%llx); work goes through the kernel's ring\n",
            (unsigned long long)g.area, (unsigned long long)g.mc(0));
-    return run_checks(g, ring, k);
+    return run_checks(g, ring, k, *c);
 }
 
 // The client area: VRAM the kernel tells clients (the Metal plug-in,
@@ -1797,7 +1853,7 @@ int atomic_probe(Runner &r) {
     return 1;
 }
 
-int run_checks(Gpu &g, Ring &ring, const Kernel &k) {
+int run_checks(Gpu &g, Ring &ring, const Kernel &k, const Check &check) {
     for (uint32_t i = 0; i < k.h.code_dw; ++i) *g.cpu(kShaderOffset + 4u * i) = k.code[i];
     for (uint32_t i = 0; i < PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES / 4; ++i) *g.cpu(kTableOffset + 4u * i) = 0;
     Runner r{g, ring, k};
@@ -1805,14 +1861,14 @@ int run_checks(Gpu &g, Ring &ring, const Kernel &k) {
     // GPU cache keeps an earlier case's values; pass 2 gives every case its own.
     printf("\n===== Results =====\n");
     int failures = g.bus.gfx10 ? 0 : atomic_probe(r); // the probes are GFX8 code
-    printf("Fill buffer, pass 1 (one binding table, rewritten for every case):\n");
-    failures += check_fill_buffer(r, false);
+    printf("%s, pass 1 (one binding table, rewritten for every case):\n", check.title);
+    failures += check.run(r, false);
     // Clear the per-case slots first, so values left by an earlier run cannot
     // pass for ones written now.
     for (uint64_t off = kTableOffset; off < kParamOffset + 4096; off += 4) *g.cpu(off) = 0xFFFFFFFF;
     g.publish();
-    printf("Fill buffer, pass 2 (a fresh binding table and parameters for every case):\n");
-    failures += check_fill_buffer(r, true);
+    printf("%s, pass 2 (a fresh binding table and parameters for every case):\n", check.title);
+    failures += check.run(r, true);
     if (!g.bus.gfx10) {
         printf("Atomic with a return value (last, since a lost return hangs the GPU):\n");
         failures += !atomic_probe_once(r, "add with GLC", true);

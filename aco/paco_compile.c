@@ -583,11 +583,12 @@ paco_gpu_info(struct radeon_info *info)
 {
    static const struct {
       uint32_t gfx;
-      const char *name; /* same ISA: the table only lists a Polaris 10, a Navi 21, a Navi 31 and a Navi 48 */
+      const char *name; /* same ISA: the table only lists a Polaris 10, a Navi 10, a Navi 21, a Navi 31 and a Navi 48 */
       enum radeon_family family;
    } k_chips[] = {
       {PACO_GFX8, "polaris10", CHIP_POLARIS11},
       {PACO_GFX10, "navi21", CHIP_NAVI22},
+      {PACO_GFX10_1, "navi10", CHIP_NAVI14},
       {PACO_GFX11, "navi31", CHIP_NAVI32},
       {PACO_GFX12, "gfx1201", CHIP_GFX1201},
    };
@@ -637,14 +638,14 @@ aco_done(void **priv, const aco_callback_params *p)
    h->scratch_bytes_per_wave = cfg->scratch_bytes_per_wave;
    /* COMPUTE_PGM_RSRC1/2 (radv_postprocess_binary_config) */
    h->rsrc1 = ((cfg->num_vgprs - 1) / 4) | (cfg->float_mode & 0xff) << 12;
-   if (h->gfx < PACO_GFX12)
+   if (g_info.gfx_level < GFX12)
       h->rsrc1 |= 1u << 21; /* DX10_CLAMP; another field on GFX12 */
    if (h->gfx >= PACO_GFX10) /* fixed SGPR count; CU mode (WGP_MODE 0) */
       h->rsrc1 |= (cfg->mem_ordered ? 1u : 0u) << 30;
    else
       h->rsrc1 |= ((cfg->num_sgprs - 1) / 8) << 6;
    /* counted in 512 bytes, allocated in 1024 from GFX10.3 on (ac_shader_encode_lds_size) */
-   const uint32_t lds_granules = h->gfx >= PACO_GFX10 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
+   const uint32_t lds_granules = g_info.gfx_level >= GFX10_3 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
    h->rsrc2 = (h->scratch_bytes_per_wave ? 1u : 0u) | PACO_USER_SGPRS << 1 | 1u << 7 | 1u << 8 | 1u << 9 |
               2u << 11 /* TIDIG_COMP_CNT: x, y, z */ | lds_granules << 15;
    k->code = malloc(p->code_dw * 4u);

@@ -47,6 +47,9 @@
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <linux/pci_regs.h>
+#include <linux/vfio.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #endif
@@ -1730,7 +1733,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
 #else
 int host_test(int) { die("needs macOS"); }
 #ifdef __linux__
-// Linux test backend (Astra): the card at PECTIN_PCI (DDDD:BB:DD.F) with no driver bound, BARs through sysfs.
+// Linux test backend: the card at PECTIN_PCI (DDDD:BB:DD.F). With no driver bound (Astra), BARs through sysfs.
 void *map_sysfs(const std::string &path, uint64_t &size) {
     const int fd = ::open(path.c_str(), O_RDWR | O_SYNC);
     if (fd < 0) die("open %s: %s", path.c_str(), strerror(errno));
@@ -1742,10 +1745,80 @@ void *map_sysfs(const std::string &path, uint64_t &size) {
     if (p == MAP_FAILED) die("mmap %s: %s", path.c_str(), strerror(errno));
     return p;
 }
+// The same for a card that vfio-pci holds, as for a virtual machine: no root needed, only access to the card's group in
+// /dev/vfio, and nobody else can have the card meanwhile. The kernel resets the card before and after if it knows how, and
+// then nothing lasts from one command to the next. The card reaches no host memory: none is mapped for it, and bus mastering stays off.
+std::string link_name(const std::string &path) {
+    char to[256];
+    const ssize_t n = readlink(path.c_str(), to, sizeof to);
+    const std::string s(to, n > 0 ? size_t(n) : 0);
+    return s.substr(s.rfind('/') + 1);
+}
+void open_vfio(Device &dev, const char *pci, const std::string &base) {
+    const std::string node = "/dev/vfio/" + link_name(base + "iommu_group");
+    const int container = ::open("/dev/vfio/vfio", O_RDWR), group = ::open(node.c_str(), O_RDWR);
+    if (container < 0 || group < 0) die("open %s: %s", container < 0 ? "/dev/vfio/vfio" : node.c_str(), strerror(errno));
+    vfio_group_status status{};
+    status.argsz = sizeof status;
+    if (ioctl(group, VFIO_GROUP_GET_STATUS, &status) || !(status.flags & VFIO_GROUP_FLAGS_VIABLE))
+        die("%s: another device of the card's IOMMU group has a driver", node.c_str());
+    if (ioctl(group, VFIO_GROUP_SET_CONTAINER, &container) || ioctl(container, VFIO_SET_IOMMU, VFIO_TYPE1v2_IOMMU))
+        die("%s: %s", node.c_str(), strerror(errno));
+    const int fd = ioctl(group, VFIO_GROUP_GET_DEVICE_FD, pci); // these stay open until the end
+    if (fd < 0) die("%s: %s", pci, strerror(errno));
+    vfio_device_info info{};
+    info.argsz = sizeof info;
+    if (ioctl(fd, VFIO_DEVICE_GET_INFO, &info)) die("%s: %s", pci, strerror(errno));
+    if (!(info.flags & VFIO_DEVICE_FLAGS_RESET))
+        printf("Linux cannot reset this card: once its firmware has started, it has to be power-cycled before the next start\n");
+    const auto region = [&](uint32_t index) {
+        vfio_region_info r{};
+        r.argsz = sizeof r, r.index = index;
+        if (ioctl(fd, VFIO_DEVICE_GET_REGION_INFO, &r)) die("VFIO region %u: %s", index, strerror(errno));
+        return r;
+    };
+    const auto map = [&](uint32_t index, uint64_t &size) {
+        const vfio_region_info r = region(index);
+        size = r.size;
+        void *p = r.flags & VFIO_REGION_INFO_FLAG_MMAP ? mmap(nullptr, r.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off_t(r.offset))
+                                                       : MAP_FAILED;
+        if (p == MAP_FAILED) die("cannot map BAR%u", index);
+        return p;
+    };
+    const off_t config = off_t(region(VFIO_PCI_CONFIG_REGION_INDEX).offset);
+    const auto get = [&](uint32_t at) {
+        uint16_t v = 0;
+        if (pread(fd, &v, 2, config + at) != 2) die("could not read the card's configuration");
+        return v;
+    };
+    const auto set = [&](uint32_t at, uint32_t value) {
+        const uint16_t v = uint16_t(value);
+        if (pwrite(fd, &v, 2, config + at) != 2) die("could not write the card's configuration");
+    };
+    // The reset may leave the card asleep (vendor-reset does, in D3hot), and touching a BAR is then a bus error. Waking
+    // it comes first: some cards forget their command register then.
+    unsigned steps = 0;
+    for (uint32_t cap = get(PCI_CAPABILITY_LIST) & 0xfc; cap && steps++ < 48; cap = get(cap) >> 8 & 0xfc)
+        if ((get(cap) & 0xff) == PCI_CAP_ID_PM && get(cap + PCI_PM_CTRL) & PCI_PM_CTRL_STATE_MASK) {
+            set(cap + PCI_PM_CTRL, get(cap + PCI_PM_CTRL) & ~PCI_PM_CTRL_STATE_MASK);
+            usleep(20000);
+            if (get(cap + PCI_PM_CTRL) & PCI_PM_CTRL_STATE_MASK) die("the card does not wake up");
+        }
+    set(PCI_COMMAND, (get(PCI_COMMAND) | PCI_COMMAND_MEMORY) & ~PCI_COMMAND_MASTER);
+    if (dev.rom.empty()) {
+        const vfio_region_info r = region(VFIO_PCI_ROM_REGION_INDEX);
+        dev.rom.resize(r.size);
+        const ssize_t n = pread(fd, dev.rom.data(), r.size, off_t(r.offset));
+        dev.rom.resize(n > 0 ? size_t(n) : 0);
+    }
+    dev.regs = static_cast<volatile uint32_t *>(map(VFIO_PCI_BAR5_REGION_INDEX, dev.regsSize));
+    dev.vram = static_cast<volatile uint8_t *>(map(VFIO_PCI_BAR0_REGION_INDEX, dev.vramSize));
+}
 void open_hardware(Device &dev) {
     const char *pci = getenv("PECTIN_PCI");
     if (!pci) die("set PECTIN_PCI to the card's address, e.g. 0004:01:00.0");
     const std::string base = std::string("/sys/bus/pci/devices/") + pci + "/";
+    const bool vfio = link_name(base + "driver") == "vfio-pci";
     uint8_t cfg[64] = {};
     FILE *f = fopen((base + "config").c_str(), "rb");
     if (!f || fread(cfg, 1, sizeof cfg, f) != sizeof cfg) die("could not read %sconfig", base.c_str());
@@ -1755,9 +1828,11 @@ void open_hardware(Device &dev) {
     dev.subsystemVendor = uint16_t(cfg[0x2c] | cfg[0x2d] << 8);
     dev.subsystemId = uint16_t(cfg[0x2e] | cfg[0x2f] << 8);
     const char *romFile = getenv("PECTIN_ROM");
+    f = nullptr;
     if (romFile) {
         f = fopen(romFile, "rb");
-    } else {
+        if (!f) die("open PECTIN_ROM %s: %s", romFile, strerror(errno));
+    } else if (!vfio) {
         FILE *en = fopen((base + "rom").c_str(), "w");
         if (en) fputs("1", en), fclose(en);
         f = fopen((base + "rom").c_str(), "rb");
@@ -1768,13 +1843,17 @@ void open_hardware(Device &dev) {
         while ((n = fread(buf, 1, sizeof buf, f)) > 0) dev.rom.insert(dev.rom.end(), buf, buf + n);
         fclose(f);
     }
-    if (!romFile) {
+    if (!romFile && !vfio) {
         FILE *en = fopen((base + "rom").c_str(), "w");
         if (en) fputs("0", en), fclose(en);
     }
+    if (romFile && dev.rom.empty()) die("PECTIN_ROM %s: nothing to read", romFile); // never the card's own instead
+    if (vfio) open_vfio(dev, pci, base);
     if (dev.rom.size() < 512 || dev.rom[0] != 0x55 || dev.rom[1] != 0xaa) die("no option ROM (set PECTIN_ROM)");
-    dev.regs = static_cast<volatile uint32_t *>(map_sysfs(base + "resource5", dev.regsSize));
-    dev.vram = static_cast<volatile uint8_t *>(map_sysfs(base + "resource0", dev.vramSize));
+    if (!vfio) {
+        dev.regs = static_cast<volatile uint32_t *>(map_sysfs(base + "resource5", dev.regsSize));
+        dev.vram = static_cast<volatile uint8_t *>(map_sysfs(base + "resource0", dev.vramSize));
+    }
     printf("Mapped BAR5 registers (%llu KiB) and BAR0 VRAM aperture (%llu MiB), ROM %zu bytes\n",
            (unsigned long long)dev.regsSize >> 10, (unsigned long long)dev.vramSize >> 20, dev.rom.size());
 }
@@ -2761,7 +2840,7 @@ void usage() {
             "       sudo windfall-amdgpu gfx-status | gfx-test [--fw DIR] [--chip NAME]\n"
             "                                         (Navi 32 and 48: --power-limit, --sclk-max)\n"
             "       sudo windfall-amdgpu gfx-reset   (Navi 32 and 48: stop everything on the card; then scan its PCI bus again and post it)\n"
-            "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
+            "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer|copy-bytes] [--fw DIR] [--chip NAME]\n"
             "       sudo windfall-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
             "                                         (--mclk-high: as clocks --mclk-level max, at every start)\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
@@ -2770,7 +2849,7 @@ void usage() {
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       windfall-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
-            "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
+            "       windfall-amdgpu client-run FILE.paco [--check fill-buffer|copy-bytes]   (no sudo; after gfx-init)\n"
             "       windfall-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo windfall-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo windfall-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
@@ -2780,7 +2859,7 @@ void usage() {
             "       sudo windfall-amdgpu clocks --mclk-level max|auto|N   (max: memory at its highest clock, for benchmarks, until\n"
             "                                         the next boot; auto: the card chooses, for less power; N: Polaris level N only)\n"
             "       windfall-amdgpu --rom FILE info\n"
-            "       windfall-amdgpu fw-check --fw DIR [--chip navi32|navi48]   (no card; list a Navi card's firmware images; Navi 22 without --chip)\n"
+            "       windfall-amdgpu fw-check --fw DIR [--chip navi14|navi32|navi48]   (no card; list a Navi card's firmware images; Navi 22 without --chip)\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
@@ -3048,6 +3127,46 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     return post_navi(dev, ctx, scratch7);
 }
 
+// Navi 14: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp built for GFX10.1).
+int run_navi14(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
+               const char *check, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile) {
+    const pectin::amdgpu::Bus bus = navi_bus(dev);
+    const Rom rom{dev.rom};
+    pectin::amdgpu::Gfx10Vbios vbios{};
+    uint16_t at = 0;
+    uint8_t frev = 0, crev = 0, f = 0, c = 0;
+    if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3)
+        die("the VBIOS has no firmware information table of version 3");
+    vbios.engineClock = rom.u32(at + 8u);
+    vbios.memoryClock = rom.u32(at + 12u);
+    vbios.capability = rom.u32(at + 16u);                // the same places as in run_navi22
+    if (crev >= 4) vbios.reservedKb = rom.u32(at + 84u);
+    const uint32_t scratch7 = rom.u32(at + 24u) + 7;
+    atom::command_revision(ctx, 0, &f, &c);
+    printf("Navi 14 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, %u KiB reserved; "
+           "ASIC_Init %u.%u\n",
+           frev, crev, vbios.engineClock / 100, vbios.memoryClock / 100, vbios.capability, vbios.reservedKb, f, c);
+    if (cmd == "info") return 0;
+    uint16_t table = 0, size = 0;
+    uint8_t tf = 0, tc = 0;
+    const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
+    if (atom::data_table(ctx, kPowerPlayInfo, &table, &size, nullptr, nullptr) && whole()) vbios.powerPlay = dev.rom.data() + table;
+    if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, &tf, &tc) && whole() && tf == 4 && tc == 5)
+        vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_v4_5
+    if (cmd != "post" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "clocks" && cmd != "power")
+        die("'%s' does not support Navi 14 yet (only info, regs, post, gfx-status, gfx-test, run-kernel, clocks and power)", cmd.c_str());
+    if (const int r = post_navi(dev, ctx, scratch7)) return r; // through VFIO the card has usually just been reset
+    if (cmd == "gfx-status") return pectin::amdgpu::navi14::gfx10_status(bus);
+    if (cmd == "run-kernel") return pectin::amdgpu::navi14::gfx10_run_kernel(bus, fwDir, vbios, path, check);
+    if (cmd == "power") return pectin::amdgpu::navi14::gfx10_power(bus, vbios, power);
+    if (cmd == "clocks") { // after a reset, through VFIO before every command, there is nothing to ask yet
+        if (!pectin::amdgpu::navi14::gfx10_runs(bus))
+            if (const int r = pectin::amdgpu::navi14::gfx10_ring_test(bus, fwDir, vbios, power)) return r;
+        return pectin::amdgpu::navi14::gfx10_clocks(bus, sclkMHz, mclkMHz, profile);
+    }
+    return cmd == "post" ? 0 : pectin::amdgpu::navi14::gfx10_ring_test(bus, fwDir, vbios, power);
+}
+
 // Navi 48: posting, the state of its blocks, and the graphics engine's first tests (gfx12.cpp).
 int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir,
                const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile, const char *path, const char *check) {
@@ -3166,6 +3285,7 @@ int main(int argc, char **argv) {
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot") != (video.path != nullptr)) usage();
+    if (cmd == "fw-check" && chip && !strcmp(chip, "navi14")) return pectin::amdgpu::navi14::gfx10_firmware_check(fwDir);
     if (cmd == "fw-check")
         return chip && !strcmp(chip, "navi48")   ? pectin::amdgpu::gfx12_firmware_check(fwDir)
                : chip && !strcmp(chip, "navi32") ? pectin::amdgpu::gfx11_firmware_check(fwDir)
@@ -3181,8 +3301,9 @@ int main(int argc, char **argv) {
     }
     const bool navi22 = pectin::amdgpu::is_navi22(dev.deviceId);
     const bool navi32 = pectin::amdgpu::is_navi32(dev.deviceId);
+    const bool navi14 = pectin::amdgpu::is_navi14(dev.deviceId);
     const bool navi48 = pectin::amdgpu::is_navi48(dev.deviceId);
-    dev.soc15 = navi22 || navi32 || navi48;
+    dev.soc15 = navi14 || navi22 || navi32 || navi48;
     if (cmd == "regs") {
         // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
         // shader engine for per-SE registers, then goes back to broadcast.
@@ -3216,6 +3337,13 @@ int main(int argc, char **argv) {
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
                                  sclkSet ? int(sclkMHz) : -1, naviMclk, profile, ownMode, modeName, video, scanout, fullFrames);
+        atom::destroy(ctx);
+        return r;
+    }
+
+    if (navi14) {
+        const int r = run_navi14(dev, ctx, cmd, fwDir, video.path, check, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile);
         atom::destroy(ctx);
         return r;
     }

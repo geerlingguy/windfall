@@ -61,7 +61,7 @@ jobs:
         run: amdgpu/build.sh linux
       - name: Power management against a simulated card
         run: ci/pm_sim.sh
-      - name: Navi 22 bring-up against a simulated card
+      - name: Navi 22 and Navi 14 bring-up against simulated cards
         run: ci/gfx10_sim.sh
       - name: Navi 32 bring-up against a simulated card
         run: ci/gfx11_sim.sh
@@ -89,6 +89,8 @@ jobs:
           build/pectin-aco/pectin-aco --builtin copy_bytes -o build/copy.paco
           build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 10 -o build/fill10.paco
           build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 10 -o build/copy10.paco
+          build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 10.1 -o build/fill10.1.paco
+          build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 10.1 -o build/copy10.1.paco
           build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 11 -o build/fill11.paco
           build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 11 -o build/copy11.paco
           build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 12 -o build/fill12.paco
