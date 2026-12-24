@@ -32,6 +32,23 @@ without.
 
 [amdgpu/README.md](../amdgpu/README.md#extending-the-desktop) has more on the mirror.
 
+## Video encoding
+
+The PRO W7700 encodes H.264 and HEVC (8 bits, 4:2:0, up to 4096 and 8192 pixels wide). `windfall video` runs a program in
+which macOS's VideoToolbox finds that encoder, here Homebrew's ffmpeg:
+
+```sh
+windfall video ffmpeg -i in.mp4 -c:v h264_videotoolbox -b:v 8M -c:a copy out.mp4
+windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -c:a copy out.mp4
+```
+
+- `windfall-amdgpu video` (launchd's `org.windfall.video`) owns the encoder, shares it between programs and turns it off when
+  no one has used it for 5 seconds. It logs to `/var/log/windfall.log`.
+- `WindfallVideo.dylib` gives VideoToolbox the encoder. macOS loads encoder plug-ins only from Apple, so `windfall video` puts
+  it into the program with `DYLD_INSERT_LIBRARIES`. `WINDFALL_VIDEO_LOG=1` shows what the program asks for.
+
+Without `windfall video`, programs keep macOS's own encoders.
+
 ## The desktop drawn by the card
 
 It is drawn by radeonsi (tested on the RX 460, RX 580, RX 6700 XT and PRO W7700). A Polaris card needs `card.rec`, a
