@@ -132,7 +132,12 @@ struct wf_display {
 /* ALLOC in[1] */
 #define WF_ALLOC_HIGH 1u /* VRAM above the CPU aperture, GPU-only */
 #define WF_ALLOC_HOST 2u /* the host window; offsets start at WF_HOST_OFFSET */
+#define WF_ALLOC_TOP 4u  /* from the end of the client area down, and not in its first wf_reserve() bytes. For whatever
+                          * doesn't need the area's start: only there does VRAM have 32-bit addresses (GFX10 on), which
+                          * every process's renderer needs some of. Older kernels ignore it */
 #define WF_HOST_OFFSET (1ull << 48)
+/* What WF_ALLOC_TOP leaves, so that an app can still draw on a card that a large model fills */
+static inline uint64_t wf_reserve(uint64_t clientBytes) { return clientBytes > 4ull << 30 ? 512ull << 20 : 0; }
 
 /* clientMemoryForType */
 #define WF_MAP_VRAM 0u          /* the VRAM aperture, write-combined */
