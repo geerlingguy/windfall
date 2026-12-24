@@ -581,11 +581,22 @@ paco_set_gfx(uint32_t gfx)
 bool
 paco_gpu_info(struct radeon_info *info)
 {
-   /* same ISAs; the table only lists a Polaris 10, a Navi 21 and a Navi 31 */
-   const char *name = g_gfx == PACO_GFX11 ? "navi31" : g_gfx == PACO_GFX10 ? "navi21" : "polaris10";
+   static const struct {
+      uint32_t gfx;
+      const char *name; /* same ISA: the table only lists a Polaris 10, a Navi 21, a Navi 31 and a Navi 48 */
+      enum radeon_family family;
+   } k_chips[] = {
+      {PACO_GFX8, "polaris10", CHIP_POLARIS11},
+      {PACO_GFX10, "navi21", CHIP_NAVI22},
+      {PACO_GFX11, "navi31", CHIP_NAVI32},
+      {PACO_GFX12, "gfx1201", CHIP_GFX1201},
+   };
+   unsigned chip = 0;
+   while (chip < ARRAY_SIZE(k_chips) - 1 && k_chips[chip].gfx != g_gfx)
+      chip++;
    const struct amdgpu_device *dev = NULL;
    for (int i = 0; i < num_amdgpu_devices; i++)
-      if (!strcmp(amdgpu_devices[i].name, name))
+      if (!strcmp(amdgpu_devices[i].name, k_chips[chip].name))
          dev = &amdgpu_devices[i];
    if (!dev)
       return false;
@@ -593,7 +604,7 @@ paco_gpu_info(struct radeon_info *info)
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_GFX, &dev->hw_ip_gfx);
    ac_fill_hw_ip_info(info, &dev->dev, AMD_IP_COMPUTE, &dev->hw_ip_compute);
    ac_identify_chip(info, &dev->dev);
-   info->family = g_gfx == PACO_GFX11 ? CHIP_NAVI32 : g_gfx == PACO_GFX10 ? CHIP_NAVI22 : CHIP_POLARIS11;
+   info->family = k_chips[chip].family;
    ac_fill_hw_info(info, &dev->dev);
    ac_fill_feature_info(info, &dev->dev);
    ac_fill_bug_info(info);
@@ -625,7 +636,9 @@ aco_done(void **priv, const aco_callback_params *p)
    h->num_vgprs = cfg->num_vgprs;
    h->scratch_bytes_per_wave = cfg->scratch_bytes_per_wave;
    /* COMPUTE_PGM_RSRC1/2 (radv_postprocess_binary_config) */
-   h->rsrc1 = ((cfg->num_vgprs - 1) / 4) | (cfg->float_mode & 0xff) << 12 | 1u << 21; /* DX10_CLAMP */
+   h->rsrc1 = ((cfg->num_vgprs - 1) / 4) | (cfg->float_mode & 0xff) << 12;
+   if (h->gfx < PACO_GFX12)
+      h->rsrc1 |= 1u << 21; /* DX10_CLAMP; another field on GFX12 */
    if (h->gfx >= PACO_GFX10) /* fixed SGPR count; CU mode (WGP_MODE 0) */
       h->rsrc1 |= (cfg->mem_ordered ? 1u : 0u) << 30;
    else
@@ -716,8 +729,12 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    ac_add_arg(&args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &st.table);
    ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &args.num_work_groups);
    ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &st.grid);
-   for (int i = 0; i < 3; i++)
-      ac_add_arg(&args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args.workgroup_ids[i]);
+   for (int i = 0; i < 3; i++) {
+      if (g_info.gfx_level >= GFX12)
+         args.workgroup_ids[i].used = true; /* in ttmp9 and ttmp7 */
+      else
+         ac_add_arg(&args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args.workgroup_ids[i]);
+   }
    if (g_info.compiler_info.local_invocation_ids_packed) {
       ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_ids_packed);
    } else {

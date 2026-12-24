@@ -146,7 +146,7 @@ What the first card showed:
 
 ### Navi 48 (RX 9070, RX 9070 XT)
 
-`gfx-test` passes on an RX 9070 XT under Linux on an Ampere Altra (2026-12-24, `navi48-7` and `-8`), each time from a reset; it has not run under macOS. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal or `gfx-init` yet. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
+`gfx-test` passes on an RX 9070 XT under Linux on an Ampere Altra (2026-12-24, `navi48-7` and `-8`), each time from a reset, and `run-kernel` passes too (`navi48-9`, once); nothing has run under macOS. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `run-kernel`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal plug-in or `gfx-init` yet. Kernels for it come from `pectin-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
 
 - The security processor reserves its memory while the card boots; the tool asks where it is and stays below it.
 - Page table entries have another format, and the clear state is a list that only the RLC reads.

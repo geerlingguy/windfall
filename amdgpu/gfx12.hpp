@@ -15,6 +15,7 @@ bool gfx12_wait_boot(const Bus &bus);
 int gfx12_status(const Bus &bus);
 int gfx12_firmware_check(const char *fwDir);
 int gfx12_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power = {});
+int gfx12_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 int gfx12_reset(const Bus &bus);
 int gfx12_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
 

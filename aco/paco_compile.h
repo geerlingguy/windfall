@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-/* The GPU family to compile for: PACO_GFX8 (the default), PACO_GFX10 or PACO_GFX11. Once per process, before anything else here. */
+/* The GPU family to compile for: PACO_GFX8 (the default), PACO_GFX10, PACO_GFX11 or PACO_GFX12. Once per process, before anything else here. */
 void paco_set_gfx(uint32_t gfx);
 
 struct paco_kernel {

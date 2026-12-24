@@ -63,7 +63,7 @@ Other cards may work but are not yet verified.
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
 | RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
-| RX 9070, 9070 XT | Navi 48 | 7550 | In progress: starts and runs a compute shader under Linux; no Metal, display or macOS yet |
+| RX 9070, 9070 XT | Navi 48 | 7550 | In progress: runs a compiled Metal kernel under Linux; no display or macOS yet |
 
 ## Install
 
