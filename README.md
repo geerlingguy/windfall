@@ -14,7 +14,7 @@ No card had an added power limit. Higher is better.
 
 | Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB |
 |---|---:|---:|---:|---:|---:|
-| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) |
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) |
 | Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 423.9 | 1179.5 | 1382.9 |
 | Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 62.7 | 123.8 | 128.9 |
 | Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | 57-58 | 57-59 | 56-59 |
@@ -39,7 +39,7 @@ Tested cards:
 | Raspberry Pi 5 | ✅ | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ |
-| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ |
+| Changing resolution in macOS (Altra only) | ❌ | ❌ | ✅ | ✅ |
 | Metal compute | ✅ | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ | ✅ |
 | Metal graphics in apps | Untested | Untested | ✅ | ✅ |
@@ -68,7 +68,10 @@ You need:
 
 - A Polaris card or an RX 6700 XT
 - macOS 27.2.1 (26B131) on a Pectin or Malum main branch from Dec 22, 2026 or later
-- For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port
+- For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port. With
+  [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-o0thme) the port can stay empty,
+  and the desktop takes the resolution of the monitor on the card
+  ([details](amdgpu/README.md#mirroring-the-pis-desktop))
 
 Build the package on an Apple silicon Mac (Command Line Tools, and `brew install llvm lld meson ninja`):
 
