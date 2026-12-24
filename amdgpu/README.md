@@ -39,13 +39,24 @@ ffmpeg -i input.mp4 -vf scale=480:360 -pix_fmt monob -f rawvideo video.raw
 
 Use `--size WxH`, `--fps N`, and `--gray` (with `-pix_fmt gray`) for other material. `-` reads frames from standard input. There is no audio.
 
-The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB. DisplayPort is not supported yet, because it needs link training.
+The scanout buffer is linear XRGB8888 at VRAM offset 16 MiB.
+
+### DisplayPort
+
+The PRO W7700 drives a real monitor at 3840x2160 and 60 Hz. The RX 6700 XT's code and active adapters have run only against a simulated monitor (`ci/gfx10_sim.sh`, `ci/gfx11_sim.sh`). On Polaris the code has not run at all.
+
+- `modeset` reads what the monitor can do and its EDID over the AUX channel, then trains the slowest link that carries the mode, on all lanes. If that fails it tries faster and narrower ones ([dp_link.hpp](dp_link.hpp)).
+- A passive DisplayPort to HDMI adapter gets HDMI, up to 165 MHz unless it says more. An active one is a DisplayPort monitor to the card, and limits the modes to what it carries.
+- The fastest rate used is 5.4 Gbit/s a lane: 715 MHz with four lanes, enough for 3840x2160 at 60 Hz. On Polaris modes stop at 340 MHz.
+- `info` (Polaris) and `display-edid` (Navi) tell what is connected and whether the link is trained.
+- On Navi `display-watch` looks at the link once a second and trains it again when the monitor lost it, or came back on another connector. On Polaris `desk-auto.sh` does that when a cable is plugged in.
+- Missing: 8.1 Gbit/s, compression (DSC), several monitors on one connector (MST), and audio.
 
 ## Extending the desktop
 
 `desktop` needs no kernel display driver. It creates a virtual display through WindowServer's private `CGVirtualDisplay` interface (the same one Chromium's display tests use), captures that display with ScreenCaptureKit and copies each changed rectangle into the scanout surface. The CPU moves every pixel, so expect a usable desktop rather than smooth video. Run it from Terminal in the Pi's desktop session after `modeset`, and allow Screen & System Audio Recording for Terminal when macOS asks. The display goes away when the tool exits.
 
-`desktop --scanout` mirrors the Pi's own display instead: the card's DMA engine reads the Pi's scanout buffer straight out of Pi RAM (the kernel's accelerator names it) and shows the Pi's cursor as the card's hardware cursor. It needs `gfx-init` first, but no virtual display, no Screen Recording permission and no work from WindowServer. [desk-auto.sh](desk-auto.sh) waits for displays on the HDMI and DVI ports, sets their modes (the first on CRTC 0, the others as clones on CRTCs 1, 2, ... at the same size) and mirrors to all of them; plugging, moving or pulling a cable ends the mirror, which reads the ports' hot-plug pins once a second, and the script starts it again with the new set within about 5 seconds. To keep it running without a Terminal window, install it as a login item (a LaunchAgent in `~/Library/LaunchAgents`, no admin rights needed):
+`desktop --scanout` mirrors the Pi's own display instead: the card's DMA engine reads the Pi's scanout buffer straight out of Pi RAM (the kernel's accelerator names it) and shows the Pi's cursor as the card's hardware cursor. It needs `gfx-init` first, but no virtual display, no Screen Recording permission and no work from WindowServer. [desk-auto.sh](desk-auto.sh) waits for displays on the card's ports, sets their modes (the first on CRTC 0, the others as clones on CRTCs 1, 2, ... at the same size) and mirrors to all of them; plugging, moving or pulling a cable ends the mirror, which reads the ports' hot-plug pins once a second, and the script starts it again with the new set within about 5 seconds. To keep it running without a Terminal window, install it as a login item (a LaunchAgent in `~/Library/LaunchAgents`, no admin rights needed):
 
 ```
 sh desk-agent.sh install ~/windfall-amdgpu
@@ -120,7 +131,7 @@ It passed on an RX 6700 XT under Linux on an Ampere Altra (2026-12-22), seven bu
 
 ### Navi 32 (RX 7700 XT, RX 7800 XT, Radeon PRO W7700)
 
-The tool accepts the W7700 alone (PCI ID 7470), with the commands of the RX 6700 XT and `gfx-reset`. Kernels for it come from `pectin-aco --gfx 11`. The display code sends HDMI, so a DisplayPort connector needs a passive adapter (up to 165 MHz: 1920x1080 at 60 Hz).
+The tool accepts the W7700 alone (PCI ID 7470), with the commands of the RX 6700 XT and `gfx-reset`. Kernels for it come from `pectin-aco --gfx 11`. Its connectors are all DisplayPort. They drive a [DisplayPort monitor](#displayport); with a passive adapter they send HDMI (up to 165 MHz: 1920x1080 at 60 Hz).
 
 What the first card showed:
 

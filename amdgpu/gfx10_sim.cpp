@@ -3,6 +3,7 @@
 // enough of the PSP, SMU, RLC and command processor to answer it. It checks the order of the steps, the
 // addresses and the packets; it can't tell whether real hardware agrees. The firmware files are made up.
 // Usage: gfx10_sim DIR   (DIR receives the firmware files)
+#include "dp_sim.hpp"
 #include "gfx10.hpp"
 #include "modes.hpp"
 
@@ -259,6 +260,7 @@ struct Card {
         if (r == REG(GC, CC_GC_SHADER_ARRAY_CONFIG) && reg[REG(GC, GRBM_GFX_INDEX)] == 0x40000100) return 8u << 16;
         if (r == REG(GC, CC_RB_BACKEND_DISABLE) && reg[REG(GC, GRBM_GFX_INDEX)] == 0x40000100) return 2u << 16;
         if (r == REG(GC, CGTS_TCC_DISABLE)) return 2u << 8;
+        if (r == aux().data) return dp.readData();
         if (r == REG(DMU, DC_I2C_DATA)) return i2cAt < i2c.size() ? uint32_t(i2c[i2cAt++]) << 8 : 0;
         if (r == REG(DMU, DCHUBBUB_TEST_DEBUG_DATA))
             return reg[REG(DMU, DCHUBBUB_TEST_DEBUG_INDEX)] == 0xb && blank_allows() && ++looks % 4 == 0 ? 1u << 30 : 0;
@@ -306,7 +308,30 @@ struct Card {
         if ((second & 0xffff) != 0x3101 || i2c[count + 1] != (i2c[0] | 1)) bad("odd I2C read", second);
         for (uint32_t i = 0; i < second >> 16; ++i) i2c[count + 2 + i] = to == 0x54 ? scdc[uint8_t(at + i)] : edid()[(at + i) % 256];
     }
+    // A DisplayPort monitor on DDC4, and what link 0 sends it
+    DpMonitor dp;
+    static DpMonitor::Block aux() {
+        return {REG(DMU, DP_AUX3_AUX_CONTROL), REG(DMU, DP_AUX3_AUX_SW_CONTROL), REG(DMU, DP_AUX3_AUX_ARB_CONTROL),
+                REG(DMU, DP_AUX3_AUX_INTERRUPT_CONTROL), REG(DMU, DP_AUX3_AUX_SW_STATUS), REG(DMU, DP_AUX3_AUX_SW_DATA)};
+    }
+    void dp_link(uint32_t r, uint32_t v) {
+        if (r == aux().softwareControl && v & 1 && (!(reg[REG(DMU, DC_GPIO_DDC4_MASK)] >> 16 & 1) || reg[REG(DMU, DC_GPIO_AUX_CTRL_5)] >> 15 & 1))
+            bad("an AUX request on pins that are DDC lines", v);
+        const uint32_t back = reg[REG(DMU, DIG0_DIG_BE_CNTL)];
+        dp.fed = back >> 8 & 1 && !(back >> 16 & 7);
+        dp.pattern = reg[REG(DMU, DP0_DP_LINK_CNTL)] >> 4 & 1 ? 0 : uint8_t(reg[REG(DMU, DP0_DP_DPHY_TRAINING_PATTERN_SEL)] + 1);
+        dp.write(aux(), reg, r, v);
+        if (r == REG(DMU, DP0_DP_VID_STREAM_CNTL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
+    }
+    void dp_command(const uint32_t *c) { // the display firmware's transmitter command
+        const uint8_t link = c[1] & 0xff, action = c[1] >> 8 & 0xff, what = c[1] >> 16 & 0xff, lanes = uint8_t(c[1] >> 24);
+        if (link != 0) return;
+        if (action == 11) dp.drive = what;
+        else dp.on = action && !what, dp.lanes = lanes, dp.rate = uint8_t(c[2] / 2700), dp.drive = 0;
+        if (dp.on && lanes != reg[REG(DMU, DP0_DP_CONFIG)] + 1) bad("the link has another number of lanes", lanes);
+    }
     void display_engine(uint32_t r, uint32_t v) {
+        dp_link(r, v);
         if (r == REG(DMU, DC_I2C_ARBITRATION)) reg[r] = v >> 21 & 1 ? 1 : v >> 20 & 1 ? 5 : reg[r];
         if (r == REG(DMU, DC_I2C_DATA)) {
             if (v >> 31) i2cAt = v >> 16 & 0x3ff;
@@ -335,6 +360,7 @@ struct Card {
             const uint32_t *c = at(box + v - 64);
             if (reg[REG(DMU, DMCUB_SCRATCH0)] != 3 || (c[0] & 0xff) != 128) bad("odd display command", c[0]);
             for (const uint32_t d : {c[0] >> 8 & 0xff, c[0] >> 24, c[1], c[2], c[3]}) display.push_back(d);
+            if ((c[0] >> 8 & 0xff) == 1) dp_command(c);
             reg[REG(DMU, DMCUB_INBOX1_RPTR)] = v;
         }
     }
@@ -363,7 +389,7 @@ struct Card {
                 reg[REG(MP1, MP1_SMN_C2PMSG_52)] = 1;
                 return;
             }
-            const bool display = clk == PPCLK_DCEFCLK || clk == PPCLK_DISPCLK || clk == PPCLK_PIXCLK;
+            const bool display = clk == PPCLK_DCEFCLK || clk == PPCLK_DISPCLK || clk == PPCLK_PIXCLK || clk == PPCLK_PHYCLK;
             if (v != 9 || !display) bad("odd display clock message", v << 24 | clk);
             const bool ok = smu && fault != REFUSE_FETCH && display && features >> FEATURE_DPM_DCEFCLK_BIT & 1;
             arg = ok ? held[clk] = arg & 0xffff : 0;
@@ -706,6 +732,37 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
            pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1200, 0});
 }
 
+// The same connector as DisplayPort, with a monitor that needs training, and after it HDMI again on a passive adapter.
+bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pectin::amdgpu::Gfx10Vbios vbios) {
+    std::vector<uint8_t> objects(37), pins(4 + 2 * 8);
+    objects[0] = 37, objects[2] = 1, objects[3] = 4, objects[6] = 1;
+    const uint16_t path[] = {0x3113, 24, 0x211e, 0, 0, 0, 0x400, 0};
+    const uint8_t records[] = {1, 4, 0x93, 0, 2, 4, 4, 0, 0xff};
+    memcpy(&objects[8], path, sizeof path), memcpy(&objects[24], records, sizeof records);
+    const uint32_t hpd = REG(DMU, DC_GPIO_HPD_A), ddc = REG(DMU, DC_GPIO_DDC4_A);
+    pins[0] = uint8_t(pins.size());
+    memcpy(&pins[4], &hpd, 4), pins[8] = 24, pins[10] = 4, memcpy(&pins[12], &ddc, 4), pins[16] = 8, pins[18] = 0x93;
+    vbios.connectors = objects.data(), vbios.gpioPins = pins.data(), vbios.rom = objects.data(), vbios.romBytes = 37;
+    c.dp = DpMonitor(Card::edid());
+    c.dp.plugged = true;
+    c.display.clear();
+    const std::vector<uint32_t> want{1, 60, 0x04020000, 0, 0x104, 1, 60, 0x04000100, 54000, 0x104, 1, 60, 0x04000b00, 54000, 0x104,
+                                     1, 60, 0x04090b00, 54000, 0x104, 1, 60, 0x04090b00, 54000, 0x104};
+    // 4K at 60 Hz, which needs the fastest link; the monitor's HDMI limits don't count
+    if (pectin::amdgpu::gfx10_display_edid(bus, vbios) || pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {3840, 2160, 60}) ||
+        !c.dp.receives() || c.display != want || c.scdc[0x20] || c.held[PPCLK_PHYCLK] != 540 ||
+        c.reg[REG(DMU, DP_DTO0_PHASE)] != 594000000 || c.reg[REG(DMU, DP_DTO0_MODULO)] != 730000000 ||
+        c.reg[REG(DMU, OTG0_PIXEL_RATE_CNTL)] != 0x10 || c.reg[REG(DMU, DIG0_DIG_BE_CNTL)] != 0x30000100 ||
+        c.reg[REG(DMU, DP0_DP_VID_STREAM_CNTL)] != 0x10001 || !pectin::amdgpu::gfx10_display_link(bus, dir, vbios, true))
+        return false;
+    c.dp.plugged = false, c.reg[REG(DMU, DC_GPIO_DDC4_Y)] = 0x101;
+    c.display.clear();
+    const std::vector<uint32_t> back{1, 60, 0x04000000, 0, 0x104, 2, 16, 1485000, 0x00021e14, 0,
+                                     0, 12, 0x04020f00, 14850, 2, 1, 60, 0x04020100, 14850, 0x104};
+    return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1080, 60}) && c.display == back && !c.dp.problems &&
+           c.reg[REG(DMU, OTG0_PIXEL_RATE_CNTL)] == 0 && (c.reg[REG(DMU, DIG0_DIG_BE_CNTL)] >> 16 & 7) == 2;
+}
+
 bool check_modes() {
     windfall::Monitor m;
     const std::vector<uint8_t> e = Card::edid();
@@ -799,6 +856,7 @@ int main(int argc, char **argv) {
         if (f == NONE && (pectin::amdgpu::gfx10_clocks(bus, -1, 0, -1) || c.userMemory != 500)) c.bad("the memory clock is not free again", c.userMemory);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_display(c, bus, argv[1], vbios)) c.bad("the display controller got the wrong commands", c.display.size());
+        if (f == NONE && !check_displayport(c, bus, argv[1], vbios)) c.bad("the DisplayPort monitor shows nothing", c.display.size());
         if (f == NONE && !check_card(bus, argv[1])) c.bad("the card's description is wrong", 0);
         const bool ok = !c.problems && (goes_on(Fault(f)) ? r == 0 && c.dispatches == 2 : r != 0);
         printf("SIM %s: %s\n", ok ? "PASS" : "FAIL", kFaultNames[f]);

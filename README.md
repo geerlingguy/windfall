@@ -42,13 +42,14 @@ Tested cards:
 | Raspberry Pi 5 | ✅ | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ |
+| Desktop on a DisplayPort monitor | Untested | Untested | Untested | ✅ |
 | Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ |
 | Metal compute | ✅ | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ | ✅ |
 | Metal graphics in apps | Untested | Untested | ✅ | ✅ |
 | Power management | ✅ | ✅ | ✅ | ✅ |
 
-The PRO W7700 has only DisplayPort connectors, so HDMI needs a passive adapter. DisplayPort monitors don't work yet.
+The PRO W7700 has only DisplayPort connectors. A DisplayPort monitor (an LG Ultra HD) works at 3840x2160 and 60 Hz, and an HDMI monitor works on a passive adapter. DisplayPort on the other cards and active adapters are untested.
 
 Other cards may work but are not yet verified.
 

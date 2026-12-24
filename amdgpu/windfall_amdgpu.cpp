@@ -10,10 +10,10 @@
  *
  * The mode-set sequence and the command table arguments follow Linux amdgpu's
  * non-DC display path at v6.12/v6.18: dce_v11_0.c, atombios_crtc.c,
- * atombios_encoders.c, atombios_i2c.c and amdgpu_atombios.c (MIT, Copyright
+ * atombios_encoders.c, atombios_dp.c, atombios_i2c.c and amdgpu_atombios.c (MIT, Copyright
  * Advanced Micro Devices, Inc.). Register offsets and fields come from
- * dce_11_2_d.h and dce_11_2_sh_mask.h; table layouts from atombios.h. Only
- * single-link TMDS (DVI, or HDMI without audio) on one CRTC is handled.
+ * dce_11_2_d.h and dce_11_2_sh_mask.h; table layouts from atombios.h. It sends
+ * single-link TMDS (DVI, or HDMI without audio) and DisplayPort.
  *
  * Usage: sudo windfall-amdgpu info | modeset [options] | pattern | off
  *        windfall-amdgpu info --rom FILE    (no hardware: parse a VBIOS dump)
@@ -21,6 +21,7 @@
 
 #include "atom_bios.hpp"
 #include "desktop_mac.hpp"
+#include "dp_link.hpp"
 #include "gfx10.hpp"
 #include "gfx11.hpp"
 #include "modes.hpp"
@@ -90,18 +91,21 @@ enum Command : int {
     kSetCRTC_UsingDTDTiming = 49,
     kProcessI2cChannelTransaction = 54,
     kDIG1TransmitterControl = 76,
+    kProcessAuxChannelTransaction = 78,
 };
 enum Data : int { kSmcDpmInfo = 2, kFirmwareInfo = 4, kSmuInfo = 8, kGPIO_Pin_LUT = 12, kPowerPlayInfo = 15, kObject_Header = 22 };
 
 constexpr uint8_t ATOM_DISABLE = 0, ATOM_ENABLE = 1, ATOM_INIT = 7;
-[[maybe_unused]] constexpr uint8_t ATOM_ENCODER_MODE_DP = 0;
+constexpr uint8_t ATOM_ENCODER_MODE_DP = 0;
 constexpr uint8_t ATOM_ENCODER_MODE_DVI = 2, ATOM_ENCODER_MODE_HDMI = 3;
 constexpr uint8_t ATOM_ENCODER_CMD_SETUP = 0x0f, ATOM_ENCODER_CMD_SETUP_PANEL_MODE = 0x10;
+constexpr uint8_t ATOM_ENCODER_CMD_DP_LINK_TRAINING_START = 0x08, ATOM_ENCODER_CMD_DP_LINK_TRAINING_COMPLETE = 0x0b,
+                  ATOM_ENCODER_CMD_DP_VIDEO_OFF = 0x0c, ATOM_ENCODER_CMD_DP_VIDEO_ON = 0x0d;
 constexpr uint8_t ATOM_TRANSMITTER_ACTION_DISABLE = 0, ATOM_TRANSMITTER_ACTION_ENABLE = 1,
-                  ATOM_TRANSMITTER_ACTION_INIT = 7;
+                  ATOM_TRANSMITTER_ACTION_INIT = 7, ATOM_TRANSMITTER_ACTION_SETUP_VSEMPH = 11;
 constexpr uint8_t PANEL_8BIT_PER_COLOR = 2;
 constexpr uint8_t DCE_CLOCK_TYPE_DISPCLK = 0, DCE_CLOCK_TYPE_DPREFCLK = 1, ATOM_GCK_DFS = 8;
-constexpr uint8_t ATOM_COMBOPHY_PLL0 = 20;
+constexpr uint8_t ATOM_COMBOPHY_PLL0 = 20, ATOM_DP_DTO = 11;
 constexpr uint16_t ATOM_HSYNC_POLARITY = 2, ATOM_VSYNC_POLARITY = 4;
 constexpr uint8_t HW_I2C_WRITE = 1, HW_I2C_READ = 0, HW_ASSISTED_I2C_STATUS_SUCCESS = 1;
 constexpr uint8_t kAsicIntDig[7] = {0x03, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e}; // ASIC_INT_DIGn_ENCODER_ID
@@ -1390,7 +1394,7 @@ struct PiCopy {
 // The card shows one of two VRAM surfaces and copies go into the other, flipped in at
 // vertical blank, so no copy is seen half done. The hidden surface is two frames old, so
 // a partial copy covers this frame's cells and the previous copy's.
-// pins: the HDMI/DVI connectors' hot-plug pins. The mirror ends when one changes, so the
+// pins: the connectors' hot-plug pins. The mirror ends when one changes, so the
 // caller (desk-auto.sh) can set the modes again.
 int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage, const std::vector<uint32_t> &pins) {
     if (!g.aperture) return 1;
@@ -1904,6 +1908,7 @@ const char *command_name(int index) {
     case kSetCRTC_UsingDTDTiming: return "SetCRTC_UsingDTDTiming";
     case kProcessI2cChannelTransaction: return "ProcessI2cChannelTransaction";
     case kDIG1TransmitterControl: return "UNIPHYTransmitterControl";
+    case kProcessAuxChannelTransaction: return "ProcessAuxChannelTransaction";
     default: return "?";
     }
 }
@@ -1961,6 +1966,53 @@ size_t read_edid(atom::Context *ctx, const Connector &c, uint8_t edid[256]) {
 }
 
 // ---------------------------------------------------------------------------
+// DisplayPort's AUX channel through the VBIOS (amdgpu_atombios_dp_aux_transfer)
+// ---------------------------------------------------------------------------
+windfall::DpReply aux_transfer(atom::Context *ctx, const Connector &c, uint8_t command, uint32_t address, uint8_t *data, uint32_t count) {
+    uint32_t bytes = 0;
+    uint8_t *scratch = const_cast<uint8_t *>(atom::scratch(ctx, &bytes));
+    if (bytes < 4 + 16 + 16 || count > 16) return {};
+    const bool write = !(command & 0x10);
+    const uint32_t size = count ? 4 + (write ? count : 0) : 3;
+    uint8_t *request = scratch + 4, *reply = scratch + 4 + 16;
+    // the request may reach into the reply's place, as in Linux: 16 bytes to write make 20
+    request[0] = uint8_t(address), request[1] = uint8_t(address >> 8), request[2] = uint8_t(command | (address >> 16 & 0xf));
+    request[3] = uint8_t((count ? count - 1 : 0) | size << 4);
+    if (write && count) memcpy(request + 4, data, count);
+    Args a; // PROCESS_AUX_CHANNEL_TRANSACTION_PARAMETERS_V2
+    a.u16(0, 4);
+    a.u16(2, 4 + 16);
+    a.u8(4, c.i2cLine);
+    a.u8(7, uint8_t(c.hpd));
+    if (atom::execute_table(ctx, kProcessAuxChannelTransaction, a.ps, 16)) return {};
+    const uint8_t status = a.get8(5); // 1 to 3: a timeout, flags, an error
+    if (status >= 1 && status <= 3) return {};
+    const uint32_t got = write ? 0 : std::min<uint32_t>(a.get8(6), count);
+    if (got) memcpy(data, reply, got);
+    return {true, uint8_t(status >> 4), got};
+}
+windfall::DpChannel aux_channel(atom::Context *ctx, const Connector &c) {
+    return {[ctx, c](uint8_t command, uint32_t address, uint8_t *data, uint32_t count) {
+                return aux_transfer(ctx, c, command, address, data, count);
+            },
+            [](uint32_t us) { usleep(us); }};
+}
+// Whether a DisplayPort monitor (or an active adapter) answers on this connector. A passive adapter does not: it gets TMDS.
+bool dp_sink(const Device &d, atom::Context *ctx, const Connector &c, windfall::DpSink &sink) {
+    if (!is_dp(c.id()) || !c.hasI2c || c.hpd < 0 || !command_crev(ctx, kProcessAuxChannelTransaction)) return false;
+    d.mask(mmDC_HPD_CONTROL + kHpdOffset[c.hpd], 0, 0x10000000); // the pin reads low without it
+    usleep(20000);
+    if (!(d.rd(mmDC_HPD_INT_STATUS + kHpdOffset[c.hpd]) & 2u) || !windfall::dp_read_sink(aux_channel(ctx, c), sink)) return false;
+    sink.pattern = std::min<uint8_t>(sink.pattern, 3); // the last one that Linux uses here
+    return true;
+}
+size_t read_dp_edid(atom::Context *ctx, const Connector &c, uint8_t edid[256]) {
+    const windfall::DpChannel aux = aux_channel(ctx, c);
+    if (!windfall::dp_read_edid(aux, 0, edid) || !windfall::edid_block_ok(edid) || edid[1] != 0xff) return 0;
+    return edid[126] && windfall::dp_read_edid(aux, 1, edid + 128) ? 256 : 128;
+}
+
+// ---------------------------------------------------------------------------
 // Modes
 // ---------------------------------------------------------------------------
 using windfall::Mode;
@@ -1998,6 +2050,10 @@ struct Plan {
     int dig = 0;
     uint8_t pll = 0;
     uint64_t fbOffset = 16u << 20; // VRAM offset of the scanout surface
+    windfall::DpSink sink;         // with ATOM_ENCODER_MODE_DP
+    windfall::DpLink link{0x06, 4};
+    uint8_t laneCount() const { return encoderMode == ATOM_ENCODER_MODE_DP ? link.lanes : 4; } // single link
+    uint32_t symbolClock() const { return encoderMode == ATOM_ENCODER_MODE_DP ? link.rate * 2700u : mode.clock / 10; } // 10 kHz
 };
 
 int pick_dig(const Connector &c) { // dce_v11_0_pick_dig_encoder
@@ -2027,7 +2083,7 @@ uint8_t phy_id(const Connector &c) { // ATOM_PHY_ID_UNIPHYA..G
     }
 }
 
-int transmitter(atom::Context *ctx, const Plan &p, uint8_t action) { // DIG_TRANSMITTER_CONTROL_PARAMETERS_V1_6
+int transmitter(atom::Context *ctx, const Plan &p, uint8_t action, uint8_t drive = 0) { // DIG_TRANSMITTER_CONTROL_PARAMETERS_V1_6
     if (command_crev(ctx, kDIG1TransmitterControl) != 6) {
         printf("  UNIPHYTransmitterControl revision %u is not supported (need 1.6)\n",
                command_crev(ctx, kDIG1TransmitterControl));
@@ -2036,9 +2092,9 @@ int transmitter(atom::Context *ctx, const Plan &p, uint8_t action) { // DIG_TRAN
     Args a;
     a.u8(0, phy_id(p.con));
     a.u8(1, action);
-    a.u8(2, p.encoderMode);                                         // ucDigMode
-    a.u8(3, 4);                                                     // ucLaneNum: single link
-    a.u32(4, p.mode.clock / 10);                                    // ulSymClock, 10 kHz
+    a.u8(2, action == ATOM_TRANSMITTER_ACTION_SETUP_VSEMPH ? drive : p.encoderMode); // ucDPLaneSet, ucDigMode
+    a.u8(3, p.laneCount());
+    a.u32(4, p.symbolClock());
     a.u8(8, p.con.hpd >= 0 ? uint8_t(p.con.hpd + 1) : 0);           // ucHPDSel
     a.u8(9, uint8_t(1u << (action == ATOM_TRANSMITTER_ACTION_INIT ? 0 : p.dig))); // ucDigEncoderSel
     a.u8(10, p.con.id());                                           // ucConnObjId
@@ -2055,10 +2111,10 @@ int dig_encoder(atom::Context *ctx, const Plan &p, uint8_t action) { // DIG_ENCO
     a.u8(1, action);
     if (action == ATOM_ENCODER_CMD_SETUP) { // ENCODER_STREAM_SETUP_PARAMETERS_V5
         a.u8(2, p.encoderMode);
-        a.u8(3, 4);
+        a.u8(3, p.laneCount());
         a.u32(4, p.mode.clock / 10);
         a.u8(8, PANEL_8BIT_PER_COLOR);
-        a.u8(9, 0);
+        a.u8(9, p.encoderMode == ATOM_ENCODER_MODE_DP ? p.link.rate : 0); // ucLinkRateIn270Mhz
     } else if (action == ATOM_ENCODER_CMD_SETUP_PANEL_MODE) {
         a.u8(2, 0); // DP_PANEL_MODE_EXTERNAL_DP_MODE
     }
@@ -2237,21 +2293,42 @@ void report_crtc(const Device &d, uint8_t crtc) {
            d.rd(mmCRTC_V_TOTAL + o) + 1, d.rd(mmGRPH_ENABLE + o) & 1, f1 - f0);
 }
 
+// The link of a DisplayPort monitor (amdgpu_atombios_encoder_setup_dig, amdgpu_atombios_dp_link_train).
+bool train_dp(atom::Context *ctx, Plan &p) {
+    windfall::DpPhy phy;
+    phy.on = [&](uint8_t rate, uint8_t lanes) {
+        p.link = {rate, lanes};
+        dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP);
+        dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP_PANEL_MODE);
+        return !transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_ENABLE) && !dig_encoder(ctx, p, ATOM_ENCODER_CMD_DP_LINK_TRAINING_START);
+    };
+    phy.off = [&] { transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_DISABLE); };
+    phy.send = [&](uint8_t pattern) { // ATOM_ENCODER_CMD_DP_LINK_TRAINING_PATTERN1 to 3
+        static constexpr uint8_t kCommand[] = {ATOM_ENCODER_CMD_DP_LINK_TRAINING_COMPLETE, 0x09, 0x0a, 0x13};
+        dig_encoder(ctx, p, kCommand[pattern]);
+    };
+    phy.drive = [&](uint8_t set) { return !transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_SETUP_VSEMPH, set); };
+    const windfall::DpChannel aux = aux_channel(ctx, p.con);
+    if (p.sink.hdmi && p.sink.revision >= 0x13) windfall::dp_write(aux, 0x3050, uint8_t(1)); // an adapter: HDMI, not DVI
+    return windfall::dp_train(aux, p.sink, phy, p.mode.clock, p.link);
+}
+
 int modeset(const Device &d, atom::Context *ctx, Plan &p) {
+    const bool dp = p.encoderMode == ATOM_ENCODER_MODE_DP;
     const uint8_t pixCrev = command_crev(ctx, kSetPixelClock);
     if (pixCrev != 7) {
         printf("SetPixelClock revision 1.%u is not supported yet (this path needs 1.7)\n", pixCrev);
         return 1;
     }
     p.dig = pick_dig(p.con);
-    p.pll = pick_pll(p.con);
+    p.pll = dp ? ATOM_DP_DTO : pick_pll(p.con); // DisplayPort's pixel clock is a fraction of DPREFCLK
     if (p.dig < 0 || p.pll == 0xff) {
         printf("connector's encoder 0x%02x is not a UNIPHY\n", p.con.encoderId());
         return 1;
     }
     const uint32_t o = kCrtcOffset[p.crtc];
     printf("Mode set on CRTC%u: DIG%d, PHY %u, PLL %u, %s\n", p.crtc, p.dig, phy_id(p.con), p.pll,
-           p.encoderMode == ATOM_ENCODER_MODE_HDMI ? "HDMI" : "DVI (TMDS)");
+           dp ? "DisplayPort" : p.encoderMode == ATOM_ENCODER_MODE_HDMI ? "HDMI" : "DVI (TMDS)");
     print_mode("  mode", p.mode);
 
     // hw_init: disable VGA rendering, init the PHYs, set the display engine clocks.
@@ -2317,6 +2394,7 @@ int modeset(const Device &d, atom::Context *ctx, Plan &p) {
     d.mask(mmCUR_CONTROL + o, 0x1, 0);        // hide the cursor
 
     // encoder mode_set: transmitter off, progressive line buffer.
+    if (dp) dig_encoder(ctx, p, ATOM_ENCODER_CMD_DP_VIDEO_OFF);
     transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_DISABLE);
     d.mask(mmLB_DATA_FORMAT + o, 0x8, 0);
 
@@ -2331,17 +2409,24 @@ int modeset(const Device &d, atom::Context *ctx, Plan &p) {
     crtc_cmd(ctx, kUpdateCRTC_DoubleBufferRegisters, p.crtc, ATOM_DISABLE);
 
     // encoder commit: DIG stream setup, panel mode, transmitter on.
-    dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP);
-    dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP_PANEL_MODE);
-    if (p.encoderMode == ATOM_ENCODER_MODE_HDMI) hdmi_packets(d, p);
-    transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_ENABLE);
+    bool shown = true;
+    if (dp) {
+        shown = train_dp(ctx, p);
+        if (shown) dig_encoder(ctx, p, ATOM_ENCODER_CMD_DP_VIDEO_ON);
+    } else {
+        dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP);
+        dig_encoder(ctx, p, ATOM_ENCODER_CMD_SETUP_PANEL_MODE);
+        if (p.encoderMode == ATOM_ENCODER_MODE_HDMI) hdmi_packets(d, p);
+        transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_ENABLE);
+    }
 
     report_crtc(d, p.crtc);
-    return 0;
+    return shown ? 0 : 1;
 }
 
 int disable(const Device &d, atom::Context *ctx, Plan &p) {
     p.dig = pick_dig(p.con);
+    if (p.encoderMode == ATOM_ENCODER_MODE_DP) dig_encoder(ctx, p, ATOM_ENCODER_CMD_DP_VIDEO_OFF);
     transmitter(ctx, p, ATOM_TRANSMITTER_ACTION_DISABLE);
     vga_enable(d, p.crtc, true);
     crtc_cmd(ctx, kBlankCRTC, p.crtc, ATOM_ENABLE);
@@ -3177,7 +3262,7 @@ int main(int argc, char **argv) {
             const bool ok = dmadesk::open(scanMc, so.W, so.H, so.pitch);
             std::vector<uint32_t> pins;
             for (const auto &c : connectors(dev, ctx))
-                if (!is_dp(c.id()) && c.hpd >= 0) pins.push_back(kHpdOffset[c.hpd]);
+                if (c.hpd >= 0) pins.push_back(kHpdOffset[c.hpd]);
             const int r = ok ? dmadesk::scanout_mirror(dev, video.fps, video.seconds, !fullFrames, pins) : 1;
             atom::destroy(ctx);
             return r;
@@ -3251,14 +3336,15 @@ int main(int argc, char **argv) {
     const auto cons = connectors(dev, ctx);
     std::vector<bool> monitor(cons.size());
     std::vector<std::vector<uint8_t>> edids(cons.size());
-    std::vector<windfall::Monitor> sinks; // on the TMDS ports, for one size that suits them all
+    std::vector<windfall::Monitor> sinks; // the monitors, for one size that suits them all
+    std::vector<windfall::DpSink> links(cons.size()); // `lanes` is 0 where nothing takes DisplayPort
     std::vector<int> sinkOf(cons.size(), -1);
 
     if (cmd == "info") {
         static const int tables[] = {kSetPixelClock, kSetDCEClock, kDIGxEncoderControl, kDIG1TransmitterControl,
                                      kSelectCRTC_Source, kSetCRTC_UsingDTDTiming, kEnableCRTC, kBlankCRTC,
                                      kEnableDispPowerGating, kUpdateCRTC_DoubleBufferRegisters,
-                                     kProcessI2cChannelTransaction};
+                                     kProcessI2cChannelTransaction, kProcessAuxChannelTransaction};
         printf("Command tables:");
         for (int t : tables) {
             uint8_t f = 0, c = 0;
@@ -3270,19 +3356,24 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < cons.size(); ++i) {
         const auto &c = cons[i];
         uint8_t edid[256];
-        const size_t got = dev.offline ? 0 : read_edid(ctx, c, edid);
+        windfall::DpSink &link = links[i];
+        if (dev.offline || !dp_sink(dev, ctx, c, link)) link = {};
+        const size_t got = dev.offline ? 0 : link.lanes ? link.monitor ? read_dp_edid(ctx, c, edid) : 0 : read_edid(ctx, c, edid);
         monitor[i] = got != 0;
         edids[i].assign(edid, edid + got);
         windfall::Monitor sink;
-        if (got && !is_dp(c.id()) && windfall::read_monitor(edid, got, sink)) {
+        // DisplayPort stops at 340 MHz as well: nothing faster has run on this display path yet
+        uint32_t carried = link.lanes ? std::min<uint32_t>(windfall::dp_capacity(link.rate, link.lanes), 340000) : 0;
+        if (link.adapterClock) carried = std::min(carried, link.adapterClock);
+        if (got && windfall::read_monitor(edid, got, sink, carried)) {
             // Above 165 MHz a link needs HDMI, and above 340 MHz scrambling, which this path does not set up.
-            const uint32_t most = std::min<uint32_t>(is_hdmi(c.id()) && sink.hdmi ? 340000 : 165000, sink.maxClock);
+            const uint32_t most = carried ? carried : std::min<uint32_t>(is_hdmi(c.id()) && sink.hdmi ? 340000 : 165000, sink.maxClock);
             sink.modes.erase(std::remove_if(sink.modes.begin(), sink.modes.end(),
                                             [most](const Mode &k) { return k.clock > most; }), sink.modes.end());
             sinkOf[i] = int(sinks.size());
             sinks.push_back(sink);
         }
-        if (cmd == "modeset" && !dev.offline && !got && !is_dp(c.id()) && c.hpd >= 0) {
+        if (cmd == "modeset" && !dev.offline && !got && !is_dp(c.id()) && c.hpd >= 0) { // DisplayPort answers or is not there
             dev.mask(mmDC_HPD_CONTROL + kHpdOffset[c.hpd], 0, 0x10000000); // the pin reads low without it
             usleep(20000);
             if (dev.rd(mmDC_HPD_INT_STATUS + kHpdOffset[c.hpd]) & 2u) { // a monitor without an EDID gets 1080p
@@ -3295,6 +3386,12 @@ int main(int argc, char **argv) {
             printf("Connector %zu: %s (object 0x%04x), encoder 0x%02x link %c, DDC line 0x%02x, HPD %d%s\n", i,
                    connector_name(c.id()), c.objectId, c.encoderId(), c.linkb() ? 'B' : 'A', c.i2cLine, c.hpd + 1,
                    dev.offline ? "" : monitor[i] ? ", monitor present" : ", no monitor answered on DDC");
+            if (link.lanes) {
+                bool answered;
+                printf("    DisplayPort %u.%u%s, %u lanes at %.2f Gbit/s, link %s\n", link.revision >> 4, link.revision & 15,
+                       link.adapter ? " adapter" : "", link.lanes, link.rate * 0.27,
+                       windfall::dp_link_ok(aux_channel(ctx, c), answered) ? "trained" : "not trained");
+            }
             if (monitor[i]) print_edid(edid);
             if (!dev.offline && c.hpd >= 0) {
                 // HPD sense needs the pin's block enabled; a sink that drives HPD high is plugged in.
@@ -3315,7 +3412,7 @@ int main(int argc, char **argv) {
     if (connectorIndex < 0) {
         connectorIndex = 0;
         for (size_t i = 0; i < cons.size(); ++i)
-            if (monitor[i] && !is_dp(cons[i].id())) {
+            if (monitor[i]) {
                 connectorIndex = int(i);
                 break;
             }
@@ -3325,8 +3422,8 @@ int main(int argc, char **argv) {
     p.con = cons[size_t(connectorIndex)];
     if (crtcIndex < 0 || crtcIndex > 5) die("no CRTC %d (0-5)", crtcIndex);
     p.crtc = uint8_t(crtcIndex);
-    if (is_dp(p.con.id())) die("connector %d is DisplayPort; this tool only drives TMDS (DVI/HDMI) so far", connectorIndex);
-    p.encoderMode = hdmi && is_hdmi(p.con.id()) ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
+    p.sink = links[size_t(connectorIndex)];
+    p.encoderMode = p.sink.lanes ? ATOM_ENCODER_MODE_DP : hdmi && is_hdmi(p.con.id()) ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
     const int sink = sinkOf[size_t(connectorIndex)];
     const std::string m = modeName;
     if (m == "1080p") p.mode = k1080p;
