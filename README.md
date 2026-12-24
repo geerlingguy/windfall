@@ -39,6 +39,7 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 | Ampere Altra | ✅ | ✅ | ✅ | ✅ | Untested |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ | Untested |
 | Desktop on a DisplayPort monitor | Untested | Untested | ✅ | ✅ | Untested |
+| Sound to the card's monitor, on the Raspberry Pi 5 | ❌ | ❌ | Untested | ✅ | ❌ |
 | Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | Untested |
 | Metal compute | ✅ | ✅ | ✅ | ✅ | Untested |
 | Metal textures | ✅ | ✅ | ✅ | ✅ | Untested |
