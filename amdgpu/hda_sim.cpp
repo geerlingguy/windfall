@@ -59,7 +59,7 @@ struct Controller {
         if (id == 0xf02) return node - 1;
         if (id == 0xf09) return node == 5 && monitor ? 3u << 30 : 0;
         if (id == 0x780) return sink = v, 0;
-        if (id == 0xf81) return sink == 4 ? 4 : sink >= 5 && sink < 9 ? uint32_t("LG\1K"[sink - 5]) : 0;
+        if (id == 0xf81) return sink == 2 ? 4 : sink >= 5 && sink < 9 ? uint32_t("LG\1K"[sink - 5]) : 0;
         set[node << 16 | id] = v;
         return 0;
     }

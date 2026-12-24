@@ -59,7 +59,7 @@ public:
     // Its name, as the display engine was told. `out` has 19 bytes.
     void name(int output, char *out) {
         const uint32_t pin = outputs[output].pin;
-        verb(pin, 0x780, 4); // ATI: sink information, by index; 4 is the length
+        verb(pin, 0x780, 2); // ATI: sink information, by index; 2 is the length
         uint32_t n = verb(pin, 0xf81, 0) & 0xff;
         if (n > 18) n = 18;
         for (uint32_t i = 0; i < n; ++i) {
