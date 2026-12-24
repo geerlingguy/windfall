@@ -100,8 +100,53 @@ class Card:
         raise AssertionError(f"no BAR at {pci:#x}")
 
 
+class Navi(Card):
+    """An RX 6700 XT, not posted, behind the switch on its board: ports on buses 1 and 2, the card on bus 3."""
+
+    def __init__(self):
+        super().__init__(device=0x73DF)
+        self.regs = {}
+        self.cfg[0][8] = 0x030000 << 8 | 0xC1
+        self.bars[0][5] = (1 << 20, 0)
+        # extended capabilities: something else, then Resizable BAR for BAR0, 256 MiB of up to 16 GiB
+        self.cfg[0].update({0x100: 0x200 << 20 | 1 << 16 | 0xB, 0x200: 1 << 16 | 0x15, 0x204: 0x7F00 << 4, 0x208: 1 << 5 | 8 << 8})
+        self.ports = {bus: {0: (0x1478 + bus - 1) << 16 | 0x1002, 8: 0x060400 << 8, 0xC: 0x010000} for bus in (1, 2)}
+
+    def route(self, bus, off, value):
+        """Which device a configuration cycle reaches, by the bus numbers written so far."""
+        at, numbers = 0, self.rc.get(0x18, 1 << 16 | 1 << 8)  # as the host leaves the root port
+        while True:
+            assert numbers >> 16 & 0xFF >= bus, f"bus {bus} is not behind port {at}"
+            if numbers >> 8 & 0xFF == bus:
+                return at + 1
+            at += 1
+            numbers = self.ports[at].get(0x18, 0)
+
+    def config(self, fn, off, value=None):
+        index = self.rc.get(0x9000, 0)
+        place = self.route(index >> 20, off, value)
+        if place == 3:
+            if off == 0x208 and value is not None:
+                assert not self.cfg[0].get(4, 0) & 2, "a BAR resized while it decodes"
+                self.bars[0][0] = (1 << 20 + (value >> 8 & 0x3F), 0xC)
+            return super().config(fn, off, value)
+        assert fn == 0, "only function 0 of a port"
+        if value is None:
+            return self.ports[place].get(off, 0)
+        self.ports[place][off] = value & ~0x3FFF if off == 0x10 else value
+
+    def decode(self, phys):
+        pci = phys - WIN_CPU + WIN_PCI
+        for port in self.ports.values():
+            assert port[4] & 6 == 6, "a port passes nothing on"
+            base, limit = (port[0x20] & 0xFFF0) << 16, port[0x20] & 0xFFF00000 | 0xFFFFF
+            assert base <= pci <= limit, f"{pci:#x} is outside a port's window"
+            assert port[0x10] > limit, "a port's own registers are in the window or at 0"
+        return super().decode(phys)
+
+
 class Kernel:
-    def __init__(self, image, kc, name=b"pectin", display=True, card=None):
+    def __init__(self, image, kc, name=b"pectin", display=True, monitor=True, card=None):
         self.card = card or Card()
         self.syms = fi.symbols()
         self.by_addr = {v: k for k, v in self.syms.items()}
@@ -120,18 +165,18 @@ class Kernel:
         uc.reg_write(reg.UC_ARM64_REG_SP, STACK + (1 << 20) - 64)
         # Only the kernel's functions: a hook on every instruction is slow.
         uc.hook_add(UC_HOOK_CODE, self.code, None, fi.BASE + fi.FUNCS, fi.BASE + fi.TABLES - 1)
-        uc.hook_add(UC_HOOK_CODE, self.code, None, HOST + 0x800, HOST + 0x83F)
+        uc.hook_add(UC_HOOK_CODE, self.code, None, HOST + 0x800, HOST + 0x84F)
         uc.hook_add(UC_HOOK_MEM_READ, self.mmio, None, IO, IO + 0x10000000)
         uc.hook_add(UC_HOOK_MEM_WRITE, self.mmio, None, IO, IO + 0x10000000)
         # struct addon_host; the display functions are stubs at HOST + 0x800
         uc.mem_write(HOST + 0x100, name + b"\0")
         uc.mem_write(HOST + 0x200, struct.pack("<Q", 0x1234))  # sKextLock
-        fns = [HOST + 0x800 + 16 * i if display else 0 for i in range(4)]
+        fns = [HOST + 0x800 + 16 * i if display else 0 for i in range(4)] + [HOST + 0x840 if monitor and display else 0]
         for f in fns:
             if f:
                 uc.mem_write(f, struct.pack("<I", 0xD65F03C0))
-        uc.mem_write(HOST, struct.pack("<II6Q", 56, 0, HOST + 0x100, HOST + 0x200, *fns))
-        self.display = dict(zip(fns, ("view", "target", "flip", "release"))) if display else {}
+        uc.mem_write(HOST, struct.pack("<II7Q", 64 if monitor else 56, 0, HOST + 0x100, HOST + 0x200, *fns))
+        self.display = dict(zip(fns, ("view", "target", "flip", "release", "monitor"))) if display else {}
         self.windows = []
 
     def cstr(self, p):
@@ -265,6 +310,9 @@ class Kernel:
             return 1
         elif n == "release":
             return 0
+        elif n == "monitor":
+            self.edid = bytes(self.uc.mem_read(a[0], 128))
+            return 0
         elif n == "target":
             return 0xE00002D8
         elif is_plain(n):
@@ -337,15 +385,17 @@ def main():
     client = k.u64(out)
     args, ins, outs = HEAP + 0x500, HEAP + 0x600, HEAP + 0x680
 
-    def method(sel, scalars, outputs):
+    def method(sel, scalars, outputs, data=b""):
+        k.uc.mem_write(HEAP + 0x1000, data)
         k.put(ins, f"<{len(scalars) + 1}Q", *scalars, 0)
-        k.put(args, "<IIIIQIIQIIQIIQQIIQIIQII", 2, sel, 0, 0, 0, 0, 0, ins, len(scalars), 0, 0, 0, 0, 0, outs, outputs, 0,
+        k.put(args, "<IIIIQIIQIIQIIQQIIQIIQII", 2, sel, 0, 0, 0, 0, 0, ins, len(scalars), 0,
+              HEAP + 0x1000 if data else 0, len(data), 0, 0, outs, outputs, 0,
               0, 0, 0, 0, 0, 0)
         r = k.run(k.method(client, n["kSlotUCExternalMethod"]), client, sel, args, 0, 0, 0) & 0xFFFFFFFF
         return r, struct.unpack("<9Q", k.uc.mem_read(outs, 72))
 
     r, v = method(0, [], 9)
-    assert r == 0 and v[0] == 0 and v[2] == 8192 and v[7] == 1 and v[8] == 0xA4, (hex(r), v)
+    assert r == 0 and v[0] == 0 and v[2] == 8192 and v[7] == 1 and v[8] == 0x2A4, (hex(r), v)
     # HANDOFF: ring at 1 MiB, fence behind it, clients from 64 MiB
     r, _ = method(3, [1 << 20, 1024, 0, (1 << 20) + 4096, 7, 0xF400000000, 64 << 20, 192 << 20], 0)
     assert r == 0, hex(r)
@@ -365,6 +415,11 @@ def main():
     assert r == 0xE00002D8, "SCANOUT target"
     r, _ = method(11, [2, 1], 4)
     assert r == 0 and "flip" in k.calls
+    edid = bytes(range(128))
+    shown = struct.pack("<II128s", 1, 0, edid) + struct.pack("<I8HI", 241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, 2)
+    r, _ = method(12, [1, 0], 2, shown.ljust(136 + 32 * 24, b"\0"))
+    assert r == 0 and k.edid == edid, "DISPLAY"
+    assert method(12, [1, 0], 2)[0] == method(12, [2, 0], 2)[0] == method(12, [3, 0], 2)[0] == 0xE00002C2, "DISPLAY arguments"
     mem = HEAP + 0x780
     assert k.run(k.method(client, n["kSlotUCClientMemoryForType"]), client, 0, mem, mem + 8) == 0
     assert k.phys[k.u64(mem + 8)] == (WIN_CPU, 256 << 20), "VRAM mapping"
@@ -376,6 +431,15 @@ def main():
     client = k.u64(out)
     assert method(3, [0] * 8, 0)[0] == 0xE00002C1 and method(11, [], 4)[0] == 0xE00002C1
 
+    # A host from before addon_host.monitor keeps its scanout.
+    k = Kernel(image, kc, monitor=False)
+    k.start()
+    accel = find(k, "PectinPolarisAccelerator")
+    assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
+    client = k.u64(out)
+    assert method(0, [], 9)[1][8] == 0xA4 and method(11, [], 8)[0] == 0
+    assert method(12, [1, 0], 2, shown.ljust(136 + 32 * 24, b"\0"))[0] == 0xE00002C2
+
     # Malum: an IOAccelerator, and no display functions means no scanout capability.
     m = Kernel(image, kc, name=b"malum", display=False)
     m.start()
@@ -384,6 +448,24 @@ def main():
     k, accel = m, find(m, "PectinPolarisAccelerator")
     assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
     client = k.u64(out)
+
+    # Behind a switch and not posted: published without a VRAM size, which HANDOFF brings.
+    v = Kernel(image, kc, card=Navi())
+    v.start()
+    print("\n".join("  " + x.rstrip() for x in v.log if "function 0" in x or "switch" in x))
+    k, accel = v, find(v, "PectinPolarisAccelerator")
+    assert accel in k.published and k.props[accel]["model"] == "AMD Radeon RX 6700 XT" and "VRAM,totalMB" not in k.props[accel]
+    assert not k.card.regs, "a register of a card that is not posted was written"
+    assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
+    client = k.u64(out)
+    r, _ = method(3, [1 << 20, 1024, 0, (1 << 20) + 4096, 7, 0x8000000000, 224 << 20, 800 << 20, 10, 0x2000, 0x2001, 0x2002,
+                      0x2003, 12272], 0)
+    assert r == 0, hex(r)
+    r, got = method(0, [], 9)
+    assert r == 0 and got[0] == 1 and got[1] == 1 << 30 and got[2] == 12272 and got[8] == 0x3A4, got
+    assert k.props[accel]["VRAM,totalMB"] == 12272
+    assert k.run(k.method(client, n["kSlotUCClientMemoryForType"]), client, 0, mem, mem + 8) == 0
+    assert k.phys[k.u64(mem + 8)] == (WIN_CPU, 1 << 30), "VRAM mapping"
 
     # No card, and a card that is not ours: nothing is written to it.
     for card in (Card(link=False), Card(vendor=0x144D, device=0xA808, cls=0x010802), Card(vendor=0x10DE)):

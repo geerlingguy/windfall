@@ -24,7 +24,7 @@ bool scanout_view(const void *, ScanoutView &);
 wfci::IOReturn scanout_target(const void *, uintptr_t, ScanoutView &);
 bool scanout_flip(const void *, uintptr_t, uint32_t);
 void scanout_release(const void *, uintptr_t);
-void display_modes(const wf_display &);
+void display_modes(const void *, const wf_display &);
 uint32_t display_wanted(uint32_t &, uint32_t &, uint32_t &);
 void display_shown();
 wfci::IOReturn vga_frame(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint64_t &);

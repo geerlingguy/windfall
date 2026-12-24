@@ -56,7 +56,9 @@
  *               smaller than the mode's when the card is to enlarge them.
  *               WF_DISPLAY_HOLD: a mode change begins, so the kernel leaves
  *               the display engine alone. WF_DISPLAY_SHOWN with in[1] the
- *               rate in mHz: it is over
+ *               rate in mHz: it is over. A host without CURSOR_FLIP has
+ *               only WF_DISPLAY_MODES, and takes the size of the EDID's
+ *               first timing when it has no monitor of its own
  *  13 VGA       (WF_CAP_VGA) root: a finished frame for the host's second
  *               screen, which the GPU copied to the host window: in[0] its
  *               offset there (from WF_HOST_OFFSET), [1] width | height << 32
