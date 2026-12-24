@@ -18,8 +18,9 @@ fw=firmware # a Navi card sets modes through its own firmware
 [ ! -d polaris-fw ] || fw=polaris-fw # the package's folder
 
 pick() {
-    # Prints the indexes of the connectors with a display, space separated. A "!" follows a DisplayPort monitor that
-    # does not receive the card's link: one that was pulled, even for a moment, has forgotten it.
+    # Prints the indexes of the connectors with a display, space separated. A "!" follows a display that does not receive
+    # the card's link: a DisplayPort monitor that was pulled, even for a moment, has forgotten it, and on a Navi card an
+    # HDMI adapter may have taken a DisplayPort monitor's place.
     sudo "$name" info 2>/dev/null | awk '
         function put() { if (known && (mon || (high && !dp))) out = out (out ? " " : "") idx lost }
         /^Connector [0-9]+:/ {
@@ -28,7 +29,7 @@ pick() {
             mon = ($0 ~ /monitor present/); high = 0; lost = ""
         }
         /HPD pin HIGH/ { high = 1 }
-        /DisplayPort.*link not trained/ { lost = "!" }
+        /DisplayPort.*link not trained|HDMI link not sent/ { lost = "!" }
         END { put(); print out }'
 }
 

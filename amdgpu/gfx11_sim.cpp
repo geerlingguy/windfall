@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "asic_reg/dcn/dcn_3_2_0_offset.h"
@@ -654,6 +655,23 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
                {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1023}, {REG(DMU, DSCL0_RECOUT_SIZE), 1080u << 16 | 1440}});
 }
 
+// Does `info` print this about the port?
+bool port_says(const pectin::amdgpu::Bus &bus, const pectin::amdgpu::Gfx10Vbios &vbios, const char *what) {
+    fflush(stdout);
+    const int out = dup(1);
+    FILE *f = tmpfile();
+    if (out < 0 || !f) return false;
+    dup2(fileno(f), 1);
+    pectin::amdgpu::gfx11_display_port(bus, vbios);
+    fflush(stdout);
+    dup2(out, 1), close(out);
+    rewind(f);
+    std::string text(4096, 0);
+    text.resize(fread(text.data(), 1, text.size(), f));
+    fclose(f);
+    return text.find(what) != std::string::npos;
+}
+
 // A DisplayPort monitor on the first connector, after the picture on the second one's adapter; then what can go wrong.
 bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
     using namespace pectin::amdgpu;
@@ -681,6 +699,14 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
              {REG(DMU, DP0_DP_MSA_TIMING_PARAM4), 2560u << 16 | 1440}, {REG(DMU, DP0_DP_VID_N), 0x8000},
              {REG(DMU, DP0_DP_VID_M), 29309}, {REG(DMU, DP0_DP_VID_STREAM_CNTL), 0x10001}, {REG(DMU, DP0_DP_STEER_FIFO), 0}}))
         return fail("2560x1440 is not set as it should be");
+    // `info` tells desk-auto.sh when a passive adapter takes the monitor's place in the same connector
+    if (port_says(bus, vbios, "HDMI link not sent") || !port_says(bus, vbios, "DisplayPort link trained")) return fail("the port with the monitor");
+    c.dp.plugged = false, c.reg[REG(DMU, DC_GPIO_DDC5_Y)] = 0x101; // the adapter's pull-ups
+    if (!port_says(bus, vbios, "HDMI link not sent") || gfx11_modeset(bus, dir, vbios) || port_says(bus, vbios, "HDMI link not sent"))
+        return fail("an adapter in the monitor's place");
+    c.dp.plugged = true, c.reg[REG(DMU, DC_GPIO_DDC5_Y)] = 0;
+    if (!port_says(bus, vbios, "DisplayPort link not trained") || gfx11_modeset(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives())
+        return fail("the monitor back in the adapter's place");
 
     // The picture is there already. Then the monitor loses the link, is unplugged (the adapter takes over), and comes back.
     unsigned rounds = 0, held = 0, offered = 0;

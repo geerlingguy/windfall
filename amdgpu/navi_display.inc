@@ -1313,6 +1313,7 @@ int display_port(const Bus &bus, const Gfx10Vbios &vbios) {
            there ? ", monitor present" : "", there ? "HIGH" : "low");
     bool answered;
     if (port.dp) printf("    DisplayPort link %s\n", windfall::dp_link_ok(aux_channel(g, port), answered) ? "trained" : "not trained");
+    else if (there && !port_is_fed(g, port)) printf("    HDMI link not sent\n"); // the card still sends to the last monitor
     return 0;
 }
 
