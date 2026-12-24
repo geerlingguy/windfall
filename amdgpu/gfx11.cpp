@@ -16,6 +16,7 @@
  *  - The SMU itself hands out the power table.
  * As there, everything stays in VRAM and the ring runs on CP_RB0 without a doorbell, KIQ or MES.
  */
+#include "dp_link.hpp"
 #include "gfx11.hpp"
 #include "modes.hpp"
 #include "soc15.hpp"

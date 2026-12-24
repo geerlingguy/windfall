@@ -3,6 +3,7 @@
 // the PSP, SMU, RLC and command processor to answer it. It checks the order of the steps, the addresses and the
 // packets; it can't tell whether real hardware agrees. The firmware files are made up.
 // Usage: gfx11_sim DIR   (DIR receives the firmware files)
+#include "dp_sim.hpp"
 #include "gfx11.hpp"
 
 #include <algorithm>
@@ -280,7 +281,30 @@ struct Card {
         reg[REG(DMU, DC_I2C_SW_STATUS)] = to == 0x50 ? 4 : 0x100; // this adapter doesn't say what it is
         for (uint32_t i = 0; to == 0x50 && i < second >> 16; ++i) i2c[3 + i] = edid()[(i2c[1] + i) % 128];
     }
+    // A DisplayPort monitor on DDC5, and what link 4 sends it
+    DpMonitor dp;
+    static DpMonitor::Block aux() {
+        return {REG(DMU, DP_AUX4_AUX_CONTROL), REG(DMU, DP_AUX4_AUX_SW_CONTROL), REG(DMU, DP_AUX4_AUX_ARB_CONTROL),
+                REG(DMU, DP_AUX4_AUX_INTERRUPT_CONTROL), REG(DMU, DP_AUX4_AUX_SW_STATUS), REG(DMU, DP_AUX4_AUX_SW_DATA)};
+    }
+    void dp_link(uint32_t r, uint32_t v) {
+        if (r == aux().softwareControl && v & 1 && (!(reg[REG(DMU, DC_GPIO_DDC5_MASK)] >> 16 & 1) || reg[REG(DMU, DC_GPIO_AUX_CTRL_5)] >> 16 & 1))
+            bad("an AUX request on pins that are DDC lines", v);
+        const uint32_t back = reg[REG(DMU, DIG4_DIG_BE_CNTL)];
+        dp.fed = back >> 8 & 1 && !(back >> 16 & 7);
+        dp.pattern = reg[REG(DMU, DP4_DP_LINK_CNTL)] >> 4 & 1 ? 0 : uint8_t(reg[REG(DMU, DP4_DP_DPHY_TRAINING_PATTERN_SEL)] + 1);
+        dp.write(aux(), reg, r, v);
+        if (r == REG(DMU, DP0_DP_VID_STREAM_CNTL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
+    }
+    void dp_command(const uint32_t *c) { // the display firmware's transmitter command
+        const uint8_t link = c[1] & 0xff, action = c[1] >> 8 & 0xff, what = c[1] >> 16 & 0xff, lanes = uint8_t(c[1] >> 24);
+        if (link != 4) return;
+        if (action == 11) dp.drive = what;
+        else dp.on = action && !what, dp.lanes = lanes, dp.rate = uint8_t(c[2] / 2700), dp.drive = 0;
+        if (dp.on && lanes != reg[REG(DMU, DP4_DP_CONFIG)] + 1) bad("the link has another number of lanes", lanes);
+    }
     void display_engine(uint32_t r, uint32_t v) {
+        dp_link(r, v);
         if (r == REG(DMU, DC_I2C_ARBITRATION)) reg[r] = v >> 21 & 1 ? 1 : v >> 20 & 1 ? 5 : reg[r];
         if (r == REG(DMU, DC_I2C_DATA)) {
             if (v >> 31) i2cAt = v >> 16 & 0x3ff;
@@ -307,7 +331,8 @@ struct Card {
             const uint32_t *c = at(box + v - 64);
             if (reg[REG(DMU, DMCUB_SCRATCH0)] != 3 || (c[0] & 0xff) != 128) bad("odd display command", c[0]);
             for (const uint32_t d : {c[0] >> 8 & 0xff, c[0] >> 24, c[1], c[2], c[3]}) display.push_back(d);
-            if ((c[0] >> 8 & 0xff) == 1) reg[REG(DMU, DIG0_DIG_BE_CNTL)] &= ~0x100u; // as the card did
+            if ((c[0] >> 8 & 0xff) == 1) dp_command(c);
+            if ((c[0] >> 8 & 0xff) == 1) reg[c[1] & 0xff ? REG(DMU, DIG4_DIG_BE_CNTL) : REG(DMU, DIG0_DIG_BE_CNTL)] &= ~0x100u; // as the card did
             reg[REG(DMU, DMCUB_INBOX1_RPTR)] = v;
         }
         if (r == REG(MP1, MP1_SMN_C2PMSG_74)) { // the display driver's mailbox
@@ -331,6 +356,7 @@ struct Card {
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
             return off < kBar ? vram[off / 4] : high.count(off) ? high[off] : 0;
         }
+        if (r == aux().data) return dp.readData();
         if (r == REG(DMU, DC_I2C_DATA)) return i2cAt < i2c.size() ? uint32_t(i2c[i2cAt++]) << 8 : 0;
         if (r == REG(NBIO, BIF_BX_PF0_RSMU_DATA)) return reg[REG(NBIO, BIF_BX_PF0_RSMU_INDEX)] == (0x03b00000 | 0x3010024) ? smu : 0;
         return reg[r];
@@ -458,7 +484,7 @@ struct Card {
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
         reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12, reg[REG(DMU, DC_I2C_ARBITRATION)] = 1;
         reg[REG(DMU, DMCUB_CNTL2)] = 1, reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
-        reg[REG(DMU, DC_GPIO_DDC4_MASK)] = 0xcf410101;
+        reg[REG(DMU, DC_GPIO_DDC4_MASK)] = 0xcf410101, reg[REG(DMU, DC_GPIO_DDC4_Y)] = 0x101; // the adapter's pull-ups
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
         // PSP_RUNTIME_DB: a boot configuration entry, then the SCPM one
@@ -533,9 +559,9 @@ void make_firmware(const std::string &dir) {
     u.save(dir, "dcn_3_2_0_dmcub", 1, 0);
 }
 
-// Two DisplayPort connectors as the VBIOS lists them, the second with the adapter; then a mode as Linux sets it.
-bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pectin::amdgpu::Gfx10Vbios vbios) {
-    std::vector<uint8_t> objects(58), pins(4 + 4 * 8);
+// Two DisplayPort connectors as the VBIOS lists them, the second with the adapter.
+void put_connectors(pectin::amdgpu::Gfx10Vbios &vbios) {
+    static std::vector<uint8_t> objects(58), pins(4 + 4 * 8);
     objects[0] = 58, objects[2] = 1, objects[3] = 5, objects[6] = 2;
     const uint16_t paths[] = {0x3213, 40, 0x2121, 0, 0, 0, 0x400, 0, 0x3113, 49, 0x211e, 0, 0, 0, 0x400, 0};
     const uint8_t records[] = {1, 4, 0x94, 0, 2, 4, 1, 0, 0xff, 1, 4, 0x93, 0, 2, 4, 4, 0, 0xff};
@@ -547,6 +573,10 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     pin(0, REG(DMU, DC_GPIO_HPD_A), 0, 1), pin(1, REG(DMU, DC_GPIO_HPD_A), 24, 4);
     pin(2, REG(DMU, DC_GPIO_DDC4_A), 8, 0x93), pin(3, REG(DMU, DC_GPIO_DDC5_A), 8, 0x94);
     vbios.connectors = objects.data(), vbios.gpioPins = pins.data(), vbios.rom = objects.data(), vbios.romBytes = 58;
+}
+
+// A mode as Linux sets it for that adapter.
+bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
     if (pectin::amdgpu::gfx11_display_edid(bus, vbios)) return false;
     // Linux's commands and registers for this monitor on a W7700, where this code means to write the same
     const std::vector<uint32_t> want{2, 16, 1485000, 0x00031e14, 0, 0, 12, 0x04030f00, 14850, 2, 1, 60, 0x04030100, 14850, 4};
@@ -587,6 +617,87 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     return !pectin::amdgpu::gfx11_display_watch(bus, dir, vbios, host, 5) && offered == 1 && !held && // it is there already
            is({{REG(DMU, DSCL0_SCL_MODE), 1}, {REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), 768u << 16 | 1024},
                {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1023}, {REG(DMU, DSCL0_RECOUT_SIZE), 1080u << 16 | 1440}});
+}
+
+// A DisplayPort monitor on the first connector, after the picture on the second one's adapter; then what can go wrong.
+bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
+    using namespace pectin::amdgpu;
+    const uint32_t hpd = REG(DMU, HPD0_DC_HPD_INT_STATUS);
+    const auto plug = [&](bool in) { c.reg[hpd] = in ? 0x12 : 0, c.dp.plugged = in, c.dp.forget(); };
+    const auto fail = [](const char *what) { return printf("SIM: DisplayPort: %s\n", what), false; };
+    const auto is = [&](std::initializer_list<std::pair<uint32_t, uint32_t>> values) {
+        bool ok = true;
+        for (const auto &[r, v] : values)
+            if (c.reg[r] != v) printf("  register 0x%x holds 0x%x, not 0x%x\n", r, c.reg[r], v), ok = false;
+        return ok;
+    };
+    c.dp = DpMonitor(Card::edid());
+    plug(true);
+    if (gfx11_display_edid(bus, vbios)) return fail("no EDID");
+    c.display.clear();
+    const std::vector<uint32_t> want{1, 60, 0x04030000, 0, 4, // the adapter's link off, then 4 lanes at 2.7 Gbit/s and their drive
+                                     1, 60, 0x04000104, 27000, 1, 1, 60, 0x04000b04, 27000, 1, 1, 60, 0x04090b04, 27000, 1,
+                                     1, 60, 0x04090b04, 27000, 1};
+    if (gfx11_modeset(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives() || c.display != want ||
+        !is({{REG(DMU, DP_DTO0_PHASE), 241500000}, {REG(DMU, DP_DTO0_MODULO), 716666000}, {REG(DMU, OTG0_PIXEL_RATE_CNTL), 0x1010},
+             {REG(DMU, OTG_PIXEL_RATE_DIV), 6}, {REG(DMU, DIG4_DIG_BE_CNTL), 0x100}, {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030000},
+             {REG(DMU, DP4_DP_CONFIG), 3}, {REG(DMU, DP0_DP_MSA_TIMING_PARAM1), 2720u << 16 | 1481},
+             {REG(DMU, DP0_DP_MSA_TIMING_PARAM2), 112u << 16 | 38}, {REG(DMU, DP0_DP_MSA_TIMING_PARAM3), 32u << 16 | 1u << 15 | 5},
+             {REG(DMU, DP0_DP_MSA_TIMING_PARAM4), 2560u << 16 | 1440}, {REG(DMU, DP0_DP_VID_N), 0x8000},
+             {REG(DMU, DP0_DP_VID_M), 29309}, {REG(DMU, DP0_DP_VID_STREAM_CNTL), 0x10001}, {REG(DMU, DP0_DP_STEER_FIFO), 0}}))
+        return fail("2560x1440 is not set as it should be");
+
+    // The picture is there already. Then the monitor loses the link, is unplugged (the adapter takes over), and comes back.
+    unsigned rounds = 0, held = 0, offered = 0;
+    DisplayHost host;
+    bool wrong = false;
+    host.modes = [&](const wf_display &d) { return ++offered, d.count == (offered == 1 ? 3u : 2u); };
+    host.hold = [&] { ++held; };
+    host.shown = [](uint32_t) {};
+    host.wanted = [&]() -> DisplayPick {
+        ++rounds;
+        if (rounds == 5) wrong |= held != 0, c.dp.forget();                         // the poll in round 11 finds that
+        if (rounds == 14) wrong |= held != 1 || !c.dp.receives(), plug(false);
+        if (rounds == 18) wrong |= c.reg[REG(DMU, DIG0_DIG_BE_CNTL)] != 0x30030100 || c.reg[REG(DMU, DIG4_DIG_BE_CNTL)] & 0x7f00;
+        return {0, 0, 0, 0};
+    };
+    if (gfx11_display_watch(bus, dir, vbios, host, 20) || wrong || held != 2 || offered != 2) return fail("lost links and cables");
+    // Without the adapter it finds the DisplayPort connector by itself
+    c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0;
+    held = offered = rounds = 0;
+    host.modes = [&](const wf_display &) { return ++offered, true; };
+    host.wanted = [&]() -> DisplayPick {
+        if (++rounds == 3) plug(true);
+        if (rounds == 6) c.dp.dpcd[0x200] = 0; // an adapter whose monitor goes keeps the pin up
+        return {0, 0, 0, 0};
+    };
+    if (gfx11_display_watch(bus, dir, vbios, host, 5) || held != 1 || offered != 1 || !c.dp.receives()) return fail("a late monitor");
+
+    // A cable with two good lanes: 1440p needs them at 5.4 Gbit/s. One without any
+    c.dp.goodLanes = 2;
+    if (gfx11_modeset(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives() || c.dp.lanes != 2 || c.dp.rate != 0x14)
+        return fail("two lanes");
+    c.dp.goodLanes = 0;
+    if (!gfx11_modeset(bus, dir, vbios, {2560, 1440, 60})) return fail("a dead cable is not noticed");
+    c.dp.goodLanes = 4;
+    // An active HDMI adapter for 165 MHz (no 1440p), then without a monitor
+    c.dp.dpcd[5] = 0x15, c.dp.dpcd[0x80] = 3, c.dp.dpcd[0x81] = 66;
+    if (!gfx11_modeset(bus, dir, vbios, {2560, 1440, 60}) || gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) || !c.dp.receives() ||
+        c.dp.dpcd[0x3050] != 1 || c.dp.rate != 0x06)
+        return fail("an active adapter");
+    held = offered = rounds = 0;
+    host.wanted = [&]() -> DisplayPick {
+        ++rounds;
+        if (rounds == 2) c.dp.dpcd[0x200] = 0;
+        if (rounds == 12) c.dp.dpcd[0x200] = 1;
+        return {0, 0, 0, 0};
+    };
+    if (gfx11_display_watch(bus, dir, vbios, host, 16) || offered != 1 || held) return fail("an adapter without a monitor");
+    // Back to the passive adapter
+    plug(false), c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
+    return !gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) && !c.dp.problems &&
+           is({{REG(DMU, OTG0_PIXEL_RATE_CNTL), 0}, {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030100}, {REG(DMU, DIG4_DIG_BE_CNTL), 0},
+               {REG(DMU, DP0_DP_VID_STREAM_CNTL), 0x200}});
 }
 
 uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
@@ -653,7 +764,9 @@ int main(int argc, char **argv) {
                                  "rb_mask 0xf3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);
+        put_connectors(vbios);
         check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
+        check("a DisplayPort monitor", check_displayport(card, bus, argv[1], vbios) && !card.problems);
     }
     printf("%s\n", failed ? "SIMULATION FAILED" : "all simulated cards behaved as expected");
     return failed ? 1 : 0;

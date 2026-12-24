@@ -3,7 +3,7 @@
 #   sh desk-auto.sh [--scanout-only] [path to windfall-amdgpu, default ~/windfall-amdgpu]
 # Without --scanout-only it falls back to screen capture, which needs Terminal in the GUI
 # session (Screen Recording). desk-agent.sh runs it as a login item with --scanout-only.
-# DVI/HDMI ports whose hot-plug pin reads HIGH (or that answer EDID) get their preferred mode and
+# Ports whose hot-plug pin reads HIGH (or that answer EDID) get their preferred mode and
 # the mirror; plugging or pulling a cable restarts it with the new set. With --scanout-only the
 # mirror watches the pins itself, so a monitor that answers EDID but never raises its pin is found
 # only when the mirror starts.
@@ -18,11 +18,18 @@ fw=firmware # an RX 6700 XT sets modes through its own firmware
 [ ! -d polaris-fw ] || fw=polaris-fw # the package's folder
 
 pick() {
-    # Prints the indexes of the HDMI/DVI connectors with a sink, space separated.
+    # Prints the indexes of the connectors with a display, space separated. A "!" follows a DisplayPort monitor that
+    # does not receive the card's link: one that was pulled, even for a moment, has forgotten it.
     sudo "$name" info 2>/dev/null | awk '
-        /^Connector [0-9]+:/ { idx = $2; sub(":", "", idx); tmds = ($0 ~ /HDMI|DVI/); mon = ($0 ~ /monitor present/) }
-        /HPD pin/ { if (tmds && ($0 ~ /HPD pin HIGH/ || mon)) out = out (out ? " " : "") idx }
-        END { print out }'
+        function put() { if (known && (mon || (high && !dp))) out = out (out ? " " : "") idx lost }
+        /^Connector [0-9]+:/ {
+            put()
+            idx = $2; sub(":", "", idx); known = ($0 ~ /HDMI|DVI|DisplayPort/); dp = ($0 ~ /DisplayPort/)
+            mon = ($0 ~ /monitor present/); high = 0; lost = ""
+        }
+        /HPD pin HIGH/ { high = 1 }
+        /DisplayPort.*link not trained/ { lost = "!" }
+        END { put(); print out }'
 }
 
 # Sets each display's mode: the first on CRTC 0, the rest as clones on CRTCs 1, 2, ...
@@ -65,7 +72,7 @@ while :; do
     fi
     cons=$(pick)
     if [ -z "$cons" ]; then
-        [ "$last" = waiting ] || echo "$(date '+%H:%M:%S') waiting for a display on an HDMI/DVI port"
+        [ "$last" = waiting ] || echo "$(date '+%H:%M:%S') waiting for a display"
         last=waiting
         moded=""
         sleep 3
@@ -73,6 +80,7 @@ while :; do
     fi
     gfx_init # first: an RX 6700 XT sets no mode before it
     if [ "$cons" != "$moded" ]; then
+        cons=$(echo "$cons" | tr -d '!')
         modeset_all "$cons" "$moded" || { sleep 5; continue; }
         moded=$cons
     fi
