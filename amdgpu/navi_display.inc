@@ -308,8 +308,15 @@ constexpr uint32_t kUpdateWidth = 320, kReady = 300;
 struct Pipe0Value { uint32_t reg, value; };
 #if !DCN32
 // A change of the memory clock takes up to 404 us and the first request after it 6 (dcn30_fpu.c, dcn3_0_soc); UEFI's
-// value for the blank adds 3. All in microseconds.
-constexpr uint32_t kMemoryChange = 410, kUrgent = 8;
+// value for the blank adds 3. At its highest clock the memory still pauses, 5 us and those 6, and the SMU stops for good
+// if the display never allows that (its "dummy p-state"; seen at 720p120). All in microseconds.
+constexpr uint32_t kMemoryChange = 410, kMemoryPause = 20, kUrgent = 8;
+void set_change_watermark(const Gpu &g, uint32_t us) { // the same in all four sets
+    const uint32_t div = std::max(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) & 0xf, 1u), v = us * 100 / div * 0x10001;
+    for (const uint32_t r : {REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_A), REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_B),
+                             REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_C), REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_D)})
+        g.wr(r, v);
+}
 #endif
 constexpr uint32_t kBlankSlack = 413;
 #define P0(name, value) {REG(DMU, name), value}
@@ -387,15 +394,13 @@ void write_pipe0(const Gpu &g, const windfall::Mode &m) {
         P0(HUBPREQ0_REF_FREQ_TO_PIX_FREQ, uint32_t(ref * (1u << 19))), P0(HUBPREQ0_CURSOR_SETTINGS, 0),
     };
 #else
-    // When the pipes let the memory change its clock, and when their requests become urgent: the same in all four sets
-    const uint32_t change = kMemoryChange * 100 / div * 0x10001, urgent = kUrgent * 100 / div * 0x10001;
+    set_change_watermark(g, kMemoryPause); // until allow_memory_changes
+    const uint32_t urgent = kUrgent * 100 / div * 0x10001; // when requests become urgent, in all four sets
     const uint32_t state = REG(DMU, DCHUBBUB_ARB_DRAM_STATE_CNTL), requests = REG(DMU, DCHUBBUB_ARB_DF_REQ_OUTSTAND);
     const Pipe0Value values[] = {
-        P0(DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_A, change), P0(DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_B, change),
-        P0(DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_C, change), P0(DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_D, change),
         P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A, urgent), P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_B, urgent),
         P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_C, urgent), P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_D, urgent),
-        {state, gfx10Experiment & 2 ? g.rd(state) : (g.rd(state) & ~0x33u) | 2},             // no self-refresh; clock changes as the watermarks say
+        {state, (g.rd(state) & ~0x33u) | 2},             // no self-refresh; clock changes as the watermarks say
         {requests, g.rd(requests) | 0x1ffu << 12},       // no limit on requests (hubbub3_program_watermarks)
         P0(DCHUBBUB_ARB_SAT_LEVEL, 60 * 100 / div),
         P0(HUBP0_HUBP_CLK_CNTL, 0x00f11111), P0(DPP_TOP0_DPP_CONTROL, 0x70000010), P0(OPP_PIPE0_OPP_PIPE_CONTROL, 1),
@@ -590,10 +595,12 @@ bool allow_memory_changes(const Gpu &g, const windfall::Mode &m) {
         printf("  the memory clock stays high: %.0f us between frames, %u needed\n", std::max(blank, 0.0), kBlankSlack);
         return count_display(g, false);
     }
+    set_change_watermark(g, kMemoryChange);
     g.wr(REG(DMU, DCHUBBUB_TEST_DEBUG_INDEX), 0xb); // hubbub1_verify_allow_pstate_change_high
     unsigned allowed = 0, looks = 0;
     for (; looks < 1000; ++looks, sleep_us(50)) allowed += g.rd(REG(DMU, DCHUBBUB_TEST_DEBUG_DATA)) >> 30 & 1;
     printf("  the display allows memory clock changes in %u of %u looks\n", allowed, looks);
+    if (!allowed) set_change_watermark(g, kMemoryPause);
     return count_display(g, allowed > 0);
 }
 #endif

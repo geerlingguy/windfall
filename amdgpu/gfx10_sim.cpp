@@ -416,7 +416,8 @@ struct Card {
         case PPSMC_MSG_SetHardMinByFreq:
             if (arg >> 16 == PPCLK_UCLK && features >> FEATURE_DPM_UCLK_BIT & 1) {
                 memory = arg & 0xffff;
-                if (memory != 1000 && (!displays || !blank_allows())) bad("the memory clock changes behind the display's back", memory);
+                if (memory != 1000 && (!displays || !blank_allows() || (reg[REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_A)] & 0xffff) < 20200))
+                    bad("the memory clock changes behind the display's back", memory);
             } else return PPSMC_Result_Failed; // as the real card answers for the display's clocks
             break;
         case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
@@ -699,7 +700,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     // 1440p, whose vertical sync is negative, unscrambled again; then a mode the monitor doesn't list
     // Its blank of 462 us is too short for a change of the memory clock.
     return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
-           c.memory == 1000 && c.displays == 1 &&
+           c.memory == 1000 && c.displays == 1 && c.blank_allows() &&
            is({{REG(DMU, OTG0_OTG_H_SYNC_A_CNTL), 0}, {REG(DMU, OTG0_OTG_V_SYNC_A_CNTL), 1},
                {REG(DMU, DIG0_HDMI_CONTROL), 0x00010019}}) &&
            pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1200, 0});
