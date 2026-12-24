@@ -41,7 +41,7 @@ amd="$linux/drivers/gpu/drm/amd"
 for src in "$here/windfall_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
     $cxx -std=c++20 $flags -c "$src" -o "$obj/$(basename "$src" .cpp).o"
 done
-for src in gfx10 gfx11; do
+for src in gfx10 gfx11 gfx12; do
     $cxx -std=c++20 $flags -isystem "$amd/include" -isystem "$amd" -c "$here/$src.cpp" -o "$obj/$src.o"
 done
 if [ "$mode" = macos ]; then

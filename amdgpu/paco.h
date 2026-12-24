@@ -11,7 +11,7 @@
  *           (paco_texture_offset, paco_sampler_offset)
  *   s[2:4]  grid size in threadgroups (x, y, z)
  *   s[5:7]  grid size in threads (x, y, z): less than whole threadgroups when the last ones are partial
- *   s8..s10 threadgroup id (x, y, z), loaded by the hardware (TGID_*_EN)
+ *   s8..s10 threadgroup id (x, y, z), loaded by the hardware (TGID_*_EN); on GFX12 in ttmp9 and ttmp7 instead
  *   v0..v2  thread position in the threadgroup (TIDIG_COMP_CNT 2)
  */
 #ifndef PECTIN_PACO_H
@@ -24,6 +24,7 @@
 #define PACO_GFX8 8u    /* Polaris: gfx803 */
 #define PACO_GFX10 10u  /* Navi 22: gfx1031, wave64 */
 #define PACO_GFX11 11u  /* Navi 32: gfx1101, wave64 */
+#define PACO_GFX12 12u  /* Navi 48: gfx1201, wave64 */
 #define PACO_USER_SGPRS 8u
 #define PACO_TABLE_SLOTS 32u
 #define PACO_TABLE_ENTRY_BYTES 16u
@@ -51,7 +52,7 @@ struct paco_header {
    uint32_t texture_mask;   /* Metal texture slots the kernel uses */
    uint32_t texture_write_mask; /* ... of those, the ones it stores to */
    uint32_t sampler_mask;   /* Metal sampler slots the kernel uses (constexpr samplers are in the code) */
-   uint32_t gfx;            /* PACO_GFX8, PACO_GFX10 or PACO_GFX11 */
+   uint32_t gfx;            /* PACO_GFX8, PACO_GFX10, PACO_GFX11 or PACO_GFX12 */
 };
 
 /* The binding table holds only what the kernel uses, since the CPU writes it over PCIe for every

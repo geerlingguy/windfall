@@ -512,6 +512,7 @@ struct Card {
         reg[REG(GC, CP_MEC_CNTL)] = CP_MEC_CNTL__MEC_ME1_HALT_MASK | CP_MEC_CNTL__MEC_ME2_HALT_MASK;
         reg[REG(MP0, MP0_SMN_C2PMSG_35)] = 0x80000000;
         reg[REG(DMU, DC_I2C_ARBITRATION)] = 1, reg[REG(DMU, DMCUB_CNTL)] = 0x1900c6;
+        reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002; // as UEFI leaves it
         if (f == PSP_RUNS) reg[REG(MP0, MP0_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
     }

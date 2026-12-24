@@ -75,6 +75,7 @@ std::vector<Port> list_ports(const Gfx10Vbios &vbios) {
 bool find_port(const Gpu &g, const Gfx10Vbios &vbios, Port &out) {
     const std::vector<Port> ports = list_ports(vbios);
     const Port *best = nullptr;
+    if (size_t(vbios.connector) < ports.size()) return out = ports[size_t(vbios.connector)], true; // --connector
     for (const Port &p : ports) {
         if (monitor_there(g, p)) return out = p, true;
         if (!best || (best->displayPort && !p.displayPort)) best = &p;
@@ -171,13 +172,15 @@ windfall::DpChannel aux_channel(const Gpu &g, const Port &port) {
 
 // Writes `count` bytes to a device on the monitor's DDC line, then reads `want` bytes back (none: only the write), through
 // the display engine's I2C block, in the order Linux uses it on this card.
-bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want) {
+bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t *bytes, uint32_t count, uint8_t *in, uint32_t want,
+                  bool again = true) {
     const uint32_t arb = REG(DMU, DC_I2C_ARBITRATION), control = REG(DMU, DC_I2C_CONTROL), data = REG(DMU, DC_I2C_DATA);
     const uint32_t mask = DDC(DC_GPIO_DDC1_MASK, DC_GPIO_DDC2_MASK), select = port.ddc << 8, two = want ? 1u << 20 : 0;
     if (DCN32 || port.displayPort) pads_to_i2c(g, port);
     else g.wr(mask, g.rd(mask) | 0x1010);                // CLK_PD_EN, DATA_PD_EN: the pins belong to the I2C block
     g.wr(arb, (g.rd(arb) & ~(1u << 21)) | 1u << 20);     // SW_USE_I2C_REG_REQ
     if (!wait_reg(g, arb, 3u << 2, 1u << 2, 100)) return printf("The I2C block is busy (0x%x)\n", g.rd(arb)), false;
+    g.wr(control, select);                               // ends a SOFT_RESET
     g.wr(DDC(DC_I2C_DDC1_SPEED, DC_I2C_DDC2_SPEED), 500u << 16 | 2u << 8 | 2); // 100 kHz
     g.wr(control, select | 1u << 3);                     // SW_STATUS_RESET
     g.wr(DDC(DC_I2C_DDC1_SETUP, DC_I2C_DDC2_SETUP), 3u << 24 | 1u << 6); // TIME_LIMIT, ENABLE
@@ -193,13 +196,14 @@ bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t 
     const uint32_t status = REG(DMU, DC_I2C_SW_STATUS);
     const bool done = wait_for([&] { return (g.rd(status) & 3) != 1 && g.rd(status) & 0x1f4; }, 200);
     const uint32_t s = g.rd(status);
-    const bool ok = done && s & 4 && !(s & 0x1f0);
+    const bool ok = done && s & 4 && !(s & 0x1f0), stuck = (s & 3) == 1; // by a cable pulled during a transfer, say
     if (ok && want) {
         g.wr(data, 1u << 31 | (count + 2) << 16 | 1); // read from behind the bytes written
         for (unsigned i = 0; i < want; ++i) in[i] = uint8_t(g.rd(data) >> 8);
     }
-    g.wr(control, select | two | 1u << 3);
+    g.wr(control, select | two | 1u << 3 | uint32_t(stuck) << 1); // SW_STATUS_RESET, SOFT_RESET
     g.wr(arb, (g.rd(arb) & ~(1u << 20)) | 1u << 21); // SW_DONE_USING_I2C_REG
+    if (stuck && again) return ddc_transfer(g, port, device, bytes, count, in, want, false);
     if (!ok) printf("No answer from I2C device 0x%x: status 0x%x\n", device, s);
     return ok;
 }
@@ -292,9 +296,11 @@ bool dmub_command(const Gpu &g, const char *what, uint32_t type, uint32_t sub, c
     return ok;
 }
 
+bool init_display(const Gpu &g, bool never);
 // Loads the firmware through the PSP and starts it (dm_dmub_hw_init, dmub_srv_hw_init).
 bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     if (dmub_runs(g)) return true;
+    const bool cold = !(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) >> 12 & 1); // the firmware itself switches the timer on
     std::vector<uint8_t> file;
     if (!load_file(std::string(fwDir) + (DCN32 ? "/dcn_3_2_0_dmcub.bin" : "/navy_flounder_dmcub.bin"), file)) return false;
     const Bytes b{file};
@@ -372,7 +378,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     g.wr(reset, g.rd(reset) & ~inReset);
     const bool ok = wait_reg(g, REG(DMU, DMCUB_SCRATCH0), 3, 3, 100); // dal_fw, mailbox_rdy
     printf("The display firmware %s (SCRATCH0 0x%08x)\n", ok ? "runs" : "DOES NOT START", g.rd(REG(DMU, DMCUB_SCRATCH0)));
-    return ok;
+    return ok && (!cold || init_display(g, true));
 }
 
 constexpr uint32_t kDmubVbios = 128; // DMUB_CMD__VBIOS; its sub types are dmub_cmd_vbios_type
@@ -589,18 +595,17 @@ bool reset_pipe0(const Gpu &g) {
     return ok;
 }
 
-#if !DCN32
-// What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw,
+// What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw, dcn32_init_hw,
 // hubbub3_init_dchub_sys_ctx): the firmware's own first setup, where VRAM is, and the hub's timer.
-bool init_display(const Gpu &g) {
+bool init_display(const Gpu &g, bool never) {
     const uint32_t base = REG(DMU, DCN_VM_FB_LOCATION_BASE), top = REG(DMU, DCN_VM_FB_LOCATION_TOP);
     const uint32_t offset = REG(DMU, DCN_VM_FB_OFFSET), timer = REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL);
     const uint32_t first = uint32_t(g.fbMc >> 24), last = uint32_t((g.fbMc + g.memBytes - 1) >> 24);
-    if (g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
+    if (!never && g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
     printf("The display engine was never set up: VRAM 0x%x to 0x%x + 0x%x, timer 0x%x\n", g.rd(base), g.rd(top),
            g.rd(offset), g.rd(timer));
     // enable_disp_power_gating_v2_1: ATOM_INIT for all, then ATOM_DISABLE for each pipe
-    for (int pipe = -1; pipe < 5; ++pipe) {
+    for (int pipe = -1; pipe < (DCN32 ? 4 : 5); ++pipe) {
         const uint8_t p[20] = {uint8_t(std::max(pipe, 0)), uint8_t(pipe < 0 ? 7 : 0)};
         if (!dmub_command(g, pipe < 0 ? "display engine" : "pipe", kDmubVbios, 3, p, sizeof p)) return false;
     }
@@ -614,7 +619,6 @@ bool init_display(const Gpu &g) {
     g.wr(REG(DMU, DIO_MEM_PWR_CTRL), 0);
     return true;
 }
-#endif
 
 // The display and pixel pipe clocks are one PLL's, divided (dcn20_update_clocks_update_dentist). Navi 22's
 // firmware leaves 166 MHz; on Navi 32 Linux goes no lower than 150. DIDs count from 8 in steps of 1/4 from 2, and from 64 in steps of 1/2 from 16.
@@ -694,6 +698,9 @@ void connect_link(const Gpu &g, const Port &port) {
     const uint32_t front = REG(DMU, DIG0_DIG_FE_CNTL);
     g.wr(front, (g.rd(front) & ~7u) | 0x100); // DIG_SOURCE_SELECT; bit 8 as amdgpu leaves it
     g.wr(DCN_REG(DIG, DIG_BE_CNTL, port.phy), port.hpd << 28 | 3u << 16 | 1u << 8);
+    // The clock channel's bits come from the link's own block, and the firmware only sets the first front end's. The default
+    // of 0x63 gives no picture (enc32_stream_encoder_hdmi_set_stream_attribute)
+    g.wr(DCN_REG(DIG, DIG_CLOCK_PATTERN, port.phy), 0x1f);
     g.wr(REG(DMU, DIG0_HDMI_DB_CONTROL), 1u << 12); // HDMI_DB_DISABLE
     restart_fifo(g);
 }
@@ -885,9 +892,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
         g.wr(otg, g.rd(otg) & ~1u);
         sleep_us(40000);
     }
-#if !DCN32
-    if (!init_display(g)) return false;
-#endif
+    if (!init_display(g, false)) return false;
     if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
     const bool fast = !port.dp && m.clock > kUnscrambledMax;
     if (!port.dp && monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
@@ -1095,6 +1100,7 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     std::vector<uint8_t> edid;
     bool listed = false;
     [[maybe_unused]] bool ours = false; // this code set the mode, not UEFI
+    if (DCN32 && !start_dmub(g, fwDir, vbios)) return 1; // before the monitor is read: without UEFI the DDC lines need its setup
     if (follow && !want.width && !own) {
         Port port{};
         if (open_port(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {

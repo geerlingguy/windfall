@@ -22,6 +22,7 @@ struct Gfx10Vbios {
     const uint8_t *connectors = nullptr, *gpioPins = nullptr; // displayobjectinfo v1.4 and gpio_pin_lut v2.1
     const uint8_t *rom = nullptr; // all of it, for the display controller's firmware
     uint32_t romBytes = 0;
+    int connector = -1; // the display port to use, as info counts them; -1: the first with a monitor
 };
 // Power management at the start: on unless off is set.
 struct Gfx10Power {

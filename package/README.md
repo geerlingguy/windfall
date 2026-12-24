@@ -34,7 +34,7 @@ without.
 
 ## The desktop drawn by the card
 
-It is drawn by radeonsi (tested on the RX 460, RX 580 and RX 6700 XT). A Polaris card needs `card.rec`, a
+It is drawn by radeonsi (tested on the RX 460, RX 580, RX 6700 XT and PRO W7700). A Polaris card needs `card.rec`, a
 [recording](../README.md#card-recording) of the same card model; a Navi card needs none. `pipelines.bin` is optional:
 it lists the shaders to build at boot, as an earlier run logged them, and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
 such line without `pipelines.bin`).
