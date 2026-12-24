@@ -146,16 +146,17 @@ What the first card showed:
 
 ### Navi 48 (RX 9070, RX 9070 XT)
 
-`gfx-test` passes on an RX 9070 XT under Linux on an Ampere Altra (2026-12-24, `navi48-7` and `-8`), each time from a reset, and `run-kernel` passes too (`navi48-9`, once); nothing has run under macOS. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `run-kernel`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal plug-in or `gfx-init` yet. Kernels for it come from `pectin-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
+`gfx-test` passes on an RX 9070 XT under Linux on an Ampere Altra (2026-12-24, `navi48-7` and `-8`), each time from a reset, and `run-kernel` passes too (`navi48-9`, once); nothing has run under macOS. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `run-kernel`, `gfx-reset` and `fw-check --chip navi48`. `gfx-init`, the display commands (`modeset`, `display-edid`, `display-status`, `display-watch`), the Metal plug-in and the desktop renderer have code for it that has only run on simulated cards. Kernels for it come from `pectin-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
 
 - The security processor reserves its memory while the card boots; the tool asks where it is and stays below it.
 - Page table entries have another format, and the clear state is a list that only the RLC reads.
 - Compute shaders find their workgroup's number in `ttmp9` instead of an SGPR.
 - The copy engines read VRAM as compressed when they use it without a page table: the data of a write came out as one repeated value. The two `COMP_EN` bits that are set in `SDMA0_DCC_CNTL` and `SDMA1_DCC_CNTL` have to be cleared.
 - After `gfx-reset`, don't reset the bus above the card as well: its link stayed down until a power cycle. Removing the card from Linux and scanning the bus again is enough.
+- The display engine is Navi 32's with more switches: each end of a link has its own clock and enable register, and the SMU says separately when a display clock is reached. The settings come from recordings of amdgpu at 1920x1080 over HDMI and 3840x2160 over DisplayPort.
 - Until clock gating runs, the card draws 300 W with nothing to do. After a failed start the tool holds the engine clock at its lowest; with the start complete it idles at 9 to 10 W.
 
-`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc` (each `.bin`).
+`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc`, and `dcn_4_0_1_dmcub` for the display (each `.bin`).
 
 ## Metal kernels
 

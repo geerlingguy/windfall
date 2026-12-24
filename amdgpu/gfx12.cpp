@@ -16,7 +16,9 @@
  *  - The copy engines take VRAM for compressed unless DCC_CNTL says otherwise.
  * As there, everything stays in VRAM and the ring runs on CP_RB0 without a doorbell, KIQ or MES.
  */
+#include "dp_link.hpp"
 #include "gfx12.hpp"
+#include "modes.hpp"
 #include "soc15.hpp"
 #include "windfall_gfx10_pm4.h" // GFX12 kept these packets
 
@@ -25,6 +27,7 @@
 #include <cstddef>
 #include <initializer_list>
 
+#include "asic_reg/dcn/dcn_4_1_0_offset.h" // DCN 4.0.1
 #include "asic_reg/gc/gc_12_0_0_offset.h" // 12.0.1 has no file of its own
 #include "asic_reg/gc/gc_12_0_0_sh_mask.h"
 #include "asic_reg/mmhub/mmhub_4_1_0_offset.h"
@@ -92,7 +95,7 @@ constexpr uint64_t kPteLeaf = 1ull << 63;        // AMDGPU_PTE_IS_PTE and AMDGPU
 // Known before the discovery table is read (amdgpu_discovery.c)
 constexpr uint32_t kConfigMemsize = 0xde3, kBootStatus = 0x16061; // mmRCC_CONFIG_MEMSIZE, mmMP0_SMN_C2PMSG_33
 
-enum Ip { GC, MMHUB, NBIO, MP0, MP1, kIps };
+enum Ip { GC, MMHUB, NBIO, MP0, MP1, DMU, kIps };
 struct IpInfo {
     const char *name;
     uint16_t hwid; // soc15_hw_ip.h
@@ -103,6 +106,7 @@ struct IpInfo {
 IpInfo g_ip[kIps] = { // all bases come from the card
     {"GC", 11, false, {}, 0, 0, 0},   {"MMHUB", 34, false, {}, 0, 0, 0}, {"NBIO", 108, false, {}, 0, 0, 0},
     {"MP0", 255, false, {}, 0, 0, 0}, {"MP1", 1, false, {}, 0, 0, 0},
+    {"DMU", 271, false, {}, 0, 0, 0}, // the display engine (DCN)
 };
 
 #define REG(ip, name) (g_ip[ip].base[reg##name##_BASE_IDX] + reg##name)
@@ -821,6 +825,38 @@ bool start_power(const Gpu &g, const Gfx10Power &power) {
     return false;
 }
 
+// The display driver's own mailbox (dcn401_clk_mgr_smu_msg.c, dalsmc.h).
+bool display_message(const Gpu &g, const char *what, uint32_t msg, uint32_t arg, uint32_t &out) {
+    const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_52);
+    const bool ok = mailbox(g, REG(MP1, MP1_SMN_C2PMSG_74), REG(MP1, MP1_SMN_C2PMSG_51), response, msg, arg, out);
+    if (!ok) printf("  SMU: %s (0x%x, argument 0x%x) FAILED, response 0x%x\n", what, msg, arg, g.rd(response));
+    return ok;
+}
+// Asks for display clocks of `mhz` and the voltage they need (dcn401_update_clocks).
+bool display_power(const Gpu &g, uint32_t mhz) {
+    constexpr uint32_t kSetHardMinByFreq = 9, kReturnHardMinStatus = 0x15, kSetAlwaysWaitDmcubResp = 0x16;
+    if (!g.psp_runs()) return printf("The SMU does not run: run gfx-init first\n"), false;
+    uint32_t got = 0;
+    if (!display_message(g, "display firmware", kSetAlwaysWaitDmcubResp, 0, got)) return false;
+    const struct { const char *name; uint32_t clk, mhz; } clocks[] = {
+        {"fetch clock", PPCLK_DCFCLK, mhz > 170 ? 600u : 199u}, {"pipe clock", PPCLK_DPPCLK, mhz}, {"display clock", PPCLK_DISPCLK, mhz}};
+    for (const auto &c : clocks) {
+        if (!display_message(g, c.name, kSetHardMinByFreq, c.clk << 16 | c.mhz, got)) return false;
+        got /= 1000; // the reply is in kHz
+        uint32_t reached = 0;
+        const bool there = wait_for([&] { return display_message(g, "clock status", kReturnHardMinStatus, 0, reached) && reached >> c.clk & 1; }, 100);
+        printf("  %s held at %u MHz%s\n", c.name, got, there ? "" : ", NOT reached");
+        if (!there) return false;
+        if (got + c.mhz / 100 < c.mhz) return printf("  this mode needs %u MHz\n", c.mhz), false; // rounding
+    }
+    return true;
+}
+
+#define DCN32 1 // what it shares with Navi 32's
+#define DCN41 1
+#define OFFSET(name) reg##name
+#include "navi_display.inc"
+
 bool print_metrics(const Gpu &g) {
     if (!table_address(g) || !smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
     SmuMetricsExternal_t e;
@@ -1398,6 +1434,15 @@ bool gfx12_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     printf("The card's description %s %s\n", ok ? "is in" : "could not be written to", path);
     return ok;
 }
+
+int gfx12_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const ModeRequest &want) {
+    return modeset(bus, fwDir, vbios, true, want);
+}
+int gfx12_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds) {
+    return display_watch(bus, fwDir, vbios, host, rounds);
+}
+int gfx12_display_status(const Bus &bus) { return display_status(bus); }
+int gfx12_display_edid(const Bus &bus, const Gfx10Vbios &vbios) { return display_edid(bus, vbios); }
 
 int gfx12_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     Gpu g(bus);

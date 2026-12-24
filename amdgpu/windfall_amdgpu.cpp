@@ -3036,7 +3036,7 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 // Navi 48: posting, the state of its blocks, and the graphics engine's first tests (gfx12.cpp).
 int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir,
                const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile, const char *path, const char *check,
-               const char *card) {
+               const char *card, const char *modeName) {
     pectin::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     pectin::amdgpu::Gfx10Vbios vbios{};
@@ -3053,6 +3053,7 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     uint8_t smuRev = 0;
     if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &smuRev, nullptr) && (smuRev == 3 || smuRev == 4))
         vbios.refClock = rom.u32(smu + 16u); // core_refclk_10khz, in the same place in both
+    display_tables(dev, ctx, vbios);
     if (cmd == "info") {
         uint8_t f = 0, c = 0;
         atom::command_revision(ctx, 0, &f, &c);
@@ -3070,8 +3071,15 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         if (const int r = pectin::amdgpu::gfx12_init(bus, fwDir, vbios, power, h)) return r;
         return start_done(h, !card || pectin::amdgpu::gfx12_write_card(bus, fwDir, vbios, card));
     }
+    if (cmd == "modeset") return pectin::amdgpu::gfx12_modeset(bus, fwDir, vbios, wanted_mode(modeName));
+#ifdef PECTIN_MALUM
+    if (cmd == "mirror-off") return mirror(dev, false);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx12_display_watch);
+#endif
+    if (cmd == "display-status") return pectin::amdgpu::gfx12_display_status(bus);
+    if (cmd == "display-edid") return pectin::amdgpu::gfx12_display_edid(bus, vbios);
     if (cmd == "gfx-reset") return pectin::amdgpu::gfx12_reset(bus);
-    if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
+    if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
 
@@ -3227,7 +3235,7 @@ int main(int argc, char **argv) {
 
     if (navi48) {
         const int r = run_navi48(dev, ctx, cmd, fwDir, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
-                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, video.path, check, cardFile);
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, video.path, check, cardFile, modeName);
         atom::destroy(ctx);
         return r;
     }
