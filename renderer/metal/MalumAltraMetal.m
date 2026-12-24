@@ -520,6 +520,10 @@ typedef struct {
     uint64_t _gpuCheck; /* gGpuCheckCb or gGpuCheckPass when _contents was last hashed */
     uint32_t _gpuWrites; /* and _writes of the memory's owner */
 #if TARGET_ALTRA
+    uint64_t _gpuPart[16]; /* the hashes of a large one's sixteenths (malum_texel_check) */
+    uint32_t _gpuSame;     /* checks in a row that found no change */
+#endif
+#if TARGET_ALTRA
     uint32_t _mips, _level; /* _level: a view of that level of _viewParent */
 #endif
 }
@@ -3744,31 +3748,36 @@ static uint64_t malum_gpu_hash(const void *p, size_t n) {
 #if TARGET_ALTRA
 static uint32_t gHashN, gHashBig[3]; /* checks since the last "gpu present" line; the largest one's size and format */
 static uint64_t gHashBytes, gHashNs;
-/* As malum_texel_hash, with the pieces of a large texture on many cores: a wallpaper in five passes a frame was 40 MB,
- * most of WindowServer's time */
+/* As malum_texel_hash, but large textures on many cores. One of over 1 MiB that has not changed in 60 checks, such as a
+ * wallpaper (32 MiB at 4K, 2.6 cores' time in every frame), is checked a sixteenth at a time: a change then shows within
+ * 16 checks. */
 static uint64_t malum_texel_check(RavynV3DMTLTexture *t) {
-    enum { PIECE = 1u << 17, PIECES = 256 };
+    enum { PARTS = 16, PIECES = 8 /* of a part */ };
     const uint8_t *p = (const uint8_t *)t->_contents;
     const size_t n = t->_bytesLen;
     const uint64_t t0 = malum_gpu_now();
+    size_t read = n;
     uint64_t r;
-    if (n <= 2u * PIECE) {
+    if (n <= (256u << 10)) {
         r = malum_texel_hash(p, n);
     } else {
-        uint64_t sum[PIECES], *s = sum;
-        size_t piece = (n + PIECES - 1u) / PIECES;
-        piece = piece < PIECE ? PIECE : (piece + 63u) & ~(size_t)63u;
-        const size_t k = (n + piece - 1u) / piece;
-        dispatch_apply(k, NULL, ^(size_t i) {
-            const size_t at = i * piece;
-            s[i] = malum_texel_hash(p + at, n - at < piece ? n - at : piece);
+        uint64_t sum[PARTS * PIECES], *s = sum;
+        const size_t piece = (n / (PARTS * PIECES) + 64u) & ~(size_t)63u;
+        const int some = n > (1u << 20) && t->_gpuTX == gGpuEpoch && t->_gpuSame >= 60u;
+        const size_t first = some ? t->_gpuSame % PARTS : 0, parts = some ? 1 : PARTS;
+        dispatch_apply(parts * PIECES, NULL, ^(size_t i) {
+            const size_t at = (first * PIECES + i) * piece;
+            s[i] = at < n ? malum_texel_hash(p + at, n - at < piece ? n - at : piece) : 0;
         });
-        r = malum_texel_hash(sum, k * sizeof sum[0]);
+        for (size_t i = 0; i < parts; i++) t->_gpuPart[first + i] = malum_texel_hash(sum + i * PIECES, PIECES * sizeof sum[0]);
+        r = malum_texel_hash(t->_gpuPart, sizeof t->_gpuPart);
+        t->_gpuSame = t->_gpuTX == gGpuEpoch && t->_gpuTok == r ? t->_gpuSame + 1u : 0;
+        if (some) read = PIECES * piece;
     }
     gHashNs += malum_gpu_now() - t0;
     if (n > (size_t)gHashBig[0] * gHashBig[1] * 4u)
         gHashBig[0] = (uint32_t)t->_width, gHashBig[1] = (uint32_t)t->_height, gHashBig[2] = (uint32_t)t->_pixelFormat;
-    ++gHashN, gHashBytes += n;
+    ++gHashN, gHashBytes += read;
     return r;
 }
 #else
