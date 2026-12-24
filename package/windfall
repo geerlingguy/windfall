@@ -159,6 +159,10 @@ EOF
     ln -sf /usr/local/windfall/windfall "$COMMAND"
     for f in PectinPolaris AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
     switch_kernel
+    # the mirror's login item runs its own copy of desk-auto.sh
+    if [ -f "$SUDOERS" ] && [ -n "${SUDO_USER:-}" ]; then
+        sudo -H -u "$SUDO_USER" sh "$ROOT/desk-agent.sh" update || echo "windfall: run windfall mirror on again" >&2
+    fi
     echo "Restart to use it. If macOS then doesn't start, add windfall=0 to cmdline.txt on BOOT."
 }
 
