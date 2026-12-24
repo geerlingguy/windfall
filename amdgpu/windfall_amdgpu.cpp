@@ -681,7 +681,7 @@ int host_test(int steps) {
 // retrains it). Needs gfx-init (the kernel owns the ring); any user may do this.
 namespace dmadesk {
 // Navi 22's picture; null on Polaris, whose registers this file has itself.
-const pectin::amdgpu::Gfx10Screen *g_navi = nullptr;
+pectin::amdgpu::Gfx10Screen *g_navi = nullptr;
 pectin::amdgpu::Bus g_naviBus{};
 constexpr uint32_t kDmaData = 0x50, kNop = 0x10, kIbBytes = 64u << 10, kPiece = 1u << 20;
 constexpr uint32_t pk3(uint32_t op, uint32_t n) { return 3u << 30 | (n & 0x3fff) << 16 | op << 8; }
@@ -1081,8 +1081,16 @@ struct RxsFollower {
         }
     }
 
+    // The size of the frames WindowServer publishes, if they are the desktop's
+    bool size(uint32_t &W, uint32_t &H) const {
+        if (!live(f ? f->width : 0, f ? f->height : 0, f ? f->pitch / 4 : 0)) return false;
+        W = f->width, H = f->height;
+        return true;
+    }
+    uint64_t leftGen = 0, leftHead = 0; // buffers let go of, for a desktop of another size
     // WindowServer publishes frames for a display of this size, and its process is alive
     bool live(uint32_t W, uint32_t H, uint32_t pitchPx) const {
+        if (f && leftGen && f->generation == leftGen && f->head == leftHead) return false;
         if (!f || f->magic != RV_RXS_MAGIC || f->version != RV_RXS_VERSION || !f->active) return false;
         if (f->width != W || f->height != H || f->pitch != pitchPx * 4 || f->format != 0) return false;
         const int pid = f->pid;
@@ -1126,7 +1134,15 @@ struct RxsFollower {
         }
         open(now);
         if (ack) __atomic_store_n(&ack->beat, mach_absolute_time(), __ATOMIC_RELEASE);
+        if (f && gen && swap && f->other && f->other == (swap & 0xffffffff) && !(leftGen == gen && leftHead == f->head)) {
+            printf("  WindowServer draws the desktop at another size\n");
+            leftGen = gen, leftHead = f->head;
+        }
         if (!ack || !live(W, H, pitchPx)) {
+            if (!on && gen && !flip_pending(dev)) { // nothing of theirs is on screen any more: they may go
+                gen = 0;
+                if (ack) __atomic_store_n(&ack->generation, 0ull, __ATOMIC_RELEASE);
+            }
             if (on) printf("  WindowServer stopped showing its own frames: mirroring the Pi's display again\n");
             on = false;
             pending = 0;
@@ -1383,6 +1399,11 @@ struct PiCopy {
 int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage, const std::vector<uint32_t> &pins) {
     if (!g.aperture) return 1;
     if (!g_navi) find_clones(dev);
+    else if (g.W != g_navi->modeWidth || g.H != g_navi->modeHeight) { // left enlarged by the last mirror
+        if (pectin::amdgpu::gfx10_frame(g_naviBus, *g_navi, g_navi->modeWidth, g_navi->modeHeight))
+            g.W = g_navi->width, g.H = g_navi->height, g.pitch = g_navi->pitch;
+    }
+    const uint32_t cardW = g.W, cardH = g.H, cardPitch = g.pitch; // both surfaces have room for this
     const uint64_t rowBytes = uint64_t(g.pitch) * 4;
     // modeset puts the scanout 16 MiB into VRAM; anything else was left by a mirror that
     // was killed while it showed its second surface (freed when it exited)
@@ -1410,6 +1431,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
     unsigned shown = 0;
     bool pendingSeen = false;
     uint32_t seenW = g.W, seenH = g.H; // the Pi's size in the last frame
+    uint32_t piW = 0, piH = 0;         // the Pi's display
     unsigned toClear = 0;              // surfaces with old pixels around a smaller desktop
     uint64_t lateFlips = 0;
     // cells the previous copy wrote (all ones: it was a full copy, or there was none)
@@ -1473,6 +1495,28 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         const double t = double(now.tv_sec - start.tv_sec) + (now.tv_nsec - start.tv_nsec) / 1e9;
         const bool flipped = v[0] != last[0] || v[3] != last[1];
         if (flipped && frames) flips = true;
+        // The Pi's display: v[1] is smaller while it enlarges frames. Without a monitor it has the card's size.
+        piW = std::max(piW, uint32_t(v[1])), piH = std::max(piH, uint32_t(v[1] >> 32));
+        if (pi.idle && !pi.taken) piW = cardW, piH = cardH;
+        // A size picked in macOS: the Pi's display would enlarge the smaller frames, so the card does. Black in between.
+        uint32_t frameW = uint32_t(v[1]), frameH = uint32_t(v[1] >> 32);
+        rxs.size(frameW, frameH);
+        if (frameW < 320 || frameH < 200 || frameW > cardW || frameH > cardH) frameW = cardW, frameH = cardH;
+        if (g_navi && !g_navi->pipe && surf[1] && (frameW != g.W || frameH != g.H)) {
+            pi.release();
+            show_cursor(dev, 0, 0, 0, 0, 0);
+            flip_taken(dev);
+            g.W = cardW, g.H = cardH, g.pitch = cardPitch;
+            g.scanMc = surf[shown ^= 1];
+            if (!clear_scanout()) return 1;
+            flip_to(dev, surf[shown]);
+            flip_taken(dev);
+            if (!pectin::amdgpu::gfx10_frame(g_naviBus, *g_navi, frameW, frameH)) return 1;
+            g.W = g_navi->width, g.H = g_navi->height, g.pitch = g_navi->pitch;
+            seenW = g.W, seenH = g.H, toClear = 0;
+            lastCopy = lastFull = -10;
+            last[0] = last[1] = lastCur[0] = ~0ull;
+        }
         // WindowServer's own frames in VRAM: nothing to copy. Once they stop, a whole copy of the Pi's display.
         const bool rxsOn = surf[1] && rxs.step(dev, t, g.W, g.H, g.pitch, v[0], n >= 8 ? v[7] : 0);
         if (wasRxs && !rxsOn) {
@@ -1563,7 +1607,12 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
         const bool curChanged = v[4] != lastCur[0] || v[5] != lastCur[1] || v[6] != lastCur[2];
         if (curMc && n >= 7 && (curChanged || (v[4] && t - lastCurCopy >= 0.1))) {
             const uint32_t cw = uint32_t(v[6]) & 0xffff, ch = uint32_t(v[6] >> 16) & 0xffff, cp = uint32_t(v[6] >> 32);
-            const int32_t cx = int32_t(uint32_t(v[5])), cy = int32_t(uint32_t(v[5] >> 32));
+            int32_t cx = int32_t(uint32_t(v[5])), cy = int32_t(uint32_t(v[5] >> 32));
+            if (g_navi && (g.W != piW || g.H != piH)) { // it comes in pixels of the Pi's display, after enlarging
+                const uint32_t wide = std::min(piW, g.W * piH / g.H), high = std::min(piH, g.H * piW / g.W);
+                cx = (cx - int32_t(piW - wide) / 2) * int32_t(g.W) / int32_t(wide);
+                cy = (cy - int32_t(piH - high) / 2) * int32_t(g.H) / int32_t(high);
+            }
             lastCurCopy = t;
             const bool show = v[4] && cw && ch && cw <= kCurSide && ch <= kCurSide && cx > -int32_t(cw) &&
                               cy > -int32_t(ch);
@@ -1635,7 +1684,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (rxsOn) { // WindowServer's picture onto modeset's surface: its buffers may go away
                 flip_taken(dev);
                 g.scanMc = home;
-                for (uint64_t off = 0, total = uint64_t(g.H) * rowBytes; off < total; off += kPiece) {
+                for (uint64_t off = 0, total = uint64_t(g.H) * g.pitch * 4; off < total; off += kPiece) {
                     if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) break;
                     packet(rxs.shownMc + off - g.hostMc, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
                 }
@@ -1647,7 +1696,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
             if (shown) { // leave the picture on modeset's surface: the second one is freed at exit
                 flip_taken(dev);
                 g.scanMc = home; // VRAM to VRAM: the shown surface into modeset's
-                for (uint64_t off = 0, total = uint64_t(g.H) * rowBytes; off < total; off += kPiece) {
+                for (uint64_t off = 0, total = uint64_t(g.H) * g.pitch * 4; off < total; off += kPiece) {
                     if (g.n + 7 + 8 > kIbBytes / 4 && !flush()) break;
                     packet(surf[1] + off - g.hostMc, off, uint32_t(std::min<uint64_t>(kPiece, total - off)));
                 }

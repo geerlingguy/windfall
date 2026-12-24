@@ -25,9 +25,9 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp) (`GGML_METAL_MUL_MM_GCN=2` on the RX 6700 XT).
-- **High clocks:** the PRO W7700 idles in a low-power mode, in which short work is slower. Its Geekbench run had the
-  memory clock held high. For benchmarks, do the same with `sudo windfall-amdgpu clocks --mclk-level max`, which lasts
-  until the next restart. Llama runs as fast without it.
+- **High clocks:** the RX 6700 XT and the PRO W7700 idle in a low-power mode, in which short work is slower. Their
+  Geekbench runs had the memory clock held high. For benchmarks, do the same with
+  `sudo windfall-amdgpu clocks --mclk-level max`, which lasts until the next restart. Llama runs as fast without it.
 - **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
   HDMI port shows about 28 of those frames a second.
 - **More results:** the Altra's runs, settings and logs are in macos-on-ampere's
@@ -42,14 +42,14 @@ Tested cards:
 | Raspberry Pi 5 | ✅ | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ | ✅ |
 | Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ |
-| Desktop on a DisplayPort monitor | Untested | Untested | Untested | Untested |
-| Changing resolution in macOS (Altra only) | ❌ | ❌ | ✅ | ✅ |
+| Desktop on a DisplayPort monitor | Untested | Untested | Untested | ✅ |
+| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ |
 | Metal compute | ✅ | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ | ✅ |
 | Metal graphics in apps | Untested | Untested | ✅ | ✅ |
 | Power management | ✅ | ✅ | ✅ | ✅ |
 
-The PRO W7700 has only DisplayPort connectors. An HDMI monitor works on a passive adapter. The code for DisplayPort monitors and active adapters is there, but has only run against a simulated monitor.
+The PRO W7700 has only DisplayPort connectors. A DisplayPort monitor (an LG Ultra HD) works at 3840x2160 and 60 Hz, and an HDMI monitor works on a passive adapter. DisplayPort on the other cards and active adapters are untested.
 
 Other cards may work but are not yet verified.
 

@@ -428,6 +428,19 @@ constexpr uint32_t kUpdateWidth = 247, kReady = 328; // in pixels at 148.5 MHz
 constexpr uint32_t kUpdateWidth = 320, kReady = 300;
 #endif
 struct Pipe0Value { uint32_t reg, value; };
+#if !DCN32
+// A change of the memory clock takes up to 404 us and the first request after it 6 (dcn30_fpu.c, dcn3_0_soc); UEFI's
+// value for the blank adds 3. At its highest clock the memory still pauses, 5 us and those 6, and the SMU stops for good
+// if the display never allows that (its "dummy p-state"; seen at 720p120). All in microseconds.
+constexpr uint32_t kMemoryChange = 410, kMemoryPause = 20, kUrgent = 8;
+void set_change_watermark(const Gpu &g, uint32_t us) { // the same in all four sets
+    const uint32_t div = std::max(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) & 0xf, 1u), v = us * 100 / div * 0x10001;
+    for (const uint32_t r : {REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_A), REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_B),
+                             REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_C), REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_D)})
+        g.wr(r, v);
+}
+#endif
+constexpr uint32_t kBlankSlack = 413;
 #define P0(name, value) {REG(DMU, name), value}
 void write_pipe0(const Gpu &g, const windfall::Mode &m) {
     const uint32_t w = m.hdisplay, h = m.vdisplay, size = h << 16 | w;
@@ -438,14 +451,14 @@ void write_pipe0(const Gpu &g, const windfall::Mode &m) {
     const double lineUs = m.htotal * 1000.0 / m.clock;
     const uint32_t fetch = std::min<uint32_t>(uint32_t(std::ceil(192.5 / lineUs)), m.vtotal - h - 1);
     const uint32_t prefetch = std::min<uint32_t>(fetch - std::min<uint32_t>(uint32_t(std::ceil(44 / lineUs)), fetch - 1), 63);
-    const uint32_t startup = DCN32 ? m.vtotal - h - 1 : fetch; // DCN 3.2 gets the whole blank to prepare it
+    const uint32_t startup = m.vtotal - h - 1; // the whole blank; the memory clock may change until the fetch starts
     const uint32_t offset = (m.htotal + 2u) / 4, width = std::min<uint32_t>(uint32_t(uint64_t(kUpdateWidth) * m.clock / 148500), 1023);
     const uint32_t ready = uint32_t(uint64_t(kReady) * m.clock / 148500);
     // display_rq_dlg_calc_30.c, in cycles of the hub's timer: the 100 MHz crystal over REFDIV
     const uint32_t div = std::max(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) & 0xf, 1u);
     const double ref = 100000.0 / div / m.clock;
     const uint32_t behindScaler = uint32_t((DCN32 ? 220 : 214) * ref); // the pipe's delay in pixels at a display clock like the mode's
-    [[maybe_unused]] const uint32_t vblankTtu = std::min<uint32_t>(0x50aa, uint32_t((m.vtotal - h) * lineUs * 0.6 * 100 / div));
+    [[maybe_unused]] const uint32_t vblankTtu = uint32_t(std::min<double>(kBlankSlack, (startup - prefetch - 1) * lineUs) * 100 / div);
     const uint32_t lines = std::min<uint32_t>(8, 2744 / ((w + 5) / 6)); // the line buffer holds this many
 #if DCN32
     const uint32_t delivery = uint32_t(w * ref); // a line's worth of hub clocks, in requests of 64 pixels
@@ -503,7 +516,15 @@ void write_pipe0(const Gpu &g, const windfall::Mode &m) {
         P0(HUBPREQ0_REF_FREQ_TO_PIX_FREQ, uint32_t(ref * (1u << 19))), P0(HUBPREQ0_CURSOR_SETTINGS, 0),
     };
 #else
+    set_change_watermark(g, kMemoryPause); // until allow_memory_changes
+    const uint32_t urgent = kUrgent * 100 / div * 0x10001; // when requests become urgent, in all four sets
+    const uint32_t state = REG(DMU, DCHUBBUB_ARB_DRAM_STATE_CNTL), requests = REG(DMU, DCHUBBUB_ARB_DF_REQ_OUTSTAND);
     const Pipe0Value values[] = {
+        P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_A, urgent), P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_B, urgent),
+        P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_C, urgent), P0(DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_D, urgent),
+        {state, (g.rd(state) & ~0x33u) | 2},             // no self-refresh; clock changes as the watermarks say
+        {requests, g.rd(requests) | 0x1ffu << 12},       // no limit on requests (hubbub3_program_watermarks)
+        P0(DCHUBBUB_ARB_SAT_LEVEL, 60 * 100 / div),
         P0(HUBP0_HUBP_CLK_CNTL, 0x00f11111), P0(DPP_TOP0_DPP_CONTROL, 0x70000010), P0(OPP_PIPE0_OPP_PIPE_CONTROL, 1),
         // Timing: borders none, sync at the start of the line and of the frame
         P0(ODM0_OPTC_INPUT_GLOBAL_CONTROL, 1u << 12), // OPTC_UNDERFLOW_CLEAR
@@ -826,11 +847,35 @@ bool set_monitor_scrambling(const Gpu &g, const Port &port, bool on) {
     return ddc_transfer(g, port, kScdc, source, 2, nullptr, 0) && ddc_transfer(g, port, kScdc, config, 2, nullptr, 0);
 }
 
+#if !DCN32
+// Lets the SMU change the memory clock if the running mode's blanks are long enough and the display engine really gives
+// its permission in them. Otherwise the clock stays at its highest, as Linux does it.
+bool allow_memory_changes(const Gpu &g, const windfall::Mode &m) {
+    const double lineUs = m.htotal * 1000.0 / m.clock;
+    const uint32_t startup = g.rd(REG(DMU, OTG0_OTG_VSTARTUP_PARAM)) & 0x3ff, prefetch = g.rd(REG(DMU, HUBPREQ0_PREFETCH_SETTINGS)) >> 26;
+    const double blank = (double(startup) - prefetch - 1) * lineUs;
+    if (blank < kBlankSlack) {
+        printf("  the memory clock stays high: %.0f us between frames, %u needed\n", std::max(blank, 0.0), kBlankSlack);
+        return count_display(g, false);
+    }
+    set_change_watermark(g, kMemoryChange);
+    g.wr(REG(DMU, DCHUBBUB_TEST_DEBUG_INDEX), 0xb); // hubbub1_verify_allow_pstate_change_high
+    unsigned allowed = 0, looks = 0;
+    for (; looks < 1000; ++looks, sleep_us(50)) allowed += g.rd(REG(DMU, DCHUBBUB_TEST_DEBUG_DATA)) >> 30 & 1;
+    printf("  the display allows memory clock changes in %u of %u looks\n", allowed, looks);
+    if (!allowed) set_change_watermark(g, kMemoryPause);
+    return count_display(g, allowed > 0);
+}
+#endif
+
 bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &port, const windfall::Mode &m,
               const windfall::Monitor *monitor) {
     if (!start_dmub(g, fwDir, vbios)) return false;
     printf("Setting %ux%u at %.2f Hz, %.2f MHz, %s\n", m.hdisplay, m.vdisplay, m.millihertz() / 1000.0, m.clock / 1000.0,
            monitor_there(g, port) ? (port.dp ? "for the connected DisplayPort monitor" : "for the connected monitor") : "without a monitor");
+#if !DCN32
+    if (!hold_memory_clock(g)) return false;
+#endif
     const uint32_t hub = REG(DMU, HUBP0_DCHUBP_CNTL), otg = REG(DMU, OTG0_OTG_CONTROL), clock = REG(DMU, OTG0_OTG_CLOCK_CONTROL);
     if (g.rd(otg) & 1) {
         g.wr(hub, g.rd(hub) | 1u); // HUBP_BLANK_EN
@@ -1049,6 +1094,7 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     windfall::Monitor monitor;
     std::vector<uint8_t> edid;
     bool listed = false;
+    [[maybe_unused]] bool ours = false; // this code set the mode, not UEFI
     if (follow && !want.width && !own) {
         Port port{};
         if (open_port(g, vbios, port) && monitor_there(g, port) && read_monitor(g, port, monitor, edid)) {
@@ -1078,6 +1124,7 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
         if (!open_port(g, vbios, port) || !set_mode(g, fwDir, vbios, port, mode, listed ? &monitor : nullptr)) return 1;
         pipe = 0;
         if (!shown()) return 1;
+        ours = true;
         if (follow && mode.clock <= kUnscrambledMax) {
             *follow = {};
             follow->count = 1;
@@ -1103,6 +1150,9 @@ int modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own
     const bool on = g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1, dry = g.rd(input) >> 10 & 1; // OPTC_UNDERFLOW_OCCURRED_STATUS
     printf("%ux%u test pattern on pipe %d: %s%s\n", w, h, pipe, on ? "the timing generator runs" : "NOT shown",
            dry ? ", but the pipe RUNS DRY" : "");
+#if !DCN32
+    if (!(ours ? allow_memory_changes(g, mode) : hold_memory_clock(g) && count_display(g, false))) return 1;
+#endif
     return on && !dry ? 0 : 1;
 }
 
@@ -1129,6 +1179,9 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
             const uint32_t input = clear_underflow(g, 0);
             sleep_us(100000);
             if (g.rd(input) >> 10 & 1) printf("The pipe RUNS DRY\n");
+#if !DCN32
+            allow_memory_changes(g, m);
+#endif
         }
         fflush(stdout);
         return ok;

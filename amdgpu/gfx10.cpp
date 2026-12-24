@@ -14,7 +14,7 @@
  *    and faulting accesses go to a page of VRAM instead of host memory.
  *    Clients can also reach the host window, if the kernel has one; bus mastering starts only at HANDOFF.
  *  - The GFX ring runs on CP_RB0 without a doorbell, KIQ or MEC, and in VMID 0.
- *  - Power management leaves out what would need display watermarks (start_power); no clock gating or interrupts.
+ *  - Power management leaves out most of what needs display watermarks (start_power); no clock gating or interrupts.
  */
 #include "dp_link.hpp"
 #include "gfx10.hpp"
@@ -673,17 +673,18 @@ bool smu_features(const Gpu &g, uint64_t &on) {
     return true;
 }
 // Asks for the voltage that display clocks of `mhz` need. The display's own clocks and its fetch clock (DCEFCLK) are one
-// feature of the SMU's; the fetch clock is held at its highest, as the memory clock is.
+// feature of the SMU's; the fetch clock is held at its highest.
 // The SMU takes the display's clocks only through the display driver's own mailbox (dcn30_clk_mgr_smu_msg.c, dalsmc.h):
 // it refuses them on the other one (measured). It answers with the MHz it set.
+bool display_message(const Gpu &g, uint32_t msg, uint32_t arg, uint32_t &out) {
+    return mailbox(g, REG(MP1, MP1_SMN_C2PMSG_74), REG(MP1, MP1_SMN_C2PMSG_51), REG(MP1, MP1_SMN_C2PMSG_52), msg, arg, out);
+}
 bool hold_display_clock(const Gpu &g, const char *what, uint32_t clk, uint32_t mhz) {
     constexpr uint32_t kSetHardMinByFreq = 9;
-    const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_52);
     uint32_t got = 0;
-    const bool ok = mailbox(g, REG(MP1, MP1_SMN_C2PMSG_74), REG(MP1, MP1_SMN_C2PMSG_51), response, kSetHardMinByFreq,
-                            clk << 16 | mhz, got) && got + mhz / 100 >= mhz; // rounding
+    const bool ok = display_message(g, kSetHardMinByFreq, clk << 16 | mhz, got) && got + mhz / 100 >= mhz; // rounding
     if (ok) printf("  %s held at %u MHz\n", what, got);
-    else printf("  SMU: %s at %u MHz FAILED, response 0x%x, %u MHz\n", what, mhz, g.rd(response), got);
+    else printf("  SMU: %s at %u MHz FAILED, response 0x%x, %u MHz\n", what, mhz, g.rd(REG(MP1, MP1_SMN_C2PMSG_52)), got);
     return ok;
 }
 
@@ -700,6 +701,64 @@ bool display_power(const Gpu &g, uint32_t mhz) {
     if (mhz > top) return printf("The card's display clock ends at %u MHz, not the %u this mode needs\n", top, mhz), false;
     return hold_display_clock(g, "fetch clock", PPCLK_DCEFCLK, fetch & 0xffff) &&
            hold_display_clock(g, "pipe clock", PPCLK_PIXCLK, mhz) && hold_display_clock(g, "display clock", PPCLK_DISPCLK, mhz);
+}
+
+// The memory's lowest clock, within the card's own range. The display's part is the hard limit and the user's the soft
+// one, so neither undoes the other: the higher counts.
+bool memory_floor(const Gpu &g, uint32_t mhz, bool display) {
+    const uint32_t clk = uint32_t(PPCLK_UCLK) << 16;
+    uint32_t lo = 0, hi = 0;
+    if (!smu_call(g, "lowest memory clock", PPSMC_MSG_GetMinDpmFreq, clk, &lo) ||
+        !smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, clk, &hi) || lo > hi)
+        return false;
+    mhz = std::clamp(mhz, lo, hi);
+    if (!smu_call(g, "set the memory clock", display ? PPSMC_MSG_SetHardMinByFreq : PPSMC_MSG_SetSoftMinByFreq, clk | mhz))
+        return false;
+    printf(display ? "  the display allows memory clocks of %u to %u MHz\n" : "  memory clock %u to %u MHz\n", mhz, hi);
+    return true;
+}
+
+// The layout is that of Navi 22 firmware from 65.45.0 on (sienna_cichlid_get_smu_metrics_data).
+bool read_metrics(const Gpu &g, SmuMetrics_V2_t &m) {
+    if (!smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
+    g.invalidate();
+    for (size_t i = 0; i < sizeof m; i += 4) {
+        const uint32_t v = g.vr(kSmuTable + i);
+        memcpy(reinterpret_cast<uint8_t *>(&m) + i, &v, 4);
+    }
+    return true;
+}
+
+// Under a mode that never gives its permission, the SMU would wait for ever with a change it had begun (seen at 720p120).
+bool wait_highest_memory(const Gpu &g) {
+    uint32_t hi = 0;
+    if (!smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, uint32_t(PPCLK_UCLK) << 16, &hi)) return false;
+    SmuMetrics_V2_t m{};
+    for (unsigned i = 0; i < 100; ++i, sleep_us(10000)) {
+        if (!read_metrics(g, m)) return false;
+        if (m.CurrClock[PPCLK_UCLK] + hi / 100 >= hi) return true;
+    }
+    printf("  the memory clock stays at %u MHz, not %u: the mode stays as it is\n", m.CurrClock[PPCLK_UCLK], hi);
+    return false;
+}
+
+// The memory answers nobody while its clock changes. With a display counted, the SMU waits for the display engine's
+// permission first, which comes only in a blank long enough (allow_memory_changes in navi_display.inc).
+bool clocks_memory(const Gpu &g) { // false: boot clocks
+    uint64_t on = 0;
+    return g.rd(REG(MP0, MP0_SMN_C2PMSG_81)) && smu_features(g, on) && on >> FEATURE_DPM_UCLK_BIT & 1;
+}
+bool hold_memory_clock(const Gpu &g) { return !clocks_memory(g) || (memory_floor(g, ~0u, true) && wait_highest_memory(g)); }
+// The display stays counted, also if its mode forbids changes (dcn30_update_clocks).
+bool count_display(const Gpu &g, bool free) {
+    constexpr uint32_t kNumOfDisplays = 0xe;
+    uint32_t out = 0;
+    if (!clocks_memory(g)) return true;
+    if (!display_message(g, kNumOfDisplays, 1, out)) {
+        printf("  SMU: number of displays FAILED, response 0x%x\n", g.rd(REG(MP1, MP1_SMN_C2PMSG_52)));
+        return true; // the clock stays held
+    }
+    return !free || memory_floor(g, 0, true);
 }
 
 #define DCN32 0
@@ -778,19 +837,6 @@ bool burst_profile(const Gpu &g) {
            smu_call(g, "set the burst profile", PPSMC_MSG_SetWorkloadMask, 1u << WORKLOAD_PPLIB_CUSTOM_BIT);
 }
 
-// The memory's lowest clock, within the card's own range.
-bool memory_floor(const Gpu &g, uint32_t mhz) {
-    const uint32_t clk = uint32_t(PPCLK_UCLK) << 16;
-    uint32_t lo = 0, hi = 0;
-    if (!smu_call(g, "lowest memory clock", PPSMC_MSG_GetMinDpmFreq, clk, &lo) ||
-        !smu_call(g, "highest memory clock", PPSMC_MSG_GetMaxDpmFreq, clk, &hi) || lo > hi)
-        return false;
-    mhz = std::clamp(mhz, lo, hi);
-    if (!smu_call(g, "set the memory clock", PPSMC_MSG_SetHardMinByFreq, clk | mhz)) return false;
-    printf("  memory clock %u to %u MHz\n", mhz, hi);
-    return true;
-}
-
 // False only when the SMU has stopped answering: without power management the card runs on at its boot clocks.
 bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power) {
     PPTable_t t;
@@ -825,9 +871,8 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
         printf("  a power, temperature or fan limit did not come on\n");
         ok = false;
     }
-    // The memory stays at its highest clock: a change without display watermarks can disturb the picture. Without this
-    // feature the SMU leaves the memory at a low clock (measured: a fifth of the copy speed at boot).
-    if (ok && (on & f(FEATURE_DPM_UCLK_BIT))) ok = memory_floor(g, ~0u);
+    // The SMU chooses the memory clock, which saves 17 W at idle, unless the display's mode forbids it (set_mode).
+    if (ok && (on & f(FEATURE_DPM_UCLK_BIT)) && power.highMemory) ok = memory_floor(g, ~0u, false);
     // Nor may the display's fetch clock fall below what the running mode needs. Without a hold it stays at its boot clock.
     if (ok && (on & f(FEATURE_DPM_DCEFCLK_BIT)) &&
         !(smu_call(g, "highest fetch clock", PPSMC_MSG_GetMaxDpmFreq, uint32_t(PPCLK_DCEFCLK) << 16, &v) &&
@@ -848,13 +893,8 @@ bool start_power(const Gpu &g, const Gfx10Vbios &vbios, const Gfx10Power &power)
 }
 
 bool print_metrics(const Gpu &g) {
-    if (!smu_call(g, "read metrics", PPSMC_MSG_TransferTableSmu2Dram, TABLE_SMU_METRICS)) return false;
-    g.invalidate();
-    SmuMetrics_V2_t m; // the layout of Navi 22 firmware from 65.45.0 on (sienna_cichlid_get_smu_metrics_data)
-    for (size_t i = 0; i < sizeof m; i += 4) {
-        const uint32_t v = g.vr(kSmuTable + i);
-        memcpy(reinterpret_cast<uint8_t *>(&m) + i, &v, 4);
-    }
+    SmuMetrics_V2_t m;
+    if (!read_metrics(g, m)) return false;
     printf("engine %u MHz (average %u), memory %u, fabric %u, SoC %u; load %u%%, memory %u%%\n", m.CurrClock[PPCLK_GFXCLK],
            m.AverageGfxclkFrequencyPreDs, m.CurrClock[PPCLK_UCLK], m.CurrClock[PPCLK_FCLK], m.CurrClock[PPCLK_SOCCLK],
            m.AverageGfxActivity, m.AverageUclkActivity);
@@ -1252,13 +1292,24 @@ bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
     while (pipe < 6 && !(g.rd(DCN_REG(OTG, OTG_CONTROL, pipe)) >> 16 & 1)) ++pipe; // OTG_CURRENT_MASTER_EN_STATE
     if (pipe == 6) return printf("The card shows no picture: run 'modeset' first\n"), false;
     const uint32_t size = g.rd(DCN_REG(HUBP, DCSURF_PRI_VIEWPORT_DIMENSION, pipe));
+    const auto active = [&](uint32_t startEnd) { return (startEnd & 0x7fff) - (startEnd >> 16 & 0x7fff); };
     out = {pipe, port.hpd, size & 0xffff, size >> 16, g.rd(DCN_REG(HUBPREQ, DCSURF_SURFACE_PITCH, pipe)) & 0x3fff,
+           active(g.rd(DCN_REG(OTG, OTG_H_BLANK_START_END, pipe))), active(g.rd(DCN_REG(OTG, OTG_V_BLANK_START_END, pipe))),
            g.rd(DCN_REG(HUBPREQ, REF_FREQ_TO_PIX_FREQ, pipe)) >> 3, // from 2.19
            g.mc(kScanout), uint64_t(g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH, pipe))) << 32 |
                                g.rd(DCN_REG(HUBPREQ, DCSURF_PRIMARY_SURFACE_ADDRESS, pipe))};
     if (out.width && out.height && out.pitch >= out.width) return true;
     printf("The card's picture has an odd size: %ux%u, pitch %u\n", out.width, out.height, out.pitch);
     return false;
+}
+
+bool gfx10_frame(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h) {
+    const Gpu g(bus);
+    windfall::Mode m{};
+    m.hdisplay = uint16_t(s.modeWidth), m.vdisplay = uint16_t(s.modeHeight);
+    if (s.pipe || !set_frame(g, m, w, h)) return false; // it knows pipe 0 only
+    s.width = w, s.height = h, s.pitch = (w + 63) & ~63u;
+    return true;
 }
 
 void gfx10_flip(const Bus &bus, const Gfx10Screen &s, uint64_t mc) {
@@ -1296,7 +1347,8 @@ void gfx10_cursor(const Bus &bus, const Gfx10Screen &s, uint64_t mc, int32_t x, 
     g.wr(DCN_REG(HUBPREQ, CURSOR_SETTINGS, s.pipe), 3u << 8); // CURSOR0_CHUNK_HDL_ADJUST
     g.wr(CURSOR(CURSOR_POSITION), px << 16 | py);
     g.wr(CURSOR(CURSOR_HOT_SPOT), hx << 16 | hy);
-    g.wr(CURSOR(CURSOR_DST_OFFSET), uint32_t(uint64_t(px) * s.hubPerPixel >> 16));
+    const uint32_t wide = std::min(s.modeWidth, s.width * s.modeHeight / s.height); // the picture on the monitor
+    g.wr(CURSOR(CURSOR_DST_OFFSET), uint32_t(uint64_t(px) * wide / s.width * s.hubPerPixel >> 16));
     g.wr(blend, (g.rd(blend) & ~mode) | premultiplied | 1u);
     g.wr(CURSOR(CURSOR_CONTROL), on);
 #undef CURSOR
@@ -1443,6 +1495,12 @@ void print_profiles(const Gpu &g) {
                c.Gfx_MinActiveFreqType, c.Gfx_BoosterFreq, c.Gfx_BoosterFreqType, c.Gfx_PD_Data_time_constant,
                c.Gfx_PD_Data_limit_a, c.Gfx_PD_Data_limit_b, c.Gfx_PD_Data_limit_c, c.Gfx_PD_Data_error_coeff,
                c.Gfx_PD_Data_error_rate_coeff);
+        printf("  memory     hysteresis %u up %u down, %u fps, step %u, active at least %u (type %u), booster %u (type %u), "
+               "PD %u ms, limits %x %x %x, error %x, rate %x; up at %x\n",
+               c.Mem_ActiveHystLimit, c.Mem_IdleHystLimit, c.Mem_FPS, c.Mem_MinFreqStep, c.Mem_MinActiveFreq,
+               c.Mem_MinActiveFreqType, c.Mem_BoosterFreq, c.Mem_BoosterFreqType, c.Mem_PD_Data_time_constant,
+               c.Mem_PD_Data_limit_a, c.Mem_PD_Data_limit_b, c.Mem_PD_Data_limit_c, c.Mem_PD_Data_error_coeff,
+               c.Mem_PD_Data_error_rate_coeff, c.Mem_UpThreshold_Limit);
     }
 }
 
@@ -1475,7 +1533,7 @@ int gfx10_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
         printf("The engine clock may be %u to %u MHz\n", lo, hi);
         sleep_us(100000);
     }
-    if (mclkMHz >= 0 && !memory_floor(g, uint32_t(mclkMHz))) return 1;
+    if (mclkMHz >= 0 && !memory_floor(g, uint32_t(mclkMHz), false)) return 1;
     return print_metrics(g) ? 0 : 1;
 }
 

@@ -62,7 +62,9 @@ typedef struct {
     uint64_t owner[RV_RXS_BUFFERS]; /* the frame each buffer holds or is being written with (0: none) */
     uint64_t promised;     /* the newest frame its writer has agreed to publish (0, or before head: none ahead). Its surface[]
                             * is set already, so a swap that comes before the frame does is not missed */
-    uint64_t reserved[3];
+    uint64_t other;        /* an IOSurface of another size, drawn into while the mirror follows these buffers (0: none). Once
+                            * it is on the host's display, the mirror lets go of them (generation 0), and new ones are made */
+    uint64_t reserved[2];
     RvRxsFrame ring[RV_RXS_RING];
     RvRxsRect rect[RV_RXS_RING]; /* beside ring[], under its seq; writers without it leave zeros */
     uint32_t surface[RV_RXS_RING]; /* likewise: the IOSurface drawn into. The mirror shows the frame when WindowServer
