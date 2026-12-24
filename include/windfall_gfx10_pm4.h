@@ -45,4 +45,12 @@ static inline unsigned wf10_release(unsigned *p, unsigned event, unsigned dataSe
     return WF10_PACKET_DWORDS;
 }
 
+/* The same on GFX12, which has no metadata cache: GLM_WB and GLM_INV stay 0 (gfx_v12_0_ring_emit_fence). */
+static inline unsigned wf12_release(unsigned *p, unsigned event, unsigned dataSel, unsigned long long address,
+                                    unsigned long long value) {
+    const unsigned n = wf10_release(p, event, dataSel, address, value);
+    p[1] &= ~(1u << 12 | 1u << 13);
+    return n;
+}
+
 #endif

@@ -162,6 +162,7 @@ struct Gpu : Card {
         invalidate();
         return vr(off);
     }
+    bool psp_runs() const { return rd(REG(MP0, MP0_SMN_C2PMSG_81)) != 0; }
 };
 
 // ---------------------------------------------------------------------------
@@ -762,6 +763,7 @@ bool count_display(const Gpu &g, bool free) {
 }
 
 #define DCN32 0
+#define DCN41 0
 #define OFFSET(name) mm##name
 #include "navi_display.inc"
 

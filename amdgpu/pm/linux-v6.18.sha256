@@ -84,6 +84,7 @@ ad22bc29e81be169bd6c775311c6087ae89dcc148e69c47ef854496a71204c51  drivers/gpu/dr
 1a7ba6c5f821be95fe0ba4396f2c366ddc072b2e949b91154e48b706cc5dc0ba  drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_2_3_sh_mask.h
 c96259553f1223a5c77948e4237f4a716de48a77f7906f50b1bbb35f6072d3ff  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_0_offset.h
 1e693846c3c95226fb7daaa7b80822edb240da6513b331d8622656f56f5a425e  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_offset.h
+cf309978e1c1ee5945c03eeb37edb459dae2b37238ac0e8c8b49c384961640f2  drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_4_1_0_offset.h
 c722e379588e75090e7a42c63c42b403ce305545485d02bc6853264584bb0076  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu11_driver_if_sienna_cichlid.h
 500df4ea907315eeab3f242c3dfdbc48ceeac10fc74796121e45dbff0f4fe590  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_0_7_ppsmc.h
 8eee769a26ed99373c54255c436c6f3003124e09d604752f080a4b1777a531af  drivers/gpu/drm/amd/amdgpu/clearstate_gfx11.h

@@ -132,7 +132,7 @@ static uint32_t card_value(const char *text, const char *name, unsigned value)
    return 0;
 }
 
-/* Replies for a Navi card (22 or 32), filled in as amdgpu_kms.c, gfx_v1x_0.c, nv.c, soc21.c and libdrm's
+/* Replies for a Navi card, filled in as amdgpu_kms.c, gfx_v1x_0.c, nv.c, soc21.c, soc24.c and libdrm's
  * amdgpu_gpu_info.c do. False without a whole description. */
 static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
 {
@@ -150,28 +150,37 @@ static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
 #define V(name) card_value(text, name, 0)
    const uint32_t se = V("num_se"), sa = V("num_sa_per_se"), addr_config = V("gb_addr_config");
    const uint32_t gc = V("gc_version") << 16 | card_value(text, "gc_version", 1) << 8 | card_value(text, "gc_version", 2);
-   const bool navi32 = gc == 0x0b0003;
-   if ((gc != 0x0a0302 && !navi32) || !se || se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec") ||
-       (navi32 && !V("gl2c_kib"))) {
+   static const struct {
+      uint32_t gc, external_rev, family, channel_bits; /* memory bits for each L2 bank */
+      unsigned navi;
+      const char *name;
+   } cards[] = {{0x0a0302, 0x32, AMDGPU_FAMILY_NV, 16, 22, "AMD Radeon RX 6700 XT"},
+                {0x0b0003, 0x20, AMDGPU_FAMILY_GC_11_0_0, 16, 32, "AMD Radeon PRO W7700"},
+                {0x0c0001, 0x50, AMDGPU_FAMILY_GC_12_0_0, 8, 48, "AMD Radeon RX 9070 XT"}}, *c = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(cards); i++)
+      if (cards[i].gc == gc)
+         c = &cards[i];
+   if (!c || !se || se > 4 || !sa || sa > 4 || !addr_config || !V("vram_mib") || !V("num_gl2c") || !V("rb_mask") || !V("fw_mec") ||
+       (gc >= 0x0b0000 && !V("gl2c_kib"))) {
       LOG("%s doesn't describe a card this renderer knows\n", path);
       return false;
    }
    struct drm_amdgpu_info_device d = {
       .device_id = V("device"), .chip_rev = card_value(text, "device", 2),
-      .external_rev = card_value(text, "device", 2) + (navi32 ? 0x20 : 0x32), .pci_rev = card_value(text, "device", 1),
-      .family = navi32 ? AMDGPU_FAMILY_GC_11_0_0 : AMDGPU_FAMILY_NV, .num_shader_engines = se, .num_shader_arrays_per_engine = sa,
+      .external_rev = card_value(text, "device", 2) + c->external_rev, .pci_rev = card_value(text, "device", 1),
+      .family = c->family, .num_shader_engines = se, .num_shader_arrays_per_engine = sa,
       .gpu_counter_freq = V("clocks_10khz") * 10, .max_engine_clock = card_value(text, "clocks_10khz", 1) * 10ull,
       .max_memory_clock = card_value(text, "clocks_10khz", 2) * 10ull, .enabled_rb_pipes_mask = V("rb_mask"),
       .num_rb_pipes = V("num_rb_per_se") * se, .num_hw_gfx_contexts = 8, .pcie_gen = 1, .pcie_num_lanes = 1,
       .virtual_address_offset = 2u << 20, .virtual_address_max = 1ull << 47, .virtual_address_alignment = 4096,
       .pte_fragment_size = 2u << 20, .gart_page_size = 4096, .vram_type = AMDGPU_VRAM_TYPE_GDDR6,
-      .vram_bit_width = V("num_gl2c") * 16, /* an L2 bank for each 16-bit channel */
+      .vram_bit_width = V("num_gl2c") * c->channel_bits,
       .gc_double_offchip_lds_buf = V("double_offchip_lds_buffer"), .wave_front_size = V("wave_size"),
       .num_shader_visible_vgprs = V("num_gprs"), .num_cu_per_sh = 2 * (V("num_wgp0_per_sa") + V("num_wgp1_per_sa")),
       .num_tcc_blocks = V("num_gl2c"), .gs_vgt_table_depth = V("gs_table_depth"),
       .gs_prim_buffer_depth = V("gsprim_buff_depth"), .max_gs_waves_per_vgt = V("num_max_gs_thds"),
       .tcc_disabled_mask = V("tcc_disabled"),
-      /* RDNA3 only: Mesa sizes the vertex attribute ring by them, and knows the older chips' itself */
+      /* RDNA3 on: Mesa sizes the vertex attribute ring by them, and knows the older chips' itself */
       .tcp_cache_size = V("tcp_l1_kib"), .num_sqc_per_wgp = V("num_sqc_per_wgp"), .sqc_inst_cache_size = V("sqc_inst_kib"),
       .sqc_data_cache_size = V("sqc_data_kib"), .gl1c_cache_size = V("gl1c_kib") * V("gl1c_per_sa"),
       .gl2c_cache_size = V("gl2c_kib"), .mall_size = (uint64_t)V("l3_mib") << 20,
@@ -226,10 +235,9 @@ static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
    answer("query_pci_bus_info", 0, 0, 0, pci, sizeof(pci));
    const uint8_t always_valid = 1;
    answer("query_has_vm_always_valid", 0, 0, 0, &always_valid, 1);
-   const char *name = navi32 ? "AMD Radeon PRO W7700" : "AMD Radeon RX 6700 XT";
-   answer("get_marketing_name", 0, 0, 0, name, strlen(name) + 1);
+   answer("get_marketing_name", 0, 0, 0, c->name, strlen(c->name) + 1);
    *low_vram = (uint64_t)V("low_vram_mib") << 20;
-   LOG("Navi %u as %s describes it: %u CUs, %u MiB\n", navi32 ? 32 : 22, path, d.cu_active_number, V("vram_mib"));
+   LOG("Navi %u as %s describes it: %u CUs, %u MiB\n", c->navi, path, d.cu_active_number, V("vram_mib"));
 #undef V
    return true;
 }
