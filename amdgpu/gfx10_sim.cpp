@@ -6,6 +6,7 @@
 #include "gfx10.hpp"
 #include "modes.hpp"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -66,7 +67,8 @@ struct Card {
     uint64_t allowed = 0, features = 0, driver = 0;
     DpmActivityMonitorCoeffInt_t burst{};
     static constexpr uint32_t kBurstTable = TABLE_ACTIVITY_MONITOR_COEFF | WORKLOAD_PPLIB_CUSTOM_BIT << 16;
-    uint32_t memory = 0; // MHz it is held at
+    uint32_t memory = 500, userMemory = 500; // MHz it is held at, for the display and for the user
+    uint32_t displays = 0, looks = 0;
     uint32_t held[PPCLK_COUNT] = {}; // the display's clocks
     std::vector<uint8_t> i2c; // the I2C block's buffer
     uint32_t i2cAt = 0, i2cWritten = 0;
@@ -258,8 +260,15 @@ struct Card {
         if (r == REG(GC, CC_RB_BACKEND_DISABLE) && reg[REG(GC, GRBM_GFX_INDEX)] == 0x40000100) return 2u << 16;
         if (r == REG(GC, CGTS_TCC_DISABLE)) return 2u << 8;
         if (r == REG(DMU, DC_I2C_DATA)) return i2cAt < i2c.size() ? uint32_t(i2c[i2cAt++]) << 8 : 0;
+        if (r == REG(DMU, DCHUBBUB_TEST_DEBUG_DATA))
+            return reg[REG(DMU, DCHUBBUB_TEST_DEBUG_INDEX)] == 0xb && blank_allows() && ++looks % 4 == 0 ? 1u << 30 : 0;
         if (r == REG(NBIO, PCIE_DATA2)) return reg[REG(NBIO, PCIE_INDEX2)] == (0x03b00000 | 0x3010024) ? smu : 0;
         return reg[r];
+    }
+    // Is the blank longer than the change of the memory clock the display engine was told of?
+    bool blank_allows() {
+        const uint32_t need = reg[REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_A)] & 0xffff;
+        return need && (reg[REG(DMU, HUBPREQ0_DCN_GLOBAL_TTU_CNTL)] & 0xffff) > need;
     }
     // One 4K monitor with HDMI 2.0 on DDC4: 3840x2160 at 60 Hz preferred, and 2560x1440, 1920x1080 and 1280x720
     static std::vector<uint8_t> edid() {
@@ -348,6 +357,12 @@ struct Card {
         if (r == REG(MP1, MP1_SMN_C2PMSG_74)) { // the display driver's mailbox
             uint32_t &arg = reg[REG(MP1, MP1_SMN_C2PMSG_51)];
             const uint32_t clk = arg >> 16;
+            if (v == 0xe) { // number of displays
+                if (arg > 1 || (arg && !blank_allows())) bad("the SMU waits for a display that never lets it", arg);
+                displays = arg;
+                reg[REG(MP1, MP1_SMN_C2PMSG_52)] = 1;
+                return;
+            }
             const bool display = clk == PPCLK_DCEFCLK || clk == PPCLK_DISPCLK || clk == PPCLK_PIXCLK;
             if (v != 9 || !display) bad("odd display clock message", v << 24 | clk);
             const bool ok = smu && fault != REFUSE_FETCH && display && features >> FEATURE_DPM_DCEFCLK_BIT & 1;
@@ -399,10 +414,16 @@ struct Card {
         case PPSMC_MSG_GetMinDpmFreq: answer = 500; break;
         case PPSMC_MSG_GetMaxDpmFreq: answer = arg >> 16 == PPCLK_UCLK ? 1000 : 2854; break;
         case PPSMC_MSG_SetHardMinByFreq:
-            if (arg >> 16 == PPCLK_UCLK && features >> FEATURE_DPM_UCLK_BIT & 1) memory = arg & 0xffff;
-            else return PPSMC_Result_Failed; // as the real card answers for the display's clocks
+            if (arg >> 16 == PPCLK_UCLK && features >> FEATURE_DPM_UCLK_BIT & 1) {
+                memory = arg & 0xffff;
+                if (memory != 1000 && !displays) bad("the memory clock changes behind the display's back", memory);
+            } else return PPSMC_Result_Failed; // as the real card answers for the display's clocks
             break;
         case PPSMC_MSG_SetSoftMinByFreq: case PPSMC_MSG_SetSoftMaxByFreq:
+            if (msg == PPSMC_MSG_SetSoftMinByFreq && arg >> 16 == PPCLK_UCLK) {
+                userMemory = arg & 0xffff;
+                break;
+            }
             if (arg >> 16 != PPCLK_GFXCLK || (arg & 0xffff) < 500 || (arg & 0xffff) > 2854) bad("odd clock limit", arg);
             break;
         case PPSMC_MSG_SetWorkloadMask:
@@ -601,13 +622,16 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
              {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0x00c00840},
              {REG(DMU, OTG0_OTG_H_SYNC_A), 0x002c0000}, {REG(DMU, OTG0_OTG_V_TOTAL), 1124},
              {REG(DMU, OTG0_OTG_V_BLANK_START_END), 0x00290461}, {REG(DMU, OTG0_OTG_V_SYNC_A), 0x00050000},
-             {REG(DMU, OTG0_OTG_VSTARTUP_PARAM), 13}, {REG(DMU, OTG0_OTG_VUPDATE_PARAM), 0x01400226},
-             {REG(DMU, OTG0_OTG_VREADY_PARAM), 300}, {REG(DMU, VTG0_CONTROL), 0x84610000},
+             {REG(DMU, OTG0_OTG_VSTARTUP_PARAM), 44}, {REG(DMU, OTG0_OTG_VUPDATE_PARAM), 0x01400226},
+             {REG(DMU, OTG0_OTG_VREADY_PARAM), 300}, {REG(DMU, VTG0_CONTROL), 0x84610002},
              {REG(DMU, OTG0_OTG_DRR_CONTROL), 0x04650000}, {REG(DMU, DSCL0_LB_MEMORY_CTRL), 0x08083f00},
              {REG(DMU, HUBPREQ0_PREFETCH_SETTINGS), 0x28080000}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1920},
              {REG(DMU, DPG0_DPG_DIMENSIONS), 0x07800438}, {REG(DMU, DSCL0_RECOUT_SIZE), 0x04380780},
              {REG(DMU, HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS), uint32_t(kFbMc + (16u << 20))}}))
         return false;
+    if (!is({{REG(DMU, HUBPREQ0_DCN_GLOBAL_TTU_CNTL), 0xe00050aa}, {REG(DMU, DCHUBBUB_ARB_ALLOW_DRAM_CLK_CHANGE_WATERMARK_A), 0x50145014},
+             {REG(DMU, DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_D), 0x01900190}}) || c.memory != 500 || c.displays != 1)
+        return printf("SIM: the memory clock is not free at 1080p60\n"), false;
     if (!check_screen(c, bus, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // 4K at 60 Hz: 594 MHz, HDMI mode, scrambled at both ends, the display clocks raised with the SMU's consent
     c.display.clear();
@@ -661,7 +685,9 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     if (!follows(false, {}, 0, 0)) return false;
     c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
     // 1440p, whose vertical sync is negative, unscrambled again; then a mode the monitor doesn't list
+    // Its blank of 462 us is too short for a change of the memory clock.
     return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
+           c.memory == 1000 && !c.displays &&
            is({{REG(DMU, OTG0_OTG_H_SYNC_A_CNTL), 0}, {REG(DMU, OTG0_OTG_V_SYNC_A_CNTL), 1},
                {REG(DMU, DIG0_HDMI_CONTROL), 0x00010019}}) &&
            pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1200, 0});
@@ -755,8 +781,9 @@ int main(int argc, char **argv) {
         if (f == REFUSE_FETCH && (!c.features || c.features >> FEATURE_DPM_DCEFCLK_BIT & 1))
             c.bad("a refused display clock takes the wrong features with it", c.features);
         if (f == NONE && !c.held[PPCLK_DCEFCLK]) c.bad("the fetch clock is not held", 0);
-        if (f == NONE && c.memory != 1000) c.bad("the memory clock is not held at its highest", c.memory);
-        if (f == NONE && (pectin::amdgpu::gfx10_clocks(bus, -1, 0, -1) || c.memory != 500)) c.bad("the memory clock is not free", c.memory);
+        if (f == NONE && c.userMemory != 500) c.bad("the memory clock is not free", c.userMemory);
+        if (f == NONE && (pectin::amdgpu::gfx10_clocks(bus, -1, INT_MAX, -1) || c.userMemory != 1000)) c.bad("the memory clock is not held at its highest", c.userMemory);
+        if (f == NONE && (pectin::amdgpu::gfx10_clocks(bus, -1, 0, -1) || c.userMemory != 500)) c.bad("the memory clock is not free again", c.userMemory);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_display(c, bus, argv[1], vbios)) c.bad("the display controller got the wrong commands", c.display.size());
         if (f == NONE && !check_card(bus, argv[1])) c.bad("the card's description is wrong", 0);
