@@ -5,7 +5,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="${1:-$HOME/m2v}"
-REV=aabeb86c1ad6c94748afa1a4e8e187afa7e1bb64
+REV=b9a53082df8e6e95a979919c80d7e5118435c8ef
 CONDA=https://conda.anaconda.org/conda-forge/osx-arm64
 mkdir -p "$ROOT/tools" "$ROOT/llvm"
 cd "$ROOT"
@@ -14,7 +14,7 @@ if [ ! -d src ]; then
     git init -q src
     git -C src fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan "$REV"
     git -C src checkout -q FETCH_HEAD
-    git -C src apply "$HERE/metal2vulkan.patch"
+    git -C src apply "$HERE/corpus-metal.patch" "$HERE/no-xcode.patch"
 fi
 
 # AIR is LLVM 14 bitcode. Newer LLVM releases can't write it.

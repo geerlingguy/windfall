@@ -1,144 +1,123 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
-"""Choose metal2vulkan's public test cases, and compare a run with its Apple M3 Max results.
+# SPDX-License-Identifier: MIT
+"""Pick metal2vulkan's public Metal cases, and compare a run with its M3 Max results. See README.md.
 
-  cases.py list SRC GROUP          the case IDs of a group, simplest first
-  cases.py compare SRC RUN_DIR...  sort the runs' results and list every difference
-
-Groups: compute, fragment, vertex, mesh, and out-of-bounds (compute cases that reach past
-their buffers on purpose, which can hang or fault a GPU).
+  cases.py list METAL2VULKAN GROUP [LIMIT]   the case IDs of a group, as arguments for corpus-metal
+  cases.py report METAL2VULKAN OUT           what became of each case that `corpus-metal --batch --out OUT` ran
 """
 import base64
 import collections
-import glob
 import json
-import os
-import re
+import pathlib
 import struct
 import sys
 
 CORPUS = "crates/metal2vulkan-validation/corpus"
-STAGES = {"kernel": "compute", "fragment": "fragment", "vertex": "vertex", "mesh": "mesh", "object": "mesh"}
+GROUPS = ("simple", "compute", "graphics", "mesh", "out-of-bounds")
+# A failed run whose message says that the shader ran and gave a wrong or changing result
+WRONG = ("left the selected output exactly as authored", "but Metal changed the selected output", "nondeterministic")
 
 
-def rows(pattern):
-    for path in sorted(glob.glob(pattern)):
-        with open(path) as file:
-            for line in file:
-                yield json.loads(line)
+def rows(folder):
+    for path in sorted(pathlib.Path(folder).glob("*.jsonl")):
+        with open(path, encoding="utf-8") as lines:
+            yield from map(json.loads, lines)
 
 
 def group(case):
-    stage = STAGES[case["stage"]]
-    return "out-of-bounds" if stage == "compute" and case.get("out_of_bounds") else stage
+    if case.get("out_of_bounds"):
+        return "out-of-bounds"
+    if case["stage"] in ("mesh", "object"):
+        return "mesh"
+    if case["stage"] != "kernel":
+        return "graphics"
+    simple = case["execution_safety"] == "loop_free" and case["output"]["kind"] == "buffer" and not any(
+        case.get(k) for k in ("textures", "texture_arrays", "samplers", "threadgroup_memory", "imageblock", "command_buffers",
+                              "acceleration_structures", "visible_function_references", "visible_function_tables",
+                              "intersection_function_tables", "argument_buffer_buffers", "argument_buffer_textures"))
+    return "simple" if simple else "compute"
 
 
-def public(src):
-    return {case["case_id"]: case for case in rows(f"{src}/{CORPUS}/cases/*.jsonl") if case.get("public_source")}
+def public_cases(repo):
+    cases = {c["case_id"]: c for c in rows(pathlib.Path(repo) / CORPUS / "cases") if c.get("public_source")}
+    if not cases:
+        sys.exit(f"no public cases in {repo}/{CORPUS}")
+    return cases
 
 
-def effort(case):
-    """Loop-free cases with few kinds of resources first."""
-    plain = {"buffers", "dispatch"}
-    extras = [key for key, value in case.items()
-              if isinstance(value, (list, dict)) and value and key not in plain | {"compare", "output"}]
-    grid = case.get("dispatch", {}).get("grid", [1, 1, 1])
-    return (case["execution_safety"] != "loop_free", len(extras), grid[0] * grid[1] * grid[2], case["case_id"])
+def difference(got, want):
+    if len(got) != len(want):
+        return f"{len(got)} bytes instead of {len(want)}"
+    bad = [i for i in range(len(want)) if got[i] != want[i]]
+    text = f"{len(bad)} of {len(want)} bytes, the first at {bad[0]}"
+    at = bad[0] & ~3
+    if at + 4 <= len(want):
+        g, w = got[at:at + 4], want[at:at + 4]
+        text += f": {g.hex()} instead of {w.hex()} (as floats {struct.unpack('<f', g)[0]:.9g}, {struct.unpack('<f', w)[0]:.9g})"
+    return text
 
 
-REFUSED = re.compile(r"not supported|unsupported|not implemented|isn't supported|aren't supported|"
-                     r"doesn't support|does not support|can't|cannot|unrecognized selector|returned nil", re.I)
+def list_cases(repo, wanted, limit=None):
+    if wanted not in GROUPS:
+        sys.exit(f"unknown group {wanted}: one of {', '.join(GROUPS)}")
+    ids = sorted(i for i, c in public_cases(repo).items() if group(c) == wanted)
+    for i in ids[:int(limit) if limit else None]:
+        print("--case-id", i)
 
 
-def outcome(run, logs):
-    """refused, crash or hang, or failed, with the reason, for a run that gave no result."""
-    text = run["detail"]
-    for path in glob.glob(os.path.join(logs, f"*{run['case']}*")):
-        with open(path, errors="replace") as file:
-            text += "\n" + file.read()
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    reason = next((line for line in lines if line.startswith("corpus-metal:")), lines[0] if lines else "")
-    if run["outcome"] in ("device_crash", "wait_timeout", "timeout"):
-        return "crash or hang", reason
-    if run["outcome"] == "refused":
-        return "failed", "not run: " + reason
-    return ("refused" if REFUSED.search(text) else "failed"), reason
+def report(repo, out):
+    cases = public_cases(repo)
+    reference = {r["case_id"]: r for r in rows(pathlib.Path(repo) / CORPUS / "observations/metal")}
+    out = pathlib.Path(out)
+    # a line without its end was cut short, and corpus-metal runs that case again
+    done = [l.split("\t", 5) for l in (out / "done.tsv").read_text(encoding="utf-8").split("\n")[:-1] if l]
+    ours = {}
+    if (out / "rows.jsonl").exists():
+        for line in (out / "rows.jsonl").read_text(encoding="utf-8").split("\n")[:-1]:
+            row = json.loads(line)
+            ours[row["case_id"]] = row
+    found = collections.defaultdict(list)
+    for case_id, _, outcome, ended, _, detail in {l[0]: l for l in done}.values():
+        case = cases.get(case_id)
+        if not case:
+            kind, note = "not run", "not a public case"
+        elif reference.get(case_id, {}).get("status") != "qualified":
+            kind, note = "not run", "the M3 Max has no result either"
+        elif outcome == "qualified":
+            if case_id not in ours:
+                sys.exit(f"{out}/rows.jsonl has no result for {case_id}")
+            got, want = (base64.b64decode(r["output_b64"]) for r in (ours[case_id], reference[case_id]))
+            if ours[case_id]["input_sha256"] != reference[case_id]["input_sha256"]:
+                kind, note = "not run", "the M3 Max's result is of other inputs"
+            else:
+                kind, note = ("match", "") if got == want else ("different result", difference(got, want))
+        elif outcome == "failed" and any(w in detail for w in WRONG):
+            kind, note = "different result", detail
+        elif outcome == "failed" and ended == "exit=1":
+            kind, note = "refused", detail
+        elif outcome in ("refused", "reference_gap"):
+            kind, note = "refused", detail
+        else:
+            kind, note = "crash or hang", f"{outcome} {ended} {detail}"
+        found[kind].append((pathlib.Path(case["public_source"]).stem if case else "?", case["name"] if case else "?", case_id, note))
+    print(", ".join(f"{len(found[k])} {k}" for k in ("match", "different result", "refused", "crash or hang", "not run")))
+    for kind in ("crash or hang", "different result", "refused", "not run"):
+        by_source = collections.defaultdict(list)
+        for source, *rest in sorted(found[kind]):
+            by_source[source].append(rest)
+        if by_source:
+            print(f"\n{kind}")
+        for source, those in sorted(by_source.items(), key=lambda s: -len(s[1])):
+            print(f"  {source} ({len(those)})")
+            for name, case_id, note in those:
+                print(f"    {case_id[:12]} {name}: {note}")
+    return 1 if found["different result"] or found["crash or hang"] else 0
 
 
-def describe(want, got):
-    """How two outputs differ: words that differ, and the first one read as float and integer."""
-    size = 4 if len(want) % 4 == 0 else 1
-    differ = [at for at in range(0, len(want), size) if want[at:at + size] != got[at:at + size]]
-    first = differ[0]
-    text = f"{len(differ)} of {len(want) // size} {'words' if size == 4 else 'bytes'}, first at byte {first}: "
-    if size == 1:
-        return text + f"{want[first]:#x} expected, {got[first]:#x}"
-    a, b = want[first:first + 4], got[first:first + 4]
-    return text + (f"{a[::-1].hex()} ({struct.unpack('<f', a)[0]:.7g}) expected, "
-                   f"{b[::-1].hex()} ({struct.unpack('<f', b)[0]:.7g})")
-
-
-def close(want, got):
-    """The largest difference in units in the last place, read as 32-bit floats, or None."""
-    if len(want) % 4:
-        return None
-    worst = 0
-    for (a,), (b,) in zip(struct.iter_unpack("<i", want), struct.iter_unpack("<i", got)):
-        if a != b:
-            exponents = (a >> 23 & 255, b >> 23 & 255)
-            if (a ^ b) < 0 or 0 in exponents or 255 in exponents:
-                return None
-            worst = max(worst, abs(a - b))
-    return worst
-
-
-def compare(src, runs):
-    cases = public(src)
-    expected = {row["case_id"]: row for row in rows(f"{src}/{CORPUS}/observations/metal/*.jsonl")
-                if row["environment_id"] == "apple-m3-max-macos27.0.1"}
-    results = {}
-    for run_dir in runs:
-        got = {row["case_id"]: row for row in rows(os.path.join(run_dir, "rows.jsonl"))}
-        with open(os.path.join(run_dir, "done.tsv")) as file:
-            for line in file:
-                fields = line.rstrip("\n").split("\t")
-                if len(fields) < 6 or fields[0] not in cases:
-                    continue
-                run = dict(zip(("case", "pass", "outcome", "ended", "seconds", "detail"), fields))
-                case = cases[run["case"]]
-                row = got.get(run["case"])
-                if row and row["status"] == "qualified":
-                    want = base64.b64decode(expected[run["case"]]["output_b64"])
-                    have = base64.b64decode(row["output_b64"])
-                    if want == have:
-                        results[run["case"]] = (case, "match", "")
-                    else:
-                        ulp = close(want, have)
-                        results[run["case"]] = (case, "close" if ulp is not None and ulp <= 4 else "different",
-                                                describe(want, have) + (f", at most {ulp} ULP" if ulp is not None else ""))
-                else:
-                    results[run["case"]] = (case, *outcome(run, os.path.join(run_dir, "logs")))
-    kinds = ["match", "close", "different", "refused", "failed", "crash or hang"]
-    print("| Group | " + " | ".join(kinds) + " | Total |\n|---|" + "---:|" * (len(kinds) + 1))
-    for name in ["compute", "fragment", "vertex", "mesh", "out-of-bounds"]:
-        counts = collections.Counter(kind for case, kind, _ in results.values() if group(case) == name)
-        if counts:
-            print(f"| {name} | " + " | ".join(str(counts[kind]) for kind in kinds) + f" | {sum(counts.values())} |")
-    print()
-    for case, kind, detail in sorted(results.values(), key=lambda r: (kinds.index(r[1]), r[2], r[0]["name"])):
-        if kind != "match":
-            print("\t".join([kind, group(case), case["case_id"][:12],
-                             os.path.basename(case["public_source"]), case["name"], detail]))
-
-
-def main():
-    if len(sys.argv) == 4 and sys.argv[1] == "list":
-        chosen = [case for case in public(sys.argv[2]).values() if group(case) == sys.argv[3]]
-        print("\n".join(case["case_id"] for case in sorted(chosen, key=effort)))
-    elif len(sys.argv) >= 4 and sys.argv[1] == "compare":
-        compare(sys.argv[2], sys.argv[3:])
+if __name__ == "__main__":
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "list":
+        list_cases(*sys.argv[2:])
+    elif len(sys.argv) == 4 and sys.argv[1] == "report":
+        sys.exit(report(*sys.argv[2:]))
     else:
-        raise SystemExit(__doc__)
-
-
-main()
+        sys.exit(__doc__)

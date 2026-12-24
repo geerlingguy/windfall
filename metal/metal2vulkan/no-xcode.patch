@@ -1,3 +1,8 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+Let corpus-metal run without Xcode: M2V_TOOLS names a directory with stand-ins for its tools.
+Apply after corpus-metal.patch. For steelbrain/metal2vulkan at b9a5308.
+
 diff --git a/crates/metal2vulkan-validation/src/gpu/compile.rs b/crates/metal2vulkan-validation/src/gpu/compile.rs
 index 0d7f57e..c5069c9 100644
 --- a/crates/metal2vulkan-validation/src/gpu/compile.rs
@@ -26,33 +31,10 @@ index 0d7f57e..c5069c9 100644
  }
  
 diff --git a/crates/metal2vulkan-validation/src/metal/platform.rs b/crates/metal2vulkan-validation/src/metal/platform.rs
-index 2215394..45e3219 100644
+index 1b68b3a..06a00c5 100644
 --- a/crates/metal2vulkan-validation/src/metal/platform.rs
 +++ b/crates/metal2vulkan-validation/src/metal/platform.rs
-@@ -109,8 +109,20 @@ struct MetalContext {
- /// the hang tripwire exists. Public for the crate's binaries (the format scout's Metal side).
- pub fn system_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>, String> {
-     crate::gpu::tripwire::refuse_if_tripped()?;
--    MTLCreateSystemDefaultDevice()
--        .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_string())
-+    // M2V_METAL_DEVICE=headless opens the device that drives no display, which is never the default;
-+    // any other value opens the first device whose name contains it.
-+    match std::env::var("M2V_METAL_DEVICE").as_deref() {
-+        Err(_) | Ok("default") => MTLCreateSystemDefaultDevice()
-+            .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_string()),
-+        Ok("headless") => objc2_metal::MTLCopyAllDevices()
-+            .iter()
-+            .find(|device| device.isHeadless())
-+            .ok_or_else(|| "no headless Metal device".to_string()),
-+        Ok(name) => objc2_metal::MTLCopyAllDevices()
-+            .iter()
-+            .find(|device| device.name().to_string().contains(name))
-+            .ok_or_else(|| format!("no Metal device named {name:?}")),
-+    }
- }
- 
- impl MetalContext {
-@@ -854,10 +866,16 @@ fn read_identity() -> Result<MetalIdentity, String> {
+@@ -901,10 +901,16 @@ fn read_identity() -> Result<MetalIdentity, String> {
              join(ioreg),
          )
      });
@@ -73,13 +55,8 @@ index 2215394..45e3219 100644
      let nonempty = |what: &str, value: String| {
          let value = value.trim().to_string();
          if value.is_empty() {
-@@ -868,10 +886,11 @@ fn read_identity() -> Result<MetalIdentity, String> {
-     };
-     Ok(MetalIdentity {
-         device,
--        gpu_cores: crate::reference::parse_gpu_cores(&ioreg?)?,
-+        // 0: not an Apple GPU, so no AGX accelerator states a core count.
-+        gpu_cores: crate::reference::parse_gpu_cores(&ioreg?).unwrap_or(0),
+@@ -924,7 +930,7 @@ fn read_identity() -> Result<MetalIdentity, String> {
+         },
          os: nonempty("sw_vers -productVersion", os?)?,
          os_build: nonempty("sw_vers -buildVersion", os_build?)?,
 -        xcode_build: crate::reference::parse_xcode_build(&plist)?,

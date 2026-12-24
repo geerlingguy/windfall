@@ -1,29 +1,59 @@
-# metal2vulkan's test cases on Windfall
+# Checking Metal results with metal2vulkan's cases
 
-[metal2vulkan](https://github.com/steelbrain/metal2vulkan) has 1,239 public shader cases with the exact output of each on
-an Apple M3 Max. These scripts run them on Windfall's Metal devices and list the differences
-([issue 114](https://github.com/geerlingguy/windfall/issues/114)). metal2vulkan is downloaded, not copied into this
-repository.
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan) has small Metal shaders with fixed inputs, and the output of
+each on an M3 Max. Run them on a Windfall Metal device to find wrong results. It isn't an official conformance test.
+For the reasons and the risks, see [issue 114](https://github.com/geerlingguy/windfall/issues/114).
 
-On a Mac with the Command Line Tools (Xcode isn't needed):
+`corpus-metal.patch` lets its `corpus-metal` tool run without an Apple GPU, and pick a device by part of its name or
+class with `M2V_METAL_DEVICE`. `cases.py` picks the cases whose shaders are public, and compares a run with the M3 Max.
+
+## Run
+
+The Mac under test needs Rust (rustup), Xcode and Apple's Metal toolchain.
 
 ```sh
-./setup.sh                          # once: downloads and builds everything in ~/m2v
-./run.sh compute default 20         # the 20 simplest compute cases on the device apps use
-./run.sh compute headless 20        # the same on the compute device
-python3 cases.py compare ~/m2v/src ~/m2v/runs/default-compute
+git clone https://github.com/steelbrain/metal2vulkan
+cd metal2vulkan
+git checkout b9a53082df8e6e95a979919c80d7e5118435c8ef
+git apply ../windfall/metal/metal2vulkan/corpus-metal.patch
+cargo build --release -p metal2vulkan-validation --bin corpus-metal
+
+export M2V_METAL_DEVICE=MalumAppDevice # or PectinPolarisDevice
+target/release/corpus-metal --identity # prints the device it found, and runs nothing on it
+
+cases=../windfall/metal/metal2vulkan/cases.py
+target/release/corpus-metal --batch --device-type gpu --environment-id windfall-app --out ../m2v-app \
+  $(python3 $cases list . simple 20)
+python3 $cases report . ../m2v-app
 ```
 
-Run the groups in this order: `compute`, `fragment`, `vertex`, `mesh`, `out-of-bounds`. The last one reads and writes
-past its buffers on purpose. A batch stops at the first hang. To go on, make the card usable again and remove
-`~/.local/state/m2v-gpu/hang`.
+### Without Xcode
 
-The comparison is byte for byte. `close` means that every differing 32-bit word is at most 4 steps from the expected
-one, read as a float, which is often only rounding. It can't tell integers from floats, so check those by hand.
+With only the Command Line Tools (on a Pi with Pectin, for example), these scripts do the same. They use LLVM 14 and
+macOS's own compiler in place of Apple's Metal tools, and put everything in `~/m2v`.
 
-| File | What it does |
-|---|---|
-| `metal2vulkan.patch` | Lets `corpus-metal` choose the Metal device, and run without Xcode or an Apple GPU |
-| `air-tool.py` | Stands in for `metal-as`, `metal-opt`, `metallib` and `metal`, with LLVM 14 |
-| `compile-air.m` | Compiles Metal source to AIR with the compiler in macOS |
-| `cases.py` | Chooses the cases and compares the results |
+```sh
+./setup.sh                            # once: downloads and builds
+./run.sh identity MalumAppDevice
+./run.sh simple MalumAppDevice 20
+python3 cases.py report ~/m2v/src ~/m2v/runs/MalumAppDevice-simple
+```
+
+Use another `--out` folder for each device and build. The same command again runs only the cases that haven't finished.
+
+| Group | Cases | What they are |
+|---|---:|---|
+| `simple` | 289 | Compute with buffers only, no loops |
+| `compute` | 640 | The other compute cases |
+| `graphics` | 233 | Vertex and fragment. The compute device refuses them |
+| `mesh` | 15 | Mesh and object shaders |
+| `out-of-bounds` | 62 | Reads or writes outside a resource on purpose. Leave them for last |
+
+## Results
+
+- **match**: the same bytes as the M3 Max, three times.
+- **different result**: the shader ran and gave other bytes, none, or not the same each time. Some float math may differ
+  between AMD and Apple GPUs without being a bug.
+- **refused**: an error. Often a feature that Windfall leaves out.
+- **crash or hang**: the batch stops after a hang and leaves a file that blocks further runs. Its message names the
+  file; delete it once the card works again. A hung shader can stop the whole desktop.

@@ -1,0 +1,110 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+Let corpus-metal run on a Mac without an Apple GPU and on a chosen Metal device
+(M2V_METAL_DEVICE). For steelbrain/metal2vulkan at b9a5308.
+
+diff --git a/crates/metal2vulkan-validation/src/metal/platform.rs b/crates/metal2vulkan-validation/src/metal/platform.rs
+index 2215394..1b68b3a 100644
+--- a/crates/metal2vulkan-validation/src/metal/platform.rs
++++ b/crates/metal2vulkan-validation/src/metal/platform.rs
+@@ -9,12 +9,12 @@ use objc2::runtime::ProtocolObject;
+ use objc2_foundation::NSString;
+ use objc2_metal::{
+     MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+-    MTLComputePipelineDescriptor, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
+-    MTLCullMode, MTLDevice, MTLFunction, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin,
+-    MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRegion,
+-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+-    MTLRenderPipelineState, MTLRenderStages, MTLResourceOptions, MTLSize,
+-    MTLStageInputOutputDescriptor, MTLStepFunction, MTLStoreAction,
++    MTLComputePipelineDescriptor, MTLComputePipelineState, MTLCopyAllDevices,
++    MTLCreateSystemDefaultDevice, MTLCullMode, MTLDevice, MTLFunction, MTLIndexType, MTLLibrary,
++    MTLLoadAction, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass,
++    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
++    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLRenderStages, MTLResourceOptions,
++    MTLSize, MTLStageInputOutputDescriptor, MTLStepFunction, MTLStoreAction,
+     MTLTessellationControlPointIndexType, MTLTessellationFactorFormat,
+     MTLTessellationFactorStepFunction, MTLTessellationPartitionMode, MTLVertexDescriptor,
+     MTLViewport, MTLWinding,
+@@ -109,10 +109,50 @@ struct MetalContext {
+ /// the hang tripwire exists. Public for the crate's binaries (the format scout's Metal side).
+ pub fn system_device() -> Result<Retained<ProtocolObject<dyn MTLDevice>>, String> {
+     crate::gpu::tripwire::refuse_if_tripped()?;
++    if let Some(wanted) = wanted_device() {
++        let found = MTLCopyAllDevices()
++            .iter()
++            .map(|device| (device_label(&device), device))
++            .collect::<Vec<_>>();
++        let labels = found
++            .iter()
++            .map(|(label, _)| label.clone())
++            .collect::<Vec<_>>();
++        let mut matching = found
++            .into_iter()
++            .filter(|(label, _)| label.contains(&wanted));
++        return match (matching.next(), matching.next()) {
++            (Some((_, device)), None) => Ok(device),
++            (first, _) => Err(format!(
++                "M2V_METAL_DEVICE={wanted:?} matches {} of this host's Metal devices: {}",
++                if first.is_some() { "several" } else { "none" },
++                labels.join(", ")
++            )),
++        };
++    }
+     MTLCreateSystemDefaultDevice()
+         .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_string())
+ }
+ 
++/// `M2V_METAL_DEVICE`: part of the label ([`device_label`]) of the one device to open, in place of
++/// the system default. The batch's runs inherit it.
++fn wanted_device() -> Option<String> {
++    std::env::var("M2V_METAL_DEVICE")
++        .ok()
++        .filter(|wanted| !wanted.is_empty())
++}
++
++/// A device's name and class, since two drivers may name one card alike:
++/// `AMD Radeon RX 460 Graphics (PectinPolarisDevice)`.
++fn device_label(device: &ProtocolObject<dyn MTLDevice>) -> String {
++    let object: &objc2::runtime::AnyObject = device.as_ref();
++    format!(
++        "{} ({})",
++        device.name(),
++        object.class().name().to_string_lossy()
++    )
++}
++
+ impl MetalContext {
+     fn new() -> Result<Self, String> {
+         let device = system_device()?;
+@@ -820,7 +860,14 @@ pub fn identity() -> Result<MetalIdentity, String> {
+ }
+ 
+ fn read_identity() -> Result<MetalIdentity, String> {
+-    let device = system_device()?.name().to_string();
++    // A device chosen by M2V_METAL_DEVICE is recorded with its class, so that two drivers' rows of
++    // one card have environments of their own.
++    let wanted = wanted_device();
++    let device = system_device()?;
++    let device = match wanted {
++        Some(_) => device_label(&device),
++        None => device.name().to_string(),
++    };
+     let stdout = |what: &str, output: Result<compile::ToolOutput, compile::ToolError>| {
+         let output = output.map_err(|error| format!("{what}: {error}"))?;
+         if !output.success {
+@@ -868,7 +915,13 @@ fn read_identity() -> Result<MetalIdentity, String> {
+     };
+     Ok(MetalIdentity {
+         device,
+-        gpu_cores: crate::reference::parse_gpu_cores(&ioreg?)?,
++        // Only Apple's own GPUs state their cores: 0 on a host without one.
++        gpu_cores: match &ioreg? {
++            ioreg if ioreg.contains("\"gpu-core-count\"") => {
++                crate::reference::parse_gpu_cores(ioreg)?
++            }
++            _ => 0,
++        },
+         os: nonempty("sw_vers -productVersion", os?)?,
+         os_build: nonempty("sw_vers -buildVersion", os_build?)?,
+         xcode_build: crate::reference::parse_xcode_build(&plist)?,
