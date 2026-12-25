@@ -907,7 +907,46 @@
  nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
-@@ -1406,7 +1406,7 @@ enum air_sysval {
+@@ -1341,6 +1341,29 @@ air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **c
+    return stage;
+ }
+ 
++/* The value a module was specialized with, which is then the constant's own initializer */
++static void
++own_constant_value(const struct air_value *g, struct air_constant_value *out)
++{
++   const struct air_constant *k =
++      g && g->kind == AIR_VALUE_GLOBAL ? air_value_as_constant(((const struct air_global *)g)->init) : NULL;
++   if (!k)
++      return;
++   if (k->ckind == AIR_CONST_INT || k->ckind == AIR_CONST_FLOAT) {
++      const unsigned bits = air_type_bit_size(k->base.type);
++      out->bits = bits < 64 ? k->u & BITFIELD64_MASK(bits) : k->u;
++   } else if (k->ckind == AIR_CONST_DATA && k->base.type->kind == AIR_TYPE_VECTOR) {
++      const unsigned bits = air_type_bit_size(k->base.type->elem);
++      for (unsigned i = 0; i < k->num_elems && (i + 1) * bits <= 256; i++) {
++         const uint64_t v = (bits < 64 ? k->data[i] & BITFIELD64_MASK(bits) : k->data[i]) << (i * bits % 64);
++         if (i * bits < 64)
++            out->bits |= v;
++         else
++            out->more[i * bits / 64 - 1] |= v;
++      }
++   }
++}
++
+ unsigned
+ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
+                               struct air_constant_value **out)
+@@ -1362,6 +1385,8 @@ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
+          for (unsigned k = 1; k < (node ? node->num_ops : 0); k++) {
+             uint64_t idx;
+             if (md_int(node, k, &idx)) {
++               if (node->ops[0] && node->ops[0]->kind == AIR_MD_VALUE)
++                  own_constant_value(node->ops[0]->value, &(*out)[num]);
+                (*out)[num++].index = idx;
+                break;
+             }
+@@ -1406,7 +1431,7 @@ enum air_sysval {
     AIR_SV_PRIMITIVE_ID,
     AIR_SV_SIMDS_PER_TG, AIR_SV_QUADS_PER_TG,
     AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_VIEWPORT_INDEX,
@@ -916,7 +955,7 @@
     AIR_SV_PATCH_ID, AIR_SV_POSITION_IN_PATCH,
  };
  
-@@ -1435,6 +1435,8 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+@@ -1435,6 +1460,8 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
     { "air.primitive_id", AIR_SV_PRIMITIVE_ID },
     { "air.dispatch_threads_per_threadgroup", AIR_SV_DISPATCH_THREADS_PER_TG },
@@ -925,7 +964,7 @@
     { "air.patch_id", AIR_SV_PATCH_ID },
     { "air.position_in_patch", AIR_SV_POSITION_IN_PATCH },
     { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
-@@ -1505,6 +1507,26 @@ position_in_patch(struct air_ctx *c)
+@@ -1505,6 +1532,26 @@ position_in_patch(struct air_ctx *c)
     return nir_vec3(b, nir_fsub(b, nir_imm_float(b, 1.0), fi), nir_fsub(b, fi, fj), fj);
  }
  
@@ -952,7 +991,7 @@
  static nir_def *
  load_sysval(struct air_ctx *c, enum air_sysval sv)
  {
-@@ -1540,7 +1562,7 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+@@ -1540,7 +1587,7 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     /* the threads of this group: fewer than the size at the edge of a dispatch of threads */
     case AIR_SV_THREADS_PER_TG: return air_group_threads(c);
     case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
@@ -961,7 +1000,7 @@
     /* what the dispatch asked for, which is not the groups times their size when the last
      * groups are partial: the runtime's to give (AIR_GRID_THREADS_INPUT) */
     case AIR_SV_THREADS_PER_GRID:
-@@ -1561,16 +1583,14 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+@@ -1561,16 +1608,14 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
      * 1 + ((threads_per_threadgroup - 1) >> the SIMD-width shift), which folds
      * to a constant whenever the workgroup size is one (ir3_nir.c).
      */
@@ -984,7 +1023,7 @@
     /* Which of the amplified views this vertex is, and which viewport a fragment was
      * rasterised for: the device answers 1 to -supportsVertexAmplificationCount: and draws
      * through one viewport (metal_driver.m -setViewports:count: takes the first), so both are
-@@ -1593,6 +1613,15 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+@@ -1593,6 +1638,15 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     return NULL;
  }
  
@@ -1000,3 +1039,12 @@
  /* An index or a shift count as 32 bits. LLVM indexes with an i1 as readily as with an i64
   * (`extractelement <2 x half> %v, i1 %c`, a two-element GEP), and a 1-bit value is a boolean to
   * NIR: u2u32 of one is invalid, and ir3 refuses it ("invalid src bit size: 1", RenderBox's
+@@ -3546,7 +3600,7 @@ air_eval(struct air_ctx *c, struct air_eval_env *env, const struct air_value *v,
+           in->num_operands != 2 || !air_eval(c, env, in->operands[1], &a, depth + 1) ||
+           !eval_shape(v->type, out) || out->n != a.n)
+          return false;
+-      /* x != 0, as fc_pred_op translates it */
++      /* x != 0, as fc_pred_op translates it (of a float, its bits: Metal keeps what -0.0 gates) */
+       for (unsigned i = 0; i < a.n; i++)
+          out->lane[i] = a.lane[i] != 0;
+       return true;
