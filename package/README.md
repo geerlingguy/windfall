@@ -107,10 +107,11 @@ It takes effect when an app is next opened, with the desktop drawn by either GPU
 Monitor shows them. It needs a host that asks the add-on for apps too (`addon_app_device` in
 [include/addon_slot.h](../include/addon_slot.h)); with an older one nothing changes.
 
-Each app gets a renderer of its own, which logs to `/var/log/windfall.log` ("app 123: ready on ..."), with up to 64 MiB of
-the VRAM that the CPU reaches, 512 MiB of the rest and 16 MiB of the Pi's RAM. An app for which there isn't enough left is
-drawn by the Pi's GPU: beside the desktop's 160 MiB, a 256 MiB window has room for one app. So name the ones that need
-it rather than all.
+Each app gets a renderer of its own, which logs to `/var/log/windfall.log` ("app 123: ready on ..."). On Navi cards it has
+up to 256 MiB of the VRAM that the CPU reaches and 2 GiB of the rest, on Polaris 64 and 512 MiB, and up to 16 MiB of the
+Pi's RAM. An app for which there isn't enough left is drawn by the Pi's GPU: beside the desktop's 160 MiB, there is room
+for about two apps on a Navi card and one on a Polaris card with a 256 MiB window. So name the ones that need it rather
+than all.
 
 ## Switching the desktop off and on
 

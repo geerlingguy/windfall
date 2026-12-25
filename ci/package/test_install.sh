@@ -118,7 +118,7 @@ says "apps drawn by the card: Chess,Photo Booth" || fail "status of apps"
 python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' \
     "$t/dest/Library/LaunchDaemons/org.windfall.apps.plist" || fail apps.plist
 "$inst/windfall" serve-apps >/dev/null || fail serve-apps
-[ "$(tail -1 "$t/calls")" = "renderer --apps 64" ] || fail "the apps' renderer: $(tail -1 "$t/calls")"
+[ "$(tail -1 "$t/calls")" = "renderer --apps 256" ] || fail "the apps' renderer: $(tail -1 "$t/calls")"
 "$inst/windfall" apps all >/dev/null || fail "apps all"
 [ "$(cat "$list")" = "*" ] || fail "the list of all apps"
 "$inst/windfall" apps off >/dev/null || fail "apps off"
