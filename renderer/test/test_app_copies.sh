@@ -55,7 +55,7 @@ llvm="$("$LLVM_CONFIG" --libdir)"
 clang++ main.o air_metal.o malum_appd.o air_stitch.o -Wl,--start-group "${libs[@]/#/build/}" -Wl,--end-group -L"$llvm" \
     $("$LLVM_CONFIG" --libs) -Wl,-rpath,"$llvm" $(pkg-config --libs libdrm 2>/dev/null) -lz -lexpat -ldl -lm -lpthread -o gpud
 # the shaders: a module each, from the parts of app_copies.ll
-for n in add corner plain member answers detail texel; do
+for n in add corner plain member answers detail texel stencil; do
     { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_copies.ll" | grep -v '^;;;'; } |
         if [ "$n" = answers ]; then sed 's/-i32:32:32//'; else cat; fi | # as LLVM's own tools write the layout
         "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"

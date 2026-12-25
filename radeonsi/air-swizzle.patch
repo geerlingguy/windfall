@@ -8,7 +8,20 @@
  };
  
  /* the format a texture is read and drawn in: a view's own, or the resource's */
-@@ -3449,6 +3450,26 @@
+@@ -3377,7 +3378,11 @@
+ struct rwa_texture *
+ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
+ {
+-   const struct rwa_pixel_format *fmt = of ? device_format(of->device, mtl_format) : NULL;
++   /* only ever a view, never a texture of its own: the stencil half */
++   static const struct rwa_pixel_format stencil = { 261, "MTLPixelFormatX32_Stencil8", PIPE_FORMAT_X32_S8X24_UINT };
++   const struct rwa_pixel_format *fmt = !of ? NULL
++      : mtl_format == 261 && of->res->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? &stencil
++      : device_format(of->device, mtl_format);
+ 
+    if (!of || !fmt) {
+       say(why, why_size, "a view in MTLPixelFormat %u, which this library does not know",
+@@ -3449,6 +3454,26 @@
     return t;
  }
  
@@ -35,7 +48,7 @@
  void
  rwa_texture_destroy(struct rwa_texture *texture)
  {
-@@ -5719,6 +5740,14 @@
+@@ -5719,6 +5744,14 @@
           tmpl.u.tex.first_layer = t->view_slice;
           tmpl.u.tex.last_layer = t->view_slice + t->view_slices - 1;
        }

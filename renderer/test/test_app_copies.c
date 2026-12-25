@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60 };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -236,7 +236,7 @@ static void app_writes(uint8_t *m, int first) {
 
 /* Kinds of textures that apps make: BC1 with mip levels, whose rows are of blocks, a stencil without depth, and views of
  * slices. What is written has to come back, and a texture that can't be made must only refuse what uses it. */
-enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32, FOUR, SWAPPED, TWICE, ALPHA, GRAY };
+enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32, FOUR, SWAPPED, TWICE, ALPHA, GRAY, BOTH, HALF };
 static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, uint32_t level, uint32_t w, uint32_t rows,
                   uint32_t bytes, uint8_t seed) {
     len = 0;
@@ -413,6 +413,29 @@ static int details(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
         return printf("levels of detail %u and %u instead of 128 and 191\n", t[2], t[1]), 1;
     return 0;
 }
+/* the stencil half of a texture that has depth too, through a view of it, as the OpenGL layer reads it */
+static int stencils(struct side *s, const uint8_t *air, uint32_t n) {
+    uint32_t *b = (void *)(s->mem + at[SMALL]);
+    *b = 0;
+    len = 0;
+    struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+    *t = (struct ma_texture){t->h, BOTH, 260, 2, 16, 16, 1, 1, 1, 1, 5, 0, 0, 0};
+    struct ma_view *v = add(MA_VIEW, sizeof *v);
+    *v = (struct ma_view){v->h, HALF, BOTH, 261, 0, 1, 0, 1, 2};
+    struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+    k->id = PEEK;
+    code(&k->code, "stencil", n, NULL, 0);
+    memcpy(k + 1, air, n);
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    struct ma_pass *p = add(MA_PASS, sizeof *p);
+    p->depth = BOTH, p->clear_depth = p->clear_stencil = 1, p->depth_value = 0.5f, p->stencil = 77;
+    struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+    d->pipe = PEEK, d->s.buf[0].id = BUF0 + SMALL, d->s.tex[0] = HALF;
+    for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    return *b == 77 ? 0 : (printf("a stencil cleared to 77 is read as %u\n", *b), 1);
+}
 /* swizzled textures, a view of a swizzled one, and a vertex shader whose buffer names no address space. In a swizzle,
  * red's comes last, and 0 to 5 are zero, one, red, green, blue and alpha */
 static int swizzles(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
@@ -497,10 +520,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare"};
-    static uint8_t air[8][65536];
-    uint32_t n[8];
-    for (int i = 0; i < 8; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil"};
+    static uint8_t air[9][65536];
+    uint32_t n[9];
+    for (int i = 0; i < 9; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -517,7 +540,7 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n)))
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8])))
             printf("textures of some kind, depths, blend colors, argument buffers, swizzles or a shader's answers are wrong\n");
     }
     unsigned changed = 0;

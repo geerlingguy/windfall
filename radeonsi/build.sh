@@ -86,7 +86,7 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-levels.patch")
         # Texels of depth and stencil textures between the app and the card
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-depth.patch")
-        # texture swizzles, and buffers without an address space in their metadata, as in the OpenGL layer's shaders
+        # Texture swizzles, views of the stencil half, and buffers without an address space in their metadata, as in the OpenGL layer's shaders
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-swizzle.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
