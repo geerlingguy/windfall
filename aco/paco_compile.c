@@ -193,6 +193,38 @@ lower_grid_size(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* The threadgroups at the grid's far edges hold fewer threads: [[threads_per_threadgroup]] says how many, and their
+ * indices, like the wave's lanes, count only the threads that are there. */
+static bool
+lower_partial_groups(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct lower_state *st = data;
+   const bool index = in->intrinsic == nir_intrinsic_load_local_invocation_index;
+   if (!index && in->intrinsic != nir_intrinsic_load_workgroup_size)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   const uint16_t *full = b->shader->info.workgroup_size;
+   nir_def *id = nir_load_workgroup_id(b), *grid = ac_nir_load_arg(b, st->args, st->grid), *size[3], *res;
+   for (unsigned i = 0; i < 3; i++) {
+      nir_def *left = nir_isub(b, nir_channel(b, grid, i), nir_imul_imm(b, nir_channel(b, id, i), full[i]));
+      size[i] = full[i] == 1 ? nir_imm_int(b, 1) : nir_umin(b, left, nir_imm_int(b, full[i]));
+   }
+   if (index) {
+      nir_def *local = nir_load_local_invocation_id(b);
+      res = nir_channel(b, local, 0);
+      if (full[1] > 1 || full[2] > 1) {
+         nir_def *row = nir_channel(b, local, 1);
+         if (full[2] > 1)
+            row = nir_iadd(b, row, nir_imul(b, nir_channel(b, local, 2), size[1]));
+         res = nir_iadd(b, res, nir_imul(b, row, size[0]));
+      }
+   } else {
+      res = nir_u2uN(b, nir_vec(b, size, 3), in->def.bit_size);
+   }
+   nir_def_replace(&in->def, res);
+   return true;
+}
+
 /* ---- textures ---- */
 
 /* A descriptor of the binding table: 8 dwords (texture) or 4 (sampler) */
@@ -346,22 +378,38 @@ shuffle32(nir_builder *b, nir_def *v, nir_def *lane)
    return nir_shuffle(b, v, src);
 }
 
-/* Hillis-Steele scan inside a SIMD-group (Metal's simd_prefix_*) */
+/* Metal's simd_prefix_* over the active lanes: each lane takes in the result of the lane it points to, then points
+ * to where that one pointed. Where all threads get, that is 1, 2, 4... lanes down; elsewhere (divergent) the lanes
+ * between are skipped, since a shuffle from an inactive lane reads garbage. */
 static nir_def *
-scan32(nir_builder *b, nir_def *v, nir_op op, bool exclusive)
+scan32(nir_builder *b, nir_def *v, nir_op op, bool exclusive, bool divergent)
 {
    nir_def *l = nir_iand_imm(b, lane64(b), 31);
    nir_def *ident = nir_build_imm(b, 1, v->bit_size, (nir_const_value[]){nir_alu_binop_identity(op, v->bit_size)});
-   nir_def *x = v;
+   nir_def *x = v, *prev = NULL, *first = NULL;
+   if (divergent) {
+      nir_def *below = nir_iand(b, ballot32(b, nir_imm_true(b)),
+                                nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), l), -1));
+      prev = nir_ufind_msb(b, below); /* -1: none */
+      first = prev;
+   }
    for (unsigned d = 1; d < 32; d *= 2) {
-      nir_def *y = shuffle32(b, x, nir_iadd_imm(b, l, -(int)d));
-      y = nir_bcsel(b, nir_uge_imm(b, l, d), y, ident);
+      nir_def *from = divergent ? prev : nir_iadd_imm(b, l, -(int)d);
+      nir_def *ok = divergent ? nir_ige_imm(b, prev, 0) : nir_uge_imm(b, l, d);
+      if (divergent)
+         from = nir_bcsel(b, ok, from, l);
+      nir_def *y = nir_bcsel(b, ok, shuffle32(b, x, from), ident);
       x = nir_build_alu2(b, op, x, y);
+      if (divergent)
+         prev = nir_bcsel(b, ok, shuffle32(b, prev, from), prev);
    }
    if (!exclusive)
       return x;
-   nir_def *y = shuffle32(b, x, nir_iadd_imm(b, l, -1));
-   return nir_bcsel(b, nir_uge_imm(b, l, 1), y, ident);
+   nir_def *from = divergent ? first : nir_iadd_imm(b, l, -1);
+   nir_def *ok = divergent ? nir_ige_imm(b, first, 0) : nir_uge_imm(b, l, 1);
+   if (divergent)
+      from = nir_bcsel(b, ok, from, l);
+   return nir_bcsel(b, ok, shuffle32(b, x, from), ident);
 }
 
 /* MPS's convolutions store float4s 20 bytes apart in threadgroup memory and call them 16-byte aligned; GFX8's 64- and
@@ -396,7 +444,13 @@ lower_simd32(nir_builder *b, nir_intrinsic_instr *in, void *data)
       res = nir_ushr_imm(b, nir_load_local_invocation_index(b), 5);
       break;
    case nir_intrinsic_load_num_subgroups:
-      res = nir_imm_int(b, (int)((st->wg + 31) / 32));
+      if (st->wg <= 32) {
+         res = nir_imm_int(b, 1);
+      } else {
+         nir_def *size = nir_load_workgroup_size(b); /* lower_partial_groups */
+         nir_def *n = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)), nir_channel(b, size, 2));
+         res = nir_ushr_imm(b, nir_iadd_imm(b, n, 31), 5);
+      }
       break;
    case nir_intrinsic_reduce: {
       const unsigned cl = nir_intrinsic_cluster_size(in);
@@ -406,11 +460,15 @@ lower_simd32(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return true;
    }
    case nir_intrinsic_inclusive_scan:
-   case nir_intrinsic_exclusive_scan:
-      if (in->def.num_components != 1)
-         return false; /* air2nir scans scalars */
-      res = scan32(b, in->src[0].ssa, nir_intrinsic_reduction_op(in), in->intrinsic == nir_intrinsic_exclusive_scan);
+   case nir_intrinsic_exclusive_scan: {
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < in->def.num_components; i++)
+         c[i] = scan32(b, nir_channel(b, in->src[0].ssa, i), nir_intrinsic_reduction_op(in),
+                       in->intrinsic == nir_intrinsic_exclusive_scan,
+                       in->instr.block->cf_node.parent->type != nir_cf_node_function);
+      res = nir_vec(b, c, in->def.num_components);
       break;
+   }
    case nir_intrinsic_shuffle:
       res = shuffle32(b, in->src[0].ssa, in->src[1].ssa);
       break;
@@ -828,6 +886,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    }
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_buffers, nir_metadata_control_flow, &st);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_grid_size, nir_metadata_control_flow, &st);
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_partial_groups, nir_metadata_control_flow, &st);
    nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, s, nir_lower_system_values);
