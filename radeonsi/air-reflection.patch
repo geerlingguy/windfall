@@ -254,7 +254,7 @@
  struct air_argbuf {
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
-@@ -2528,13 +2528,27 @@
+@@ -2537,13 +2537,27 @@
            * 201), and an atomic is a struct of one int. */
           if (inline_struct) {
              const struct air_type *inner = st->members[n];
@@ -285,7 +285,7 @@
              continue;
           }
           unsigned k = ab->num_members;
-@@ -2542,7 +2556,7 @@
+@@ -2551,7 +2565,7 @@
           ab->members[k] = (struct air_argbuf_member) {
              .offset = base + off, .metal_id = id_base + (unsigned)vid, .index = ~0u,
              .value = true, .size = msize, .read = true, .name = mname, .type_name = mtype,
@@ -294,7 +294,7 @@
           };
           ab->num_members = k + 1;
           ab->has_values = true;
-@@ -2576,12 +2590,20 @@
+@@ -2586,12 +2600,20 @@
           return air_error(c, "interface: member %s of the argument buffer %s has no "
                               "air.location_index", mname,
                            ab->name ? ab->name : "unnamed");
@@ -321,7 +321,7 @@
           return air_error(c, "interface: member %s of the argument buffer %s spans %u "
                               "descriptor indices", mname,
                            ab->name ? ab->name : "unnamed", (unsigned)mspan);
-@@ -2591,7 +2613,7 @@
+@@ -2601,7 +2623,7 @@
           return air_error(c, "interface: the argument buffer %s declares more members "
                               "than the %u its struct type has",
                            ab->name ? ab->name : "unnamed", st->num_members);
@@ -330,7 +330,7 @@
        uint64_t tyoff = air_struct_member_offset(c->m, st, n);
        uint64_t tysize = air_type_alloc_size(c->m, mt);
        /* An ARRAY of descriptors: the third field counts them, the size is one element's, and
-@@ -9144,3 +9166,378 @@
+@@ -9164,3 +9186,378 @@
     nir->info.fs.pixel_interlock_ordered = true;
     nir_progress(true, impl, nir_metadata_control_flow);
  }

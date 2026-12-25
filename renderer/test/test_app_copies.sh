@@ -3,7 +3,8 @@
 # An app's renderer that keeps copies of the app's memory, as on the graphics card, against one that uses it in place:
 # builds both on llvmpipe for Linux in WORKDIR (Malum's Mesa and patches; a few minutes the first time) and runs
 # test_app_copies with a few seeds, after test_app_streams, which counts the buffers that draws leave behind, and
-# test_app_reflection. Needs clang, meson, ninja, bison, flex, mako and LLVM 21 (LLVM_CONFIG).
+# test_app_reflection, and before test_app_rays: rays against a search of every triangle, both ways too.
+# Needs clang, meson, ninja, bison, flex, mako and LLVM 21 (LLVM_CONFIG).
 # Usage: LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh WORKDIR [SEED...]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -13,7 +14,7 @@ mkdir -p "${1:?usage: $0 WORKDIR [SEED...]}"
 cd "$1"
 shift
 mesa=a2ca0acb9f3a830e9fb5d7063d753c3e8b71a8d1 air=14c2b4894156ecd74c9a6cb4854db53e2a293688 # as in altra-gpu/build.sh
-patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams,air-reflection}.patch)
+patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams,air-rays,air-reflection}.patch)
 sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build
@@ -84,6 +85,13 @@ for n in vertex fragment kernel; do
     sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_reflection.ll" | grep -v '^;;;' | "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "refl_$n.air"
 done
 clang -Wall -Wextra -O1 -I"$wf/renderer/metal" "$here/test_app_copies.c" -o test_app_copies
+# the ray shaders are one module from Apple's compiler: a copy for each function, in which only that one is an entry point
+for n in closest settings query scene sky ground; do
+    awk -v "fn=@$n," 'NR == FNR { if ($0 ~ "= !\\{ptr " fn) node = $1; next }
+        /^!air\.(kernel|vertex|fragment) = / { if (index($0, node ",") || index($0, node "}")) print $1 " = !{" node "}"; next } { print }' \
+        "$here/app_rays.ll" "$here/app_rays.ll" | "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"
+done
+clang -Wall -Wextra -O2 -I"$wf/renderer/metal" "$here/test_app_rays.c" -lm -o test_app_rays
 [ $# -gt 0 ] || set -- 1 2 3 4 5 6 7 8
 rc=0
 RWA_SOFTWARE=1 ./test_app_streams . || rc=1
@@ -93,4 +101,5 @@ if diff <(sed -n '/^== extra 1/,$p' "$here/app_reflection.txt" | grep -v '^==\|^
     echo "the arguments of functions, as Apple's Metal says them: PASS"
 else rc=1; fi
 for seed in "$@"; do ./test_app_copies ./gpud . "$seed" 150 > run.log 2>&1 || rc=1; grep '^seed' run.log || cat run.log; done
+for seed in "$@"; do ./test_app_rays ./gpud . "$seed" 4 > run.log 2>&1 || rc=1; grep '^seed' run.log || cat run.log; done
 exit $rc

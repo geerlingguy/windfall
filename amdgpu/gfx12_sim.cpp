@@ -59,13 +59,14 @@ const Block kBlocks[kIps] = {
 #define NAVI(name) gfx12_##name
 
 enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, OTHER_HUB, REFUSE_DRIVER, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN,
-             REFUSE_POWER, NO_SCPM, OTHER_TABLE, HUGE_RESERVE, WIDE_TABLE, kFaults };
+             REFUSE_POWER, NO_SCPM, OTHER_TABLE, HUGE_RESERVE, WIDE_TABLE, NO_POLL, NO_QUEUES, QUEUE_SHADER, kFaults };
 const char *const kFaultNames[] = {"a good card", "a card that is not posted", "a PSP that already runs", "no discovery table",
                                    "an unknown memory hub", "a refused PSP driver", "a refused image",
                                    "an RLC that never finishes", "a shader with one wrong result",
                                    "a fan control that stays off", "a refused start of the SMU's features", "a card that wants its power table from the driver",
                                    "a power table that is too short",
-                                   "firmware memory that reaches too low", "a discovery table with 64-bit addresses"};
+                                   "firmware memory that reaches too low", "a discovery table with 64-bit addresses",
+                                   "compute queues that don't poll", "compute queues that never run", "a compute queue that can't run shaders"};
 // What the PSP says it took at boot: the end of VRAM, and a piece below that
 constexpr uint32_t kReserved = 5u << 20, kReservedMore = 0xa700000;
 constexpr uint64_t kReservedMoreAt = 16000ull << 20;
@@ -222,7 +223,8 @@ struct Card {
         if (*virt(vmid, code) != 0x84038675) bad("the group's number is in ttmp9 on GFX12", *virt(vmid, code));
         highest = std::max(highest, out + groups * threads * 4 - kFbMc);
         for (i = 0; i < groups * threads; ++i) *virt(vmid, out + i * 4) = 0xc0de0000 | i;
-        if (fault == SHADER_WRONG) *virt(vmid, out + 400) = 0;
+        queueShaders += onQueue;
+        if (fault == SHADER_WRONG || (fault == QUEUE_SHADER && onQueue)) *virt(vmid, out + 400) = 0;
     }
 
     void packets(uint32_t vmid, uint64_t &left, const std::function<uint32_t()> &next) {
@@ -254,6 +256,7 @@ struct Card {
                 uint64_t va = uint64_t(b[1]) << 32 | b[0];
                 const uint32_t in = b[2] >> 24 & 0xf;
                 if (vmid) bad("a command buffer inside a command buffer", va);
+                if (onQueue != bool(b[2] & INDIRECT_BUFFER_VALID)) bad("INDIRECT_BUFFER_VALID belongs on compute queues", b[2]);
                 uint64_t rest = b[2] & 0xfffff;
                 packets(in, rest, [&] { --rest; return *virt(in, (va += 4) - 4); });
                 break;
@@ -292,6 +295,38 @@ struct Card {
         packets(0, left, [&] { --left; return *at(ring + (rptr++ % dwords) * 4); });
     }
 
+    // The compute queues' registers exist once for each queue, behind GRBM_GFX_CNTL.
+    struct Queue { std::map<uint32_t, uint32_t> reg; uint64_t rptr = 0; };
+    Queue queue[8];
+    bool onQueue = false;
+    unsigned queueShaders = 0;
+    static bool banked(uint32_t r) {
+        return (r >= REG(GC, CP_MQD_BASE_ADDR) && r <= REG(GC, CP_HQD_PQ_WPTR_HI)) || r == REG(GC, CP_HQD_ACTIVE);
+    }
+    Queue *selected() {
+        const uint32_t v = reg[REG(GC, GRBM_GFX_CNTL)], me = v >> 2 & 3, pipe = v & 3, q = v >> 8 & 7;
+        if (me != 1 || pipe > 1 || q > 3 || v >> 4 & 15) return bad("a compute queue's register without a queue in VMID 0", v), nullptr;
+        return &queue[pipe * 4 + q];
+    }
+    void compute(uint32_t i, uint64_t wptr) {
+        Queue &q = queue[i];
+        const auto v = [&](uint32_t r) { return q.reg[r]; };
+        const auto pair = [&](uint32_t lo) { return uint64_t(q.reg[lo + 1]) << 32 | q.reg[lo]; };
+        if (fault == NO_QUEUES || !(v(REG(GC, CP_HQD_ACTIVE)) & 1)) return;
+        const uint32_t control = v(REG(GC, CP_HQD_PQ_CONTROL)), dwords = 2u << (control & CP_HQD_PQ_CONTROL__QUEUE_SIZE_MASK);
+        const uint64_t mqd = pair(REG(GC, CP_MQD_BASE_ADDR)), ring = pair(REG(GC, CP_HQD_PQ_BASE)) << 8;
+        if (dwords != 1024 || !(control >> 30 & 1) || !(control >> 31)) return bad("a compute queue's PQ_CONTROL", control);
+        if (*at(mqd) != 0xc0310800 || *at(mqd + 136 * 4) != ring >> 8) return bad("a compute queue without its descriptor", mqd);
+        if (!pair(REG(GC, CP_HQD_EOP_BASE_ADDR)) || !(v(REG(GC, CP_HQD_EOP_RPTR)) >> 31)) return bad("a compute queue without an end-of-pipe buffer", i);
+        if (v(REG(GC, CP_HQD_VMID))) return bad("a compute queue outside VMID 0", v(REG(GC, CP_HQD_VMID)));
+        if (wptr < q.rptr || wptr - q.rptr > dwords) return bad("a compute queue's write pointer", wptr);
+        uint64_t left = wptr - q.rptr;
+        onQueue = true;
+        packets(0, left, [&] { --left; return *at(ring + (q.rptr++ % dwords) * 4); });
+        onQueue = false;
+        *at(pair(REG(GC, CP_HQD_PQ_RPTR_REPORT_ADDR))) = uint32_t(q.rptr);
+    }
+
     void sdma(uint32_t i, uint32_t bytes) { // sdma_v7_0.c's offsets: 0x600 between the queues, 0x20 for MCU_CNTL
         const auto q = [&](uint32_t r) { return reg[r + 0x600 * i]; };
         if (reg[REG(GC, SDMA0_MCU_CNTL) + 0x20 * i] & 3 || !(q(REG(GC, SDMA0_QUEUE0_RB_CNTL)) & 1)) return;
@@ -327,10 +362,29 @@ struct Card {
         if (r == aux().data) return dp.readData();
         if (r == REG(DMU, DC_I2C_DATA)) return i2cAt < i2c.size() ? uint32_t(i2c[i2cAt++]) << 8 : 0;
         if (r == REG(NBIO, BIF_BX_PF0_RSMU_DATA)) return reg[REG(NBIO, BIF_BX_PF0_RSMU_INDEX)] == (0x03b00000 | 0x3010024) ? smu : 0;
+        if (banked(r)) {
+            Queue *q = selected();
+            return q ? q->reg[r] : 0;
+        }
         return reg[r];
     }
     void wr(uint32_t r, uint32_t v) {
         check_gfx(r);
+        if (banked(r)) {
+            Queue *q = selected();
+            if (!q) return;
+            q->reg[r] = v;
+            if (r == REG(GC, CP_HQD_PQ_RPTR)) q->rptr = v;
+            if (r == REG(GC, CP_HQD_DEQUEUE_REQUEST) && v) q->reg[REG(GC, CP_HQD_ACTIVE)] = 0;
+            if (r == REG(GC, CP_HQD_PQ_WPTR_HI)) compute(uint32_t(q - queue), uint64_t(v) << 32 | q->reg[REG(GC, CP_HQD_PQ_WPTR_LO)]);
+            return;
+        }
+        if (r == REG(GC, CP_PQ_WPTR_POLL_CNTL1) && fault != NO_POLL)
+            for (uint32_t i = 0; i < 8; ++i)
+                if (v >> i & 1) {
+                    const uint64_t from = uint64_t(queue[i].reg[REG(GC, CP_HQD_PQ_WPTR_POLL_ADDR_HI)]) << 32 | queue[i].reg[REG(GC, CP_HQD_PQ_WPTR_POLL_ADDR)];
+                    compute(i, uint64_t(*at(from + 4)) << 32 | *at(from));
+                }
         const uint32_t before = reg[r];
         reg[r] = v;
         video.write(r, before, v);
@@ -568,8 +622,9 @@ int main(int argc, char **argv) {
         const windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
         printf("--- %s\n", kFaultNames[f]);
         const int r = windfall::amdgpu::gfx12_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
-        bool pass = !card.problems && (r == 0) == (f == NONE || f == WIDE_TABLE);
-        if (!r) pass = pass && card.dispatches == 3 && card.copies == 2 && card.regList && card.highest <= kReservedMoreAt;
+        bool pass = !card.problems && (r == 0) == (f == NONE || f >= WIDE_TABLE);
+        const unsigned onQueues = f == NO_QUEUES ? 0 : f == QUEUE_SHADER ? 1 : 8;
+        if (!r) pass = pass && card.queueShaders == onQueues && card.dispatches == 3 + onQueues + (f == QUEUE_SHADER) && card.copies == 2 && card.regList && card.highest <= kReservedMoreAt;
         if (f == NONE)
             pass = pass && card.memory == 96 && card.watts == 150 && !windfall::amdgpu::gfx12_status(bus) &&
                    !windfall::amdgpu::gfx12_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
@@ -591,6 +646,8 @@ int main(int argc, char **argv) {
         vbios.refClock = 10000;
         bool pass = !windfall::amdgpu::gfx12_init(bus, argv[1], vbios, {}, h) && h.gfx == 12 && h.fbMc == kFbMc &&
                     h.clientOffset + h.clientBytes <= kBar && *card.at(kFbMc + h.fenceOffset) == h.fence;
+        pass = pass && h.queues == WF_QUEUES(8, WF_KICK_POLL, REG(GC, CP_PQ_WPTR_POLL_CNTL1), 0) && h.queuesOffset % 4096 == 0 &&
+               h.queuesOffset + 8 * WF_QUEUE_BYTES <= h.clientOffset;
         pass = pass && uint64_t(h.vramMiB) << 20 <= kReservedMoreAt; // the kernel gives out VRAM up to there
         // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
         pass = pass && card.virt(1, 512ull << 20) == card.at(kFbMc + (512ull << 20));

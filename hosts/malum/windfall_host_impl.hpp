@@ -11,7 +11,7 @@
 
 #define WF_HOST_CAPS                                                                                              \
     (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_MIRROR | WF_CAP_CURSOR_FLIP | WF_CAP_DISPLAY |   \
-     WF_CAP_VGA)
+     WF_CAP_VGA | WF_CAP_TURNS)
 #define WF_HOST_IOGPU 0
 #define WF_HOST_PROGRAM_AGP 1
 #define WF_HOST_LATE_POST 1
@@ -49,6 +49,25 @@ inline bool mirror(uint64_t phys, uint32_t w, uint32_t h, uint32_t pitch, void (
 }
 inline void display_modes(const void *, const wf_display &d) { altra::display::modes(d); }
 inline uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h) { return altra::display::wanted(index, w, h); }
+inline uint64_t now_us() {
+    uint64_t t = 0, ns = 0;
+    kpi_clock_get_uptime(&t);
+    kpi_absolutetime_to_nanoseconds(t, &ns);
+    return ns / 1000;
+}
+inline bool start_thread(void (*fn)(void *), void *ctx) { return kpi_IOCreateThread(fn, ctx) != nullptr; }
+inline void polling_thread() { (void)make_current_thread_realtime(1000, 200); }
+inline void sleep(IOLock *lock, void *event, uint32_t us) {
+    if (!us) {
+        (void)kpi_IOLockSleep(lock, event, 0);
+        return;
+    }
+    uint64_t now = 0, wait = 0;
+    kpi_clock_get_uptime(&now);
+    kpi_nanoseconds_to_absolutetime(uint64_t(us) * 1000, &wait);
+    (void)kpi_IOLockSleepDeadline(lock, event, now + wait, 0);
+}
+inline void wake(IOLock *lock, void *event) { kpi_IOLockWakeup(lock, event, true); }
 inline void display_shown() { altra::display::shown(); }
 inline IOReturn vga_frame(uint64_t window, uint64_t bytes, uint64_t offset, uint32_t w, uint32_t h, uint32_t pitch,
                           uint32_t fence, void *ctx, uint64_t &held) {

@@ -54,6 +54,10 @@ enum {
     MA_SWIZZLE, /* what shaders read from a texture or view, sent right after it */
     MA_TILE_PIPE, /* a tile function's pipeline: the reply is a compute pipeline's */
     MA_TILE,    /* dispatch one over the tiles of the current pass */
+    MA_RAYS,       /* an acceleration structure, empty: bound, used and freed like a buffer */
+    MA_RAYS_BUILD, /* ... built, or built again */
+    MA_RAYS_COPY,
+    MA_RAYS_SIZE,  /* the bytes it needs, into a buffer */
     MA_REFLECT, /* a function's arguments: a struct ma_args without its index; the reply is struct ma_reflected */
     MA_LAST = MA_REFLECT,
 };
@@ -141,6 +145,30 @@ struct ma_tile {
     uint32_t pipe, pad, tile[2], threads[2], tgmem[8]; /* a tile's pixels and threads */
     struct ma_stage s;
 };
+/* Acceleration structures. The renderer has their memory, whatever sizes the app was told. */
+struct ma_rays { struct ma_cmd h; uint32_t id, pad; };
+enum { MA_RAYS_GEOMETRIES, MA_RAYS_INSTANCES };
+struct ma_rays_build {
+    struct ma_cmd h;
+    uint32_t id, kind;
+    uint32_t count; /* geometries: a struct ma_rays_geometry each follows; or primitive structures: their IDs follow */
+    /* the instances: descriptors of a type in Metal's numbers, `stride` bytes apart */
+    uint32_t instances, type, stride, buffer, pad;
+    uint64_t offset;
+};
+struct ma_rays_geometry {
+    uint32_t boxes, opaque, count, format, stride; /* format: of the vertices, MTLAttributeFormat */
+    uint32_t index_wide, data_stride, data_size;
+    struct ma_bind vertices, indices, transform, data; /* vertices, or the boxes; the rest may be buffer 0 */
+};
+struct ma_rays_copy { struct ma_cmd h; uint32_t src, dst; };
+/* without the primitive structures that one of instances has copies of */
+struct ma_rays_size { struct ma_cmd h; uint32_t id, buffer; uint64_t offset; uint32_t wide, pad; }; /* 64 bits, not 32 */
+/* the most that MA_RAYS_SIZE says: a header, and a node and a primitive or an instance each (air_rays.h) */
+static inline uint64_t ma_rays_most(uint64_t primitives, uint64_t data, uint64_t instances) {
+    const uint64_t nodes = primitives + instances;
+    return (64 + 64 * (nodes > 1 ? nodes : 2) + 48 * primitives + 128 * instances + data + 511) & ~255ull;
+}
 struct ma_target { uint32_t tex, level, slice, clear; float color[4]; };
 struct ma_pass {
     struct ma_cmd h;

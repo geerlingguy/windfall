@@ -15,11 +15,15 @@
  *  - Shaders find their group's number in ttmp9.
  *  - The copy engines take VRAM for compressed unless DCC_CNTL says otherwise.
  * As there, everything stays in VRAM and the ring runs on CP_RB0 without a doorbell, KIQ or MES.
+ *
+ * Unlike there, the compute queues are started too (their descriptor comes from v12_structs.h, how they take up new work
+ * without a doorbell from amdgpu_amdkfd_gfx_v11.c). docs/gpu-queues.md says what for.
  */
 #include "dp_link.hpp"
 #include "gfx12.hpp"
 #include "modes.hpp"
 #include "soc15.hpp"
+#include "windfall_abi.h"
 #include "windfall_gfx10_pm4.h" // GFX12 kept these packets
 
 #include <algorithm>
@@ -41,6 +45,7 @@
 #undef PACKET3 // the header's is a signed int
 #define PACKET3(op, n) (3u << 30 | ((op) & 0xffu) << 8 | ((n) & 0x3fffu) << 16)
 #include "amdgpu/psp_gfx_if.h"
+#include "v12_structs.h"
 
 struct cs_extent_def { // clearstate_defs.h
     const unsigned int *extent;
@@ -86,6 +91,11 @@ constexpr uint64_t kShader = kCsb + 0x4000, kShaderOut = kShader + 0x1000;
 constexpr uint64_t kIb = kShaderOut + 0x8000;
 constexpr uint64_t kMqd = 180 * kMiB, kMqdBytes = 0x2000; // the graphics queue's descriptor
 constexpr uint64_t kSdma = 181 * kMiB, kSdmaBytes = 0x2000; // for each of the two: a 4 KiB ring, read pointer, test word
+constexpr uint64_t kCompute = 182 * kMiB; // the compute queues, WF_QUEUE_BYTES each (windfall_abi.h), and in those also:
+constexpr uint64_t kQueueMqd = 0x2000, kQueueEop = 0x3000, kQueueEopBytes = 2048;
+constexpr uint32_t kQueuePipes = 2, kQueuesPerPipe = 4; // gfx_v12_0_sw_init for GC 12.0.1
+constexpr uint32_t kQueues = kQueuePipes * kQueuesPerPipe;
+static_assert(kQueues <= WF_QUEUES_MAX && kQueueEop + kQueueEopBytes <= WF_QUEUE_BYTES);
 constexpr uint64_t kWorkEnd = 224 * kMiB;
 
 constexpr uint32_t kPspRingBytes = 0x1000;
@@ -124,6 +134,8 @@ struct Gpu : Card {
     uint32_t caches[7] = {}; // its gc_info_v1_2 from gc_tcp_l1_size on, in KiB where they are sizes
     uint64_t mall = 0;       // bytes of L3 cache
     uint64_t top = 0;     // the firmware's own memory begins here
+    uint32_t queueWptr[kQueues] = {}, queueFence[kQueues] = {};
+    uint32_t kick = 0; // WF_KICK_*: how the compute queues hear of new work; 0: there are none
 
     explicit Gpu(const Bus &b) : Card(b) {}
     uint32_t smn(uint32_t addr) const { // amdgpu_device_indirect_rreg through nbif_v6_3_1's index and data registers
@@ -898,8 +910,9 @@ bool print_metrics(const Gpu &g) {
 // ---------------------------------------------------------------------------
 // GFX (gfx_v12_0.c)
 // ---------------------------------------------------------------------------
-void select_pipe(const Gpu &g, uint32_t me, uint32_t pipe, uint32_t vmid) { // soc24_grbm_select
-    g.wr(REG(GC, GRBM_GFX_CNTL), FIELD(GRBM_GFX_CNTL, MEID, me) | FIELD(GRBM_GFX_CNTL, PIPEID, pipe) | FIELD(GRBM_GFX_CNTL, VMID, vmid));
+void select_pipe(const Gpu &g, uint32_t me, uint32_t pipe, uint32_t vmid, uint32_t queue = 0) { // soc24_grbm_select
+    g.wr(REG(GC, GRBM_GFX_CNTL), FIELD(GRBM_GFX_CNTL, MEID, me) | FIELD(GRBM_GFX_CNTL, PIPEID, pipe) | FIELD(GRBM_GFX_CNTL, VMID, vmid) |
+                                     FIELD(GRBM_GFX_CNTL, QUEUEID, queue));
 }
 
 bool wait_autoload(const Gpu &g) {
@@ -1080,14 +1093,152 @@ std::vector<uint32_t> call(uint64_t ib, uint32_t dwords) { // in VMID 1, which c
     return {PACKET3(PACKET3_INDIRECT_BUFFER, 2), uint32_t(ib), uint32_t(ib >> 32), dwords | uint32_t(WF10_VMID) << 24};
 }
 
-void add_fence(Gpu &g, std::vector<uint32_t> &p) { // the shader caches go back to memory, then the fence
+void add_fence(std::vector<uint32_t> &p, uint64_t at, uint32_t value) { // the shader caches go back to memory, then the fence
     uint32_t v[WF10_PACKET_DWORDS];
-    const unsigned n = wf12_release(v, WF10_CACHE_FLUSH_AND_INV_TS, 1, g.mc(kGfxWb + 128), ++g.fence);
+    const unsigned n = wf12_release(v, WF10_CACHE_FLUSH_AND_INV_TS, 1, at, value);
     p.insert(p.end(), v, v + n);
 }
 
+// ---------------------------------------------------------------------------
+// Compute queues. gfx_v12_0_compute_mqd_init and gfx_v12_0_kiq_init_register, with registers only: Linux has the MES
+// map these queues. Each stays in VMID 0, and the packet that starts a command buffer names VMID 1. There is no doorbell,
+// because the kernel module doesn't map that BAR; what replaces it is tried out below.
+// ---------------------------------------------------------------------------
+constexpr uint64_t queue_at(uint32_t q) { return kCompute + q * uint64_t(WF_QUEUE_BYTES); }
+void select_queue(const Gpu &g, uint32_t q) { select_pipe(g, 1, q / kQueuesPerPipe, 0, q % kQueuesPerPipe); }
+
+void stop_queue(const Gpu &g, uint32_t q) { // leaves it selected
+    select_queue(g, q);
+    if (!(g.rd(REG(GC, CP_HQD_ACTIVE)) & 1)) return;
+    g.wr(REG(GC, CP_HQD_DEQUEUE_REQUEST), 1);
+    if (!wait_reg(g, REG(GC, CP_HQD_ACTIVE), 1, 0, 100)) printf("Compute queue %u does not stop\n", q);
+    g.wr(REG(GC, CP_HQD_DEQUEUE_REQUEST), 0);
+}
+
+void start_queue(Gpu &g, uint32_t q) {
+    const uint64_t at = queue_at(q), ring = g.mc(at) >> 8, eop = g.mc(at + kQueueEop) >> 8, mc = g.mc(at + kQueueMqd);
+    const uint64_t rptr = g.mc(at + WF_QUEUE_RPTR), wptr = g.mc(at + WF_QUEUE_WPTR);
+    g.fill(at, WF_QUEUE_BYTES, 0);
+    g.queueWptr[q] = g.queueFence[q] = 0;
+    v12_compute_mqd m{};
+    m.header = 0xc0310800;
+    m.compute_pipelinestat_enable = 1;
+    m.compute_static_thread_mgmt_se0 = m.compute_static_thread_mgmt_se1 = ~0u;
+    m.compute_static_thread_mgmt_se2 = m.compute_static_thread_mgmt_se3 = ~0u;
+    m.compute_misc_reserved = 7;
+    m.cp_hqd_eop_base_addr_lo = uint32_t(eop), m.cp_hqd_eop_base_addr_hi = uint32_t(eop >> 32);
+    m.cp_hqd_eop_control = FIELD(CP_HQD_EOP_CONTROL, EOP_SIZE, 8); // 2^(8+1) dwords
+    m.cp_mqd_base_addr_lo = uint32_t(mc), m.cp_mqd_base_addr_hi = uint32_t(mc >> 32);
+    m.cp_mqd_control = 0x100; // regCP_MQD_CONTROL_DEFAULT
+    m.cp_hqd_pq_base_lo = uint32_t(ring), m.cp_hqd_pq_base_hi = uint32_t(ring >> 32);
+    uint32_t v = 0x00308509; // regCP_HQD_PQ_CONTROL_DEFAULT
+    SETF(v, CP_HQD_PQ_CONTROL, QUEUE_SIZE, 30 - __builtin_clz(WF_QUEUE_DWORDS));
+    SETF(v, CP_HQD_PQ_CONTROL, RPTR_BLOCK_SIZE, 9);
+    SETF(v, CP_HQD_PQ_CONTROL, UNORD_DISPATCH, 1);
+    SETF(v, CP_HQD_PQ_CONTROL, TUNNEL_DISPATCH, 0);
+    SETF(v, CP_HQD_PQ_CONTROL, PRIV_STATE, 1);
+    m.cp_hqd_pq_control = SETF(v, CP_HQD_PQ_CONTROL, KMD_QUEUE, 1);
+    m.cp_hqd_pq_rptr_report_addr_lo = uint32_t(rptr), m.cp_hqd_pq_rptr_report_addr_hi = uint32_t(rptr >> 32) & 0xffff;
+    m.cp_hqd_pq_wptr_poll_addr_lo = uint32_t(wptr), m.cp_hqd_pq_wptr_poll_addr_hi = uint32_t(wptr >> 32) & 0xffff;
+    m.cp_hqd_persistent_state = 0x0be05501; // regCP_HQD_PERSISTENT_STATE_DEFAULT, whose PRELOAD_SIZE is 0x55
+    m.cp_hqd_ib_control = 0x00300000;       // regCP_HQD_IB_CONTROL_DEFAULT, whose MIN_IB_AVAIL_SIZE is 3
+    m.cp_hqd_active = 1;
+    g.copy(at + kQueueMqd, &m, sizeof m);
+    g.flush();
+
+    stop_queue(g, q);
+    v = g.rd(REG(GC, CP_PQ_WPTR_POLL_CNTL));
+    g.wr(REG(GC, CP_PQ_WPTR_POLL_CNTL), SETF(v, CP_PQ_WPTR_POLL_CNTL, EN, 0)); // not all the time
+    const struct { uint32_t reg, value; } regs[] = {
+        {REG(GC, CP_HQD_EOP_BASE_ADDR), m.cp_hqd_eop_base_addr_lo},
+        {REG(GC, CP_HQD_EOP_BASE_ADDR_HI), m.cp_hqd_eop_base_addr_hi},
+        {REG(GC, CP_HQD_EOP_CONTROL), m.cp_hqd_eop_control},
+        {REG(GC, CP_HQD_PQ_DOORBELL_CONTROL), 0},
+        {REG(GC, CP_HQD_PQ_RPTR), 0},
+        {REG(GC, CP_MQD_BASE_ADDR), m.cp_mqd_base_addr_lo},
+        {REG(GC, CP_MQD_BASE_ADDR_HI), m.cp_mqd_base_addr_hi},
+        {REG(GC, CP_MQD_CONTROL), m.cp_mqd_control},
+        {REG(GC, CP_HQD_PQ_BASE), m.cp_hqd_pq_base_lo},
+        {REG(GC, CP_HQD_PQ_BASE_HI), m.cp_hqd_pq_base_hi},
+        {REG(GC, CP_HQD_PQ_CONTROL), m.cp_hqd_pq_control},
+        {REG(GC, CP_HQD_PQ_RPTR_REPORT_ADDR), m.cp_hqd_pq_rptr_report_addr_lo},
+        {REG(GC, CP_HQD_PQ_RPTR_REPORT_ADDR_HI), m.cp_hqd_pq_rptr_report_addr_hi},
+        {REG(GC, CP_HQD_PQ_WPTR_POLL_ADDR), m.cp_hqd_pq_wptr_poll_addr_lo},
+        {REG(GC, CP_HQD_PQ_WPTR_POLL_ADDR_HI), m.cp_hqd_pq_wptr_poll_addr_hi},
+        {REG(GC, CP_HQD_PQ_WPTR_LO), 0},
+        {REG(GC, CP_HQD_PQ_WPTR_HI), 0},
+        {REG(GC, CP_HQD_VMID), 0},
+        {REG(GC, CP_HQD_PERSISTENT_STATE), m.cp_hqd_persistent_state},
+        {REG(GC, CP_HQD_IB_CONTROL), m.cp_hqd_ib_control},
+        {REG(GC, CP_HQD_PIPE_PRIORITY), 0}, // the lowest
+        {REG(GC, CP_HQD_QUEUE_PRIORITY), 0},
+        {REG(GC, CP_HQD_EOP_RPTR), CP_HQD_EOP_RPTR__INIT_FETCHER_MASK}, // kgd_hqd_load in amdgpu_amdkfd_gfx_v11.c
+        {REG(GC, CP_HQD_ACTIVE), 1},
+    };
+    for (const auto &r : regs) g.wr(r.reg, r.value);
+    select_pipe(g, 0, 0, 0);
+}
+
+void kick_queue(const Gpu &g, uint32_t q) {
+    if (g.kick == WF_KICK_POLL) { // the CP reads the write pointer from memory once (get_queue_mask and kgd_hqd_load there)
+        g.wr(REG(GC, CP_PQ_WPTR_POLL_CNTL1), 1u << q);
+        return;
+    }
+    select_queue(g, q);
+    g.wr(REG(GC, CP_HQD_PQ_WPTR_LO), g.queueWptr[q]);
+    g.wr(REG(GC, CP_HQD_PQ_WPTR_HI), 0);
+    select_pipe(g, 0, 0, 0);
+}
+
+bool run_queue(Gpu &g, uint32_t q, std::vector<uint32_t> p, int ms) {
+    const uint64_t at = queue_at(q);
+    add_fence(p, g.mc(at + WF_QUEUE_FENCE), ++g.queueFence[q]);
+    while (p.size() & 7) p.push_back(PACKET3(PACKET3_NOP, 0x3fff));
+    for (uint32_t v : p) g.vw(at + uint64_t(g.queueWptr[q]++ % WF_QUEUE_DWORDS) * 4, v);
+    g.vw(at + WF_QUEUE_WPTR, g.queueWptr[q]);
+    g.vw(at + WF_QUEUE_WPTR + 4, 0);
+    g.flush();
+    kick_queue(g, q);
+    return wait_for([&] { return g.fresh(at + WF_QUEUE_FENCE) == g.queueFence[q]; }, ms);
+}
+
+void print_queue(const Gpu &g, uint32_t q) {
+    select_queue(g, q);
+    printf("  queue %u: ACTIVE 0x%x RPTR 0x%x WPTR 0x%x PQ_CONTROL 0x%08x PERSISTENT_STATE 0x%08x; CP_CPC_STATUS 0x%08x, fence %u of %u\n",
+           q, g.rd(REG(GC, CP_HQD_ACTIVE)), g.rd(REG(GC, CP_HQD_PQ_RPTR)), g.rd(REG(GC, CP_HQD_PQ_WPTR_LO)),
+           g.rd(REG(GC, CP_HQD_PQ_CONTROL)), g.rd(REG(GC, CP_HQD_PERSISTENT_STATE)), g.rd(REG(GC, CP_CPC_STATUS)),
+           g.fresh(queue_at(q) + WF_QUEUE_FENCE), g.queueFence[q]);
+    select_pipe(g, 0, 0, 0);
+}
+
+void stop_queues(Gpu &g) {
+    for (uint32_t q = 0; q < kQueues; ++q) stop_queue(g, q);
+    select_pipe(g, 0, 0, 0);
+    g.kick = 0;
+}
+
+// Starts them and finds out how to tell them of work: every queue has to run a fence three times, idle in between.
+bool start_queues(Gpu &g) {
+    for (const uint32_t kick : {uint32_t(WF_KICK_POLL), uint32_t(WF_KICK_REGISTER)}) {
+        const char *const how = kick == WF_KICK_POLL ? "by polling once" : "through its register";
+        for (uint32_t q = 0; q < kQueues; ++q) start_queue(g, q);
+        g.kick = kick;
+        uint32_t good = 0;
+        for (; good < kQueues; ++good) {
+            bool ok = true;
+            for (int i = 0; ok && i < 3; ++i) ok = run_queue(g, good, {}, 200);
+            if (!ok) break;
+        }
+        printf("Compute queues, write pointer %s: %u of %u work\n", how, good, kQueues);
+        if (good == kQueues) return true;
+        print_queue(g, good);
+        stop_queues(g);
+    }
+    return false;
+}
+
 bool run(Gpu &g, const char *what, std::vector<uint32_t> p) {
-    add_fence(g, p);
+    add_fence(p, g.mc(kGfxWb + 128), ++g.fence);
     submit(g, std::move(p));
     const bool ok = wait_for([&] { return g.fresh(kGfxWb + 128) == g.fence; }, 2000);
     printf("%s: %s (fence %u, want %u)\n", what, ok ? "done" : "TIMED OUT", g.fresh(kGfxWb + 128), g.fence);
@@ -1222,8 +1373,8 @@ void print_waves(const Gpu &g) {
     printf("  %u waves on the card\n", found);
 }
 
-// The shader writes to VRAM offset `at`, which may lie past what the CPU's BAR shows.
-bool shader_test(Gpu &g, uint64_t at) {
+// The shader writes to VRAM offset `at`, which may lie past what the CPU's BAR shows. queue: a compute queue, or the ring.
+bool shader_test(Gpu &g, uint64_t at, int queue = -1) {
     g.copy(kShader, kStoreIds, sizeof kStoreIds);
     g.fill(kShader + sizeof kStoreIds, 256, 0xbf9f0000); // s_code_end: the prefetcher reads past the end
     if (at + kGroups * kThreads * 4 <= g.bus.vramSize) g.fill(at, kGroups * kThreads * 4, 0xdeadbeef);
@@ -1249,7 +1400,10 @@ bool shader_test(Gpu &g, uint64_t at) {
                            FIELD(COMPUTE_DISPATCH_INITIATOR, CS_W32_EN, 1),
                        PACKET3(PACKET3_EVENT_WRITE, 0), 7u | 4u << 8}); // CS_PARTIAL_FLUSH
     g.copy(kIb, p.data(), p.size() * 4);
-    const bool finished = run(g, "Compute shader", call(g.mc(kIb), uint32_t(p.size())));
+    std::vector<uint32_t> start = call(g.mc(kIb), uint32_t(p.size()));
+    if (queue >= 0) start.back() |= INDIRECT_BUFFER_VALID; // gfx_v12_0_ring_emit_ib_compute
+    const bool finished = queue < 0 ? run(g, "Compute shader", std::move(start)) : run_queue(g, uint32_t(queue), std::move(start), 2000);
+    if (queue >= 0) printf("On compute queue %d: %s\n", queue, finished ? "done" : "TIMED OUT");
     if (!finished) print_waves(g);
     unsigned wrong = 0;
     barrier();
@@ -1296,13 +1450,21 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Gf
     // Only the clock gating needs these engines so far, so go on without a right copy.
     const bool copy0 = start_sdma(g, 0), copy1 = start_sdma(g, 1);
     gate_clocks(g);
-    return shader_test(g, kShaderOut) && copy0 && copy1; // the clock comes back for work
+    if (!shader_test(g, kShaderOut) || !copy0 || !copy1) return false; // the clock comes back for work
+    // Without compute queues everything runs on the ring, as it does on the other cards.
+    if (getenv("WINDFALL_NO_QUEUES") || !start_queues(g)) return true;
+    bool good = true;
+    for (uint32_t q = 0; good && q < kQueues; ++q) good = shader_test(g, kShaderOut, int(q));
+    if (good) return true;
+    stop_queues(g);
+    printf("The compute queues can't run shaders: going on without them\n");
+    return shader_test(g, kShaderOut);
 }
 
 uint32_t client_submit(void *cookie, uint64_t ib, uint32_t dwords) {
     Gpu &g = *static_cast<Gpu *>(cookie);
     std::vector<uint32_t> p = call(ib, dwords);
-    add_fence(g, p);
+    add_fence(p, g.mc(kGfxWb + 128), ++g.fence);
     submit(g, std::move(p));
     return g.fence;
 }
@@ -1411,6 +1573,9 @@ int gfx12_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const
     out = {kGfxRing, kRingBytes / 4, g.wptr, kGfxWb + 128, g.fence, g.fbMc, kWorkEnd, clientEnd - kWorkEnd,
            12, REG(GC, CP_RB0_RPTR), REG(GC, CP_RB0_WPTR), REG(NBIO, BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL),
            0, vram >> 20};
+    if (g.kick == WF_KICK_POLL) out.queues = WF_QUEUES(kQueues, g.kick, REG(GC, CP_PQ_WPTR_POLL_CNTL1), 0);
+    if (g.kick == WF_KICK_REGISTER) out.queues = WF_QUEUES(kQueues, g.kick, REG(GC, CP_HQD_PQ_WPTR_LO), REG(GC, GRBM_GFX_CNTL));
+    out.queuesOffset = kCompute;
     return 0;
 }
 

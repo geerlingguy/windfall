@@ -11,14 +11,23 @@
  *               [3] VRAM MC base, [4] client area offset, [5] its bytes,
  *               [6] last fence. With 9 outputs: [7] WF_ABI_VERSION,
  *               [8] WF_CAP_* bits. A kernel before ABI 1 returns 7.
- *   1 SUBMIT    in[0] IB MC address, [1] dwords -> out[0] fence sequence
- *   2 WAIT      in[0] sequence, [1] timeout us -> out[0] last sequence
+ *   1 SUBMIT    in[0] IB MC address, [1] dwords -> out[0] fence sequence.
+ *               Optional in[2] WF_SUBMIT_URGENT (root, WF_CAP_TURNS): the
+ *               desktop's, ahead of what other clients have waiting; or
+ *               WF_SUBMIT_COMPUTE (WF_CAP_QUEUES): the buffer holds only what
+ *               a compute queue runs. Without it in a client's first
+ *               submission, that client stays on the graphics ring
+ *   2 WAIT      in[0] sequence, [1] timeout us -> out[0] last sequence: all
+ *               of this client's submissions up to it are done. With
+ *               WF_CAP_TURNS a client's submissions run in order, but
+ *               another's with a higher sequence may finish before them
  *   3 HANDOFF   root: in[0] ring offset, [1] ring dwords, [2] wptr,
  *               [3] fence offset, [4] last sequence, [5] VRAM MC base,
  *               [6] client area offset, [7] its bytes. For a GFX10 card (Navi
  *               22) also [8] 10, [9] CP_RB0_RPTR, [10] CP_RB0_WPTR (its _HI
  *               follows), [11] the HDP flush and [12] the HDP invalidate
- *               register, as dword offsets, [13] VRAM MiB
+ *               register, as dword offsets, [13] VRAM MiB, and with compute
+ *               queues [14] their offset, [15] WF_QUEUES()
  *   4 ALLOC     in[0] bytes, [1] WF_ALLOC_* flags -> out[0] offset
  *   5 FREE      in[0] offset ALLOC returned
  *   6 IDS       (WF_CAP_IDS) out[0] PCI device, [1] revision, [2] subsystem
@@ -68,6 +77,12 @@
  *               for none: that and the one just given stay as they are until
  *               the next call. Width 0 stops it: the host shows
  *               WindowServer's surfaces again
+ *  14 TURNS     (WF_CAP_TURNS) root: in[0] 0, or WF_TURNS_ON or _OFF, for
+ *               taking turns or first come, first served. out[0] whether
+ *               clients take turns, [1] submissions held now, then of those
+ *               that ended since the last call [2] how many were urgent, [3]
+ *               microseconds they waited, together, [4] the longest wait, [5]
+ *               the card's time on them, and [6-9] the same of the others
  *
  * clientMemoryForType: WF_MAP_* below. A new HANDOFF forgets all VRAM and
  * host-window allocations.
@@ -95,8 +110,11 @@ enum {
     WF_SEL_SCANOUT = 11,
     WF_SEL_DISPLAY = 12,
     WF_SEL_VGA = 13,
-    WF_SEL_COUNT = 14,
+    WF_SEL_TURNS = 14,
+    WF_SEL_COUNT = 15,
 };
+enum { WF_SUBMIT_URGENT = 1, WF_SUBMIT_COMPUTE = 2 };
+enum { WF_TURNS_ON = 1, WF_TURNS_OFF = 2 };
 enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
 enum { WF_DISPLAY_MODES = 1, WF_DISPLAY_WANTED = 2, WF_DISPLAY_HOLD = 3, WF_DISPLAY_SHOWN = 4 };
 
@@ -128,6 +146,8 @@ struct wf_display {
 #define WF_CAP_VGA (1u << 10)          /* VGA */
 #define WF_CAP_GFX11 (1u << 11)        /* with WF_CAP_GFX10: a GFX11 card, whose packets are the same but whose shaders are not */
 #define WF_CAP_GFX12 (1u << 12)        /* with WF_CAP_GFX10, not GFX11: a GFX12 card; fences with wf12_release, other shaders */
+#define WF_CAP_TURNS (1u << 13)        /* clients take turns on the card (docs/gpu-queues.md); SUBMIT in[2], TURNS */
+#define WF_CAP_QUEUES (1u << 14)       /* after HANDOFF: compute queues that run beside the graphics ring; WF_SUBMIT_COMPUTE */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */
@@ -139,6 +159,21 @@ struct wf_display {
 #define WF_HOST_OFFSET (1ull << 48)
 /* What WF_ALLOC_TOP leaves, so that an app can still draw on a card that a large model fills */
 static inline uint64_t wf_reserve(uint64_t clientBytes) { return clientBytes > 4ull << 30 ? 512ull << 20 : 0; }
+
+/* The compute queues windfall-amdgpu starts (HANDOFF in[14] and [15]). Each has WF_QUEUE_BYTES of VRAM: the ring, where
+ * the card reports how far it has read, its write pointer in dwords (64 bits, never wraps), and a fence, all starting at
+ * whatever windfall-amdgpu's tests left. */
+#define WF_QUEUES_MAX 8u
+#define WF_QUEUE_BYTES 0x10000u
+#define WF_QUEUE_DWORDS 1024u
+#define WF_QUEUE_RPTR 0x1000u
+#define WF_QUEUE_WPTR 0x1040u
+#define WF_QUEUE_FENCE 0x1080u
+/* What makes the card look at the write pointer: with POLL, 1 << queue in register a; with REGISTER, the pointer in
+ * registers a and a + 1 once register b selects the queue (WF_QUEUE_SELECT). Dword offsets. */
+enum { WF_KICK_POLL = 1, WF_KICK_REGISTER = 2 };
+#define WF_QUEUES(count, kick, a, b) ((uint64_t)(count) | (uint64_t)(kick) << 8 | (uint64_t)(a) << 16 | (uint64_t)(b) << 40)
+#define WF_QUEUE_SELECT(q) (1u << 2 | ((q) >> 2) | ((q) & 3u) << 8) /* GRBM_GFX_CNTL: ME 1, 4 queues in each pipe */
 
 /* clientMemoryForType */
 #define WF_MAP_VRAM 0u          /* the VRAM aperture, write-combined */
