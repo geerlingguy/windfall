@@ -37,7 +37,7 @@ AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
 revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch" "$HERE/mesa-ib.patch" "$HERE/mesa-raster-order.patch"; echo clear-state-3 barrier-1 blit-depth-1
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-aspects.patch" "$HERE/air-provoking.patch" "$HERE/air-clip.patch" "$HERE/air-functions.patch" "$HERE/air-constants.patch" "$HERE/air-raster-order.patch" "$HERE/air-bicubic.patch" "$HERE/air-texture-buffers.patch" "$HERE/air-tiles.patch" "$HERE/air-thread-order.patch" "$HERE/air-tensors.patch" "$HERE/air-rays.patch"; }) | sha256 | cut -d' ' -f1)
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-aspects.patch" "$HERE/air-provoking.patch" "$HERE/air-clip.patch" "$HERE/air-functions.patch" "$HERE/air-constants.patch" "$HERE/air-raster-order.patch" "$HERE/air-bicubic.patch" "$HERE/air-texture-buffers.patch" "$HERE/air-tiles.patch" "$HERE/air-thread-order.patch" "$HERE/air-tensors.patch" "$HERE/air-streams.patch" "$HERE/air-rays.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -121,6 +121,8 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-tiles.patch")
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-thread-order.patch")
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-tensors.patch")
+        # A draw's references to its vertex buffers given back
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-streams.patch")
         # Ray tracing in software: intersectors and ray queries over the renderer's own acceleration structures
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-rays.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out

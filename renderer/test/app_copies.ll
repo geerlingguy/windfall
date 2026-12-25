@@ -11,6 +11,8 @@
 ;   fragment float4 plain(constant float4 &c [[buffer(0)]]) { return c; }
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
+;   struct In { float4 p [[attribute(0)]]; };
+;   vertex float4 fetch(In v [[stage_in]]) { return v.p; }
 ; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture, b[9] entry b[18] of a constant table
 ;   struct Px { half4 c [[color(0)]]; };
 ;   kernel void tile(imageblock<Px> t, ushort2 p [[thread_position_in_threadgroup]]) { Px v = t.read(p); v.c.rgb *= 0.5; t.write(v, p); }
@@ -471,3 +473,14 @@ declare ptr @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer
 !121 = !{}
 !122 = !{!123}
 !123 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"b"}
+
+;;; fetch
+define <4 x float> @fetch(<4 x float> %p) {
+  ret <4 x float> %p
+}
+!air.vertex = !{!90}
+!90 = !{ptr @fetch, !91, !93}
+!91 = !{!92}
+!92 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!93 = !{!94}
+!94 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
