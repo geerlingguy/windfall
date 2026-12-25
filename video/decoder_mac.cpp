@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <deque>
 #include <dlfcn.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -160,6 +161,13 @@ private:
         const void *is[] = {n[0], n[1], n[2], none};
         CFDictionaryRef gives = CFDictionaryCreate(nullptr, keys, is, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         gives = attributes(gives, n);
+        const int knobs = getenv("WINDFALL_VIDEO_ATTRIBUTES") ? atoi(getenv("WINDFALL_VIDEO_ATTRIBUTES")) : 0; // TEMPORARY
+        if (knobs & 128) {
+            using Wanted = CFDictionaryRef (*)(void *);
+            const auto wanted = reinterpret_cast<Wanted>(dlsym(RTLD_DEFAULT, "VTDecoderSessionGetDestinationPixelBufferAttributes"));
+            CFDictionaryRef w = wanted ? wanted(session_) : nullptr;
+            if (w) CFRelease(gives), gives = CFDictionaryCreateCopy(nullptr, w);
+        }
         const OSStatus status = VTDecoderSessionSetPixelBufferAttributes(session_, gives);
         if (logging()) {
             using Wanted = CFDictionaryRef (*)(void *);
@@ -248,6 +256,7 @@ private:
     }
     OSStatus fetch(const Item &item, CVPixelBufferRef &image) const {
         CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session_);
+        const int knobs = getenv("WINDFALL_VIDEO_ATTRIBUTES") ? atoi(getenv("WINDFALL_VIDEO_ATTRIBUTES")) : 0; // TEMPORARY
         const OSStatus status = pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &image) : OSStatus(kVTAllocationFailedErr);
         if (status) return status;
         if (logging() && !shown_++) show("the first picture's buffer", CVPixelBufferCopyCreationAttributes(image));
@@ -255,6 +264,13 @@ private:
         const auto plane = [&](size_t i) { return static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image, i)); };
         client_->get(item.slot, item.crop, plane(0), CVPixelBufferGetBytesPerRowOfPlane(image, 0), plane(1), CVPixelBufferGetBytesPerRowOfPlane(image, 1));
         CVPixelBufferUnlockBaseAddress(image, 0);
+        if (logging() && shown_ < 3) ++shown_, LOG("decoded into surface %u", IOSurfaceGetID(CVPixelBufferGetIOSurface(image)));
+        if (knobs & 32) return noErr;
+        if (knobs & 64) { // everything that the format says
+            CFDictionaryRef all = CMFormatDescriptionGetExtensions(description_);
+            if (all) CVBufferSetAttachments(image, all, kCVAttachmentMode_ShouldPropagate);
+            return noErr;
+        }
         const struct { CFStringRef from, to; } about[] = {
             {kCMFormatDescriptionExtension_ColorPrimaries, kCVImageBufferColorPrimariesKey},
             {kCMFormatDescriptionExtension_TransferFunction, kCVImageBufferTransferFunctionKey},
