@@ -1,0 +1,77 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -6436,6 +6436,60 @@
+ }
+ 
+ int
++rwa_buffer_aspect_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_per_row,
++                       size_t bytes_per_image, struct rwa_texture *texture, unsigned slice,
++                       unsigned level, const unsigned origin[3], const unsigned size[3],
++                       unsigned aspect, int to_texture, char *why, size_t why_size)
++{
++   /* one half of a texture that has both: 4 bytes of depth, a byte of stencil, 3 of nothing */
++   if (aspect != 1 && aspect != 2 && texture->shape.pixel_format != 260)
++      aspect = texture->res->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? 2 : 0; /* Stencil8, or a stencil view */
++   if (!aspect || texture->res->format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
++      return rwa_buffer_texture_copy(buffer, offset, bytes_per_row, bytes_per_image, texture, slice, level, origin,
++                                     size, to_texture, why, why_size);
++   if (aspect > 2) {
++      say(why, why_size, "a copy of both halves of a %s texture", texture->format_name);
++      return -1;
++   }
++   struct pipe_context *pipe = buffer->device->pipe;
++   const struct pipe_resource *res = texture->res;
++   const unsigned at = aspect == 2 ? 4 : 0, bytes = aspect == 2 ? 1 : 4, layers = MAX2(size[2], 1u);
++   struct pipe_box box;
++
++   level += texture->view_level;
++   if (!size[0] || !size[1])
++      return 0;
++   if (level > res->last_level || origin[0] > u_minify(res->width0, level) ||
++       size[0] > u_minify(res->width0, level) - origin[0] || origin[1] > u_minify(res->height0, level) ||
++       size[1] > u_minify(res->height0, level) - origin[1]) {
++      say(why, why_size, "a copy past the edge of a %s texture", texture->format_name);
++      return -1;
++   }
++   if (!buffer->map || offset > buffer->size ||
++       bytes_per_image * (layers - 1) + bytes_per_row * (size[1] - 1) + (size_t)size[0] * bytes > buffer->size - offset) {
++      say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
++      return -1;
++   }
++   u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], layers, &box);
++   struct pipe_transfer *xfer = NULL;
++   uint8_t *texels = pipe->texture_map(pipe, texture->res, level, to_texture ? PIPE_MAP_READ_WRITE : PIPE_MAP_READ,
++                                       &box, &xfer);
++   if (!texels) {
++      say(why, why_size, "the texture could not be %s", to_texture ? "written" : "read");
++      return -1;
++   }
++   for (unsigned z = 0; z < layers; z++)
++      for (unsigned y = 0; y < size[1]; y++) {
++         uint8_t *t = texels + z * xfer->layer_stride + y * xfer->stride + at;
++         uint8_t *b = (uint8_t *)buffer->map + offset + z * bytes_per_image + y * bytes_per_row;
++         for (unsigned x = 0; x < size[0]; x++, t += 8, b += bytes)
++            memcpy(to_texture ? t : b, to_texture ? b : t, bytes);
++      }
++   pipe->texture_unmap(pipe, xfer);
++   return 0;
++}
++
++int
+ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size)
+ {
+    struct pipe_resource *res = texture->res;
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -683,6 +683,11 @@
+ 			    size_t bytes_per_image, struct rwa_texture *texture, unsigned slice,
+ 			    unsigned level, const unsigned origin[3], const unsigned size[3],
+ 			    int to_texture, char *why, size_t why_size);
++/* The same for the depth (1) or the stencil (2) of a texture that has both, as MTLBlitOption says it; 0: neither is meant. */
++int rwa_buffer_aspect_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_per_row,
++			   size_t bytes_per_image, struct rwa_texture *texture, unsigned slice,
++			   unsigned level, const unsigned origin[3], const unsigned size[3],
++			   unsigned aspect, int to_texture, char *why, size_t why_size);
+ int rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size);
+ 
+ /* A render pass's load actions alone, for a pass that draws nothing (air_metal.c). */

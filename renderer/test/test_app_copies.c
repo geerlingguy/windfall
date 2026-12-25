@@ -438,7 +438,33 @@ static int stencils(struct side *s, const uint8_t *air, uint32_t n) {
     for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
     add(MA_END, sizeof(struct ma_cmd));
     if (post(s)) return 1;
-    return *b == 77 ? 0 : (printf("a stencil cleared to 77 is read as %u\n", *b), 1);
+    if (*b != 77) return printf("a stencil cleared to 77 is read as %u\n", *b), 1;
+    /* each half to a buffer and back, without the other one: rows of 16 and 64 bytes, and room between them */
+    uint8_t *m = s->mem + at[BIG];
+    for (int i = 0; i < 16 * 20; i++) m[i] = (uint8_t)(i * 3 + 1);
+    memset(m + 4096, 0x55, 3 * 4096);
+    static const struct { uint32_t type, half, src, dst, row; } way[] = {
+        {MA_COPY_BT, 2, 0, 0, 20}, {MA_COPY_TB, 1, 0, 4096, 70}, {MA_COPY_TB, 2, 0, 8192, 20}, {MA_COPY_BT, 1, 4096 + 70, 0, 70},
+        {MA_COPY_TB, 2, 0, 12288, 20}};
+    len = 0;
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    for (unsigned i = 0; i < sizeof way / sizeof *way; i++) {
+        struct ma_copy *c = add(way[i].type, sizeof *c);
+        const int in = way[i].type == MA_COPY_BT;
+        c->src = in ? BUF0 + BIG : BOTH, c->dst = in ? BOTH : BUF0 + BIG;
+        c->src_offset = way[i].src, c->dst_offset = way[i].dst, c->row = way[i].row, c->image = 16 * way[i].row, c->value = way[i].half;
+        c->size[0] = 16, c->size[1] = i == 3 ? 15 : 16, c->size[2] = 1;
+    }
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 20; x++) {
+            const float half = 0.5f;
+            const uint8_t want = x < 16 ? m[y * 20 + x] : 0x55;
+            if (x < 16 && memcmp(m + 4096 + 70 * y + 4 * x, &half, 4)) return printf("the depth at %d, %d is not 0.5 after a stencil copy\n", x, y), 1;
+            if (m[8192 + 20 * y + x] != want || m[12288 + 20 * y + x] != want) return printf("the stencil at %d, %d is wrong\n", x, y), 1;
+        }
+    return 0;
 }
 /* swizzled textures, a view of a swizzled one, and a vertex shader whose buffer names no address space. In a swizzle,
  * red's comes last, and 0 to 5 are zero, one, red, green, blue and alpha */

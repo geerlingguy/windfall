@@ -1020,12 +1020,12 @@ static int copy(const struct ma_copy *m) {
         return 0;
     case MA_COPY_BT:
         if (!sb || !sb->buf || !dt) return bad("a copy without its ends");
-        return rwa_buffer_texture_copy(sb->buf, m->src_offset, m->row, m->image, dt->tex, m->dst_slice + dt->slice,
-                                       m->dst_level, m->dst_origin, m->size, 1, why, sizeof why);
+        return rwa_buffer_aspect_copy(sb->buf, m->src_offset, m->row, m->image, dt->tex, m->dst_slice + dt->slice,
+                                      m->dst_level, m->dst_origin, m->size, m->value, 1, why, sizeof why);
     case MA_COPY_TB:
         if (!st || !db || !db->buf) return bad("a copy without its ends");
-        return rwa_buffer_texture_copy(db->buf, m->dst_offset, m->row, m->image, st->tex, m->src_slice + st->slice,
-                                       m->src_level, m->src_origin, m->size, 0, why, sizeof why);
+        return rwa_buffer_aspect_copy(db->buf, m->dst_offset, m->row, m->image, st->tex, m->src_slice + st->slice,
+                                      m->src_level, m->src_origin, m->size, m->value, 0, why, sizeof why);
     case MA_COPY_TT:
         if (!st || !dt) return bad("a copy without its ends");
         return rwa_texture_copy(st->tex, m->src_slice + st->slice, m->src_level, m->src_origin, m->size, dt->tex,
