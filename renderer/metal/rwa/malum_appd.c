@@ -24,6 +24,7 @@
 #include "air_metal.h"
 #include "air_stitch.h"
 #include "malum_app_proto.h"
+#include "malum_rays.h"
 
 /* ---- shared memory and waiting; the Linux half exists to test the rest without macOS ---- */
 #ifdef __APPLE__
@@ -111,6 +112,11 @@ struct obj {
     unsigned seen;           /* linear or a copied buffer: the command buffer it was last read in for */
     int dirty;               /* linear: drawn into; a copied buffer: written by the card */
     uint64_t from;           /* a copied buffer: from this offset on it was read in */
+    uint8_t *own;            /* an acceleration structure, a buffer whose memory is ours: p */
+    unsigned built;          /* ... when it last was, in a count of all builds; 0 never */
+    struct rays_held { uint32_t id, at; unsigned built; } *held; /* ... of instances: the primitive ones it has copies of */
+    uint32_t n_held;
+    size_t needs;            /* ... the bytes of size in use */
     uint32_t memory;         /* linear: the buffer the texels are in */
     uint8_t *last;           /* linear, copied: the texels both sides had when they were last the same */
     int known;               /* ... if they ever were */
@@ -191,6 +197,8 @@ static void drop(uint32_t id) {
     free(o->decl[1]);
     free(o->code);
     free(o->last);
+    free(o->own);
+    free(o->held);
     free(o);
     objs[id] = NULL;
 }
@@ -1038,6 +1046,178 @@ static void warm_end(void) {
     pthread_mutex_unlock(&jm);
 }
 #include "malum_app_astc.h"
+/* ---- acceleration structures: built here, on the CPU, in order with the work around them ---- */
+static unsigned rays_builds;
+/* room for a structure of this size, zeroed when it is new; what an old one held stays when it still fits */
+static uint8_t *rays_room(void *arg, size_t bytes) {
+    struct obj *o = arg;
+    if (o->own && bytes <= o->size && o->size / 4 <= bytes + 65536) return o->p;
+    if (settle()) return NULL;
+    const size_t size = (bytes + 65535) & ~(size_t)65535;
+    uint8_t *own = NULL;
+    if (size > UINT32_MAX - 65535 || posix_memalign((void **)&own, 65536, size)) return NULL;
+    memset(own, 0, size);
+    struct rwa_buffer *buf = copies ? rwa_buffer_copied(dev, own, size, why, sizeof why) : rwa_buffer_from_memory(dev, own, size, why, sizeof why);
+    if (!buf) return free(own), NULL;
+    if (o->buf) rwa_buffer_destroy(o->buf);
+    free(o->own);
+    o->n_held = 0;
+    o->buf = buf;
+    o->own = o->p = own;
+    o->size = size;
+    return own;
+}
+static int make_rays(const struct ma_rays *m) {
+    struct obj *o = put(m->id, K_BUFFER);
+    snprintf(named, sizeof named, "acceleration structure");
+    if (!o) return bad("an acceleration structure's ID in use");
+    return rays_room(o, sizeof(struct air_rays_header)) ? 0 : bad("no memory for an acceleration structure");
+}
+static struct obj *get_rays(uint32_t id) {
+    struct obj *o = get(id, K_BUFFER);
+    return o && o->own ? o : NULL;
+}
+/* `count` things of `bytes`, `stride` apart, where the CPU can read them; how many fit is `room`. NULL is refused */
+static const uint8_t *rays_input(const struct ma_bind *b, uint64_t count, uint32_t stride, uint32_t bytes, uint64_t *room) {
+    struct obj *o = get(b->id, K_BUFFER);
+    if (!o || b->offset > o->size) return bad("a build without its buffers"), NULL;
+    const uint64_t left = o->size - b->offset, fit = left < bytes ? 0 : stride ? (left - bytes) / stride + 1 : UINT32_MAX;
+    if (fit < count) return bad("a build that reads past its buffer's end"), NULL;
+    if (room) *room = fit;
+    return buf_out(o) ? NULL : o->p + b->offset;
+}
+static int rays_primitives(struct obj *o, const struct ma_rays_build *m, const uint8_t *end) {
+    const struct ma_rays_geometry *in = (const void *)(m + 1);
+    if (m->count > (size_t)(end - (const uint8_t *)in) / sizeof *in) return bad("cut-off geometries");
+    struct rays_geometry *g = calloc(m->count + 1, sizeof *g);
+    int rc = g ? 0 : bad("out of memory");
+    uint64_t primitives = 0;
+    for (uint32_t i = 0; i < m->count && !rc; i++) {
+        int kind, components;
+        uint32_t bytes = 24;
+        if (!in[i].boxes && !rays_format(in[i].format, &kind, &components, &bytes)) rc = bad("vertices in a format they can't have");
+        if (rc || !in[i].count) continue;
+        const uint32_t count = in[i].count, wide = in[i].index_wide ? 12 : 6;
+        const uint64_t needs = in[i].boxes ? count : in[i].indices.id ? 0 : 3ull * count;
+        g[i] = (struct rays_geometry){.boxes = in[i].boxes != 0, .opaque = in[i].opaque != 0, .count = count, .format = in[i].format,
+                                      .stride = in[i].stride ? in[i].stride : bytes, .wide = in[i].index_wide != 0,
+                                      .data_stride = in[i].data_stride ? in[i].data_stride : in[i].data_size, .data_size = in[i].data_size};
+        primitives += count;
+        if (count > 1u << 30 || !(g[i].vertices = rays_input(&in[i].vertices, needs, g[i].stride, bytes, &g[i].vertex_count)) ||
+            (in[i].indices.id && !in[i].boxes && !(g[i].indices = rays_input(&in[i].indices, count, wide, wide, NULL))) ||
+            (in[i].transform.id && !in[i].boxes && !(g[i].transform = rays_input(&in[i].transform, 1, 48, 48, NULL))) ||
+            (in[i].data.id && in[i].data_size && !(g[i].data = rays_input(&in[i].data, count, g[i].data_stride, in[i].data_size, NULL))))
+            rc = -1;
+    }
+    snprintf(named, sizeof named, "build of an acceleration structure of %llu primitives", (unsigned long long)primitives);
+    const char *wrong = rc ? NULL : rays_build_primitive(g, m->count, rays_room, o);
+    free(g);
+    return wrong ? bad(wrong) : rc;
+}
+/* whether the structure still has the copy of its i-th primitive one where it would go now */
+struct rays_into { struct obj *o; const uint32_t *ids; };
+static uint8_t *rays_into_room(void *arg, size_t bytes) { return rays_room(((struct rays_into *)arg)->o, bytes); }
+static int rays_same(void *arg, uint32_t i, uint32_t at) {
+    const struct rays_into *to = arg;
+    const struct obj *o = to->o, *b = get_rays(to->ids[i]);
+    return i < o->n_held && o->held[i].id == to->ids[i] && o->held[i].at == at && b && o->held[i].built == b->built;
+}
+static int rays_instances(struct obj *o, const struct ma_rays_build *m, const uint8_t *end) {
+    static const uint32_t bytes[] = {64, 68, 0, 72}; /* by MTLAccelerationStructureInstanceDescriptorType; 2 is of motion */
+    const uint32_t *ids = (const void *)(m + 1);
+    snprintf(named, sizeof named, "build of an acceleration structure of %u instances", m->instances);
+    if (m->type > 3 || !bytes[m->type]) return bad("instances that move");
+    if (m->count > (size_t)(end - (const uint8_t *)ids) / 4) return bad("cut-off acceleration structures");
+    if (m->instances >= 1u << 24) return bad("too many instances");
+    const uint32_t stride = m->stride ? m->stride : bytes[m->type];
+    const uint8_t *p = NULL;
+    const struct ma_bind at = {m->buffer, 0, m->offset};
+    if (m->instances && !(p = rays_input(&at, m->instances, stride, bytes[m->type], NULL))) return -1;
+    struct rays_instance *in = calloc(m->instances + 1, sizeof *in);
+    float (*columns)[12] = malloc((m->instances + 1) * sizeof *columns);
+    /* the ones the app listed, or for descriptors that name theirs those they name, in the order they come up */
+    uint32_t n = 0, most = m->type == 3 ? m->instances : m->count, *list = malloc((most + 1) * sizeof *list);
+    uint32_t *place = m->type == 3 ? calloc(n_objs + 1, sizeof *place) : NULL;
+    struct rays_blas *blas = NULL;
+    const char *wrong = !in || !columns || !list || (m->type == 3 && !place) ? "out of memory" : NULL;
+    if (!wrong && m->type != 3) memcpy(list, ids, 4 * (size_t)(n = m->count));
+    for (uint32_t i = 0; i < m->instances && !wrong; i++) {
+        uint32_t w[6] = {0}; /* options, mask, function table offset; then the structure and the ID, or the ID and the structure's 64 bits */
+        memcpy(columns[i], p + (size_t)stride * i, 48);
+        memcpy(w, p + (size_t)stride * i + 48, bytes[m->type] - 48);
+        in[i] = (struct rays_instance){columns[i], w[1], w[0], m->type == 1 ? w[4] : m->type == 3 ? w[3] : 0, w[2], w[3]};
+        if (m->type != 3) continue;
+        in[i].blas = ~0u;
+        if (w[5] || !get_rays(w[4])) continue;
+        if (!place[w[4]]) list[n++] = w[4], place[w[4]] = n;
+        in[i].blas = place[w[4]] - 1;
+    }
+    if (!wrong && !(blas = calloc(n + 1, sizeof *blas))) wrong = "out of memory";
+    /* one that no instance uses is left out */
+    for (uint32_t i = 0; i < m->instances && !wrong; i++)
+        if (in[i].blas < n) blas[in[i].blas].fresh = 1;
+    for (uint32_t i = 0; i < n && !wrong; i++) {
+        const struct obj *b = get_rays(list[i]);
+        if (blas[i].fresh && b == o) wrong = "an acceleration structure in itself";
+        if (blas[i].fresh && b && b->built) blas[i].p = b->p, blas[i].size = b->needs;
+    }
+    struct rays_into to = {o, list};
+    if (!wrong) wrong = rays_build_instance(in, m->instances, blas, n, rays_into_room, &to, rays_same);
+    free(o->held);
+    o->held = wrong ? NULL : calloc(n + 1, sizeof *o->held);
+    o->n_held = o->held ? n : 0;
+    for (uint32_t i = 0; i < o->n_held; i++) {
+        const struct obj *b = get_rays(list[i]);
+        if (blas[i].p && b) o->held[i] = (struct rays_held){list[i], blas[i].at, b->built};
+    }
+    free(in);
+    free(columns);
+    free(list);
+    free(place);
+    free(blas);
+    return wrong ? bad(wrong) : 0;
+}
+/* after a structure's memory was written */
+static void rays_done(struct obj *o) {
+    const struct air_rays_header *h = (const void *)o->p;
+    o->needs = h->size_lo;
+    o->built = ++rays_builds;
+    buf_changed(o);
+}
+static int build_rays(const struct ma_rays_build *m, const uint8_t *end) {
+    struct obj *o = get_rays(m->id);
+    if (!o) return bad("a build of no acceleration structure");
+    if (settle_in_place()) return -1;
+    const double t = now_ms();
+    if (m->kind == MA_RAYS_INSTANCES ? rays_instances(o, m, end) : rays_primitives(o, m, end)) return -1;
+    rays_done(o);
+    if (now_ms() - t > 50) printf("%s: %.0f ms, %zu bytes\n", named, now_ms() - t, o->needs);
+    return 0;
+}
+static int copy_rays(const struct ma_rays_copy *m) {
+    struct obj *s = get_rays(m->src), *d = get_rays(m->dst);
+    snprintf(named, sizeof named, "copy of an acceleration structure");
+    if (!s || !d || !s->built) return bad("no such acceleration structure");
+    if (s == d) return 0;
+    if (settle_in_place()) return -1;
+    d->n_held = 0;
+    if (!rays_room(d, s->needs)) return bad("no memory for an acceleration structure");
+    memcpy(d->p, s->p, s->needs);
+    rays_done(d);
+    return 0;
+}
+static int size_rays(const struct ma_rays_size *m) {
+    struct obj *o = get_rays(m->id), *b = get(m->buffer, K_BUFFER);
+    const size_t n = m->wide ? 8 : 4;
+    snprintf(named, sizeof named, "size of an acceleration structure");
+    if (!o || !b || b->size < n || m->offset > b->size - n) return bad("no such acceleration structure, or a buffer too small");
+    if (settle_in_place() || buf_out(b)) return -1;
+    const struct air_rays_header *h = (const void *)o->p;
+    const uint64_t size = !o->built ? 0 : h->magic == AIR_RAYS_INSTANCE ? h->instances + (uint64_t)h->count * sizeof(struct air_rays_instance) : o->needs;
+    memcpy(b->p + m->offset, &size, n);
+    buf_changed(b);
+    return 0;
+}
 static int copy(const struct ma_copy *m) {
     snprintf(named, sizeof named, "copy %u", m->h.type - MA_COPY_BB);
     if (settle_in_place()) return -1;
@@ -1183,7 +1363,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_END] = sizeof *c, [MA_ARGS] = sizeof(struct ma_args), [MA_ENCODE] = sizeof(struct ma_encode),
         [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible),
         [MA_SWIZZLE] = sizeof(struct ma_swizzle), [MA_TILE_PIPE] = sizeof(struct ma_tile_pipe),
-        [MA_TILE] = sizeof(struct ma_tile)};
+        [MA_TILE] = sizeof(struct ma_tile), [MA_RAYS] = sizeof(struct ma_rays), [MA_RAYS_BUILD] = sizeof(struct ma_rays_build),
+        [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1260,6 +1441,10 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_ENCODE: return encode(v);
     case MA_USE: return use(v);
     case MA_VISIBLE: return count(v);
+    case MA_RAYS: return make_rays(v);
+    case MA_RAYS_BUILD: return build_rays(v, end);
+    case MA_RAYS_COPY: return copy_rays(v);
+    case MA_RAYS_SIZE: return size_rays(v);
     default: return copy(v);
     }
 }
