@@ -48,6 +48,9 @@ windfall video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:
 
 The first two decode on the CPU, the last one on the card too. Interlaced H.264 stays with macOS's own decoder.
 
+Under `windfall video`, programs that ask VideoToolbox for OpenGL-compatible pictures, as ffmpeg does, get ordinary ones. For the
+others VideoToolbox copies every picture once more, which takes 70 ms at 1080p on the Pi.
+
 ffmpeg asks for a key frame every 12 pictures; `-g 240` spends those bits on quality instead.
 
 - `windfall-amdgpu video` (launchd's `org.windfall.video`) owns the card's video block, shares it between programs and turns it off when

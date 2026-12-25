@@ -102,7 +102,7 @@ private:
     bool take(Stream &s, uint64_t bytes, bool high, uint64_t &offset) {
         if (!host_.allocate(bytes, high, offset)) return false;
         s.memory.push_back(offset);
-        return true;
+        return host_.clear(offset, bytes);
     }
 
     video::Reply open(Stream &s, const vcn::Format &f) {
@@ -161,22 +161,32 @@ private:
     vcn::Decoder::Buffers coded_buffers(const Stream &s, uint32_t slot) const {
         const auto at = [&](uint64_t offset) { return block_->address(offset); };
         return {at(s.session), at(s.context), at(s.message), at(s.offsets.bitstream[slot]),
-                s.shared ? block_->share(memory_) : at(s.offsets.pictures[slot]), at(s.references)};
+                s.shared ? block_->share(ram_) : at(s.offsets.pictures[slot]), at(s.references)};
     }
     void write(uint64_t offset, const std::vector<uint32_t> &dwords) const { // the block's start of a frame flushes it
         for (size_t i = 0; i < dwords.size(); ++i) reinterpret_cast<volatile uint32_t *>(host_.vram + offset)[i] = dwords[i];
     }
-    // Room in RAM for a picture, on its way to the program's shared memory. It holds one at a time: decoding waits for the copy.
+    // Room in RAM for a picture, on its way to the program's shared memory. Large contiguous pieces are hard to get once macOS
+    // has run for a while.
     bool reach(uint64_t bytes) {
-        if (!host_.memory) return false;
-        uint64_t want = 4u << 20;
-        while (want < bytes + 4096) want *= 2;
-        if (memory_.bytes < want) {
+        constexpr uint64_t kLargest = 4u << 20, kSmallest = 1u << 20, kMost = 32u << 20;
+        uint64_t have = 0;
+        for (const auto &m : ram_) have += m.bytes;
+        for (uint64_t piece = kLargest; have < bytes + 4096;) {
             windfall::amdgpu::HostMemory m;
-            if (!host_.memory(want, m)) return false;
-            memory_ = m;
+            if (!host_.memory || have + piece > kMost || piece < kSmallest) return false;
+            if (host_.memory(piece, m)) ram_.push_back(m), have += m.bytes;
+            else piece /= 2;
         }
-        return block_->share(memory_);
+        return block_->share(ram_);
+    }
+    void fetch(uint8_t *to, size_t bytes) const {
+        for (const auto &m : ram_) {
+            const size_t n = std::min<size_t>(bytes, m.bytes);
+            windfall::amdgpu::discard_cache(m.cpu, n);
+            memcpy(to, const_cast<const uint8_t *>(m.cpu), n);
+            to += n, bytes -= n;
+        }
     }
     bool share(Stream &s, uint64_t picture) {
         if (!reach(picture)) return printf("Video: decoded pictures stay in VRAM, which the CPU reads slowly\n"), false;
@@ -199,7 +209,7 @@ private:
         return true;
     }
     video::Reply open(Stream &s, const vcn::CodedFormat &f) {
-        const std::lock_guard lock(mutex_);
+        const std::scoped_lock lock(ramMutex_, mutex_);
         if (!ready()) return {};
         s.decoder = std::make_unique<vcn::Decoder>(f, ++handle_);
         const vcn::CodedLayout &l = s.decoder->layout();
@@ -211,24 +221,23 @@ private:
         if (!ok) return printf("Video: not enough VRAM to decode %ux%u\n", f.width, f.height), video::Reply{};
         std::vector<uint32_t> message;
         const auto ib = s.decoder->begin(coded_buffers(s, 0), message);
-        write(s.session, std::vector<uint32_t>(vcn::kSessionBytes / 4)), write(s.message, message);
+        write(s.message, message);
         s.offsets.ok = s.begun = run(ib);
         streams_ += s.begun;
         return s.offsets;
     }
     bool decode(Stream &s, uint32_t slot, const vcn::Picture &p) {
-        const std::lock_guard lock(mutex_);
+        std::unique_lock ram(ramMutex_, std::defer_lock);
+        if (s.shared) ram.lock();
+        std::unique_lock lock(mutex_);
         if (stuck_ || !block_) return false;
         std::vector<uint32_t> message;
         const auto ib = s.decoder->frame(coded_buffers(s, slot), p, message);
         if (ib.empty()) return false;
         write(s.message, message);
         if (!run(ib)) return false;
-        if (s.shared) {
-            const size_t bytes = s.decoder->layout().output;
-            windfall::amdgpu::discard_cache(memory_.cpu, bytes);
-            memcpy(s.shared + s.offsets.pictures[slot], const_cast<const uint8_t *>(memory_.cpu), bytes);
-        }
+        lock.unlock();
+        if (s.shared) fetch(s.shared + s.offsets.pictures[slot], s.decoder->layout().output);
         return true;
     }
 
@@ -246,9 +255,10 @@ private:
     }
 
     const VideoHost &host_;
-    std::mutex mutex_; // the block, and everything below
+    std::mutex ramMutex_; // taken first: one decoded picture at a time, until it is copied. The block goes on with other work
+    std::mutex mutex_;    // the block, and everything below
     std::unique_ptr<windfall::amdgpu::VideoBlock> block_;
-    windfall::amdgpu::HostMemory memory_;
+    std::vector<windfall::amdgpu::HostMemory> ram_; // with ramMutex_ too
     unsigned streams_ = 0;
     uint32_t handle_ = 0; // of the last decoding session
     bool stuck_ = false;

@@ -215,6 +215,7 @@ private:
         CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session_);
         const OSStatus status = pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &image) : OSStatus(kVTAllocationFailedErr);
         if (status) return status;
+        if (CVPixelBufferGetPlaneCount(image) != 2) return kVTAllocationFailedErr;
         CVPixelBufferLockBaseAddress(image, 0);
         const auto plane = [&](size_t i) { return static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image, i)); };
         client_->get(item.slot, item.crop, plane(0), CVPixelBufferGetBytesPerRowOfPlane(image, 0), plane(1), CVPixelBufferGetBytesPerRowOfPlane(image, 1));
@@ -279,6 +280,20 @@ OSStatus create(FourCharCode codec, CFAllocatorRef allocator, CMBaseObjectRef *o
     else LOG("CoreMedia does not make the decoder: %d", int(status));
     return status;
 }
+
+// Programs such as ffmpeg ask for pictures that OpenGL can use. VideoToolbox then copies every picture once more, from any
+// decoder, which takes 70 ms at 1080p on the Pi. Without that wish they get the decoder's own.
+OSStatus create_session(CFAllocatorRef allocator, CMVideoFormatDescriptionRef format, CFDictionaryRef specification, CFDictionaryRef wanted,
+                        const VTDecompressionOutputCallbackRecord *output, VTDecompressionSessionRef *session) {
+    CFMutableDictionaryRef less = wanted ? CFDictionaryCreateMutableCopy(nullptr, 0, wanted) : nullptr;
+    if (less) CFDictionaryRemoveValue(less, CFSTR("IOSurfaceOpenGLTextureCompatibility")), CFDictionaryRemoveValue(less, CFSTR("OpenGLCompatibility"));
+    const OSStatus status = VTDecompressionSessionCreate(allocator, format, specification, less ? less : wanted, output, session);
+    if (less) CFRelease(less);
+    return status;
+}
+// dyld gives other images the first function for the second
+__attribute__((used, section("__DATA,__interpose"))) const struct { const void *ours, *theirs; } kInstead = {
+    reinterpret_cast<const void *>(create_session), reinterpret_cast<const void *>(VTDecompressionSessionCreate)};
 
 __attribute__((constructor)) void add_decoders() {
     const int fd = video::connect_to(video::kSocket);
