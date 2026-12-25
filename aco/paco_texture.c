@@ -342,13 +342,13 @@ paco_sampler_descriptor(const struct paco_sampler *s, uint32_t desc[4])
 }
 
 void
-paco_inline_sampler_descriptor(uint64_t bits, uint32_t desc[4])
+paco_inline_sampler(uint64_t bits, struct paco_sampler *s)
 {
    static const uint8_t address[8] = {4, 0, 2, 3, 5, 1, 0, 0};
    static const uint8_t compare[16] = {0, 1, 3, 4, 6, 2, 5, 7};
-   const struct paco_sampler s = {
-      .mag_linear = bits >> 9 & 1,
-      .min_linear = bits >> 11 & 1,
+   *s = (struct paco_sampler){
+      .mag_linear = (bits >> 9 & 3) != 0,
+      .min_linear = (bits >> 11 & 3) != 0,
       .mip = bits >> 13 & 3,
       .address = {address[bits & 7], address[bits >> 3 & 7], address[bits >> 6 & 7]},
       .border = bits >> 56 & 3,
@@ -358,5 +358,54 @@ paco_inline_sampler_descriptor(uint64_t bits, uint32_t desc[4])
       .lod_min = _mesa_half_to_float((uint16_t)(bits >> 24)),
       .lod_max = _mesa_half_to_float((uint16_t)(bits >> 40)),
    };
-   paco_sampler_descriptor(&s, desc);
+   /* Apple's compiler writes clamp_to_border as clamp_to_zero, with a color */
+   for (unsigned i = 0; i < 3; i++)
+      if (s->border && s->address[i] == 4)
+         s->address[i] = 5;
+}
+
+bool
+paco_inline_sampler_is_bicubic(uint64_t bits)
+{
+   return (bits >> 9 & 3) == 2 || (bits >> 11 & 3) == 2;
+}
+
+uint32_t
+paco_format_field_mask(void)
+{
+   pthread_once(&g_once, texture_init);
+   const enum amd_gfx_level gfx = g_tex_info.gfx_level;
+   return gfx >= GFX12   ? S_00A004_FORMAT_GFX12(~0u)
+          : gfx >= GFX11 ? 0xffu << 20 /* the bit above is MAX_MIP's */
+          : gfx >= GFX10 ? S_00A004_FORMAT_GFX10(~0u)
+                         : S_008F14_DATA_FORMAT(~0u) | S_008F14_NUM_FORMAT(~0u);
+}
+
+unsigned
+paco_format_fields(enum paco_format_class c, uint32_t fields[32])
+{
+   const uint32_t mask = paco_format_field_mask();
+   unsigned n = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(k_formats) && n < 32; i++) {
+      const enum pipe_format f = (enum pipe_format)k_formats[i].pipe;
+      const bool in = c == PACO_FORMAT_FLOAT32 ? util_format_is_float(f) &&
+                                                       util_format_get_component_bits(f, UTIL_FORMAT_COLORSPACE_RGB, 0) == 32
+                      : c == PACO_FORMAT_UNORM ? util_format_is_unorm(f) || util_format_is_srgb(f)
+                                               : util_format_is_snorm(f);
+      if (!in)
+         continue;
+      const uint32_t mtl = k_formats[i].mtl;
+      struct paco_texture_layout t = {.format = mtl, .type = PACO_TEX_2D, .width = 1, .height = 1, .depth = 1, .layers = 1, .levels = 1};
+      const struct paco_texture_view v = {.format = mtl, .type = PACO_TEX_2D, .levels = 1, .layers = 1, .swizzle = {2, 3, 4, 5}};
+      uint32_t desc[8];
+      char err[128];
+      if (!paco_texture_layout(&t, 0, err, sizeof(err)) || !paco_texture_descriptor(&t, &v, 0, desc))
+         continue;
+      unsigned j = 0;
+      while (j < n && fields[j] != (desc[1] & mask))
+         j++;
+      if (j == n)
+         fields[n++] = desc[1] & mask;
+   }
+   return n;
 }
