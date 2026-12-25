@@ -4499,12 +4499,16 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
    LLVMDisposeMessage(is);
 }
 
-/* Metal's fma() has one rounding. V3D has no such instruction and gets a product and a sum. */
+/* Metal's fma() has one rounding. V3D has no such instruction and gets a product and
+ * a sum. */
 static nir_def *
 fused_mul_add(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
 {
    const nir_shader_compiler_options *o = b->shader->options;
-   if ((x->bit_size == 16 ? o->float_mul_add16 : o->float_mul_add32) & nir_float_muladd_support_has_ffma)
+   const nir_float_muladd_support have = x->bit_size == 16 ? o->float_mul_add16 : o->float_mul_add32;
+   /* a quarter of the speed on Polaris: with fast math, two roundings are fine there */
+   const bool slow = (have & nir_float_muladd_support_prefers_split) && b->fp_math_ctrl == nir_fp_fast_math;
+   if ((have & nir_float_muladd_support_has_ffma) && !slow)
       return nir_ffma(b, x, y, z);
    return nir_fadd(b, nir_fmul(b, x, y), z);
 }
