@@ -35,21 +35,24 @@ connector 2 and its mode, also after restarts, and `sudo windfall mirror on` goe
 
 [amdgpu/README.md](../amdgpu/README.md#extending-the-desktop) has more on the mirror.
 
-## Video encoding
+## Video encoding and decoding
 
-The PRO W7700 encodes H.264 and HEVC (8 bits, 4:2:0, up to 4096 and 8192 pixels wide). `windfall video` runs a program in
-which macOS's VideoToolbox finds that encoder, here Homebrew's ffmpeg:
+The PRO W7700 encodes and decodes H.264 and HEVC (4:2:0, up to 4096 and 8192 pixels wide; 8 bits, and HEVC with 10 bits to
+decode). `windfall video` runs a program in which macOS's VideoToolbox finds the card, here Homebrew's ffmpeg:
 
 ```sh
 windfall video ffmpeg -i in.mp4 -c:v h264_videotoolbox -b:v 8M -c:a copy out.mp4
 windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox -q:v 60 -tag:v hvc1 -c:a copy out.mp4
+windfall video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:v 8M -tag:v hvc1 -c:a copy out.mp4
 ```
+
+The first two decode on the CPU, the last one on the card too. Interlaced H.264 stays with macOS's own decoder.
 
 ffmpeg asks for a key frame every 12 pictures; `-g 240` spends those bits on quality instead.
 
-- `windfall-amdgpu video` (launchd's `org.windfall.video`) owns the encoder, shares it between programs and turns it off when
+- `windfall-amdgpu video` (launchd's `org.windfall.video`) owns the card's video block, shares it between programs and turns it off when
   no one has used it for 5 seconds. It logs to `/var/log/windfall.log`.
-- `WindfallVideo.dylib` gives VideoToolbox the encoder. macOS loads encoder plug-ins only from Apple, so `windfall video` puts
+- `WindfallVideo.dylib` gives VideoToolbox the encoder and the decoder. macOS loads such plug-ins only from Apple, so `windfall video` puts
   it into the program with `DYLD_INSERT_LIBRARIES`. `WINDFALL_VIDEO_LOG=1` shows what the program asks for.
 
 OBS records with it too. macOS names the encoders "Dynamically Registered avc1 Video Encoder" (H.264) and "... hvc1 ..."
@@ -62,7 +65,7 @@ windfall video /Applications/OBS.app/Contents/MacOS/OBS
 On the Pi 5, set OBS to its Metal renderer first (`Renderer=Metal` under `[Video]` in `~/Library/Application
 Support/obs-studio/global.ini`): with OpenGL, which macOS draws in software there, OBS writes no recording.
 
-Without `windfall video`, programs keep macOS's own encoders.
+Without `windfall video`, programs keep macOS's own encoders and decoders.
 
 ## Sound
 

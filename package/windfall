@@ -9,7 +9,7 @@
 #   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop, with a recording of the card
 #   sudo windfall apps NAME... | all | off        the card draws these apps too, such as Chess, when next opened
 #   sudo windfall desktop on | off                on: with the last recording, or on a Navi card, which needs none
-#   windfall video COMMAND...                     run a program, such as ffmpeg, with the card's video encoder
+#   windfall video COMMAND...                     run a program, such as ffmpeg, with the card's video encoder and decoder
 #   sudo windfall uninstall
 #
 # Each takes effect at the next restart, except mirror. A new Pectin or Malum kernel comes without Windfall: run
@@ -303,7 +303,8 @@ serve_apps() { # launchd's job: a renderer for each app, as nobody
         MESA_SHADER_CACHE_DIR="$ROOT/appcache" "$ROOT/malum_gpud" --apps
 }
 
-video() { # COMMAND...: VideoToolbox finds the card's encoder in that program
+
+video() { # COMMAND...: VideoToolbox finds the card's encoder and decoder in that program
     [ $# -gt 0 ] || die "video COMMAND..., for example: windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox out.mp4"
     [ -f "$ROOT/WindfallVideo.dylib" ] || die "install Windfall first"
     DYLD_INSERT_LIBRARIES=$ROOT/WindfallVideo.dylib exec "$@"

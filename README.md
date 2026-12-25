@@ -180,6 +180,7 @@ ci/pm_sim.sh [ROM]         # power management against a simulated register file 
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
 ci/gfx11_sim.sh            # the same for Navi 32
 ci/gfx12_sim.sh            # the same for Navi 48
+ci/video_stream.sh         # what the video decoder reads from a stream's headers
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 

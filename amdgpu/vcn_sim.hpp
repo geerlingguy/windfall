@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 // The video block (VCN 4.0) of a simulated card, for gfx11_sim.cpp. It wants navi_video.inc's steps in order, and reads
-// vcn_encode.hpp's packages as the firmware would. Its pictures are real streams for a decoder only in H.264 Baseline: a
+// vcn_encode.hpp's and vcn_decode.hpp's packages as the firmware would. Its pictures are real streams for a decoder only in H.264 Baseline: a
 // key frame holds the input's samples, and every other frame repeats the last. For the rest only the headers are right.
+// It decodes just that kind of stream.
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -11,7 +12,7 @@
 
 #include "asic_reg/vcn/vcn_4_0_0_offset.h"
 #include "asic_reg/vcn/vcn_4_0_0_sh_mask.h"
-#include "vcn_encode.hpp"
+#include "../video/stream.hpp"
 
 struct VcnSim {
     static constexpr uint32_t kBase = 0x7e00, kFirmware = 0x18000; // the second base address; bytes in the file
@@ -20,7 +21,7 @@ struct VcnSim {
     std::function<void(const char *, uint64_t)> bad;
     bool firmware = false; // the PSP has it
     bool powered = false, running = false, hang = false;
-    unsigned frames = 0, sessions = 0;
+    unsigned frames = 0, sessions = 0, decoded = 0;
     uint32_t rptr = 0;
 
     static constexpr uint32_t r(uint32_t offset) { return kBase + offset; }
@@ -75,7 +76,7 @@ struct VcnSim {
         const uint64_t context = pair(regUVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH);
         if (get(regUVD_VCPU_CACHE_SIZE1) != 128u << 10 || get(regUVD_VCPU_CACHE_SIZE2) != 512u << 10 || *at(context))
             return bad("the video firmware's memory is wrong", context);
-        running = true, rptr = 0;
+        running = true, rptr = 0, decoders.clear();
     }
 
     void ring(uint32_t wptr) {
@@ -111,6 +112,7 @@ struct VcnSim {
     std::map<uint64_t, Session> open{};
 
     void run(const std::vector<uint32_t> &ib) {
+        if (ib.size() == 39 && ib[2] == 3) return run_decoder(ib);
         if (ib.size() < 4 || ib[0] != 16 || ib[1] != 0x30000001 || ib[2] != 2 || ib[3] != ib.size() * 4) return bad("a bad video buffer", ib.size());
         uint64_t id = 0;
         Session *s = nullptr;
@@ -143,6 +145,86 @@ struct VcnSim {
             }
             i += n;
         }
+    }
+    std::map<uint32_t, uint32_t> decoders{}; // the codec of each handle
+    void run_decoder(const std::vector<uint32_t> &ib) {
+        using namespace windfall;
+        if (ib[0] != 16 || ib[1] != 0x30000001 || ib[3] != 39 * 4 || ib[4] != 35 * 4 || ib[5] != 1) return bad("a bad decoding buffer", ib[3]);
+        const auto buffer = [&](uint32_t flag, uint32_t place) {
+            if (!(ib[6] & flag)) bad("the decoder lacks a buffer", flag);
+            return uint64_t(ib[6 + place]) << 32 | ib[7 + place];
+        };
+        const uint64_t session = buffer(0x100000, 7), message = buffer(1, 1);
+        at(session), at(session + vcn::kSessionBytes - 4);
+        std::vector<uint32_t> m(1024);
+        for (uint32_t i = 0; i < m.size(); ++i) m[i] = *at(message + 4 * i);
+        const auto part = [&](uint32_t id, uint32_t bytes) -> const uint32_t * { // by its index
+            for (uint32_t i = 0; i < m[2] && i < 4; ++i)
+                if (const uint32_t *x = &m[6 + 4 * i]; x[0] == id && x[2] == bytes && x[1] % 4 == 0 && x[1] + bytes <= m[1] && m[1] <= 4096) return &m[x[1] / 4];
+            return bad("a decoding message lacks a part", id), nullptr;
+        };
+        if (m[0] != 40 || !m[4]) return bad("a bad decoding message", m[0]);
+        if (!m[3]) {
+            const uint32_t *p = part(1, 16);
+            if (p && !decoders.emplace(m[4], p[0]).second) bad("two decoders with one handle", m[4]);
+            return;
+        }
+        const uint32_t *d = part(2, 188), *s = part(0x10, 168);
+        const bool hevc = decoders[m[4]] == 0x10;
+        const uint32_t *codec = hevc ? part(0xd, sizeof(vcn::HevcMessage)) : part(6, sizeof(vcn::AvcMessage));
+        if (!d || !s || !codec || d[0] != decoders[m[4]] || d[1] != 1 || (d[17] | 0x100000) != ib[6]) return bad("a bad decoding message", m[3]);
+        const uint64_t context = buffer(0x800, 11), stream = buffer(4, 9), target = buffer(8, 5), lists = buffer(0x200, 21);
+        at(context), at(context + d[9] - 4), at(lists + 991 - 3), at(target + d[6] - 4), at(stream + d[4] - 4);
+        const uint32_t width = d[2], height = d[3];
+        if (d[25] < width || d[36] < d[25] * height || d[6] < d[36] + d[26] * 2 * (height / 2)) bad("the shown picture does not fit", d[6]);
+        const uint32_t sample = d[25] == d[26] * 2 && hevc && reinterpret_cast<const vcn::HevcMessage *>(codec)->p010 ? 2 : 1;
+        if (d[18] != s[1] || s[1] < width || s[2] < height || s[3] != s[1] * s[2] * sample || s[6] != s[3] / 2 || d[4] % 128) bad("the surfaces are wrong", s[3]);
+        const uint64_t surface = uint64_t(s[9]) << 32 | s[8];
+        at(surface), at(surface + s[3] + s[6] - 4);
+        for (uint32_t i = 0; i < 16; ++i) at((uint64_t(s[26 + i]) << 32 | s[10 + i]) + s[3] + s[6] - 4);
+        ++decoded;
+        if (hevc) return;
+
+        const auto &a = *reinterpret_cast<const vcn::AvcMessage *>(codec);
+        std::vector<uint8_t> coded(d[4]);
+        for (uint32_t i = 0; i < d[4]; i += 4) memcpy(&coded[i], at(stream + i), 4);
+        const auto units = vcn::nal_units(coded.data(), coded.size());
+        if (units.size() != 1 || (a.ppsFlags & 1u << 8)) return bad("not a stream for the simulated decoder", units.size());
+        const uint8_t *nal = &coded[units[0].first];
+        const bool key = (nal[0] & 31) == 5;
+        video::BitReader b(nal + 1, units[0].second - 1, SIZE_MAX);
+        b.ue(), b.ue(), b.ue();
+        if (b.u(a.frameNumBits + 4u) != a.frameNum) bad("the frame number is wrong", a.frameNum);
+        if (key) b.ue();
+        if (int32_t(b.u(a.pocBits + 4u)) != a.poc[0]) bad("the picture's order is wrong", uint32_t(a.poc[0]));
+        b.u(key ? 2 : 3), b.se();
+        const auto sample_of = [&](uint64_t mc) -> uint8_t & { return reinterpret_cast<uint8_t *>(at(mc & ~3ull))[mc & 3]; };
+        const auto put = [&](uint32_t x, uint32_t y, bool chroma, uint8_t v) {
+            sample_of(surface + (chroma ? s[3] : 0) + uint64_t(y) * s[1] + x) = v;
+            sample_of(target + (chroma ? d[36] : 0) + uint64_t(y) * d[25] + x) = v;
+        };
+        if (!key) { // all skipped: the picture before
+            uint32_t last = 16;
+            for (uint32_t i = 0; i < s[7]; ++i)
+                if (a.slots[i] < 16 && a.frameNums[i] + 1 == a.frameNum) last = i;
+            if (last == 16 || b.ue() != width / 16 * (height / 16)) return bad("the last picture is not a reference", a.frameNum);
+            const uint64_t from = uint64_t(s[26 + last]) << 32 | s[10 + last];
+            if (from == surface) bad("a picture goes over its reference", from);
+            for (uint32_t y = 0; y < height * 3 / 2; ++y)
+                for (uint32_t x = 0; x < width; ++x) {
+                    const bool chroma = y >= height;
+                    put(x, chroma ? y - height : y, chroma, sample_of(from + (chroma ? s[3] + uint64_t(y - height) * s[1] : uint64_t(y) * s[1]) + x));
+                }
+            return;
+        }
+        for (uint32_t my = 0; my < height; my += 16)
+            for (uint32_t mx = 0; mx < width; mx += 16) {
+                if (b.ue() != 25) return bad("not a block for the simulated decoder", my);
+                b.skip((8 - b.at() % 8) % 8);
+                for (uint32_t i = 0; i < 256; ++i) put(mx + i % 16, my + i / 16, false, uint8_t(b.u(8)));
+                for (uint32_t c = 0; c < 2; ++c)
+                    for (uint32_t i = 0; i < 64; ++i) put(mx + i % 8 * 2 + c, my / 2 + i / 8, true, uint8_t(b.u(8)));
+            }
     }
     void references(const Package &p, const Session &s) {
         const uint64_t base = uint64_t(p[0]) << 32 | p[1];

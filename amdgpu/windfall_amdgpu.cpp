@@ -46,6 +46,8 @@
 #include <cstring>
 #include <ctime>
 #include <unistd.h>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -519,22 +521,39 @@ volatile uint8_t *map_accel_vram(io_connect_t conn, uint64_t &bytes) {
     return reinterpret_cast<volatile uint8_t *>(addr);
 }
 
-// `video`: serves the card's encoder. Its VRAM comes from the kernel's allocator, as an app's does.
+// `video`: serves the card's encoder and decoder. Its VRAM comes from the kernel's allocator, as an app's does.
 int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
     g_accel = open_accelerator();
     VideoHost host;
     host.vram = bus.vram;
     host.start = [&] { return windfall::amdgpu::gfx11_video(bus, fwDir); };
-    host.allocate = [&](uint64_t bytes, uint64_t &offset) {
-        const uint64_t in[2] = {bytes, 0};
-        uint32_t n = 1;
-        if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, &offset, &n) != KERN_SUCCESS) return false;
+    host.allocate = [&](uint64_t bytes, bool high, uint64_t &offset) {
+        const auto from = [&](uint64_t flags) {
+            const uint64_t in[2] = {bytes, flags};
+            uint32_t n = 1;
+            return IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, &offset, &n) == KERN_SUCCESS;
+        };
+        if (high && from(WF_ALLOC_HIGH)) return true;
+        if (!from(0)) return false;
         if (offset % 4096 == 0 && offset + bytes <= bus.vramSize) return true;
         IOConnectCallScalarMethod(g_accel, WF_SEL_FREE, &offset, 1, nullptr, nullptr);
         return false;
     };
     host.release = [](uint64_t offset) { IOConnectCallScalarMethod(g_accel, WF_SEL_FREE, &offset, 1, nullptr, nullptr); };
-    printf("Serving the video encoder at %s\n", windfall::video::kSocket);
+    if (kernel_caps() & WF_CAP_HOSTALLOC) // each is twice the last one or more, so there are few, and none is given back
+        host.memory = [](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
+            uint64_t out[2] = {};
+            uint32_t n = 2;
+            if (IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTALLOC, &bytes, 1, out, &n) != KERN_SUCCESS) return false;
+            mach_vm_address_t at = 0;
+            mach_vm_size_t size = 0;
+            const bool ok = IOConnectMapMemory64(g_accel, uint32_t(WF_MAP_HOSTALLOC + out[1]) | WF_MAP_CACHED, mach_task_self(), &at, &size,
+                                                 kIOMapAnywhere) == KERN_SUCCESS && size >= bytes;
+            if (!ok) return IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTFREE, &out[1], 1, nullptr, nullptr), false;
+            m = {out[0], bytes, reinterpret_cast<volatile uint8_t *>(at)};
+            return true;
+        };
+    printf("Serving the video encoder and decoder at %s\n", windfall::video::kSocket);
     fflush(stdout);
     return serve_video(host, windfall::video::kSocket);
 }
@@ -576,6 +595,69 @@ int encode_file(const char *path, uint32_t width, uint32_t height, double fps) {
         printf("%s: %u frames, %llu KiB; per frame %.2f ms to the card, %.2f ms to encode and fetch\n", name.c_str(), frames,
                static_cast<unsigned long long>(total >> 10), put / frames, work / frames);
     }
+    return 0;
+}
+
+// `decode`: a stream with start codes (.h264, or .hevc or .h265) through that service, to FILE.yuv: NV12, or P010 if it has
+// 10 bits, in the order in which it is shown.
+int decode_file(const char *path) {
+    using namespace windfall;
+    const std::string name = path;
+    const bool hevc = name.ends_with(".hevc") || name.ends_with(".h265") || name.ends_with(".265");
+    FILE *in = fopen(path, "rb"), *out = fopen((name + ".yuv").c_str(), "wb");
+    if (!in || !out) die("cannot open %s: %s", path, strerror(errno));
+    std::vector<uint8_t> data, slices, part(1 << 20);
+    for (size_t n; (n = fread(part.data(), 1, part.size(), in)) > 0;) data.insert(data.end(), part.data(), part.data() + n);
+    fclose(in);
+    uint64_t bytes = 0;
+    volatile uint8_t *vram = map_accel_vram(open_accelerator(), bytes);
+    std::unique_ptr<video::Stream> stream;
+    if (hevc) stream = std::make_unique<video::HevcStream>();
+    else stream = std::make_unique<video::AvcStream>();
+    std::unique_ptr<video::DecoderClient> client;
+    vcn::CodedFormat format;
+    std::map<int32_t, std::vector<uint8_t>> waiting; // for those that come before them
+    const auto show = [&](size_t keep) {
+        for (; waiting.size() > keep; waiting.erase(waiting.begin())) {
+            const std::vector<uint8_t> &p = waiting.begin()->second;
+            if (fwrite(p.data(), 1, p.size(), out) != p.size()) die("cannot write: %s", strerror(errno));
+        }
+    };
+    const auto now = [] { return double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; };
+    uint32_t frames = 0, bad = 0, skipped = 0;
+    double work = 0, get = 0;
+    for (const auto &units : video::pictures(data, hevc)) {
+        vcn::Picture p;
+        const auto result = stream->picture(units, p, slices);
+        if (result == video::Stream::UNSUPPORTED) die("the card does not decode this kind of stream");
+        if (result != video::Stream::READY) {
+            ++(result == video::Stream::BAD ? bad : skipped);
+            continue;
+        }
+        vcn::CodedFormat f;
+        video::Crop crop;
+        stream->format(f, crop);
+        if (!client || f != format) {
+            client.reset(); // gives its memory back first
+            client = std::make_unique<video::DecoderClient>(vram, bytes), format = f;
+            if (!client->open(f)) die("the video service did not take the stream (is 'windfall-amdgpu video' running?)");
+        }
+        const double t0 = now();
+        if (!client->put(0, slices) || !client->decode(0, p)) die("frame %u failed (see /var/log/windfall.log)", frames);
+        const double t1 = now();
+        if (stream->cut()) show(0);
+        const size_t row = crop.width * (f.bits > 8 ? 2 : 1), luma = row * crop.height;
+        std::vector<uint8_t> &picture = waiting[stream->order()];
+        picture.resize(luma + luma / 2);
+        client->get(0, crop, picture.data(), row, picture.data() + luma, row);
+        work += t1 - t0, get += now() - t1, ++frames;
+        show(16);
+    }
+    show(0);
+    if (fclose(out)) die("cannot write: %s", strerror(errno));
+    if (!frames) die("%s holds no picture that can be decoded", path);
+    printf("%s: %u frames (%u damaged, %u skipped); per frame %.2f ms to decode, %.2f ms to fetch\n", path, frames, bad, skipped,
+           work / frames, get / frames);
     return 0;
 }
 
@@ -1865,6 +1947,7 @@ bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
 int video_service(const windfall::amdgpu::Bus &, const char *) { die("needs macOS"); }
 int encode_file(const char *, uint32_t, uint32_t, double) { die("needs macOS"); }
+int decode_file(const char *) { die("needs macOS"); }
 #endif
 
 void load_rom(Device &dev, const char *path) {
@@ -2852,6 +2935,7 @@ void usage() {
             "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       sudo windfall-amdgpu [--fw DIR] video   (Navi 32: share the video encoder; launchd runs it)\n"
             "       windfall-amdgpu encode FILE.nv12 --size WxH [--fps N]   (no sudo; raw frames to FILE.nv12.h264 and .hevc)\n"
+            "       windfall-amdgpu decode FILE.h264|FILE.hevc   (no sudo; to FILE.h264.yuv: NV12, or P010 with 10 bits)\n"
             "       windfall-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
             "       sudo windfall-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo windfall-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
@@ -3332,18 +3416,21 @@ int main(int argc, char **argv) {
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
         cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready" &&
         cmd != "display-status" && cmd != "display-edid" && cmd != "display-watch" && cmd != "display-link-on" && cmd != "display-link-off" &&
-        cmd != "power" && cmd != "audio" && cmd != "video" && cmd != "encode")
+        cmd != "power" && cmd != "audio" && cmd != "video" && cmd != "encode" && cmd != "decode")
         usage();
     if (cmd == "audio") return play_sound();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
-    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode") != (video.path != nullptr)) usage();
+    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode" || cmd == "decode") !=
+        (video.path != nullptr))
+        usage();
     if (cmd == "fw-check")
         return chip && !strcmp(chip, "navi48")   ? windfall::amdgpu::gfx12_firmware_check(fwDir)
                : chip && !strcmp(chip, "navi32") ? windfall::amdgpu::gfx11_firmware_check(fwDir)
                                                  : windfall::amdgpu::gfx10_firmware_check(fwDir);
     if (cmd == "client-run") return client_run_kernel(video.path, check);
     if (cmd == "encode") return encode_file(video.path, video.w, video.h, video.fps);
+    if (cmd == "decode") return decode_file(video.path);
     if (cmd == "video")
         while (!gpu_running()) sleep(2); // launchd starts both at once
 
