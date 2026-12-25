@@ -7,6 +7,9 @@
 #include "windfall_abi.h"
 #include "windfall_blocks.h"
 #include "windfall_gfx10_pm4.h"
+#if WF_HOST_CAPS & WF_CAP_TURNS
+#include "windfall_turns.hpp"
+#endif
 
 namespace windfall {
 namespace {
@@ -61,6 +64,9 @@ struct Accel {
     const void *hostCtx;
     void (*startDma)();
     wf_block *blocks; // WF_MAX_BLOCKS, sorted by offset
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    Turns *turns;
+#endif
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     Host *hosts; // kMaxHosts
 #endif
@@ -96,12 +102,12 @@ uint8_t &is_root(void *self) { return static_cast<uint8_t *>(self)[kClientRoot];
 
 uint32_t rd(Accel *a, uint32_t reg) { return a->regs.rd32(reg * 4); }
 void wr(Accel *a, uint32_t reg, uint32_t v) { a->regs.wr32(reg * 4, v); }
-uint32_t fence_value(Accel *a) {
+uint32_t fence_value(Accel *a, uint32_t at = 0) {
     if (a->hdpInvalidateReg) { // GFX11 has none
         wr(a, a->hdpInvalidateReg, 1);
         (void)rd(a, a->hdpInvalidateReg);
     }
-    return a->fence.rd32(0);
+    return a->fence.rd32(at);
 }
 
 OSObject *no_factory(const OSMetaClass *) { return nullptr; }
@@ -176,12 +182,24 @@ IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out)
 }
 #endif
 
+#if WF_HOST_CAPS & WF_CAP_TURNS
+// The ring's own count of finished buffers, beside the fence word that windfall-amdgpu's tests used (a cache line on, in
+// the same page): clients see tickets, which other clients' buffers may overtake.
+constexpr uint32_t kTurnFence = 64;
+constexpr uint32_t kFenceBytes = kTurnFence + 4;
+#else
+constexpr uint32_t kFenceBytes = 4;
+#endif
+
 IOReturn client_close(void *self) {
     Accel *a = owner(self);
 #if WF_HOST_CAPS & WF_CAP_SCANOUT_FLIP
     host::scanout_release(a->hostCtx, reinterpret_cast<uintptr_t>(self));
 #endif
     kpi_IOLockLock(a->lock);
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    turn_drop(*a->turns, self);
+#endif
     release(a, self, 0, true);
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     for (unsigned i = 0; a->hosts && i < kMaxHosts; ++i)
@@ -278,7 +296,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     }
     if (!dwords || dwords > (1u << 16) || (dwords & (dwords - 1)) || in[2] >= dwords) return kIOReturnBadArgument;
     a->ready = false;
-    if (!map(a, a->ring, a->ringOffset, in[0], uint32_t(dwords * 4)) || !map(a, a->fence, a->fenceOffset, in[3], 4))
+    if (!map(a, a->ring, a->ringOffset, in[0], uint32_t(dwords * 4)) || !map(a, a->fence, a->fenceOffset, in[3], kFenceBytes))
         return kIOReturnBadArgument;
     a->ringMask = uint32_t(dwords - 1);
     a->wptr = in[2];
@@ -287,6 +305,13 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->clientOffset = in[6];
     a->clientBytes = in[7];
     a->blockCount = 0; // a new GPU start: earlier allocations are gone
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    const bool off = a->turns->off;
+    mem_zero(a->turns, sizeof(Turns)); // and so is what waited
+    a->turns->off = off;
+    a->fence.wr32(kTurnFence, 0);
+    (void)a->fence.rd32(kTurnFence);
+#endif
     a->gfx10 = gfx10;
 #if WF_HOST_CAPS & WF_CAP_CURSOR_FLIP
     a->dcnPipe = a->dcnRate = 0;
@@ -330,9 +355,9 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     return kIOReturnSuccess;
 }
 
-// One INDIRECT_BUFFER and an end-of-pipe fence, padded to 8 dwords as amdgpu does.
-IOReturn submit(Accel *a, uint64_t ib, uint64_t dwords, uint64_t *seq) {
-    if (!dwords || dwords > 0xfffff || (ib & 3)) return kIOReturnBadArgument;
+// One INDIRECT_BUFFER and an end-of-pipe fence, padded to 8 dwords as amdgpu does. The fence stores `value` at the
+// aperture offset `at`. Busy: the ring is full.
+IOReturn emit_ib(Accel *a, uint64_t ib, uint32_t dwords, uint64_t at, uint32_t value) {
     const uint32_t used = uint32_t(a->wptr - rd(a, a->rptrReg)) & a->ringMask;
     if (a->ringMask - used < 32) return kIOReturnBusy;
     auto emit = [a](uint32_t v) { a->ring.wr32(uint32_t(a->wptr++ & a->ringMask) * 4, v); };
@@ -344,19 +369,18 @@ IOReturn submit(Accel *a, uint64_t ib, uint64_t dwords, uint64_t *seq) {
     emit(packet3(kIndirectBuffer, 2));
     emit(uint32_t(ib));
     emit(uint32_t(ib >> 32) & 0xffff);
-    emit(uint32_t(dwords) | (a->gfx10 ? uint32_t(WF10_VMID) << 24 : 0u)); // GFX8: VMID 0
-    const uint64_t fence = a->fbMc + a->fenceOffset;
-    *seq = ++a->seq;
+    emit(dwords | (a->gfx10 ? uint32_t(WF10_VMID) << 24 : 0u)); // GFX8: VMID 0
+    const uint64_t fence = a->fbMc + at;
     if (a->gfx10) {
         uint32_t release[WF10_PACKET_DWORDS];
-        const unsigned n = (a->caps & WF_CAP_GFX12 ? wf12_release : wf10_release)(release, WF10_CACHE_FLUSH_AND_INV_TS, 1, fence, a->seq);
+        const unsigned n = (a->caps & WF_CAP_GFX12 ? wf12_release : wf10_release)(release, WF10_CACHE_FLUSH_AND_INV_TS, 1, fence, value);
         for (unsigned i = 0; i < n; ++i) emit(release[i]);
     } else {
         emit(packet3(kEventWriteEop, 4));
         emit(kEopFlush);
         emit(uint32_t(fence));
         emit((uint32_t(fence >> 32) & 0xffff) | 1u << 29); // DATA_SEL 1: 32-bit value
-        emit(a->seq);
+        emit(value);
         emit(0);
     }
     while (a->wptr & 7) emit(packet3(kNop, 0x3fff));
@@ -372,10 +396,81 @@ IOReturn submit(Accel *a, uint64_t ib, uint64_t dwords, uint64_t *seq) {
     return kIOReturnSuccess;
 }
 
-IOReturn wait(Accel *a, uint32_t seq, uint64_t timeoutUs, uint64_t *last) {
+#if WF_HOST_CAPS & WF_CAP_TURNS
+// Takes note of what the card has finished and gives it what may go next. Holds the lock; true while something is held.
+bool take_turns(Accel *a) {
+    Turns &t = *a->turns;
+    if (!a->ready || (!t.runs && !t.held)) return false;
+    const uint64_t now = host::now_us();
+    if (t.runs) turn_reached(t, fence_value(a, kTurnFence), now);
+    while (TurnQueue *q = turn_next(t, now)) {
+        const TurnJob &j = q->held[q->head];
+        if (emit_ib(a, j.ib, j.dwords, a->fenceOffset + kTurnFence, t.position + 1)) break;
+        turn_started(t, *q, now);
+    }
+    return t.held != 0;
+}
+
+// Nothing interrupts the CPU when a buffer ends, so this thread looks while something is held. A client that waits looks too.
+void turns_thread(void *ctx) {
+    auto *a = static_cast<Accel *>(ctx);
+    host::polling_thread();
+    kpi_IOLockLock(a->lock);
+    for (;;) host::sleep(a->lock, a->turns, take_turns(a) ? 100 : 0);
+}
+
+// A client's ticket is done when its buffer has run. *last: every submission of this client's up to it is done.
+bool ticket_done(Accel *a, const void *client, uint32_t ticket, uint64_t *last) {
+    kpi_IOLockLock(a->lock);
+    const bool held = take_turns(a);
+    const Turns &t = *a->turns;
+    const bool done = !turn_after(ticket, a->seq) && !turn_pending(t, ticket);
+    uint32_t upTo = turn_done(t, client, a->seq);
+    if (done ? turn_after(ticket, upTo) : !turn_after(ticket, upTo)) upTo = done ? ticket : ticket - 1; // another client's
+    *last = upTo;
+    if (held) host::wake(a->lock, a->turns);
+    kpi_IOLockUnlock(a->lock);
+    return done;
+}
+#else
+bool ticket_done(Accel *a, const void *, uint32_t ticket, uint64_t *last) {
+    *last = fence_value(a);
+    return int32_t(uint32_t(*last) - ticket) >= 0;
+}
+#endif
+
+uint32_t next_seq(const Accel *a) { return a->seq + 1 ? a->seq + 1 : 1; } // 0 is no submission to clients
+
+IOReturn submit(Accel *a, [[maybe_unused]] const void *client, uint64_t ib, uint64_t dwords, [[maybe_unused]] bool urgent,
+                uint64_t *seq) {
+    if (!dwords || dwords > 0xfffff || (ib & 3)) return kIOReturnBadArgument;
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    if (!turn_add(*a->turns, client, {ib, host::now_us(), uint32_t(dwords), next_seq(a)}, urgent)) {
+        (void)take_turns(a);
+        return kIOReturnBusy;
+    }
+    *seq = a->seq = next_seq(a);
+    if (take_turns(a)) host::wake(a->lock, a->turns);
+#else
+    if (const IOReturn r = emit_ib(a, ib, uint32_t(dwords), a->fenceOffset, next_seq(a))) return r;
+    *seq = a->seq = next_seq(a);
+#endif
+    return kIOReturnSuccess;
+}
+
+// The newest submission that is done, of this client's or, for one without any on the card, of anyone's.
+uint64_t last_fence(Accel *a, [[maybe_unused]] const void *client) {
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    (void)take_turns(a);
+    return turn_done(*a->turns, client, a->seq);
+#else
+    return fence_value(a);
+#endif
+}
+
+IOReturn wait(Accel *a, const void *client, uint32_t seq, uint64_t timeoutUs, uint64_t *last) {
     for (uint64_t waited = 0;; waited += 50) {
-        *last = fence_value(a);
-        if (int32_t(*last - seq) >= 0) return kIOReturnSuccess;
+        if (ticket_done(a, client, seq, last)) return kIOReturnSuccess;
         if (waited >= timeoutUs) return kIOReturnTimeout;
         if (waited < 2000) kpi_IODelay(50);
         else {
@@ -398,15 +493,16 @@ uint64_t scanout_slot_bytes(const Accel *a) { return a->gfx10 ? 32u << 20 : 8u <
 #endif
 
 // Inputs and outputs per selector (windfall_abi.h); INFO may return 9.
-constexpr uint8_t kIn[WF_SEL_COUNT] = {0, 2, 2, 8, 1, 1, 0, 4, 0, 1, 1, 0, 1, 4};
-constexpr uint8_t kOut[WF_SEL_COUNT] = {7, 1, 1, 0, 1, 0, 7, 0, 2, 2, 0, 4, 2, 1};
+constexpr uint8_t kIn[WF_SEL_COUNT] = {0, 2, 2, 8, 1, 1, 0, 4, 0, 1, 1, 0, 1, 4, 1};
+constexpr uint8_t kOut[WF_SEL_COUNT] = {7, 1, 1, 0, 1, 0, 7, 0, 2, 2, 0, 4, 2, 1, 10};
 constexpr uint32_t kSelMask = 0x3fu | (WF_HOST_CAPS & WF_CAP_IDS ? 1u << WF_SEL_IDS : 0) |
                               (WF_HOST_CAPS & WF_CAP_MIRROR ? 1u << WF_SEL_MIRROR : 0) |
                               (WF_HOST_CAPS & WF_CAP_HOST_WINDOW ? 1u << WF_SEL_HOST : 0) |
                               (WF_HOST_CAPS & WF_CAP_HOSTALLOC ? 3u << WF_SEL_HOSTALLOC : 0) |
                               (WF_HOST_CAPS & WF_CAP_SCANOUT ? 1u << WF_SEL_SCANOUT : 0) |
                               (WF_HOST_CAPS & WF_CAP_DISPLAY ? 1u << WF_SEL_DISPLAY : 0) |
-                              (WF_HOST_CAPS & WF_CAP_VGA ? 1u << WF_SEL_VGA : 0);
+                              (WF_HOST_CAPS & WF_CAP_VGA ? 1u << WF_SEL_VGA : 0) |
+                              (WF_HOST_CAPS & WF_CAP_TURNS ? 1u << WF_SEL_TURNS : 0);
 
 IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                        OSObject *, void *) {
@@ -418,7 +514,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     const uint64_t *in = args->scalarInput;
     uint64_t *out = args->scalarOutput;
     constexpr uint32_t kRootOnly = 1u << WF_SEL_HANDOFF | 1u << WF_SEL_MIRROR | 1u << WF_SEL_SCANOUT | 1u << WF_SEL_DISPLAY |
-                                   1u << WF_SEL_VGA;
+                                   1u << WF_SEL_VGA | 1u << WF_SEL_TURNS;
     if (kRootOnly >> selector & 1 && !is_root(self))
         return kIOReturnNotPrivileged;
     if (selector == WF_SEL_MIRROR && !(a->caps & WF_CAP_MIRROR)) return kIOReturnBadArgument;
@@ -556,21 +652,37 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     }
 #endif
     if (selector && selector != WF_SEL_HANDOFF && !a->ready) return kIOReturnNotReady;
-    if (selector == WF_SEL_WAIT) return wait(a, uint32_t(in[0]), in[1], out); // no lock: reads only
+    if (selector == WF_SEL_WAIT) return wait(a, self, uint32_t(in[0]), in[1], out); // takes the lock itself
     kpi_IOLockLock(a->lock);
     IOReturn r = kIOReturnSuccess;
     if (selector == WF_SEL_INFO) {
         const uint64_t info[9] = {a->ready, a->vramBytes, a->vramMiB, a->fbMc, a->clientOffset, a->clientBytes,
-                                  a->ready ? fence_value(a) : 0, WF_ABI_VERSION, a->caps};
+                                  a->ready ? last_fence(a, self) : 0, WF_ABI_VERSION, a->caps};
         const unsigned n = outCapacity >= 9 ? 9 : 7;
         for (unsigned i = 0; i < n; ++i) out[i] = info[i];
         args->scalarOutputCount = n;
     } else if (selector == WF_SEL_SUBMIT) {
-        r = submit(a, in[0], in[1], out);
+        r = submit(a, self, in[0], in[1], args->scalarInputCount > 2 && in[2] & WF_SUBMIT_URGENT && is_root(self), out);
     } else if (selector == WF_SEL_ALLOC) {
         r = alloc(a, self, in[0], args->scalarInputCount > 1 ? in[1] : 0, out);
     } else if (selector == WF_SEL_FREE) {
         release(a, self, in[0], false);
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    } else if (selector == WF_SEL_TURNS) {
+        Turns &t = *a->turns;
+        if (in[0] > WF_TURNS_OFF) {
+            r = kIOReturnBadArgument;
+        } else {
+            if (in[0]) t.off = in[0] == WF_TURNS_OFF;
+            (void)take_turns(a);
+            out[0] = !t.off, out[1] = t.held;
+            for (unsigned i = 0; i < 2; ++i) { // the urgent ones first
+                TurnStats &s = t.stats[1 - i];
+                out[2 + 4 * i] = s.jobs, out[3 + 4 * i] = s.queuedUs, out[4 + 4 * i] = s.longestUs, out[5 + 4 * i] = s.gpuUs;
+                s = {};
+            }
+        }
+#endif
 #if WF_HOST_CAPS & WF_CAP_HOSTALLOC
     } else if (selector == WF_SEL_HOSTALLOC) {
         r = host_alloc(a, self, in[0], out);
@@ -858,6 +970,11 @@ void publish(const Card &card) noexcept {
     a->vramCpu = card.vramCpu;
     a->vramBytes = card.vramBytes;
     a->vramMiB = card.vramMiB;
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    a->turns = static_cast<Turns *>(kpi_IOMallocData(sizeof(Turns)));
+    if (!a->turns) return;
+    mem_zero(a->turns, sizeof(Turns));
+#endif
     if (!a->lock || !a->blocks || !a->regs.map(card.regsCpu, card.regsBytes) || !prepare(a, gpu)) {
         klog(WF_HOST_LOG "WindfallAccelerator not published\n");
         return;
@@ -899,6 +1016,9 @@ void publish(const Card &card) noexcept {
     }
     if (!kpi_IOService_attach(svc, card.nub)) return;
     (void)kpi_IOService_start(svc, card.nub);
+#if WF_HOST_CAPS & WF_CAP_TURNS
+    a->turns->off = !host::start_thread(turns_thread, a); // without it, whatever is held waits for the next call
+#endif
     kpi_IOService_registerService(svc, 0);
     klog(WF_HOST_LOG "WindfallAccelerator published (%s)\n", gpu ? "IOGPU" : "IOAccelerator");
 }
@@ -906,7 +1026,7 @@ void publish(const Card &card) noexcept {
 #if WF_HOST_CAPS & WF_CAP_VGA
 bool frame_done(void *ctx, uint32_t seq, uint32_t timeoutUs) noexcept {
     uint64_t last;
-    return wait(static_cast<Accel *>(ctx), seq, timeoutUs, &last) == kIOReturnSuccess;
+    return wait(static_cast<Accel *>(ctx), nullptr, seq, timeoutUs, &last) == kIOReturnSuccess;
 }
 #endif
 

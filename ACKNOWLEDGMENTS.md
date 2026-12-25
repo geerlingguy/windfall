@@ -11,6 +11,9 @@
   `amdgpu/vcn_encode.hpp` follows radeonsi's video encoder code, and `amdgpu/vcn_decode.hpp` its `ac_vcn_dec.c`.
 - **nvenc** (github.com/mickys/nvenc, MIT) and WebKit's `CMBaseObjectSPI.h` and `VTVideoDecoderSPI.h`: what a VideoToolbox
   encoder and decoder look like, for `video/encoder_mac.cpp` and `video/decoder_mac.cpp`.
+- **AMDRadeonRDNA4** (github.com/RX4Darwin/AMDRadeonRDNA4, BSD 3-Clause, copyright (c) 2026 Sunneva N. Mariu): its
+  measurements of queues on an RX 9070 XT (`docs/mes-plan.md`, `docs/gpu-parallel-plan.md`) decided the design in
+  [docs/gpu-queues.md](docs/gpu-queues.md). No code of it is used.
 - **Project Malum** (github.com/Cam396/ProjectMalum): the arm64e slice method and the macOS-without-SDK build ideas
   used by `metal/build-zig.sh`.
 - **Pectin** (github.com/Cosmo/pectin) and **macos-on-ampere**: the hosts Windfall came from.

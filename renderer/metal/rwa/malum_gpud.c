@@ -2645,6 +2645,9 @@ int main(int argc, char **argv) {
     if (keeper < 0) return 1;
 #endif
 
+#if TARGET_ALTRA
+    if (!warm_of) setenv("AC_WINDFALL_URGENT", "1", 0); /* this one draws the screen: ahead of the apps' work */
+#endif
     char why[512] = "";
     dev = rwa_device_open(why, sizeof why);
     if (!dev) {
