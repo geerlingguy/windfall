@@ -83,6 +83,8 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/linked.sh
       - name: Compare-exchange
         run: LLVM_CONFIG=llvm-config-21 aco/test/atomics.sh
+      - name: Conversions and math functions
+        run: LLVM_CONFIG=llvm-config-21 aco/test/values.sh
       - uses: actions/cache@v4
         with:
           path: |

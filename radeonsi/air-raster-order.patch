@@ -1,0 +1,122 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -9767,6 +9767,8 @@
+              ? _mesa_shader_stage_to_string(render->finfo.stage) : "non-fragment");
+       goto fail;
+    }
++   if (device->screen->caps.fragment_shader_interlock)
++      air_order_fragments(fs, &render->finfo);
+    slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
+    count_resources(&render->finfo, render->frag_slots, &out.fragment_buffers,
+                    &out.fragment_textures, &out.fragment_samplers);
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -8665,3 +8665,94 @@
+       *error = NULL;
+    return c.nir;
+ }
++
++/* whether the instruction reads or writes memory that fragments share; a sample only counts where a group is on a texture */
++static bool
++shares_memory(const nir_instr *instr, bool textures)
++{
++   if (instr->type == nir_instr_type_tex)
++      return textures;
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   const nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
++   switch (i->intrinsic) {
++   case nir_intrinsic_load_deref:
++   case nir_intrinsic_store_deref:
++      return nir_deref_mode_may_be(nir_src_as_deref(i->src[0]), nir_var_mem_ssbo | nir_var_mem_global | nir_var_image);
++   case nir_intrinsic_store_output:
++   case nir_intrinsic_demote:
++   case nir_intrinsic_demote_if:
++   case nir_intrinsic_terminate:
++   case nir_intrinsic_terminate_if:
++      return false;
++   default:
++      /* what may not be moved: loads of memory that changes, stores and atomics */
++      return !(nir_intrinsic_infos[i->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER);
++   }
++}
++
++static bool
++node_shares_memory(nir_cf_node *node, bool textures)
++{
++   if (node->type == nir_cf_node_block) {
++      nir_foreach_instr(instr, nir_cf_node_as_block(node))
++         if (shares_memory(instr, textures))
++            return true;
++      return false;
++   }
++   nir_foreach_block_in_cf_node(block, node)
++      if (node_shares_memory(&block->cf_node, textures))
++         return true;
++   return false;
++}
++
++void
++air_order_fragments(nir_shader *nir, const struct air_shader_info *info)
++{
++   if (!info->raster_order_groups || nir->info.stage != MESA_SHADER_FRAGMENT)
++      return;
++   bool textures = false;
++   for (unsigned i = 0; i < info->num_resources; i++)
++      textures |= info->resources[i].raster_order_group >= 0 && info->resources[i].kind == AIR_RESOURCE_TEXTURE;
++
++   /* outside every branch and loop, as the hardware wants it: a wave enters and leaves once */
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_cf_node *first = NULL, *last = NULL;
++   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
++      if (!node_shares_memory(node, textures))
++         continue;
++      first = first ? first : node;
++      last = node;
++   }
++   if (!first)
++      return;
++   nir_cursor begin = nir_before_cf_node(first), end = nir_after_cf_node_and_phis(last);
++   if (first->type == nir_cf_node_block) {
++      nir_foreach_instr(instr, nir_cf_node_as_block(first)) {
++         if (shares_memory(instr, textures)) {
++            begin = nir_before_instr(instr);
++            break;
++         }
++      }
++   }
++   if (last->type == nir_cf_node_block) {
++      nir_foreach_instr_reverse(instr, nir_cf_node_as_block(last)) {
++         if (shares_memory(instr, textures)) {
++            end = nir_after_instr(instr);
++            break;
++         }
++      }
++   }
++
++   const nir_variable_mode memory = nir_var_mem_ssbo | nir_var_mem_global | nir_var_image;
++   nir_builder b = nir_builder_at(end);
++   nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_QUEUE_FAMILY,
++               .memory_semantics = NIR_MEMORY_RELEASE, .memory_modes = memory);
++   nir_end_invocation_interlock(&b);
++   b.cursor = begin;
++   nir_begin_invocation_interlock(&b);
++   nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_QUEUE_FAMILY,
++               .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = memory);
++   nir->info.fs.pixel_interlock_ordered = true;
++   nir_progress(true, impl, nir_metadata_control_flow);
++}
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -375,6 +375,11 @@
+                        const nir_shader_compiler_options *nir_options,
+                        struct air_shader_info *info, const char **error);
+ 
++/* Metal's raster order groups: overlapping fragments run what is between the shader's first and last access to memory
++ * one after another, in the order of their primitives. It covers all memory and not one group, which orders more than
++ * the shader asks for. For a driver with fragment_shader_interlock; does nothing to a shader without such a group. */
++void air_order_fragments(nir_shader *nir, const struct air_shader_info *info);
++
+ /* The function constants the module declares, with .bits zero: a caller
+  * fills in the values it will specialize with. Returns how many there are.
+  */

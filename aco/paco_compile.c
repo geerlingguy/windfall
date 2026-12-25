@@ -193,6 +193,38 @@ lower_grid_size(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* The threadgroups at the grid's far edges hold fewer threads: [[threads_per_threadgroup]] says how many, and their
+ * indices, like the wave's lanes, count only the threads that are there. */
+static bool
+lower_partial_groups(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct lower_state *st = data;
+   const bool index = in->intrinsic == nir_intrinsic_load_local_invocation_index;
+   if (!index && in->intrinsic != nir_intrinsic_load_workgroup_size)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   const uint16_t *full = b->shader->info.workgroup_size;
+   nir_def *id = nir_load_workgroup_id(b), *grid = ac_nir_load_arg(b, st->args, st->grid), *size[3], *res;
+   for (unsigned i = 0; i < 3; i++) {
+      nir_def *left = nir_isub(b, nir_channel(b, grid, i), nir_imul_imm(b, nir_channel(b, id, i), full[i]));
+      size[i] = full[i] == 1 ? nir_imm_int(b, 1) : nir_umin(b, left, nir_imm_int(b, full[i]));
+   }
+   if (index) {
+      nir_def *local = nir_load_local_invocation_id(b);
+      res = nir_channel(b, local, 0);
+      if (full[1] > 1 || full[2] > 1) {
+         nir_def *row = nir_channel(b, local, 1);
+         if (full[2] > 1)
+            row = nir_iadd(b, row, nir_imul(b, nir_channel(b, local, 2), size[1]));
+         res = nir_iadd(b, res, nir_imul(b, row, size[0]));
+      }
+   } else {
+      res = nir_u2uN(b, nir_vec(b, size, 3), in->def.bit_size);
+   }
+   nir_def_replace(&in->def, res);
+   return true;
+}
+
 /* ---- textures ---- */
 
 /* A descriptor of the binding table: 8 dwords (texture) or 4 (sampler) */
@@ -214,13 +246,29 @@ texture_descriptor(nir_builder *b, struct lower_state *st, unsigned slot)
    return load_descriptor(b, st, paco_texture_offset(&st->layout, slot), 8);
 }
 
+/* backend_flags of a sample that ignores its sampler's filters */
+#define SAMPLE_POINT 1u
+
+static void
+inline_sampler_descriptor(const struct mf_air_info *air, unsigned slot, bool point, uint32_t d[4])
+{
+   struct paco_sampler s;
+   paco_inline_sampler(air->inline_sampler_bits[slot - MF_AIR_INLINE_SAMPLER_BASE], &s);
+   if (point) {
+      s.mag_linear = s.min_linear = false;
+      s.max_aniso = 1;
+      s.mip = s.mip ? 1 : 0;
+   }
+   paco_sampler_descriptor(&s, d);
+}
+
 static nir_def *
-sampler_descriptor(nir_builder *b, struct lower_state *st, unsigned slot)
+sampler_descriptor(nir_builder *b, struct lower_state *st, unsigned slot, bool point)
 {
    if (slot >= MF_AIR_INLINE_SAMPLER_BASE &&
        slot - MF_AIR_INLINE_SAMPLER_BASE < st->air->inline_sampler_count) {
       uint32_t d[4];
-      paco_inline_sampler_descriptor(st->air->inline_sampler_bits[slot - MF_AIR_INLINE_SAMPLER_BASE], d);
+      inline_sampler_descriptor(st->air, slot, point, d);
       return nir_imm_ivec4(b, (int)d[0], (int)d[1], (int)d[2], (int)d[3]);
    }
    if (slot >= PACO_SAMPLER_SLOTS || !(st->layout.sampler_mask >> slot & 1)) {
@@ -247,6 +295,114 @@ note_image_stores(nir_builder *b, nir_intrinsic_instr *in, void *data)
        nir_src_as_uint(in->src[0]) < PACO_TEXTURE_SLOTS)
       st->layout.texture_write_mask |= 1u << nir_src_as_uint(in->src[0]);
    return false;
+}
+
+/* A tex instruction about t's texture, with n sources */
+static nir_tex_instr *
+like_tex(nir_builder *b, const nir_tex_instr *t, nir_texop op, nir_alu_type type, unsigned n)
+{
+   nir_tex_instr *r = nir_tex_instr_create(b->shader, n);
+   r->op = op;
+   r->sampler_dim = t->sampler_dim;
+   r->is_array = t->is_array;
+   r->dest_type = type;
+   r->texture_index = t->texture_index;
+   r->sampler_index = t->sampler_index;
+   return r;
+}
+
+static nir_def *
+insert_tex(nir_builder *b, nir_tex_instr *t, unsigned components)
+{
+   nir_def_init(&t->instr, &t->def, components, 32);
+   nir_builder_instr_insert(b, &t->instr);
+   return &t->def;
+}
+
+/* whether the bound texture has a format of the class */
+static nir_def *
+format_is(nir_builder *b, nir_def *desc, enum paco_format_class class)
+{
+   uint32_t f[32];
+   const unsigned n = paco_format_fields(class, f);
+   nir_def *have = nir_iand_imm(b, nir_channel(b, desc, 1), paco_format_field_mask());
+   nir_def *is = nir_imm_false(b);
+   for (unsigned i = 0; i < n; i++)
+      is = nir_ior(b, is, nir_ieq_imm(b, have, f[i]));
+   return is;
+}
+
+/* filter::bicubic in a shader's own sampler. The cards don't have it, so read the 4x4 texels one by one and weigh them
+ * as an M3 Max does: a Catmull-Rom spline over fractions in 1/256 steps, clamped to the format's range. 32-bit floats
+ * and 1D, 3D and cube textures get the linear filter there as well. */
+static bool
+lower_bicubic(nir_builder *b, nir_tex_instr *t, void *data)
+{
+   const struct mf_air_info *air = data;
+   if ((t->op != nir_texop_txl && t->op != nir_texop_tex) || t->sampler_dim != GLSL_SAMPLER_DIM_2D || t->is_shadow ||
+       t->sampler_index < MF_AIR_INLINE_SAMPLER_BASE ||
+       t->sampler_index - MF_AIR_INLINE_SAMPLER_BASE >= air->inline_sampler_count ||
+       !paco_inline_sampler_is_bicubic(air->inline_sampler_bits[t->sampler_index - MF_AIR_INLINE_SAMPLER_BASE]))
+      return false;
+   struct paco_sampler smp;
+   paco_inline_sampler(air->inline_sampler_bits[t->sampler_index - MF_AIR_INLINE_SAMPLER_BASE], &smp);
+   b->cursor = nir_before_instr(&t->instr);
+   nir_def *coord = nir_get_tex_src(t, nir_tex_src_coord), *offset = nir_get_tex_src(t, nir_tex_src_offset);
+   nir_def *lod = nir_get_tex_src(t, nir_tex_src_lod), *level = nir_imm_int(b, 0);
+   if (smp.mip && lod) {
+      nir_def *levels = insert_tex(b, like_tex(b, t, nir_texop_query_levels, nir_type_int32, 0), 1);
+      lod = nir_fmin(b, nir_fmax(b, lod, nir_imm_float(b, smp.lod_min)), nir_imm_float(b, smp.lod_max));
+      level = nir_iclamp(b, nir_f2i32(b, nir_fround_even(b, lod)), nir_imm_int(b, 0), nir_iadd_imm(b, levels, -1));
+   }
+   nir_tex_instr *q = like_tex(b, t, nir_texop_txs, nir_type_int32, 1);
+   q->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
+   nir_def *size = nir_i2f32(b, nir_trim_vector(b, insert_tex(b, q, t->is_array ? 3 : 2), 2));
+   nir_def *desc = insert_tex(b, like_tex(b, t, nir_texop_descriptor_amd, nir_type_uint32, 0), 8);
+   nir_def *linear = format_is(b, desc, PACO_FORMAT_FLOAT32);
+
+   nir_def *pos = nir_trim_vector(b, coord, 2);
+   if (!smp.unnormalized)
+      pos = nir_fmul(b, pos, size);
+   pos = nir_fmul_imm(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fadd_imm(b, pos, -0.5), 256.0), 0.5)), 1.0 / 256.0);
+   nir_def *base = nir_ffloor(b, pos), *f = nir_fsub(b, pos, base);
+   if (offset)
+      base = nir_fadd(b, base, nir_i2f32(b, nir_trim_vector(b, offset, 2)));
+   nir_def *f2 = nir_fmul(b, f, f), *f3 = nir_fmul(b, f2, f), *zero = nir_imm_float(b, 0.0f);
+   nir_def *g = nir_fsub_imm(b, 1.0, f);
+   nir_def *w[4] = {
+      /* (-f^3 + 2f^2 - f) / 2, (3f^3 - 5f^2 + 2) / 2, (-3f^3 + 4f^2 + f) / 2, (f^3 - f^2) / 2 */
+      nir_bcsel(b, linear, zero, nir_fmul_imm(b, nir_fmul(b, f, nir_fmul(b, g, g)), -0.5)),
+      nir_bcsel(b, linear, g, nir_fadd_imm(b, nir_fsub(b, nir_fmul_imm(b, f3, 1.5), nir_fmul_imm(b, f2, 2.5)), 1.0)),
+      nir_bcsel(b, linear, f, nir_fmul_imm(b, nir_fadd(b, nir_fsub(b, nir_fmul_imm(b, f2, 4.0), nir_fmul_imm(b, f3, 3.0)), f), 0.5)),
+      nir_bcsel(b, linear, zero, nir_fmul_imm(b, nir_fmul(b, f2, g), -0.5)),
+   };
+   nir_def *sum = NULL;
+   for (unsigned y = 0; y < 4; y++) {
+      nir_def *row = NULL;
+      for (unsigned x = 0; x < 4; x++) {
+         nir_def *at = nir_fadd(b, base, nir_imm_vec2(b, x - 0.5f, y - 0.5f));
+         if (!smp.unnormalized)
+            at = nir_fdiv(b, at, size);
+         if (t->is_array)
+            at = nir_vec3(b, nir_channel(b, at, 0), nir_channel(b, at, 1), nir_channel(b, coord, 2));
+         nir_tex_instr *s = like_tex(b, t, nir_texop_txl, nir_type_float32, 2);
+         s->coord_components = at->num_components;
+         s->backend_flags = SAMPLE_POINT;
+         s->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
+         s->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_i2f32(b, level));
+         nir_def *v = nir_fmul(b, insert_tex(b, s, 4), nir_channel(b, w[x], 0));
+         row = row ? nir_fadd(b, row, v) : v;
+      }
+      row = nir_fmul(b, row, nir_channel(b, w[y], 1));
+      sum = sum ? nir_fadd(b, sum, row) : row;
+   }
+   sum = nir_bcsel(b, format_is(b, desc, PACO_FORMAT_UNORM), nir_fsat(b, sum), sum);
+   nir_def *one = nir_imm_float(b, 1.0f);
+   sum = nir_bcsel(b, format_is(b, desc, PACO_FORMAT_SNORM), nir_fmax(b, nir_fmin(b, sum, one), nir_fneg(b, one)), sum);
+   if (t->def.bit_size == 16)
+      sum = nir_f2f16(b, sum);
+   nir_def_replace(&t->def, nir_trim_vector(b, sum, t->def.num_components));
+   return true;
 }
 
 static bool
@@ -287,7 +443,8 @@ lower_textures(nir_builder *b, nir_instr *instr, void *data)
       st->fail = "unfiltered reads of a cube texture"; /* those need a 2D array descriptor */
    nir_tex_instr_add_src(t, nir_tex_src_texture_handle, texture_descriptor(b, st, slot));
    if (nir_tex_instr_need_sampler(t))
-      nir_tex_instr_add_src(t, nir_tex_src_sampler_handle, sampler_descriptor(b, st, t->sampler_index));
+      nir_tex_instr_add_src(t, nir_tex_src_sampler_handle, sampler_descriptor(b, st, t->sampler_index, t->backend_flags & SAMPLE_POINT));
+   t->backend_flags = 0;
    t->texture_index = t->sampler_index = 0;
    return true;
 }
@@ -346,22 +503,38 @@ shuffle32(nir_builder *b, nir_def *v, nir_def *lane)
    return nir_shuffle(b, v, src);
 }
 
-/* Hillis-Steele scan inside a SIMD-group (Metal's simd_prefix_*) */
+/* Metal's simd_prefix_* over the active lanes: each lane takes in the result of the lane it points to, then points
+ * to where that one pointed. Where all threads get, that is 1, 2, 4... lanes down; elsewhere (divergent) the lanes
+ * between are skipped, since a shuffle from an inactive lane reads garbage. */
 static nir_def *
-scan32(nir_builder *b, nir_def *v, nir_op op, bool exclusive)
+scan32(nir_builder *b, nir_def *v, nir_op op, bool exclusive, bool divergent)
 {
    nir_def *l = nir_iand_imm(b, lane64(b), 31);
    nir_def *ident = nir_build_imm(b, 1, v->bit_size, (nir_const_value[]){nir_alu_binop_identity(op, v->bit_size)});
-   nir_def *x = v;
+   nir_def *x = v, *prev = NULL, *first = NULL;
+   if (divergent) {
+      nir_def *below = nir_iand(b, ballot32(b, nir_imm_true(b)),
+                                nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), l), -1));
+      prev = nir_ufind_msb(b, below); /* -1: none */
+      first = prev;
+   }
    for (unsigned d = 1; d < 32; d *= 2) {
-      nir_def *y = shuffle32(b, x, nir_iadd_imm(b, l, -(int)d));
-      y = nir_bcsel(b, nir_uge_imm(b, l, d), y, ident);
+      nir_def *from = divergent ? prev : nir_iadd_imm(b, l, -(int)d);
+      nir_def *ok = divergent ? nir_ige_imm(b, prev, 0) : nir_uge_imm(b, l, d);
+      if (divergent)
+         from = nir_bcsel(b, ok, from, l);
+      nir_def *y = nir_bcsel(b, ok, shuffle32(b, x, from), ident);
       x = nir_build_alu2(b, op, x, y);
+      if (divergent)
+         prev = nir_bcsel(b, ok, shuffle32(b, prev, from), prev);
    }
    if (!exclusive)
       return x;
-   nir_def *y = shuffle32(b, x, nir_iadd_imm(b, l, -1));
-   return nir_bcsel(b, nir_uge_imm(b, l, 1), y, ident);
+   nir_def *from = divergent ? first : nir_iadd_imm(b, l, -1);
+   nir_def *ok = divergent ? nir_ige_imm(b, first, 0) : nir_uge_imm(b, l, 1);
+   if (divergent)
+      from = nir_bcsel(b, ok, from, l);
+   return nir_bcsel(b, ok, shuffle32(b, x, from), ident);
 }
 
 /* MPS's convolutions store float4s 20 bytes apart in threadgroup memory and call them 16-byte aligned; GFX8's 64- and
@@ -396,7 +569,13 @@ lower_simd32(nir_builder *b, nir_intrinsic_instr *in, void *data)
       res = nir_ushr_imm(b, nir_load_local_invocation_index(b), 5);
       break;
    case nir_intrinsic_load_num_subgroups:
-      res = nir_imm_int(b, (int)((st->wg + 31) / 32));
+      if (st->wg <= 32) {
+         res = nir_imm_int(b, 1);
+      } else {
+         nir_def *size = nir_load_workgroup_size(b); /* lower_partial_groups */
+         nir_def *n = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)), nir_channel(b, size, 2));
+         res = nir_ushr_imm(b, nir_iadd_imm(b, n, 31), 5);
+      }
       break;
    case nir_intrinsic_reduce: {
       const unsigned cl = nir_intrinsic_cluster_size(in);
@@ -406,11 +585,15 @@ lower_simd32(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return true;
    }
    case nir_intrinsic_inclusive_scan:
-   case nir_intrinsic_exclusive_scan:
-      if (in->def.num_components != 1)
-         return false; /* air2nir scans scalars */
-      res = scan32(b, in->src[0].ssa, nir_intrinsic_reduction_op(in), in->intrinsic == nir_intrinsic_exclusive_scan);
+   case nir_intrinsic_exclusive_scan: {
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < in->def.num_components; i++)
+         c[i] = scan32(b, nir_channel(b, in->src[0].ssa, i), nir_intrinsic_reduction_op(in),
+                       in->intrinsic == nir_intrinsic_exclusive_scan,
+                       in->instr.block->cf_node.parent->type != nir_cf_node_function);
+      res = nir_vec(b, c, in->def.num_components);
       break;
+   }
    case nir_intrinsic_shuffle:
       res = shuffle32(b, in->src[0].ssa, in->src[1].ssa);
       break;
@@ -810,6 +993,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
                   .lower_lod_zero_width = true,
                   .lower_invalid_implicit_lod = true,
                });
+      NIR_PASS(_, s, nir_shader_tex_pass, lower_bicubic, nir_metadata_control_flow, (void *)&air);
       NIR_PASS(_, s, nir_shader_intrinsics_pass, note_image_stores, nir_metadata_all, &st);
       NIR_PASS(_, s, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &st);
       if (st.fail) {
@@ -828,6 +1012,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    }
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_buffers, nir_metadata_control_flow, &st);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_grid_size, nir_metadata_control_flow, &st);
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_partial_groups, nir_metadata_control_flow, &st);
    nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);
    NIR_PASS(_, s, nir_lower_system_values);
