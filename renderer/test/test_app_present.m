@@ -12,8 +12,13 @@ static char seen[256]; /* what happened, in order */
 static void note(const char *what) { strcat(strcat(seen, seen[0] ? " " : ""), what); }
 static double app_now(void) { return 0; }
 static void app_log(const char *what) { (void)what; note("gave-up"); }
-#define ravyn_invoke_block1(block, arg) ((void)(block), note("scheduled"))
-#define dispatch_async(...) ((void)0)
+#define ravyn_invoke_block1(block, arg) note(((Handler *)(block))->_name)
+#define dispatch_async(queue, block) (block)()
+#define os_sync_wake_by_address_all(...) ((void)0)
+/* for blocks that are called where they are written, never copied */
+void *_NSConcreteStackBlock[32];
+void _Block_object_assign(void *to, const void *from, int flags) { (void)to, (void)from, (void)flags; }
+void _Block_object_dispose(const void *what, int flags) { (void)what, (void)flags; }
 
 #define MA_ORDER_LOCK() ((void)0)
 #define MA_ORDER_UNLOCK() ((void)0)
@@ -22,6 +27,11 @@ static void app_log(const char *what) { (void)what; note("gave-up"); }
 #define MA_ORDER_NOW() 0
 #include "../metal/malum_app_order.h"
 
+/* an app's handler, which holds its command buffer until it is released */
+@interface Handler : Object { @public const char *_name; int _released; } @end
+@implementation Handler
+- (void)release { _released++; }
+@end
 @interface Thing : Object { @public void *_surface; } @end
 @implementation Thing
 - (BOOL)respondsToSelector:(SEL)s { return class_respondsToSelector(object_getClass(self), s); }
@@ -38,7 +48,7 @@ static void app_log(const char *what) { (void)what; note("gave-up"); }
 - (void)setSignaledValue:(uint64_t)v { note("signal"); }
 @end
 
-@interface Queue : Object { @public uint32_t _stalled; } @end
+@interface Queue : Object { @public uint32_t _stalled; id _tell; } @end
 @implementation Queue
 @end
 
@@ -73,22 +83,26 @@ static void check(const char *name, int surface, int wrote, int kind, uint64_t v
     t->_surface = surface ? t : NULL;
     c->_refs[0] = make("Thing"), c->_wrote[0] = 1; /* a buffer, written */
     c->_refs[1] = t, c->_wrote[1] = wrote, c->_nrefs = 2;
-    c->_status = 2, c->_nsched = c->_npresent = 1, c->_present[0] = t, c->_n = 16;
+    c->_status = 2, c->_nsched = c->_ncomp = c->_npresent = 1, c->_present[0] = t, c->_n = 16;
+    Handler *scheduled = make("Handler"), *completed = make("Handler");
+    scheduled->_name = "scheduled", completed->_name = "completed";
+    c->_scheduled[0] = scheduled, c->_completed[0] = completed;
     if (kind >= 0) c->_nacts = 1, c->_acts[0] = (struct app_act){8, kind, e, value};
     c->_queue = make("Queue");
     ma_order_add(&c->_order, &c->_queue->_stalled, &(struct ma_order_use){7, wrote}, surface);
     seen[0] = 0;
     [c execute];
-    int ok = !strcmp(seen, want) && c->_status == 4 && c->_freed == 1 && !c->_queue->_stalled;
+    int ok = !strcmp(seen, want) && c->_status == 4 && c->_freed == 1 && !c->_queue->_stalled &&
+             scheduled->_released == 1 && completed->_released == 1 && !c->_nsched && !c->_ncomp;
     printf("%s %s: %s\n", ok ? "ok  " : "FAIL", name, seen);
     failed |= !ok;
 }
 int main(void) {
-    check("draws into a surface", 1, 1, -1, 0, "run scheduled present");
-    check("only reads a surface", 1, 0, -1, 0, "scheduled run(scheduled) present");
-    check("no surface", 0, 1, -1, 0, "scheduled run(scheduled) present");
-    check("waits for a past event", 1, 1, 0, 0, "run run scheduled present");
-    check("waits for an app that waits for it", 1, 1, 0, 1, "run scheduled run(scheduled) present");
-    check("signals an event", 1, 1, 1, 1, "run signal run scheduled present");
+    check("draws into a surface", 1, 1, -1, 0, "run scheduled present completed");
+    check("only reads a surface", 1, 0, -1, 0, "scheduled run(scheduled) present completed");
+    check("no surface", 0, 1, -1, 0, "scheduled run(scheduled) present completed");
+    check("waits for a past event", 1, 1, 0, 0, "run run scheduled present completed");
+    check("waits for an app that waits for it", 1, 1, 0, 1, "run scheduled run(scheduled) present completed");
+    check("signals an event", 1, 1, 1, 1, "run signal run scheduled present completed");
     return failed;
 }
