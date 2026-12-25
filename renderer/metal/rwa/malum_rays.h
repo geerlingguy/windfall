@@ -320,6 +320,7 @@ static const char *rays_build_primitive(const struct rays_geometry *g, uint32_t 
     for (uint32_t i = 0; i < geometries && !wrong; i++) {
         int kind = RAYS_FLOAT, components = 3;
         uint32_t bytes;
+        if (!g[i].count) continue;
         if (!g[i].boxes && !rays_format(g[i].format, &kind, &components, &bytes)) wrong = "vertices in a format they can't have";
         float m[12];
         if (g[i].transform) memcpy(m, g[i].transform, sizeof m);

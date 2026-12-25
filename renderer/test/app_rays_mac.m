@@ -230,8 +230,9 @@ static int speed(void) {
     if (!a) return 1;
     printf("speed: %u triangles built in %.1f ms\n", count, ([NSDate timeIntervalSinceReferenceDate] - from) * 1e3);
     *(uint32_t *)((uint8_t *)all.contents + AT_SETTINGS) = 0;
-    double best = 1e9;
-    for (int i = 0; i < 5; i++) {
+    /* once, and nine times in one command buffer: the difference is without the copies of the app's memory that Windfall makes for each */
+    double best[2] = {1e9, 1e9};
+    for (int i = 0; i < 10; i++) {
         id<MTLCommandBuffer> c = [queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
         [e setComputePipelineState:kernel(@"closest")];
@@ -240,14 +241,15 @@ static int speed(void) {
         [e setBuffer:r offset:0 atIndex:2];
         [e setBuffer:h offset:0 atIndex:3];
         [e setBuffer:all offset:AT_SETTINGS atIndex:4];
-        [e dispatchThreads:MTLSizeMake(SHOTS, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        for (int k = 0; k < (i & 1 ? 9 : 1); k++) [e dispatchThreads:MTLSizeMake(SHOTS, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [e endEncoding];
         if (finish(c, "the speed test")) return 1;
-        best = fmin(best, took(c));
+        best[i & 1] = fmin(best[i & 1], took(c));
     }
     uint32_t hits = 0;
     for (uint32_t i = 0; i < SHOTS; i++) hits += ((struct hit *)h.contents)[i].type == 1;
-    printf("speed: %u rays in %.2f ms with copies of the memory, %.0f million a second; %u hit\n", SHOTS, best, SHOTS / best / 1e3, hits);
+    const double each = (best[1] - best[0]) / 8;
+    printf("speed: %u rays in %.2f ms, or %.2f ms without copying memory, %.0f million a second; %u hit\n", SHOTS, best[0], each, SHOTS / each / 1e3, hits);
     return hits != SHOTS;
 }
 

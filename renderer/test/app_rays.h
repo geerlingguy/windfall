@@ -141,7 +141,9 @@ static void small(uint8_t *mem) {
     struct prim *p = more(ONE);
     p->opaque = 1;
     for (int k = 0; k < 9; k++) p->v[k / 3][k % 3] = corner[k];
-    build(AS + EMPTY, 0);
+    /* no geometry, or one without a triangle */
+    if (rnd(2)) *(struct ma_rays_geometry *)(build(AS + EMPTY, 1) + 1) = (struct ma_rays_geometry){.format = 30};
+    else build(AS + EMPTY, 0);
 }
 /* the instances, described in one of Metal's ways */
 static void instances(uint8_t *mem, uint32_t top, uint32_t type) {
