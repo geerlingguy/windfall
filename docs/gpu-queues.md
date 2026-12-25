@@ -48,7 +48,16 @@ The host has to offer a thread and a clock (`WF_CAP_TURNS`, [kernel/windfall_hos
 | Three, 10 ms command buffers | 91.0 ms (96.0) | 6.1 ms (10.9) |
 | One, 0.1 ms command buffers | 7.0 ms (7.0) | 3.0 ms (3.0) |
 
-Those are the simulation's times, not a card's. On a card, `sudo windfall-amdgpu turns` prints how long the desktop's and the other programs' work waited since the last call, and `turns off` goes back to the order it comes, to compare.
+Those are the simulation's times. On an RX 9070 XT in the Ampere Altra machine (2026-12-25, 20 s each, a window kept moving):
+
+| Program beside the desktop | Taking turns | A desktop frame every | The desktop's work waited, average (worst) |
+|:---|:---|---:|---:|
+| Metal test, 10.5 ms command buffers | off | 38.8 ms | 16.5 ms (22.8) |
+| | on | 22.8 to 29.5 ms | 5.9 ms (11.9) |
+| Safari, WebGL with 1000 draws | off | 16.7 to 18.7 ms | 0.20 ms (1.7) |
+| | on | 16.7 to 18.6 ms | 0.19 ms (1.6) |
+
+On a card, `sudo windfall-amdgpu turns` prints how long the desktop's and the other programs' work waited since the last call, and `turns off` goes back to the order it comes, to compare.
 
 ## Compute queues
 
