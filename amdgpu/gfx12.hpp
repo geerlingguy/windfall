@@ -16,7 +16,13 @@ int gfx12_status(const Bus &bus);
 int gfx12_firmware_check(const char *fwDir);
 int gfx12_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power = {});
 int gfx12_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
+int gfx12_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power, Handoff &out);
+bool gfx12_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
 int gfx12_reset(const Bus &bus);
+int gfx12_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const ModeRequest &want);
+int gfx12_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds);
+int gfx12_display_status(const Bus &bus);
+int gfx12_display_edid(const Bus &bus, const Gfx10Vbios &vbios);
 int gfx12_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
 
 } // namespace pectin::amdgpu

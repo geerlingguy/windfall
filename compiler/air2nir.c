@@ -3781,7 +3781,8 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
       nir_def *ok = nir_ieq(b, old, exp_val);
       /* On failure Metal writes the observed value back to *expected_ptr */
       store_ptr(c, exp_ptr, nir_bcsel(b, ok, exp_val, old), 4);
-      set_def(c, inst, ok);
+      /* AIR returns the observed value; the shader compares it with the expected one itself */
+      set_def(c, inst, old);
       return true;
    }
 

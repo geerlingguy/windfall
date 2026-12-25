@@ -63,6 +63,8 @@ Boolean CFStringGetCString(CFStringRef, char *, CFIndex, CFStringEncoding);
 - (instancetype)initWithUTF8String:(const char *)s;
 @property (readonly) const char *UTF8String;
 @property (readonly) NSUInteger length;
+@property (readonly) NSString *stringByDeletingLastPathComponent;
+- (NSString *)stringByAppendingPathComponent:(NSString *)name;
 @end
 
 static inline NSRange NSMakeRange(NSUInteger loc, NSUInteger len) { NSRange r = {loc, len}; return r; }
@@ -121,7 +123,10 @@ typedef struct {
 @end
 
 @interface NSBundle : NSObject
+@property (class, readonly) NSBundle *mainBundle;
 + (instancetype)bundleWithPath:(NSString *)path;
+@property (readonly) NSString *bundlePath;
+@property (readonly) NSString *executablePath;
 - (BOOL)loadAndReturnError:(NSError **)error;
 - (Class)classNamed:(NSString *)name;
 - (Class)principalClass;

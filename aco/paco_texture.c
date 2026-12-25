@@ -137,7 +137,9 @@ compute_surface(const struct paco_texture_layout *t, struct radeon_surf *surf)
       .is_1d = t->type == PACO_TEX_1D || t->type == PACO_TEX_1D_ARRAY,
       .is_3d = t->type == PACO_TEX_3D,
       .is_cube = cube,
-      .is_array = t->type == PACO_TEX_1D_ARRAY || t->type == PACO_TEX_2D_ARRAY || t->type == PACO_TEX_CUBE_ARRAY,
+      /* GFX12: as a 2D array, or Mesa pads the rows of a 2D texture to 256 bytes instead of the GPU's 128 */
+      .is_array = t->type == PACO_TEX_1D_ARRAY || t->type == PACO_TEX_2D_ARRAY || t->type == PACO_TEX_CUBE_ARRAY ||
+                  (t->type == PACO_TEX_2D && g_tex_info.gfx_level >= GFX12),
       .blk_w = 1,
       .blk_h = 1,
       .bpe = t->bpp,

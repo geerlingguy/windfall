@@ -4,7 +4,7 @@
  * through the ordinary Metal API. Runs as any user once
  * `sudo windfall-amdgpu gfx-init` has started the GPU.
  *
- *   polaris-metal-test [path/to/PectinPolaris.bundle]
+ *   polaris-metal-test [path/to/PectinPolaris.bundle]    (default: the one beside this program)
  *   polaris-metal-test --system    (the device Metal itself lists)
  */
 #import <Foundation/Foundation.h>
@@ -1158,13 +1158,15 @@ int main(int argc, char **argv) {
                 return 1;
             }
         } else {
-            NSString *path = argc > 1 ? @(argv[1]) : @"PectinPolaris.bundle";
+            NSString *here = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
+            NSString *path = argc > 1 ? @(argv[1]) : [here stringByAppendingPathComponent:@"PectinPolaris.bundle"];
             NSBundle *bundle = [NSBundle bundleWithPath:path];
             NSError *err = nil;
             if (!bundle || ![bundle loadAndReturnError:&err]) {
                 fprintf(stderr, "could not load %s: %s\n", path.UTF8String, err.description.UTF8String);
                 return 1;
             }
+            printf("Plug-in: %s\n", bundle.bundlePath.UTF8String);
             Class cls = NSClassFromString(@"PectinPolarisDevice");
             io_service_t svc =
                 IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));

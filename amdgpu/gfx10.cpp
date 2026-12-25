@@ -162,6 +162,7 @@ struct Gpu : Card {
         invalidate();
         return vr(off);
     }
+    bool psp_runs() const { return rd(REG(MP0, MP0_SMN_C2PMSG_81)) != 0; }
 };
 
 // ---------------------------------------------------------------------------
@@ -762,6 +763,7 @@ bool count_display(const Gpu &g, bool free) {
 }
 
 #define DCN32 0
+#define DCN41 0
 #define OFFSET(name) mm##name
 #include "navi_display.inc"
 
@@ -1273,6 +1275,7 @@ int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
 }
 int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios) { return display_edid(bus, vbios); }
 int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios) { return display_port(bus, vbios); }
+bool gfx10_sound_connected(const Bus &bus, bool &dp) { return sound_connected(bus, dp); }
 bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) { return screen(bus, vbios, out); }
 const ScreenCalls kGfx10ScreenCalls = {screen_frame, screen_flip, screen_flip_pending, screen_cursor, screen_plugged};
 

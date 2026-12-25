@@ -38,7 +38,7 @@ esac
 linux="${WINDFALL_LINUX_PM:-$root/build/linux-pm-v6.18}"
 "$here/pm/fetch.sh" "$linux"
 amd="$linux/drivers/gpu/drm/amd"
-for src in "$here/windfall_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp"; do
+for src in "$here/windfall_amdgpu.cpp" "$root/kernel/atom_bios.cpp" "$here/gfx8.cpp" "$here/video_server.cpp"; do
     $cxx -std=c++20 $flags -c "$src" -o "$obj/$(basename "$src" .cpp).o"
 done
 for src in gfx10 gfx11 gfx12; do
@@ -46,6 +46,7 @@ for src in gfx10 gfx11 gfx12; do
 done
 if [ "$mode" = macos ]; then
     $cxx -std=c++20 -fobjc-arc $flags -c "$here/desktop_mac.mm" -o "$obj/desktop.o"
+    $cxx -std=c++20 $flags -c "$here/sound_mac.cpp" -o "$obj/sound.o"
 fi
 # Power management
 # atom-types.h takes the byte order from __BIG_ENDIAN, which libc always defines (as a constant): say it here,
