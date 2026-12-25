@@ -49,6 +49,16 @@ ffmpeg asks for a key frame every 12 pictures; `-g 240` spends those bits on qua
 - `WindfallVideo.dylib` gives VideoToolbox the encoder. macOS loads encoder plug-ins only from Apple, so `windfall video` puts
   it into the program with `DYLD_INSERT_LIBRARIES`. `WINDFALL_VIDEO_LOG=1` shows what the program asks for.
 
+OBS records with it too. macOS names the encoders "Dynamically Registered avc1 Video Encoder" (H.264) and "... hvc1 ..."
+(HEVC); pick one in OBS's advanced output settings:
+
+```sh
+windfall video /Applications/OBS.app/Contents/MacOS/OBS
+```
+
+On the Pi 5, set OBS to its Metal renderer first (`Renderer=Metal` under `[Video]` in `~/Library/Application
+Support/obs-studio/global.ini`): with OpenGL, which macOS draws in software there, OBS writes no recording.
+
 Without `windfall video`, programs keep macOS's own encoders.
 
 ## Sound
