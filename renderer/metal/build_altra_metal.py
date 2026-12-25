@@ -76,6 +76,7 @@ exports:
       - _getenv
       - _getprogname
       - _mach_task_self_
+      - _mach_port_deallocate
       - _os_log_type_enabled
       - __os_log_default
       - __os_log_impl
@@ -106,6 +107,8 @@ exports:
       - _bzero
       - _realloc
       - _kill
+      - _dlopen
+      - _dlsym
       - _pthread_self
       - _notify_register_check
       - _notify_set_state
@@ -131,6 +134,8 @@ exports:
       - _objc_msgSend
       - _objc_msgSendSuper2
       - _objc_getClass
+      - _objc_setAssociatedObject
+      - _objc_getAssociatedObject
       - _class_getInstanceMethod
       - _method_setImplementation
       - _objc_alloc
@@ -206,6 +211,7 @@ exports:
     symbols:
       - _IOSurfaceCreate
       - _IOSurfaceGetID
+      - _IOSurfaceLookupFromMachPort
       - _IOSurfaceGetSeed
       - _IOSurfaceLock
       - _IOSurfaceUnlock
