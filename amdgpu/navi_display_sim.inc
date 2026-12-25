@@ -125,7 +125,9 @@
             if (v & 2) i2cStuck = false;
             if (v & 1 && i2cStuck) reg[REG(DMU, DC_I2C_SW_STATUS)] = 1;
             else if (v & 1) i2c_transfer(v);
+            if (!(v & 2) && !reg[REG(DMU, DC_I2C_ARBITRATION)]) reg[REG(DMU, DC_I2C_ARBITRATION)] = 1;
         }
+        if (reg[REG(DMU, DC_I2C_CONTROL)] & 2) reg[REG(DMU, DC_I2C_ARBITRATION)] = 0; // in reset it takes nothing
 #if !DCN41
         if (r == REG(DMU, DIG0_AFMT_CNTL)) reg[r] = (v & ~0x100u) | (v & 1) << 8;
         if (r == REG(DMU, AZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_DATA)) {

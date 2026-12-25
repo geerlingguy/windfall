@@ -180,10 +180,11 @@ bool ddc_transfer(const Gpu &g, const Port &port, uint8_t device, const uint8_t 
     if (DCN32 || port.displayPort) pads_to_i2c(g, port);
     else g.wr(mask, g.rd(mask) | 0x1010);                // CLK_PD_EN, DATA_PD_EN: the pins belong to the I2C block
     const uint32_t setup = DDC(DC_I2C_DDC1_SETUP, DC_I2C_DDC2_SETUP), clock = DCN41 ? 1u << 3 : 0; // DC_I2C_DDC1_CLK_EN
+    g.wr(control, g.rd(control) & ~3u); // ends a SOFT_RESET, also one an earlier run left: in it the block takes nothing
     if (clock) g.wr(setup, g.rd(setup) | clock); // the I2C block answers nothing without it
     g.wr(arb, (g.rd(arb) & ~(1u << 21)) | 1u << 20);     // SW_USE_I2C_REG_REQ
     if (!wait_reg(g, arb, 3u << 2, 1u << 2, 100)) return printf("The I2C block is busy (0x%x)\n", g.rd(arb)), false;
-    g.wr(control, select);                               // ends a SOFT_RESET
+    g.wr(control, select);
     g.wr(DDC(DC_I2C_DDC1_SPEED, DC_I2C_DDC2_SPEED), 500u << 16 | 2u << 8 | 2); // 100 kHz
     g.wr(control, select | 1u << 3);                     // SW_STATUS_RESET
     g.wr(setup, 3u << 24 | 1u << 6 | clock);             // TIME_LIMIT, ENABLE
