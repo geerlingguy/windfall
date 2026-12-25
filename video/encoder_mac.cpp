@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <dispatch/dispatch.h>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -40,6 +41,12 @@ using namespace windfall;
 using video::Aligned, video::logging, video::vram;
 static_assert(offsetof(Aligned<EncoderClass>, table.startSession) % 8 == 0);
 
+// macOS 26's newer names for the bit rate and quality, which HandBrake uses; older SDKs lack them
+#define kVariableBitRate CFSTR("VariableBitRate")
+#define kVbvMaxBitRate CFSTR("VBVMaxBitRate")
+#define kVbvDuration CFSTR("VBVBufferDuration")
+#define kConstantQuality CFSTR("ConstantQualityFactor")
+
 // CoreVideo's names for ITU-T H.273's numbers
 struct Color { int kind; uint32_t code; const CFStringRef *name; };
 const Color kColors[] = {{0, 1, &kCVImageBufferColorPrimaries_ITU_R_709_2}, {0, 5, &kCVImageBufferColorPrimaries_EBU_3213},
@@ -59,6 +66,11 @@ CFStringRef color_name(int kind, uint32_t code) {
         if (c.kind == kind && c.code == code) return *c.name;
     return nullptr;
 }
+
+#ifndef PUT_THREADS
+#define PUT_THREADS 4
+#endif
+constexpr uint32_t kPutThreads = PUT_THREADS;
 
 double number(CFTypeRef v) {
     double d = 0;
@@ -142,6 +154,7 @@ public:
         }
         const auto is = [&](CFStringRef name) { return CFEqual(key, name); };
         if (is(kVTCompressionPropertyKey_AverageBitRate)) average_ = number(v), constant_ = false;
+        else if (is(kVariableBitRate)) average_ = number(v), constant_ = false;
         else if (is(kVTCompressionPropertyKey_ConstantBitRate)) average_ = number(v), constant_ = average_ > 0;
         else if (is(kVTCompressionPropertyKey_DataRateLimits)) {
             peak_ = window_ = 0; // bytes, seconds, ...: the first pair
@@ -150,7 +163,9 @@ public:
                 const double seconds = number(CFArrayGetValueAtIndex(static_cast<CFArrayRef>(v), 1));
                 if (bytes > 0 && seconds > 0) peak_ = bytes * 8 / seconds, window_ = bytes * 8;
             }
-        } else if (is(kVTCompressionPropertyKey_Quality)) quality_ = number(v);
+        } else if (is(kVbvMaxBitRate)) vbvPeak_ = number(v);
+        else if (is(kVbvDuration)) vbvSeconds_ = number(v);
+        else if (is(kVTCompressionPropertyKey_Quality) || is(kConstantQuality)) quality_ = number(v);
         else if (is(kVTCompressionPropertyKey_MaxKeyFrameInterval)) interval_ = number(v);
         else if (is(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) seconds_ = number(v);
         else if (is(kVTCompressionPropertyKey_ExpectedFrameRate)) rate_ = number(v);
@@ -174,8 +189,11 @@ public:
         if (is(kVTCompressionPropertyKey_RealTime)) return flag(realTime_);
         if (is(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) return flag(fast_);
         if (is(kVTCompressionPropertyKey_AverageBitRate)) return number(average_);
+        if (is(kVariableBitRate)) return number(constant_ ? 0 : average_);
+        if (is(kVbvMaxBitRate)) return number(vbvPeak_);
+        if (is(kVbvDuration)) return number(vbvSeconds_);
         if (is(kVTCompressionPropertyKey_ConstantBitRate)) return number(constant_ ? average_ : 0);
-        if (is(kVTCompressionPropertyKey_Quality)) return number(quality_);
+        if (is(kVTCompressionPropertyKey_Quality) || is(kConstantQuality)) return number(quality_);
         if (is(kVTCompressionPropertyKey_MaxKeyFrameInterval)) return number(interval_);
         if (is(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) return number(seconds_);
         if (is(kVTCompressionPropertyKey_ExpectedFrameRate)) return number(rate_);
@@ -239,6 +257,7 @@ private:
         const double most = 400e6;
         format_.bitrate = uint32_t(std::clamp(average_, 0.0, most));
         if (!format_.bitrate && !(quality_ > 0)) format_.bitrate = uint32_t(std::clamp(format_.width * format_.height * fps * 0.1, 1e6, most));
+        if (!(peak_ > 0) && vbvPeak_ > 0) peak_ = vbvPeak_, window_ = vbvPeak_ * (vbvSeconds_ > 0 ? vbvSeconds_ : 1);
         format_.peak = constant_ ? 0 : uint32_t(std::clamp(peak_ > 0 ? peak_ : format_.bitrate * 1.5, 0.0, most));
         format_.vbvBits = uint32_t(std::clamp(window_, 0.0, 4e9));
         if (!format_.bitrate) format_.peak = format_.vbvBits = 0, format_.qp = uint32_t(lround(40 - 22 * std::clamp(quality_, 0.0, 1.0)));
@@ -280,7 +299,12 @@ private:
         p.slot = next_++ % video::kSlots;
         CVPixelBufferLockBaseAddress(p.image, kCVPixelBufferLock_ReadOnly);
         const auto plane = [&](size_t i) { return static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(p.image, i)); };
-        client_->put(p.slot, plane(0), CVPixelBufferGetBytesPerRowOfPlane(p.image, 0), plane(1), CVPixelBufferGetBytesPerRowOfPlane(p.image, 1));
+        const uint8_t *luma = plane(0), *chroma = plane(1);
+        const size_t lumaPitch = CVPixelBufferGetBytesPerRowOfPlane(p.image, 0), chromaPitch = CVPixelBufferGetBytesPerRowOfPlane(p.image, 1);
+        const uint32_t parts = format_.width * format_.height > 1920 * 1200 ? kPutThreads : 1; // one core is too slow for 4K
+        dispatch_apply(parts, DISPATCH_APPLY_AUTO, ^(size_t i) {
+          client_->put(p.slot, luma, lumaPitch, chroma, chromaPitch, uint32_t(i), parts);
+        });
         CVPixelBufferUnlockBaseAddress(p.image, kCVPixelBufferLock_ReadOnly);
         CFRelease(p.image), p.image = nullptr;
         {
@@ -345,7 +369,7 @@ private:
     const bool hevc_;
     void *session_ = nullptr;
     vcn::Format format_;
-    double average_ = 0, peak_ = 0, window_ = 0, quality_ = 0, interval_ = 0, seconds_ = 0, rate_ = 0;
+    double average_ = 0, peak_ = 0, window_ = 0, quality_ = 0, interval_ = 0, seconds_ = 0, rate_ = 0, vbvPeak_ = 0, vbvSeconds_ = 0;
     bool constant_ = false, realTime_ = false, fast_ = false, failed_ = false;
     CMVideoFormatDescriptionRef description_ = nullptr;
     std::unique_ptr<video::Client> client_;
@@ -373,7 +397,7 @@ CFDictionaryRef supported() {
         add(kVTPropertyType_Number, kVTPropertyReadWriteStatus_ReadWrite,
             {kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ConstantBitRate, kVTCompressionPropertyKey_Quality,
              kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-             kVTCompressionPropertyKey_ExpectedFrameRate});
+             kVTCompressionPropertyKey_ExpectedFrameRate, kVariableBitRate, kVbvMaxBitRate, kVbvDuration, kConstantQuality});
         add(kVTPropertyType_Boolean, kVTPropertyReadWriteStatus_ReadWrite,
             {kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering,
              kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality});
