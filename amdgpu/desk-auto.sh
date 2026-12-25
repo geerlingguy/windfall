@@ -15,7 +15,6 @@ dir=$(dirname "$tool")
 name=./$(basename "$tool")
 cd "$dir" || exit 1
 fw=firmware # a Navi card sets modes through its own firmware
-[ ! -d polaris-fw ] || fw=polaris-fw # the package's folder
 
 pick() {
     # Prints the indexes of the connectors with a display, space separated. A "!" follows a display that does not receive
@@ -50,14 +49,14 @@ modeset_all() {
 }
 
 # gfx-init arguments written by `desk-agent.sh install --gfx-init`: start the GPU after boot.
-gfxargs="$HOME/Library/Application Support/pectin/gfx-init.args"
+gfxargs="$HOME/Library/Application Support/windfall/gfx-init.args"
 gfx_init() {
     [ -f "$gfxargs" ] || return 0
     "$name" gfx-ready && return 0
     echo "$(date '+%H:%M:%S') starting the GPU: gfx-init $(cat "$gfxargs")"
     # shellcheck disable=SC2046,SC2024 # the file holds several arguments; the log is the user's
-    sudo "$name" gfx-init $(cat "$gfxargs") >>"$HOME/Library/Logs/pectin-gfx-init.log" 2>&1 ||
-        echo "$(date '+%H:%M:%S') gfx-init failed (see ~/Library/Logs/pectin-gfx-init.log)"
+    sudo "$name" gfx-init $(cat "$gfxargs") >>"$HOME/Library/Logs/windfall-gfx-init.log" 2>&1 ||
+        echo "$(date '+%H:%M:%S') gfx-init failed (see ~/Library/Logs/windfall-gfx-init.log)"
 }
 
 last=""

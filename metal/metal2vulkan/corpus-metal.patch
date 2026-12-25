@@ -64,7 +64,7 @@ index 2215394..1b68b3a 100644
 +}
 +
 +/// A device's name and class, since two drivers may name one card alike:
-+/// `AMD Radeon RX 460 Graphics (PectinPolarisDevice)`.
++/// `AMD Radeon RX 460 Graphics (WindfallDevice)`.
 +fn device_label(device: &ProtocolObject<dyn MTLDevice>) -> String {
 +    let object: &objc2::runtime::AnyObject = device.as_ref();
 +    format!(

@@ -4,7 +4,7 @@
 // As with Navi 32, everything it touches lives in VRAM: no bus mastering, no interrupts.
 #include "gfx10.hpp"
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 
 // Radeon RX 9070 XT; the RX 9070 has the same chip and the same ID.
 inline bool is_navi48(uint16_t deviceId) { return deviceId == 0x7550; }
@@ -25,4 +25,4 @@ int gfx12_display_status(const Bus &bus);
 int gfx12_display_edid(const Bus &bus, const Gfx10Vbios &vbios);
 int gfx12_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
 
-} // namespace pectin::amdgpu
+} // namespace windfall::amdgpu

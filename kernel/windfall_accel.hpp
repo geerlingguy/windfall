@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-/* The kernel half of Windfall: PectinPolarisAccelerator, which owns an AMD
+/* The kernel half of Windfall: WindfallAccelerator, which owns an AMD
  * Polaris (GFX8) card's GFX ring for every process on the host.
  *
  * windfall-amdgpu (as root) posts the card, loads its firmware through the SMU,
