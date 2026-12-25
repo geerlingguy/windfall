@@ -3881,6 +3881,19 @@ static void queue_done_turn(WindfallCommandBuffer *cb) {
 }
 - (void)waitUntilScheduled { }
 - (void)waitUntilCompleted { [self settle]; }
+/* Swift's `await scheduled()` and `await completed()`, mostly called after commit, which has run the handlers */
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)block {
+    if (_status > MTLCommandBufferStatusEnqueued) call_block1(block, self);
+    else [self addScheduledHandler:block];
+}
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {
+    if (_status <= MTLCommandBufferStatusEnqueued) {
+        [self addCompletedHandler:block];
+        return;
+    }
+    [self settle];
+    call_block1(block, self);
+}
 WF_FORWARDING("MTLCommandBuffer")
 @end
 
