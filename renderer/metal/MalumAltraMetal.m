@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef signed char BOOL;
+typedef _Bool BOOL; /* as on arm64: methods declare 'B', which callers such as objc2 check */
 #define YES ((BOOL)1)
 #define NO  ((BOOL)0)
 #ifndef nil
