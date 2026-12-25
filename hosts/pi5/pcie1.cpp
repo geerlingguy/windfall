@@ -641,8 +641,10 @@ void start(const addon_host *host) noexcept {
     for (unsigned i = 0; i < state->count; ++i) {
         auto &f = state->functions[i];
         // Memory decode. Bus mastering only for an AMD GPU, whose accelerator gives it host
-        // memory through its GART (PectinPolarisAccelerator HOSTALLOC).
-        const bool amdGpu = (f.id & 0xFFFFu) == 0x1002u && (f.classRevision >> 24) == 0x03;
+        // memory through its GART (PectinPolarisAccelerator HOSTALLOC), and for its HD Audio
+        // function, which reads the samples from there.
+        const uint32_t classCode = f.classRevision >> 16;
+        const bool amdGpu = (f.id & 0xFFFFu) == 0x1002u && (classCode >> 8 == 0x03 || classCode == 0x0403);
         if (end) cfg_wr(pci, f.fn, 0x04, (cfg_rd(pci, f.fn, 0x04) & 0xFFFFu & ~0x7u) | (amdGpu ? 0x6u : 0x2u));
         for (unsigned b = 0; b < state->barCount; ++b) {
             const auto &bar = state->bars[b];

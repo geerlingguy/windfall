@@ -80,6 +80,10 @@ struct Monitor {
     bool scdc = false;       // it has the registers that switch scrambling on (HDMI 2.0)
     uint32_t maxClock = 165000; // kHz on its link
     uint16_t width = 0, height = 0; // its preferred size, also when no mode in the list has it
+    uint8_t pcm = 0;         // the sample rates it plays in stereo: bit 0 is 32 kHz, 1 is 44.1, 2 is 48, ...; 0: no sound
+    uint8_t pcmBits = 0;     // bit 0: 16 bits, 1: 20, 2: 24
+    uint8_t speakers = 1;    // CTA-861's speaker allocation: front left and right
+    uint16_t maker = 0, product = 0;
     std::vector<Mode> modes; // its preferred one first, without duplicates
 };
 
@@ -97,6 +101,7 @@ inline bool read_monitor(const uint8_t *e, size_t size, Monitor &out, uint32_t l
     for (unsigned i = 0; i < 8; ++i)
         if (e[i] != kHeader[i]) return false;
     out = {};
+    out.maker = uint16_t(e[8] | e[9] << 8), out.product = uint16_t(e[10] | e[11] << 8);
     std::vector<Mode> all;
     const auto add = [&](const Mode &m) { all.push_back(m); };
     const auto add_size = [&](unsigned w, unsigned h) {
@@ -118,6 +123,7 @@ inline bool read_monitor(const uint8_t *e, size_t size, Monitor &out, uint32_t l
     for (size_t b = 128; b + 128 <= size; b += 128) {
         const uint8_t *c = e + b;
         if (c[0] != 2 || !edid_block_ok(c)) continue; // CTA-861
+        if (c[1] >= 2 && c[3] & 0x40) out.pcm |= 7, out.pcmBits |= 1; // basic audio
         const unsigned end = c[2] >= 4 && c[2] <= 127 ? c[2] : 127;
         for (unsigned at = 4; c[1] >= 3 && c[2] >= 4 && at < end; at += 1 + (c[at] & 31)) {
             const uint8_t *d = c + at + 1;
@@ -126,6 +132,9 @@ inline bool read_monitor(const uint8_t *e, size_t size, Monitor &out, uint32_t l
             if (tag == 2) // video: a native format's code has bit 7 set, up to 192
                 for (unsigned i = 0; i < length; ++i)
                     if (const Mode *v = cta_mode(d[i] > 128 && d[i] <= 192 ? d[i] & 0x7f : d[i])) add(*v);
+            for (unsigned i = 0; tag == 1 && i + 3 <= length; i += 3) // sound: the linear PCM formats
+                if ((d[i] >> 3 & 15) == 1) out.pcm |= d[i + 1] & 0x7f, out.pcmBits |= d[i + 2] & 7;
+            if (tag == 4 && length >= 1 && d[0] & 0x7f) out.speakers = d[0] & 0x7f;
             if (tag != 3 || length < 3) continue;
             const uint32_t oui = d[0] | d[1] << 8 | d[2] << 16;
             if (oui == 0x000c03) { // HDMI 1.4b

@@ -62,7 +62,7 @@ Other cards may work but are not yet verified.
 | DVI | Untested | Untested | – | – | – |
 | Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | ✅ |
 | Same picture on several monitors <sup>2</sup> | Untested | ✅ | ❌ | ❌ | ❌ |
-| Sound over HDMI and DisplayPort | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Sound over HDMI and DisplayPort <sup>2</sup> | ❌ | ❌ | Untested | ✅ | ❌ |
 | **Graphics and compute** | | | | | |
 | Desktop drawn by the card | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Metal compute | ✅ | ✅ | ✅ | ✅ | ✅ |
