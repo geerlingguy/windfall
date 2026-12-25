@@ -934,7 +934,12 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { _m.imageblock = (uint32_t)(w | h << 16); }
-- (void)setStageInRegion:(MTLRegion)r { (void)r; }
+- (void)setStageInRegion:(MTLRegion)r {
+    _m.region[0] = (uint32_t)r.origin.x;
+    _m.region[1] = (uint32_t)r.origin.y;
+    _m.region[2] = (uint32_t)r.size.width;
+    _m.region[3] = (uint32_t)r.size.height;
+}
 - (void)send:(const NSUInteger *)groups size:(MTLSize)s {
     _m.h = (struct ma_cmd){MA_DISPATCH, sizeof _m};
     for (int i = 0; i < 3; i++) _m.groups[i] = groups ? (uint32_t)groups[i] : 0;
@@ -1914,7 +1919,7 @@ RAVYN_RESOLVE_FALLBACK
                            (uint32_t)app_u(d, "rAddressMode", 0), (uint32_t)app_u(d, "minFilter", 0), (uint32_t)app_u(d, "magFilter", 0),
                            (uint32_t)app_u(d, "mipFilter", 0), (uint32_t)app_u(d, "compareFunction", 0),
                            (uint32_t)app_u(d, "maxAnisotropy", 1), (uint32_t)app_b(d, "normalizedCoordinates"),
-                           app_f(d, "lodMinClamp", 0), app_f(d, "lodMaxClamp", 1000)};
+                           app_f(d, "lodMinClamp", 0), app_f(d, "lodMaxClamp", 1000), (uint32_t)app_u(d, "borderColor", 0)};
     if (m.lod_max > 1000) m.lod_max = 1000;
     app_setup(&m, sizeof m);
     return s;
@@ -1936,23 +1941,36 @@ static struct ma_stencil app_stencil(id s) {
     return s;
 }
 
-- (id)kernel:(id)fn linked:(id)linked label:(id)label most:(NSUInteger)most error:(NSError **)err {
+- (id)kernel:(id)fn stageIn:(id)in linked:(id)linked label:(id)label most:(NSUInteger)most error:(NSError **)err {
     struct ma_compute_pipe m = {{MA_COMPUTE_PIPE, 0}};
+    id at = app_o(in, "attributes"), la = app_o(in, "layouts");
+    for (NSUInteger i = 0; i < 31 && at && la; i++) {
+        id a = [at objectAtIndexedSubscript:i], l = [la objectAtIndexedSubscript:i];
+        m.in.attr[i].format = (uint32_t)app_u(a, "format", 0);
+        m.in.attr[i].offset = (uint32_t)app_u(a, "offset", 0);
+        m.in.attr[i].buffer = (uint32_t)app_u(a, "bufferIndex", 0);
+        m.in.layout[i].stride = (uint32_t)app_u(l, "stride", 0);
+        m.in.layout[i].step = (uint32_t)app_u(l, "stepFunction", 1);
+        m.in.layout[i].rate = (uint32_t)app_u(l, "stepRate", 1);
+        if (m.in.attr[i].format) m.staged = 1;
+    }
+    m.in.index_buffer = (uint32_t)app_u(in, "indexBufferIndex", 0);
+    m.in.index_type = (uint32_t)app_u(in, "indexType", 0);
     if (!fn) {
         if (err) *err = app_error("MTLLibraryErrorDomain", 3, "no function");
         return nil;
     }
     return app_pipeline(self, &m, sizeof m, offsetof(struct ma_compute_pipe, code), &m.id, fn, nil, linked, nil, label, most, 0, err);
 }
-- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn linked:nil label:nil most:0 error:err]; }
+- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err]; }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     (void)o;
     if (r) *r = nil;
-    return [self kernel:fn linked:nil label:nil most:0 error:err];
+    return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
-    return [self kernel:app_o(d, "computeFunction") linked:app_o(d, "linkedFunctions") label:app_o(d, "label")
-                   most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
+    return [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
+                  label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     (void)o;
