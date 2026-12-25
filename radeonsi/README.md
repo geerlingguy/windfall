@@ -100,5 +100,6 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 | AIR front end (DarwinTV's, MIT) as `src/compiler/air`, for the desktop renderer | `build.sh` with `WINDFALL_AIR=1`, `radeonsi/air.patch`, `radeonsi/air-textures.patch`, `radeonsi/air-submit.patch`, `radeonsi/air-index.patch` | No: not part of Mesa |
 | 32 constant buffers per shader instead of 16: Metal has 31, and Maps uses number 20, which crashed radeonsi | `mesa-26.patch`, `si_state.h` | Maybe |
 | ACO's scratch addresses in the lower half of the address space, where our buffers are (GFX10) | `mesa-26.patch`, `aco_lower_to_hw_instr.cpp` | No: Linux's are in the upper half |
+| Fragments that wait for each other, for Metal's raster order groups (GFX10 and newer): radeonsi sets the registers and passes the wave id, and ACO waits for the stores where a shader's epilog is separate. GFX8 has no such mode, so Polaris still ignores raster order groups | `mesa-raster-order.patch`, and `air-raster-order.patch` in the renderer | Maybe: radeonsi has no `fragment_shader_interlock` |
 
 Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list. It also lets shaders write RGBA8 and BGRA8 sRGB textures on llvmpipe, which Maps asks for.

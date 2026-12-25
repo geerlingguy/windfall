@@ -117,6 +117,7 @@ struct obj {
     struct rwa_depth_stencil *ds;
     struct rwa_compute *cs;
     struct rwa_compute_info ci;
+    int tiles;               /* cs is a tile function */
     struct rwa_render *rp;
     struct rwa_render_info ri;
     struct rwa_render_shape rs;
@@ -278,7 +279,7 @@ static int tex_out_all(void) {
 static struct rwa_texture_shape nothing_shape(const struct rwa_texture_decl *d) {
     unsigned e = d->element == RWA_ELEMENT_INT ? 1 : d->element == RWA_ELEMENT_UINT ? 2 : 0;
     return (struct rwa_texture_shape){.pixel_format = e == 1 ? 74 : e == 2 ? 73 : 70, .type = d->type & 15, .width = 4,
-                                      .height = 4, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3};
+                                      .height = (d->type & 15) == 9 ? 1 : 4, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3};
 }
 static struct rwa_texture *nothing(const struct rwa_texture_decl *d) {
     static struct rwa_texture *have[16][3];
@@ -423,26 +424,37 @@ static int answer(const void *p, size_t n) {
     ctl->out_len = (uint32_t)n;
     return 0;
 }
-static int compute_pipe(const struct ma_compute_pipe *m, const uint8_t *end) {
-    struct ma_code c = m->code;
+/* the pipeline of a kernel, or with formats of a tile function; bytes: what follows the command */
+static int kernel_pipe(uint32_t id, struct ma_code c, const struct ma_stage_in *staged, const uint32_t *formats, const uint8_t *bytes,
+                       const uint8_t *end) {
     c.vs[127] = c.fs[127] = 0;
     c.fs_len = 0;
-    struct obj *o = put(m->id, K_COMPUTE);
+    struct obj *o = put(id, K_COMPUTE);
     if (!o) return bad("a pipeline ID in use");
     double t = now_ms();
-    if (take_code(o, &c, (const uint8_t *)(m + 1), end)) return -1;
+    if (take_code(o, &c, bytes, end)) return -1;
     snprintf(named, sizeof named, "kernel %s", o->name);
     struct rwa_stage_in in;
-    _Static_assert(sizeof in == sizeof m->in, "both are Metal's numbers in the same order");
-    memcpy(&in, &m->in, sizeof in);
-    rwa_stage_in_register(o->code, c.vs_len, m->staged ? &in : NULL);
+    _Static_assert(sizeof in == sizeof *staged, "both are Metal's numbers in the same order");
+    if (staged) memcpy(&in, staged, sizeof in);
+    rwa_stage_in_register(o->code, c.vs_len, staged ? &in : NULL);
+    o->tiles = formats != NULL;
+    rwa_tile_register(o->code, c.vs_len, formats);
     o->cs = rwa_compute_create(dev, o->code, c.vs_len, entry(c.vs), &o->ci, why, sizeof why);
-    if (!o->cs || declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
+    int rc = !o->cs || declare(o, 0, o->code, c.vs_len, entry(c.vs)) ? -1 : 0;
+    rwa_tile_register(o->code, c.vs_len, NULL); /* the memory may hold another stage later */
+    if (rc) return rc;
     o->uses[0] = rwa_compute_buffers(o->cs, 0), o->writes[0] = rwa_compute_buffers(o->cs, 1);
     printf("kernel %s: %.0f ms, %u buffers, %u textures\n", o->name, now_ms() - t, o->ci.buffers, o->decls[0]);
     struct ma_pipe_info r = {o->ci.max_threads_per_group, o->ci.thread_execution_width, o->ci.static_shared_bytes,
                              o->ci.argbuf_mask};
     return answer(&r, sizeof r);
+}
+static int compute_pipe(const struct ma_compute_pipe *m, const uint8_t *end) {
+    return kernel_pipe(m->id, m->code, m->staged ? &m->in : NULL, NULL, (const uint8_t *)(m + 1), end);
+}
+static int tile_pipe(const struct ma_tile_pipe *m, const uint8_t *end) {
+    return kernel_pipe(m->id, m->code, NULL, m->format, (const uint8_t *)(m + 1), end);
 }
 static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
     struct ma_code c = m->code;
@@ -564,7 +576,7 @@ static int count(const struct ma_visible *m) {
 /* ---- work ---- */
 static int dispatch(const struct ma_dispatch *m) {
     struct obj *p = get(m->pipe, K_COMPUTE);
-    if (!p || !p->cs) return bad("a dispatch without its kernel");
+    if (!p || !p->cs || p->tiles) return bad("a dispatch without its kernel");
     snprintf(named, sizeof named, "dispatch of %s", p->name);
     unsigned groups[3] = {m->groups[0], m->groups[1], m->groups[2]};
     if (settle_in_place()) return -1;
@@ -585,6 +597,27 @@ static int dispatch(const struct ma_dispatch *m) {
     rwa_stage_in_region(p->cs, m->region);
     pending = 1; /* with draw waits off, the dispatch no longer waits either: settle() before reading its buffers */
     return rwa_dispatch_buffers(p->cs, &r, b.tab, MA_BUFS, groups, m->size, why, sizeof why);
+}
+/* a tile function over the current pass, whose color attachments it reads and writes */
+static int dispatch_tiles(const struct ma_tile *m) {
+    struct obj *p = get(m->pipe, K_COMPUTE);
+    if (!p || !p->cs || !p->tiles) return bad("a tile dispatch without its function");
+    snprintf(named, sizeof named, "tile dispatch of %s", p->name);
+    if (settle_in_place()) return -1;
+    struct bound b;
+    struct rwa_bindings r;
+    if (bind(&m->s, p, 0, 0, &b, &r, 0)) return -1;
+    struct rwa_tile_target at[8] = {{0}};
+    for (unsigned i = 0; i < pass.colors; i++) {
+        struct obj *t = get(pass.color[i].tex, K_TEXTURE);
+        if (lost(pass.color[i].tex)) return bad(NO_TEXTURE);
+        if (t) at[i] = (struct rwa_tile_target){t->tex, pass.color[i].level, pass.color[i].slice};
+    }
+    r.targets = at;
+    for (unsigned i = 0; i < 8; i++)
+        if (m->tgmem[i]) rwa_threadgroup_memory_at(p->cs, i, m->tgmem[i]);
+    pending = 1;
+    return rwa_dispatch_tiles(p->cs, &r, b.tab, MA_BUFS, m->tile, m->threads, why, sizeof why);
 }
 /* whether the pass is as large as this target: it is as large as its smallest one */
 static int covers(const struct obj *t) {
@@ -1135,7 +1168,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_COPY_TT] = sizeof(struct ma_copy), [MA_FILL] = sizeof(struct ma_copy), [MA_MIPS] = sizeof(struct ma_copy),
         [MA_END] = sizeof *c, [MA_ARGS] = sizeof(struct ma_args), [MA_ENCODE] = sizeof(struct ma_encode),
         [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible),
-        [MA_SWIZZLE] = sizeof(struct ma_swizzle)};
+        [MA_SWIZZLE] = sizeof(struct ma_swizzle), [MA_TILE_PIPE] = sizeof(struct ma_tile_pipe),
+        [MA_TILE] = sizeof(struct ma_tile)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1197,7 +1231,9 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_RENDER_PIPE: return render_pipe(v, end);
     case MA_STITCH: return stitch(v, end);
     case MA_BEGIN: cb_no++; return count_end();
+    case MA_TILE_PIPE: return tile_pipe(v, end);
     case MA_DISPATCH: return dispatch(v);
+    case MA_TILE: return dispatch_tiles(v);
     case MA_PASS: return count_end() ? -1 : begin_pass(v);
     case MA_DRAW: return draw(v);
     case MA_TEX_WRITE:

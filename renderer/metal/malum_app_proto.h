@@ -50,7 +50,9 @@ enum {
     MA_USE,     /* a resource that the next draws or dispatches reach through an argument buffer */
     MA_VISIBLE, /* count the samples that the next draws leave visible */
     MA_SWIZZLE, /* what shaders read from a texture or view, sent right after it */
-    MA_LAST = MA_SWIZZLE,
+    MA_TILE_PIPE, /* a tile function's pipeline: the reply is a compute pipeline's */
+    MA_TILE,    /* dispatch one over the tiles of the current pass */
+    MA_LAST = MA_TILE,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -85,6 +87,7 @@ struct ma_stage_in {
     uint32_t index_buffer, index_type;
 };
 struct ma_compute_pipe { struct ma_cmd h; uint32_t id, staged; struct ma_stage_in in; struct ma_code code; };
+struct ma_tile_pipe { struct ma_cmd h; uint32_t id, pad, format[8]; struct ma_code code; }; /* format: the color attachments' */
 struct ma_blend { uint32_t format, on, rgb_op, a_op, src_rgb, dst_rgb, src_a, dst_a, mask; };
 struct ma_render_pipe {
     struct ma_cmd h;
@@ -118,6 +121,11 @@ struct ma_dispatch {
     uint64_t indirect_offset;
     uint32_t groups[3], size[3], threads[3], tgmem[8], imageblock, pad;
     uint32_t region[4]; /* the stage-in region: its origin's x and y, its width and height */
+    struct ma_stage s;
+};
+struct ma_tile {
+    struct ma_cmd h;
+    uint32_t pipe, pad, tile[2], threads[2], tgmem[8]; /* a tile's pixels and threads */
     struct ma_stage s;
 };
 struct ma_target { uint32_t tex, level, slice, clear; float color[4]; };
