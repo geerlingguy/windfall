@@ -149,4 +149,7 @@ done
 # The Pi 5, with windfall-desktop's settings: a small heap, and host memory above 4 GiB
 for card in card card11; do
     run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=160 AC_WINDFALL_GTT_MB=16 "$1"
+    # an app's renderer there (package/windfall)
+    run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=64 AC_WINDFALL_HIGH_MB=512 AC_WINDFALL_GTT_MB=16 "$1"
+    run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=256 AC_WINDFALL_HIGH_MB=2048 AC_WINDFALL_GTT_MB=16 "$1"
 done

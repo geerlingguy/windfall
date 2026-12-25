@@ -164,13 +164,13 @@ static int app_connect(void) {
     c->pid = (uint32_t)getpid();
     __atomic_store_n(&c->magic, MA_MAGIC, __ATOMIC_RELEASE);
     if (notify_register_check(MA_HELLO, &token)) return app_log("app: no notifications"), -1;
-    for (int i = 0; i < 40 && c->claimed != 2; i++) {
+    for (int i = 0; i < 40 && c->claimed < 2; i++) {
         if (i % 4 == 0 && !c->claimed) {
             notify_set_state(token, sid);
             notify_post(MA_HELLO);
         }
         uint32_t seen = c->claimed;
-        if (seen != 2) os_sync_wait_on_address_with_timeout(&c->claimed, seen, 4, 1, 32, 250000000);
+        if (seen < 2) os_sync_wait_on_address_with_timeout(&c->claimed, seen, 4, 1, 32, 250000000);
     }
     if (c->claimed != 2) return app_log("app: no renderer (claimed %u)", c->claimed), -1;
     gApp.ctl = c;
@@ -2106,10 +2106,18 @@ APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteg
 APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d error:&e])
 @end
 
-/* /Library/GPUBundles/malum-apps, when there is one, names the only programs that get a device; "*" is all of them */
+/* names the only programs that get a device; "*" is all of them */
+#ifdef WINDFALL_ADDON
+#include "addon_slot.h"
+#define APP_LIST ADDON_APPS_LIST
+#define APP_UNLISTED 0 /* without the list: the host has a device of its own */
+#else
+#define APP_LIST "/Library/GPUBundles/malum-apps"
+#define APP_UNLISTED 1
+#endif
 static int app_listed(const char *prog) {
-    int fd = open("/Library/GPUBundles/malum-apps", 0);
-    if (fd < 0) return 1;
+    int fd = open(APP_LIST, 0);
+    if (fd < 0) return APP_UNLISTED;
     char b[4096], line[128];
     long n = read(fd, b, sizeof b);
     close(fd);
@@ -2128,6 +2136,13 @@ static id malum_app_device(mach_port_t port) {
     const char *prog = getprogname();
     if (getenv("MALUM_NO_METAL_APP") || !prog || !app_listed(prog)) return nil;
     if (!app_daemon_runs()) return app_log("app: no GPU daemon"), nil;
+#ifdef WINDFALL_ADDON
+    /* without a renderer (no card, or no memory left on it) the app gets the host's device, so find out first */
+    os_unfair_lock_lock(&gApp.lock);
+    const int connected = app_connect();
+    os_unfair_lock_unlock(&gApp.lock);
+    if (connected < 0) return nil;
+#endif
     MalumAppDevice *d = [[MalumAppDevice alloc] init];
     if (!d) return nil;
     d->_port = port;
