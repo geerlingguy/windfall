@@ -394,7 +394,8 @@ size_t strlen(const char *s);
     info = INFO_PLIST
     if ADDON:
         src = src.replace('#include "windfall_desktop.h"', (SRC_M.parent / "windfall_desktop.h").read_text())
-        src = src.replace('#include "MalumAppMetal.m"', (SRC_M.parent / "MalumAppMetal.m").read_text())
+        for name in ("MalumAppMetal.m", "malum_app_gl.h", "malum_app_window.h"):  # inlined, so that their classes are renamed too
+            src = src.replace(f'#include "{name}"', (SRC_M.parent / name).read_text())
         for name in ("RavynV3DMTL", "RavynV3DMetal"):
             src = src.replace(name, name.replace("RavynV3D", "WindfallDesktop"))
         src = src.replace("MalumApp", "WindfallApp")
