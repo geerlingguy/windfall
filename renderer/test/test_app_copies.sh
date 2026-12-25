@@ -12,13 +12,19 @@ mkdir -p "${1:?usage: $0 WORKDIR [SEED...]}"
 cd "$1"
 shift
 mesa=a2ca0acb9f3a830e9fb5d7063d753c3e8b71a8d1 air=14c2b4894156ecd74c9a6cb4854db53e2a293688 # as in altra-gpu/build.sh
-patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-texture-buffers}.patch)
+patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers}.patch)
 sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build
     mkdir -p mesa
-    [ -f "mesa-$mesa.tar.gz" ] || { # GitLab limits how often: kept, and asked again
-        curl -fsSL --retry 6 --retry-delay 10 -o mesa.tmp "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$mesa/mesa-$mesa.tar.gz"
+    [ -f "mesa-$mesa.tar.gz" ] || { # GitLab limits how often: kept, and fetched with git when it refuses
+        curl -fsSL --retry 2 --retry-delay 10 -o mesa.tmp "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$mesa/mesa-$mesa.tar.gz" || {
+            rm -rf mesa.git
+            git init -q --bare mesa.git
+            git -C mesa.git fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$mesa"
+            git -C mesa.git archive --format=tar.gz --prefix="mesa-$mesa/" -o "$PWD/mesa.tmp" "$mesa"
+            rm -rf mesa.git
+        }
         mv mesa.tmp "mesa-$mesa.tar.gz"
     }
     tar xzf "mesa-$mesa.tar.gz" -C mesa --strip-components 1
@@ -60,7 +66,7 @@ llvm="$("$LLVM_CONFIG" --libdir)"
 clang++ main.o air_metal.o malum_appd.o air_stitch.o -Wl,--start-group "${libs[@]/#/build/}" -Wl,--end-group -L"$llvm" \
     $("$LLVM_CONFIG" --libs) -Wl,-rpath,"$llvm" $(pkg-config --libs libdrm 2>/dev/null) -lz -lexpat -ldl -lm -lpthread -o gpud
 # the shaders: a module each, from the parts of app_copies.ll
-for n in add corner plain member answers detail texel stencil staged shade tint row; do
+for n in add corner plain member answers detail texel stencil staged shade tint ordered cubic row; do
     { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_copies.ll" | grep -v '^;;;'; } |
         if [ "$n" = answers ]; then sed 's/-i32:32:32//'; else cat; fi | # as LLVM's own tools write the layout
         "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"
