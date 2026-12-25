@@ -166,6 +166,8 @@ struct VcnSim {
         if (m[0] != 40 || !m[4]) return bad("a bad decoding message", m[0]);
         if (!m[3]) {
             const uint32_t *p = part(1, 16);
+            for (uint32_t i = 0; i < vcn::kSessionBytes; i += 4096)
+                if (*at(session + i)) return bad("a decoding session with leftovers in it", i);
             if (p && !decoders.emplace(m[4], p[0]).second) bad("two decoders with one handle", m[4]);
             return;
         }

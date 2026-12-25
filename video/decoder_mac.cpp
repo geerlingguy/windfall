@@ -159,7 +159,17 @@ private:
         const void *keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey};
         const void *is[] = {n[0], n[1], n[2], none};
         CFDictionaryRef gives = CFDictionaryCreate(nullptr, keys, is, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        gives = attributes(gives, n);
         const OSStatus status = VTDecoderSessionSetPixelBufferAttributes(session_, gives);
+        if (logging()) {
+            using Wanted = CFDictionaryRef (*)(void *);
+            const auto wanted = reinterpret_cast<Wanted>(dlsym(RTLD_DEFAULT, "VTDecoderSessionGetDestinationPixelBufferAttributes"));
+            LOG("asked where the pictures go: %s", wanted ? "" : "no such function");
+            if (wanted) show("the program wants", wanted(session_));
+            show("the decoder gives", gives);
+            CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session_);
+            show("the pool", pool ? CVPixelBufferPoolGetPixelBufferAttributes(pool) : nullptr);
+        }
         CFRelease(gives), CFRelease(none);
         for (CFTypeRef v : n) CFRelease(v);
         if (status) return LOG("the session takes no such pictures: %d", int(status)), status;
@@ -170,6 +180,31 @@ private:
         client_ = std::move(client), format_ = f;
         if (!decoding_.joinable()) decoding_ = std::thread([this] { decode_all(); }), fetching_ = std::thread([this] { fetch_all(); });
         return noErr;
+    }
+
+    static void show(const char *what, CFTypeRef v) {
+        CFStringRef s = v ? CFCopyDescription(v) : nullptr;
+        char text[4096] = "nothing";
+        if (s) CFStringGetCString(s, text, sizeof text, kCFStringEncodingUTF8), CFRelease(s);
+        LOG("%s: %s", what, text);
+    }
+    // TEMPORARY, to find out when VideoToolbox stops copying the pictures once more: WINDFALL_VIDEO_ATTRIBUTES
+    static CFDictionaryRef attributes(CFDictionaryRef usual, const CFTypeRef *n) {
+        const char *want = getenv("WINDFALL_VIDEO_ATTRIBUTES");
+        const int which = want ? atoi(want) : 0;
+        if (!which) return usual;
+        CFMutableDictionaryRef d = CFDictionaryCreateMutableCopy(nullptr, 0, usual);
+        CFRelease(usual);
+        if (which & 1) { // as WebKit's decoders do
+            CFArrayRef formats = CFArrayCreate(nullptr, const_cast<const void **>(n), 1, &kCFTypeArrayCallBacks);
+            CFDictionarySetValue(d, kCVPixelBufferPixelFormatTypeKey, formats);
+            CFRelease(formats);
+        }
+        if (which & 2) CFDictionaryRemoveValue(d, kCVPixelBufferIOSurfacePropertiesKey);
+        if (which & 4) CFDictionaryRemoveValue(d, kCVPixelBufferWidthKey), CFDictionaryRemoveValue(d, kCVPixelBufferHeightKey);
+        if (which & 8) CFDictionarySetValue(d, CFSTR("IOSurfaceOpenGLTextureCompatibility"), kCFBooleanTrue);
+        if (which & 16) CFDictionarySetValue(d, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+        return d;
     }
 
     void decode_all() {
@@ -215,6 +250,7 @@ private:
         CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session_);
         const OSStatus status = pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &image) : OSStatus(kVTAllocationFailedErr);
         if (status) return status;
+        if (logging() && !shown_++) show("the first picture's buffer", CVPixelBufferCopyCreationAttributes(image));
         CVPixelBufferLockBaseAddress(image, 0);
         const auto plane = [&](size_t i) { return static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image, i)); };
         client_->get(item.slot, item.crop, plane(0), CVPixelBufferGetBytesPerRowOfPlane(image, 0), plane(1), CVPixelBufferGetBytesPerRowOfPlane(image, 1));
@@ -241,6 +277,7 @@ private:
     std::vector<uint8_t> data_, slices_;
     std::unique_ptr<video::DecoderClient> client_;
     uint32_t next_ = 0;
+    mutable unsigned shown_ = 0; // TEMPORARY
 
     std::mutex mutex_; // what follows, but for the threads
     std::condition_variable more_, done_;

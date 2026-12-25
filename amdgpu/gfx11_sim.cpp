@@ -87,7 +87,7 @@ struct Card {
 
     // RAM that the video block may write, at a bus address above 64 GiB, and what the MM hub's VMID 0 makes of an address
     static constexpr uint64_t kRam = (1ull << 36) + (3ull << 20);
-    std::vector<uint32_t> ram = std::vector<uint32_t>((4u << 20) / 4);
+    std::vector<uint32_t> ram = std::vector<uint32_t>((8u << 20) / 4);
     uint64_t gart(uint32_t page) {
         const uint32_t lo = REG(MMHUB, MMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32);
         const uint32_t *e = at(((uint64_t(reg[lo + 1]) << 32 | reg[lo]) & ~0xfffull) - kFbPa + kFbMc + uint64_t(page) * 8);
@@ -611,11 +611,18 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
             if (offset + bytes <= at) break;
             offset = (at + size + 4095) & ~4095ull;
         }
-        return offset + bytes <= kBar && taken.emplace(offset, bytes).second;
+        if (offset + bytes > kBar || !taken.emplace(offset, bytes).second) return false;
+        memset(const_cast<uint8_t *>(bus.vram) + offset, 0xdb, bytes); // what others leave there
+        return true;
     };
+    host.clear = [&](uint64_t offset, uint64_t bytes) { return memset(const_cast<uint8_t *>(bus.vram) + offset, 0, bytes), true; };
     host.memory = [&](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
-        m = {Card::kRam, bytes, reinterpret_cast<volatile uint8_t *>(c.ram.data())};
-        return bytes <= c.ram.size() * 4;
+        static uint64_t given = 0; // small pieces that don't follow each other
+        const uint64_t at = given += 128u << 10;
+        bytes = 64u << 10;
+        if (at + bytes > c.ram.size() * 4) return false;
+        m = {Card::kRam + at, bytes, reinterpret_cast<volatile uint8_t *>(c.ram.data()) + at};
+        return true;
     };
     host.release = [&](uint64_t offset) { if (!taken.erase(offset)) c.bad("VRAM is given back twice", offset); };
     std::thread server([&] { result = serve_video(host, path.c_str()); });
