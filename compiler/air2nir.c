@@ -2520,9 +2520,9 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    nir_def *layer = (di.is_array || is_cube_face) ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
    /* cube arrays: face, then the array index */
    nir_def *cube_index = is_cube_face && di.is_array ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
-   /* read_texture_cube has no offset operand; non-cube read has an offset operand before lod */
-   if (!is_cube_face && idx < nargs)
-      idx++; /* skip offset (zero in Metal read()) */
+   /* 2D and 3D reads have an offset before the level, always zero; cubes and 1D reads don't */
+   if (idx < nargs && LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(call, idx))) == LLVMVectorTypeKind)
+      idx++;
    nir_def *lod = idx < nargs ? getd(c, LLVMGetOperand(call, idx)) : NULL;
    if (c->failed)
       return NULL;

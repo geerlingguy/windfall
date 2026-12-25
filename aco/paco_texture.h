@@ -73,8 +73,19 @@ struct paco_sampler {
    float lod_min, lod_max;
 };
 void paco_sampler_descriptor(const struct paco_sampler *s, uint32_t desc[4]);
-/* A constexpr sampler, from AIR's packed bits */
-void paco_inline_sampler_descriptor(uint64_t bits, uint32_t desc[4]);
+/* A constexpr sampler, from AIR's packed bits; filter::bicubic is linear here (paco_compile.c does it in the shader) */
+void paco_inline_sampler(uint64_t bits, struct paco_sampler *s);
+bool paco_inline_sampler_is_bicubic(uint64_t bits);
+
+/* The formats Metal's bicubic filter treats apart, as the format field of a texture descriptor's second dword. */
+enum paco_format_class {
+   PACO_FORMAT_FLOAT32, /* filtered linearly */
+   PACO_FORMAT_UNORM,   /* clamped to [0, 1] */
+   PACO_FORMAT_SNORM,   /* clamped to [-1, 1] */
+};
+uint32_t paco_format_field_mask(void);
+/* Fills fields with a class's formats, returns their number (at most 32). */
+unsigned paco_format_fields(enum paco_format_class c, uint32_t fields[32]);
 
 #ifdef __cplusplus
 }
