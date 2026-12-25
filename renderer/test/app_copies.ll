@@ -11,6 +11,11 @@
 ;   fragment float4 plain(constant float4 &c [[buffer(0)]]) { return c; }
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
+;   struct Px { half4 c [[color(0)]]; };
+;   kernel void tile(imageblock<Px> t, ushort2 p [[thread_position_in_threadgroup]]) { Px v = t.read(p); v.c.rgb *= 0.5; t.write(v, p); }
+;   struct Raw { uint c; };
+;   kernel void alias(imageblock<Raw, imageblock_layout_explicit> t [[alias_implicit_imageblock]], ushort2 p [[thread_position_in_threadgroup]]) {
+;     t.data(p)->c += p.x + 256 * p.y; }
 ; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture
 ;   fragment float4 detail(float4 p [[position]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
 ;     return float4(t.calculate_clamped_lod(s, p.xy * 4) / 8, t.calculate_unclamped_lod(s, p.xy * 4) / 8, 0, 1); }
@@ -247,3 +252,43 @@ define <4 x float> @tint(<4 x float> %p, <4 x float> %c) {
 !113 = !{!114, !115}
 !114 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
 !115 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+;;; tile
+%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
+define void @tile(%"struct.metal::_imageblock_base" %t, <2 x i16> %p) {
+  %v = tail call <4 x half> @air.load.implicit_imageblock.v4f16(i32 0, <2 x i16> %p, i32 0, i16 0)
+  %w = fmul <4 x half> %v, <half 0xH3800, half 0xH3800, half 0xH3800, half 0xH3C00>
+  tail call void @air.store.implicit_imageblock.v4f16(<4 x half> %w, i32 0, <2 x i16> %p, i32 0, i16 0)
+  ret void
+}
+declare <4 x half> @air.load.implicit_imageblock.v4f16(i32, <2 x i16>, i32, i16)
+declare void @air.store.implicit_imageblock.v4f16(<4 x half>, i32, <2 x i16>, i32, i16)
+!air.kernel = !{!90}
+!90 = !{ptr @tile, !91, !92}
+!91 = !{}
+!92 = !{!93, !94}
+!93 = !{i32 0, !"air.imageblock", !"implicit", !"air.struct_type_info", !95, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"imageblock<Px, layout_implicit>", !"air.arg_name", !"t"}
+!94 = !{i32 1, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"p"}
+!95 = !{i32 0, i32 8, i32 0, !"half4", !"c", !"air.render_target", i32 0}
+;;; alias
+%"struct.metal::_imageblock_base" = type { ptr addrspace(4) }
+define void @alias(%"struct.metal::_imageblock_base" %t, <2 x i16> %p) {
+  %d = tail call ptr addrspace(4) @air.imageblock_data(<2 x i16> %p, i32 0, i16 0)
+  %v = load i32, ptr addrspace(4) %d, align 4
+  %x = extractelement <2 x i16> %p, i32 0
+  %y = extractelement <2 x i16> %p, i32 1
+  %xx = zext i16 %x to i32
+  %yy = zext i16 %y to i32
+  %yh = shl i32 %yy, 8
+  %a = add i32 %xx, %yh
+  %w = add i32 %v, %a
+  store i32 %w, ptr addrspace(4) %d, align 4
+  ret void
+}
+declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
+!air.kernel = !{!90}
+!90 = !{ptr @alias, !91, !92}
+!91 = !{}
+!92 = !{!93, !94}
+!93 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 4, !"air.struct_type_info", !95, !"air.alias_implicit_imageblock", !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"imageblock<Raw, layout_explicit>", !"air.arg_name", !"t"}
+!94 = !{i32 1, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"p"}
+!95 = !{i32 0, i32 4, i32 0, !"uint", !"c"}

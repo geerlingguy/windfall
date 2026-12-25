@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, TILE, ALIAS, TILED, TILED_RAW };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -391,6 +391,44 @@ static int answers(struct side *s, const uint8_t *air, uint32_t n) {
     }
     return 0;
 }
+/* tile functions on a pass whose size is not a multiple of the tile's: one halves an sRGB color, in linear values, and one
+ * adds each thread's place in the tile to the pixel's bytes, with fewer threads than the tile has pixels in the second round */
+static int tiles(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    enum { TW = 20, TH = 12 };
+    len = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+        *t = (struct ma_texture){t->h, i ? TILED_RAW : TILED, i ? 70 : 81, 3, TW * 2, TH * 2, 1, 2, 2, 1, 4, 0, 0, 0};
+        struct ma_tile_pipe *k = add(MA_TILE_PIPE, sizeof *k + n[i]);
+        k->id = i ? ALIAS : TILE, k->format[0] = i ? 70 : 81;
+        code(&k->code, i ? "alias" : "tile", n[i], NULL, 0);
+        memcpy(k + 1, air[i], n[i]);
+    }
+    if (post(s)) return 1;
+    for (uint32_t i = 0; i < 3; i++) {
+        const uint32_t id = i ? TILED_RAW : TILED;
+        len = 0;
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_pass *p = add(MA_PASS, sizeof *p);
+        p->colors = 1, p->color[0] = (struct ma_target){id, 1, 1, 1, {i ? 0 : 1, i ? 0 : 0.5f, 0, 1}};
+        struct ma_tile *d = add(MA_TILE, sizeof *d);
+        d->pipe = i ? ALIAS : TILE, d->tile[0] = 16, d->tile[1] = 8;
+        d->threads[0] = i == 2 ? 4 : 16, d->threads[1] = i == 2 ? 2 : 8;
+        add(MA_END, sizeof(struct ma_cmd));
+        struct ma_tex_io *r = add(MA_TEX_READ, sizeof *r);
+        r->tex = id, r->level = r->slice = 1, r->stride = TW * 4, r->size[0] = TW, r->size[1] = TH, r->size[2] = 1;
+        if (post(s)) return 1;
+        for (uint32_t y = 0; y < TH; y++)
+            for (uint32_t x = 0; x < TW; x++) {
+                const uint8_t *c = s->data + 4 * (TW * y + x), px = x % 16, py = y % 8, on = i == 1 || (px < 4 && py < 2);
+                const uint8_t want[4] = {i ? on * px : 0, i ? on * py : 137, i ? 0 : 188, 255};
+                for (int k = 0; k < 4; k++)
+                    if (c[k] + 1 < want[k] || c[k] > want[k] + (i ? 0 : 1))
+                        return printf("tile round %u: byte %d at %u, %u is %u, not %u\n", i, k, x, y, c[k], want[k]), 1;
+            }
+    }
+    return 0;
+}
 /* the levels that a shader asks for: 64 texels of a texture with levels 0 to 4 for each pixel are level 6, clamped to 4 */
 static int details(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
@@ -607,10 +645,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint"};
-    static uint8_t air[12][65536];
-    uint32_t n[12];
-    for (int i = 0; i < 12; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "tile", "alias"};
+    static uint8_t air[14][65536];
+    uint32_t n[14];
+    for (int i = 0; i < 14; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -627,8 +665,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n)))
-            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || tiles(&s[i], air + 12, n + 12)))
+            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, tile functions or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
