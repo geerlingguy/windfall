@@ -385,6 +385,39 @@ static void heap_free(struct ac_drm_device *d, uint64_t offset, uint64_t size)
    pthread_mutex_unlock(&d->lock);
 }
 
+/* What is left in a heap, in pieces of any size */
+static uint64_t free_mib(struct ac_drm_device *d, struct range **list)
+{
+   uint64_t bytes = 0;
+   pthread_mutex_lock(&d->lock);
+   for (const struct range *r = *list; r; r = r->next)
+      bytes += r->size;
+   pthread_mutex_unlock(&d->lock);
+   return bytes >> 20;
+}
+
+/* Whether to log that memory ran out: 10 times, then once in 10 s. An app that goes on without it asks thousands of
+ * times a second, and Maps wrote 313,000 lines in two minutes. */
+static bool tell_full(void)
+{
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   static uint64_t last_s, told, untold;
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   pthread_mutex_lock(&lock);
+   const bool tell = told < 10 || (uint64_t)t.tv_sec - last_s >= 10;
+   const uint64_t before = tell ? untold : 0;
+   if (tell)
+      told++, untold = 0, last_s = (uint64_t)t.tv_sec;
+   else
+      untold++;
+   pthread_mutex_unlock(&lock);
+   if (before)
+      LOG("memory ran out %llu more times\n", (unsigned long long)before);
+   return tell;
+}
+#define LOG_FULL(...) do { if (tell_full()) LOG(__VA_ARGS__); } while (0)
+
 /* --- buffers ----------------------------------------------------------------------------------------------- */
 
 struct amdgpu_bo {
@@ -1454,8 +1487,11 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    /* A full card: host memory, as Linux does. Only where the CPU's caches are snooped is there enough of it. */
    if (!in_gtt && !in_vram && (gtt || !dev->split || !dev->gtt_size || !(dev->caps & CAP_COHERENT) ||
                                !vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset))) {
-      LOG("out of VRAM for %llu bytes (AC_WINDFALL_HEAP_MB is %llu)\n", (unsigned long long)req->alloc_size,
-          (unsigned long long)(dev->heap_size >> 20));
+      LOG_FULL("out of VRAM for %llu bytes: %llu of %llu MiB free (AC_WINDFALL_HEAP_MB), %llu of %llu GPU-only "
+          "(AC_WINDFALL_HIGH_MB), %llu of %llu GTT\n", (unsigned long long)req->alloc_size,
+          (unsigned long long)free_mib(dev, &free_list), (unsigned long long)(dev->heap_size >> 20),
+          (unsigned long long)free_mib(dev, &high_free_list), (unsigned long long)(dev->high_size >> 20),
+          (unsigned long long)free_mib(dev, &gtt_free_list), (unsigned long long)(dev->gtt_size >> 20));
       return -ENOMEM;
    }
    static bool spilled; /* a racing thread only logs it twice */
@@ -1662,7 +1698,7 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
             pending->offset = offset;
             low = offset + pending->size <= dev->low_vram;
          } else {
-            LOG("no room for a 32-bit buffer of %llu bytes in %s\n", (unsigned long long)pending->size,
+            LOG_FULL("no room for a 32-bit buffer of %llu bytes in %s\n", (unsigned long long)pending->size,
                 want_host ? "GTT (AC_WINDFALL_GTT_MB)" : "VRAM (AC_WINDFALL_HEAP_MB)");
             pending = NULL;
             free(va);
@@ -1670,7 +1706,7 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
          }
       }
       if ((flags & AMDGPU_VA_RANGE_32_BIT) && dev->low_vram && !low && mc_of(dev, pending->offset) >> 32) {
-         LOG("no 32-bit address left for a buffer of %llu bytes\n", (unsigned long long)pending->size);
+         LOG_FULL("no 32-bit address left for a buffer of %llu bytes\n", (unsigned long long)pending->size);
          pending = NULL; /* the GPU would read another address, and a hang there stops every process */
          free(va);
          return -ENOMEM;
