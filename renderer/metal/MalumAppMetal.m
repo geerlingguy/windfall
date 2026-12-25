@@ -1168,6 +1168,19 @@ APP_STAGE(Fragment, f)
                 instanceCount:(NSUInteger)ic {
     [self drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:ic baseVertex:0 baseInstance:0];
 }
+/* no tessellation: a pipeline with it is refused, and a caller that goes on anyway draws nothing */
+- (void)setTessellationFactorBuffer:(id)b offset:(NSUInteger)o instanceStride:(NSUInteger)n { (void)b; (void)o; (void)n; }
+- (void)setTessellationFactorScale:(float)f { (void)f; }
+- (void)drawPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
+      instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
+    (void)n; (void)s; (void)c; (void)b; (void)o; (void)i; (void)bi;
+    app_log("app: no tessellation: a draw of patches left out");
+}
+- (void)drawIndexedPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
+    controlPointIndexBuffer:(id)x controlPointIndexBufferOffset:(NSUInteger)xo instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
+    (void)n; (void)s; (void)c; (void)b; (void)o; (void)x; (void)xo; (void)i; (void)bi;
+    app_log("app: no tessellation: a draw of patches left out");
+}
 - (void)drawPrimitives:(NSUInteger)p indirectBuffer:(MalumAppBuffer *)b indirectBufferOffset:(NSUInteger)o {
     if (!b) return;
     [_cb keep:b wrote:0];
@@ -1929,6 +1942,15 @@ RAVYN_RESOLVE_FALLBACK
     h->_size = app_u(d, "size", 0);
     h->_options = app_u(d, "resourceOptions", 0);
     return h;
+}
+/* neither sparse textures nor indirect command buffers: a caller that asks anyway gets no tile and no buffer */
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)t pixelFormat:(NSUInteger)f sampleCount:(NSUInteger)n { (void)t; (void)f; (void)n; return (MTLSize){0, 0, 0}; }
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)t pixelFormat:(NSUInteger)f sampleCount:(NSUInteger)n sparsePageSize:(NSInteger)p { (void)t; (void)f; (void)n; (void)p; return (MTLSize){0, 0, 0}; }
+- (NSUInteger)sparseTileSizeInBytes { return 0; }
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(NSInteger)p { (void)p; return 0; }
+- (id)newIndirectCommandBufferWithDescriptor:(id)d maxCommandCount:(NSUInteger)n options:(NSUInteger)o {
+    (void)d; (void)n; (void)o;
+    return app_log("app: no indirect command buffers"), nil;
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)d {
     NSUInteger cubes = app_u(d, "textureType", 2) - 5 < 2 ? 6 : 1;

@@ -18,7 +18,7 @@ git checkout b9a53082df8e6e95a979919c80d7e5118435c8ef
 git apply ../windfall/metal/metal2vulkan/corpus-metal.patch
 cargo build --release -p metal2vulkan-validation --bin corpus-metal
 
-export M2V_METAL_DEVICE=MalumAppDevice # or WindfallDevice
+export M2V_METAL_DEVICE=AppDevice # or WindfallDevice
 target/release/corpus-metal --identity # prints the device it found, and runs nothing on it
 
 cases=../windfall/metal/metal2vulkan/cases.py
@@ -34,9 +34,9 @@ macOS's own compiler in place of Apple's Metal tools, and put everything in `~/m
 
 ```sh
 ./setup.sh                            # once: downloads and builds
-./run.sh identity MalumAppDevice
-./run.sh simple MalumAppDevice 20
-python3 cases.py report ~/m2v/src ~/m2v/runs/MalumAppDevice-simple
+./run.sh identity AppDevice
+./run.sh simple AppDevice 20
+python3 cases.py report ~/m2v/src ~/m2v/runs/AppDevice-simple
 ```
 
 Use another `--out` folder for each device and build. The same command again runs only the cases that haven't finished.
