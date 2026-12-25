@@ -15,14 +15,17 @@
     if (!split_name(name, &n))
 --- a/air_metal.c
 +++ b/air_metal.c
-@@ -5029,6 +5029,7 @@
-       .constants = constants,
-       .num_constants = num_constants,
-       .stage_in = module_stage_in(compute->mem_ctx, bitcode),
-+      .narrow_simd = !(compute_cap(device->screen, subgroup_sizes) & 32),
-       .linked = linked,
-       .num_linked = num_linked,
-    };
+@@ -5044,6 +5044,10 @@
+       say(why, why_size, "%s", error ? error : "the module could not be translated");
+       goto fail;
+    }
++   if (compute->info.wide_simd && !(compute_cap(device->screen, subgroup_sizes) & 32)) {
++      say(why, why_size, "tensor: a matrix multiplication with a cooperative input, on a device without SIMD groups of 32");
++      goto fail;
++   }
+ 
+    if (compute->info.stage != MESA_SHADER_COMPUTE) {
+       /* Nothing reaches the first branch as of now: the translator refuses an
 --- a/air_private.h
 +++ b/air_private.h
 @@ -377,6 +377,15 @@
@@ -43,7 +46,7 @@
  bool air_control_point_call(struct air_ctx *c, const struct air_inst *in);
 --- /dev/null
 +++ b/air_tensor.c
-@@ -0,0 +1,905 @@
+@@ -0,0 +1,904 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -527,8 +530,7 @@
 +         s[i].own = p;
 +         if (!layout_of(c, &d, i, threads, &s[i].layout))
 +            return false;
-+         if (i != DEST && c->options && c->options->narrow_simd)
-+            return air_error(c, "tensor: %s, whose input lies in 32 lanes, on a device without SIMD groups of 32", name);
++         c->info->wide_simd |= i != DEST;
 +         arg++;
 +      } else {
 +         uint64_t kind, scale = 0;
@@ -1032,13 +1034,11 @@
    'nir_air.h',
 --- a/nir_air.h
 +++ b/nir_air.h
-@@ -353,6 +353,9 @@
+@@ -221,6 +221,7 @@
+     * every one written, so a runtime enables that many planes */
+    unsigned clip_distances;
+    unsigned threadgroup_bytes; /* static threadgroup memory */
++   bool wide_simd;             /* SIMD groups must have 32 threads: a cooperative input of matmul2d (air_tensor.c) */
  
-    /* a render pipeline's sample count, what air.get_num_samples answers; 0 is one */
-    unsigned sample_count;
-+
-+   /* the device has no SIMD groups of 32 threads, which a cooperative input of matmul2d needs (air_tensor.c) */
-+   bool narrow_simd;
- };
- 
- /* Translates one AIR module (one function of a .metallib). entry_point may
+    unsigned num_vertex_attributes;
+    struct air_vertex_attribute *vertex_attributes;
