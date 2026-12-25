@@ -241,7 +241,7 @@ static void app_writes(uint8_t *m, int first) {
 
 /* Kinds of textures that apps make: BC1 with mip levels, whose rows are of blocks, a stencil without depth, and views of
  * slices. What is written has to come back, and a texture that can't be made must only refuse what uses it. */
-enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32, FOUR, SWAPPED, TWICE, ALPHA, GRAY, BOTH, HALF };
+enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32, FOUR, SWAPPED, TWICE, ALPHA, GRAY, BOTH, HALF, UNPACKED = 100, BLOCKS = 140 };
 static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, uint32_t level, uint32_t w, uint32_t rows,
                   uint32_t bytes, uint8_t seed) {
     len = 0;
@@ -734,6 +734,74 @@ static int orders(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     }
     return 0;
 }
+/* ASTC blocks of one color each, in every block size: from a buffer into a level of a slice, by the CPU into the next level,
+ * one block over another through a view, and what the renderer must refuse */
+static int blocks(struct side *s) {
+    static const uint8_t dims[15][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {0, 0}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    enum { AW = 400, AH = 250 }; /* no multiple of any height but 5 and 10; large enough for threads */
+    uint8_t *mem = s->mem + at[BIG];
+    for (uint32_t f = 0; f < 30; f++) {
+        const uint32_t bw = dims[f % 15][0], bh = dims[f % 15][1], format = (f < 15 ? 186 : 204) + f % 15, id = BLOCKS + 2 * f;
+        if (!bw) continue;
+        len = 0;
+        for (uint32_t i = 0; i < 2; i++) {
+            struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+            *t = (struct ma_texture){t->h, i ? UNPACKED + f : id, i ? f < 15 ? 71 : 70 : format, 3, AW, AH, 1, 2, 2, 1, 1, 0, 0, 0};
+        }
+        struct ma_view *v = add(MA_VIEW, sizeof *v);
+        *v = (struct ma_view){v->h, id + 1, id, f < 15 ? format + 18 : format - 18, 0, 1, 1, 1, 2};
+        if (post(s)) return 1;
+        for (uint32_t l = 0; l < 2; l++) {
+            const uint32_t w = AW >> l, h = AH >> l, across = (w + bw - 1) / bw, down = (h + bh - 1) / bh, row = across * 16 + 32 * !l;
+            uint8_t *to = mem;
+            len = 0;
+            if (l) {
+                struct ma_tex_io *m = add(MA_TEX_WRITE, sizeof *m + row * down);
+                m->tex = id, m->slice = 1, m->level = 1, m->stride = row, m->size[0] = w, m->size[1] = h, m->size[2] = 1;
+                to = (uint8_t *)(m + 1);
+            }
+            for (uint32_t i = 0; i < across * down; i++) {
+                static const uint8_t solid[8] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+                uint8_t *b = to + i / across * row + i % across * 16;
+                memcpy(b, solid, 8);
+                for (uint32_t c = 0; c < 4; c++) b[8 + 2 * c] = b[9 + 2 * c] = (uint8_t)(i * (2 * c + 1) + c + l);
+            }
+            if (l) {
+                if (post(s)) return 1;
+                len = 0;
+            }
+            add(MA_BEGIN, sizeof(struct ma_cmd));
+            for (uint32_t k = 0; !l && k < 2; k++) { /* sizes in whole blocks, then the third block over the second one of row 2 */
+                struct ma_copy *m = add(MA_COPY_BT, sizeof *m);
+                m->src = BUF0 + BIG, m->dst = k ? id + 1 : id, m->dst_slice = !k, m->row = row, m->image = row * down;
+                m->src_offset = k ? 32 : 0, m->dst_origin[0] = k ? bw : 0, m->dst_origin[1] = k ? bh : 0;
+                m->size[0] = k ? bw : across * bw, m->size[1] = k ? bh : down * bh, m->size[2] = 1;
+            }
+            struct ma_copy *m = add(MA_COPY_TT, sizeof *m);
+            m->src = id, m->dst = UNPACKED + f, m->src_slice = 1, m->src_level = m->dst_level = l;
+            m->size[0] = w, m->size[1] = h, m->size[2] = 1;
+            add(MA_END, sizeof(struct ma_cmd));
+            if (post(s)) return 1;
+            len = 0;
+            struct ma_tex_io *g = add(MA_TEX_READ, sizeof *g);
+            g->tex = UNPACKED + f, g->level = l, g->stride = w * 4, g->size[0] = w, g->size[1] = h, g->size[2] = 1;
+            if (post(s)) return 1;
+            for (uint32_t i = 0; i < w * h * 4; i++) {
+                const uint32_t x = i / 4 % w / bw, y = i / 4 / w / bh, c = i % 4, n = !l && x == 1 && y == 1 ? 2 : y * across + x;
+                if (s->data[i] != (uint8_t)(n * (2 * c + 1) + c + l))
+                    return printf("ASTC %ux%u format %u level %u: byte %u is %u\n", bw, bh, format, l, i, s->data[i]), 1;
+            }
+        }
+    }
+    printf("three refusals follow, as they should: ");
+    for (uint32_t k = 0; k < 3; k++) { /* reading blocks back, a block in the middle of another, fewer bytes than blocks */
+        len = 0;
+        struct ma_tex_io *m = add(k ? MA_TEX_WRITE : MA_TEX_READ, sizeof *m + (k ? 16 : 0));
+        m->tex = BLOCKS, m->stride = k == 2 ? 8 : 16, m->origin[0] = k == 1 ? 2 : 0, m->size[0] = 4, m->size[1] = k == 2 ? 8 : 4, m->size[2] = 1;
+        if (post(s) != 1) return 1;
+    }
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1},
@@ -790,8 +858,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17])))
-            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17])))
+            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
