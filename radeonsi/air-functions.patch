@@ -884,7 +884,23 @@
        return true;
     }
     /* The saturating ones, LLVM's spelling of add_sat / sub_sat (MetalFX, MTLBVHBuilder,
-@@ -2598,14 +2992,9 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
+@@ -2491,6 +2885,15 @@ set_tex_result(struct air_ctx *c, const struct air_inst *in, nir_def *value)
+ }
+ 
+ 
++/* A ulong texture is an RG32Uint one, the low word in red. Only the first lane is the texel's: the others are
++ * 0, 0 and 1, as an M3 Max gives them. */
++static nir_def *
++ulong_texel(struct air_ctx *c, nir_def *rg)
++{
++   nir_def *zero = nir_imm_int64(&c->b, 0);
++   return nir_vec4(&c->b, nir_pack_64_2x32(&c->b, nir_trim_vector(&c->b, rg, 2)), zero, zero, nir_imm_int64(&c->b, 1));
++}
++
+ /* A query: a size, a level count or a sample count, of a texture or an image. */
+ static nir_def *
+ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex_name *t,
+@@ -2598,14 +3001,9 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
      * and write(value, uint2 coord, uint face, ...) name the face as an argument of its own,
      * after the coordinate, as an array index is (ARKit's blur_cubemap and
      * compute_cubemap_from_latlong, Darwin 27). NIR addresses a cube image as (x, y, face). A
@@ -901,7 +917,7 @@
           air_error(c, "intrinsic: air.%s without the face its signature has", n->part[0]);
           return NULL;
        }
-@@ -2617,8 +3006,18 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
+@@ -2617,8 +3015,18 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
                     face->num_components);
           return NULL;
        }
@@ -922,7 +938,7 @@
     }
  
     if (t->is_array) {
-@@ -2771,10 +3170,12 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+@@ -2771,10 +3179,12 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
     size = nir_u2u32(&c->b, size);
     dst = nir_u2u32(&c->b, dst);
  
@@ -936,7 +952,7 @@
     nir_builder at = nir_builder_at(nir_before_impl(c->b.impl));
     nir_def *ry = nir_decl_reg(&at, 1, 32, 0), *rx = nir_decl_reg(&at, 1, 32, 0);
     nir_store_reg(&c->b, nir_imm_int(&c->b, 0), ry);
-@@ -2798,7 +3199,7 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+@@ -2798,7 +3208,7 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
     nir_image_store(&c->b, tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
                                      : nir_imm_int(&c->b, tex.binding),
                     nir_pad_vector(&c->b, to, 4), nir_imm_int(&c->b, 0),
@@ -945,7 +961,7 @@
                     .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
                     .src_type = (kind == 'f' ? nir_type_float : nir_type_uint) | v->bit_size);
     nir_store_reg(&c->b, nir_iadd_imm(&c->b, x, 1), rx);
-@@ -2832,11 +3233,6 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -2832,11 +3242,6 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     if (t.compare && !t.depth)
        return air_error(c, "intrinsic: air.%s (a comparison of a colour texture, which "
                            "Metal declares on depth textures only)", n->part[0]);
@@ -957,7 +973,40 @@
     /* Only a sample has a gradient form -- Apple's header has
      * __metal_sample_*_t_grad and no gather, read or write counterpart -- and a
      * name that claimed one would be read by the sample branch's rules below,
-@@ -3326,12 +3722,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -2945,6 +3350,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+    unsigned ncoord = coord_components_of(&t);
+    nir_alu_type dest_type = tex_dest_type(c, in->base.type, n);
+    unsigned dest_bits = nir_alu_type_get_type_size(dest_type);
++   /* no driver here returns 64 bits: the upper halves were whatever the registers held before */
++   const bool ulongs = dest_bits == 64 && strcmp(t.op, "get");
++   if (ulongs) {
++      dest_type = nir_type_uint32;
++      dest_bits = 32;
++   }
+ 
+    if (!strcmp(t.op, "get")) {
+       /* the queries: a size, a level count or a sample count */
+@@ -3056,6 +3467,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+       if (!tex.is_image)
+          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
+                              "written", n->part[0]);
++      if (value->bit_size == 64) {
++         value = nir_unpack_64_2x32(&c->b, nir_channel(&c->b, value, 0));
++         dest_type = nir_type_uint32;
++      }
+       /* the level: the view's, which the resource records (level_place) */
+       struct air_level_place lp;
+       if (!level_place(c, in->operands[arg], &lp))
+@@ -3130,7 +3545,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+                                     nir_imm_int(&c->b, t.is_ms ? 0 : extra),
+                                     .image_dim = t.dim, .image_array = t.is_array,
+                                     .dest_type = dest_type);
+-      set_tex_result(c, in, res);
++      set_tex_result(c, in, ulongs ? ulong_texel(c, res) : res);
+       return true;
+    }
+ 
+@@ -3326,12 +3741,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
      * accident; this says what the operation is.
      */
     tex_instr->is_shadow = t.compare;
@@ -973,7 +1022,16 @@
        uint64_t component;
        if (!tex_flag(c, in, arg, &component))
           return false;
-@@ -3405,6 +3802,23 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+@@ -3360,7 +3776,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+    else if (want > nir_comps)
+       return air_error(c, "intrinsic: air.%s gives %u components, the shader wants %u",
+                        n->part[0], nir_comps, want);
+-   set_tex_result(c, in, res);
++   set_tex_result(c, in, ulongs ? ulong_texel(c, res) : res);
+    return true;
+ }
+ 
+@@ -3405,6 +3821,23 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
     /* the function a [[stage_in]] patch's control points are read with, which Metal makes */
     if (c->cp_fn && in->operands[0] == c->cp_fn)
        return air_control_point_call(c, in);
@@ -997,7 +1055,7 @@
     if (strncmp(name, "air.", 4))
        return air_call_in_module(c, in, name);
  
-@@ -3535,6 +3949,12 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+@@ -3535,6 +3968,12 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
        struct air_val *t = in->num_operands > 1 ? air_get(c, in->operands[1]) : NULL;
        if (!t)
           return t ? false : air_error(c, "intrinsic: air.is_null_texture of nothing");
