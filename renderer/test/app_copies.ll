@@ -11,7 +11,7 @@
 ;   fragment float4 plain(constant float4 &c [[buffer(0)]]) { return c; }
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
-; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture
+; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture, b[9] entry b[18] of a constant table
 ;   fragment float4 detail(float4 p [[position]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
 ;     return float4(t.calculate_clamped_lod(s, p.xy * 4) / 8, t.calculate_unclamped_lod(s, p.xy * 4) / 8, 0, 1); }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
@@ -88,6 +88,7 @@ define <4 x float> @member(ptr addrspace(2) %s) {
 !47 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"b"}
 
 ;;; answers
+@table = internal unnamed_addr addrspace(2) constant [4 x i32] [i32 11, i32 22, i32 33, i32 44], align 4
 define void @answers(ptr addrspace(1) %b, ptr addrspace(1) %t) {
   %px = getelementptr inbounds i32, ptr addrspace(1) %b, i32 16
   %py = getelementptr inbounds i32, ptr addrspace(1) %b, i32 17
@@ -128,6 +129,12 @@ define void @answers(ptr addrspace(1) %b, ptr addrspace(1) %t) {
   %n = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %t)
   %p8 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 8
   store i32 %n, ptr addrspace(1) %p8, align 4
+  %pi = getelementptr inbounds i32, ptr addrspace(1) %b, i32 18
+  %i = load i32, ptr addrspace(1) %pi, align 4
+  %pe = getelementptr inbounds [4 x i32], ptr addrspace(2) @table, i32 0, i32 %i
+  %e = load i32, ptr addrspace(2) %pe, align 4
+  %p9 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 9
+  store i32 %e, ptr addrspace(1) %p9, align 4
   ret void
 }
 declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
