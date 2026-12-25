@@ -686,6 +686,34 @@ int main(int argc, char **argv)
       pipe_resource_reference(&b, NULL);
    }
 
+   /* Small buffers that only the GPU reaches, as an app's renderer makes them: 96 MiB, more than the CPU's part of VRAM
+    * has room for with an app's settings on the Pi 5 (fake_card.sh). The last one is written and read by copies. */
+   {
+      enum { COUNT = 1536, BYTES = 64 << 10 };
+      static struct pipe_resource *small[COUNT];
+      const struct pipe_resource shape = {
+         .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .bind = PIPE_BIND_SHADER_BUFFER, .usage = PIPE_USAGE_DEFAULT,
+         .flags = PIPE_RESOURCE_FLAG_UNMAPPABLE, .width0 = BYTES, .height0 = 1, .depth0 = 1, .array_size = 1};
+      unsigned made = 0, bad = 0;
+      while (made < COUNT && (small[made] = screen->resource_create(screen, &shape)))
+         made++;
+      printf("small GPU-only buffers: %u of %u\n", made, (unsigned)COUNT);
+      check("small GPU-only buffers: room", made == COUNT);
+      if (made) {
+         const uint32_t pattern = 0x600dcafe;
+         struct pipe_transfer *t = NULL;
+         ctx->clear_buffer(ctx, small[made - 1], 0, BYTES, &pattern, 4);
+         const uint32_t *m = pipe_buffer_map_range(ctx, small[made - 1], 0, BYTES, PIPE_MAP_READ, &t);
+         for (unsigned i = 0; m && i < BYTES / 4; i++)
+            bad += m[i] != pattern;
+         check("small GPU-only buffers: contents", m && !bad);
+         if (m)
+            pipe_buffer_unmap(ctx, t);
+      }
+      while (made)
+         pipe_resource_reference(&small[--made], NULL);
+   }
+
    /* Textures, linear and tiled, cleared by the GPU or uploaded by the CPU, read back through the CPU. */
    texture_test(screen, ctx, "linear texture clear", PIPE_BIND_LINEAR, false);
    texture_test(screen, ctx, "linear texture upload", PIPE_BIND_LINEAR, true);

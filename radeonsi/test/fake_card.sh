@@ -122,7 +122,7 @@ run() {
     AC_WINDFALL_CARD="$tmp/$card" MESA_SHADER_CACHE_DISABLE=true env "$@" /dev/null > "$tmp/out" 2>&1 || true
     grep -vE 'no recorded reply|pixels wrong|^  ' "$tmp/out"
     grep -q '^FAKE CARD: PASS' "$tmp/out"
-    ! grep -E 'no 32-bit address|no room for a 32-bit|failed to (allocate|upload)' "$tmp/out"
+    ! grep -E 'no 32-bit address|no room for a 32-bit|failed to (allocate|upload)|room: FAIL' "$tmp/out"
 }
 card=card
 run "$1"

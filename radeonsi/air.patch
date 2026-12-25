@@ -611,7 +611,7 @@ SPDX-License-Identifier: MIT
  rwa_device_close(struct rwa_device *device)
  {
     if (!device)
-@@ -1843,6 +2255,190 @@
+@@ -1843,6 +2255,192 @@
     return buffer;
  }
  
@@ -698,10 +698,12 @@ SPDX-License-Identifier: MIT
 +   if (!buffer->res) {
 +      buffer->last = malloc(buffer->size);
 +      if (buffer->last)
-+         buffer->res = pipe_buffer_create(buffer->device->screen,
-+                                          PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
-+                                          PIPE_BIND_INDEX_BUFFER | PIPE_BIND_VERTEX_BUFFER,
-+                                          PIPE_USAGE_DEFAULT, (unsigned)ALIGN_POT(buffer->size, 4));
++         /* only copies reach it: never in the part of VRAM that the CPU sees, which is small on some hosts */
++         buffer->res = buffer->device->screen->resource_create(buffer->device->screen, &(struct pipe_resource){
++            .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .usage = PIPE_USAGE_DEFAULT,
++            .bind = PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_VERTEX_BUFFER,
++            .flags = PIPE_RESOURCE_FLAG_UNMAPPABLE,
++            .width0 = (unsigned)ALIGN_POT(buffer->size, 4), .height0 = 1, .depth0 = 1, .array_size = 1});
 +      if (!buffer->res) {
 +         free(buffer->last);
 +         buffer->last = NULL;
