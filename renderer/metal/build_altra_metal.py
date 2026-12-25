@@ -106,6 +106,8 @@ exports:
       - _bzero
       - _realloc
       - _kill
+      - _dlopen
+      - _dlsym
       - _pthread_self
       - _notify_register_check
       - _notify_set_state
@@ -131,6 +133,8 @@ exports:
       - _objc_msgSend
       - _objc_msgSendSuper2
       - _objc_getClass
+      - _objc_setAssociatedObject
+      - _objc_getAssociatedObject
       - _class_getInstanceMethod
       - _method_setImplementation
       - _objc_alloc

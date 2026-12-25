@@ -416,6 +416,7 @@ RAVYN_RESOLVE_FALLBACK
     NSUInteger _pf, _type, _w, _h, _d, _layers, _levels, _samples, _usage;
     NSUInteger _level0, _slice0;
     uint32_t _swizzle; /* its own; 0: none */
+    uint32_t _busy;    /* committed command buffers that use it or its views, and have not finished */
     MalumAppTexture *_parent;
     MalumAppBuffer *_linear; /* the texels: of a buffer, or a copy of the surface */
     MalumAppBuffer *_buffer;
@@ -423,6 +424,8 @@ RAVYN_RESOLVE_FALLBACK
     void *_surface;
     NSUInteger _plane;
 }
+- (void)swizzleBy:(uint32_t)sw;
+- (MalumAppTexture *)root;
 @end
 
 static MalumAppBuffer *app_buffer(MalumAppDevice *dev, size_t len, NSUInteger options) {
@@ -535,6 +538,17 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 - (NSUInteger)compressionType { return 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }
 - (NSUInteger)firstMipmapInTail { return _levels; }
+- (MalumAppTexture *)root {
+    MalumAppTexture *t = self;
+    while (t->_parent) t = t->_parent;
+    return t;
+}
+- (BOOL)isComplete { return !__atomic_load_n(&[self root]->_busy, __ATOMIC_ACQUIRE); }
+- (BOOL)isWriteComplete { return [self isComplete]; }
+- (void)waitUntilComplete { /* the OpenGL layer waits for a texture, not for a command buffer */
+    uint32_t *busy = &[self root]->_busy, n;
+    while ((n = __atomic_load_n(busy, __ATOMIC_ACQUIRE))) os_sync_wait_on_address_with_timeout(busy, n, 4, 0, 32, 500000000);
+}
 - (uint32_t)swizzle { return _swizzle ? _swizzle : MA_PLAIN; }
 - (uint32_t)swizzleKey { return [self swizzle]; }
 /* sw: MTLTextureSwizzleChannels, red in the low byte; 0 is what a descriptor without one gives */
@@ -1373,6 +1387,7 @@ static void app_handler(id **list, int *n, id b) {
     for (int i = 0; i < _npresent; i++) [_present[i] present];
     _end = app_now();
     __atomic_store_n(&_status, _error ? 5 : 4, __ATOMIC_RELEASE);
+    [self busy:-1];
     dispatch_async(_queue->_tell, ^{
         _thread = pthread_self();
         for (int i = 0; i < _ncomp; i++) ravyn_invoke_block1(_completed[i], self);
@@ -1381,9 +1396,18 @@ static void app_handler(id **list, int *n, id b) {
     });
 }
 - (void)enqueue { if (!_status) _status = 1; }
+- (void)busy:(int)by {
+    for (unsigned i = 0; i < _nrefs; i++) {
+        if (![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+        uint32_t *busy = &[(MalumAppTexture *)_refs[i] root]->_busy;
+        if (!__atomic_add_fetch(busy, (uint32_t)by, __ATOMIC_ACQ_REL)) os_sync_wake_by_address_all(busy, 4, 0);
+    }
+}
+- (void)commitAndHold { [self commit]; }
 - (void)commit {
     if (_status >= 2) return;
     _status = 2;
+    [self busy:1];
     dispatch_async(_queue->_work, ^{ [self execute]; });
 }
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
@@ -1442,6 +1466,7 @@ static void app_handler(id **list, int *n, id b) {
 @end
 
 /* ---- pipelines ---- */
+#include "malum_app_gl.h"
 /* a pipeline request: head, the stages' code, then the linked functions' */
 static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, id linked2, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
@@ -1450,7 +1475,7 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
     memset(&c, 0, sizeof c);
     for (int i = 0; i < 2; i++) {
         if (!fn[i]) continue;
-        bc[i] = app_o(fn[i], "bitcodeData");
+        bc[i] = app_air(fn[i]);
         const char *name = [[fn[i] name] UTF8String];
         if (!bc[i] || ![bc[i] length]) return snprintf(err, n, "%s has no AIR", name ? name : "a function"), NULL;
         snprintf(i ? c.fs : c.vs, 128, "%s", name ? name : "");
@@ -1469,7 +1494,7 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
     for (int k = 0; k < 4; k++) {
         id list = sets[k / 2] ? app_o(sets[k / 2], lists[k % 2]) : nil;
         for (NSUInteger i = 0; i < [list count]; i++) {
-            id f = [list objectAtIndex:i], code = app_o(f, "bitcodeData");
+            id f = [list objectAtIndex:i], code = app_air(f);
             if (![code length]) {
                 snprintf(err, n, "linked function %s (%s) has no AIR", [[f name] UTF8String], object_getClassName(f));
                 free(b);
@@ -1687,7 +1712,7 @@ RAVYN_RESOLVE_FALLBACK
 - (NSUInteger)featureProfile { return 10001; }
 - (NSString *)name { return app_str("Malum llvmpipe"); }
 - (NSString *)productName { return [self name]; }
-- (NSString *)vendorName { return app_str("Mesa"); }
+- (NSString *)vendorName { return app_str(app_opengl() ? "AMD" : "Mesa"); } /* the OpenGL layer aborts for a vendor it doesn't know */
 - (NSString *)familyName { return app_str("llvmpipe"); }
 - (uint64_t)registryID { return _reg; }
 - (id)deviceWrapper { return self; }
@@ -1716,7 +1741,7 @@ RAVYN_RESOLVE_FALLBACK
  * WebKit is the exception (app_webgl) */
 - (BOOL)supportsFamily:(NSInteger)f { return f == 3001 || (f == 2002 && app_webgl()); }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { (void)f; return NO; }
-- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || (n == 4 && app_webgl()); }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || (n == 4 && (app_webgl() || app_opengl())); }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsCounterSampling:(NSUInteger)p { (void)p; return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
@@ -1974,8 +1999,9 @@ static struct ma_stencil app_stencil(id s) {
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     (void)o;
-    if (r) *r = nil;
-    return [self newRenderPipelineStateWithDescriptor:d error:err];
+    id p = [self newRenderPipelineStateWithDescriptor:d error:err];
+    if (r) *r = p ? app_gl_reflection(self, d) : nil;
+    return p;
 }
 /* the same, answered later */
 - (void)later:(void (^)(void))b {
