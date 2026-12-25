@@ -13,6 +13,7 @@ typedef io_object_t io_connect_t;
 typedef const struct __CFDictionary *CFDictionaryRef;
 typedef struct __CFDictionary *CFMutableDictionaryRef;
 CFMutableDictionaryRef IOServiceMatching(const char *name);
+CFMutableDictionaryRef IOServiceNameMatching(const char *name);
 io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching); /* consumes matching */
 kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
 kern_return_t IOServiceClose(io_connect_t connect);

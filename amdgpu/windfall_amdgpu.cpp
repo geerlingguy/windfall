@@ -62,6 +62,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #endif
+#include "windfall_service.h"
 #include <libkern/OSCacheControl.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -236,6 +237,7 @@ struct Device {
     std::vector<uint8_t> rom;
     uint16_t deviceId = 0, subsystemVendor = 0, subsystemId = 0;
     uint8_t revision = 0;
+    bool unposted = false; // no firmware ran the VBIOS on this host: gfx-init does
     bool offline = false; // --rom: no hardware, registers read as zero
     bool soc15 = false;   // Navi: registers past the BAR go through PCIE_INDEX2 and PCIE_DATA2, not MM_INDEX
 
@@ -286,6 +288,7 @@ void card_wr(void *cookie, uint32_t reg, uint32_t value) { static_cast<Device *>
 #ifdef __APPLE__
 #ifdef WINDFALL_MALUM
 io_connect_t open_accelerator();
+void load_rom(Device &dev, const char *path);
 // A kernel with WF_CAP_IDS (the Altra): WF_SEL_IDS gives the IDs and sizes, WF_MAP_REGS the register
 // BAR (root only), 2 the kext's copy of the option ROM and 0 the VRAM aperture.
 void open_hardware(Device &dev) {
@@ -308,8 +311,17 @@ void open_hardware(Device &dev) {
     uint64_t romSize = 0;
     dev.regs = static_cast<volatile uint32_t *>(map(WF_MAP_REGS, "register BAR", dev.regsSize));
     dev.vram = static_cast<volatile uint8_t *>(map(WF_MAP_VRAM, "VRAM aperture", dev.vramSize));
-    const auto *rom = static_cast<const uint8_t *>(map(WF_MAP_ROM, "option ROM copy", romSize));
-    dev.rom.assign(rom, rom + std::min<uint64_t>(romSize, ids[4]));
+    if (ids[4]) {
+        const auto *rom = static_cast<const uint8_t *>(map(WF_MAP_ROM, "option ROM copy", romSize));
+        dev.rom.assign(rom, rom + std::min<uint64_t>(romSize, ids[4]));
+    } else { // a stock Mac (hosts/mac): its driver has no copy, and no firmware posted the card
+        const char *path = getenv("WINDFALL_ROM");
+        if (!path) die("this host has no copy of the card's VBIOS: set WINDFALL_ROM to a file with it");
+        load_rom(dev, path);
+        dev.offline = false;
+        if (dev.deviceId != ids[0]) die("%s is the VBIOS of card 0x%04x, not of this one (0x%04x)", path, dev.deviceId, unsigned(ids[0]));
+        dev.unposted = true;
+    }
     printf("Mapped the register BAR (%llu KiB), VRAM aperture (%llu MiB) and ROM (%zu bytes)\n",
            (unsigned long long)dev.regsSize >> 10, (unsigned long long)dev.vramSize >> 20, dev.rom.size());
 }
@@ -398,7 +410,7 @@ void open_hardware(Device &dev) {
 
 // WindfallAccelerator (windfall/kernel/windfall_accel.hpp): any user can open it.
 io_connect_t open_accelerator() {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
+    io_service_t svc = wf_find_accelerator();
     if (!svc) die("no WindfallAccelerator (needs a kernel with it, booted with the card posted)");
     io_connect_t conn = 0;
     const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
@@ -427,7 +439,7 @@ bool accel_wait(void *, uint32_t fence) {
 
 // The kernel's WF_CAP_* bits (INFO), 0 for a kernel before Windfall ABI 1 or without the accelerator.
 uint32_t kernel_caps() {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
+    io_service_t svc = wf_find_accelerator();
     if (!svc) return 0;
     io_connect_t conn = 0;
     const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
@@ -465,7 +477,7 @@ void offer_monitor(const wf_display &d) {
 
 // True once gfx-init has given the kernel a running GPU (INFO out[0]).
 bool gpu_running() {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
+    io_service_t svc = wf_find_accelerator();
     if (!svc) return false;
     io_connect_t conn = 0;
     const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
@@ -907,7 +919,7 @@ void stats(void *, double *gpuMs, uint64_t *submits) {
 
 // Sets up the GPU path for the scanout surface at MC address scanMc; false: use CPU copies.
 bool open(uint64_t scanMc, uint32_t W, uint32_t H, uint32_t pitch) {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
+    io_service_t svc = wf_find_accelerator();
     if (!svc) return false;
     const kern_return_t okOpen = IOServiceOpen(svc, mach_task_self(), 0, &g_accel);
     IOObjectRelease(svc);
@@ -3231,6 +3243,8 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "clocks") return windfall::amdgpu::gfx12_clocks(bus, sclkMHz, mclkMHz, profile);
     if (cmd == "run-kernel") return windfall::amdgpu::gfx12_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
+        if (dev.unposted)
+            if (const int r = post_navi(dev, ctx, scratch7)) return r;
         host_window(bus);
         windfall::amdgpu::Handoff h{};
         if (const int r = windfall::amdgpu::gfx12_init(bus, fwDir, vbios, power, h)) return r;

@@ -5,6 +5,6 @@ targets: [ arm64-macos ]
 install-name: "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _IOConnectCallScalarMethod, _IOConnectMapMemory64, _IOConnectUnmapMemory64, _IOObjectRetain, _IORegistryEntryCreateCFProperty, _IORegistryEntryGetRegistryEntryID, _IOServiceClose, _IOServiceOpen, _IOServiceGetMatchingService, _IOServiceMatching ]
+    symbols: [ _IOConnectCallScalarMethod, _IOConnectMapMemory64, _IOConnectUnmapMemory64, _IOObjectRetain, _IORegistryEntryCreateCFProperty, _IORegistryEntryGetRegistryEntryID, _IOServiceClose, _IOServiceOpen, _IOServiceGetMatchingService, _IOServiceMatching, _IOServiceNameMatching ]
 
 ...

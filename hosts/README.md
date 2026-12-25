@@ -14,3 +14,5 @@ Each host sets these in its glue header, and the kernel reports them in INFO so 
 
 A host without the slot builds `kernel/windfall_accel.cpp` and `kernel/atom_bios.cpp` with `kernel/`, `include/` and its
 glue header on the include path, then calls `windfall::publish()` from its PCI driver.
+
+A stock Mac can't take a kernel module: [mac/](mac/README.md) has a driver extension with the same interface.

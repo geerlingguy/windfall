@@ -13,4 +13,6 @@
   `video/encoder_mac.cpp`.
 - **Project Malum** (github.com/Cam396/ProjectMalum): the arm64e slice method and the macOS-without-SDK build ideas
   used by `metal/build-zig.sh`.
+- **tinygrad** (github.com/tinygrad/tinygrad, MIT): TinyGPU showed how a driver extension for a graphics card is built,
+  signed and installed, for `hosts/mac/`.
 - **Pectin** (github.com/Cosmo/pectin) and **macos-on-ampere**: the hosts Windfall came from.
