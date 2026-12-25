@@ -851,6 +851,7 @@ static AppLock gOrderLock;
 
 @interface MalumAppQueue : MalumAppObject { @public id _work, _tell; NSUInteger _max; uint32_t _stalled; AppLock _commit; } @end
 struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /* kind: 0 wait, 1 signal */
+struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 16 */
 @interface MalumAppCommands : MalumAppObject {
 @public
     MalumAppQueue *_queue;
@@ -863,8 +864,10 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
     unsigned _nacts;
     MalumAppBuffer *_small; /* setBytes: */
     size_t _smallUsed;
-    id *_scheduled, *_completed, _present[4]; /* the OpenGL layer adds more than 16 handlers */
-    int _nsched, _ncomp, _npresent;
+    struct app_handlers _scheduled, _completed;
+    AppLock _handlers;
+    id _present[4];
+    int _npresent;
     uint32_t _status, _done;
     struct ma_order _order;
     struct ma_order_use *_uses;
@@ -1248,11 +1251,11 @@ APP_STAGE(Tile, _t.s, 1)
 - (void)dealloc {
     for (unsigned i = 0; i < _nrefs; i++) [_refs[i] release];
     for (unsigned i = 0; i < _nacts; i++) [_acts[i].event release];
-    for (int i = 0; i < _nsched; i++) [_scheduled[i] release];
-    for (int i = 0; i < _ncomp; i++) [_completed[i] release];
+    for (int i = 0; i < _scheduled.n; i++) [_scheduled.b[i] release];
+    for (int i = 0; i < _completed.n; i++) [_completed.b[i] release];
     for (int i = 0; i < _npresent; i++) [_present[i] release];
-    free(_scheduled);
-    free(_completed);
+    free(_scheduled.b);
+    free(_completed.b);
     free(_refs);
     free(_wrote);
     free(_acts);
@@ -1371,13 +1374,33 @@ APP_STAGE(Tile, _t.s, 1)
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v { [self act:0 event:e value:v]; }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v { [self act:1 event:e value:v]; }
-static void app_handler(id **list, int *n, id b) {
+/* one that comes after the others ran, as from Swift's `await completed()`, runs at once */
+static void app_handler(MalumAppCommands *cb, struct app_handlers *l, id b) {
     if (!b) return;
-    *list = realloc(*list, (size_t)(*n + 1) * sizeof **list);
-    (*list)[(*n)++] = [b copy];
+    os_unfair_lock_lock(&cb->_handlers);
+    int ran = l->ran;
+    if (!ran) {
+        l->b = realloc(l->b, (size_t)(l->n + 1) * sizeof *l->b);
+        l->b[l->n++] = [b copy];
+    }
+    os_unfair_lock_unlock(&cb->_handlers);
+    if (ran) ravyn_invoke_block1(b, cb);
 }
-- (void)addScheduledHandler:(id)b { app_handler(&_scheduled, &_nsched, b); }
-- (void)addCompletedHandler:(id)b { app_handler(&_completed, &_ncomp, b); }
+static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
+    for (int i = 0;; i++) {
+        os_unfair_lock_lock(&cb->_handlers);
+        id b = i < l->n ? l->b[i] : nil;
+        if (!b) l->n = 0, l->ran = 1;
+        os_unfair_lock_unlock(&cb->_handlers);
+        if (!b) return;
+        ravyn_invoke_block1(b, cb);
+        [b release]; /* at once: an app's handler may hold this command buffer */
+    }
+}
+- (void)addScheduledHandler:(id)b { app_handler(self, &_scheduled, b); }
+- (void)addCompletedHandler:(id)b { app_handler(self, &_completed, b); }
+- (void)__waitUntilScheduledAsync:(id)b { app_handler(self, &_scheduled, b); }
+- (void)__waitUntilCompletedAsync:(id)b { app_handler(self, &_completed, b); }
 - (void)presentDrawable:(id)d { if (d && _npresent < 4) _present[_npresent++] = [d retain]; }
 - (void)presentDrawable:(id)d atTime:(double)t { (void)t; [self presentDrawable:d]; }
 - (void)presentDrawable:(id)d afterMinimumDuration:(double)t { (void)t; [self presentDrawable:d]; }
@@ -1428,11 +1451,7 @@ static void app_handler(id **list, int *n, id b) {
 }
 - (void)schedule {
     __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
-    for (int i = 0; i < _nsched; i++) { /* released at once: an app's handler may hold this command buffer */
-        ravyn_invoke_block1(_scheduled[i], self);
-        [_scheduled[i] release];
-    }
-    _nsched = 0;
+    app_tell(self, &_scheduled);
 }
 - (void)execute {
     _thread = pthread_self();
@@ -1468,11 +1487,7 @@ static void app_handler(id **list, int *n, id b) {
     [self busy:-1];
     dispatch_async(_queue->_tell, ^{
         _thread = pthread_self();
-        for (int i = 0; i < _ncomp; i++) {
-            ravyn_invoke_block1(_completed[i], self);
-            [_completed[i] release];
-        }
-        _ncomp = 0;
+        app_tell(self, &_completed);
         __atomic_store_n(&_done, 1, __ATOMIC_RELEASE);
         os_sync_wake_by_address_all(&_done, 4, 0);
     });
@@ -1513,6 +1528,7 @@ static void app_handler(id **list, int *n, id b) {
     if (n) os_unfair_lock_unlock(&_queue->_commit);
 }
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
 - (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from one of its own handlers */

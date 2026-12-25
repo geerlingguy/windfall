@@ -4714,6 +4714,9 @@ static int gRavynCommitLog = 0;
     malum_blocks_add(&_completed, (id)block);
 }
 - (void)addCommittedHandler:(void (^)(id))block { [self addCompletedHandler:block]; }
+/* Swift's `await scheduled()` and `await completed()` */
+- (void)__waitUntilScheduledAsync:(void (^)(id))block { [self addScheduledHandler:block]; }
+- (void)__waitUntilCompletedAsync:(void (^)(id))block { [self addCompletedHandler:block]; }
 - (void)encodeSignalEvent:(id)ev value:(uint64_t)val {
     RAVYN_TRACE("cb sigEv ev=%p val=%llu", ev, (unsigned long long)val);
     if (ev && strcmp(object_getClassName(ev), "RavynV3DMTLEvent") == 0) {
