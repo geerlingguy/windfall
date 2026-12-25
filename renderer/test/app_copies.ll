@@ -7,6 +7,8 @@
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
 ; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture
+;   fragment float4 detail(float4 p [[position]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+;     return float4(t.calculate_clamped_lod(s, p.xy * 4) / 8, t.calculate_unclamped_lod(s, p.xy * 4) / 8, 0, 1); }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -130,3 +132,26 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
 !52 = !{!53, !54}
 !53 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
 !54 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"t"}
+
+;;; detail
+define <4 x float> @detail(<4 x float> %p, ptr addrspace(1) %t, ptr addrspace(2) %s) {
+  %xy = shufflevector <4 x float> %p, <4 x float> undef, <2 x i32> <i32 0, i32 1>
+  %at = fmul fast <2 x float> %xy, <float 4.0, float 4.0>
+  %c = tail call fast float @air.calculate_clamped_lod_texture_2d(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %at, i32 0)
+  %u = tail call fast float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %at, i32 0)
+  %c8 = fmul fast float %c, 1.250000e-01
+  %u8 = fmul fast float %u, 1.250000e-01
+  %r = insertelement <4 x float> <float undef, float undef, float 0.0, float 1.0>, float %c8, i64 0
+  %rg = insertelement <4 x float> %r, float %u8, i64 1
+  ret <4 x float> %rg
+}
+declare float @air.calculate_clamped_lod_texture_2d(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32)
+declare float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32)
+!air.fragment = !{!60}
+!60 = !{ptr @detail, !61, !63}
+!61 = !{!62}
+!62 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!63 = !{!64, !65, !66}
+!64 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+!65 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+!66 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
