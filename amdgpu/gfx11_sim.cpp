@@ -591,7 +591,7 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
     VideoHost host;
     host.vram = bus.vram, host.idleMs = 700;
     host.start = [&] { return ++starts, windfall::amdgpu::gfx11_video(bus, dir.c_str()); };
-    host.allocate = [&](uint64_t bytes, uint64_t &offset) {
+    host.allocate = [&](uint64_t bytes, bool, uint64_t &offset) {
         offset = 224u << 20;
         for (const auto &[at, size] : taken) {
             if (offset + bytes <= at) break;
@@ -629,6 +629,24 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
             shown.insert(shown.end(), last.begin(), last.end());
         }
         if (leaves) return true;
+        // And back
+        video::AvcStream reader;
+        video::DecoderClient decoder(bus.vram, kBar);
+        std::vector<uint8_t> slices, seen;
+        uint32_t n = 0;
+        for (const auto &units : video::pictures(stream, false)) {
+            vcn::Picture p;
+            vcn::CodedFormat coded;
+            video::Crop crop;
+            if (reader.picture(units, p, slices) != video::Stream::READY || !reader.format(coded, crop) || reader.order() != int32_t(n % 5 * 2)) return false;
+            if (!n && !decoder.open(coded, path.c_str())) return false;
+            const uint32_t slot = n++ % video::kSlots;
+            if (!decoder.put(slot, slices) || !decoder.decode(slot, p)) return false;
+            const size_t at = seen.size();
+            seen.resize(at + 330 * 363);
+            decoder.get(slot, crop, &seen[at], 330, &seen[at + 330 * 242], 330);
+        }
+        if (n != frames || seen != shown) return false;
         const std::string name = dir + "/service" + std::to_string(seed);
         for (const auto &[suffix, data] : {std::pair{".h264", &stream}, std::pair{".nv12", &shown}}) {
             FILE *file = fopen((name + suffix).c_str(), "wb");

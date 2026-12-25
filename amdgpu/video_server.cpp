@@ -28,7 +28,9 @@ public:
     void stream(int fd) { // a thread for each
         video::Request q;
         Stream s;
-        if (receive_all(fd, &q, sizeof q) && q.version == video::kVersion && q.what == video::OPEN && vcn::usable(q.format)) {
+        const bool asked = receive_all(fd, &q, sizeof q) && q.version == video::kVersion;
+        if (asked && q.what == video::OPEN_DECODER && vcn::usable(q.coded)) decode(fd, s, q.coded);
+        if (asked && q.what == video::OPEN && vcn::usable(q.format)) {
             video::Reply r = open(s, q.format);
             const auto from = Clock::now();
             uint32_t frames = 0;
@@ -66,15 +68,16 @@ public:
 private:
     struct Stream {
         std::unique_ptr<vcn::Encoder> encoder;
+        std::unique_ptr<vcn::Decoder> decoder;
         std::vector<uint64_t> memory;
-        uint64_t session = 0, references = 0, feedback = 0;
+        uint64_t session = 0, references = 0, feedback = 0, context = 0, message = 0;
         video::Reply offsets;
         bool begun = false;
     };
 
     vcn::Encoder::Buffers buffers(const Stream &s, uint32_t slot) const {
         const auto at = [&](uint64_t offset) { return block_->address(offset); };
-        return {at(s.session), at(s.references), at(s.offsets.input[slot]), at(s.offsets.bitstream[slot]), at(s.feedback), 0};
+        return {at(s.session), at(s.references), at(s.offsets.pictures[slot]), at(s.offsets.bitstream[slot]), at(s.feedback), 0};
     }
     bool run(const std::vector<uint32_t> &ib) {
         if (stuck_ || !block_) return false;
@@ -86,21 +89,27 @@ private:
         return reinterpret_cast<volatile uint32_t *>(host_.vram + s.feedback)[i];
     }
 
+    bool ready() { // with the lock
+        if (stuck_ || streams_ >= 16) return false;
+        if (!block_ && !(block_ = host_.start())) return printf("Video: the block does not start\n"), false;
+        last_ = Clock::now();
+        return true;
+    }
+    bool take(Stream &s, uint64_t bytes, bool high, uint64_t &offset) {
+        if (!host_.allocate(bytes, high, offset)) return false;
+        s.memory.push_back(offset);
+        return true;
+    }
+
     video::Reply open(Stream &s, const vcn::Format &f) {
         const std::lock_guard lock(mutex_);
-        if (stuck_ || streams_ >= 16) return {};
-        if (!block_ && !(block_ = host_.start())) return printf("Video: the encoder does not start\n"), video::Reply{};
-        last_ = Clock::now();
+        if (!ready()) return {};
         s.encoder = std::make_unique<vcn::Encoder>(f, block_->interface());
         const vcn::Layout &l = s.encoder->layout();
-        const auto take = [&](uint64_t bytes, uint64_t &offset) {
-            if (!host_.allocate(bytes, offset)) return false;
-            s.memory.push_back(offset);
-            return true;
-        };
-        bool ok = take(vcn::kSessionBytes, s.session) && take(l.references, s.references) && take(vcn::kFeedbackBytes, s.feedback);
+        bool ok = take(s, vcn::kSessionBytes, false, s.session) && take(s, l.references, false, s.references) &&
+                  take(s, vcn::kFeedbackBytes, false, s.feedback);
         for (uint32_t i = 0; ok && i < video::kSlots; ++i)
-            ok = take(l.input, s.offsets.input[i]) && take(l.bitstream, s.offsets.bitstream[i]);
+            ok = take(s, l.input, false, s.offsets.pictures[i]) && take(s, l.bitstream, false, s.offsets.bitstream[i]);
         if (!ok) return printf("Video: not enough VRAM for %ux%u\n", f.width, f.height), video::Reply{};
         s.begun = run(s.encoder->begin(buffers(s, 0)));
         streams_ += s.begun;
@@ -121,9 +130,65 @@ private:
         return r;
     }
 
+    // A decoding stream from its OPEN_DECODER to its end
+    void decode(int fd, Stream &s, const vcn::CodedFormat &f) {
+        video::Reply r = open(s, f);
+        const auto from = Clock::now();
+        uint32_t frames = 0;
+        double busy = 0;
+        if (r.ok) printf("Video: decoding %s, %ux%u, %u bits, %u surfaces\n", f.hevc ? "HEVC" : "H.264", f.width, f.height, f.bits, f.slots);
+        video::Request q;
+        const auto picture = std::make_unique<vcn::Picture>();
+        while (send_all(fd, &r, sizeof r) && r.ok && receive_all(fd, &q, sizeof q) && q.version == video::kVersion &&
+               q.what == video::DECODE && q.slot < video::kSlots && video::receive_all(fd, picture.get(), sizeof *picture)) {
+            const auto began = Clock::now();
+            r = {};
+            r.ok = decode(s, q.slot, *picture);
+            busy += std::chrono::duration<double>(Clock::now() - began).count();
+            frames += r.ok;
+        }
+        if (frames)
+            printf("Video: %u frames in %.1f s, %.2f ms each to decode\n", frames,
+                   std::chrono::duration<double>(Clock::now() - from).count(), busy * 1000 / frames);
+    }
+    vcn::Decoder::Buffers coded_buffers(const Stream &s, uint32_t slot) const {
+        const auto at = [&](uint64_t offset) { return block_->address(offset); };
+        return {at(s.session), at(s.context), at(s.message), at(s.offsets.bitstream[slot]), at(s.offsets.pictures[slot]), at(s.references)};
+    }
+    void write(uint64_t offset, const std::vector<uint32_t> &dwords) const { // the block's start of a frame flushes it
+        for (size_t i = 0; i < dwords.size(); ++i) reinterpret_cast<volatile uint32_t *>(host_.vram + offset)[i] = dwords[i];
+    }
+    video::Reply open(Stream &s, const vcn::CodedFormat &f) {
+        const std::lock_guard lock(mutex_);
+        if (!ready()) return {};
+        s.decoder = std::make_unique<vcn::Decoder>(f, ++handle_);
+        const vcn::CodedLayout &l = s.decoder->layout();
+        bool ok = take(s, vcn::kSessionBytes, false, s.session) && take(s, vcn::kCodedMessageBytes, false, s.message) &&
+                  take(s, l.context, true, s.context) && take(s, uint64_t(l.reference) * f.slots, true, s.references);
+        for (uint32_t i = 0; ok && i < video::kSlots; ++i)
+            ok = take(s, l.output, false, s.offsets.pictures[i]) && take(s, l.bitstream, false, s.offsets.bitstream[i]);
+        if (!ok) return printf("Video: not enough VRAM to decode %ux%u\n", f.width, f.height), video::Reply{};
+        std::vector<uint32_t> message;
+        const auto ib = s.decoder->begin(coded_buffers(s, 0), message);
+        write(s.session, std::vector<uint32_t>(vcn::kSessionBytes / 4)), write(s.message, message);
+        s.offsets.ok = s.begun = run(ib);
+        streams_ += s.begun;
+        return s.offsets;
+    }
+    bool decode(Stream &s, uint32_t slot, const vcn::Picture &p) {
+        const std::lock_guard lock(mutex_);
+        if (stuck_ || !block_) return false;
+        std::vector<uint32_t> message;
+        const auto ib = s.decoder->frame(coded_buffers(s, slot), p, message);
+        if (ib.empty()) return false;
+        write(s.message, message);
+        return run(ib);
+    }
+
     void end(Stream &s) {
         const std::lock_guard lock(mutex_);
-        if (s.begun) run(s.encoder->end(buffers(s, 0))), --streams_;
+        if (s.begun) --streams_;
+        if (s.begun && s.encoder) run(s.encoder->end(buffers(s, 0)));
         // A block that hangs may still write there: leave that to the end of the process
         for (const uint64_t at : s.memory)
             if (!stuck_) host_.release(at);
@@ -135,6 +200,7 @@ private:
     std::mutex mutex_; // the block, and everything below
     std::unique_ptr<windfall::amdgpu::VideoBlock> block_;
     unsigned streams_ = 0;
+    uint32_t handle_ = 0; // of the last decoding session
     bool stuck_ = false;
     Clock::time_point last_ = Clock::now();
 };

@@ -63,6 +63,8 @@ jobs:
         run: ci/pm_sim.sh
       - name: Navi 22 bring-up against a simulated card
         run: ci/gfx10_sim.sh
+      - name: Reading video streams
+        run: ci/video_stream.sh
       - name: Navi 32 bring-up against a simulated card
         run: ci/gfx11_sim.sh
       - name: Sound against a simulated HD Audio controller

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// A stream that the card's video encoder makes, for any program (protocol.hpp). Portable; the caller maps VRAM.
+// Streams that the card encodes or decodes, for any program (protocol.hpp). Portable; the caller maps VRAM.
 #include <cerrno>
 #include <cstring>
 #include <sys/socket.h>
@@ -12,6 +12,7 @@
 #endif
 
 #include "protocol.hpp"
+#include "stream.hpp"
 
 namespace windfall::video {
 
@@ -58,55 +59,37 @@ inline int connect_to(const char *path) { // -1: nobody serves it
     return -1;
 }
 
-class Client {
-public:
-    explicit Client(volatile uint8_t *vram, uint64_t vramBytes) : vram_(vram), bytes_(vramBytes) {}
-    Client(const Client &) = delete;
-    ~Client() {
+// One connection and the VRAM that its buffers are in.
+class Link {
+protected:
+    Link(volatile uint8_t *vram, uint64_t vramBytes) : vram_(vram), bytes_(vramBytes) {}
+    Link(const Link &) = delete;
+    ~Link() {
         if (fd_ >= 0) close(fd_);
     }
 
-    bool open(const vcn::Format &f, const char *path = kSocket) {
-        if (fd_ >= 0 || !vcn::usable(f) || (fd_ = connect_to(path)) < 0) return false;
-        Request q;
-        q.what = OPEN, q.format = f;
-        layout_ = vcn::Layout(f), height_ = f.height, width_ = f.width;
-        if (!ask(q)) return false;
+    // The first question of a stream; its buffers have to lie in the mapping.
+    bool open(const Request &q, const char *path, uint64_t picture, uint64_t bitstream) {
+        if (fd_ >= 0 || (fd_ = connect_to(path)) < 0 || !ask(q)) return false;
         for (uint32_t i = 0; i < kSlots; ++i)
-            if (reply_.input[i] + layout_.input > bytes_ || reply_.bitstream[i] + layout_.bitstream > bytes_) return false;
+            if (reply_.pictures[i] + picture > bytes_ || reply_.bitstream[i] + bitstream > bytes_) return false;
         opened_ = reply_;
         return true;
     }
-
-    // The picture for a slot that is not being encoded. Any thread.
-    void put(uint32_t slot, const uint8_t *luma, size_t lumaPitch, const uint8_t *chroma, size_t chromaPitch) {
-        const uint64_t at = opened_.input[slot];
-        for (uint32_t y = 0; y < height_; ++y) row(at + uint64_t(y) * layout_.pitch, luma + y * lumaPitch);
-        for (uint32_t y = 0; y < height_ / 2; ++y)
-            row(at + uint64_t(layout_.height + y) * layout_.pitch, chroma + y * chromaPitch);
-        barrier();
-        (void)*reinterpret_cast<volatile uint32_t *>(vram_ + at); // the writes are there once this comes back
+    bool ask(const Request &q, const void *more = nullptr, size_t bytes = 0) {
+        return send_all(fd_, &q, sizeof q) && (!more || send_all(fd_, more, bytes)) && receive_all(fd_, &reply_, sizeof reply_) && reply_.ok;
     }
 
-    // Encodes the slot's picture and waits for it; one thread at a time, in the stream's order. With start codes.
-    bool encode(uint32_t slot, bool key, std::vector<uint8_t> &out, bool &isKey) {
-        Request q;
-        q.what = ENCODE, q.slot = slot, q.key = key;
-        if (!ask(q) || !reply_.bytes || reply_.bytes > layout_.bitstream) return false;
-        isKey = reply_.key;
-        out.resize((reply_.bytes + 15) & ~size_t(15));
-        for (size_t i = 0; i < out.size(); i += 16) load(&out[i], opened_.bitstream[slot] + i);
-        out.resize(reply_.bytes);
-        return true;
-    }
-
-private:
     static void barrier() {
 #if defined(__aarch64__)
         __asm__ volatile("dsb sy" ::: "memory");
 #else
         __sync_synchronize();
 #endif
+    }
+    void arrive(uint64_t at) const { // the writes are there once this comes back
+        barrier();
+        (void)*reinterpret_cast<volatile uint32_t *>(vram_ + at);
     }
     // 16 bytes at a time, aligned in VRAM: the mapping isn't ordinary memory
     void store(uint64_t at, const uint8_t *from) const {
@@ -129,6 +112,63 @@ private:
         memcpy(to, v, 16);
 #endif
     }
+    void copy(uint8_t *to, uint64_t at, size_t bytes) const { // any bytes; aligned pieces go straight through
+        uint8_t v[16];
+        if (const size_t before = at % 16) {
+            const size_t n = std::min(bytes, 16 - before);
+            load(v, at - before), memcpy(to, v + before, n);
+            to += n, at += n, bytes -= n;
+        }
+#if defined(__aarch64__)
+        for (; bytes >= 64 && at % 32 == 0; to += 64, at += 64, bytes -= 64) {
+            uint8x16_t a, b, c, d;
+            __asm__ volatile("ldp %q0, %q1, [%4]\n\tldp %q2, %q3, [%4, #32]" : "=&w"(a), "=&w"(b), "=&w"(c), "=&w"(d) : "r"(vram_ + at) : "memory");
+            vst1q_u8(to, a), vst1q_u8(to + 16, b), vst1q_u8(to + 32, c), vst1q_u8(to + 48, d);
+        }
+#endif
+        for (; bytes >= 16; to += 16, at += 16, bytes -= 16) load(to, at);
+        if (bytes) load(v, at), memcpy(to, v, bytes);
+    }
+
+    volatile uint8_t *vram_;
+    uint64_t bytes_;
+    int fd_ = -1;
+    Reply reply_, opened_;
+};
+
+class Client : Link {
+public:
+    Client(volatile uint8_t *vram, uint64_t vramBytes) : Link(vram, vramBytes) {}
+
+    bool open(const vcn::Format &f, const char *path = kSocket) {
+        if (!vcn::usable(f)) return false;
+        Request q;
+        q.what = OPEN, q.format = f;
+        layout_ = vcn::Layout(f), height_ = f.height, width_ = f.width;
+        return Link::open(q, path, layout_.input, layout_.bitstream);
+    }
+
+    // The picture for a slot that is not being encoded. Any thread.
+    void put(uint32_t slot, const uint8_t *luma, size_t lumaPitch, const uint8_t *chroma, size_t chromaPitch) {
+        const uint64_t at = opened_.pictures[slot];
+        for (uint32_t y = 0; y < height_; ++y) row(at + uint64_t(y) * layout_.pitch, luma + y * lumaPitch);
+        for (uint32_t y = 0; y < height_ / 2; ++y)
+            row(at + uint64_t(layout_.height + y) * layout_.pitch, chroma + y * chromaPitch);
+        arrive(at);
+    }
+
+    // Encodes the slot's picture and waits for it; one thread at a time, in the stream's order. With start codes.
+    bool encode(uint32_t slot, bool key, std::vector<uint8_t> &out, bool &isKey) {
+        Request q;
+        q.what = ENCODE, q.slot = slot, q.key = key;
+        if (!ask(q) || !reply_.bytes || reply_.bytes > layout_.bitstream) return false;
+        isKey = reply_.key;
+        out.resize(reply_.bytes);
+        copy(out.data(), opened_.bitstream[slot], out.size());
+        return true;
+    }
+
+private:
     void row(uint64_t at, const uint8_t *from) const {
         uint32_t x = 0;
         for (; x + 16 <= width_; x += 16) store(at + x, from + x);
@@ -137,14 +177,51 @@ private:
         for (uint32_t i = 0; i < 16; ++i) last[i] = from[x + i < width_ ? x + i : width_ - 2 + i % 2]; // chroma comes in pairs
         store(at + x, last);
     }
-    bool ask(const Request &q) { return send_all(fd_, &q, sizeof q) && receive_all(fd_, &reply_, sizeof reply_) && reply_.ok; }
 
-    volatile uint8_t *vram_;
-    uint64_t bytes_;
-    int fd_ = -1;
     uint32_t width_ = 0, height_ = 0;
     vcn::Layout layout_{vcn::Format{}};
-    Reply reply_, opened_;
+};
+
+// A stream that the card decodes. For each picture: put, decode, get, with the same slot.
+class DecoderClient : Link {
+public:
+    DecoderClient(volatile uint8_t *vram, uint64_t vramBytes) : Link(vram, vramBytes) {}
+
+    bool open(const vcn::CodedFormat &f, const char *path = kSocket) {
+        if (!vcn::usable(f)) return false;
+        Request q;
+        q.what = OPEN_DECODER, q.coded = f;
+        layout_ = vcn::CodedLayout(f), height_ = vcn::align(f.height, 16);
+        return Link::open(q, path, layout_.output, layout_.bitstream);
+    }
+
+    // The slices of a picture, in multiples of 128 bytes. Any thread, for a slot that nothing else uses.
+    bool put(uint32_t slot, const std::vector<uint8_t> &slices) {
+        if (slices.empty() || slices.size() % 128 || slices.size() > layout_.bitstream) return false;
+        const uint64_t at = opened_.bitstream[slot];
+        for (size_t i = 0; i < slices.size(); i += 16) store(at + i, &slices[i]);
+        arrive(at);
+        return true;
+    }
+    // Decodes the slot's slices and waits; one thread at a time, in the stream's order.
+    bool decode(uint32_t slot, const vcn::Picture &p) {
+        Request q;
+        q.what = DECODE, q.slot = slot;
+        return ask(q, &p, sizeof p);
+    }
+    // The decoded picture: luma, then pairs of chroma; P010 if the stream has 10 bits. Any thread.
+    void get(uint32_t slot, const Crop &c, uint8_t *luma, size_t lumaPitch, uint8_t *chroma, size_t chromaPitch) const {
+        const uint64_t at = opened_.pictures[slot] + c.x * layout_.sample;
+        barrier();
+        for (uint32_t y = 0; y < c.height; ++y)
+            copy(luma + y * lumaPitch, at + uint64_t(c.y + y) * layout_.pitch, c.width * layout_.sample);
+        for (uint32_t y = 0; y < c.height / 2; ++y)
+            copy(chroma + y * chromaPitch, at + uint64_t(height_ + c.y / 2 + y) * layout_.pitch, c.width * layout_.sample);
+    }
+
+private:
+    uint32_t height_ = 0;
+    vcn::CodedLayout layout_{vcn::CodedFormat{}};
 };
 
 } // namespace windfall::video

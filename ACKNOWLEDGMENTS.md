@@ -8,9 +8,9 @@
   `amdgpu/navi_video.inc` follows its VCN 4.0 code the same way.
 - **libdrm** `amdgpu.ids` (MIT): marketing names by PCI ID and revision.
 - **Mesa** (MIT): NIR, ACO, addrlib and radeonsi, from the pinned 26.3.2 release with the patches in `mesa/`.
-  `amdgpu/vcn_encode.hpp` follows radeonsi's video encoder code.
-- **nvenc** (github.com/mickys/nvenc, MIT) and WebKit's `CMBaseObjectSPI.h`: what a VideoToolbox encoder looks like, for
-  `video/encoder_mac.cpp`.
+  `amdgpu/vcn_encode.hpp` follows radeonsi's video encoder code, and `amdgpu/vcn_decode.hpp` its `ac_vcn_dec.c`.
+- **nvenc** (github.com/mickys/nvenc, MIT) and WebKit's `CMBaseObjectSPI.h` and `VTVideoDecoderSPI.h`: what a VideoToolbox
+  encoder and decoder look like, for `video/encoder_mac.cpp` and `video/decoder_mac.cpp`.
 - **Project Malum** (github.com/Cam396/ProjectMalum): the arm64e slice method and the macOS-without-SDK build ideas
   used by `metal/build-zig.sh`.
 - **Pectin** (github.com/Cosmo/pectin) and **macos-on-ampere**: the hosts Windfall came from.

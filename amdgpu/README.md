@@ -148,7 +148,7 @@ What the first card showed:
 
 `--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
 
-#### Video encoder
+#### Video encoder and decoder
 
 `sudo windfall-amdgpu video` starts the card's video block (VCN 4.0) for the first program that asks and shares it over a Unix
 socket ([video/protocol.hpp](../video/protocol.hpp)). To try it without VideoToolbox, with raw frames:
@@ -156,13 +156,17 @@ socket ([video/protocol.hpp](../video/protocol.hpp)). To try it without VideoToo
 ```sh
 ffmpeg -i in.mp4 -t 10 -pix_fmt nv12 -f rawvideo in.nv12
 windfall-amdgpu encode in.nv12 --size 1920x1080 --fps 30    # in.nv12.h264 and in.nv12.hevc
+windfall-amdgpu decode in.nv12.hevc                         # in.nv12.hevc.yuv, raw frames again
 ```
 
 - `vcn_encode.hpp` writes the encoder's commands and the streams' headers: one reference picture, no B pictures
+- `vcn_decode.hpp` writes the decoder's commands. The card reads a picture's slices itself, but has to be told everything about
+  the stream and its reference pictures: [video/stream.hpp](../video/stream.hpp) finds that out, in the program that decodes
 - `navi_video.inc` starts the block and runs one command buffer at a time. The card ignores writes to some of the block's
   registers, such as the firmware's address, so the PSP gets the firmware and a list of register values and sets them itself
-- `video_server.cpp` owns every buffer the encoder writes to, so a program that crashes can't leave it writing into freed VRAM
-- `ci/gfx11_sim.sh` runs all of it against a simulated card and has ffmpeg read the streams
+- `video_server.cpp` owns every buffer the card writes to, so a program that crashes can't leave it writing into freed VRAM
+- `ci/gfx11_sim.sh` runs all of it against a simulated card and has ffmpeg read the streams; `ci/video_stream.sh` checks the
+  reading of headers
 
 ### Navi 48 (RX 9070, RX 9070 XT)
 
