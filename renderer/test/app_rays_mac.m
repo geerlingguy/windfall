@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
         for (uint32_t at = 0; at < len && !rc;) {
             const struct ma_rays_build *b = (const void *)(req + at);
             if (b->h.type == MA_RAYS_BUILD) rc |= !(shapes[b->id - AS] = built(primitives(b), b->id == AS + SOUP));
-            at += (b->h.size + 7) & ~7u;
+            at += (b->h.len + 7) & ~7u;
         }
         int failed = 0; /* the rounds go on after wrong rays, so that one rule Metal has differently doesn't hide the rest */
         struct settings *w = (void *)(mem + AT_SETTINGS), now;
