@@ -13,7 +13,7 @@
 #define MA_HELLO "org.malum.gpu.hello"
 #define MA_READY "org.malum.gpu.ready" /* its state is 1 while the daemon runs */
 #define MA_MAGIC 0x4d475041u
-#define MA_VERSION 1u
+#define MA_VERSION 2u
 #define MA_ROW 65536u      /* bytes per row of every surface we create */
 #define MA_CTL_ROWS 1031u  /* an unusual height, to tell our control surface from others before mapping it */
 #define MA_DATA 65536u     /* offset of the request and reply data */
@@ -174,7 +174,8 @@ struct ma_tex_io { struct ma_cmd h; uint32_t tex, level, slice, stride; uint32_t
 struct ma_copy {
     struct ma_cmd h;
     uint32_t src, dst, src_slice, src_level, dst_slice, dst_level;
-    uint32_t src_origin[3], dst_origin[3], size[3], value;
+    uint32_t src_origin[3], dst_origin[3], size[3];
+    uint32_t value; /* a fill's byte; between a buffer and a texture, MTLBlitOption's 1 for the depth only and 2 for the stencil only */
     uint64_t src_offset, dst_offset, bytes, row, image;
 };
 

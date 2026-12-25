@@ -702,10 +702,17 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 - (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)at { (void)at; return [self newTextureWithDescriptor:desc]; }
 @end
 
-@interface MalumAppPlain : MalumAppObject { @public const char *_kind; } @end
+@interface MalumAppPlain : MalumAppObject { @public const char *_kind; struct ma_depth _depth; } @end
 @implementation MalumAppPlain
 - (const char *)protocols { return _kind; }
 - (uint64_t)gpuResourceID { return _id; }
+/* what a depth and stencil state does; the OpenGL layer asks */
+static int app_stencil_reads(const struct ma_stencil *s) { return s->compare != 7 && s->compare != 0 && s->read_mask; }
+static int app_stencil_writes(const struct ma_stencil *s) { return s->write_mask && (s->fail || s->depth_fail || s->pass); }
+- (BOOL)readsDepth { return _depth.compare != 7 && _depth.compare != 0; }
+- (BOOL)writesDepth { return _depth.write && _depth.compare != 0; }
+- (BOOL)readsStencil { return _depth.stencil && (app_stencil_reads(&_depth.front) || app_stencil_reads(&_depth.back)); }
+- (BOOL)writesStencil { return _depth.stencil && (app_stencil_writes(&_depth.front) || app_stencil_writes(&_depth.back)); }
 @end
 static MalumAppPlain *app_plain(MalumAppDevice *d, const char *kind, id label) {
     MalumAppPlain *p = [[MalumAppPlain alloc] init];
@@ -973,31 +980,29 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img
             sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)o {
+     destinationOrigin:(MTLOrigin)o options:(NSUInteger)opt {
     struct ma_copy m = {.src_offset = so, .row = row, .image = img, .size = APP_S(sz), .dst_slice = (uint32_t)ds,
-                        .dst_level = (uint32_t)dl, .dst_origin = APP_O(o)};
+                        .dst_level = (uint32_t)dl, .dst_origin = APP_O(o), .value = opt & 3};
     [self send:&m kind:MA_COPY_BT from:s to:d];
 }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img
             sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)o options:(NSUInteger)opt {
-    (void)opt;
+     destinationOrigin:(MTLOrigin)o {
     [self copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:sz toTexture:d
-        destinationSlice:ds destinationLevel:dl destinationOrigin:o];
-}
-- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
-               toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
-    destinationBytesPerImage:(NSUInteger)img {
-    struct ma_copy m = {.src_slice = (uint32_t)ss, .src_level = (uint32_t)sl, .src_origin = APP_O(o), .size = APP_S(sz),
-                        .dst_offset = dof, .row = row, .image = img};
-    [self send:&m kind:MA_COPY_TB from:s to:d];
+        destinationSlice:ds destinationLevel:dl destinationOrigin:o options:0];
 }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
                toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
     destinationBytesPerImage:(NSUInteger)img options:(NSUInteger)opt {
-    (void)opt;
+    struct ma_copy m = {.src_slice = (uint32_t)ss, .src_level = (uint32_t)sl, .src_origin = APP_O(o), .size = APP_S(sz),
+                        .dst_offset = dof, .row = row, .image = img, .value = opt & 3};
+    [self send:&m kind:MA_COPY_TB from:s to:d];
+}
+- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
+               toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
+    destinationBytesPerImage:(NSUInteger)img {
     [self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:sz toBuffer:d destinationOffset:dof
-        destinationBytesPerRow:row destinationBytesPerImage:img];
+        destinationBytesPerRow:row destinationBytesPerImage:img options:0];
 }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
               toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o {
@@ -1906,6 +1911,7 @@ static struct ma_stencil app_stencil(id s) {
     s->_id = app_id();
     struct ma_depth m = {{MA_DEPTH, sizeof m}, s->_id, (uint32_t)app_u(d, "depthCompareFunction", 7),
                          (uint32_t)app_b(d, "isDepthWriteEnabled"), f || b, app_stencil(f), app_stencil(b)};
+    s->_depth = m;
     app_setup(&m, sizeof m);
     return s;
 }
