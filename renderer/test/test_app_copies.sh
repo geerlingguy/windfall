@@ -17,8 +17,14 @@ sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build
     mkdir -p mesa
-    [ -f "mesa-$mesa.tar.gz" ] || { # GitLab limits how often: kept, and asked again
-        curl -fsSL --retry 6 --retry-delay 10 -o mesa.tmp "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$mesa/mesa-$mesa.tar.gz"
+    [ -f "mesa-$mesa.tar.gz" ] || { # GitLab limits how often: kept, and fetched with git when it refuses
+        curl -fsSL --retry 2 --retry-delay 10 -o mesa.tmp "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$mesa/mesa-$mesa.tar.gz" || {
+            rm -rf mesa.git
+            git init -q --bare mesa.git
+            git -C mesa.git fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$mesa"
+            git -C mesa.git archive --format=tar.gz --prefix="mesa-$mesa/" -o "$PWD/mesa.tmp" "$mesa"
+            rm -rf mesa.git
+        }
         mv mesa.tmp "mesa-$mesa.tar.gz"
     }
     tar xzf "mesa-$mesa.tar.gz" -C mesa --strip-components 1
