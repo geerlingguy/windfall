@@ -4,7 +4,7 @@
 # usage: run.sh GROUP DEVICE [COUNT]
 #        run.sh identity DEVICE        print the device, and run nothing on it
 #   GROUP   simple, compute, graphics, mesh or out-of-bounds (see README.md)
-#   DEVICE  part of the device's name or class: MalumAppDevice or WindfallDevice
+#   DEVICE  part of the device's name or class: AppDevice (what apps get) or WindfallDevice
 #   COUNT   only the first COUNT cases
 # Cases already run are skipped, so a second call goes on where the first one stopped.
 set -euo pipefail

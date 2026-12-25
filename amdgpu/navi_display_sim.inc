@@ -47,10 +47,13 @@
     std::map<uint32_t, uint32_t> sound; // the first endpoint's registers
     bool announced() const { return DCN41 || (sound.count(0x54) && sound.at(0x54) >> 31); } // no sound on Navi 48 yet
     bool i2cStuck = false; // until a SOFT_RESET
+    bool adapterMoved = false; // to the DisplayPort monitor's connector on DDC5
     void i2c_transfer(uint32_t control) {
         const uint32_t first = reg[REG(DMU, DC_I2C_TRANSACTION0)], second = reg[REG(DMU, DC_I2C_TRANSACTION1)];
-        if ((control >> 8 & 7) != 3 || !(reg[REG(DMU, DC_I2C_DDC4_SETUP)] >> 6 & 1)) bad("I2C on a line without a monitor", control);
-        if (!(reg[REG(DMU, DC_GPIO_AUX_CTRL_5)] >> 15 & 1) || reg[REG(DMU, DC_GPIO_DDC4_MASK)] & 0x10101 ||
+        const uint32_t setup = adapterMoved ? REG(DMU, DC_I2C_DDC5_SETUP) : REG(DMU, DC_I2C_DDC4_SETUP);
+        const uint32_t mask = adapterMoved ? REG(DMU, DC_GPIO_DDC5_MASK) : REG(DMU, DC_GPIO_DDC4_MASK);
+        if ((control >> 8 & 7) != (adapterMoved ? 4 : 3) || !(reg[setup] >> 6 & 1)) bad("I2C on a line without a monitor", control);
+        if (!(reg[REG(DMU, DC_GPIO_AUX_CTRL_5)] >> (adapterMoved ? 16 : 15) & 1) || reg[mask] & 0x10101 ||
             (reg[REG(DMU, PHY_AUX_CNTL)] >> 16 & 3) != 1)
             bad("I2C on pins that are an AUX channel", control);
         if (first != 0x11100 || (second & 0xffff) != 0x3101 || i2c[2] != (i2c[0] | 1)) bad("odd I2C transactions", first);
@@ -300,6 +303,25 @@ bool check_display(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, c
                {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1023}, {REG(DMU, DSCL0_RECOUT_SIZE), 1080u << 16 | 1440}});
 }
 
+#if !DCN41
+// Does `info` print this about the port?
+bool port_says(const windfall::amdgpu::Bus &bus, const windfall::amdgpu::Gfx10Vbios &vbios, const char *what) {
+    fflush(stdout);
+    const int out = dup(1);
+    FILE *f = tmpfile();
+    if (out < 0 || !f) return false;
+    dup2(fileno(f), 1);
+    windfall::amdgpu::gfx11_display_port(bus, vbios);
+    fflush(stdout);
+    dup2(out, 1), close(out);
+    rewind(f);
+    std::string text(4096, 0);
+    text.resize(fread(text.data(), 1, text.size(), f));
+    fclose(f);
+    return text.find(what) != std::string::npos;
+}
+#endif
+
 // A DisplayPort monitor on the first connector, after the picture on the second one's adapter; then what can go wrong.
 bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, const windfall::amdgpu::Gfx10Vbios &vbios) {
     using namespace windfall::amdgpu;
@@ -332,6 +354,14 @@ bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *di
         !is({{REG(DMU, DCCG_AUDIO_DTO_SOURCE), 0x100010}, {REG(DMU, DCCG_AUDIO_DTO1_MODULE), 7166660}, {REG(DMU, DCCG_AUDIO_DTO1_PHASE), 240000},
              {REG(DMU, DP0_DP_SEC_CNTL), 0x1111}, {REG(DMU, DP0_DP_SEC_AUD_N), 0x8000}, {REG(DMU, DIG0_HDMI_INFOFRAME_CONTROL0), 0}}))
         return fail("the sound is wrong");
+    // `info` tells desk-auto.sh when a passive adapter takes the monitor's place in the same connector
+    if (port_says(bus, vbios, "HDMI link not sent") || !port_says(bus, vbios, "DisplayPort link trained")) return fail("the port with the monitor");
+    c.adapterMoved = true, c.dp.plugged = false, c.reg[REG(DMU, DC_GPIO_DDC5_Y)] = 0x101; // the adapter's pull-ups
+    if (!port_says(bus, vbios, "HDMI link not sent") || gfx11_modeset(bus, dir, vbios) || port_says(bus, vbios, "HDMI link not sent"))
+        return fail("an adapter in the monitor's place");
+    c.adapterMoved = false, c.dp.plugged = true, c.reg[REG(DMU, DC_GPIO_DDC5_Y)] = 0;
+    if (!port_says(bus, vbios, "DisplayPort link not trained") || gfx11_modeset(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives())
+        return fail("the monitor back in the adapter's place");
 #endif
 
     // The picture is there already. Then the monitor loses the link, is unplugged (the adapter takes over), and comes back.

@@ -36,8 +36,8 @@ MESA="$ROOT/mesa"
 AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
-revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch" "$HERE/mesa-raster-order.patch"; echo clear-state-3 barrier-1
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-aspects.patch" "$HERE/air-provoking.patch" "$HERE/air-clip.patch" "$HERE/air-raster-order.patch"; }) | sha256 | cut -d' ' -f1)
+revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch" "$HERE/mesa-raster-order.patch"; echo clear-state-3 barrier-1 blit-depth-1
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-aspects.patch" "$HERE/air-provoking.patch" "$HERE/air-clip.patch" "$HERE/air-functions.patch" "$HERE/air-raster-order.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -60,6 +60,10 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         "$tmp/src/util/u_thread.h"
     perl -0pi -e '$i = 0; s/barrier->waiters = 0;/++$i == 1 ? "barrier->waiters = 0;\n   barrier->leaving = 0;" : "barrier->waiters = 0;\n      barrier->leaving = barrier->count;"/ge; $i == 2 or die "u_thread.c: $i waiters resets\n"; s/mtx_unlock\(&barrier->mutex\);(\s*)return true;/const bool last = --barrier->leaving == 0;\n   mtx_unlock(&barrier->mutex);$1return last;/ or die "u_thread.c: return true not found\n"' \
         "$tmp/src/util/u_thread.c"
+    # radeonsi fills a depth texture by drawing into it, and that draw kept depths within 0 to 1: a 32-bit float texel
+    # of 1000 read back as 1. Only its own copies and clears draw in window space.
+    perl -0pi -e 's/(if \(window_space_position\) \{\s*\*zmin = )0(;\s*\*zmax = )1;/$1-INFINITY$2INFINITY;/ or die "si_state_viewport.c: window space not found\n"' \
+        "$tmp/src/gallium/drivers/radeonsi/si_state_viewport.c"
     if [ -n "${WINDFALL_AIR:-}" ]; then
         # HakiOS's AIR front end as DarwinTV ships it (MIT), with Malum's changes (air.patch), built as src/compiler/air
         mkdir -p "$tmp/src/compiler/air"
@@ -100,8 +104,11 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-provoking.patch")
         # Clip distances clip in every draw, not only in those with culling or another raster setting
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-clip.patch")
+        # Quad group functions, votes and the integer and math functions that the front end refused
+        # git apply, because the Mac's patch puts hunks with an offset in the wrong place here
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-functions.patch")
         # Raster order groups
-        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-raster-order.patch")
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-raster-order.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \
