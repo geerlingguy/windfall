@@ -531,6 +531,11 @@ void compute_queues(Client &root) {
         CHECK(total() == before + 1, "a compute client's later buffer went to the ring");
         model.close();
     }
+    { // the host's second screen asks for a frame without being a client (this crashed the Astra)
+        const uint32_t frame = root.submit(3000, WF_SUBMIT_URGENT);
+        CHECK(!windfall::frame_done(threadArg, frame, 0), "a frame is done early");
+        CHECK(windfall::frame_done(threadArg, frame, 1000000), "a frame is never done");
+    }
     { // as many clients as queues: one each
         std::vector<Client> c(queueCount);
         const uint64_t begin = clock_us;

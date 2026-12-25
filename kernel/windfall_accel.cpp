@@ -109,8 +109,9 @@ Accel *owner(const void *self) { return reinterpret_cast<Accel *>((*static_cast<
 uint8_t &is_root(void *self) { return static_cast<uint8_t *>(self)[kClientRoot]; }
 #if WF_HOST_CAPS & WF_CAP_TURNS
 uint8_t &queue_of(void *self) { return static_cast<uint8_t *>(self)[kClientQueue]; }
-// The client's compute queue, or null. A new HANDOFF may have brought fewer.
+// The client's compute queue, or null, also for frame_done(), which has no client. A new HANDOFF may have brought fewer.
 ComputeQueue *compute_queue(Accel *a, void *self) {
+    if (!self) return nullptr;
     const uint8_t q = queue_of(self);
     return q && q <= a->queues->count ? &a->queues->queue[q - 1] : nullptr;
 }
