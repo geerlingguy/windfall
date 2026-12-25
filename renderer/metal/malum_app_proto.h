@@ -176,7 +176,8 @@ struct ma_tex_io { struct ma_cmd h; uint32_t tex, level, slice, stride; uint32_t
 struct ma_copy {
     struct ma_cmd h;
     uint32_t src, dst, src_slice, src_level, dst_slice, dst_level;
-    uint32_t src_origin[3], dst_origin[3], size[3], value;
+    uint32_t src_origin[3], dst_origin[3], size[3];
+    uint32_t value; /* a fill's byte; between a buffer and a texture, MTLBlitOption's 1 for the depth only and 2 for the stencil only */
     uint64_t src_offset, dst_offset, bytes, row, image;
 };
 

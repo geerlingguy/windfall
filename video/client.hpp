@@ -179,11 +179,13 @@ public:
         return Link::open(q, path, layout_.input, layout_.bitstream);
     }
 
-    // The picture for a slot that is not being encoded. Any thread.
-    void put(uint32_t slot, const uint8_t *luma, size_t lumaPitch, const uint8_t *chroma, size_t chromaPitch) {
+    // The picture for a slot that is not being encoded. Any thread; several may each bring a part of it.
+    void put(uint32_t slot, const uint8_t *luma, size_t lumaPitch, const uint8_t *chroma, size_t chromaPitch, uint32_t part = 0,
+             uint32_t parts = 1) const {
         const uint64_t at = opened_.pictures[slot];
-        for (uint32_t y = 0; y < height_; ++y) row(at + uint64_t(y) * layout_.pitch, luma + y * lumaPitch);
-        for (uint32_t y = 0; y < height_ / 2; ++y)
+        const auto start = [&](uint32_t rows, uint32_t i) { return uint32_t(uint64_t(rows) * i / parts); };
+        for (uint32_t y = start(height_, part); y < start(height_, part + 1); ++y) row(at + uint64_t(y) * layout_.pitch, luma + y * lumaPitch);
+        for (uint32_t y = start(height_ / 2, part); y < start(height_ / 2, part + 1); ++y)
             row(at + uint64_t(layout_.height + y) * layout_.pitch, chroma + y * chromaPitch);
         arrive(at);
     }
@@ -202,6 +204,12 @@ public:
 private:
     void row(uint64_t at, const uint8_t *from) const {
         uint32_t x = 0;
+#if defined(__aarch64__)
+        for (; x + 64 <= width_; x += 64) { // as much as one write over PCIe takes; rows begin at multiples of 256
+            const uint8x16_t a = vld1q_u8(from + x), b = vld1q_u8(from + x + 16), c = vld1q_u8(from + x + 32), d = vld1q_u8(from + x + 48);
+            __asm__ volatile("stp %q0, %q1, [%4]\n\tstp %q2, %q3, [%4, #32]" ::"w"(a), "w"(b), "w"(c), "w"(d), "r"(vram_ + at + x) : "memory");
+        }
+#endif
         for (; x + 16 <= width_; x += 16) store(at + x, from + x);
         if (x == width_) return;
         uint8_t last[16];

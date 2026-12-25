@@ -150,7 +150,7 @@ What the first card showed:
 
 #### Video encoder and decoder
 
-`sudo windfall-amdgpu video` starts the card's video block (VCN 4.0) for the first program that asks and shares it over a Unix
+`sudo windfall-amdgpu video` starts the card's video block (VCN 4.0 on Navi 32, 5.0 on Navi 48) for the first program that asks and shares it over a Unix
 socket ([video/protocol.hpp](../video/protocol.hpp)). To try it without VideoToolbox, with raw frames:
 
 ```sh
@@ -167,7 +167,7 @@ windfall-amdgpu decode in.nv12.hevc                         # in.nv12.hevc.yuv, 
 - The CPU reads VRAM at about 35 MB/s over the Pi's PCIe, 90 ms for a 1080p picture. So on the Pi the decoder writes its pictures
   straight to RAM, through page table entries that reach only the service's own buffer, and programs get them as shared memory
 - `video_server.cpp` owns every buffer the card writes to, so a program that crashes can't leave it writing into freed VRAM
-- `ci/gfx11_sim.sh` runs all of it against a simulated card and has ffmpeg read the streams; `ci/video_stream.sh` checks the
+- `ci/gfx11_sim.sh` and `ci/gfx12_sim.sh` run all of it against a simulated card and have ffmpeg read the streams; `ci/video_stream.sh` checks the
   reading of headers
 
 ### Navi 48 (RX 9070, RX 9070 XT)

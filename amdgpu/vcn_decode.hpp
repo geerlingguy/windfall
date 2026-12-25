@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// What the video decoder of a VCN 4.0 block (RDNA3) is told, for H.264 and HEVC pictures (4:2:0; HEVC also with 10 bits).
+// What the video decoder of a VCN 4.0 or 5.0 block (RDNA3, RDNA4) is told, for H.264 and HEVC pictures (4:2:0; HEVC also with 10 bits).
 // Portable, without any access to a card. video/stream.hpp makes a Picture out of a coded one.
 // The structures and commands follow Mesa's ac_vcn_dec.c, ac_vcn_dec.h and si_video_dec.c (MIT, Copyright Advanced Micro
 // Devices, Inc.): one surface for each reference ("dynamic DPB, tier 2"), and the shown picture as a linear copy.
@@ -33,8 +33,8 @@ struct CodedLayout {
     uint32_t pitch, output;                 // the shown picture (NV12 or P010): bytes per line, bytes
     uint32_t context;                       // the decoder's own
     uint32_t bitstream;
-    explicit CodedLayout(const CodedFormat &f) {
-        const uint32_t unit = f.bits > 8 ? 64 : 32, width = align(f.width, 16), height = align(f.height, 16);
+    explicit CodedLayout(const CodedFormat &f, uint32_t generation = 4) { // of VCN; only the references depend on it
+        const uint32_t unit = f.bits > 8 || generation >= 5 ? 64 : 32, width = align(f.width, 16), height = align(f.height, 16);
         sample = f.bits > 8 ? 2 : 1;
         refPitch = align(f.width, unit), refHeight = align(f.height, unit), refLuma = refPitch * refHeight * sample;
         reference = align(refLuma / 2 * 3, 4096);
@@ -116,7 +116,8 @@ class Decoder {
 public:
     struct Buffers { uint64_t session, context, message, bitstream, output, references; }; // the card's addresses
 
-    Decoder(const CodedFormat &f, uint32_t handle) : f_(f), l_(f), handle_(handle) {}
+    Decoder(const CodedFormat &f, uint32_t handle, uint32_t generation = 4)
+        : f_(f), l_(f, generation), handle_(handle), tiles_(generation >= 5 ? 1 : 2) {}
     const CodedLayout &layout() const { return l_; }
 
     std::vector<uint32_t> begin(const Buffers &b, std::vector<uint32_t> &message) const {
@@ -151,7 +152,7 @@ public:
         d[2] = f_.width, d[3] = f_.height, d[4] = p.bytes;
         d[6] = l_.output, d[9] = l_.context, d[10] = kSessionBytes;
         d[17] = 1 | 4 | 8 | 0x200 | 0x800; // the buffers below, without the session
-        d[18] = l_.refPitch, d[19] = l_.refHeight, d[21] = 2, d[22] = 3; // ADDR_SW_256B_D, as GFX11 has it
+        d[18] = l_.refPitch, d[19] = l_.refHeight, d[21] = tiles_, d[22] = 3;
         d[25] = l_.pitch / l_.sample, d[26] = l_.pitch / l_.sample / 2, d[29] = 3; // d[28]: linear
         d[36] = l_.pitch * align(f_.height, 16);
         d[40] = 1, d[41] = l_.refPitch / 2; // combined writes, as Mesa sets it since VCN 3.0
@@ -194,6 +195,7 @@ private:
     CodedFormat f_;
     CodedLayout l_;
     uint32_t handle_;
+    uint32_t tiles_; // how references are tiled: ADDR_SW_256B_D of GFX11, or RDECODE_VCN5_256B_D
 };
 
 } // namespace windfall::vcn

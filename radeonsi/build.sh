@@ -38,7 +38,7 @@ AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c a
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
 revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch"; echo clear-state-3 barrier-1 blit-depth-1
              cat "$HERE/mesa-ib.patch"
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-functions.patch"; }) | sha256 | cut -d' ' -f1)
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-aspects.patch" "$HERE/air-provoking.patch" "$HERE/air-clip.patch" "$HERE/air-functions.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -99,6 +99,12 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-copies.patch")
         # Results that differed from Apple's: rounding, atomics, stage-in, 16-bit colors, border colors, sample masks
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-results.patch")
+        # Copies of only the depth or only the stencil
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-aspects.patch")
+        # Flat inputs come from a primitive's first vertex
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-provoking.patch")
+        # Clip distances clip in every draw, not only in those with culling or another raster setting
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-clip.patch")
         # Quad group functions, votes and the integer and math functions that the front end refused
         # git apply, because the Mac's patch puts hunks with an offset in the wrong place here
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-functions.patch")

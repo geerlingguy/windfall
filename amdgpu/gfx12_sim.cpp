@@ -5,15 +5,22 @@
 // Usage: gfx12_sim DIR   (DIR receives the firmware files)
 #include "dp_sim.hpp"
 #include "gfx12.hpp"
+#define VCN5 1
+#include "vcn_sim.hpp"
+#include "video_server.hpp"
+#include "../video/client.hpp"
 
 #include <algorithm>
 #include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "asic_reg/dcn/dcn_4_1_0_offset.h"
@@ -27,13 +34,16 @@
 #include "pm/swsmu/inc/pmfw_if/smu14_driver_if_v14_0.h"
 #include "pm/swsmu/inc/pmfw_if/smu_v14_0_2_ppsmc.h"
 
+extern windfall::amdgpu::VideoBlock *sim_killed;
+windfall::amdgpu::VideoBlock *sim_killed; // so that it doesn't count as a leak
+
 namespace {
 
 constexpr uint64_t kBar = 256u << 20, kMem = 16368ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
 
 // Made-up bases, but for NBIO's and the PSP's first ones, which Linux has as constants: the code must use the card's table.
-enum { GC, MMHUB, NBIO, MP0, MP1, DMU, kIps };
+enum { GC, MMHUB, NBIO, MP0, MP1, DMU, VCN, kIps };
 struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; };
 const Block kBlocks[kIps] = {
     {11, 12, 0, 1, {0x1270, 0xa100, 0x1c000, 0x2402c00}},
@@ -42,6 +52,7 @@ const Block kBlocks[kIps] = {
     {255, 14, 0, 3, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
     {1, 14, 0, 3, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
     {271, 4, 0, 1, {0x112, 0x1c0, 0x735c0, 0x79100, 0x2403c00}},
+    {12, 5, 0, 0, {0x7800, VcnSim::kBase}},
 };
 #define REG(ip, name) (kBlocks[ip].base[reg##name##_BASE_IDX] + reg##name)
 #define DCN41 1
@@ -73,6 +84,11 @@ struct Card {
     uint32_t memory = 0, watts = 0; // the clock it is held at, the power limit
     unsigned asked = 0;             // for the reserved memory
     uint32_t started[3] = {};       // where PFP, ME and MEC begin, latched by a reset
+
+#define CARD_PART
+#include "navi_video_sim.inc"
+#undef CARD_PART
+    Card(const Card &) = delete;
 
     void bad(const char *what, uint64_t v) {
         ++problems;
@@ -146,6 +162,10 @@ struct Card {
         case GFX_CMD_ID_LOAD_IP_FW: {
             const auto &l = cmd->cmd.cmd_load_ip_fw;
             const uint32_t *image = at(uint64_t(l.fw_phy_addr_hi) << 32 | l.fw_phy_addr_lo);
+            if (l.fw_type == GFX_FW_TYPE_VCN0_RAM) {
+                video.load(image, l.fw_size);
+                break;
+            }
             if (!toc) bad("firmware loaded before the TOC", l.fw_type);
             if (l.fw_type == GFX_FW_TYPE_SMU) smu = true;
             else if (!smu) bad("the SMU's firmware must be first", l.fw_type);
@@ -154,6 +174,10 @@ struct Card {
                                   : l.fw_type == GFX_FW_TYPE_MES_KIQ_STACK ? uint32_t(GFX_FW_TYPE_MES_STACK) // one file, both pipes
                                                                            : uint32_t(l.fw_type);
             if (image[0] != 0x1a6e0000u + (stack ? uint32_t(GFX_FW_TYPE_RS64_PFP_P0_STACK) : same)) bad("an image under another image's type", image[0]);
+            if (l.fw_type == GFX_FW_TYPE_VCN) {
+                video.firmware = true;
+                break;
+            }
             if (fault == REFUSE_FIRMWARE && l.fw_type == GFX_FW_TYPE_RS64_ME) status = 0xffff000d;
             if (l.fw_type == GFX_FW_TYPE_REG_LIST) {
                 if (!autoload) bad("the register list before the autoload", l.fw_type);
@@ -294,7 +318,7 @@ struct Card {
             bad("a graphics register before the graphics engine runs", r);
     }
     uint32_t rd(uint32_t r) {
-        check_gfx(r);
+        check_gfx(r), video.check(r);
         if (r == 1) { // MM_DATA
             const uint64_t off = uint64_t(reg[6]) << 31 | (reg[0] & 0x7fffffff);
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
@@ -307,7 +331,9 @@ struct Card {
     }
     void wr(uint32_t r, uint32_t v) {
         check_gfx(r);
+        const uint32_t before = reg[r];
         reg[r] = v;
+        video.write(r, before, v);
         display_engine(r, v);
         const uint32_t gcEng = regGCVM_INVALIDATE_ENG1_REQ - regGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = regMMVM_INVALIDATE_ENG1_REQ - regMMVM_INVALIDATE_ENG0_REQ;
@@ -381,6 +407,8 @@ struct Card {
         case PPSMC_MSG_SetSoftMaxByFreq:
             if (arg != (uint32_t(PPCLK_GFXCLK) << 16 | 2000) && arg != (uint32_t(PPCLK_GFXCLK) << 16 | 500)) bad("odd clock limit", arg);
             break;
+        case PPSMC_MSG_PowerUpVcn: video.power(true, arg); break;
+        case PPSMC_MSG_PowerDownVcn: video.power(false, arg); break;
         case PPSMC_MSG_SetPptLimit: watts = arg; break;
         default: bad("unknown SMU message", msg); return PPSMC_Result_UnknownCmd;
         }
@@ -500,9 +528,13 @@ void make_firmware(const std::string &dir) {
     File u;
     u.w[6] = u.image(GFX_FW_TYPE_DMUB, 8192), u.w[8] = 8192;
     u.save(dir, "dcn_4_0_1_dmcub", 1, 0);
+    File v;
+    v.w[6] = v.image(GFX_FW_TYPE_VCN, VcnSim::kFirmware), v.w[5] = VcnSim::kFirmware, v.w[4] = VcnSim::kVersion;
+    v.save(dir, "vcn_5_0_0", 1, 0);
 }
 
 #include "navi_display_sim.inc"
+#include "navi_video_sim.inc"
 
 uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
 void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v); }
@@ -577,6 +609,8 @@ int main(int argc, char **argv) {
                                  "wgps 1 0 0xf\n", "wgps 1 1 0x0\n", "wgps 3 1 0xf\n", "rb_mask 0xff3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);
+        check("the video encoder", check_video(card, bus, argv[1]) && !card.problems);
+        check("the video service", check_video_server(card, bus, argv[1]) && !card.problems);
         put_connectors(vbios);
         check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
         check("a DisplayPort monitor", check_displayport(card, bus, argv[1], vbios) && !card.problems);
