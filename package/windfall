@@ -8,10 +8,11 @@
 #   sudo windfall mirror off
 #   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop, with a recording of the card
 #   sudo windfall desktop on | off                on: with the last recording, or on a Navi card, which needs none
+#   sudo windfall apps NAME... | all | off        the card draws these apps too, such as Maps, when next opened
 #   windfall video COMMAND...                     run a program, such as ffmpeg, with the card's video encoder and decoder
 #   sudo windfall uninstall
 #
-# Each takes effect at the next restart, except mirror. A new Pectin or Malum kernel comes without Windfall: run
+# Each takes effect at the next restart, except mirror and apps. A new Pectin or Malum kernel comes without Windfall: run
 # `sudo windfall install` again after updating it. WINDFALL_BOOT=DIR: the mounted BOOT volume, if it isn't found.
 set -euo pipefail
 DEST=${WINDFALL_DESTDIR:-} # for tests: everything goes below this folder
@@ -24,6 +25,8 @@ HAL=$DEST/Library/Audio/Plug-Ins/HAL
 LABEL=org.windfall.card
 VIDEO=org.windfall.video
 SOUND=org.windfall.audio
+APPS=org.windfall.apps
+APPLIST=$BUNDLES/addon-apps # addon_slot.h's ADDON_APPS_LIST
 LOG=/var/log/windfall.log
 FLAG=$BUNDLES/windfall-desktop.on
 FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amdgpu
@@ -203,7 +206,7 @@ uninstall_all() {
     # What runs now keeps its open files until the restart; stopping it here would freeze a desktop the card draws.
     rm -f "${FLAG:?}" "${COMMAND:?}"
     rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist" "${DAEMONS:?}/${SOUND:?}.plist" \
-        "${DAEMONS:?}/${VIDEO:?}.plist"
+        "${DAEMONS:?}/${VIDEO:?}.plist" "${DAEMONS:?}/${APPS:?}.plist" "${APPLIST:?}"
     rm -rf "${BUNDLES:?}/WindfallMetal.bundle" "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${ROOT:?}"
     echo "Removed. Restart to finish."
 }
@@ -268,6 +271,41 @@ desktop() {
     "$ROOT/windfall-desktop" on
 }
 
+apps() { # NAME...|all|off
+    [ -x "$ROOT/windfall" ] || die "install Windfall first"
+    if [ "$*" = off ]; then # the job keeps running until the restart: apps that are open need it
+        rm -f "${APPLIST:?}" "${DAEMONS:?}/${APPS:?}.plist"
+        echo "off for apps opened from now on"
+        return
+    fi
+    [ -x "$ROOT/malum_gpud" ] || die "this package was built without the renderer (malum_gpud)"
+    [ -f "$ROOT/card.rec" ] || [ -f "$ROOT/card.txt" ] || die "this card needs a recording: desktop CARD.REC"
+    mkdir -p "$ROOT/appcache"
+    chown nobody "$ROOT/appcache"
+    if [ "$*" = all ]; then echo "*"; else printf '%s\n' "$@"; fi >"$APPLIST.new"
+    chmod 644 "$APPLIST.new"
+    launchd_job "$APPS" "<string>/usr/local/windfall/windfall</string><string>serve-apps</string>" \
+        "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ProcessType</key><string>Interactive</string>"
+    mv "$APPLIST.new" "$APPLIST"
+    launchctl print "system/$APPS" >/dev/null 2>&1 || launchctl bootstrap system "$DAEMONS/$APPS.plist"
+    echo "on for apps opened from now on: $*"
+}
+
+serve_apps() { # launchd's job: a renderer for each app, as nobody
+    [ -e "$APPLIST" ] || { echo "apps: off"; return; }
+    ( start_card ) || { sleep 5; exit 1; }
+    cd "$ROOT"
+    # The desktop has 160 MiB of the VRAM that the CPU reaches: 1 GiB on Navi cards (card.txt), often only 256 MiB on
+    # Polaris, so little for each app there. Maps needs more than 64 MiB: what doesn't fit in the few MiB of the Pi's RAM
+    # goes there too. An app that gets none is drawn by the Pi's GPU.
+    local heap=64 high=512
+    [ ! -f "$ROOT/card.txt" ] || { heap=256; high=2048; }
+    exec /usr/bin/env RWA_RADEONSI=/dev/null AC_DRM_REPLAY="$ROOT/card.rec" AC_WINDFALL_CARD="$ROOT/card.txt" \
+        AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=$heap AC_WINDFALL_HIGH_MB=$high AC_WINDFALL_GTT_MB=16 \
+        MESA_SHADER_CACHE_DIR="$ROOT/appcache" "$ROOT/malum_gpud" --apps
+}
+
 video() { # COMMAND...: VideoToolbox finds the card's encoder and decoder in that program
     [ $# -gt 0 ] || die "video COMMAND..., for example: windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox out.mp4"
     [ -f "$ROOT/WindfallVideo.dylib" ] || die "install Windfall first"
@@ -280,6 +318,7 @@ status() {
         echo "Windfall $(cat "$ROOT/VERSION") is in /usr/local/windfall"
         if "$ROOT/windfall-amdgpu" gfx-ready; then echo "the card is running"; else echo "the card is not running (see $LOG)"; fi
         echo "desktop drawn by the card: $([ -e "$FLAG" ] && echo on || echo off)"
+        echo "apps drawn by the card: $([ -e "$APPLIST" ] && paste -sd, "$APPLIST" || echo off)"
     else
         echo "Windfall is not installed"
     fi
@@ -295,6 +334,8 @@ uninstall) need_root; uninstall_all ;;
 status) status ;;
 video) shift; video "$@" ;;
 start) need_root; start_card ;;
+serve-apps) need_root; serve_apps ;;
+apps) need_root; shift; [ $# -gt 0 ] || die "apps NAME... | all | off"; apps "$@" ;;
 mirror) need_root; shift; mirror "${1:-}" "${2:-}" "${3:-}" ;;
 desktop) need_root; [ $# -ge 2 ] || die "desktop on | CARD.REC [PIPELINES] | off"; desktop "$2" "${3:-}" ;;
 *) sed -n '3,15s/^# \{0,1\}//p' "$self"; exit 2 ;;

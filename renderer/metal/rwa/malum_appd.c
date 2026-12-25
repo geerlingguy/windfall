@@ -1250,6 +1250,8 @@ static int serve(char **argv, uint32_t id, const char *record) {
     if (open_device()) {
         printf("app %d: device_open: %s\n", (int)app, why);
         use_software(argv); /* the app hasn't been told of a renderer yet */
+        ctl->claimed = MA_NO_RENDERER; /* it needn't wait for one */
+        wake_word(&ctl->claimed);
         return 1;
     }
     ctl->server = (uint32_t)getpid();
