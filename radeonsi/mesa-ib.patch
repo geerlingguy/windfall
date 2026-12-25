@@ -1,0 +1,81 @@
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -75,9 +75,9 @@ static bool amdgpu_bo_fence_wait(struct amdgpu_winsys *aws,
+    return true;
+ }
+ 
+-static bool amdgpu_bo_wait(struct radeon_winsys *rws,
+-                           struct pb_buffer_lean *_buf, uint64_t timeout,
+-                           unsigned usage)
++bool amdgpu_bo_wait(struct radeon_winsys *rws,
++                    struct pb_buffer_lean *_buf, uint64_t timeout,
++                    unsigned usage)
+ {
+    struct amdgpu_winsys *aws = amdgpu_winsys(rws);
+    struct amdgpu_winsys_bo *bo = amdgpu_winsys_bo(_buf);
+@@ -677,11 +677,7 @@ static struct amdgpu_winsys_bo *amdgpu_create_bo(struct amdgpu_winsys *aws,
+    if (r == -EAGAIN) /* GTT is full: the caller empties the cache and asks again */
+       goto error_bo_alloc;
+    if (r) {
+-      mesa_loge("amdgpu: Failed to allocate a buffer:\n");
+-      mesa_loge("amdgpu:    size      : %"PRIu64" bytes\n", size);
+-      mesa_loge("amdgpu:    alignment : %u bytes\n", alignment);
+-      mesa_loge("amdgpu:    domains   : %u\n", initial_domain);
+-      mesa_loge("amdgpu:    flags   : %" PRIx64 "\n", request.flags);
++      /* ac_windfall_drm.c logs it, but not every time */
+       goto error_bo_alloc;
+    }
+ 
+@@ -697,8 +693,6 @@ static struct amdgpu_winsys_bo *amdgpu_create_bo(struct amdgpu_winsys *aws,
+                                 (flags & RADEON_FLAG_32BIT ? AMDGPU_VA_RANGE_32_BIT : 0) |
+                                 AMDGPU_VA_RANGE_HIGH);
+       if (r) {
+-         mesa_loge("amdgpu: failed to allocate %"PRIu64" bytes from the %u-bit address space\n",
+-                   size + va_gap_size, flags & RADEON_FLAG_32BIT ? 32 : 64);
+          goto error_va_alloc;
+       }
+ 
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+@@ -286,6 +286,7 @@ void *amdgpu_bo_map(struct radeon_winsys *rws,
+                     struct pb_buffer_lean *buf,
+                     struct radeon_cmdbuf *rcs,
+                     enum pipe_map_flags usage);
++bool amdgpu_bo_wait(struct radeon_winsys *rws, struct pb_buffer_lean *_buf, uint64_t timeout, unsigned usage);
+ void amdgpu_bo_unmap(struct radeon_winsys *rws, struct pb_buffer_lean *buf);
+ void amdgpu_bo_init_functions(struct amdgpu_screen_winsys *sws);
+ 
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+@@ -729,10 +729,8 @@ static bool amdgpu_ib_new_buffer(struct amdgpu_winsys *aws,
+    pb = amdgpu_bo_create(aws, buffer_size,
+                          aws->info.gart_page_size,
+                          domain, (radeon_bo_flag)flags);
+-   if (!pb) {
+-      mesa_loge("amdgpu: failed to create IB buffer: size=%u\n", buffer_size);
++   if (!pb)
+       return false;
+-   }
+ 
+    mapped = (uint8_t*)amdgpu_bo_map(&aws->dummy_sws.base, pb, NULL, PIPE_MAP_WRITE);
+    if (!mapped) {
+@@ -784,8 +782,14 @@ static bool amdgpu_get_new_ib(struct amdgpu_winsys *aws,
+    /* Allocate a new buffer for IBs if the current buffer is all used. */
+    if (!main_ib->big_buffer ||
+        main_ib->used_ib_space + ib_size > main_ib->big_buffer->size) {
+-      if (!amdgpu_ib_new_buffer(aws, main_ib, acs))
+-         return false;
++      /* Out of memory: the flush can't report it and radeonsi would write through NULL, so wait for the GPU and
++       * start the last buffer again. */
++      if (!amdgpu_ib_new_buffer(aws, main_ib, acs)) {
++         if (!main_ib->big_buffer || ib_size > main_ib->big_buffer->size ||
++             !amdgpu_bo_wait(&aws->dummy_sws.base, main_ib->big_buffer, OS_TIMEOUT_INFINITE, RADEON_USAGE_READWRITE))
++            return false;
++         main_ib->used_ib_space = 0;
++      }
+    }
+ 
+    chunk_ib->va_start = main_ib->gpu_address + main_ib->used_ib_space;
