@@ -76,6 +76,7 @@ exports:
       - _getenv
       - _getprogname
       - _mach_task_self_
+      - _vm_read_overwrite
       - _mach_port_deallocate
       - _os_log_type_enabled
       - __os_log_default
@@ -140,6 +141,8 @@ exports:
       - _objc_setAssociatedObject
       - _objc_getAssociatedObject
       - _class_getInstanceMethod
+      - _class_getInstanceVariable
+      - _ivar_getOffset
       - _method_setImplementation
       - _objc_alloc
       - _objc_alloc_init
