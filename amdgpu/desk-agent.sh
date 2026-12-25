@@ -1,13 +1,14 @@
 #!/bin/sh
 # Runs desk-auto.sh as a background login item (a LaunchAgent), so the card mirrors the
 # Pi's desktop with no Terminal window open:
-#   sh desk-agent.sh install [--gfx-init "ARGS"] [path to windfall-amdgpu, default ~/windfall-amdgpu]
+#   sh desk-agent.sh install [--connector "N [MODE]"] [--gfx-init "ARGS"] [path to windfall-amdgpu, default ~/windfall-amdgpu]
 #   sh desk-agent.sh update      new desk-auto.sh for an installed item, used from its next start
 #   sh desk-agent.sh uninstall | restart | status
 # The agent uses `desktop --scanout`, which needs no Screen Recording permission, so it
 # works outside Terminal. With --gfx-init, the agent runs `sudo windfall-amdgpu gfx-init ARGS`
 # (from the tool's folder) once the card is up after each boot; without it, run gfx-init by hand
-# and the agent waits. Log: ~/Library/Logs/windfall-desk.log
+# and the agent waits. --connector shows the desktop on that connector only, for example "2 1920x1080@60"; without it,
+# on every one with a display (on a Navi card the first). Log: ~/Library/Logs/windfall-desk.log
 set -eu
 label=org.windfall.desk-mirror
 plist=$HOME/Library/LaunchAgents/$label.plist
@@ -34,6 +35,12 @@ install)
     launchctl bootout "$domain/$old" 2>/dev/null || true
     rename_old
     mkdir -p "$support"
+    if [ "${1:-}" = --connector ]; then
+        printf '%s\n' "${2:?--connector needs its number, and a mode if you like, in one string}" >"$support/connector"
+        shift 2
+    else
+        rm -f "$support/connector"
+    fi
     if [ "${1:-}" = --gfx-init ]; then
         printf '%s\n' "${2:?--gfx-init needs its arguments in one string}" >"$support/gfx-init.args"
         shift 2
@@ -91,7 +98,7 @@ status)
     tail -n 5 "$HOME/Library/Logs/windfall-desk.log" 2>/dev/null || true
     ;;
 *)
-    echo "usage: $0 install [windfall-amdgpu path] | update | uninstall | restart | status" >&2
+    echo "usage: $0 install [--connector \"N [MODE]\"] [windfall-amdgpu path] | update | uninstall | restart | status" >&2
     exit 2
     ;;
 esac

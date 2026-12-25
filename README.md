@@ -71,8 +71,8 @@ Other cards may work but are not yet verified.
 | Metal ray tracing | – | – | ❌ | ❌ | ❌ |
 | Metal mesh shaders | – | – | ❌ | ❌ | ❌ |
 | **Video** | | | | | |
-| Hardware video encoder (VCE on Polaris, VCN on newer cards) <sup>2</sup> | ❌ | ❌ | ❌ | ✅ | ❌ |
-| Hardware video decoder (UVD on Polaris, VCN on newer cards) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Hardware video encoder (VCE on Polaris, VCN on newer cards) <sup>4</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
+| Hardware video decoder (UVD on Polaris, VCN on newer cards) <sup>4</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
 | **Power** | | | | | |
 | Clock, power and fan control | ✅ | ✅ | ✅ | ✅ | ✅ |
 
@@ -80,7 +80,9 @@ Other cards may work but are not yet verified.
 
 <sup>1</sup> The PRO W7700 has only DisplayPort connectors. An HDMI monitor needs a passive adapter.<br>
 <sup>2</sup> On the Raspberry Pi 5.<br>
-<sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics.
+<sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics.<br>
+<sup>4</sup> H.264 and HEVC, in programs started with [`windfall video`](package/README.md#video-encoding-and-decoding). The PRO W7700 on
+the Raspberry Pi 5, the RX 9070 XT on the Ampere Altra.
 
 ## Install
 
@@ -119,7 +121,8 @@ Metal compute apps can now use the card. Check it with `/usr/local/windfall/wind
 | Show the desktop on the card's HDMI port | `sudo windfall mirror on` |
 | Let the card draw the desktop (needs a [recording](#card-recording); keep the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
 | The same on an RX 6700 XT or PRO W7700, which need no recording | `sudo windfall desktop on`, then restart |
-| Encode video on a PRO W7700 | `windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4` |
+| Encode video on a PRO W7700 or RX 9070 XT | `windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4` |
+| The same, decoding on the card too | `windfall video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4` |
 | Go back to the Pi's GPU for the desktop | `sudo windfall desktop off`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
 
@@ -179,6 +182,7 @@ ci/pm_sim.sh [ROM]         # power management against a simulated register file 
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
 ci/gfx11_sim.sh            # the same for Navi 32
 ci/gfx12_sim.sh            # the same for Navi 48
+ci/video_stream.sh         # what the video decoder reads from a stream's headers
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 

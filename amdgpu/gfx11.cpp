@@ -869,6 +869,8 @@ bool display_power(const Gpu &g, uint32_t mhz) {
 #define DCN41 0
 #define OFFSET(name) reg##name
 #include "navi_display.inc"
+#define VCN5 0
+constexpr uint64_t kPteUc = uint64_t(kMtypeUc) << 48; // MTYPE_NV10
 #include "navi_video.inc"
 
 bool print_metrics(const Gpu &g) {
@@ -1437,7 +1439,7 @@ int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
 }
 
 std::unique_ptr<VideoBlock> gfx11_video(const Bus &bus, const char *fwDir) {
-    auto v = std::make_unique<Vcn4>(bus);
+    auto v = std::make_unique<Vcn>(bus);
     if (!v->start(fwDir)) v.reset();
     return v;
 }

@@ -107,6 +107,10 @@ rm "$t/bin/sleep" "$t/bin/diskutil" "$t/bin/plutil"
 
 "$inst/windfall" mirror on >/dev/null || fail "mirror on"
 grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
+grep -q "desk-agent.sh install /usr/local/windfall/windfall-amdgpu" "$t/calls" || fail "mirror on: $(tail -1 "$t/calls")"
+"$inst/windfall" mirror on 2 1920x1080@60 >/dev/null || fail "mirror on one connector"
+grep -q "desk-agent.sh install --connector 2 1920x1080@60 /usr" "$t/calls" || fail "mirror on 2: $(tail -1 "$t/calls")"
+! "$inst/windfall" mirror on two >/dev/null 2>&1 || fail "mirror on a connector that is no number"
 "$t/pkg/windfall" install >/dev/null || fail "update with the mirror on"
 [ "$("$inst/pectin-amdgpu" x; tail -1 "$t/calls")" = "tool x" ] || fail "the old name does not run the tool"
 grep -q "sh $inst/desk-agent.sh update" "$t/calls" || fail "the mirror's script was not updated"
@@ -122,6 +126,33 @@ cmp "$support/desk-auto.sh" "$inst/desk-auto.sh" || fail "desk-agent update left
 [ "$(cat "$agents/org.windfall.desk-mirror.plist")" = "org.windfall.desk-mirror $support/desk-auto.sh /usr/local/windfall/pectin-amdgpu windfall-desk.log" ] ||
     fail "the login item: $(cat "$agents"/*)"
 [ ! -e "$agents/org.pectin.desk-mirror.plist" ] || fail "the old login item is still there"
+
+# the mirror's connector: what desk-auto.sh runs until the mirror ends, with two monitors connected
+mkdir "$t/desk"
+printf '#!/bin/sh\nexec "$@"\n' >"$t/desk/sudo"
+cat >"$t/desk/windfall-amdgpu" <<EOF
+#!/bin/sh
+echo "\$*" >>"$t/desk/ran"
+case "\$*" in
+*info) printf 'Connector 1: DisplayPort, link 4, monitor present\nConnector 2: DisplayPort, link 1, monitor present\n' ;;
+*desktop*) kill \$(cat "$t/desk/pid") ;;
+esac
+EOF
+chmod +x "$t/desk"/*
+mirrors() { # what it ran
+    : >"$t/desk/ran"
+    HOME="$t/home" PATH="$t/desk:$PATH" sh -c 'echo $$ >"$1/pid"; exec sh "$2" --scanout-only "$1/windfall-amdgpu"' - \
+        "$t/desk" "$inst/desk-auto.sh" >/dev/null 2>&1 || true
+    grep -v gfx-ready "$t/desk/ran" | paste -sd'|'
+}
+PATH="$t/desk:$PATH" HOME="$t/home" sh "$inst/desk-agent.sh" install --connector "2 1920x1080@60" /x/windfall-amdgpu >/dev/null
+want="--connector 2 info|modeset --fw firmware --connector 2 --crtc 0 --mode 1920x1080@60|--connector 2 desktop --fps 60 --scanout"
+got=$(mirrors)
+[ "$got" = "$want" ] || fail "mirror on connector 2: $got"
+PATH="$t/desk:$PATH" HOME="$t/home" sh "$inst/desk-agent.sh" install /x/windfall-amdgpu >/dev/null
+want="info|modeset --fw firmware --connector 1 --crtc 0 --mode edid|modeset --fw firmware --connector 2 --crtc 1 --mode edid|desktop --fps 60 --scanout"
+got=$(mirrors)
+[ "$got" = "$want" ] || fail "mirror on every connector: $got"
 
 head -c 2000000 /dev/zero >"$t/pkg/windfall-kernel.so" # a bad package changes nothing
 cp "$t/boot/kernel_2712.img" "$t/before.img"

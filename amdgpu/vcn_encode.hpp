@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// What the video encoder of a VCN 4.0 block (RDNA3) is told: its command packages, and the H.264 and HEVC headers that
+// What the video encoder of a VCN 4.0 or 5.0 block (RDNA3, RDNA4) is told: its command packages, and the H.264 and HEVC headers that
 // the driver writes itself. Portable, without any access to a card.
 // The packages follow Mesa's radeonsi (radeon_vcn_enc*.c, ac_vcn_enc.c: MIT, Copyright Advanced Micro Devices, Inc.); the
 // headers follow ITU-T H.264 and H.265. One reference picture, no B pictures, 8 bits, 4:2:0.
@@ -30,6 +30,7 @@ struct Format {
 };
 
 constexpr uint32_t kSessionBytes = 128u << 10, kFeedbackBytes = 4096, kPictures = 34;
+constexpr uint32_t kNotesBytes = 1024; // VCN 5: the encoder's own, for each reference picture
 constexpr uint32_t align(uint32_t v, uint32_t to) { return (v + to - 1) / to * to; }
 constexpr bool usable(const Format &f) {
     const uint32_t most = f.hevc ? 8192 : 4096;
@@ -53,7 +54,7 @@ struct Layout {
         recPitch = align(width, 256);
         recLuma = align(recPitch * std::max(256u, align(height, f.hevc ? 64 : 16)), 256);
         recChroma = align(recLuma / 2, 256);
-        references = align(2 * (recLuma + recChroma), 4096);
+        references = align(2 * (recLuma + recChroma + kNotesBytes), 4096);
         bitstream = align(width * height * 3 / 2 + 4096, 4096); // no picture is larger than its input
     }
 };
@@ -227,7 +228,9 @@ public:
         uint64_t input, bitstream, feedback;    // for one frame; addresses as the card has them
         uint32_t offset;                        // where the frame goes in bitstream, in bytes, a multiple of 16
     };
-    Encoder(const Format &f, uint32_t firmwareInterface) : f_(f), l_(f), interface_(1u << 16 | std::min(firmwareInterface, 15u)) {}
+    // generation: of VCN. firmwareInterface: the minor version; Mesa knows them up to these
+    Encoder(const Format &f, uint32_t firmwareInterface, uint32_t generation = 4)
+        : f_(f), l_(f), five_(generation >= 5), minor_(std::min(firmwareInterface, five_ ? 10u : 15u)) {}
     const Layout &layout() const { return l_; }
     bool next_is_key() const { return !frames_ || force_ || (f_.keyInterval && sinceKey_ >= f_.keyInterval); }
     void force_key() { force_ = true; }
@@ -235,7 +238,9 @@ public:
     std::vector<uint32_t> begin(const Buffers &b) {
         start(b, 0);
         op(kInitialize);
-        put(3, {f_.hevc ? 0u : 1u, l_.width, l_.height, l_.width - f_.width, l_.height - f_.height, 0, 0, 0, 0, 0, 0});
+        std::vector<uint32_t> init = {f_.hevc ? 0u : 1u, l_.width, l_.height, l_.width - f_.width, l_.height - f_.height};
+        init.resize(five_ ? 10 : 11);
+        put(3, init);
         put(4, {1, 1});
         put(6, {rate_control(), 64}); // the buffer starts full
         put(0x18, {0});
@@ -246,7 +251,7 @@ public:
         put(7, {f_.bitrate, peak, f_.fpsNum, f_.fpsDen, f_.vbvBits ? f_.vbvBits : peak, uint32_t(each(f_.bitrate)),
                 uint32_t(each(peak)), uint32_t((rest << 32) / f_.fpsNum)});
         put(5, {0});
-        put(0x1d, {f_.qp, std::min(f_.qp + 2, 51u), std::min(f_.qp + 4, 51u), 0, 51, 0, 51, 0, 51, 0, 0, 0, 0, 0, 0, 0});
+        put(five_ ? 8 : 0x1d, {f_.qp, std::min(f_.qp + 2, 51u), std::min(f_.qp + 4, 51u), 0, 51, 0, 51, 0, 51, 0, 0, 0, 0, 0, 0, 0});
         op(kInitRc), op(kInitRcVbv);
         return finish();
     }
@@ -262,26 +267,34 @@ public:
         slices();
         const bool cabac = f_.profile != 66;
         if (f_.hevc) {
-            put(0x100002, {0, 0, 0, 0, 0, 1, 1, 1, f_.bitrate != 0});
+            if (five_) put(0x100002, {0, 0, 0, 0, 0, 1, 1, 1, 0, f_.bitrate != 0});
+            else put(0x100002, {0, 0, 0, 0, 0, 1, 1, 1, f_.bitrate != 0});
             put(0x100003, {1, 0, 0, 0, 0, 0, 0});
         } else {
-            put(0x200002, {0, cabac, 0, 1, 1, f_.profile, h264_level(f_), 0, 0});
+            if (five_) put(0x200002, {0, cabac, 0, /* 8x8 transforms: */ 0, 1, 1, f_.profile, h264_level(f_), 0, 0});
+            else put(0x200002, {0, cabac, 0, 1, 1, f_.profile, h264_level(f_), 0, 0});
             put(0x200004, {0, 0, 0, 0, 0});
         }
         put(0xb, f_.hevc ? hevc_slice(key) : h264_slice(key));
         const uint64_t chroma = b.input + uint64_t(l_.pitch) * l_.height;
         // The second pitch counts pairs of U and V
-        put(0xf, {key ? 2u : 1u, l_.bitstream - b.offset, hi(b.input), lo(b.input), hi(chroma), lo(chroma), l_.pitch, l_.pitch / 2, 0,
-                  key ? ~0u : recon ^ 1, recon});
-        if (!f_.hevc)
+        const uint32_t before = key ? ~0u : recon ^ 1;
+        std::vector<uint32_t> params = {key ? 2u : 1u, l_.bitstream - b.offset, hi(b.input), lo(b.input), hi(chroma), lo(chroma),
+                                        l_.pitch, l_.pitch / 2, 0};
+        if (!five_) params.push_back(before);
+        params.push_back(recon);
+        put(0xf, params);
+        if (five_) reference_lists(before, poc);
+        else if (!f_.hevc)
             put(0x200003, {0, poc, 0, key ? 0u : sinceKey_ == 1 ? 2u : 1u, 0, 0, key ? 0 : poc - 2, ~0u, 0, 0, 0, 0, ~0u, 0, 0, 0, 0, 1});
-        references(b.references);
+        if (five_) references5(b.references);
+        else references(b.references);
         put(0x12, {0, hi(b.bitstream), lo(b.bitstream), l_.bitstream, b.offset});
         put(0x15, {0, hi(b.feedback), lo(b.feedback), 16, 40});
         put(0x10, {0, 0, 0});
         put(0x14, {0, 0, 0, 0});
         put(0xc, {0, 0, 0, 0, 0, 0, 0}); // NV12; both ranges alike, so that nothing is converted
-        put(0xd, {0, 0, 0, 0});
+        put(0xd, std::vector<uint32_t>(five_ ? 5 : 4)); // 8 bits
         // The fastest preset can't do SAO
         op(kPreset + std::max(f_.preset, f_.hevc ? 1u : 0u));
         op(kEncode);
@@ -309,7 +322,7 @@ private:
     void op(uint32_t id) { put(id, {}); }
     void start(const Buffers &b, uint32_t feedbacks) {
         ib_ = {16, 0x30000001, 2, 0}; // RADEON_VCN_ENGINE_INFO, for the encoder; finish() fills in the size
-        put(1, {interface_, hi(b.session), lo(b.session), 0});
+        put(1, {1u << 16 | minor_, hi(b.session), lo(b.session), 0});
         task_ = ib_.size();
         put(2, {0, ++taskId_, feedbacks});
     }
@@ -333,6 +346,34 @@ private:
             p.insert(p.end(), {i < 2 ? from : 0, i < 2 ? from + l_.recLuma : 0, 0, 0});
         }
         p.resize(p.size() + 2 + 4 * kPictures + 5); // no first pass
+        put(0x11, p);
+    }
+
+    // VCN 5: which reference picture each picture uses, or ~0 (radeon_enc_encode_params_h264 and _hevc)
+    void reference_lists(uint32_t before, uint32_t poc) {
+        const bool none = before == ~0u;
+        std::vector<uint32_t> p;
+        if (f_.hevc) {
+            p.resize(17);
+            p[0] = before, p[15] = !none; // 15 entries, how many count, the one for long starts of motion vectors
+            put(0x100004, p);
+        } else {
+            p.resize(75);
+            p[1] = poc, p[5] = before, p[37] = !none; // from 5: list 0 and its count, list 1 and its count
+            p[72] = none ? ~0u : 0, p[74] = ~0u;      // two pairs of a list and an entry in it
+            put(0x200003, p);
+        }
+    }
+    void references5(uint64_t at) { // radeon_enc_ctx_tier2: each picture by its address
+        std::vector<uint32_t> p = {0, 0, 2};
+        const uint32_t each = l_.recLuma + l_.recChroma;
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint64_t luma = at + i * each, chroma = luma + l_.recLuma, notes = at + 2 * each + i * kNotesBytes;
+            p.insert(p.end(), {hi(luma), lo(luma), l_.recPitch, hi(chroma), lo(chroma), l_.recPitch / 2, 0, 0, 0,
+                               1, // RENCODE_REC_SWIZZLE_MODE_256B_D_VCN5
+                               hi(notes), lo(notes), f_.hevc ? 0 : ~0u, 0, 0}); // ~0: nothing for B pictures
+        }
+        p.resize(3 + 2 * 15 * kPictures + 6); // no first pass
         put(0x11, p);
     }
 
@@ -376,7 +417,8 @@ private:
         t.gap(0x10001); // first_slice_segment_in_pic_flag
         if (key) a.u(0, 1);
         a.ue(0), t.copy(a);
-        t.gap(0x10002); // the segment's address
+        if (five_ && minor_ >= 8) t.gap(0x10007), t.gap(0x10006); // dependent_slice_segment_flag, the segment's address
+        else t.gap(0x10002);                                      // both
         t.gap(0x10000);
         c.ue(key ? 2 : 1);
         if (!key) c.u(sinceKey_, kPocBits), c.u(1, 1); // the parameter set's only reference picture set
@@ -391,7 +433,8 @@ private:
 
     Format f_;
     Layout l_;
-    uint32_t interface_;
+    bool five_;
+    uint32_t minor_;
     std::vector<uint32_t> ib_;
     size_t task_ = 0;
     uint32_t taskId_ = 0, frames_ = 0, sinceKey_ = 0, idr_ = 0;
