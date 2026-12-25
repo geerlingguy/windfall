@@ -356,35 +356,48 @@
  void air_loop_end(struct air_ctx *c, struct air_loop *lp);
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
-@@ -1553,8 +1553,44 @@
+@@ -1552,9 +1552,58 @@
+    return nir_iadd(b, nir_channel(b, at, 0), nir_imul(b, row, nir_channel(b, size, 0)));
  }
  
- static nir_def *
-+tile_thread_index(struct air_ctx *c)
-+{
-+   nir_builder *b = &c->b; /* (llvmpipe has no load_local_invocation_index) */
-+   nir_def *at = nir_load_local_invocation_id(b), *size = nir_load_workgroup_size(b);
-+   return nir_iadd(b, nir_imul(b, nir_channel(b, at, 1), nir_channel(b, size, 0)), nir_channel(b, at, 0));
-+}
-+
-+/* A tile function's threads are numbered by quads: 2x2 of them, left to right, then the next two rows, so that a quad's
-+ * and a SIMD group's threads are neighbors in the tile (measured on an M3 Max, 2x2 to 16x16 threads). The place comes
-+ * from the index: then the lanes are in that order on every GPU. */
++/* Where a thread of a tile function is in its threadgroup, from its lane: SIMD group after SIMD group, so that the lanes
++ * are in Metal's order on every GPU. A SIMD group is 8 x 4 threads in quads, 2x2 of them, left to right, then the next two
++ * rows, and the SIMD groups lie in rows too (measured on an M3 Max, 2x2 to 16x16 threads). */
 +static nir_def *
 +tile_thread_position(struct air_ctx *c)
 +{
-+   nir_builder *b = &c->b;
-+   nir_def *i = tile_thread_index(c), *size = nir_load_workgroup_size(b);
++   nir_builder *b = &c->b; /* (llvmpipe has no load_local_invocation_index) */
++   nir_def *at = nir_load_local_invocation_id(b), *size = nir_load_workgroup_size(b);
 +   nir_def *w = nir_channel(b, size, 0), *h = nir_channel(b, size, 1);
++   nir_def *i = nir_iadd(b, nir_imul(b, nir_channel(b, at, 1), w), nir_channel(b, at, 0));
 +   nir_def *quads = nir_ieq_imm(b, nir_iand_imm(b, nir_ior(b, w, h), 1), 0);
-+   nir_def *two = nir_ishl_imm(b, w, 1), *in = nir_umod(b, i, two);
-+   nir_def *qx = nir_iadd(b, nir_iand_imm(b, nir_ushr_imm(b, in, 1), ~1u), nir_iand_imm(b, i, 1));
-+   nir_def *qy = nir_iadd(b, nir_ishl_imm(b, nir_udiv(b, i, two), 1), nir_iand_imm(b, nir_ushr_imm(b, i, 1), 1));
-+   return nir_vec3(b, nir_bcsel(b, quads, qx, nir_umod(b, i, w)), nir_bcsel(b, quads, qy, nir_udiv(b, i, w)),
-+                   nir_imm_int(b, 0));
++   nir_def *blocks = nir_ieq_imm(b, nir_ior(b, nir_iand_imm(b, w, 7), nir_iand_imm(b, h, 3)), 0);
++   /* the block's place, and the thread's number in it; one block is the whole threadgroup if it has no 8 x 4 ones */
++   nir_def *n = nir_ushr_imm(b, i, 5), *across = nir_umax(b, nir_ushr_imm(b, w, 3), nir_imm_int(b, 1));
++   nir_def *bx = nir_bcsel(b, blocks, nir_ishl_imm(b, nir_umod(b, n, across), 3), nir_imm_int(b, 0));
++   nir_def *by = nir_bcsel(b, blocks, nir_ishl_imm(b, nir_udiv(b, n, across), 2), nir_imm_int(b, 0));
++   nir_def *l = nir_bcsel(b, blocks, nir_iand_imm(b, i, 31), i);
++   nir_def *two = nir_bcsel(b, blocks, nir_imm_int(b, 16), nir_ishl_imm(b, w, 1)), *in = nir_umod(b, l, two);
++   nir_def *qx = nir_iadd(b, nir_iand_imm(b, nir_ushr_imm(b, in, 1), ~1u), nir_iand_imm(b, l, 1));
++   nir_def *qy = nir_iadd(b, nir_ishl_imm(b, nir_udiv(b, l, two), 1), nir_iand_imm(b, nir_ushr_imm(b, l, 1), 1));
++   return nir_vec3(b, nir_bcsel(b, quads, nir_iadd(b, bx, qx), nir_umod(b, i, w)),
++                   nir_bcsel(b, quads, nir_iadd(b, by, qy), nir_udiv(b, i, w)), nir_imm_int(b, 0));
 +}
 +
++/* its number in the threadgroup: by quads too, but along the whole width */
 +static nir_def *
++tile_thread_index(struct air_ctx *c)
++{
++   nir_builder *b = &c->b;
++   nir_def *at = tile_thread_position(c), *size = nir_load_workgroup_size(b);
++   nir_def *x = nir_channel(b, at, 0), *y = nir_channel(b, at, 1), *w = nir_channel(b, size, 0);
++   nir_def *quads = nir_ieq_imm(b, nir_iand_imm(b, nir_ior(b, w, nir_channel(b, size, 1)), 1), 0);
++   nir_def *row = nir_iadd(b, nir_imul(b, nir_iand_imm(b, y, ~1u), w), nir_ishl_imm(b, nir_iand_imm(b, x, ~1u), 1));
++   nir_def *in = nir_iadd(b, nir_ishl_imm(b, nir_iand_imm(b, y, 1), 1), nir_iand_imm(b, x, 1));
++   return nir_bcsel(b, quads, nir_iadd(b, row, in), nir_iadd(b, nir_imul(b, y, w), x));
++}
++
+ static nir_def *
  load_sysval(struct air_ctx *c, enum air_sysval sv)
  {
 +   if (c->options && c->options->tile) {
@@ -395,13 +408,14 @@
 +         at = tile_thread_position(c);
 +         return nir_iadd(&c->b, nir_imul(&c->b, nir_load_workgroup_id(&c->b), nir_load_workgroup_size(&c->b)), at);
 +      case AIR_SV_THREAD_INDEX_TG: return tile_thread_index(c);
++      case AIR_SV_QUAD_INDEX: return nir_ushr_imm(&c->b, tile_thread_index(c), 2);
 +      default: break;
 +      }
 +   }
     switch (sv) {
     case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
     /* Metal's instance id counts from the base instance, GL's does not */
-@@ -1598,7 +1634,7 @@
+@@ -1598,7 +1647,7 @@
     /* a quad is four consecutive lanes of the SIMD group, as quad_shuffle and quad_broadcast take it */
     case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
     /* the quad's place in the threadgroup: four threads a quad, in thread index order */
@@ -410,7 +424,7 @@
     /* the primitive a fragment belongs to, counted in the draw as the vertex stage sees it */
     case AIR_SV_PRIMITIVE_ID: return nir_load_primitive_id(&c->b);
     case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
-@@ -3787,11 +3823,16 @@
+@@ -3787,11 +3836,16 @@
     if (md_key(node, "air.imageblock") >= 0) {
        const char *layout = md_str(node, md_key(node, "air.imageblock") + 1);
        uint64_t bytes = 0;
@@ -429,7 +443,7 @@
        c->info->imageblock_pixel_bytes = (unsigned)bytes;
        struct air_constant z = { .base = { .kind = AIR_VALUE_CONSTANT, .type = t },
                                  .ckind = AIR_CONST_NULL };
-@@ -3799,6 +3840,12 @@
+@@ -3799,6 +3853,12 @@
        return c->params[param] != NULL;
     }
  
@@ -442,7 +456,7 @@
     /* system values */
     for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
        if (md_key(node, sysvals[i].key) < 0)
-@@ -5440,6 +5487,30 @@
+@@ -5440,6 +5500,30 @@
     return r;
  }
  
@@ -473,7 +487,7 @@
  /* -- a two-way split inside one AIR block ----------------------------------
   *
   * This translator builds an UNSTRUCTURED impl (nir_goto, nir_goto_if; nir_lower_goto_ifs makes it
-@@ -8228,6 +8299,70 @@
+@@ -8228,6 +8312,70 @@
  #define AIR_T(label) do { if (air_timing) { double _n = air_ms(); \
     fprintf(stderr, "AIR_TIME %-14s %7.2f ms\n", label, _n - air_t); air_t = air_ms(); } } while (0)
  
@@ -544,7 +558,7 @@
  static nir_shader *
  air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
                     const struct air_to_nir_options *options,
-@@ -8465,6 +8600,10 @@
+@@ -8465,6 +8613,10 @@
              v->ptr.offset = base;
        }
     }
@@ -555,7 +569,7 @@
     if (!c.error[0])
        materialise_globals(&c);
     if (!c.error[0])
-@@ -8581,6 +8720,8 @@
+@@ -8581,6 +8733,8 @@
        nir_foreach_function_impl(impl, c.nir) nir_foreach_block(block, impl) nir_foreach_instr(instr, block) n++;
        fprintf(stderr, "AIR_TIME instructions before the opt loops: %u\n", n);
     }
