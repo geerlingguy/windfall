@@ -14,6 +14,9 @@
 ; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture
 ;   fragment float4 detail(float4 p [[position]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
 ;     return float4(t.calculate_clamped_lod(s, p.xy * 4) / 8, t.calculate_unclamped_lod(s, p.xy * 4) / 8, 0, 1); }
+;   kernel void cubic(device float *b [[buffer(0)]], texture2d<float> t [[texture(0)]], uint i [[thread_position_in_grid]]) {
+;     constexpr sampler s(filter::bicubic, address::clamp_to_edge);
+;     b[i] = t.sample(s, float2(b[i], b[i + 4])).x; }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -247,3 +250,30 @@ define <4 x float> @tint(<4 x float> %p, <4 x float> %c) {
 !113 = !{!114, !115}
 !114 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
 !115 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+
+;;; cubic
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601023049, i64 0], align 8
+define void @cubic(ptr addrspace(1) %b, ptr addrspace(1) %t, i32 %i) {
+  %px = getelementptr inbounds float, ptr addrspace(1) %b, i32 %i
+  %j = add i32 %i, 4
+  %py = getelementptr inbounds float, ptr addrspace(1) %b, i32 %j
+  %x = load float, ptr addrspace(1) %px, align 4
+  %y = load float, ptr addrspace(1) %py, align 4
+  %c = insertelement <2 x float> undef, float %x, i32 0
+  %at = insertelement <2 x float> %c, float %y, i32 1
+  %s = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> %at, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %s, 0
+  %r = extractelement <4 x float> %v, i32 0
+  store float %r, ptr addrspace(1) %px, align 4
+  ret void
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.kernel = !{!90}
+!air.sampler_states = !{!96}
+!90 = !{ptr @cubic, !91, !92}
+!91 = !{}
+!92 = !{!93, !94, !95}
+!93 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"b"}
+!94 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+!95 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!96 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
