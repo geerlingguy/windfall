@@ -8,7 +8,7 @@
 
 namespace windfall {
 namespace {
-namespace atom = pectin::pci::atom;
+namespace atom = windfall::pci::atom;
 // The BCM2712's external root complex. The host has trained its link and opened the inbound windows.
 constexpr uint64_t kRcBase = 0x1000110000;
 constexpr uint32_t kLinkStatus = 0xbc; // of the root port's PCI Express capability
@@ -162,7 +162,7 @@ void pci_name(char *out, uint32_t id) {
     out[n] = 0;
 }
 
-// PectinPCIe1UserClient: lets an administrator map a function's memory BARs
+// WindfallPCIUserClient: lets an administrator map a function's memory BARs
 // (clientMemoryForType(type = BAR index)) for user-space bring-up tools.
 constexpr unsigned kClientBytes = 0x200;
 constexpr unsigned kClientFunction = 0x1f8; // function number, after the IOUserClient fields
@@ -234,9 +234,9 @@ bool prepare_class(State *state) {
     host::RegisterGuard guard(state->host);
     auto *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     if (!mod) return false;
-    const bool ready = state->pci.init("PectinPCIe1Device", &kpi_gMetaClass_IOPCIDevice, bytes, noFactory);
+    const bool ready = state->pci.init("WindfallPCIDevice", &kpi_gMetaClass_IOPCIDevice, bytes, noFactory);
     const bool clients =
-        ready && state->client.init("PectinPCIe1UserClient", &kpi_gMetaClass_IOUserClient, kClientBytes, noFactory);
+        ready && state->client.init("WindfallPCIUserClient", &kpi_gMetaClass_IOUserClient, kClientBytes, noFactory);
     if (kpi_OSMetaClass_postModLoad(mod) || !ready) return false;
     if (clients) {
         if (auto *uc = clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient)) {
@@ -303,8 +303,8 @@ IOService *publish(State *state, const Function &f, uint8_t gen, uint8_t width) 
     char name[16];
     pci_name(name, f.id);
     kpi_IORegistryEntry_setName(dev, name, nullptr);
-    kpi_IORegistryEntry_setPropStr(dev, "IOClass", "PectinPCIe1Device");
-    kpi_IORegistryEntry_setPropStr(dev, "IOUserClientClass", "PectinPCIe1UserClient");
+    kpi_IORegistryEntry_setPropStr(dev, "IOClass", "WindfallPCIDevice");
+    kpi_IORegistryEntry_setPropStr(dev, "IOUserClientClass", "WindfallPCIUserClient");
     kpi_IORegistryEntry_setPropStr(dev, "name", name);
     const uint32_t code = f.classRevision >> 8;
     data(dev, "class-code", &code, sizeof code);
@@ -320,7 +320,7 @@ IOService *publish(State *state, const Function &f, uint8_t gen, uint8_t width) 
     kpi_IORegistryEntry_setPropU64(dev, "IOPCIExpressLinkStatus", uint64_t(gen) | (uint64_t(width) << 4), 32);
     data(dev, "AAPL,slot-name", "Slot-1", sizeof("Slot-1"));
     if (auto *bars = bar_array(state, f.fn)) {
-        kpi_IORegistryEntry_setPropObj(dev, "PectinBARs", reinterpret_cast<OSObject *>(bars));
+        kpi_IORegistryEntry_setPropObj(dev, "WindfallBARs", reinterpret_cast<OSObject *>(bars));
         kpi_OSObject_release(reinterpret_cast<OSObject *>(bars));
     }
     if (!kpi_IOService_attach(dev, resources) || !kpi_IOService_start(dev, resources)) return nullptr;
@@ -405,7 +405,7 @@ void gpu_wr(void *cookie, uint32_t reg, uint32_t value) {
     r->mmio.wr32(kMmData * 4, value);
 }
 
-// Copies the option ROM image to the heap and publishes it as PectinVBIOS.
+// Copies the option ROM image to the heap and publishes it as WindfallVBIOS.
 // Returns the copy (caller frees `*length` bytes) or nullptr.
 uint32_t *read_rom(Pci &pci, const Function &f, IOService *dev, uint64_t next, uint32_t *length) {
     *length = 0;
@@ -447,7 +447,7 @@ uint32_t *read_rom(Pci &pci, const Function &f, IOService *dev, uint64_t next, u
         bytes = copy ? static_cast<uint32_t *>(kpi_IOMallocData(copy)) : nullptr;
         if (bytes) {
             for (uint32_t i = 0; i < copy; i += 4) bytes[i / 4] = rom.rd32(i);
-            data(dev, "PectinVBIOS", bytes, copy);
+            data(dev, "WindfallVBIOS", bytes, copy);
             *length = copy;
         }
     }
@@ -496,8 +496,8 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
          atom::errors(ctx), memsize, memsize, gpu_rd(&regs, kGrbmStatus), scratch7,
          scratch7 & kAsicInitComplete ? " init-complete" : "");
     atom::destroy(ctx);
-    kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMMiB", memsize, 32);
-    kpi_IORegistryEntry_setPropU64(dev, "PectinAsicInitResult", uint64_t(uint32_t(result)), 32);
+    kpi_IORegistryEntry_setPropU64(dev, "WindfallVRAMMiB", memsize, 32);
+    kpi_IORegistryEntry_setPropU64(dev, "WindfallAsicInitResult", uint64_t(uint32_t(result)), 32);
     if (result || !memsize || memsize == 0xffffffffu) return;
 
     const pcie1::Bar *aperture = nullptr;
@@ -510,7 +510,7 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
     const unsigned bad = vram_check(*aperture);
     klog("[windfall] function %u VRAM check through BAR%u: %s (%u of 1024 words wrong)\n", f.fn, aperture->index,
          bad ? "FAILED" : "ok", bad);
-    kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMCheckErrors", bad, 32);
+    kpi_IORegistryEntry_setPropU64(dev, "WindfallVRAMCheckErrors", bad, 32);
 }
 
 // Windfall's own tool posts a Navi card and starts it (windfall-amdgpu gfx-init): its registers are elsewhere, and its
@@ -538,8 +538,8 @@ void probe_display(State *state, Pci &pci, const Function &f, IOService *dev, ui
         const uint32_t scratch = late ? 0 : gpu_rd(&regs, kBiosScratch0);
         klog("[windfall] function %u MMIO BAR%u: CONFIG_MEMSIZE=0x%08x (%u MiB) GRBM_STATUS=0x%08x "
              "BIOS_SCRATCH_0=0x%08x\n", f.fn, bar5->index, memsize, memsize, grbm, scratch);
-        kpi_IORegistryEntry_setPropU64(dev, "PectinVRAMMiB", memsize, 32);
-        kpi_IORegistryEntry_setPropU64(dev, "PectinGRBMStatus", grbm, 32);
+        kpi_IORegistryEntry_setPropU64(dev, "WindfallVRAMMiB", memsize, 32);
+        kpi_IORegistryEntry_setPropU64(dev, "WindfallGRBMStatus", grbm, 32);
         // amdgpu_device_need_post(): a posted ASIC reports its memory size.
         uint32_t post = !late;
         if (post) kpi_PE_parse_boot_argn("windfall_post", &post, sizeof post);
@@ -641,7 +641,7 @@ void start(const addon_host *host) noexcept {
     for (unsigned i = 0; i < state->count; ++i) {
         auto &f = state->functions[i];
         // Memory decode. Bus mastering only for an AMD GPU, whose accelerator gives it host
-        // memory through its GART (PectinPolarisAccelerator HOSTALLOC), and for its HD Audio
+        // memory through its GART (WindfallAccelerator HOSTALLOC), and for its HD Audio
         // function, which reads the samples from there.
         const uint32_t classCode = f.classRevision >> 16;
         const bool amdGpu = (f.id & 0xFFFFu) == 0x1002u && (classCode >> 8 == 0x03 || classCode == 0x0403);

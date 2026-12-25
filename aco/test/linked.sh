@@ -5,7 +5,7 @@
 # Usage: LLVM_CONFIG=llvm-config-21 aco/test/linked.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="${WINDFALL_ACO_BUILD:-$HERE/../../build/pectin-aco}"
+ROOT="${WINDFALL_ACO_BUILD:-$HERE/../../build/windfall-aco}"
 BIN="$("${LLVM_CONFIG:-llvm-config}" --bindir)"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
@@ -32,7 +32,7 @@ compile() { # kernel, linked functions...
     local kernel="$1" f args=()
     shift
     for f in "$@"; do args+=(--link "$f=$OUT/functions.air"); done
-    "$ROOT/pectin-aco" --air "$OUT/$kernel.air" --kernel "$kernel" ${args[@]+"${args[@]}"} --disasm -o "$OUT/k.paco" 2>&1 | tr -d '\0'
+    "$ROOT/windfall-aco" --air "$OUT/$kernel.air" --kernel "$kernel" ${args[@]+"${args[@]}"} --disasm -o "$OUT/k.paco" 2>&1 | tr -d '\0'
 }
 expect() { # kernel, float instructions wanted in its code, linked functions...
     local kernel="$1" want="$2" code got ok=0

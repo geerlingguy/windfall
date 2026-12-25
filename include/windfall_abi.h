@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
-/* Windfall's kernel interface: the user client of PectinPolarisAccelerator.
+/* Windfall's kernel interface: the user client of WindfallAccelerator.
  *
  * One header for the kernel module (windfall/kernel), windfall-amdgpu, the
- * PectinPolaris Metal bundle and Mesa's winsys (ac_pectin_drm.c), on every
+ * WindfallMetal Metal bundle and Mesa's winsys (ac_windfall_drm.c), on every
  * host. Scalars only. Selectors 0-8 keep the numbers the Pi 5 (0-5) and the
  * Ampere Altra (6-8) already used; the Pi's host memory and scanout view
  * moved from 6-8 to 9-11 in ABI 1.
@@ -75,8 +75,8 @@
 #ifndef WINDFALL_ABI_H
 #define WINDFALL_ABI_H
 
-#define WF_SERVICE_CLASS "PectinPolarisAccelerator"
-#define WF_CLIENT_CLASS "PectinPolarisUserClient"
+#define WF_SERVICE_CLASS "WindfallAccelerator"
+#define WF_CLIENT_CLASS "WindfallUserClient"
 
 #define WF_ABI_VERSION 1u
 

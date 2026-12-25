@@ -40,7 +40,7 @@
 #include "atom_bios.hpp"
 #include "vma2_kpi.hpp"
 
-namespace pectin::pci::atom {
+namespace windfall::pci::atom {
 namespace {
 
 constexpr uint16_t kBiosMagic = 0xAA55;
@@ -155,7 +155,7 @@ uint32_t get_u32(const Context *c, uint32_t p) { return get_u16(c, p) | uint32_t
 
 void problem(Context *ctx, const char *what, uint32_t value) {
     ++ctx->errors;
-    klog("[pectin:atom] %s 0x%x\n", what, value);
+    klog("[windfall:atom] %s 0x%x\n", what, value);
 }
 
 int execute_locked(Context *ctx, int index, uint32_t *params, int params_size);
@@ -550,7 +550,7 @@ void atom_op_jump(Exec *ctx, int *ptr, int arg) {
     const uint64_t now = now_usec();
     if (ctx->last_jump == unsigned(ctx->start + target)) {
         if (now - ctx->last_jump_usec > kCmdTimeoutUsec) {
-            klog("[pectin:atom] stuck in loop at 0x%04x for more than 20 s; aborting\n", ctx->start + target);
+            klog("[windfall:atom] stuck in loop at 0x%04x for more than 20 s; aborting\n", ctx->start + target);
             ++g->errors;
             ctx->abort = true;
         }
@@ -782,7 +782,7 @@ int execute_locked(Context *ctx, int index, uint32_t *params, int params_size) {
     const int ps = CU8(base + kCtPsPtr) & kCtPsMask;
     int ptr = base + kCtCodePtr;
 
-    klog("[pectin:atom] depth %u table 0x%02x @0x%04x len %d ws %d ps %d\n", ctx->depth, index, base, len, ws, ps);
+    klog("[windfall:atom] depth %u table 0x%02x @0x%04x len %d ws %d ps %d\n", ctx->depth, index, base, len, ws, ps);
     ++ctx->tables;
 
     Exec ectx;
@@ -808,7 +808,7 @@ int execute_locked(Context *ctx, int index, uint32_t *params, int params_size) {
     for (;;) {
         const int op = CU8(ptr++);
         if (ectx.abort) {
-            klog("[pectin:atom] stuck executing table 0x%02x @0x%04x (len %d, WS %d, PS %d) at 0x%04x\n", index, base,
+            klog("[windfall:atom] stuck executing table 0x%02x @0x%04x (len %d, WS %d, PS %d) at 0x%04x\n", index, base,
                  len, ws, ps, ptr - 1);
             ret = -1;
             break;
@@ -878,7 +878,7 @@ Context *parse(const Card &card, const uint8_t *bios, uint32_t size) noexcept {
     else if (!same(ctx, base + kRomMagicPtr, "ATOM"))
         failure = "invalid ATOM magic";
     if (failure) {
-        klog("[pectin:atom] %s\n", failure);
+        klog("[windfall:atom] %s\n", failure);
         kpi_IOFreeData(ctx, sizeof(Context));
         return nullptr;
     }
@@ -957,4 +957,4 @@ const uint8_t *scratch(const Context *ctx, uint32_t *bytes) noexcept {
 unsigned tables_run(const Context *ctx) noexcept { return ctx->tables; }
 unsigned errors(const Context *ctx) noexcept { return ctx->errors; }
 
-} // namespace pectin::pci::atom
+} // namespace windfall::pci::atom

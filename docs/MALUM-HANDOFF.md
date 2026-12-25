@@ -43,10 +43,10 @@ Report anything that breaks back to the Windfall repo as an issue or PR rather t
 
 Do the RX 460 on Windfall first, so a later failure is the card's, not the merge's. Then:
 
-- **radeonsi recording**: `ac_pectin_drm.c` replays amdgpu's answers from `gpu.rec` (`astra-polaris record`,
+- **radeonsi recording**: `ac_windfall_drm.c` replays amdgpu's answers from `gpu.rec` (`astra-polaris record`,
   `test/si_probe.c`); they describe the RX 460 (chip, CUs, tiling registers). Record again under Linux with the 580.
   Better: one recording per PCI ID, and refuse to start when none matches.
-- **VRAM window**: the renderer takes a 1 GB heap (`AC_PECTIN_HEAP_MB`) in the CPU-visible client area. With a
+- **VRAM window**: the renderer takes a 1 GB heap (`AC_WINDFALL_HEAP_MB`) in the CPU-visible client area. With a
   256 MiB BAR it doesn't fit: check resizable BAR on the Astra, or lower the heap.
 - **Memory clock**: left to DPM. Pinned, it costs ~25 W idle on the 580, and on the Pi's x1 dock the card dropped off
   the bus.

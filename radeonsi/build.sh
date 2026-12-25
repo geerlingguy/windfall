@@ -1,9 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Build Mesa's radeonsi for macOS over Windfall's kernel interface (ac_pectin_drm.c), and si_probe, its check.
+# Build Mesa's radeonsi for macOS over Windfall's kernel interface (ac_windfall_drm.c), and si_probe, its check.
 #
 # Mesa is the 26.3.2 archive aco/build.sh uses (shared download), unpacked on its own with radeonsi/mesa-26.patch
-# only, and built with ACO and no LLVM. libdrm and libelf are headers only: ac_pectin_drm.c stands in for libdrm,
+# only, and built with ACO and no LLVM. libdrm and libelf are headers only: ac_windfall_drm.c stands in for libdrm,
 # mac_stubs.c for libelf.
 #
 # Usage: radeonsi/build.sh [mac|zig|linux] [--no-llvm: the renderer without AIR stitching]
@@ -17,7 +17,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
 ROOT="${WINDFALL_RADEONSI_BUILD:-$PROJECT/build/radeonsi}"
-INPUTS="${PECTIN_INPUTS:-$PROJECT/build/pectin-aco/inputs}"
+INPUTS="${WINDFALL_INPUTS:-$PROJECT/build/windfall-aco/inputs}"
 ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.2.tar.xz}"
 mode="${1:-$( [ "$(uname)" = Darwin ] && echo mac || echo zig )}"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
@@ -45,9 +45,9 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
     # A second render target for shaders that read the framebuffer (RenderBox collects text there)
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-fbfetch.patch")
     # radeonsi writes the context defaults itself instead of trusting CLEAR_STATE, whose table gfx-init doesn't load:
-    # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_PECTIN_CLEAR_STATE=1 trusts CLEAR_STATE again.
+    # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_WINDFALL_CLEAR_STATE=1 trusts CLEAR_STATE again.
     # GFX10 keeps it: gfx-init loads its table, and radeonsi has no other source for some registers there.
-    perl -0pi -e 's/^(\s*)(info->has_clear_state\s*=[^;]*;)/$1$2\n$1if (info->gfx_level < GFX10 && (!getenv("AC_PECTIN_CLEAR_STATE") || getenv("AC_PECTIN_CLEAR_STATE")[0] != \x271\x27))\n$1   info->has_clear_state = false;/m or die "has_clear_state not found\n"' \
+    perl -0pi -e 's/^(\s*)(info->has_clear_state\s*=[^;]*;)/$1$2\n$1if (info->gfx_level < GFX10 && (!getenv("AC_WINDFALL_CLEAR_STATE") || getenv("AC_WINDFALL_CLEAR_STATE")[0] != \x271\x27))\n$1   info->has_clear_state = false;/m or die "has_clear_state not found\n"' \
         "$tmp/src/amd/common/ac_gpu_info.c"
     grep -q '^#include <stdlib.h>' "$tmp/src/amd/common/ac_gpu_info.c" ||
         perl -0pi -e 's/^(#include )/#include <stdlib.h>\n$1/m' "$tmp/src/amd/common/ac_gpu_info.c"
@@ -104,8 +104,13 @@ if [ "$(cat "$DRM/.revision" 2>/dev/null)" != "$DRM_COMMIT" ]; then
     DRM_ARCHIVE="$INPUTS/libdrm-$DRM_COMMIT.tar.gz" # kept: GitLab refuses CI's machines now and then (429)
     if [ ! -f "$DRM_ARCHIVE" ]; then
         mkdir -p "$INPUTS"
-        curl -fsSL --retry 6 --retry-delay 10 -o "$DRM_ARCHIVE.tmp" \
-            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
+        curl -fsSL --retry 2 --retry-delay 5 -o "$DRM_ARCHIVE.tmp" \
+            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz" || {
+            rm -rf "$ROOT/libdrm.git" # the same archive, made here: the limit is on GitLab's archives, not on git
+            git init -q --bare "$ROOT/libdrm.git"
+            git -C "$ROOT/libdrm.git" fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/libdrm.git "$DRM_COMMIT"
+            git -C "$ROOT/libdrm.git" archive --format=tar.gz --prefix=libdrm/ "$DRM_COMMIT" > "$DRM_ARCHIVE.tmp"
+        }
         mv "$DRM_ARCHIVE.tmp" "$DRM_ARCHIVE"
     fi
     gzip -dc "$DRM_ARCHIVE" > "$ROOT/libdrm.tar"
@@ -230,11 +235,11 @@ if [ "$mode" = linux ]; then
     FIXUP=test/fake_card
     LIBS=(-Wl,--start-group "${LIBS[@]}" -Wl,--end-group) # GNU ld reads each archive once
 fi
-for f in ac_pectin_drm "$FIXUP" mac_stubs test/si_probe; do
+for f in ac_windfall_drm "$FIXUP" mac_stubs test/si_probe; do
     "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" "${INC[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-parameter \
         -c "$HERE/$f.c" -o "$ROOT/obj/$(basename "$f").o"
 done
-"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{si_probe,ac_pectin_drm,"$(basename "$FIXUP")",mac_stubs}.o "${LIBS[@]}" \
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{si_probe,ac_windfall_drm,"$(basename "$FIXUP")",mac_stubs}.o "${LIBS[@]}" \
     "${TBDS[@]}" -o "$ROOT/si_probe"
 ls -l "$ROOT/si_probe"
 if [ "$mode" = linux ]; then
@@ -278,7 +283,7 @@ for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malu
         -std=gnu11 -w -fno-math-errno -fno-trapping-math -c "$f" -o "$ROOT/obj/$(basename "$f" .c).o"
 done
 case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
-"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,ac_pectin_drm,vram_fixup,mac_stubs}.o \
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,ac_windfall_drm,vram_fixup,mac_stubs}.o \
     "$ROOT/obj/$(basename "$STITCH" .c).o" "${LIBS[@]}" ${LLVM_LINK[@]+"${LLVM_LINK[@]}"} "${TBDS[@]}" -o "$ROOT/malum_gpud"
 # rec_replay: plays a MALUM_GPU_RECORD recording into a renderer (MALUM_GPU_FIFO), to test it without WindowServer
 "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -O2 -std=gnu11 -Wall -c "$HERE/test/rec_replay.c" -o "$ROOT/obj/rec_replay.o"

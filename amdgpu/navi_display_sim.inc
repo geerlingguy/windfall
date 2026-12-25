@@ -162,7 +162,7 @@
     }
 #else
 // Two DisplayPort connectors as the VBIOS lists them, the second with the adapter.
-void put_connectors(pectin::amdgpu::Gfx10Vbios &vbios) {
+void put_connectors(windfall::amdgpu::Gfx10Vbios &vbios) {
     static std::vector<uint8_t> objects(58), pins(4 + 4 * 8);
     objects[0] = 58, objects[2] = 1, objects[3] = 5, objects[6] = 2;
     const uint16_t paths[] = {0x3213, 40, DCN41 ? 0x2120 : 0x2121, 0, 0, 0, 0x400, 0, 0x3113, 49, DCN41 ? 0x2220 : 0x211e, 0, 0, 0, 0x400, 0};
@@ -182,8 +182,8 @@ constexpr uint32_t kHdmiBack = 0x100u << Card::kHdmiLink | kHdmiMode; // the fro
 
 #if !DCN41
 // The picture for a mirror outside the kernel, on the 1080p mode of check_display, and what a host that follows it hears.
-bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
-    using namespace pectin::amdgpu;
+bool check_screen(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, const windfall::amdgpu::Gfx10Vbios &vbios) {
+    using namespace windfall::amdgpu;
     const ScreenCalls &calls = kGfx11ScreenCalls;
     const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
     Gfx10Screen s;
@@ -216,8 +216,8 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, cons
 #endif
 
 // A mode as Linux sets it for that adapter.
-bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
-    if (pectin::amdgpu::NAVI(display_edid)(bus, vbios)) return false;
+bool check_display(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, const windfall::amdgpu::Gfx10Vbios &vbios) {
+    if (windfall::amdgpu::NAVI(display_edid)(bus, vbios)) return false;
     // Linux's commands and registers for this monitor on a W7700 or RX 9070 XT, where this code means to write the same
     const std::vector<uint32_t> want{2, 16, 1485000, DCN41 ? 0x00032017u : 0x00031e14u, 0,
                                      0, 12, 0x04030f00 | Card::kHdmiLink, 14850, 2, 1, 60, 0x04030100 | Card::kHdmiLink, 14850, 4};
@@ -227,7 +227,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
             if (c.reg[r] != v) printf("  register 0x%x holds 0x%x, not 0x%x\n", r, c.reg[r], v), ok = false;
         return ok;
     };
-    if (pectin::amdgpu::NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60}) || c.display != want || c.held[PPCLK_DCFCLK] != 199 ||
+    if (windfall::amdgpu::NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60}) || c.display != want || c.held[PPCLK_DCFCLK] != 199 ||
         c.held[PPCLK_DISPCLK] < 149 ||
         !is({{REG(DMU, OTG0_OTG_H_TOTAL), 0x897}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0xc00840},
              {REG(DMU, OTG0_OTG_H_SYNC_A), 0x2c0000}, {REG(DMU, OTG0_OTG_V_TOTAL), 0x464},
@@ -248,7 +248,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
 #if DCN41
     if (c.packet.size() != 9 || c.packet[0] != 0x000d0282) return printf("  the info frame has %zu words\n", c.packet.size()), false;
     c.i2cStuck = true; // the I2C block hangs once
-    if (pectin::amdgpu::gfx12_display_edid(bus, vbios)) return false;
+    if (windfall::amdgpu::gfx12_display_edid(bus, vbios)) return false;
 #else
     if (!is({{REG(DMU, DIG0_DIG_CLOCK_PATTERN), 0x1f}})) return false;
     // Its sound: the clock from the pixels, 48 kHz as N and CTS, and what the sound controller says of the monitor
@@ -263,13 +263,13 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
         return printf("SIM: HDMI's sound is wrong\n"), false;
     // The same adapter on the second link, in front of an I2C block that hangs once
     std::vector<uint8_t> second(vbios.connectors, vbios.connectors + 58);
-    pectin::amdgpu::Gfx10Vbios moved = vbios;
+    windfall::amdgpu::Gfx10Vbios moved = vbios;
     second[29] = 0x22, moved.connectors = second.data();
     c.reg[REG(DMU, DIG1_DIG_CLOCK_PATTERN)] = 0x63, c.i2cStuck = true;
-    if (pectin::amdgpu::gfx11_display_edid(bus, moved) ||
-        pectin::amdgpu::gfx11_modeset(bus, dir, moved, {1920, 1080, 60}) ||
+    if (windfall::amdgpu::gfx11_display_edid(bus, moved) ||
+        windfall::amdgpu::gfx11_modeset(bus, dir, moved, {1920, 1080, 60}) ||
         !is({{REG(DMU, DIG1_DIG_BE_CNTL), 0x30030100}, {REG(DMU, DIG1_DIG_CLOCK_PATTERN), 0x1f}, {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030000}}) ||
-        pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}))
+        windfall::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}))
         return printf("SIM: HDMI on the second link is wrong\n"), false;
     if (!check_screen(c, bus, dir, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
@@ -279,30 +279,30 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
     std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
     for (uint32_t i = 0; i < 4; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
     first.insert(first.end(), want.begin(), want.end());
-    if (pectin::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) || c.display != first ||
+    if (windfall::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) || c.display != first ||
         !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
              {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL), 0x1002},
              {REG(DMU, HUBPREQ0_DST_DIMENSIONS), 0x2e4bd}}))
         return printf("SIM: the first mode without UEFI is wrong\n"), false;
 #endif
     // The adapter carries no more than 165 MHz, so 1440p isn't offered
-    if (!pectin::amdgpu::NAVI(modeset)(bus, dir, vbios, {2560, 1440, 0})) return false;
+    if (!windfall::amdgpu::NAVI(modeset)(bus, dir, vbios, {2560, 1440, 0})) return false;
     unsigned offered = 0, held = 0, asked = 0;
-    pectin::amdgpu::DisplayHost host;
+    windfall::amdgpu::DisplayHost host;
     host.modes = [&](const wf_display &d) { return ++offered, d.count == 2 && d.modes[1].hdisplay == 1280; };
-    host.wanted = [&]() -> pectin::amdgpu::DisplayPick {
-        return ++asked < 3 ? pectin::amdgpu::DisplayPick{1, 0, 1920, 1080} : pectin::amdgpu::DisplayPick{1, 0, 1024, 768};
+    host.wanted = [&]() -> windfall::amdgpu::DisplayPick {
+        return ++asked < 3 ? windfall::amdgpu::DisplayPick{1, 0, 1920, 1080} : windfall::amdgpu::DisplayPick{1, 0, 1024, 768};
     };
     host.hold = [&] { ++held; };
     host.shown = [](uint32_t) {};
-    return !pectin::amdgpu::NAVI(display_watch)(bus, dir, vbios, host, 5) && offered == 1 && !held && // it is there already
+    return !windfall::amdgpu::NAVI(display_watch)(bus, dir, vbios, host, 5) && offered == 1 && !held && // it is there already
            is({{REG(DMU, DSCL0_SCL_MODE), 1}, {REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), 768u << 16 | 1024},
                {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1023}, {REG(DMU, DSCL0_RECOUT_SIZE), 1080u << 16 | 1440}});
 }
 
 // A DisplayPort monitor on the first connector, after the picture on the second one's adapter; then what can go wrong.
-bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, const pectin::amdgpu::Gfx10Vbios &vbios) {
-    using namespace pectin::amdgpu;
+bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, const windfall::amdgpu::Gfx10Vbios &vbios) {
+    using namespace windfall::amdgpu;
     const uint32_t hpd = REG(DMU, HPD0_DC_HPD_INT_STATUS);
     const auto plug = [&](bool in) { c.reg[hpd] = in ? 0x12 : 0, c.dp.plugged = in, c.dp.forget(); };
     const auto fail = [](const char *what) { return printf("SIM: DisplayPort: %s\n", what), false; };

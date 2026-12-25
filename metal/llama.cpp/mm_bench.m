@@ -43,7 +43,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithFormat:@"kernel_mul_mm_gcn_%s_f32", t]];
     id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
     if (!ps) { printf("pipeline: %s\n", e.localizedDescription.UTF8String); return 1; }
-    if (getenv("MM_AIR")) // the kernel's AIR, for pectin-aco on another machine
+    if (getenv("MM_AIR")) // the kernel's AIR, for windfall-aco on another machine
         [(NSData *)[(id)ps valueForKey:@"_air"] writeToFile:@(getenv("MM_AIR")) atomically:NO];
     id<MTLCommandQueue> q = [dev newCommandQueue];
     size_t bytes = !strcmp(t, "q4_K") ? 144 : !strcmp(t, "q6_K") ? 210 : 272;

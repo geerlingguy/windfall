@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// PectinPolarisAccelerator for every Windfall host. Merged from pectin's
+// WindfallAccelerator for every Windfall host. Merged from pectin's
 // kernel/windfall_accel.cpp (Pi 5, d3a6bc8) and macos-on-ampere's
 // malum/malum-kext/polaris_accel.cpp (Altra, after PR #59); host-specific
 // parts are behind WF_HOST_* (windfall_host.hpp).
@@ -859,7 +859,7 @@ void publish(const Card &card) noexcept {
     a->vramBytes = card.vramBytes;
     a->vramMiB = card.vramMiB;
     if (!a->lock || !a->blocks || !a->regs.map(card.regsCpu, card.regsBytes) || !prepare(a, gpu)) {
-        klog(WF_HOST_LOG "PectinPolarisAccelerator not published\n");
+        klog(WF_HOST_LOG "WindfallAccelerator not published\n");
         return;
     }
     auto *svc = static_cast<IOService *>(kpi_IOMallocData(kSvcBytes));
@@ -873,11 +873,11 @@ void publish(const Card &card) noexcept {
     kpi_IORegistryEntry_setPropStr(svc, "IOClass", WF_SERVICE_CLASS);
     kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", WF_CLIENT_CLASS);
     kpi_IORegistryEntry_setPropStr(svc, "IOMatchCategory", "IOAccelerator");
-    // Metal loads /Library/GPUBundles/PectinPolaris.bundle for this service.
+    // Metal loads /Library/GPUBundles/WindfallMetal.bundle for this service.
     // The device it makes is headless and removable, so it is never the
     // system default, and it is nil until windfall-amdgpu gfx-init has run.
-    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "PectinPolaris");
-    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "PectinPolarisDevice");
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "WindfallMetal");
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "WindfallDevice");
 #if WF_HOST_LATE_POST
     a->service = svc;
 #endif
@@ -900,7 +900,7 @@ void publish(const Card &card) noexcept {
     if (!kpi_IOService_attach(svc, card.nub)) return;
     (void)kpi_IOService_start(svc, card.nub);
     kpi_IOService_registerService(svc, 0);
-    klog(WF_HOST_LOG "PectinPolarisAccelerator published (%s)\n", gpu ? "IOGPU" : "IOAccelerator");
+    klog(WF_HOST_LOG "WindfallAccelerator published (%s)\n", gpu ? "IOGPU" : "IOAccelerator");
 }
 
 #if WF_HOST_CAPS & WF_CAP_VGA

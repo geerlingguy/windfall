@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 
-namespace pectin::pci::atom {
+namespace windfall::pci::atom {
 
 struct Card {
     void *cookie;
@@ -47,4 +47,4 @@ const uint8_t *scratch(const Context *ctx, uint32_t *bytes) noexcept;
 unsigned tables_run(const Context *ctx) noexcept;
 unsigned errors(const Context *ctx) noexcept;
 
-} // namespace pectin::pci::atom
+} // namespace windfall::pci::atom

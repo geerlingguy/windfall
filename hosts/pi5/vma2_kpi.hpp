@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace pectin {
+namespace windfall {
 using IOReturn = int32_t;
 using IOOptionBits = uint32_t;
 using IOByteCount = uint64_t;
@@ -64,7 +64,7 @@ inline constexpr uint32_t kSlotDtorD1 = 0, kSlotDtorD0 = 1, kSlotGetMetaClass = 
 inline constexpr uint32_t kVtableSlotsOSMetaClass = 30, kVtableSlotsIOService = 272, kVtableSlotsIOUserClient = 306,
                           kVtableSlotsIOAccelerator = 272, kVtableSlotsIOGPU = 322;
 } // namespace kpi
-} // namespace pectin
+} // namespace windfall
 
 #define KPI(symbol) __asm__(symbol)
 extern "C" {
@@ -73,11 +73,11 @@ void kpi_IOSleep(unsigned ms) KPI("_IOSleep");
 uintptr_t kpi_ml_io_map(uint64_t phys, uint64_t bytes) KPI("_ml_io_map");
 void *kpi_IOMallocData(size_t bytes) KPI("_IOMallocData");
 void kpi_IOFreeData(void *p, size_t bytes) KPI("_IOFreeData");
-pectin::IOLock *kpi_IOLockAlloc() KPI("_IOLockAlloc");
-void kpi_IOLockLock(pectin::IOLock *) KPI("_IOLockLock");
-void kpi_IOLockUnlock(pectin::IOLock *) KPI("_IOLockUnlock");
-void kpi_IORecursiveLockLock(pectin::IORecursiveLock *) KPI("_IORecursiveLockLock");
-void kpi_IORecursiveLockUnlock(pectin::IORecursiveLock *) KPI("_IORecursiveLockUnlock");
+windfall::IOLock *kpi_IOLockAlloc() KPI("_IOLockAlloc");
+void kpi_IOLockLock(windfall::IOLock *) KPI("_IOLockLock");
+void kpi_IOLockUnlock(windfall::IOLock *) KPI("_IOLockUnlock");
+void kpi_IORecursiveLockLock(windfall::IORecursiveLock *) KPI("_IORecursiveLockLock");
+void kpi_IORecursiveLockUnlock(windfall::IORecursiveLock *) KPI("_IORecursiveLockUnlock");
 int kpi_PE_parse_boot_argn(const char *name, void *out, int bytes) KPI("_PE_parse_boot_argn");
 void kpi_clock_get_uptime(uint64_t *) KPI("_clock_get_uptime");
 void kpi_absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *ns) KPI("_absolutetime_to_nanoseconds");
@@ -85,55 +85,55 @@ int kpi_OSKextLoadKextWithIdentifier(const char *id) KPI("_OSKextLoadKextWithIde
 
 void *kpi_OSMetaClass_preModLoad(const char *kmod) KPI("__ZN11OSMetaClass10preModLoadEPKc");
 int kpi_OSMetaClass_postModLoad(void *handle) KPI("__ZN11OSMetaClass11postModLoadEPv");
-void kpi_OSMetaClass_ctor(pectin::OSMetaClass *, const char *name, const pectin::OSMetaClass *super,
+void kpi_OSMetaClass_ctor(windfall::OSMetaClass *, const char *name, const windfall::OSMetaClass *super,
                           unsigned bytes) KPI("__ZN11OSMetaClassC2EPKcPKS_j");
-void kpi_OSMetaClass_instanceConstructed(const pectin::OSMetaClass *) KPI("__ZNK11OSMetaClass19instanceConstructedEv");
-void kpi_OSObject_release(const pectin::OSObject *) KPI("__ZNK8OSObject7releaseEv");
-pectin::OSData *kpi_OSData_withBytes(const void *, unsigned bytes) KPI("__ZN6OSData9withBytesEPKvj");
-pectin::OSObject *kpi_OSNumber_withNumber(uint64_t value, uint32_t bits) KPI("__ZN8OSNumber10withNumberEyj");
-pectin::OSDictionary *kpi_OSDictionary_withCapacity(uint32_t) KPI("__ZN12OSDictionary12withCapacityEj");
-bool kpi_OSDictionary_setObject(pectin::OSDictionary *, const char *key, const pectin::OSObject *)
+void kpi_OSMetaClass_instanceConstructed(const windfall::OSMetaClass *) KPI("__ZNK11OSMetaClass19instanceConstructedEv");
+void kpi_OSObject_release(const windfall::OSObject *) KPI("__ZNK8OSObject7releaseEv");
+windfall::OSData *kpi_OSData_withBytes(const void *, unsigned bytes) KPI("__ZN6OSData9withBytesEPKvj");
+windfall::OSObject *kpi_OSNumber_withNumber(uint64_t value, uint32_t bits) KPI("__ZN8OSNumber10withNumberEyj");
+windfall::OSDictionary *kpi_OSDictionary_withCapacity(uint32_t) KPI("__ZN12OSDictionary12withCapacityEj");
+bool kpi_OSDictionary_setObject(windfall::OSDictionary *, const char *key, const windfall::OSObject *)
     KPI("__ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase");
-pectin::OSObject *kpi_OSDictionary_getObject(const pectin::OSDictionary *, const char *key)
+windfall::OSObject *kpi_OSDictionary_getObject(const windfall::OSDictionary *, const char *key)
     KPI("__ZNK12OSDictionary9getObjectEPKc");
-pectin::OSArray *kpi_OSArray_withCapacity(uint32_t) KPI("__ZN7OSArray12withCapacityEj");
-bool kpi_OSArray_setObject(pectin::OSArray *, const pectin::OSObject *) KPI("__ZN7OSArray9setObjectEPK15OSMetaClassBase");
+windfall::OSArray *kpi_OSArray_withCapacity(uint32_t) KPI("__ZN7OSArray12withCapacityEj");
+bool kpi_OSArray_setObject(windfall::OSArray *, const windfall::OSObject *) KPI("__ZN7OSArray9setObjectEPK15OSMetaClassBase");
 
-pectin::IOService *kpi_IOService_getResourceService() KPI("__ZN9IOService18getResourceServiceEv");
-void kpi_IOService_ctor(pectin::IOService *, const pectin::OSMetaClass *) KPI("__ZN9IOServiceC2EPK11OSMetaClass");
-bool kpi_IOService_init(pectin::IOService *, pectin::OSDictionary *) KPI("__ZN9IOService4initEP12OSDictionary");
-bool kpi_IOService_attach(pectin::IOService *, pectin::IOService *provider) KPI("__ZN9IOService6attachEPS_");
-bool kpi_IOService_start(pectin::IOService *, pectin::IOService *provider) KPI("__ZN9IOService5startEPS_");
-void kpi_IOService_registerService(pectin::IOService *, pectin::IOOptionBits) KPI("__ZN9IOService15registerServiceEj");
-bool kpi_IOService_terminate(pectin::IOService *, pectin::IOOptionBits) KPI("__ZN9IOService9terminateEj");
-void kpi_IORegistryEntry_setName(void *, const char *name, const pectin::IORegistryPlane *)
+windfall::IOService *kpi_IOService_getResourceService() KPI("__ZN9IOService18getResourceServiceEv");
+void kpi_IOService_ctor(windfall::IOService *, const windfall::OSMetaClass *) KPI("__ZN9IOServiceC2EPK11OSMetaClass");
+bool kpi_IOService_init(windfall::IOService *, windfall::OSDictionary *) KPI("__ZN9IOService4initEP12OSDictionary");
+bool kpi_IOService_attach(windfall::IOService *, windfall::IOService *provider) KPI("__ZN9IOService6attachEPS_");
+bool kpi_IOService_start(windfall::IOService *, windfall::IOService *provider) KPI("__ZN9IOService5startEPS_");
+void kpi_IOService_registerService(windfall::IOService *, windfall::IOOptionBits) KPI("__ZN9IOService15registerServiceEj");
+bool kpi_IOService_terminate(windfall::IOService *, windfall::IOOptionBits) KPI("__ZN9IOService9terminateEj");
+void kpi_IORegistryEntry_setName(void *, const char *name, const windfall::IORegistryPlane *)
     KPI("__ZN15IORegistryEntry7setNameEPKcPK15IORegistryPlane");
 bool kpi_IORegistryEntry_setPropStr(void *, const char *key, const char *) KPI("__ZN15IORegistryEntry11setPropertyEPKcS1_");
 bool kpi_IORegistryEntry_setPropU64(void *, const char *key, uint64_t, unsigned bits)
     KPI("__ZN15IORegistryEntry11setPropertyEPKcyj");
-bool kpi_IORegistryEntry_setPropObj(void *, const char *key, pectin::OSObject *)
+bool kpi_IORegistryEntry_setPropObj(void *, const char *key, windfall::OSObject *)
     KPI("__ZN15IORegistryEntry11setPropertyEPKcP8OSObject");
 
-void kpi_IOUserClient_ctor(void *, const pectin::OSMetaClass *) KPI("__ZN12IOUserClientC2EPK11OSMetaClass");
-bool kpi_IOUserClient_initWithTask4(void *, pectin::task_t, void *security, uint32_t type, pectin::OSDictionary *)
+void kpi_IOUserClient_ctor(void *, const windfall::OSMetaClass *) KPI("__ZN12IOUserClientC2EPK11OSMetaClass");
+bool kpi_IOUserClient_initWithTask4(void *, windfall::task_t, void *security, uint32_t type, windfall::OSDictionary *)
     KPI("__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary");
-pectin::IOReturn kpi_IOUserClient_clientHasPrivilege(void *security, const char *privilege)
+windfall::IOReturn kpi_IOUserClient_clientHasPrivilege(void *security, const char *privilege)
     KPI("__ZN12IOUserClient18clientHasPrivilegeEPvPKc");
-void kpi_IOAccelerator_ctor(void *, const pectin::OSMetaClass *) KPI("__ZN13IOAcceleratorC2EPK11OSMetaClass");
-void kpi_IOGPU_ctor(void *, const pectin::OSMetaClass *) KPI("__ZN5IOGPUC2EPK11OSMetaClass");
+void kpi_IOAccelerator_ctor(void *, const windfall::OSMetaClass *) KPI("__ZN13IOAcceleratorC2EPK11OSMetaClass");
+void kpi_IOGPU_ctor(void *, const windfall::OSMetaClass *) KPI("__ZN5IOGPUC2EPK11OSMetaClass");
 
-pectin::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withPhysicalAddress(uint64_t phys, uint64_t bytes, uint32_t direction)
+windfall::IOMemoryDescriptor *kpi_IOMemoryDescriptor_withPhysicalAddress(uint64_t phys, uint64_t bytes, uint32_t direction)
     KPI("__ZN18IOMemoryDescriptor19withPhysicalAddressEyyj");
-pectin::IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(pectin::IOOptionBits, size_t bytes, size_t align)
+windfall::IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(windfall::IOOptionBits, size_t bytes, size_t align)
     KPI("__ZN24IOBufferMemoryDescriptor11withOptionsEjmm");
-void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(pectin::IOBufferMemoryDescriptor *)
+void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(windfall::IOBufferMemoryDescriptor *)
     KPI("__ZN24IOBufferMemoryDescriptor14getBytesNoCopyEv");
-pectin::IOReturn kpi_IOGeneralMemoryDescriptor_prepare(pectin::IOMemoryDescriptor *, uint32_t direction)
+windfall::IOReturn kpi_IOGeneralMemoryDescriptor_prepare(windfall::IOMemoryDescriptor *, uint32_t direction)
     KPI("__ZN25IOGeneralMemoryDescriptor7prepareEj");
-pectin::IOReturn kpi_IOGeneralMemoryDescriptor_complete(pectin::IOMemoryDescriptor *, uint32_t direction)
+windfall::IOReturn kpi_IOGeneralMemoryDescriptor_complete(windfall::IOMemoryDescriptor *, uint32_t direction)
     KPI("__ZN25IOGeneralMemoryDescriptor8completeEj");
-uint64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(pectin::IOMemoryDescriptor *, uint64_t offset, uint64_t *bytes,
-                                                          pectin::IOOptionBits)
+uint64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(windfall::IOMemoryDescriptor *, uint64_t offset, uint64_t *bytes,
+                                                          windfall::IOOptionBits)
     KPI("__ZN25IOGeneralMemoryDescriptor18getPhysicalSegmentEyPyj");
 
 extern const uint64_t kpi_vtable_OSMetaClass[] KPI("__ZTV11OSMetaClass");
@@ -141,16 +141,16 @@ extern const uint64_t kpi_vtable_IOService[] KPI("__ZTV9IOService");
 extern const uint64_t kpi_vtable_IOUserClient[] KPI("__ZTV12IOUserClient");
 extern const uint64_t kpi_vtable_IOAccelerator[] KPI("__ZTV13IOAccelerator");
 extern const uint64_t kpi_vtable_IOGPU[] KPI("__ZTV5IOGPU");
-extern const pectin::OSMetaClass kpi_gMetaClass_IOUserClient KPI("__ZN12IOUserClient10gMetaClassE");
-extern const pectin::OSMetaClass kpi_gMetaClass_IOAccelerator KPI("__ZN13IOAccelerator10gMetaClassE");
-extern const pectin::OSMetaClass kpi_gMetaClass_IOGPU KPI("__ZN5IOGPU10gMetaClassE");
-extern const pectin::OSMetaClass kpi_gMetaClass_IOPCIDevice KPI("__ZN11IOPCIDevice10gMetaClassE");
+extern const windfall::OSMetaClass kpi_gMetaClass_IOUserClient KPI("__ZN12IOUserClient10gMetaClassE");
+extern const windfall::OSMetaClass kpi_gMetaClass_IOAccelerator KPI("__ZN13IOAccelerator10gMetaClassE");
+extern const windfall::OSMetaClass kpi_gMetaClass_IOGPU KPI("__ZN5IOGPU10gMetaClassE");
+extern const windfall::OSMetaClass kpi_gMetaClass_IOPCIDevice KPI("__ZN11IOPCIDevice10gMetaClassE");
 
 // kpi.cpp
 void windfall_iolog(const char *fmt, const uint64_t *args, size_t count);
 }
 
-namespace pectin {
+namespace windfall {
 // Held while classes register, from before preModLoad to after postModLoad: OSKext::sKextLock, which XNU takes in
 // that order itself, or a kext loading at the same time deadlocks. It has no symbol, so the host gives it.
 struct KextLock {
@@ -373,4 +373,4 @@ struct DeviceDmaRegion {
         return true;
     }
 };
-} // namespace pectin
+} // namespace windfall
