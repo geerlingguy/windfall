@@ -162,6 +162,8 @@ install_all() {
     mkdir -p "$ROOT" "$BUNDLES" "$HAL" "$DAEMONS" "$(dirname "$COMMAND")"
     chown root:wheel "$ROOT"
     chmod 755 "$ROOT"
+    # the names until 2026-12
+    [ ! -d "$ROOT/polaris-fw" ] || [ -e "$ROOT/firmware" ] || mv "$ROOT/polaris-fw" "$ROOT/firmware"
     fetch_firmware "$ROOT/firmware"
     if [ "$HERE" != "$(cd "$ROOT" && pwd)" ]; then
         for f in "${FILES[@]}" "${OPTIONAL[@]}"; do
@@ -183,6 +185,7 @@ install_all() {
     for f in WindfallMetal AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
     put "$ROOT/WindfallSound.driver" "$HAL/WindfallSound.driver"
     switch_kernel
+    rm -rf "${BUNDLES:?}/PectinPolaris.bundle" "${ROOT:?}/PectinPolaris.bundle" "${ROOT:?}/polaris-metal-test" "${ROOT:?}/polaris-fw"
     # the mirror's login item runs its own copy of desk-auto.sh
     if [ -f "$SUDOERS" ] && [ -n "${SUDO_USER:-}" ]; then
         sudo -H -u "$SUDO_USER" sh "$ROOT/desk-agent.sh" update || echo "windfall: run windfall mirror on again" >&2
@@ -203,7 +206,7 @@ uninstall_all() {
     rm -f "${FLAG:?}" "${COMMAND:?}"
     rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist" "${DAEMONS:?}/${SOUND:?}.plist" \
         "${DAEMONS:?}/${VIDEO:?}.plist" "${DAEMONS:?}/${APPS:?}.plist" "${APPLIST:?}"
-    rm -rf "${BUNDLES:?}/WindfallMetal.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${ROOT:?}"
+    rm -rf "${BUNDLES:?}/WindfallMetal.bundle" "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${ROOT:?}"
     echo "Removed. Restart to finish."
 }
 

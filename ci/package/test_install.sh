@@ -58,10 +58,16 @@ grep -q -- "tool gfx-init --fw firmware --card card.txt --power-limit 110" "$t/c
 [ ! -e "$t/dest/var/run/windfall-start.lock" ] || fail "lock left behind"
 
 echo 1.1 >"$t/pkg/VERSION"
+# as an install from before 2026-12 leaves it
+mv "$inst/firmware" "$inst/polaris-fw"
+mkdir "$inst/PectinPolaris.bundle" "$t/dest/Library/GPUBundles/PectinPolaris.bundle"
+touch "$inst/polaris-metal-test"
 "$t/pkg/windfall" install >/dev/null || fail update
 says "Windfall 1.1 is installed" || fail "status after the update"
 [ -f "$inst/gfx-init.args" ] || fail "the update lost the settings"
 [ "$(wc -l <"$t/fetches")" = 2 ] || fail "the update fetched the firmware again"
+left=$(find "$t/dest" -name 'PectinPolaris*' -o -name 'polaris-*')
+[ -z "$left" ] || fail "old names after the update: $left"
 
 cp "$t/host.img" "$t/boot/kernel_2712.img" # as a host update leaves it
 says "run sudo windfall install" || fail "no hint after a host update"
@@ -126,10 +132,17 @@ grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu" "$t/de
 [ "$("$inst/pectin-amdgpu" x; tail -1 "$t/calls")" = "tool x" ] || fail "the old name does not run the tool"
 grep -q "sh $inst/desk-agent.sh update" "$t/calls" || fail "the mirror's script was not updated"
 support="$t/home/Library/Application Support/windfall"
-mkdir -p "$support"
-echo old >"$support/desk-auto.sh"
+agents="$t/home/Library/LaunchAgents"
+# a login item from before 2026-12, with the old names
+mkdir -p "$t/home/Library/Application Support/pectin" "$agents"
+echo old >"$t/home/Library/Application Support/pectin/desk-auto.sh"
+echo "org.pectin.desk-mirror $t/home/Library/Application Support/pectin/desk-auto.sh /usr/local/windfall/pectin-amdgpu pectin-desk.log" \
+    >"$agents/org.pectin.desk-mirror.plist"
 HOME="$t/home" sh "$inst/desk-agent.sh" update || fail "desk-agent update"
 cmp "$support/desk-auto.sh" "$inst/desk-auto.sh" || fail "desk-agent update left the old script"
+[ "$(cat "$agents/org.windfall.desk-mirror.plist")" = "org.windfall.desk-mirror $support/desk-auto.sh /usr/local/windfall/pectin-amdgpu windfall-desk.log" ] ||
+    fail "the login item: $(cat "$agents"/*)"
+[ ! -e "$agents/org.pectin.desk-mirror.plist" ] || fail "the old login item is still there"
 
 head -c 2000000 /dev/zero >"$t/pkg/windfall-kernel.so" # a bad package changes nothing
 cp "$t/boot/kernel_2712.img" "$t/before.img"

@@ -1,8 +1,7 @@
 # WindfallMetal
 
-A compute-only Metal device for Polaris GPUs (tested on an RX 460, Polaris 11)
-on the Raspberry Pi 5's PCIe1 lane. Work in progress: stage 4c of the RX 460
-Metal plan.
+A compute-only Metal device for the AMD cards in the [README](../README.md#compatibility), on the
+Raspberry Pi 5 and the Ampere Altra.
 
 | Piece | Where it runs | Privileges |
 | --- | --- | --- |
