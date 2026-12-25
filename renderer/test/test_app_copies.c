@@ -251,7 +251,7 @@ static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, ui
             if (s->data[i] != (uint8_t)(i * 7 + seed)) return printf("texture %u slice %u level %u: byte %u\n", id, slice, level, i), 1;
     return 0;
 }
-/* one texel of a depth texture that a pass cleared, as Chess reads the depth under the pointer */
+/* one texel of a depth texture that a pass cleared, as an app reads the depth under the pointer */
 static int depths(struct side *s) {
     len = 0;
     add(MA_BEGIN, sizeof(struct ma_cmd));

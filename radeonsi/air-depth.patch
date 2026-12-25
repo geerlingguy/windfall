@@ -5,8 +5,8 @@
  }
  
 +/* Depth16Unorm, Depth32Float and Stencil8: a texel is one value, laid out as Metal's, so
-+ * -replaceRegion: and -getBytes: can only mean that one (Chess finds the square under the
-+ * pointer by reading a texel of its Depth32Float). */
++ * -replaceRegion: and -getBytes: can only mean that one, as for an app that
++ * reads the depth under the pointer. */
 +static bool
 +one_aspect(enum pipe_format f)
 +{
