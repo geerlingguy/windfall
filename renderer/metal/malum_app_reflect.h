@@ -88,14 +88,40 @@ RAVYN_RESOLVE_FALLBACK
 - (id)pointerType { return APP_INNER(APP_DATA_POINTER); }
 - (id)tensorReferenceType { return nil; }
 @end
+/* the member with that [[id(n)]] in an argument buffer, looked for in the structs and arrays inside it too, and where it is */
+static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_node *found, NSUInteger *at);
+static int app_reflect_find_in(id inner, const struct ma_node *n, NSUInteger id_, struct ma_node *found, NSUInteger *at) {
+    if (n->type == APP_DATA_STRUCT) return app_reflect_find(inner, id_, found, at);
+    if (n->type == APP_DATA_ARRAY) {
+        MalumAppArrayType *a = inner;
+        NSUInteger ids = a->_of.index_stride, i = ids ? id_ / ids : a->_of.count, inside = 0;
+        if (i >= a->_of.count || !app_reflect_find_in(a->_inner, &a->_t, id_ - i * ids, found, &inside)) return 0;
+        *at += i * (a->_of.stride ? a->_of.stride : 8) + inside;
+        return 1;
+    }
+    if (id_) return 0;
+    *found = *n;
+    return 1;
+}
+static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_node *found, NSUInteger *at) {
+    id members = [s members];
+    for (NSUInteger i = 0; i < [members count]; i++) {
+        MalumAppStructMember *m = [members objectAtIndex:i];
+        NSUInteger inside = 0;
+        if (id_ < m->_t.index || !app_reflect_find_in(m->_inner, &m->_t, id_ - m->_t.index, found, &inside)) continue;
+        *at += m->_t.offset + inside;
+        return 1;
+    }
+    return 0;
+}
 /* an argument: MTLBinding with the methods of all its kinds, and the older MTLArgument's */
-@interface MalumAppBinding : MalumAppObject { @public struct ma_node _t; id _inner, _function; int _implied; } @end
+@interface MalumAppBinding : MalumAppObject { @public struct ma_node _t; id _inner; int _implied; } @end
 @implementation MalumAppBinding
 - (const char *)protocols {
     return _t.kind == 0 ? "MTLBinding MTLBufferBinding" : _t.kind == 1 ? "MTLBinding MTLThreadgroupBinding" :
            _t.kind == 2 ? "MTLBinding MTLTextureBinding" : "MTLBinding";
 }
-- (void)dealloc { [_inner release]; [_function release]; [super dealloc]; }
+- (void)dealloc { [_inner release]; [super dealloc]; }
 - (NSString *)name { return _label; }
 - (NSUInteger)type { return _t.kind; }
 - (NSUInteger)index { return _t.index; }
@@ -230,7 +256,6 @@ static id app_bindings(MalumAppDevice *dev, id fn, id vd) {
             b->_device = dev;
             b->_t = r.node[i];
             b->_label = [app_reflect_string(&r, b->_t.name) copy];
-            b->_function = [fn retain];
             b->_inner = app_reflect_inner(&r, &r.node[i], 0);
             [list addObject:b];
             [b release];

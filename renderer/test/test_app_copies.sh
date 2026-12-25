@@ -88,7 +88,7 @@ clang -Wall -Wextra -O1 -I"$wf/renderer/metal" "$here/test_app_copies.c" -o test
 rc=0
 RWA_SOFTWARE=1 ./test_app_streams . || rc=1
 # as Apple's Metal describes them, but for the vertex buffers, which the plug-in adds ("argument 0")
-if diff <(sed -n '/^== extra 1/,$p' "$here/app_reflection.txt" | grep -v '^==\|^options\|argument 0 ') \
+if diff <(sed -n '/^== extra 1/,$p' "$here/app_reflection.txt" | grep -v '^==\|^options\|^encoder\|argument 0 ') \
         <(./test_app_reflection vertex=refl_vertex.air fragment=refl_fragment.air kernel=refl_kernel.air); then
     echo "the arguments of functions, as Apple's Metal says them: PASS"
 else rc=1; fi

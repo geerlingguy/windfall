@@ -112,6 +112,16 @@ int main(int argc, char **argv) {
                 printf(", struct %s, encoder %lu\n", b.bufferStructType ? "yes" : "no",
                        b ? [dev newArgumentEncoderWithBufferBinding:b].encodedLength : 0);
             }
+            for (NSUInteger set = 0; set < 2; set++) { /* where the values are that an encoder hands out */
+                static const NSUInteger values[2][9] = {{6, 31, 42, 52, 66, 92}, {2, 3, 7, 10, 16}};
+                id<MTLArgumentEncoder> enc = [f[1] newArgumentEncoderWithBufferIndex:set];
+                id<MTLBuffer> buf = [dev newBufferWithLength:enc.encodedLength options:MTLResourceStorageModeShared];
+                [enc setArgumentBuffer:buf offset:0];
+                printf("encoder %lu: length %lu align %lu, values", set, enc.encodedLength, enc.alignment);
+                for (int i = 0; i < 9 && values[set][i]; i++)
+                    printf(" %lu at %ld", values[set][i], (long)((char *)[enc constantDataAtIndex:values[set][i]] - (char *)buf.contents));
+                printf("\n");
+            }
         }
     }
     return 0;

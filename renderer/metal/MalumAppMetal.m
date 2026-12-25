@@ -1671,7 +1671,8 @@ RAVYN_RESOLVE_FALLBACK
 /* ---- argument buffers ---- */
 @interface MalumAppArguments : MalumAppObject {
 @public
-    struct ma_args_info _info;
+    NSUInteger _length, _align;
+    MalumAppStructType *_type; /* what is in it; nil for a set that the function never reads */
     MalumAppBuffer *_into;
     NSUInteger _at;
     uint8_t _none[256];
@@ -1679,9 +1680,9 @@ RAVYN_RESOLVE_FALLBACK
 @end
 @implementation MalumAppArguments
 - (const char *)protocols { return "MTLArgumentEncoder"; }
-- (void)dealloc { [_into release]; [super dealloc]; }
-- (NSUInteger)encodedLength { return _info.length; }
-- (NSUInteger)alignment { return _info.alignment; }
+- (void)dealloc { [_into release]; [_type release]; [super dealloc]; }
+- (NSUInteger)encodedLength { return _length; }
+- (NSUInteger)alignment { return _align; }
 - (void)setArgumentBuffer:(id)b offset:(NSUInteger)o {
     [b retain];
     [_into release];
@@ -1689,7 +1690,7 @@ RAVYN_RESOLVE_FALLBACK
     _at = o;
 }
 - (void)setArgumentBuffer:(id)b startOffset:(NSUInteger)o arrayElement:(NSUInteger)i {
-    [self setArgumentBuffer:b offset:o + i * _info.length];
+    [self setArgumentBuffer:b offset:o + i * _length];
 }
 /* A shared buffer's bytes change at once, whatever is still running, and so does this. The app keeps what it encodes
  * alive, as for Metal, and says what it uses (MA_USE) */
@@ -1712,10 +1713,9 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (void *)constantDataAtIndex:(NSUInteger)i {
     uint8_t *p = [_into contents];
-    for (uint32_t k = 0; p && k < _info.count; k++) {
-        const struct ma_member *m = &_info.member[k];
-        if (m->id == i && m->kind == 3 && _at + m->offset + m->size <= _into->_len) return p + _at + m->offset;
-    }
+    struct ma_node n = {0};
+    NSUInteger at = 0;
+    if (p && app_reflect_find(_type, i, &n, &at) && _at + at + n.size <= _into->_len) return p + _at + at;
     app_log("app: no constant data at index %lu of an argument buffer", i);
     return _none;
 }
@@ -1724,29 +1724,33 @@ RAVYN_RESOLVE_FALLBACK
     return nil;
 }
 @end
-static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
-    char err[500] = "no AIR";
-    id bc = app_o(fn, "bitcodeData");
-    const char *name = [[fn name] UTF8String];
-    size_t n = [bc length];
-    int rc = 1;
+/* the encoder of a struct type of our reflection */
+static id app_encoder(MalumAppDevice *dev, MalumAppStructType *type) {
     MalumAppArguments *a = [[MalumAppArguments alloc] init];
     a->_device = dev;
-    if (n) {
-        struct ma_args *m = calloc(1, sizeof *m + n + 8);
-        m->h = (struct ma_cmd){MA_ARGS, (uint32_t)(sizeof *m + n)};
-        m->code_len = (uint32_t)n;
-        m->index = (uint32_t)index;
-        snprintf(m->name, sizeof m->name, "%s", name ? name : "");
-        memcpy(m + 1, [bc bytes], n);
-        rc = app_run((const uint8_t *)m, sizeof *m + n, err, sizeof err, &a->_info, sizeof a->_info);
-        free(m);
-    }
-    if (!rc) return a;
-    app_log("app: no argument encoder for buffer %lu of %s: %s", index, name ? name : "?", err);
-    [a release];
-    return nil;
+    a->_type = [type retain];
+    a->_length = type ? type->_t.size : 8;
+    a->_align = type && type->_t.align ? type->_t.align : 8;
+    return a;
 }
+static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
+    id all = app_bindings(dev, fn, nil);
+    if (!all) return nil;
+    for (NSUInteger k = 0; k < [all count]; k++) {
+        MalumAppBinding *b = [all objectAtIndex:k];
+        if (!b->_t.kind && b->_t.index == index) return app_encoder(dev, [b bufferStructType]);
+    }
+    return app_encoder(dev, nil);
+}
+/* the same by a struct type alone, which VFX uses: a private part of Metal's device */
+@interface MalumAppLayout : MalumAppObject { @public MalumAppStructType *_type; } @end
+@implementation MalumAppLayout
+- (const char *)protocols { return "MTLIndirectArgumentBufferLayout"; }
+- (void)dealloc { [_type release]; [super dealloc]; }
+- (NSUInteger)encodedLength { return _type->_t.size; }
+- (NSUInteger)alignment { return _type->_t.align; }
+- (id)structType { return _type; }
+@end
 /* Functions are Apple's objects. Their own method asks the device's compiler for reflection in a format we don't write,
  * and stops the app without it */
 typedef id (*AppNewArgs)(id, SEL, NSUInteger);
@@ -2139,7 +2143,15 @@ static struct ma_stencil app_stencil(id s) {
     }
     return p;
 }
-- (id)newArgumentEncoderWithBufferBinding:(MalumAppBinding *)b { return app_arguments(self, b ? b->_function : nil, b ? b->_t.index : 0); }
+- (id)newArgumentEncoderWithBufferBinding:(MalumAppBinding *)b { return app_encoder(self, [b bufferStructType]); }
+- (id)newIndirectArgumentBufferLayoutWithStructType:(id)t {
+    if (![t isKindOfClass:objc_getClass("MalumAppStructType")]) return nil;
+    MalumAppLayout *l = [[MalumAppLayout alloc] init];
+    l->_device = self;
+    l->_type = [t retain];
+    return l;
+}
+- (id)newIndirectArgumentEncoderWithLayout:(MalumAppLayout *)l { return l ? app_encoder(self, l->_type) : nil; }
 /* the same, answered later */
 - (void)later:(void (^)(void))b {
     if (!_work) _work = dispatch_queue_create("org.malum.gpu.compile", nil);

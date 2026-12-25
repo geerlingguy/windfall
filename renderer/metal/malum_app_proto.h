@@ -118,7 +118,7 @@ struct ma_node {
     uint32_t next, child; /* the next argument or member; the first member, or an array's or pointer's element */
     uint32_t name, type;  /* an offset into the names; MTLDataType */
     uint32_t kind, index, offset, access, used; /* kind: MTLBindingType, or 0xffff for a vertex attribute */
-    uint32_t count, stride, index_stride, size, align, argument_buffer;
+    uint32_t count, stride, index_stride, size, align, argument_buffer; /* for a pointer, of what it points to */
     uint32_t texture_type, texture_data, depth;
 };
 struct ma_encode { struct ma_cmd h; uint32_t into, member, kind, id; uint64_t at, offset; }; /* at: in the argument buffer */

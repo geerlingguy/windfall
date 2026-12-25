@@ -46,9 +46,95 @@
   * A sampler, as Metal describes one. These fields are deliberately the same ones the front
   * end already decodes out of a shader's `constexpr sampler` word (docs/air.md section 3.3),
   * whose behaviour was checked against Apple's own rules in 15 cases: a driver that builds a
+--- a/air_private.h
++++ b/air_private.h
+@@ -137,6 +137,7 @@
+     */
+    bool value;
+    uint64_t size;
++   unsigned ids;                 /* a value: how many ids it takes, an array's length */
+ };
+ 
+ struct air_argbuf {
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
-@@ -9144,3 +9144,372 @@
+@@ -2528,13 +2528,27 @@
+           * 201), and an atomic is a struct of one int. */
+          if (inline_struct) {
+             const struct air_type *inner = st->members[n];
++            /* an array of them: the ids of each follow the last one's */
++            unsigned times = 1;
++            if (flag > 1 && inner->kind == AIR_TYPE_ARRAY && inner->count == flag) {
++               times = (unsigned)flag;
++               inner = inner->elem;
++            }
+             if (inner->kind != AIR_TYPE_STRUCT)
+                return air_error(c, "interface: the member %s of the argument buffer %s is "
+                                    "described as a struct and is not one in the module",
+                                 mname, ab->name ? ab->name : "unnamed");
+-            if (!argbuf_members(c, sti->ops[lead_at + 1], inner, ab, base + off,
+-                                id_base + (unsigned)vid))
+-               return false;
++            unsigned first = id_base + (unsigned)vid;
++            for (unsigned e = 0; e < times; e++) {
++               unsigned from = ab->num_members;
++               if (!argbuf_members(c, sti->ops[lead_at + 1], inner, ab,
++                                   base + off + e * (msize / times), first))
++                  return false;
++               for (unsigned k = from; k < ab->num_members; k++) {
++                  const struct air_argbuf_member *m = &ab->members[k];
++                  first = MAX2(first, m->metal_id + MAX2(m->ids, 1));
++               }
++            }
+             continue;
+          }
+          unsigned k = ab->num_members;
+@@ -2542,7 +2556,7 @@
+          ab->members[k] = (struct air_argbuf_member) {
+             .offset = base + off, .metal_id = id_base + (unsigned)vid, .index = ~0u,
+             .value = true, .size = msize, .read = true, .name = mname, .type_name = mtype,
+-            .node = desc,
++            .node = desc, .ids = MAX2(flag, 1),
+          };
+          ab->num_members = k + 1;
+          ab->has_values = true;
+@@ -2576,12 +2590,20 @@
+          return air_error(c, "interface: member %s of the argument buffer %s has no "
+                              "air.location_index", mname,
+                           ab->name ? ab->name : "unnamed");
+-      /* An ARRAY of descriptors in one member: the shader could then pick one
+-       * at run time, which no resolution can do. Every one of Resident Evil
+-       * 4's 82 048 members spans exactly one index, so this is a guard on a
+-       * shape not yet seen rather than a gap with modules behind it.
+-       */
+-      if (md_int(desc, mli + 2, &mspan) && mspan != 1)
++      /* An ARRAY of textures or samplers in one member, `array<texture2d<float>, 3>`: a
++       * metal::array struct around the array, which spans an index an element. From here on
++       * it is as an array that the third field counts. */
++      const struct air_type *spanned = NULL;
++      if (md_int(desc, mli + 2, &mspan) && mspan > 1 && flag <= 1 && n < st->num_members &&
++          st->members[n]->kind == AIR_TYPE_STRUCT && st->members[n]->num_members == 1 &&
++          st->members[n]->members[0]->kind == AIR_TYPE_ARRAY &&
++          st->members[n]->members[0]->count == mspan && msize % mspan == 0) {
++         spanned = st->members[n]->members[0];
++         msize /= mspan;
++         flag = mspan;
++         mspan = 1;
++      }
++      if (mspan != 1)
+          return air_error(c, "interface: member %s of the argument buffer %s spans %u "
+                              "descriptor indices", mname,
+                           ab->name ? ab->name : "unnamed", (unsigned)mspan);
+@@ -2591,7 +2613,7 @@
+          return air_error(c, "interface: the argument buffer %s declares more members "
+                              "than the %u its struct type has",
+                           ab->name ? ab->name : "unnamed", st->num_members);
+-      const struct air_type *mt = st->members[n];
++      const struct air_type *mt = spanned ? spanned : st->members[n];
+       uint64_t tyoff = air_struct_member_offset(c->m, st, n);
+       uint64_t tysize = air_type_alloc_size(c->m, mt);
+       /* An ARRAY of descriptors: the third field counts them, the size is one element's, and
+@@ -9144,3 +9166,378 @@
     nir->info.fs.pixel_interlock_ordered = true;
     nir_progress(true, impl, nir_metadata_control_flow);
  }
@@ -202,6 +288,10 @@
 +   n->argument_buffer = md_key(d, "air.indirect_buffer") >= 0;
 +   unsigned to = reflect_node(r);
 +   r->node[at].child = to;
++   if (to) {
++      r->node[to].size = size;
++      r->node[to].align = align;
++   }
 +   if (to)
 +      reflect_value(r, to, md_key_str(d, "air.arg_type_name"), md_key_node(d, "air.struct_type_info"), depth);
 +}
@@ -304,6 +394,7 @@
 +      r->node[at].name = label;
 +      r->node[at].offset = offset;
 +      r->node[at].index = id;
++      r->node[at].size = size;
 +
 +      /* an array counts its elements in the third field, or, as array<texture2d<...>, n>, in its span of ids */
 +      unsigned elem = at, elements = count ? count : span > 1 ? span : 0;
@@ -315,6 +406,7 @@
 +         r->node[at].child = elem;
 +         r->node[at].count = elements;
 +         r->node[at].index_stride = in_set ? 1 : 0;
++         r->node[elem].size = size;
 +      }
 +      bool resource = d && reflect_resource(r, elem, d, depth);
 +      if (!resource)
@@ -443,7 +535,7 @@
 +   uint32_t offset;       /* a member's */
 +   uint32_t access, used; /* MTLBindingAccess */
 +   uint32_t count, stride, index_stride;             /* an array */
-+   uint32_t size, align, argument_buffer;            /* what a pointer points to */
++   uint32_t size, align, argument_buffer;            /* a value; for a pointer, what it points to */
 +   uint32_t texture_type, texture_data, depth;       /* MTLTextureType, MTLDataType */
 +};
 +#define AIR_REFLECT_MAX_NODES 65536u
