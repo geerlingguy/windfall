@@ -1,0 +1,750 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -199,6 +199,18 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
+ 
+ /* -- the families ------------------------------------------------------- */
+ 
++/* the nearest of the 4096 steps Apple's sRGB conversions work in, as the float nearest n / 4095 */
++static nir_def *
++unorm12(nir_builder *b, nir_def *x)
++{
++   const unsigned was = b->fp_math_ctrl;
++   nir_def *n = nir_fround_even(b, nir_fmul_imm(b, x, 4095.0));
++   b->fp_math_ctrl |= nir_fp_no_fast_math;
++   nir_def *r = nir_fadd(b, nir_fmul_imm(b, n, 1.0 / 4096), nir_fmul_imm(b, n, 1.0 / 4095 - 1.0 / 4096));
++   b->fp_math_ctrl = was;
++   return r;
++}
++
+ static bool
+ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
+ {
+@@ -641,7 +653,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       /* OpenCL's names for the grid, one dimension at a time (the camera pipeline's
+        * CMImaging kernels ask get_local_size(0) and (1)): the sysval's component,
+        * at the width the call returns */
+-      nir_def *v = !strcmp(op, "get_local_size") ? nir_load_workgroup_size(&c->b)
++      nir_def *v = !strcmp(op, "get_local_size") ? air_group_threads(c)
+                  : !strcmp(op, "get_global_size")
+                     ? nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b))
+                  : !strcmp(op, "get_local_id") ? nir_load_local_invocation_id(&c->b)
+@@ -737,6 +749,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+        * into four extract_u8 and a divide.
+        */
+       r = nir_unpack_unorm_4x8(&c->b, a[0]);
++      if (n->num >= 3 && !strcmp(n->part[2], "srgb")) { /* alpha is linear */
++         nir_def *rgb = unorm12(&c->b, nir_format_srgb_to_linear(&c->b, nir_trim_vector(&c->b, r, 3)));
++         r = nir_vector_insert_imm(&c->b, nir_pad_vec4(&c->b, rgb), nir_channel(&c->b, r, 3), 3);
++      }
+       if (air_nir_bit_size(c, in->base.type) == 16)
+          r = nir_f2f16(&c->b, r);
+    } else if (!strcmp(op, "unpack") && n->num >= 2 &&
+@@ -789,6 +805,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+                !strcmp(n->part[1], "snorm2x16") || !strcmp(n->part[1], "snorm4x8"))) {
+       /* Metal's pack_float_to_*: GLSL's packUnorm2x16 and friends, component 0 low */
+       nir_def *f = nir_f2f32(&c->b, a[0]);
++      if (n->num >= 3 && !strcmp(n->part[2], "srgb") && f->num_components == 4) {
++         /* the nearest of 4096 steps is encoded; the halfway points lie a little low (measured on an M3 Max) */
++         nir_def *rgb = nir_format_linear_to_srgb(&c->b, unorm12(&c->b, nir_fsat(&c->b, nir_trim_vector(&c->b, f, 3))));
++         rgb = nir_fdiv_imm(&c->b, nir_ffloor(&c->b, nir_fadd_imm(&c->b, nir_fmul_imm(&c->b, rgb, 255.0), 0.5008)), 255.0);
++         f = nir_vector_insert_imm(&c->b, nir_pad_vec4(&c->b, rgb), nir_channel(&c->b, f, 3), 3);
++      }
+       r = !strcmp(n->part[1], "unorm2x16") ? nir_pack_unorm_2x16(&c->b, f)
+         : !strcmp(n->part[1], "unorm4x8")  ? nir_pack_unorm_4x8(&c->b, f)
+         : !strcmp(n->part[1], "snorm2x16") ? nir_pack_snorm_2x16(&c->b, f)
+@@ -1108,10 +1130,11 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+ 
+    nir_atomic_op aop;
+    bool negate = false;   /* sub: an add of the negation, as NIR has no atomic subtract */
+-   if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+-   else if (!strcmp(op, "sub")) { aop = nir_atomic_op_iadd; negate = true; }
+-   else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
+-   else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
++   const bool is_float = in->num_operands > 2 && air_type_is_float(in->operands[2]->type);
++   if (!strcmp(op, "add")) aop = is_float ? nir_atomic_op_fadd : nir_atomic_op_iadd;
++   else if (!strcmp(op, "sub")) { aop = is_float ? nir_atomic_op_fadd : nir_atomic_op_iadd; negate = true; }
++   else if (!strcmp(op, "min")) aop = is_float ? nir_atomic_op_fmin : is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
++   else if (!strcmp(op, "max")) aop = is_float ? nir_atomic_op_fmax : is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
+    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
+    else if (!strcmp(op, "or")) aop = nir_atomic_op_ior;
+    else if (!strcmp(op, "xor")) aop = nir_atomic_op_ixor;
+@@ -1122,7 +1145,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+    if (!v)
+       return false;
+    if (negate)
+-      v = nir_ineg(&c->b, v);
++      v = is_float ? nir_fneg(&c->b, v) : nir_ineg(&c->b, v);
+    nir_def *r;
+    if (shared) {
+       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
+@@ -1332,7 +1355,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       /* fm = 4 l4 + 2 l2 + l1, fn = 4 l3 + 2 l0 */
+       nir_def *fm = nir_ior(&c->b, nir_iand_imm(&c->b, nir_ushr_imm(&c->b, self, 2), 4),
+                             nir_iand_imm(&c->b, nir_ushr_imm(&c->b, self, 1), 3));
+-      nir_def *fn = nir_ior(&c->b, nir_iand_imm(&c->b, self, 8),
++      nir_def *fn = nir_ior(&c->b, nir_iand_imm(&c->b, nir_ushr_imm(&c->b, self, 1), 4),
+                             nir_ishl_imm(&c->b, nir_iand_imm(&c->b, self, 1), 1));
+       if (!strcmp(what, "init_diag") || !strcmp(what, "init_filled")) {
+          const struct air_type *rt = in->base.type;
+@@ -3173,7 +3196,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+       if (t.grad) {
+          ddx = air_get_ssa(c, in->operands[arg++]);
+          ddy = air_get_ssa(c, in->operands[arg++]);
+-         min_lod = air_get_ssa(c, in->operands[arg++]);
++         /* AIR 1.8's calls have no minimum level */
++         min_lod = arg < in->num_operands && air_type_is_float(in->operands[arg]->type)
++            ? air_get_ssa(c, in->operands[arg++]) : nir_imm_float(&c->b, 0);
+          if (!ddx || !ddy || !min_lod)
+             return false;
+          if (!t.no_offset) {
+@@ -3195,7 +3220,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+             return false;
+          arg++;
+          level = air_get_ssa(c, in->operands[arg++]);
+-         min_lod = air_get_ssa(c, in->operands[arg++]);
++         min_lod = arg < in->num_operands ? air_get_ssa(c, in->operands[arg++]) : nir_imm_float(&c->b, 0);
+          if (!level || !min_lod)
+             return false;
+       }
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -379,7 +379,8 @@ struct rwa_compute {
+     * count the groups do not divide is run by the variant that guards its body on it, which
+     * reads the count from the constant buffer at grid_slot */
+    unsigned grid_threads[3];
+-   unsigned grid_words[4];        /* ... as the constant buffer that hands them over */
++   unsigned region[4];            /* rwa_stage_in_region: the origin's x and y, the size's less one */
++   unsigned grid_words[8];        /* both, as the constant buffer that hands them over */
+    /* for a kernel that compares buffers (AIR_BUFFER_ID_INPUT), the next dispatch's buffer
+     * per index, as the first index bound to it, and the offset each is bound at, two words
+     * an index */
+@@ -395,6 +396,7 @@ struct rwa_compute_state {
+    unsigned imageblock[2];
+    unsigned tg_len[32];           /* the lengths its threadgroup bases were folded from */
+    bool guarded;                  /* the partial-group variant */
++   bool regioned;                 /* reads a stage-in region */
+    unsigned buffer_ids[64];
+ };
+ 
+@@ -1022,22 +1024,49 @@ fold_threadgroup_bases(nir_shader *nir, const unsigned len[32], unsigned pixel_b
+  * groups, the groups times their size; for one whose last groups are partial, the count it asked
+  * for, read from the constant buffer at `slot` -- the one channel into a running kernel that
+  * both freedreno and softpipe have, neither taking Gallium's last_block nor a kernel input. */
++static bool
++lower_stage_in_region(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const int *slot = data;
++   if (intr->intrinsic != nir_intrinsic_load_kernel_input || nir_intrinsic_base(intr) != AIR_STAGE_IN_REGION_INPUT)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, *slot < 0 ? nir_imm_ivec4(b, 0, 0, -1, -1)
++                                         : nir_load_ubo(b, 4, 32, nir_imm_int(b, *slot), nir_imm_int(b, 16),
++                                                        .align_mul = 16, .align_offset = 0, .range_base = 16,
++                                                        .range = 16));
++   if (*slot >= 0)
++      b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, *slot + 1);
++   return true;
++}
++
+ static bool
+ lower_grid_threads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    const int *slot = data;
+    if (intr->intrinsic != nir_intrinsic_load_kernel_input ||
+-       nir_intrinsic_base(intr) != AIR_GRID_THREADS_INPUT)
++       (nir_intrinsic_base(intr) != AIR_GRID_THREADS_INPUT && nir_intrinsic_base(intr) != AIR_GROUP_THREADS_INPUT))
+       return false;
++   const bool group = nir_intrinsic_base(intr) == AIR_GROUP_THREADS_INPUT;
+    b->cursor = nir_before_instr(&intr->instr);
+-   nir_def *v = *slot < 0
++   nir_def *v = group && *slot < 0 ? nir_load_workgroup_size(b) : *slot < 0
+       ? nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b))
+       : nir_load_ubo(b, 3, 32, nir_imm_int(b, *slot), nir_imm_int(b, 0),
+                      .align_mul = 16, .align_offset = 0, .range_base = 0, .range = 12);
++   if (group && *slot >= 0) {
++      nir_def *size = nir_load_workgroup_size(b);
++      v = nir_umin(b, size, nir_isub(b, v, nir_imul(b, nir_load_workgroup_id(b), size)));
++   }
+    nir_def_replace(&intr->def, v);
+    return true;
+ }
+ 
++static void
++fold_stage_in_region(nir_shader *nir, int slot)
++{
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_stage_in_region, nir_metadata_control_flow, &slot);
++}
++
+ static void
+ fold_grid_threads(nir_shader *nir, int slot)
+ {
+@@ -1317,6 +1346,20 @@ si_binding_var(nir_shader *nir, nir_variable_mode mode, const struct glsl_type *
+    return v;
+ }
+ 
++/* the uniform at `binding`, or element `index` of the array of them that starts there */
++static nir_deref_instr *
++si_binding_deref(nir_builder *b, nir_variable_mode mode, const struct glsl_type *type, unsigned binding,
++                 const char *prefix, nir_def *index)
++{
++   if (!index)
++      return nir_build_deref_var(b, si_binding_var(b->shader, mode, type, binding, prefix));
++   const unsigned last = mode == nir_var_image ? BITSET_LAST_BIT(b->shader->info.images_used)
++                                               : BITSET_LAST_BIT(b->shader->info.textures_used);
++   const unsigned count = last > binding + 1 ? last - binding : 1;
++   nir_variable *v = si_binding_var(b->shader, mode, glsl_array_type(type, count, 0), binding, prefix);
++   return nir_build_deref_array(b, nir_build_deref_var(b, v), nir_u2u32(b, index));
++}
++
+ /* radeonsi reads textures, samplers and images through variable derefs, as Mesa's GL
+  * frontend gives them; the translator names them by binding index. One uniform per index. */
+ static bool
+@@ -1329,14 +1372,22 @@ si_index_to_deref(nir_builder *b, nir_instr *instr, void *data)
+           nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
+          return false;
+       b->cursor = nir_before_instr(instr);
++      /* a texel of a cube is addressed as (x, y, face), which is a 2D array's: as a cube, radeonsi's lowering takes it
++       * for a direction */
++      if (tex->op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
++         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
++         tex->is_array = true;
++      }
+       const struct glsl_type *tt = glsl_sampler_type(tex->sampler_dim, tex->is_shadow, tex->is_array,
+                                                      si_base32(tex->dest_type));
+-      nir_variable *tv = si_binding_var(b->shader, nir_var_uniform, tt, tex->texture_index, "rwa_tex");
+-      nir_tex_instr_add_src(tex, nir_tex_src_texture_deref, &nir_build_deref_var(b, tv)->def);
++      nir_def *ti = nir_steal_tex_src(tex, nir_tex_src_texture_offset);
++      nir_def *si = nir_steal_tex_src(tex, nir_tex_src_sampler_offset);
++      nir_tex_instr_add_src(tex, nir_tex_src_texture_deref,
++                            &si_binding_deref(b, nir_var_uniform, tt, tex->texture_index, "rwa_tex", ti)->def);
+       if (nir_tex_instr_need_sampler(tex)) {
+-         nir_variable *sv = si_binding_var(b->shader, nir_var_uniform, glsl_bare_sampler_type(),
+-                                           tex->sampler_index, "rwa_smp");
+-         nir_tex_instr_add_src(tex, nir_tex_src_sampler_deref, &nir_build_deref_var(b, sv)->def);
++         nir_tex_instr_add_src(tex, nir_tex_src_sampler_deref,
++                               &si_binding_deref(b, nir_var_uniform, glsl_bare_sampler_type(), tex->sampler_index,
++                                                 "rwa_smp", si)->def);
+          /* a sampler's state sits in the descriptor slot of the texture of its number, and radeonsi
+           * uploads only the slots below the last texture used */
+          if (tex->sampler_index < BITSET_SIZE(b->shader->info.textures_used))
+@@ -1535,6 +1586,46 @@ rwa_out_probe(nir_shader *nir)
+    fprintf(stderr, "RWA_OUT: %s writes %%%u%s\n", nir->info.name, idx, w ? ".w" : "");
+ }
+ 
++#ifdef GALLIUM_RADEONSI
++/* whether a shader's result depends on the width of its SIMD groups */
++static bool
++uses_simd_group(const nir_shader *nir)
++{
++   return nir->info.uses_wide_subgroup_intrinsics ||
++          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_SIZE) ||
++          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_INVOCATION) ||
++          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SUBGROUP_ID) ||
++          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_NUM_SUBGROUPS);
++}
++
++/* only GFX11 and later add floats in buffers: a compare-exchange loop does it on every card */
++static bool
++si_float_add(const nir_instr *instr, const void *data)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++   return in->intrinsic == nir_intrinsic_ssbo_atomic && nir_intrinsic_atomic_op(in) == nir_atomic_op_fadd;
++}
++#endif
++
++/* Gallium's drivers follow GL, which ignores the sample mask of a target without multisampling. Metal doesn't: a mask
++ * without bit 0 draws nothing. */
++static bool
++single_sample_mask(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++   if (in->intrinsic != nir_intrinsic_store_deref)
++      return false;
++   nir_variable *v = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
++   if (!v || v->data.mode != nir_var_shader_out || v->data.location != FRAG_RESULT_SAMPLE_MASK)
++      return false;
++   b->cursor = nir_before_instr(&in->instr);
++   nir_demote_if(b, nir_ieq_imm(b, nir_iand_imm(b, nir_channel(b, in->src[1].ssa, 0), 1), 0));
++   b->shader->info.fs.uses_discard = true;
++   nir_instr_remove(&in->instr);
++   return true;
++}
++
+ static void
+ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+ {
+@@ -1548,6 +1639,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+    /* (a compile that gave no lengths: compute_state_for folds the real ones first) */
+    fold_threadgroup_bases(nir, NULL, 0, (const unsigned[2]){ 1, 1 });
+    fold_grid_threads(nir, -1);
++   fold_stage_in_region(nir, -1);
+    fold_buffer_ids(nir, NULL);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_tess_level_instr,
+             nir_metadata_control_flow, NULL);
+@@ -1676,6 +1768,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+             si_binding_var(nir, nir_var_image, glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), i,
+                            "rwa_img");
+       }
++      NIR_PASS(_, nir, nir_lower_atomics, si_float_add);
+       bool shifted = false;
+       NIR_PASS(shifted, nir, nir_shader_intrinsics_pass, si_shift_ubo, nir_metadata_control_flow, NULL);
+       if (shifted || nir->info.num_ubos)
+@@ -1687,6 +1780,9 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+       if (getenv("RWA_PRINT") && nir->info.name && strstr(nir->info.name, getenv("RWA_PRINT")))
+          nir_print_shader(nir, stderr);
++      /* Metal's SIMD groups have 32 lanes; left alone, radeonsi picks 32 or 64 for each shader */
++      if ((compute_cap(screen, subgroup_sizes) & 32) && uses_simd_group(nir))
++         nir->info.api_subgroup_size = nir->info.max_subgroup_size = nir->info.min_subgroup_size = 32;
+       if (screen->finalize_nir)
+          screen->finalize_nir(screen, nir, true);
+    }
+@@ -1819,23 +1915,26 @@ static unsigned num_registered_stage_ins;
+ void
+ rwa_stage_in_register(const void *bitcode, size_t size, const struct rwa_stage_in *stage_in)
+ {
+-   if (!bitcode || !size || !stage_in)
++   if (!bitcode || !size)
+       return;
+    simple_mtx_lock(&registered_lock);
+-   struct registered_stage_in *r = NULL;
+-   for (unsigned i = 0; i < num_registered_stage_ins && !r; i++)
+-      if (registered_stage_ins[i].bitcode == bitcode)
+-         r = &registered_stage_ins[i];
+-   if (!r) {
+-      struct registered_stage_in *grown = realloc(registered_stage_ins,
+-                                                  (num_registered_stage_ins + 1) * sizeof(*grown));
+-      if (!grown) {
+-         simple_mtx_unlock(&registered_lock);
+-         return;
+-      }
+-      registered_stage_ins = grown;
+-      r = &registered_stage_ins[num_registered_stage_ins++];
++   /* what was given for these bytes, or for a freed module that lay here */
++   const uint8_t *code = bitcode;
++   for (unsigned i = 0; i < num_registered_stage_ins;) {
++      struct registered_stage_in *old = &registered_stage_ins[i];
++      if (old->bitcode < code + size && code < old->bitcode + old->size)
++         *old = registered_stage_ins[--num_registered_stage_ins];
++      else
++         i++;
+    }
++   struct registered_stage_in *grown =
++      stage_in ? realloc(registered_stage_ins, (num_registered_stage_ins + 1) * sizeof(*grown)) : NULL;
++   if (!grown) {
++      simple_mtx_unlock(&registered_lock);
++      return;
++   }
++   registered_stage_ins = grown;
++   struct registered_stage_in *r = &registered_stage_ins[num_registered_stage_ins++];
+    r->bitcode = bitcode;
+    r->size = size;
+    STATIC_ASSERT(sizeof(r->stage_in) == sizeof(*stage_in));
+@@ -2114,7 +2213,7 @@ rwa_device_open(char *why, size_t why_size)
+    uint64_t v;
+    device->max_threads_per_group = compute_cap(device->screen, max_threads_per_block);
+    v = compute_cap(device->screen, subgroup_sizes);
+-   device->thread_execution_width = v ? v : 1;
++   device->thread_execution_width = v ? v & -v : 1; /* a mask of the sizes: the smallest */
+ 
+    /* And what a bound buffer's offset has to be a multiple of, which an argument
+     * buffer's member is the only thing here to have one. Taken from the screen and not
+@@ -2587,7 +2686,10 @@ texture_type_name(unsigned type)
+  * five-bit fields by a bit, and re-rendering the measured screen through it puts
+  * horizontal striping across every icon. The real screen has none.
+  *
+- * THE RIGHT COLUMN IS THE ONE TAKEN, and it was a boot that chose it. The left column
++ * MEASURED SINCE: an M3 Max reads all four as the LEFT column (metal2vulkan's case 1040d896d974),
++ * which is what the table below has now. What follows is the history of the right one.
++ *
++ * THE RIGHT COLUMN WAS THE ONE TAKEN, and it was a boot that chose it. The left column
+  * was an inference -- from Metal's packed 32-bit names, whose layouts other standards
+  * fix, and from its array names -- and the inference was wrong. Apple's own compositor,
+  * drawing its own home screen through these formats, is what said so: see
+@@ -2628,10 +2730,10 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+     * Metal name is at the least significant bits, which is also Gallium's rule, so the
+     * two names are the same letters in the same order.
+     */
+-   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_R5G6B5_UNORM },
+-   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1R5G5B5_UNORM },
+-   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4R4G4B4_UNORM },
+-   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_R5G5B5A1_UNORM },
++   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_B5G6R5_UNORM },
++   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1B5G5R5_UNORM },
++   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4B4G4R4_UNORM },
++   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_B5G5R5A1_UNORM },
+    {  53, "MTLPixelFormatR32Uint",         PIPE_FORMAT_R32_UINT },
+    {  54, "MTLPixelFormatR32Sint",         PIPE_FORMAT_R32_SINT },
+    {  55, "MTLPixelFormatR32Float",        PIPE_FORMAT_R32_FLOAT },
+@@ -2759,6 +2861,7 @@ format_is_depth_stencil(enum pipe_format f)
+  * Re-rendered through the exchange, the whole page reads as Darwin: a solid blue ground,
+  * white labels, a blue-to-violet Weather icon with a white cloud (logs/packed.png).
+  *
++ * (An M3 Max says otherwise, and the table follows it: metal2vulkan's case 1040d896d974.)
+  * So Gallium's names and Metal's run in OPPOSITE directions over the colour channels,
+  * with the alpha where the name puts it -- Metal's B5G6R5 is Gallium's R5G6B5, Metal's
+  * BGR5A1 is Gallium's R5G5B5A1. All four of the first mappings were made by one rule
+@@ -3887,11 +3990,7 @@ static bool compare_function_from_metal(unsigned f, unsigned *out, const char *w
+  * obvious reading of that enum value is clamp_to_border with a default border, and one
+  * of Apple's own binaries prints it that way (nir_air.h, docs/air.md 3.3).
+  *
+- * rwa_sampler_state carries no border colour, so clamp_to_border gets Metal's own
+- * default, MTLSamplerBorderColorTransparentBlack -- the same thing clamp_to_zero reads.
+- * A driver that wants opaque black or white has nothing in this contract to say it
+- * with, and sampler_state_from_air refuses a shader's word that asks for one rather
+- * than quietly sampling the wrong colour.
++ * clamp_to_border reads rwa_sampler_state's border colour, one of Metal's three.
+  */
+ static bool
+ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler_state *out,
+@@ -3980,12 +4079,15 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
+       .min_lod = st->lod_min,
+       .max_lod = st->lod_max,
+    };
+-   /* transparent black, which is both Metal's default border colour and what
+-    * clamp_to_zero reads by definition. Written out rather than left to the zeroing
+-    * above, because it is a decision and not an omission.
+-    */
+-   out->border_color.f[0] = out->border_color.f[1] = 0.0f;
+-   out->border_color.f[2] = out->border_color.f[3] = 0.0f;
++   if (st->border_color > 2) {
++      say(why, why_size, "border colour %u is not one of MTLSamplerBorderColor's three", st->border_color);
++      return false;
++   }
++   /* Gallium has one colour for all axes: clamp_to_zero beside a coloured clamp_to_border gets that colour */
++   const bool border = st->address[0] == RWA_ADDRESS_CLAMP_TO_BORDER || st->address[1] == RWA_ADDRESS_CLAMP_TO_BORDER ||
++                       st->address[2] == RWA_ADDRESS_CLAMP_TO_BORDER;
++   for (unsigned i = 0; i < 4; i++)
++      out->border_color.f[i] = border && (st->border_color == 2 || (st->border_color == 1 && i == 3)) ? 1.0f : 0.0f;
+ 
+    /* Apple's own header says non-normalized coordinates "should only be used with 1D
+     * and 2D textures with the ClampToEdge wrap mode, otherwise the results of sampling
+@@ -4027,19 +4129,6 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
+              a->address[i]);
+          return false;
+       }
+-      /* The word has a border colour and this contract has not, so a border that is
+-       * not Metal's default has nowhere to go. Refused rather than sampled as
+-       * transparent black: no module of the corpus attests clamp_to_border at all
+-       * (docs/air.md 3.3 lists it among the decoded and unexercised fields), so this
+-       * is a shader nobody has seen asking for a colour nobody can bind.
+-       */
+-      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color != 0) {
+-         say(why, why_size, "the shader's own sampler at index %u clamps to a border colour "
+-                            "%u (opaque black or white), and nothing in this contract can "
+-                            "bind one: Metal's default, transparent black, is the only "
+-                            "border a sampler here has", index, a->border_color);
+-         return false;
+-      }
+    }
+ 
+    /* Bicubic is a Metal filter with no MTLSamplerMinMagFilter and no Gallium
+@@ -4164,7 +4253,12 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
+        */
+       .lod_min = _mesa_half_to_float(a->lod_min),
+       .lod_max = _mesa_half_to_float(a->lod_max),
++      .border_color = a->border_color,
+    };
++   /* Apple's compiler writes clamp_to_border as clamp_to_zero, with a colour */
++   for (unsigned k = 0; k < 3; k++)
++      if (a->border_color && out->address[k] == RWA_ADDRESS_CLAMP_TO_ZERO)
++         out->address[k] = RWA_ADDRESS_CLAMP_TO_BORDER;
+    return true;
+ }
+ 
+@@ -5049,17 +5143,17 @@ rwa_compute_destroy(struct rwa_compute *compute)
+  * the next size.
+  */
+ static void *
+-compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot,
++compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot, int region_slot,
+                   char *why, size_t why_size)
+ {
+    struct rwa_device *device = compute->device;
+-   bool guarded = grid_slot >= 0;
++   bool guarded = grid_slot >= 0, regioned = region_slot >= 0;
+ 
+    /* the threadgroup bases matter only to a kernel with a buffer past index 0 */
+    bool bases = compute->info.threadgroup_buffers & ~1u;
+    unsigned kept = 0;
+    for (struct rwa_compute_state **at = &compute->states, *s; (s = *at); at = &s->next, kept++) {
+-      if (memcmp(s->block, block, sizeof(s->block)) || s->guarded != guarded ||
++      if (memcmp(s->block, block, sizeof(s->block)) || s->guarded != guarded || s->regioned != regioned ||
+           memcmp(s->imageblock, compute->imageblock, sizeof(s->imageblock)) ||
+           (compute->info.compares_buffers && memcmp(s->buffer_ids, compute->buffer_ids, sizeof(s->buffer_ids))) ||
+           (bases && memcmp(s->tg_len, compute->threadgroup_len, sizeof(s->tg_len))))
+@@ -5082,6 +5176,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
+    fold_threadgroup_bases(cs, compute->threadgroup_len, compute->info.imageblock_pixel_bytes,
+                           compute->imageblock[0] ? compute->imageblock : block);
+    fold_grid_threads(cs, grid_slot);
++   fold_stage_in_region(cs, region_slot);
+    fold_buffer_ids(cs, compute->buffer_ids);
+    if (guarded)
+       guard_grid(cs, (unsigned)grid_slot);
+@@ -5138,6 +5233,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
+    }
+    made->cso = cso;
+    made->guarded = guarded;
++   made->regioned = regioned;
+    memcpy(made->block, block, sizeof(made->block));
+    memcpy(made->imageblock, compute->imageblock, sizeof(made->imageblock));
+    memcpy(made->tg_len, compute->threadgroup_len, sizeof(made->tg_len));
+@@ -6465,6 +6561,13 @@ rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3])
+       compute->grid_threads[i] = threads ? threads[i] : 0;
+ }
+ 
++void
++rwa_stage_in_region(struct rwa_compute *compute, const unsigned region[4])
++{
++   for (unsigned i = 0; i < 4; i++)
++      compute->region[i] = (region ? region[i] : 0) - (i >= 2);
++}
++
+ void
+ rwa_imageblock_size(struct rwa_compute *compute, unsigned width, unsigned height)
+ {
+@@ -6564,8 +6667,11 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+    /* A dispatch of threads the groups do not divide (Metal's -dispatchThreads:): the
+     * partial-group variant, given the count in a constant buffer at the first index past
+     * every one the kernel binds -- which ir3 has sixteen of. */
+-   int grid_slot = -1;
++   int grid_slot = -1, region_slot = -1;
+    bool partial = false;
++   /* (a pipeline that was never given a region has zeros, not ~0) */
++   const unsigned *rg = compute->region;
++   const bool region = (rg[0] || rg[1] || rg[2] || rg[3]) && (rg[0] || rg[1] || rg[2] != ~0u || rg[3] != ~0u);
+    for (unsigned i = 0; i < 3; i++)
+       if (compute->grid_threads[i] && compute->grid_threads[i] != groups[i] * group_size[i])
+          partial = true;
+@@ -6580,6 +6686,8 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+             return -1;
+          }
+       }
++   }
++   if (partial || region) {
+       unsigned slot = 0;
+       for (unsigned r = 0; r < compute->info.num_resources; r++)
+          if (compute->info.resources[r].kind == AIR_RESOURCE_CONSTANT_BUFFER)
+@@ -6588,10 +6696,11 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+       if (slot + device->ubo_base >= most) {
+          say(why, why_size, "%s binds constant buffers up to index %u, which leaves none of "
+                             "this GPU's %u to give it the threads of a dispatch whose "
+-                            "last groups are partial", name, slot - 1, most);
++                            "last groups are partial, or its stage-in region", name, slot - 1, most);
+          return -1;
+       }
+-      grid_slot = (int)slot;
++      grid_slot = partial ? (int)slot : -1;
++      region_slot = region ? (int)slot : -1;
+    }
+ 
+    /* which indices are one buffer and the offsets they are bound at, for a kernel that
+@@ -6613,7 +6722,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+       }
+    }
+ 
+-   void *cso = compute_state_for(compute, group_size, grid_slot, why, why_size);
++   void *cso = compute_state_for(compute, group_size, grid_slot, region_slot, why, why_size);
+    if (!cso)
+       return -1;
+    pipe->bind_compute_state(pipe, cso);
+@@ -6629,15 +6738,16 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+                   bindings, table, table_count, name, &bound, why, why_size) != 0)
+       return -1;
+ 
+-   if (grid_slot >= 0) {
++   if (partial || region) {
+       /* (kept with the pipeline: a driver may read a user buffer when it emits the
+        * dispatch rather than when it is set) */
+       memcpy(compute->grid_words, compute->grid_threads, sizeof(compute->grid_threads));
+       compute->grid_words[3] = 0;
++      memcpy(compute->grid_words + 4, compute->region, sizeof(compute->region));
+       struct pipe_constant_buffer cb = {
+-         .user_buffer = compute->grid_words, .buffer_size = 16,
++         .user_buffer = compute->grid_words, .buffer_size = sizeof(compute->grid_words),
+       };
+-      bind_constants(pipe, MESA_SHADER_COMPUTE, (unsigned)grid_slot + device->ubo_base,
++      bind_constants(pipe, MESA_SHADER_COMPUTE, (unsigned)MAX2(grid_slot, region_slot) + device->ubo_base,
+                                 &cb);
+    }
+ 
+@@ -9809,6 +9919,8 @@ rwa_render_create(struct rwa_device *device,
+    if (!render->generated_vertex &&
+        !link_varyings(vs, &render->vinfo, fs, &render->finfo, why, why_size))
+       goto fail;
++   if (samples <= 1)
++      NIR_PASS(_, fs, nir_shader_intrinsics_pass, single_sample_mask, nir_metadata_control_flow, NULL);
+    render->times_ms[2] = cost_now_ms() - t_link;
+ 
+    /* Compile both stages now. A failure here is a creation failure and says so; the
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -108,7 +108,8 @@ void rwa_linked_register(const void *bitcode, size_t size, const struct rwa_link
+ /* A compute pipeline's stageInputDescriptor, for the kernel whose module is `bitcode`: what its
+  * [[stage_in]] attributes are read out of, in Metal's own numbers -- formats MTLAttributeFormat, step
+  * functions MTLStepFunction, the index type MTLIndexType. A format of 0 is an attribute the descriptor
+- * does not describe. Laid out as the translator's struct air_stage_in (nir_air.h). */
++ * does not describe. Laid out as the translator's struct air_stage_in (nir_air.h). NULL forgets what was given for
++ * the memory at `bitcode`. */
+ struct rwa_stage_in {
+ 	struct { unsigned format, offset, buffer_index; } attribute[31];
+ 	struct { unsigned stride, step_function, step_rate; } layout[31];
+@@ -391,6 +392,7 @@ struct rwa_sampler_state {
+ 	unsigned max_anisotropy;
+ 	unsigned normalized_coordinates;   /* 0: in pixels, as Metal's unnormalized sampler */
+ 	float lod_min, lod_max;
++	unsigned border_color;             /* MTLSamplerBorderColor: transparent black, opaque black, opaque white */
+ };
+ 
+ struct rwa_sampler *rwa_sampler_create(struct rwa_device *device,
+@@ -662,6 +664,9 @@ void rwa_imageblock_size(struct rwa_compute *compute, unsigned width, unsigned h
+  * kernel runs behind `thread_position_in_grid < threads`, and [[threads_per_grid]] is the
+  * count given and not the groups times their size. */
+ void rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3]);
++/* The stage-in region of the dispatches that follow (Metal's -setStageInRegion:): its origin's x and y and its size's
++ * width and height. NULL for none. */
++void rwa_stage_in_region(struct rwa_compute *compute, const unsigned region[4]);
+ 
+ /* A render pipeline whose vertex function is a post-tessellation one: the vertices each patch is
+  * drawn with -- a drawPatches is a draw of that many vertices, triangles, an instance a patch,
+--- a/air_private.h
++++ b/air_private.h
+@@ -339,6 +339,8 @@ void air_split_end(struct air_ctx *c, struct air_split *sp);
+ struct air_val *air_split_keep(struct air_ctx *c, struct air_val *v, struct air_val *regs);
+ struct air_val *air_split_load(struct air_ctx *c, struct air_val *regs);
+ void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
++/* the threads of the running threadgroup, a uvec3 */
++nir_def *air_group_threads(struct air_ctx *c);
+ 
+ /* an SSA value, with aggregates and pointers refused */
+ nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -1449,6 +1449,13 @@ grid_threads(struct air_ctx *c)
+                                 .base = AIR_GRID_THREADS_INPUT, .range = 12);
+ }
+ 
++nir_def *
++air_group_threads(struct air_ctx *c)
++{
++   return nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, 0),
++                                .base = AIR_GROUP_THREADS_INPUT, .range = 12);
++}
++
+ /* [[position_in_patch]] of the vertex this invocation is, on the grid a patch is drawn as.
+  *
+  * A quad: vertex v is corner v % 6 of cell v / 6, the cells row by row, the two triangles of a
+@@ -1530,20 +1537,16 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+    case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
+    case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
+    case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
+-   case AIR_SV_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
++   /* the threads of this group: fewer than the size at the edge of a dispatch of threads */
++   case AIR_SV_THREADS_PER_TG: return air_group_threads(c);
+    case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
+    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
+    /* what the dispatch asked for, which is not the groups times their size when the last
+     * groups are partial: the runtime's to give (AIR_GRID_THREADS_INPUT) */
+    case AIR_SV_THREADS_PER_GRID:
+       return grid_threads(c);
+-   /* the threads of THIS group, which is smaller than the size at the edge of a dispatch of
+-    * threads: min(size, threads - group * size) */
+-   case AIR_SV_DISPATCH_THREADS_PER_TG: {
+-      nir_def *size = nir_load_workgroup_size(&c->b);
+-      return nir_umin(&c->b, size, nir_isub(&c->b, grid_threads(c),
+-                                            nir_imul(&c->b, nir_load_workgroup_id(&c->b), size)));
+-   }
++   /* the size the dispatch gave, whatever this group holds */
++   case AIR_SV_DISPATCH_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
+    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
+    /* a quad is four consecutive lanes of the SIMD group, as quad_shuffle and quad_broadcast take it */
+    case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+@@ -1918,7 +1921,12 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+                              "%u, which a patch has no meaning for", (unsigned)loc, step);
+       elem = step == 4 ? cp_elem : step == 3 ? cp_patch : nir_imm_int(&c->b, 0);
+    } else {
+-   nir_def *gid = nir_load_global_invocation_id(&c->b, 32);
++   /* clamped to the region's last element, from its origin on */
++   nir_def *region = nir_load_kernel_input(&c->b, 4, 32, nir_imm_int(&c->b, 0),
++                                           .base = AIR_STAGE_IN_REGION_INPUT, .range = 16);
++   nir_def *gid = nir_iadd(&c->b, nir_channels(&c->b, region, 0x3),
++                           nir_umin(&c->b, nir_trim_vector(&c->b, nir_load_global_invocation_id(&c->b, 32), 2),
++                                    nir_channels(&c->b, region, 0xc)));
+    switch (step) {
+    case 0: elem = nir_imm_int(&c->b, 0); break;                    /* Constant */
+    case 5: case 7: elem = nir_channel(&c->b, gid, 0); break;        /* ThreadPositionInGridX(Indexed) */
+@@ -2930,10 +2938,11 @@ eval_shape(const struct air_type *t, struct air_eval *out)
+       n = t->count;
+       t = t->elem;
+    }
+-   if (t->kind != AIR_TYPE_INT || n > AIR_EVAL_LANES)
++   /* a float is its bits: read, stored and compared with zero, and never computed with (air_eval) */
++   if ((t->kind != AIR_TYPE_INT && !air_type_is_float(t)) || n > AIR_EVAL_LANES)
+       return false;
+    out->n = n;
+-   out->bits = t->bits;
++   out->bits = air_type_bit_size(t);
+    return true;
+ }
+ 
+@@ -3042,6 +3051,10 @@ eval_global(struct air_ctx *c, struct air_eval_env *env, const struct air_value
+       for (unsigned i = 0; c->options && i < c->options->num_constants; i++)
+          if (c->options->constants[i].index == (unsigned)fc)
+             v = &c->options->constants[i];
++      /* a value the module was specialized with is the global's own */
++      const struct air_constant *own = air_value_as_constant(((const struct air_global *)g)->init);
++      if (!v && own && own->ckind != AIR_CONST_UNDEF && own->ckind != AIR_CONST_POISON)
++         return air_eval(c, env, &own->base, out, depth + 1);
+       for (unsigned i = 0; i < out->n; i++) {
+          unsigned at = i * out->bits;
+          if (!v || v->undefined || at >= 256) {
+@@ -3333,6 +3346,7 @@ air_eval(struct air_ctx *c, struct air_eval_env *env, const struct air_value *v,
+          return false;
+       switch (k->ckind) {
+       case AIR_CONST_INT:
++      case AIR_CONST_FLOAT:
+          if (out->n != 1)
+             return false;
+          out->lane[0] = k->u & eval_mask(out->bits);
+@@ -3410,6 +3424,8 @@ air_eval(struct air_ctx *c, struct air_eval_env *env, const struct air_value *v,
+       }
+       return true;
+    case AIR_OP_BINOP:
++      if (air_type_is_float(air_type_scalar(v->type)))
++         return false;
+       if (!air_eval(c, env, in->operands[0], &a, depth + 1) ||
+           !air_eval(c, env, in->operands[1], &b, depth + 1) || a.n != b.n)
+          return false;
+@@ -3437,6 +3453,8 @@ air_eval(struct air_ctx *c, struct air_eval_env *env, const struct air_value *v,
+       }
+       return true;
+    case AIR_OP_CMP:
++      if (air_type_is_float(air_type_scalar(in->operands[0]->type)))
++         return false;
+       if (!air_eval(c, env, in->operands[0], &a, depth + 1) ||
+           !air_eval(c, env, in->operands[1], &b, depth + 1) || a.n != b.n)
+          return false;
+@@ -8233,6 +8251,8 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+    c.fn = fn;
+ 
+    c.nir = nir_shader_create(mem_ctx, stage, nir_options);
++   /* Metal rounds to the nearest half; radeonsi rounds toward zero where a shader doesn't say */
++   c.nir->info.float_controls_execution_mode |= FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16;
+    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
+    c.nir->info.internal = false;
+    c.fns = _mesa_pointer_hash_table_create(ctx);
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -181,6 +181,11 @@ struct air_varying {
+  * whole groups, or with the count it was given for one that is not (Metal's
+  * -dispatchThreads:threadsPerThreadgroup:, whose last groups are partial). */
+ #define AIR_GRID_THREADS_INPUT 0x7b00
++/* The threads of the running threadgroup, a uvec3 (Metal's [[threads_per_threadgroup]]), replaced the same way. */
++#define AIR_GROUP_THREADS_INPUT 0x7b80
++/* A compute dispatch's stage-in region (-setStageInRegion:), a uvec4 replaced the same way: the origin's x and y, then
++ * the size's less one, which is ~0 for a size of 0 and clamps nothing. */
++#define AIR_STAGE_IN_REGION_INPUT 0x7b90
+ /* A post-tessellation vertex function's subdivision: the patch is drawn as an N x N grid of
+  * quads (N^2 triangles for a triangle patch), N a kernel input at this .base that a runtime
+  * folds in when it compiles, and [[position_in_patch]] is the grid point the vertex index

@@ -202,10 +202,12 @@ static int buf_in(struct obj *o, uint64_t offset) {
     pending = 1;
     return 0;
 }
+#define BACK_BYTES (4u << 20) /* of host memory at once for what comes back: the Pi 5 has little that the card can reach */
 /* before the CPU reads or writes it in the middle of a command buffer */
 static int buf_out(struct obj *o) {
     if (!copies || !o->dirty) return 0;
     o->dirty = 0;
+    if (rwa_buffer_out_begin(o->buf, BACK_BYTES)) pending = 1;
     if (settle()) return -1;
     return rwa_buffer_out(o->buf, why, sizeof why);
 }
@@ -248,7 +250,13 @@ static void tex_dirty(struct obj *t) {
     if (r && r->texels) r->dirty = 1;
 }
 static int tex_out_all(void) {
-    int rc = settle();
+    size_t room = copies ? BACK_BYTES : 0;
+    for (uint32_t i = 1; i < n_objs && room; i++) {
+        struct obj *r = objs[i];
+        size_t n = r && r->kind == K_BUFFER && r->dirty ? rwa_buffer_out_begin(r->buf, room) : 0;
+        if (n) room -= n, pending = 1;
+    }
+    int rc = settle(); /* once for all of them */
     for (uint32_t i = 1; i < n_objs; i++) {
         struct obj *r = objs[i];
         if (r && r->kind == K_BUFFER && r->dirty && buf_out(r)) rc = -1;
@@ -422,6 +430,10 @@ static int compute_pipe(const struct ma_compute_pipe *m, const uint8_t *end) {
     double t = now_ms();
     if (take_code(o, &c, (const uint8_t *)(m + 1), end)) return -1;
     snprintf(named, sizeof named, "kernel %s", o->name);
+    struct rwa_stage_in in;
+    _Static_assert(sizeof in == sizeof m->in, "both are Metal's numbers in the same order");
+    memcpy(&in, &m->in, sizeof in);
+    rwa_stage_in_register(o->code, c.vs_len, m->staged ? &in : NULL);
     o->cs = rwa_compute_create(dev, o->code, c.vs_len, entry(c.vs), &o->ci, why, sizeof why);
     if (!o->cs || declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
     o->uses[0] = rwa_compute_buffers(o->cs, 0), o->writes[0] = rwa_compute_buffers(o->cs, 1);
@@ -568,8 +580,19 @@ static int dispatch(const struct ma_dispatch *m) {
         if (m->tgmem[i]) rwa_threadgroup_memory_at(p->cs, i, m->tgmem[i]);
     rwa_imageblock_size(p->cs, m->imageblock & 0xffff, m->imageblock >> 16);
     rwa_grid_threads(p->cs, m->threads[0] ? m->threads : NULL);
+    rwa_stage_in_region(p->cs, m->region);
     pending = 1; /* with draw waits off, the dispatch no longer waits either: settle() before reading its buffers */
     return rwa_dispatch_buffers(p->cs, &r, b.tab, MA_BUFS, groups, m->size, why, sizeof why);
+}
+/* whether the pass is as large as this target: it is as large as its smallest one */
+static int covers(const struct obj *t) {
+    for (unsigned i = 0; i <= pass.colors; i++) {
+        const uint32_t id = i < pass.colors ? pass.color[i].tex : pass.depth;
+        const unsigned level = i < pass.colors ? pass.color[i].level : 0;
+        const struct obj *o = get(id, K_TEXTURE);
+        if (id && (!o || o->shape.width >> level < t->shape.width || o->shape.height >> level < t->shape.height)) return 0;
+    }
+    return 1;
 }
 static int begin_pass(const struct ma_pass *m) {
     pass = *m;
@@ -584,7 +607,7 @@ static int begin_pass(const struct ma_pass *m) {
         if (lost(pass.color[i].tex)) return bad(NO_TEXTURE);
         if (!t) continue;
         layer[i] = pass.color[i].slice += t->slice;
-        if (copies && t->texels && t->seen != cb_no && pass.color[i].clear && pass.colors == 1 && !pass.depth && !pass.stencil)
+        if (copies && t->texels && t->seen != cb_no && pass.color[i].clear && covers(t))
             t->seen = cb_no, t->known = 0; /* all of it is cleared: what the app has there isn't needed */
         if (tex_in(t)) return -1;
         tex_dirty(t);
@@ -592,7 +615,7 @@ static int begin_pass(const struct ma_pass *m) {
         memcpy(value[i], pass.color[i].color, sizeof value[i]);
         if (pass.color[i].clear) mask |= 1u << i;
     }
-    if (lost(pass.depth) || lost(pass.stencil)) return bad(NO_TEXTURE);
+    if (lost(pass.depth)) return bad(NO_TEXTURE);
     struct obj *d = get(pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
     if (d) depth = d->tex;
     if (!mask && !pass.clear_depth && !pass.clear_stencil) return 0;
@@ -625,7 +648,7 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
         w->level[i] = ps->color[i].level;
         w->layer[i] = ps->color[i].slice;
     }
-    if (lost(ps->depth) || lost(ps->stencil)) return bad(NO_TEXTURE);
+    if (lost(ps->depth)) return bad(NO_TEXTURE);
     struct obj *z = get(ps->depth ? ps->depth : ps->stencil, K_TEXTURE), *ds = get(m->depth_state, K_DEPTH);
     struct obj *ib = get(m->index, K_BUFFER), *ind = get(m->indirect, K_BUFFER);
     if (m->index_type != ~0u) {
@@ -1109,7 +1132,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_COPY_BB] = sizeof(struct ma_copy), [MA_COPY_BT] = sizeof(struct ma_copy), [MA_COPY_TB] = sizeof(struct ma_copy),
         [MA_COPY_TT] = sizeof(struct ma_copy), [MA_FILL] = sizeof(struct ma_copy), [MA_MIPS] = sizeof(struct ma_copy),
         [MA_END] = sizeof *c, [MA_ARGS] = sizeof(struct ma_args), [MA_ENCODE] = sizeof(struct ma_encode),
-        [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible)};
+        [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible),
+        [MA_SWIZZLE] = sizeof(struct ma_swizzle)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1137,12 +1161,18 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     }
     case MA_TEXTURE: return make_texture(v);
     case MA_VIEW: return make_view(v);
+    case MA_SWIZZLE: {
+        const struct ma_swizzle *m = v;
+        struct obj *o = get(m->id, K_TEXTURE);
+        if (!o || !o->tex) return bad("a swizzle of no texture");
+        return rwa_texture_swizzle(o->tex, m->swizzle, why, sizeof why);
+    }
     case MA_SAMPLER: {
         const struct ma_sampler *m = v;
         struct obj *o = put(m->id, K_SAMPLER);
         if (!o) return bad("a sampler ID in use");
         struct rwa_sampler_state s = {{m->s, m->t, m->r}, m->min, m->mag, m->mip, m->compare, m->aniso, m->normalized,
-                                      m->lod_min, m->lod_max};
+                                      m->lod_min, m->lod_max, m->border};
         o->smp = rwa_sampler_create(dev, &s, why, sizeof why);
         return o->smp ? 0 : -1;
     }

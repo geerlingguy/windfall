@@ -415,6 +415,7 @@ RAVYN_RESOLVE_FALLBACK
 @public
     NSUInteger _pf, _type, _w, _h, _d, _layers, _levels, _samples, _usage;
     NSUInteger _level0, _slice0;
+    uint32_t _swizzle; /* its own; 0: none */
     MalumAppTexture *_parent;
     MalumAppBuffer *_linear; /* the texels: of a buffer, or a copy of the surface */
     MalumAppBuffer *_buffer;
@@ -463,8 +464,6 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     t->_linear = [linear retain];
     t->_offset = offset;
     t->_stride = stride;
-    uint32_t sw = (uint32_t)app_u(desc, "swizzle", 0x05040302u);
-    if (sw && sw != 0x05040302u) app_log("app: texture swizzle %08x is not supported", sw);
     t->_id = app_id();
     /* MTLTextureUsageUnknown allows everything; ANGLE asks for shader writes to multisampled textures, which no shader can do */
     NSUInteger usage = (t->_usage ? t->_usage : 7) & (t->_samples > 1 ? ~2ul : ~0ul);
@@ -473,6 +472,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
                            (uint32_t)t->_samples, (uint32_t)usage, linear ? linear->_id : 0,
                            (uint32_t)stride, offset};
     app_setup(&m, sizeof m);
+    [t swizzleBy:(uint32_t)app_u(desc, "swizzle", 0)];
     return t;
 }
 
@@ -535,8 +535,15 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 - (NSUInteger)compressionType { return 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }
 - (NSUInteger)firstMipmapInTail { return _levels; }
-- (uint32_t)swizzle { return 0x05040302u; }
-- (uint32_t)swizzleKey { return 0x05040302u; }
+- (uint32_t)swizzle { return _swizzle ? _swizzle : MA_PLAIN; }
+- (uint32_t)swizzleKey { return [self swizzle]; }
+/* sw: MTLTextureSwizzleChannels, red in the low byte; 0 is what a descriptor without one gives */
+- (void)swizzleBy:(uint32_t)sw {
+    if (!sw || sw == MA_PLAIN) return;
+    _swizzle = sw;
+    struct ma_swizzle m = {{MA_SWIZZLE, sizeof m}, _id, sw};
+    app_setup(&m, sizeof m);
+}
 - (uint64_t)gpuResourceID { return _id; }
 - (void *)iosurface { return _surface; }
 - (NSUInteger)iosurfacePlane { return _plane; }
@@ -582,8 +589,9 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 }
 - (id)newTextureViewWithPixelFormat:(NSUInteger)pf textureType:(NSUInteger)tt levels:(NSRange)lv slices:(NSRange)sl
                             swizzle:(uint32_t)sw {
-    if (sw != 0x05040302u) app_log("app: texture swizzle %08x is not supported", sw);
-    return [self newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl];
+    MalumAppTexture *t = [self newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl];
+    [t swizzleBy:sw];
+    return t;
 }
 /* texels between the app's memory and the texture; write: from src, else to dst */
 - (void)texels:(const uint8_t *)src to:(uint8_t *)dst row:(NSUInteger)row image:(NSUInteger)image region:(MTLRegion)r
@@ -812,7 +820,7 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
     unsigned _nacts;
     MalumAppBuffer *_small; /* setBytes: */
     size_t _smallUsed;
-    id _scheduled[16], _completed[16], _present[4];
+    id *_scheduled, *_completed, _present[4]; /* the OpenGL layer adds more than 16 handlers */
     int _nsched, _ncomp, _npresent;
     uint32_t _status, _done;
     id _error, _dict;
@@ -905,7 +913,12 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { _m.imageblock = (uint32_t)(w | h << 16); }
-- (void)setStageInRegion:(MTLRegion)r { (void)r; }
+- (void)setStageInRegion:(MTLRegion)r {
+    _m.region[0] = (uint32_t)r.origin.x;
+    _m.region[1] = (uint32_t)r.origin.y;
+    _m.region[2] = (uint32_t)r.size.width;
+    _m.region[3] = (uint32_t)r.size.height;
+}
 - (void)send:(const NSUInteger *)groups size:(MTLSize)s {
     _m.h = (struct ma_cmd){MA_DISPATCH, sizeof _m};
     for (int i = 0; i < 3; i++) _m.groups[i] = groups ? (uint32_t)groups[i] : 0;
@@ -1162,6 +1175,8 @@ APP_STAGE(Fragment, f)
     for (int i = 0; i < _nsched; i++) [_scheduled[i] release];
     for (int i = 0; i < _ncomp; i++) [_completed[i] release];
     for (int i = 0; i < _npresent; i++) [_present[i] release];
+    free(_scheduled);
+    free(_completed);
     free(_refs);
     free(_wrote);
     free(_acts);
@@ -1274,11 +1289,13 @@ APP_STAGE(Fragment, f)
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v { [self act:0 event:e value:v]; }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v { [self act:1 event:e value:v]; }
-- (void)addScheduledHandler:(id)b { if (b && _nsched < 16) _scheduled[_nsched++] = [b copy]; }
-- (void)addCompletedHandler:(id)b {
-    if (b && _ncomp < 16) _completed[_ncomp++] = [b copy];
-    else if (b) app_log("app: too many completion handlers");
+static void app_handler(id **list, int *n, id b) {
+    if (!b) return;
+    *list = realloc(*list, (size_t)(*n + 1) * sizeof **list);
+    (*list)[(*n)++] = [b copy];
 }
+- (void)addScheduledHandler:(id)b { app_handler(&_scheduled, &_nsched, b); }
+- (void)addCompletedHandler:(id)b { app_handler(&_completed, &_ncomp, b); }
 - (void)presentDrawable:(id)d { if (d && _npresent < 4) _present[_npresent++] = [d retain]; }
 - (void)presentDrawable:(id)d atTime:(double)t { (void)t; [self presentDrawable:d]; }
 - (void)presentDrawable:(id)d afterMinimumDuration:(double)t { (void)t; [self presentDrawable:d]; }
@@ -1872,7 +1889,7 @@ RAVYN_RESOLVE_FALLBACK
                            (uint32_t)app_u(d, "rAddressMode", 0), (uint32_t)app_u(d, "minFilter", 0), (uint32_t)app_u(d, "magFilter", 0),
                            (uint32_t)app_u(d, "mipFilter", 0), (uint32_t)app_u(d, "compareFunction", 0),
                            (uint32_t)app_u(d, "maxAnisotropy", 1), (uint32_t)app_b(d, "normalizedCoordinates"),
-                           app_f(d, "lodMinClamp", 0), app_f(d, "lodMaxClamp", 1000)};
+                           app_f(d, "lodMinClamp", 0), app_f(d, "lodMaxClamp", 1000), (uint32_t)app_u(d, "borderColor", 0)};
     if (m.lod_max > 1000) m.lod_max = 1000;
     app_setup(&m, sizeof m);
     return s;
@@ -1893,23 +1910,36 @@ static struct ma_stencil app_stencil(id s) {
     return s;
 }
 
-- (id)kernel:(id)fn linked:(id)linked label:(id)label most:(NSUInteger)most error:(NSError **)err {
+- (id)kernel:(id)fn stageIn:(id)in linked:(id)linked label:(id)label most:(NSUInteger)most error:(NSError **)err {
     struct ma_compute_pipe m = {{MA_COMPUTE_PIPE, 0}};
+    id at = app_o(in, "attributes"), la = app_o(in, "layouts");
+    for (NSUInteger i = 0; i < 31 && at && la; i++) {
+        id a = [at objectAtIndexedSubscript:i], l = [la objectAtIndexedSubscript:i];
+        m.in.attr[i].format = (uint32_t)app_u(a, "format", 0);
+        m.in.attr[i].offset = (uint32_t)app_u(a, "offset", 0);
+        m.in.attr[i].buffer = (uint32_t)app_u(a, "bufferIndex", 0);
+        m.in.layout[i].stride = (uint32_t)app_u(l, "stride", 0);
+        m.in.layout[i].step = (uint32_t)app_u(l, "stepFunction", 1);
+        m.in.layout[i].rate = (uint32_t)app_u(l, "stepRate", 1);
+        if (m.in.attr[i].format) m.staged = 1;
+    }
+    m.in.index_buffer = (uint32_t)app_u(in, "indexBufferIndex", 0);
+    m.in.index_type = (uint32_t)app_u(in, "indexType", 0);
     if (!fn) {
         if (err) *err = app_error("MTLLibraryErrorDomain", 3, "no function");
         return nil;
     }
     return app_pipeline(self, &m, sizeof m, offsetof(struct ma_compute_pipe, code), &m.id, fn, nil, linked, nil, label, most, 0, err);
 }
-- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn linked:nil label:nil most:0 error:err]; }
+- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err]; }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     (void)o;
     if (r) *r = nil;
-    return [self kernel:fn linked:nil label:nil most:0 error:err];
+    return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
-    return [self kernel:app_o(d, "computeFunction") linked:app_o(d, "linkedFunctions") label:app_o(d, "label")
-                   most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
+    return [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
+                  label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     (void)o;

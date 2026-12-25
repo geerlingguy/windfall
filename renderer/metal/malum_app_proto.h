@@ -49,7 +49,8 @@ enum {
     MA_ENCODE,  /* one member of an argument buffer */
     MA_USE,     /* a resource that the next draws or dispatches reach through an argument buffer */
     MA_VISIBLE, /* count the samples that the next draws leave visible */
-    MA_LAST = MA_VISIBLE,
+    MA_SWIZZLE, /* what shaders read from a texture or view, sent right after it */
+    MA_LAST = MA_SWIZZLE,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -63,10 +64,13 @@ struct ma_texture {
     uint64_t offset;
 };
 struct ma_view { struct ma_cmd h; uint32_t id, of, format, level, levels, slice, slices, type; };
+#define MA_PLAIN 0x05040302u /* red, green, blue, alpha */
+struct ma_swizzle { struct ma_cmd h; uint32_t id, swizzle; }; /* MTLTextureSwizzleChannels, red in the low byte */
 struct ma_sampler {
     struct ma_cmd h;
     uint32_t id, s, t, r, min, mag, mip, compare, aniso, normalized;
     float lod_min, lod_max;
+    uint32_t border; /* MTLSamplerBorderColor */
 };
 struct ma_stencil { uint32_t compare, fail, depth_fail, pass, read_mask, write_mask; };
 struct ma_depth { struct ma_cmd h; uint32_t id, compare, write, stencil; struct ma_stencil front, back; };
@@ -74,7 +78,13 @@ struct ma_depth { struct ma_cmd h; uint32_t id, compare, write, stencil; struct 
 /* code: vs_len and fs_len bytes follow (a kernel is the vertex part), then `linked` struct ma_linked with their code */
 struct ma_code { uint32_t vs_len, fs_len, linked, pad; char vs[128], fs[128]; };
 struct ma_linked { uint32_t len, pad; char name[128]; };
-struct ma_compute_pipe { struct ma_cmd h; uint32_t id, pad; struct ma_code code; };
+/* a compute pipeline's stageInputDescriptor, in Metal's numbers; a format of 0 is an attribute it does not describe */
+struct ma_stage_in {
+    struct { uint32_t format, offset, buffer; } attr[31];
+    struct { uint32_t stride, step, rate; } layout[31];
+    uint32_t index_buffer, index_type;
+};
+struct ma_compute_pipe { struct ma_cmd h; uint32_t id, staged; struct ma_stage_in in; struct ma_code code; };
 struct ma_blend { uint32_t format, on, rgb_op, a_op, src_rgb, dst_rgb, src_a, dst_a, mask; };
 struct ma_render_pipe {
     struct ma_cmd h;
@@ -107,6 +117,7 @@ struct ma_dispatch {
     uint32_t pipe, indirect; /* a buffer ID with the group counts */
     uint64_t indirect_offset;
     uint32_t groups[3], size[3], threads[3], tgmem[8], imageblock, pad;
+    uint32_t region[4]; /* the stage-in region: its origin's x and y, its width and height */
     struct ma_stage s;
 };
 struct ma_target { uint32_t tex, level, slice, clear; float color[4]; };
