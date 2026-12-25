@@ -743,7 +743,7 @@ static struct util_sync_provider *sync_clone(struct util_sync_provider *p)
 
 /* --- tiling: what amdgpu writes at start-up (gfx_8_0_d.h offsets, checked against amdgpu on the Astra's Linux) */
 
-/* Pectin's own register mapping (root), for a kernel without WF_CAP_IDS: the PCIe1 function whose BAR 5
+/* The Pi module's own register mapping (root), for a kernel without WF_CAP_IDS: the PCIe1 function whose BAR 5
  * (AC_WINDFALL_REGS_BAR) maps, which is the GPU's register BAR and not its HDMI audio's. */
 static bool map_pcie1_registers(uint64_t *addr)
 {

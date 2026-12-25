@@ -1,6 +1,5 @@
 /*
- * WindfallMetal: a compute-only Metal device for Polaris GPUs (RX 460,
- * Polaris 11) on PCIe1, stage 4c of the RX 460 Metal plan.
+ * WindfallMetal: a compute-only Metal device for AMD GPUs.
  *
  * The kernel's WindfallAccelerator (kernel/windfall_accel.cpp) owns
  * the GFX ring that `sudo windfall-amdgpu gfx-init` started; this plug-in opens
@@ -4001,7 +4000,7 @@ static int wf_for_this_process(void) {
 /* Metal asserts when this is nil (+[MTLLoader sliceIDForDevice:...], as RenderBox loads its binary archive); an empty
  * architecture is enough there. */
 - (id)targetDeviceArchitecture { return [[NSClassFromString(@"MTLTargetDeviceArchitecture") new] autorelease]; }
-- (NSString *)familyName { return @"Polaris"; }
+- (NSString *)familyName { return gPol.gfx10 ? @"Navi" : @"Polaris"; }
 - (NSString *)productName { return [self name]; }
 - (uint64_t)registryID { return gPol.registryID; }
 /* MTLCopyDeviceForRegistryID returns this; VFX (Weather, Memoji) crashes when it is nil. */

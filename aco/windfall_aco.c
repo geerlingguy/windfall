@@ -1,5 +1,5 @@
 /*
- * windfall-aco: compiles a Metal kernel for Polaris (GCN 3, gfx803) into a
+ * windfall-aco: compiles a Metal kernel for an AMD GPU (GFX8 and GFX10 to 12) into a
  * small "PACO" file that `windfall-amdgpu run-kernel` loads into VRAM and
  * dispatches. The compiler itself is paco_compile.c.
  *

@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Build windfall-aco, the Metal-kernel compiler for Polaris GPUs, and libpaco.a
+# Build windfall-aco, the Metal-kernel compiler for AMD GPUs, and libpaco.a
 # (the same compiler as a library, for the Metal bundle), on a Mac or Linux.
 #
 # The AIR front end (compiler/air2nir.c, from pectin) turns AIR into NIR, and
