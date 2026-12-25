@@ -4499,21 +4499,34 @@ emit_sgmat_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nar
    LLVMDisposeMessage(is);
 }
 
-/* Metal's fma() has one rounding. V3D has no such instruction and gets a product and
- * a sum. */
+static nir_float_muladd_support
+muladd_support(nir_builder *b, nir_def *x)
+{
+   const nir_shader_compiler_options *o = b->shader->options;
+   return x->bit_size == 16 ? o->float_mul_add16 : o->float_mul_add32;
+}
+
+/* Polaris: a quarter of the speed of a product and a sum */
+static bool
+slow_fma(nir_builder *b, nir_def *x)
+{
+   return muladd_support(b, x) & nir_float_muladd_support_prefers_split;
+}
+
+/* Metal's fma() has one rounding. V3D has no such instruction and gets a product and a sum, as Polaris does with
+ * fast math. */
 static nir_def *
 fused_mul_add(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
 {
-   const nir_shader_compiler_options *o = b->shader->options;
-   const nir_float_muladd_support have = x->bit_size == 16 ? o->float_mul_add16 : o->float_mul_add32;
-   /* a quarter of the speed on Polaris: with fast math, two roundings are fine there */
-   const bool slow = (have & nir_float_muladd_support_prefers_split) && b->fp_math_ctrl == nir_fp_fast_math;
-   if ((have & nir_float_muladd_support_has_ffma) && !slow)
+   if ((muladd_support(b, x) & nir_float_muladd_support_has_ffma) && !(slow_fma(b, x) && b->fp_math_ctrl == nir_fp_fast_math))
       return nir_ffma(b, x, y, z);
    return nir_fadd(b, nir_fmul(b, x, y), z);
 }
 
-/* x - y * trunc(x / y) of the rounded quotient, as Apple's GPUs compute it (fmod(1e10, 3) is -512 there). */
+static nir_def *precise_div(nir_builder *b, nir_def *x, nir_def *y);
+
+/* x - y * trunc(x / y) of the rounded quotient, as Apple's GPUs compute it. With fast math that is x times the rounded
+ * reciprocal: fmod(1e10, 3) is -512. */
 static nir_def *
 metal_fmod(nir_builder *b, nir_def *x, nir_def *y, bool fast)
 {
@@ -4524,7 +4537,16 @@ metal_fmod(nir_builder *b, nir_def *x, nir_def *y, bool fast)
    }
    const unsigned old = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_no_fast_math;
-   nir_def *t = nir_ftrunc(b, nir_fmul(b, x, nir_frcp(b, y)));
+   nir_def *q;
+   if (half || !fast)
+      q = precise_div(b, x, y);
+   else {
+      /* the card's reciprocal is up to a step too small, and 1.5 / 0.75 would be below 2 */
+      nir_def *rcp = nir_frcp(b, y);
+      nir_def *near = nir_ffma(b, nir_ffma(b, nir_fneg(b, y), rcp, nir_imm_float(b, 1.0f)), rcp, rcp);
+      q = nir_fmul(b, x, nir_bcsel(b, nir_feq(b, near, near), near, rcp));
+   }
+   nir_def *t = nir_ftrunc(b, q);
    nir_def *r = fused_mul_add(b, nir_fneg(b, t), y, x);
    if (half || !fast) {
       /* a zero remainder: +0 for halves, x's sign for floats */
@@ -5063,9 +5085,11 @@ emit_call(struct ctx *c, LLVMValueRef inst)
             d = nir_ior(b, d, cls[i]);
    } else if (starts(name, "llvm.fma."))
       d = fused_mul_add(b, a[0], a[1], a[2]);
-   else if (starts(name, "llvm.fmuladd."))
-      d = nir_fadd(b, nir_fmul(b, a[0], a[1]), a[2]);
-   else if (starts(name, "llvm.fabs."))
+   else if (starts(name, "llvm.fmuladd.")) {
+      /* a * b + c without fast math: Apple's compiler fuses it */
+      b->fp_math_ctrl &= ~nir_fp_no_contract;
+      d = slow_fma(b, a[0]) ? nir_fadd(b, nir_fmul(b, a[0], a[1]), a[2]) : fused_mul_add(b, a[0], a[1], a[2]);
+   } else if (starts(name, "llvm.fabs."))
       d = nir_fabs(b, a[0]);
    else if (starts(name, "llvm.copysign.")) {
       const uint64_t sign = 1ull << (a[0]->bit_size - 1);
@@ -5116,7 +5140,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       nir_def *sin = nir_fsin(b, nir_fmul_imm(b, f, M_PI));
       nir_def *cos = nir_fsin(b, nir_fmul_imm(b, nir_fsub_imm(b, 0.5, nir_fabs(b, f)), M_PI));
       if (name[4] == 't')
-         d = nir_fdiv(b, sin, cos);
+         d = precise_div(b, sin, cos);
       else {
          d = name[4] == 's' ? sin : cos;
          d = nir_bcsel(b, odd, nir_fneg(b, d), d);
