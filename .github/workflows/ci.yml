@@ -71,9 +71,9 @@ jobs:
         run: ci/gfx12_sim.sh
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
-      - name: pectin-aco (AIR front end + Mesa ACO)
+      - name: windfall-aco (AIR front end + Mesa ACO)
         run: LLVM_CONFIG=llvm-config-21 aco/build.sh
       - name: Texture layouts, descriptors and kernels
         run: LLVM_CONFIG=llvm-config-21 aco/test/test.sh
@@ -89,14 +89,14 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh build/app-copies
       - name: Compile the built-in kernels
         run: |
-          build/pectin-aco/pectin-aco --builtin fill_buffer -o build/fill.paco
-          build/pectin-aco/pectin-aco --builtin copy_bytes -o build/copy.paco
-          build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 10 -o build/fill10.paco
-          build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 10 -o build/copy10.paco
-          build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 11 -o build/fill11.paco
-          build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 11 -o build/copy11.paco
-          build/pectin-aco/pectin-aco --builtin fill_buffer --gfx 12 -o build/fill12.paco
-          build/pectin-aco/pectin-aco --builtin copy_bytes --gfx 12 -o build/copy12.paco
+          build/windfall-aco/windfall-aco --builtin fill_buffer -o build/fill.paco
+          build/windfall-aco/windfall-aco --builtin copy_bytes -o build/copy.paco
+          build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 10 -o build/fill10.paco
+          build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 10 -o build/copy10.paco
+          build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 11 -o build/fill11.paco
+          build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 11 -o build/copy11.paco
+          build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 12 -o build/fill12.paco
+          build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 12 -o build/copy12.paco
           ls -l build/*.paco
 
   malum:
@@ -126,7 +126,7 @@ jobs:
           python3 -m pip install --user --break-system-packages mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
       - uses: actions/cache@v4
         with:
@@ -135,7 +135,7 @@ jobs:
           restore-keys: linux-pm-v6.18- # after a change to the list, fetch only the new files
       - name: windfall-amdgpu
         run: amdgpu/build.sh macos
-      - name: pectin-aco
+      - name: windfall-aco
         run: aco/build.sh
       - name: The Pi 5 package, without the desktop renderer
         run: package/build.sh --no-desktop
@@ -156,11 +156,11 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          path: build/windfall-aco/inputs/libdrm-*.tar.gz
           key: libdrm-cb4669af
       - name: radeonsi and si_probe
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" radeonsi/build.sh zig
@@ -177,11 +177,11 @@ jobs:
           pip install --user meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          path: build/windfall-aco/inputs/libdrm-*.tar.gz
           key: libdrm-cb4669af
       - name: radeonsi against the stand-in card
         run: radeonsi/build.sh linux
@@ -198,11 +198,11 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/mesa-26.3.2.tar.xz
+          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
           key: mesa-26.3.2
       - uses: actions/cache@v4
         with:
-          path: build/pectin-aco/inputs/libdrm-*.tar.gz
+          path: build/windfall-aco/inputs/libdrm-*.tar.gz
           key: libdrm-cb4669af
       - name: malum_gpud
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" renderer/build.sh zig

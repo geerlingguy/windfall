@@ -1,11 +1,11 @@
 /*
- * polaris-metal-test: loads PectinPolaris.bundle, creates its Metal device
- * on PectinPolarisAccelerator and checks buffers, command queues and blits
+ * windfall-metal-test: loads WindfallMetal.bundle, creates its Metal device
+ * on WindfallAccelerator and checks buffers, command queues and blits
  * through the ordinary Metal API. Runs as any user once
  * `sudo windfall-amdgpu gfx-init` has started the GPU.
  *
- *   polaris-metal-test [path/to/PectinPolaris.bundle]    (default: the one beside this program)
- *   polaris-metal-test --system    (the device Metal itself lists)
+ *   windfall-metal-test [path/to/WindfallMetal.bundle]    (default: the one beside this program)
+ *   windfall-metal-test --system    (the device Metal itself lists)
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -437,7 +437,7 @@ static void linked_function_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 }
 
 /* A crash prints its stack (image and offset; symbolize the bundle's frames
- * with atos -o build/polaris-metal/PectinPolaris.arm64 -l 0) rather than
+ * with atos -o build/windfall-metal/WindfallMetal.arm64 -l 0) rather than
  * dying silently over ssh. */
 /* Textures: every path in and out of them, and kernels that read, write and sample them. */
 static NSString *const kTextureSource = @
@@ -1144,22 +1144,22 @@ int main(int argc, char **argv) {
         id<MTLDevice> dev = nil;
         if (argc > 1 && !strcmp(argv[1], "--system")) {
             /* The way an app finds it: Metal loads /Library/GPUBundles/
-             * PectinPolaris.bundle because the accelerator names it. */
+             * WindfallMetal.bundle because the accelerator names it. */
             NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
             printf("MTLCopyAllDevices: %lu device(s)\n", (unsigned long)all.count);
             for (id<MTLDevice> d in all) {
                 printf("  %s (%s)%s\n", d.name.UTF8String, object_getClassName(d),
                        d == MTLCreateSystemDefaultDevice() ? ", the system default" : "");
-                if (!strcmp(object_getClassName(d), "PectinPolarisDevice")) dev = d;
+                if (!strcmp(object_getClassName(d), "WindfallDevice")) dev = d;
             }
             if (!dev) {
-                fprintf(stderr, "Metal lists no PectinPolarisDevice (is the bundle in /Library/GPUBundles, the "
+                fprintf(stderr, "Metal lists no WindfallDevice (is the bundle in /Library/GPUBundles, the "
                                 "kernel the one built after it, and the GPU running?)\n");
                 return 1;
             }
         } else {
             NSString *here = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
-            NSString *path = argc > 1 ? @(argv[1]) : [here stringByAppendingPathComponent:@"PectinPolaris.bundle"];
+            NSString *path = argc > 1 ? @(argv[1]) : [here stringByAppendingPathComponent:@"WindfallMetal.bundle"];
             NSBundle *bundle = [NSBundle bundleWithPath:path];
             NSError *err = nil;
             if (!bundle || ![bundle loadAndReturnError:&err]) {
@@ -1167,11 +1167,11 @@ int main(int argc, char **argv) {
                 return 1;
             }
             printf("Plug-in: %s\n", bundle.bundlePath.UTF8String);
-            Class cls = NSClassFromString(@"PectinPolarisDevice");
+            Class cls = NSClassFromString(@"WindfallDevice");
             io_service_t svc =
-                IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PectinPolarisAccelerator"));
+                IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("WindfallAccelerator"));
             if (!cls || !svc) {
-                fprintf(stderr, "no %s\n", cls ? "PectinPolarisAccelerator" : "PectinPolarisDevice class in the bundle");
+                fprintf(stderr, "no %s\n", cls ? "WindfallAccelerator" : "WindfallDevice class in the bundle");
                 return 1;
             }
             dev = ((id (*)(id, SEL, io_service_t))objc_msgSend)([cls alloc], @selector(initWithAcceleratorPort:), svc);

@@ -66,7 +66,7 @@ diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdg
     FREE(bo);
  }
  
-+bool ac_pectin_bo_spilled(ac_drm_bo bo); /* Windfall's ac_pectin_drm.c: a GTT buffer that landed in VRAM */
++bool ac_windfall_bo_spilled(ac_drm_bo bo); /* Windfall's ac_windfall_drm.c: a GTT buffer that landed in VRAM */
 +
  static void amdgpu_bo_destroy_or_cache(struct radeon_winsys *rws, struct pb_buffer_lean *_buf)
  {
@@ -76,7 +76,7 @@ diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdg
     assert(is_real_bo(bo)); /* slab buffers have a separate vtbl */
  
 -   if (bo->type >= AMDGPU_BO_REAL_REUSABLE)
-+   if (bo->type >= AMDGPU_BO_REAL_REUSABLE && !ac_pectin_bo_spilled(get_real_bo(bo)->bo))
++   if (bo->type >= AMDGPU_BO_REAL_REUSABLE && !ac_windfall_bo_spilled(get_real_bo(bo)->bo))
        pb_cache_add_buffer(&aws->bo_cache, &((struct amdgpu_bo_real_reusable*)bo)->cache_entry);
     else
        amdgpu_bo_destroy(aws, _buf);

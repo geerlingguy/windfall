@@ -166,7 +166,7 @@ typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer>);
 id<MTLDevice> MTLCreateSystemDefaultDevice(void);
 NSArray *MTLCopyAllDevices(void);
 
-// Descriptors: device.m reads them, polaris_metal_test.m creates them.
+// Descriptors: device.m reads them, windfall_metal_test.m creates them.
 @interface MTLHeapDescriptor : NSObject
 @property NSUInteger size;
 @property MTLStorageMode storageMode;

@@ -646,16 +646,16 @@ static struct rwa_buffer *oversize[POOL_MAX];
 static unsigned noversize;
 #ifdef WINDFALL_MIRROR
 #define POOL_BUF (1u << 20) /* small: on a host without snooping, every buffer a submission uses is flushed whole */
-uint64_t ac_pectin_submitted(void); /* these three: ac_pectin_drm.c */
-bool ac_pectin_wait(uint64_t seq);
-bool ac_pectin_done(uint64_t seq);
+uint64_t ac_windfall_submitted(void); /* these three: ac_windfall_drm.c */
+bool ac_windfall_wait(uint64_t seq);
+bool ac_windfall_done(uint64_t seq);
 
 /* A buffer whose frames the GPU has finished, emptied; or, when `wait`, the one that will be first. -1: none. */
 static int pool_reclaim(int wait) {
     int oldest = -1;
     for (unsigned i = 0; i < npool; i++)
         if (!pool[i].open && pool[i].used && (oldest < 0 || pool[i].seq < pool[oldest].seq)) oldest = (int)i;
-    if (oldest < 0 || !(ac_pectin_done(pool[oldest].seq) || (wait && ac_pectin_wait(pool[oldest].seq)))) return -1;
+    if (oldest < 0 || !(ac_windfall_done(pool[oldest].seq) || (wait && ac_windfall_wait(pool[oldest].seq)))) return -1;
     pool[oldest].used = 0;
     return oldest;
 }

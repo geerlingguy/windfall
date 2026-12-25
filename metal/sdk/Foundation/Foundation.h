@@ -47,7 +47,7 @@ Boolean CFStringGetCString(CFStringRef, char *, CFIndex, CFStringEncoding);
 
 @class NSString, NSDictionary, NSError;
 
-@interface NSObject (PectinFoundation)
+@interface NSObject (WindfallFoundation)
 + (instancetype)alloc;
 + (instancetype)new;
 - (instancetype)init;

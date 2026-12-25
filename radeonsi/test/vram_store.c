@@ -46,9 +46,9 @@ static void fill(uint32_t base)
 int main(int argc, char **argv)
 {
    io_connect_t conn;
-   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
+   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("WindfallAccelerator"));
    if (!svc || IOServiceOpen(svc, mach_task_self_, 0, &conn)) {
-      fprintf(stderr, "no PectinPolarisAccelerator\n");
+      fprintf(stderr, "no WindfallAccelerator\n");
       return 1;
    }
    uint64_t in[2] = {BYTES, 0}, off = 0, a = 0, s = 0;

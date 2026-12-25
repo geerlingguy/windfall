@@ -1,5 +1,5 @@
-/* Offline test: run pectin_pm_enable against a simulated register file and the VBIOS dump. */
-#include "pectin_pm.h"
+/* Offline test: run windfall_pm_enable against a simulated register file and the VBIOS dump. */
+#include "windfall_pm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,13 +39,13 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 32; ++i) smc[0x20000 / 4 + i] = 0x30000 + i * 0x800;
     smc[0x20000 / 4 + 0] = 0x00170000; /* Digest.. */
     regs[0x8000 + 0x68 / 4] = 135; /* CG_FDO_CTRL1.FMAX_DUTY100 */
-    struct pectin_pm_host h = {0};
+    struct windfall_pm_host h = {0};
     h.rd = sim_rd; h.wr = sim_wr;
     h.atom = sim_atom_create(bios, n);
     h.atom_exec = sim_atom_exec; h.atom_data = sim_atom_data; h.atom_cmd_rev = sim_atom_cmd;
     h.bios = bios; h.device = 0x67ef; h.revision = 0xcf; h.subsystem_vendor = 0x1682; h.subsystem_device = 0x9460;
     h.vram_width = 128;
-    int r = pectin_pm_enable(&h, 1);
-    printf("pectin_pm_enable -> %d\n", r);
+    int r = windfall_pm_enable(&h, 1);
+    printf("windfall_pm_enable -> %d\n", r);
     return 0;
 }

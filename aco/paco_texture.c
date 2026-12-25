@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * paco_texture: textures for PectinPolaris. Lays a texture out in VRAM and
+ * paco_texture: textures for WindfallMetal. Lays a texture out in VRAM and
  * builds the GFX8, GFX10.3, GFX11 or GFX12 descriptors that kernels compiled by paco_compile read.
  *
  * Every texture is linear (GFX8: GB_TILE_MODE8, ARRAY_LINEAR_ALIGNED; GFX10: ADDR_SW_LINEAR): rows of texels

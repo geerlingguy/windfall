@@ -1,5 +1,5 @@
 /*
- * pectin-aco: compiles a Metal kernel for Polaris (GCN 3, gfx803) into a
+ * windfall-aco: compiles a Metal kernel for an AMD GPU (GFX8 and GFX10 to 12) into a
  * small "PACO" file that `windfall-amdgpu run-kernel` loads into VRAM and
  * dispatches. The compiler itself is paco_compile.c.
  *
@@ -93,9 +93,9 @@ compile_all(const void *bitcode, size_t size, const unsigned local[3], const uin
 static void
 usage(void)
 {
-   fprintf(stderr, "usage: pectin-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--nir] "
+   fprintf(stderr, "usage: windfall-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--nir] "
                    "[--disasm] [--gfx 8|10|11|12] -o OUT.paco\n"
-                   "       pectin-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
+                   "       windfall-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
    exit(2);
 }
 

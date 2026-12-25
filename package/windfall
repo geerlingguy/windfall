@@ -29,8 +29,8 @@ APPLIST=$BUNDLES/addon-apps # addon_slot.h's ADDON_APPS_LIST
 LOG=/var/log/windfall.log
 FLAG=$BUNDLES/windfall-desktop.on
 FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amdgpu
-FILES=(windfall windfall-image windfall-kernel.so windfall-desktop windfall-amdgpu polaris-metal-test desk-agent.sh
-    desk-auto.sh firmware.sha256 VERSION PectinPolaris.bundle AddonDesktop.bundle
+FILES=(windfall windfall-image windfall-kernel.so windfall-desktop windfall-amdgpu windfall-metal-test desk-agent.sh
+    desk-auto.sh firmware.sha256 VERSION WindfallMetal.bundle AddonDesktop.bundle
     WindfallSound.driver WindfallVideo.dylib)
 OPTIONAL=(malum_gpud)
 self=${BASH_SOURCE[0]}
@@ -156,13 +156,15 @@ install_all() {
     work=$(mktemp -d)
     # Everything that can fail comes before the first change to what runs now.
     "$HERE/windfall-image" install "$KERNEL" "$work/kernel" "$HERE/windfall-kernel.so" "$(cat "$HERE/VERSION")" \
-        "$HERE/PectinPolaris.bundle/Contents/MacOS/PectinPolaris" "$HERE/AddonDesktop.bundle/Contents/MacOS/AddonDesktop" \
+        "$HERE/WindfallMetal.bundle/Contents/MacOS/WindfallMetal" "$HERE/AddonDesktop.bundle/Contents/MacOS/AddonDesktop" \
         "$HERE/WindfallSound.driver/Contents/MacOS/WindfallSound"
     stage_kernel "$work/kernel"
     mkdir -p "$ROOT" "$BUNDLES" "$HAL" "$DAEMONS" "$(dirname "$COMMAND")"
     chown root:wheel "$ROOT"
     chmod 755 "$ROOT"
-    fetch_firmware "$ROOT/polaris-fw"
+    # the names until 2026-12
+    [ ! -d "$ROOT/polaris-fw" ] || [ -e "$ROOT/firmware" ] || mv "$ROOT/polaris-fw" "$ROOT/firmware"
+    fetch_firmware "$ROOT/firmware"
     if [ "$HERE" != "$(cd "$ROOT" && pwd)" ]; then
         for f in "${FILES[@]}" "${OPTIONAL[@]}"; do
             [ ! -e "$HERE/$f" ] || put "$HERE/$f" "$ROOT/$f"
@@ -172,7 +174,7 @@ install_all() {
     [ -z "$args" ] || printf '%s\n' "$args" >"$ROOT/gfx-init.args"
     launchd_job "$LABEL" "<string>/usr/local/windfall/windfall</string><string>start</string>"
     launchd_job "$VIDEO" "<string>/usr/local/windfall/windfall-amdgpu</string><string>--fw</string>
-<string>/usr/local/windfall/polaris-fw</string><string>video</string>" \
+<string>/usr/local/windfall/firmware</string><string>video</string>" \
         "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 <key>ProcessType</key><string>Interactive</string>"
     launchd_job "$SOUND" "<string>/usr/local/windfall/windfall-amdgpu</string><string>audio</string>" \
@@ -180,9 +182,10 @@ install_all() {
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 <key>ProcessType</key><string>Interactive</string>"
     ln -sf /usr/local/windfall/windfall "$COMMAND"
-    for f in PectinPolaris AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
+    for f in WindfallMetal AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
     put "$ROOT/WindfallSound.driver" "$HAL/WindfallSound.driver"
     switch_kernel
+    rm -rf "${BUNDLES:?}/PectinPolaris.bundle" "${ROOT:?}/PectinPolaris.bundle" "${ROOT:?}/polaris-metal-test" "${ROOT:?}/polaris-fw"
     # the mirror's login item runs its own copy of desk-auto.sh
     if [ -f "$SUDOERS" ] && [ -n "${SUDO_USER:-}" ]; then
         sudo -H -u "$SUDO_USER" sh "$ROOT/desk-agent.sh" update || echo "windfall: run windfall mirror on again" >&2
@@ -203,7 +206,7 @@ uninstall_all() {
     rm -f "${FLAG:?}" "${COMMAND:?}"
     rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist" "${DAEMONS:?}/${SOUND:?}.plist" \
         "${DAEMONS:?}/${VIDEO:?}.plist" "${DAEMONS:?}/${APPS:?}.plist" "${APPLIST:?}"
-    rm -rf "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${ROOT:?}"
+    rm -rf "${BUNDLES:?}/WindfallMetal.bundle" "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${ROOT:?}"
     echo "Removed. Restart to finish."
 }
 
@@ -223,7 +226,7 @@ start_card() {
     echo "$(date '+%F %T') starting the card"
     # shellcheck disable=SC2046 # the file holds several arguments
     # card.txt: what the desktop's renderer has to know about a Navi card, which needs no recording
-    ./windfall-amdgpu gfx-init --fw polaris-fw --card card.txt ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
+    ./windfall-amdgpu gfx-init --fw firmware --card card.txt ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
 }
 
 mirror() { # on|off, for the user who ran sudo
@@ -292,8 +295,8 @@ serve_apps() { # launchd's job: a renderer for each app, as nobody
     cd "$ROOT"
     # The desktop has 160 MiB of the VRAM that the CPU reaches: 1 GiB on Navi cards, often only 256 MiB on Polaris, so
     # little for each app. One that gets none is drawn by the Pi's GPU.
-    exec /usr/bin/env RWA_RADEONSI=/dev/null AC_DRM_REPLAY="$ROOT/card.rec" AC_PECTIN_CARD="$ROOT/card.txt" \
-        AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=64 AC_PECTIN_HIGH_MB=512 AC_PECTIN_GTT_MB=16 \
+    exec /usr/bin/env RWA_RADEONSI=/dev/null AC_DRM_REPLAY="$ROOT/card.rec" AC_WINDFALL_CARD="$ROOT/card.txt" \
+        AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=64 AC_WINDFALL_HIGH_MB=512 AC_WINDFALL_GTT_MB=16 \
         MESA_SHADER_CACHE_DIR="$ROOT/appcache" "$ROOT/malum_gpud" --apps
 }
 

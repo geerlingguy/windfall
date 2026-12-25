@@ -27,8 +27,8 @@ xcrun clang -arch arm64 -mmacosx-version-min=14.0 -std=gnu11 -O2 -Wall -Wextra -
     "$HERE/windfall-image.c" -o "$OUT/windfall-image"
 cp "$PROJECT/build/pi5-module/windfall-kernel.so" "$HERE/windfall" "$HERE/firmware.sha256" \
     "$PROJECT/renderer/desktop/windfall-desktop" "$PROJECT/amdgpu/desk-agent.sh" "$PROJECT/amdgpu/desk-auto.sh" \
-    "$PROJECT/build/polaris-metal/polaris-metal-test" "$PROJECT/LICENSE" "$PROJECT/LICENSE-MIT" "$OUT/"
-cp -R "$PROJECT/build/polaris-metal/PectinPolaris.bundle" "$PROJECT/build/addon-desktop/AddonDesktop.bundle" "$OUT/"
+    "$PROJECT/build/windfall-metal/windfall-metal-test" "$PROJECT/LICENSE" "$PROJECT/LICENSE-MIT" "$OUT/"
+cp -R "$PROJECT/build/windfall-metal/WindfallMetal.bundle" "$PROJECT/build/addon-desktop/AddonDesktop.bundle" "$OUT/"
 echo "$VERSION" >"$OUT/VERSION"
 # macOS's own metadata files would end up in the bundles
 COPYFILE_DISABLE=1 tar -C "$PROJECT/build" -czf "$PROJECT/build/windfall-pi5.tar.gz" windfall-pi5
