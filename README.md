@@ -12,7 +12,7 @@ and the Ampere Altra (Malum).
 
 | Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Pi 5, PRO W7700 16 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB | Ampere Altra, RX 9070 XT 16 GB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [93373](https://browser.geekbench.com/v7/gpu/540574) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) | [158304](https://browser.geekbench.com/v7/gpu/540763) |
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [90340](https://browser.geekbench.com/v7/gpu/538681) | [93373](https://browser.geekbench.com/v7/gpu/540574) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) | [158304](https://browser.geekbench.com/v7/gpu/540763) |
 | Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 1360.6 | 423.9 | 1179.5 | 1382.9 | 2534.2 |
 | Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 109.8 | 62.7 | 123.8 | 128.9 | 182.8 |
 | Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | About 60 | 57-58 | 57-59 | 56-59 | 57-58 |
