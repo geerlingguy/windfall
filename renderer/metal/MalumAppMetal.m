@@ -1527,8 +1527,9 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     dispatch_async(_queue->_work, ^{ [self execute]; });
     if (n) os_unfair_lock_unlock(&_queue->_commit);
 }
-- (void)commitAndWaitUntilSubmitted { [self commit]; }
-- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
+/* Core Animation hands a surface to the window server after these: see -execute for why that has to wait */
+- (void)commitAndWaitUntilSubmitted { [self commit]; [self waitUntilScheduled]; }
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commitAndWaitUntilSubmitted]; return YES; }
 - (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from one of its own handlers */
