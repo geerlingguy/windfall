@@ -2943,21 +2943,145 @@ emit_imageblock_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigne
    return false;
 }
 
-/* Numeric conversion between kinds 'f'/'s'/'u' (source k, destination dk)
- * and a destination bit size; bool (1-bit) on either side as Metal does it. */
+/* a vector index: bools are 0 and 1 */
 static nir_def *
-convert(nir_builder *b, nir_def *x, char k, char dk, unsigned bits)
+index32(nir_builder *b, nir_def *i)
+{
+   return i->bit_size == 1 ? nir_b2i32(b, i) : nir_u2u32(b, i);
+}
+
+/* Clamp the integer x (signed if k is 's') to a dk integer of the given size. */
+static nir_def *
+clamp_int(nir_builder *b, nir_def *x, char k, char dk, unsigned bits)
+{
+   const unsigned n = x->bit_size;
+   if (k == 's' && dk == 's')
+      return bits >= n ? x : nir_iclamp(b, x, nir_imm_intN_t(b, u_intN_min(bits), n), nir_imm_intN_t(b, u_intN_max(bits), n));
+   if (k == 's')
+      x = nir_imax(b, x, nir_imm_intN_t(b, 0, n));
+   const unsigned top = dk == 's' ? bits - 1 : bits;   /* value bits */
+   return top >= n ? x : nir_umin(b, x, nir_imm_intN_t(b, u_uintN_max(top), n));
+}
+
+/* Float to integer as Metal does it: clamped to the type, NaN is 0. */
+static nir_def *
+float_to_int(nir_builder *b, nir_def *x, char dk, unsigned bits)
+{
+   if (nir_def_is_const(x)) {   /* NIR's folding doesn't clamp */
+      nir_const_value v[NIR_MAX_VEC_COMPONENTS] = { 0 };
+      for (unsigned i = 0; i < x->num_components; i++) {
+         const double f = nir_const_value_as_float(nir_def_as_load_const(x)->value[i], x->bit_size);
+         const double lo = dk == 's' ? -ldexp(1, bits - 1) : 0, hi = ldexp(1, dk == 's' ? bits - 1 : bits);
+         uint64_t n = 0;
+         if (f >= hi)
+            n = dk == 's' ? (uint64_t)u_intN_max(bits) : u_uintN_max(bits);
+         else if (f <= lo)
+            n = dk == 's' ? (uint64_t)u_intN_min(bits) : 0;
+         else if (f == f)
+            n = f < 0 ? (uint64_t)(int64_t)f : (uint64_t)f;
+         v[i] = nir_const_value_for_raw_uint(n & u_uintN_max(bits), bits);
+      }
+      return nir_build_imm(b, x->num_components, bits, v);
+   }
+   if (bits < 32)   /* the 32-bit conversion clamps by itself */
+      return nir_u2uN(b, clamp_int(b, dk == 's' ? nir_f2i32(b, x) : nir_f2u32(b, x), dk, dk, bits), bits);
+   return dk == 's' ? nir_f2iN(b, x, bits) : nir_f2uN(b, x, bits);
+}
+
+/* the float after x, away from zero */
+static nir_def *
+next_away(nir_builder *b, nir_def *x)
+{
+   return nir_iadd_imm(b, x, 1);
+}
+
+/* Integer to float, rounded toward zero ('z'), up ('p') or down ('n'). */
+static nir_def *
+int_to_float_round(nir_builder *b, nir_def *x, char k, unsigned bits, char round)
+{
+   if (x->bit_size < 32)
+      x = k == 's' ? nir_i2i32(b, x) : nir_u2u32(b, x);
+   nir_def *neg = k == 's' ? nir_ilt_imm(b, x, 0) : nir_imm_false(b);
+   if (neg->num_components != x->num_components)
+      neg = nir_replicate(b, neg, x->num_components);
+   nir_def *m = k == 's' ? nir_iabs(b, x) : x;
+   /* drop the bits that don't fit in 24, so the conversion is exact */
+   nir_def *extra = nir_imax_imm(b, nir_iadd_imm(b, nir_ufind_msb(b, m), -23), 0);
+   nir_def *cut = nir_ishl(b, nir_ushr(b, m, extra), extra);
+   nir_def *f = nir_u2f32(b, cut), *inexact = nir_ine(b, cut, m);
+   if (bits == 16) {
+      nir_def *h = nir_f2f16_rtz(b, f);
+      inexact = nir_ior(b, inexact, nir_fneu(b, nir_f2f32(b, h), f));
+      f = h;
+   }
+   if (round != 'z')
+      f = nir_bcsel(b, nir_iand(b, inexact, round == 'n' ? neg : nir_inot(b, neg)), next_away(b, f), f);
+   return nir_bcsel(b, neg, nir_fneg(b, f), f);
+}
+
+/* Numeric conversion between kinds 'f'/'s'/'u' (source k, destination dk)
+ * and a destination bit size; bool (1-bit) on either side as Metal does it.
+ * round is the name's rounding mode, .rte .rtz .rtp .rtn: 'e' 'z' 'p' 'n', or 0. */
+static nir_def *
+convert_round(nir_builder *b, nir_def *x, char k, char dk, unsigned bits, char round, bool sat)
 {
    if (bits == 1)
       return k == 'f' ? nir_fneu(b, x, nir_imm_floatN_t(b, 0, x->bit_size))
                       : nir_ine(b, x, nir_imm_intN_t(b, 0, x->bit_size));
    if (x->bit_size == 1)
       return dk == 'f' ? nir_b2fN(b, x, bits) : nir_b2iN(b, x, bits);
-   if (k == 'f')
-      return dk == 'f' ? nir_f2fN(b, x, bits) : dk == 's' ? nir_f2iN(b, x, bits) : nir_f2uN(b, x, bits);
-   if (dk == 'f')
+   if (k == 'f' && dk == 'f') {
+      if (bits != 16 || x->bit_size != 32 || !round)
+         return nir_f2fN(b, x, bits);
+      if (round == 'e')
+         return nir_f2f16_rtne(b, x);
+      nir_def *h = nir_f2f16_rtz(b, x), *back = nir_f2f32(b, h);
+      return round == 'z' ? h : nir_bcsel(b, round == 'p' ? nir_flt(b, back, x) : nir_flt(b, x, back), next_away(b, h), h);
+   }
+   if (k == 'f') {
+      x = round == 'e' ? nir_fround_even(b, x) : round == 'p' ? nir_fceil(b, x) : round == 'n' ? nir_ffloor(b, x) : x;
+      return float_to_int(b, x, dk, bits);
+   }
+   if (dk == 'f') {
+      if (round && round != 'e')
+         return int_to_float_round(b, x, k, bits, round);
       return k == 's' ? nir_i2fN(b, x, bits) : nir_u2fN(b, x, bits);
+   }
+   if (sat)
+      x = clamp_int(b, x, k, dk, bits);
    return k == 's' ? nir_i2iN(b, x, bits) : nir_u2uN(b, x, bits);
+}
+
+static nir_def *
+convert(nir_builder *b, nir_def *x, char k, char dk, unsigned bits)
+{
+   return convert_round(b, x, k, dk, bits, 0, false);
+}
+
+/* The whole number n / (2^bits - 1), correctly rounded as Apple's GPUs do it: a product with the reciprocal is often
+ * one bit off (checked for every n up to 16 bits). */
+static nir_def *
+norm_div(nir_builder *b, nir_def *n, unsigned bits)
+{
+   const double near = ldexp(1, -(int)bits);
+   const unsigned old = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_no_fast_math;
+   nir_def *r = nir_fadd(b, nir_fmul_imm(b, n, near), nir_fmul_imm(b, n, 1.0 / (ldexp(1, bits) - 1) - near));
+   b->fp_math_ctrl = old;
+   return r;
+}
+
+/* the nearest of the 4096 steps Apple's sRGB conversions work in */
+static nir_def *
+unorm12(nir_builder *b, nir_def *x)
+{
+   return norm_div(b, nir_fround_even(b, nir_fmul_imm(b, x, 4095.0)), 12);
+}
+
+static nir_def *
+unpack_unorm8(nir_builder *b, nir_def *x)
+{
+   return norm_div(b, nir_u2f32(b, nir_unpack_bits(b, x, 8)), 8);
 }
 
 /* Widen narrow (16-bit / 8-bit) values to 32-bit for V3D subgroup shuffles/reductions
@@ -3573,6 +3697,13 @@ emit_simd_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned narg
       bool is_float = false, is_signed = false;
       simd_type_flags(strchr(base, '.'), &is_float, &is_signed);
       const unsigned orig_bits = val->bit_size;
+      if (is_quad) {
+         /* the first active lane of these four, which need not be lane 0 */
+         nir_def *base4 = nir_iand_imm(b, nir_load_subgroup_invocation(b), ~3u);
+         nir_def *active = nir_iand_imm(b, nir_ushr(b, nir_ballot(b, 1, 32, nir_imm_true(b)), base4), 0xf);
+         set_def(c, inst, emit_simd_shuffle(b, val, nir_iadd(b, base4, nir_find_lsb(b, active)), is_float));
+         return true;
+      }
       nir_def *w = subgroup_widen(b, val, is_float, is_signed);
       nir_def *res;
       if (w->num_components == 1) {
@@ -3637,8 +3768,8 @@ emit_simd_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned narg
       bool is_float = false, is_signed = false;
       simd_type_flags(strchr(base, '.'), &is_float, &is_signed);
       nir_def *lane = nir_load_subgroup_invocation(b);
-      /* modulo is always a power of 2 in Metal (2, 4, 8, 16, 32); clamp to subgroup size 16 */
-      mod = nir_umin(b, mod, nir_imm_int(b, 16));
+      /* modulo is always a power of 2 in Metal (2, 4, 8, 16, 32) */
+      mod = nir_umin(b, mod, nir_u2u32(b, nir_load_subgroup_size(b)));
       nir_def *mask = nir_iadd_imm(b, mod, -1);
       nir_def *local = nir_iand(b, lane, mask);
       nir_def *chunk_base = nir_isub(b, lane, local);
@@ -4615,12 +4746,33 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       const char *q = strchr(name + 14, '.');
       const char sk = q ? q[1] : 0;
       if ((dk == 'f' || dk == 's' || dk == 'u') && (sk == 'f' || sk == 's' || sk == 'u')) {
-         set_def(c, inst, convert(b, a[0], sk, dk, result_bits(LLVMTypeOf(inst))));
+         const char *r = strstr(q, ".rt");
+         set_def(c, inst, convert_round(b, a[0], sk, dk, result_bits(LLVMTypeOf(inst)), r ? r[3] : 0,
+                                        strstr(q, ".sat") != NULL));
          return;
       }
    }
+   if (starts(name, "air.unpack.unorm4x8.srgb.")) {   /* alpha is linear */
+      nir_def *v = unpack_unorm8(b, nir_u2u32(b, a[0]));
+      /* Apple's GPUs decode to 12 bits */
+      nir_def *rgb = nir_format_srgb_to_linear(b, nir_trim_vector(b, v, 3));
+      rgb = unorm12(b, rgb);
+      d = nir_vector_insert_imm(b, nir_pad_vec4(b, rgb), nir_channel(b, v, 3), 3);
+      if (result_bits(LLVMTypeOf(inst)) == 16)
+         d = nir_f2f16(b, d);
+      set_def(c, inst, d);
+      return;
+   }
+   if (starts(name, "air.pack.unorm4x8.srgb.")) {
+      nir_def *v = a[0]->bit_size == 16 ? nir_f2f32(b, a[0]) : a[0];
+      /* Apple's GPUs encode the nearest of 4096 steps; the halfway points of the table lie a little low (M3 Max) */
+      nir_def *rgb = nir_format_linear_to_srgb(b, unorm12(b, nir_fsat(b, nir_trim_vector(b, v, 3))));
+      rgb = nir_fdiv_imm(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, rgb, 255.0), 0.5008)), 255.0);
+      set_def(c, inst, nir_pack_unorm_4x8(b, nir_vector_insert_imm(b, nir_pad_vec4(b, rgb), nir_channel(b, v, 3), 3)));
+      return;
+   }
    if (starts(name, "air.unpack.unorm4x8.")) {
-      d = nir_unpack_unorm_4x8(b, nir_u2u32(b, a[0]));
+      d = unpack_unorm8(b, nir_u2u32(b, a[0]));
       if (result_bits(LLVMTypeOf(inst)) == 16)
          d = nir_f2f16(b, d);
       set_def(c, inst, d);
@@ -4670,7 +4822,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    } else if (starts(name, "air.pack.snorm4x8."))
       d = nir_pack_snorm_4x8(b, a[0]->bit_size == 16 ? nir_f2f32(b, a[0]) : a[0]);
    else if (starts(name, "air.unpack.snorm4x8.")) {
-      d = nir_unpack_snorm_4x8(b, nir_u2u32(b, a[0]));
+      d = nir_fmax(b, norm_div(b, nir_i2f32(b, nir_unpack_bits(b, nir_u2u32(b, a[0]), 8)), 7), nir_imm_float(b, -1.0f));
       if (result_bits(LLVMTypeOf(inst)) == 16)
          d = nir_f2f16(b, d);
    } else if (!strcmp(name, "air.extract_bits.u.i32")) {
@@ -5334,7 +5486,7 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       }
       set_def(c, inst, LLVMIsAConstantInt(idx)
                           ? nir_channel(b, v, (unsigned)LLVMConstIntGetZExtValue(idx))
-                          : nir_vector_extract(b, v, nir_u2u32(b, getd(c, idx))));
+                          : nir_vector_extract(b, v, index32(b, getd(c, idx))));
       break;
    }
    case LLVMInsertElement: {
@@ -5350,7 +5502,7 @@ emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs)
       }
       set_def(c, inst, LLVMIsAConstantInt(idx)
                           ? nir_vector_insert_imm(b, v, s, (unsigned)LLVMConstIntGetZExtValue(idx))
-                          : nir_vector_insert(b, v, s, nir_u2u32(b, getd(c, idx))));
+                          : nir_vector_insert(b, v, s, index32(b, getd(c, idx))));
       break;
    }
    case LLVMShuffleVector: {
