@@ -15,10 +15,17 @@ static void app_log(const char *what) { (void)what; note("gave-up"); }
 #define ravyn_invoke_block1(block, arg) ((void)(block), note("scheduled"))
 #define dispatch_async(...) ((void)0)
 
+#define MA_ORDER_LOCK() ((void)0)
+#define MA_ORDER_UNLOCK() ((void)0)
+#define MA_ORDER_SLEEP(at, seen, ns) ((void)(seen))
+#define MA_ORDER_WAKE(at) ((void)0)
+#define MA_ORDER_NOW() 0
+#include "../metal/malum_app_order.h"
+
 @interface Thing : Object { @public void *_surface; } @end
 @implementation Thing
 - (BOOL)respondsToSelector:(SEL)s { return class_respondsToSelector(object_getClass(self), s); }
-- (void)present { note("present"); }
+- (void)present { note(gOrder.first ? "present(others still wait)" : "present"); }
 @end
 @interface MalumAppTexture : Thing @end
 @implementation MalumAppTexture
@@ -29,6 +36,10 @@ static void app_log(const char *what) { (void)what; note("gave-up"); }
 @implementation Event
 - (BOOL)wait:(uint64_t)v ms:(uint64_t)ms { return v == 0 || strstr(seen, "scheduled") != NULL; }
 - (void)setSignaledValue:(uint64_t)v { note("signal"); }
+@end
+
+@interface Queue : Object { @public uint32_t _stalled; } @end
+@implementation Queue
 @end
 
 struct app_act { size_t at; int kind; Event *event; uint64_t value; };
@@ -43,6 +54,8 @@ struct app_act { size_t at; int kind; Event *event; uint64_t value; };
     Thing *_refs[2];
     uint8_t _wrote[2];
     struct app_act _acts[1];
+    struct ma_order _order;
+    Queue *_queue;
 }
 @end
 @implementation Commands
@@ -62,9 +75,11 @@ static void check(const char *name, int surface, int wrote, int kind, uint64_t v
     c->_refs[1] = t, c->_wrote[1] = wrote, c->_nrefs = 2;
     c->_status = 2, c->_nsched = c->_npresent = 1, c->_present[0] = t, c->_n = 16;
     if (kind >= 0) c->_nacts = 1, c->_acts[0] = (struct app_act){8, kind, e, value};
+    c->_queue = make("Queue");
+    ma_order_add(&c->_order, &c->_queue->_stalled, &(struct ma_order_use){7, wrote}, surface);
     seen[0] = 0;
     [c execute];
-    int ok = !strcmp(seen, want) && c->_status == 4 && c->_freed == 1;
+    int ok = !strcmp(seen, want) && c->_status == 4 && c->_freed == 1 && !c->_queue->_stalled;
     printf("%s %s: %s\n", ok ? "ok  " : "FAIL", name, seen);
     failed |= !ok;
 }

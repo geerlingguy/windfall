@@ -76,6 +76,7 @@ exports:
       - _getenv
       - _getprogname
       - _mach_task_self_
+      - _mach_port_deallocate
       - _os_log_type_enabled
       - __os_log_default
       - __os_log_impl
@@ -210,6 +211,7 @@ exports:
     symbols:
       - _IOSurfaceCreate
       - _IOSurfaceGetID
+      - _IOSurfaceLookupFromMachPort
       - _IOSurfaceGetSeed
       - _IOSurfaceLock
       - _IOSurfaceUnlock
