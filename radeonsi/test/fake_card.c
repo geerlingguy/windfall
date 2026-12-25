@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
- * fake_card: stands in for macOS's IOKit, Windfall's kernel module and a Navi 22, 32 or 48 card (as AC_PECTIN_CARD says), so that radeonsi over
- * ac_pectin_drm.c runs on any Linux machine (radeonsi/build.sh linux). It has the memory (VRAM and the host window at
+ * fake_card: stands in for macOS's IOKit, Windfall's kernel module and a Navi 22, 32 or 48 card (as AC_WINDFALL_CARD says), so that radeonsi over
+ * ac_windfall_drm.c runs on any Linux machine (radeonsi/build.sh linux). It has the memory (VRAM and the host window at
  * the addresses the page table gives them) and reads the command buffers as the card's command processor would: every
  * packet must be whole and known, and every address must be in that memory. It follows waits, fences, writes and copies,
  * but runs no shaders and draws nothing: a program's pixels stay as they were.
@@ -372,7 +372,7 @@ int IOServiceOpen(unsigned service, unsigned task, uint32_t type, unsigned *conn
       vram = map(VRAM_BYTES);
       host = map(HOST_BYTES);
       char line[32] = "";
-      FILE *card = getenv("AC_PECTIN_CARD") ? fopen(getenv("AC_PECTIN_CARD"), "r") : NULL;
+      FILE *card = getenv("AC_WINDFALL_CARD") ? fopen(getenv("AC_WINDFALL_CARD"), "r") : NULL;
       if (card) {
          if (fgets(line, sizeof(line), card))
             sscanf(line, "gc_version %u", &gfx);

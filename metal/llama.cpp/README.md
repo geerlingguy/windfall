@@ -8,9 +8,9 @@ environment variables:
 - `GGML_METAL_DEVICE_NAME=<text>`: use the first Metal device whose name
   contains the text, for example `RX 460`.
 - `GGML_METAL_SIMDGROUP_REDUCTION=1`: use the kernels that need 32-wide
-  `simd_*` operations, which PectinPolaris provides.
+  `simd_*` operations, which WindfallMetal provides.
 - `GGML_METAL_SIMDGROUP_MM=1`: use the matrix-matrix kernels (`kernel_mul_mm_*`,
-  flash attention) that need 8x8 `simdgroup_matrix` operations. PectinPolaris
+  flash attention) that need 8x8 `simdgroup_matrix` operations. WindfallMetal
   spreads each matrix over a 32-lane SIMD-group as Apple GPUs do and multiplies
   through subgroup shuffles. Without it, prompts run through matrix-vector
   kernels one row at a time.
@@ -26,12 +26,12 @@ environment variables:
 cd ~/llama.cpp && git apply ~/ggml-metal-device.patch && \
 cp ~/mul_mm_gcn.metal ggml/src/ggml-metal/kernels/ && \
 cmake --build build -j4 --target llama-bench llama-simple
-sudo ./windfall-amdgpu gfx-init --fw polaris-fw
+sudo ./windfall-amdgpu gfx-init --fw firmware
 GGML_METAL_DEVICE_NAME="RX 460" GGML_METAL_SIMDGROUP_REDUCTION=1 GGML_METAL_NO_RESIDENCY=1 \
   ./build/bin/llama-bench -m model.gguf -ngl 99
 ```
 
-`pi-round.sh` (copied to the Pi as `~/pectin-round.sh`) runs the usual test
+`pi-round.sh` (copied to the Pi as `~/pi-round.sh`) runs the usual test
 steps there; its `llama-mm` step adds the `GGML_METAL_SIMDGROUP_MM` change to
 an already patched checkout and rebuilds it.
 
@@ -71,7 +71,7 @@ itself. For the fastest demo, open the page on another computer.
 
 `sweep.sh` compiles every ggml Metal kernel on the Mac and lists the failures
 grouped by reason. It uses the Mac's own Metal to turn llama.cpp's embedded
-kernel sources into AIR (no Xcode needed), then PectinPolaris's compiler on
+kernel sources into AIR (no Xcode needed), then WindfallMetal's compiler on
 each kernel. It runs nothing on the GPU, so it needs no reboot:
 
 ```

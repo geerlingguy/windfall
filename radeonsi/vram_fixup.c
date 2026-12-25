@@ -18,7 +18,7 @@
 static uintptr_t vram_lo, vram_hi;
 void vram_fixup_install(void *base, uint64_t size);
 static struct sigaction previous;
-static unsigned long fixups, log_left; /* AC_PECTIN_FIXUP_LOG=N: report the first N fixups on stderr */
+static unsigned long fixups, log_left; /* AC_WINDFALL_FIXUP_LOG=N: report the first N fixups on stderr */
 
 static uint64_t *xreg(mcontext_t mc, unsigned r, bool sp)
 {
@@ -239,8 +239,8 @@ void vram_fixup_install(void *base, uint64_t size)
 {
    vram_lo = (uintptr_t)base;
    vram_hi = vram_lo + size;
-   if (getenv("AC_PECTIN_FIXUP_LOG"))
-      log_left = strtoul(getenv("AC_PECTIN_FIXUP_LOG"), NULL, 0);
+   if (getenv("AC_WINDFALL_FIXUP_LOG"))
+      log_left = strtoul(getenv("AC_WINDFALL_FIXUP_LOG"), NULL, 0);
    struct sigaction sa;
    memset(&sa, 0, sizeof(sa));
    sa.sa_sigaction = on_sigbus;

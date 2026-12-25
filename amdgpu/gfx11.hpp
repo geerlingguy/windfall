@@ -7,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 
 // Radeon PRO W7700. The RX 7700 XT and 7800 XT (747e) have the same chip, but nobody has tried them.
 inline bool is_navi32(uint16_t deviceId) { return deviceId == 0x7470; }
@@ -52,4 +52,4 @@ struct VideoBlock {
 std::unique_ptr<VideoBlock> gfx11_video(const Bus &bus, const char *fwDir);
 int gfx11_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 
-} // namespace pectin::amdgpu
+} // namespace windfall::amdgpu

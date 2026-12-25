@@ -3,11 +3,11 @@
  * si_probe: radeonsi on the RX 460 without WindowServer. Makes a screen and a context, clears a buffer and a
  * texture on the GPU and reads them back.
  *
- *   si_probe DEVICE      (Linux: /dev/dri/renderD128; macOS: any file, the card comes from PectinPolarisAccelerator)
+ *   si_probe DEVICE      (Linux: /dev/dri/renderD128; macOS: any file, the card comes from WindfallAccelerator)
  *
  * Built with SI_RECORD on Linux, it also writes every reply of amdgpu that radeonsi's start-up asks for to
  * $AC_DRM_RECORD (link with --wrap for each ac_drm_query function below), and the radeon_info that results to
- * $AC_DRM_RECORD.info. ac_pectin_drm.c replays those replies on macOS, where no amdgpu answers.
+ * $AC_DRM_RECORD.info. ac_windfall_drm.c replays those replies on macOS, where no amdgpu answers.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -582,9 +582,9 @@ int main(int argc, char **argv)
    pipe_resource_reference(&buf, NULL);
    ctx->destroy(ctx);
    screen->destroy(screen);
-   extern unsigned ac_pectin_hangs(void) __attribute__((weak));
-   if (ac_pectin_hangs && ac_pectin_hangs()) {
-      printf("GPU hangs (waits that gave up): %u\n", ac_pectin_hangs());
+   extern unsigned ac_windfall_hangs(void) __attribute__((weak));
+   if (ac_windfall_hangs && ac_windfall_hangs()) {
+      printf("GPU hangs (waits that gave up): %u\n", ac_windfall_hangs());
       fails++;
    }
    printf("RESULT: %s\n", fails ? "FAIL" : "all checks passed");

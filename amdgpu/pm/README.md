@@ -7,12 +7,12 @@ powerplay (`drivers/gpu/drm/amd/pm/powerplay`), unmodified. `fetch.sh` downloads
 the files listed in `linux-v6.18.sha256` into `build/linux-pm-v6.18`, and
 `../build.sh` compiles them.
 
-- `pectin_pm.c`: stands in for amdgpu (device structure, CGS register access,
+- `windfall_pm.c`: stands in for amdgpu (device structure, CGS register access,
   ATOM entry points) and runs powerplay's init steps. See its header comment for
   what differs from amdgpu (no AVFS, no PCIe DPM, no display reported, PCIe
   width capped at the trained width).
 - `shim/`: the kernel and amdgpu headers powerplay includes, reduced to what it uses.
-- `pectin_pm_dump.c`: prints the PowerPlay levels and the DPM table sent to the SMC.
+- `windfall_pm_dump.c`: prints the PowerPlay levels and the DPM table sent to the SMC.
 - `stubs_other.c`: symbols for SMU families and features that are not built.
 - `pm_sim.c`, `pm_sim_atom.cpp`: an offline run against a VBIOS dump and a fake
   register file, to check table parsing without a card. Build by hand, e.g.

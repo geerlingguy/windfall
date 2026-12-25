@@ -40,9 +40,9 @@ static IMP swap(SEL s, IMP n) { return method_setImplementation(class_getInstanc
 
 int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> dev = nil;
-    for (id<MTLDevice> d in MTLCopyAllDevices()) { printf("device: %s\n", d.name.UTF8String); if ([NSStringFromClass([d class]) containsString:@"PectinPolaris"]) dev = d; }
+    for (id<MTLDevice> d in MTLCopyAllDevices()) { printf("device: %s\n", d.name.UTF8String); if ([NSStringFromClass([d class]) containsString:@"WindfallMetal"]) dev = d; }
     if (!dev) { printf("no RX device\n"); return 1; }
-    C = objc_getClass("PectinPolarisBuffer");
+    C = objc_getClass("WindfallBuffer");
     oContents = swap(@selector(contents), (IMP)myContents);
     oWrote = swap(sel_registerName("gpuWroteFrom:to:"), (IMP)myWrote);
     oDealloc = swap(sel_registerName("dealloc"), (IMP)myDealloc);

@@ -1407,7 +1407,7 @@ store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align)
    if (val->bit_size == 1)
       val = nir_b2i8(b, val);
    if (p->cand) {
-      /* a back end with real buffer addresses (mf_air_keep_int64: PectinPolaris looks
+      /* a back end with real buffer addresses (mf_air_keep_int64: WindfallMetal looks
        * the slot up in its binding table) takes the buffer number as a run-time value,
        * so the store goes straight to the chosen buffer. llama.cpp's gated delta net
        * picks its state output this way: fused ? dst_fuse : dst + attn_size. */
@@ -3962,7 +3962,7 @@ hyperbolic(nir_builder *b, nir_def *v, char which)
  * c and c + 1 from c = ((l >> 3) & 1) * 4 + (l & 1) * 2.
  *
  * A multiply gathers each lane's row of A and columns of B with subgroup
- * shuffles (needs real 32-lane SIMD-groups: kept subgroup ops, as PectinPolaris
+ * shuffles (needs real 32-lane SIMD-groups: kept subgroup ops, as WindfallMetal
  * compiles them). Shuffled rows and columns are reused while the same block
  * multiplies the same matrix again (ggml's mul_mm multiplies each A by two Bs). */
 #define SGMAT_CACHE 16

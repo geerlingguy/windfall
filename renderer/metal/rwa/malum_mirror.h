@@ -8,7 +8,7 @@
 #include "rx_scanout.h"
 #include <mach/mach_time.h>
 
-unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc); /* ac_pectin_drm.c */
+unsigned ac_windfall_scanout_alloc(uint64_t bytes, uint64_t *mc); /* ac_windfall_drm.c */
 
 static struct {
     int state; /* 0: not set up, 1: ready, -1: cannot */
@@ -64,10 +64,10 @@ static int mirror_promised(void) {
 /* After a present. ahead: the next one may be answered early. */
 static void mirror_settle(int ahead) {
     static double at;
-    static int late; /* /private/tmp/pectin_rx_scanout_late: answer when done, to compare */
+    static int late; /* /private/tmp/windfall_rx_scanout_late: answer when done, to compare */
     if (now_ms() - at > 500) {
         at = now_ms();
-        late = access("/private/tmp/pectin_rx_scanout_late", F_OK) == 0;
+        late = access("/private/tmp/windfall_rx_scanout_late", F_OK) == 0;
     }
     pthread_mutex_lock(&prom.mu);
     prom.waiting = 0;
@@ -106,7 +106,7 @@ static int mirror_setup(const struct tex *e) {
     const unsigned pitch = (e->w * 4 + 255) & ~255u, step = (pitch * e->h + (1u << 20) - 1) >> 20; /* MiB each */
     uint64_t mc = 0;
     mir.state = -1;
-    const unsigned at = ac_pectin_scanout_alloc((uint64_t)step * RV_RXS_BUFFERS << 20, &mc);
+    const unsigned at = ac_windfall_scanout_alloc((uint64_t)step * RV_RXS_BUFFERS << 20, &mc);
     if (!at) {
         printf("mirror: no VRAM for %u scanout buffers\n", RV_RXS_BUFFERS);
         return 0;
@@ -183,7 +183,7 @@ static int mirror_ahead(void) {
 
 /* At most two frames wait for the GPU: more would only add delay */
 static void mirror_pace(void) {
-    if (mir.shown[0]) ac_pectin_wait(mir.shown[0]);
+    if (mir.shown[0]) ac_windfall_wait(mir.shown[0]);
 }
 
 /* Publish this screen, of which x, y, w, h changed since its last present. With `fence`, without waiting for the GPU:
@@ -245,7 +245,7 @@ static int mirror_present(const struct tex *e, uint32_t surface, unsigned x, uns
     }
     if (fence) {
         rwa_submit(dev);
-        *fence = ac_pectin_submitted();
+        *fence = ac_windfall_submitted();
         mir.shown[0] = mir.shown[1], mir.shown[1] = *fence;
     }
     RvRxsFrame *r = &f->ring[seq % RV_RXS_RING];

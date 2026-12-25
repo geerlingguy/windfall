@@ -60,7 +60,7 @@ struct cs_section_def {
 #define VM_L2_CNTL4_DEFAULT 0x000000c1
 #define VM_L2_CNTL5_DEFAULT 0x00003fe0
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 namespace {
 
 static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64);
@@ -1478,4 +1478,4 @@ int gfx12_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     return print_metrics(g) ? 0 : 1;
 }
 
-} // namespace pectin::amdgpu
+} // namespace windfall::amdgpu

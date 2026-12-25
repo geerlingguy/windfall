@@ -31,7 +31,7 @@
  *  - Completion is polled; no interrupts.
  */
 #include "gfx8.hpp"
-#include "pm/pectin_pm.h"
+#include "pm/windfall_pm.h"
 #include "paco.h"
 #include "windfall_gfx10_pm4.h"
 
@@ -44,7 +44,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 namespace {
 
 enum : uint32_t {
@@ -276,7 +276,7 @@ constexpr uint32_t kRingBytes = 16u << 10; // 4096 dwords
 constexpr uint64_t kRingOffset = 0;        // 256-byte aligned (CP_RB0_BASE is addr >> 8)
 constexpr uint64_t kWritebackOffset = 64u << 10;
 constexpr uint64_t kRptrSlot = 0, kWptrPollSlot = 8, kWriteDataSlot = 64, kFenceSlot = 128,
-                   kKernelFenceSlot = 192; // bytes into writeback; the last is PectinPolarisAccelerator's
+                   kKernelFenceSlot = 192; // bytes into writeback; the last is WindfallAccelerator's
 constexpr uint64_t kScratchPageOffset = 128u << 10; // MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR target
 constexpr uint64_t kShaderOffset = 256u << 10;      // 256-byte aligned (COMPUTE_PGM_LO is addr >> 8)
 constexpr uint64_t kOutputOffset = 512u << 10;
@@ -576,7 +576,7 @@ bool start_smc(const Gpu &g, const char *fwDir, const char *chip) {
         if ((g.bus.deviceId == 0x6987 && (r == 0xc0 || r == 0xc1 || r == 0xc3 || r == 0xc7)) ||
             (g.bus.deviceId == 0x6981 && (r == 0x00 || r == 0x01 || r == 0x10)))
             block = "k_smc";
-    } else if (pectin_polaris_chip(g.bus.deviceId, g.bus.revision) == 12) {
+    } else if (polaris_chip(g.bus.deviceId, g.bus.revision) == 12) {
         block = "smc"; // amdgpu names no polaris12_smc_sk.bin
     }
     printf("  SMC is stopped: %s mode, %s key; loading %s_%s.bin\n", protectedMode ? "protected" : "non-protected",
@@ -711,7 +711,7 @@ void program_mc(const Gpu &g) {
     // of address 0. The AGP aperture maps MC addresses 1:1 onto PCIe bus
     // addresses kAgpStart.. (the BCM2712's inbound window onto all of the Pi's
     // RAM, bus = 1 << 36 | physical), so host memory the kernel hands out
-    // (PectinPolarisAccelerator HOSTALLOC) is reached at its bus address
+    // (WindfallAccelerator HOSTALLOC) is reached at its bus address
     // without a GART.
     static_assert(kAgpStart + kAgpBytes <= 0xf400000000ull, "AGP aperture overlaps VRAM");
     g.wr(mmMC_VM_AGP_BASE, uint32_t(kAgpStart >> 22));
@@ -1138,7 +1138,7 @@ bool bring_up(Gpu &g, Ring &ring, const char *fwDir, const char *chip, bool dire
             // amdgpu enables DPM (powerplay hw_init) after the SMU has loaded
             // the microcode and before GFX hw_init starts the RLC and CP.
             printf("Enabling power management (clock/voltage levels, fan curve, thermal limits)\n");
-            if (pectin_pm_enable(bus.pm, 1))
+            if (windfall_pm_enable(bus.pm, 1))
                 printf("  Power management setup failed; the GPU keeps its boot clocks\n");
         }
         printf("Restarting the RLC on the loaded microcode\n");
@@ -1470,7 +1470,7 @@ int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool dire
 }
 
 // ---------------------------------------------------------------------------
-// run-kernel: a kernel compiled by pectin-aco (paco.h), dispatched on the GFX
+// run-kernel: a kernel compiled by windfall-aco (paco.h), dispatched on the GFX
 // ring with a binding table and buffers in the work area.
 // ---------------------------------------------------------------------------
 namespace {
@@ -1503,9 +1503,9 @@ bool load_paco(const char *path, Kernel &k, const Bus &bus) {
         fprintf(stderr, "%s: uses textures, which only the Metal plug-in can bind\n", path);
         ok = false;
     } else if (!ok) {
-        fprintf(stderr, "%s: not a pectin-aco kernel (version %u)\n", path, PACO_VERSION);
+        fprintf(stderr, "%s: not a windfall-aco kernel (version %u)\n", path, PACO_VERSION);
     } else if (k.h.gfx != gfx) {
-        fprintf(stderr, "%s: compiled for GFX%u; use pectin-aco --gfx %u\n", path, k.h.gfx, gfx);
+        fprintf(stderr, "%s: compiled for GFX%u; use windfall-aco --gfx %u\n", path, k.h.gfx, gfx);
         ok = false;
     } else if (k.h.user_sgprs != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
         fprintf(stderr, "%s: needs scratch, more threadgroup memory or another ABI than run-kernel provides\n", path);
@@ -1822,4 +1822,4 @@ int run_checks(Gpu &g, Ring &ring, const Kernel &k) {
 }
 } // namespace
 
-} // namespace pectin::amdgpu
+} // namespace windfall::amdgpu
