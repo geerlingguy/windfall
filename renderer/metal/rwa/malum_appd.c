@@ -202,10 +202,12 @@ static int buf_in(struct obj *o, uint64_t offset) {
     pending = 1;
     return 0;
 }
+#define BACK_BYTES (4u << 20) /* of host memory at once for what comes back: the Pi 5 has little that the card can reach */
 /* before the CPU reads or writes it in the middle of a command buffer */
 static int buf_out(struct obj *o) {
     if (!copies || !o->dirty) return 0;
     o->dirty = 0;
+    if (rwa_buffer_out_begin(o->buf, BACK_BYTES)) pending = 1;
     if (settle()) return -1;
     return rwa_buffer_out(o->buf, why, sizeof why);
 }
@@ -248,7 +250,13 @@ static void tex_dirty(struct obj *t) {
     if (r && r->texels) r->dirty = 1;
 }
 static int tex_out_all(void) {
-    int rc = settle();
+    size_t room = copies ? BACK_BYTES : 0;
+    for (uint32_t i = 1; i < n_objs && room; i++) {
+        struct obj *r = objs[i];
+        size_t n = r && r->kind == K_BUFFER && r->dirty ? rwa_buffer_out_begin(r->buf, room) : 0;
+        if (n) room -= n, pending = 1;
+    }
+    int rc = settle(); /* once for all of them */
     for (uint32_t i = 1; i < n_objs; i++) {
         struct obj *r = objs[i];
         if (r && r->kind == K_BUFFER && r->dirty && buf_out(r)) rc = -1;

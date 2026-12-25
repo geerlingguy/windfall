@@ -147,7 +147,11 @@ static void dispatch(void) {
     d->s.buf[7] = (struct ma_bind){BUF0 + BIG, 0, 0}; /* bound, but not the kernel's */
     d->size[0] = 1, d->size[1] = d->size[2] = 1;
     d->groups[0] = threads, d->groups[1] = d->groups[2] = 1;
-    if (!rnd(4)) { /* the count comes from a buffer, which a kernel may have written: kept small by a copy just before */
+    if (!rnd(3)) { /* one of 24 threadgroup sizes, more than the compiled kernels that are kept; the last group may be cut */
+        d->size[0] = 1 + rnd(24);
+        d->groups[0] = (threads + d->size[0] - 1) / d->size[0];
+        d->threads[0] = threads, d->threads[1] = d->threads[2] = 1;
+    } else if (!rnd(4)) { /* the count comes from a buffer, which a kernel may have written: kept small by a copy just before */
         d->groups[0] = 0;
         d->indirect = BUF0 + ODD;
         d->indirect_offset = 4000;
