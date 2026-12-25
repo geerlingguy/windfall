@@ -1,0 +1,47 @@
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -75,9 +75,9 @@ static bool amdgpu_bo_fence_wait(struct amdgpu_winsys *aws,
+    return true;
+ }
+ 
+-static bool amdgpu_bo_wait(struct radeon_winsys *rws,
+-                           struct pb_buffer_lean *_buf, uint64_t timeout,
+-                           unsigned usage)
++bool amdgpu_bo_wait(struct radeon_winsys *rws,
++                    struct pb_buffer_lean *_buf, uint64_t timeout,
++                    unsigned usage)
+ {
+    struct amdgpu_winsys *aws = amdgpu_winsys(rws);
+    struct amdgpu_winsys_bo *bo = amdgpu_winsys_bo(_buf);
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
+@@ -286,6 +286,7 @@ void *amdgpu_bo_map(struct radeon_winsys *rws,
+                     struct pb_buffer_lean *buf,
+                     struct radeon_cmdbuf *rcs,
+                     enum pipe_map_flags usage);
++bool amdgpu_bo_wait(struct radeon_winsys *rws, struct pb_buffer_lean *_buf, uint64_t timeout, unsigned usage);
+ void amdgpu_bo_unmap(struct radeon_winsys *rws, struct pb_buffer_lean *buf);
+ void amdgpu_bo_init_functions(struct amdgpu_screen_winsys *sws);
+ 
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
+@@ -784,8 +784,14 @@ static bool amdgpu_get_new_ib(struct amdgpu_winsys *aws,
+    /* Allocate a new buffer for IBs if the current buffer is all used. */
+    if (!main_ib->big_buffer ||
+        main_ib->used_ib_space + ib_size > main_ib->big_buffer->size) {
+-      if (!amdgpu_ib_new_buffer(aws, main_ib, acs))
+-         return false;
++      /* Out of memory: the flush can't report it and radeonsi would write through NULL, so wait for the GPU and
++       * start the last buffer again. */
++      if (!amdgpu_ib_new_buffer(aws, main_ib, acs)) {
++         if (!main_ib->big_buffer || ib_size > main_ib->big_buffer->size ||
++             !amdgpu_bo_wait(&aws->dummy_sws.base, main_ib->big_buffer, OS_TIMEOUT_INFINITE, RADEON_USAGE_READWRITE))
++            return false;
++         main_ib->used_ib_space = 0;
++      }
+    }
+ 
+    chunk_ib->va_start = main_ib->gpu_address + main_ib->used_ib_space;
