@@ -1,6 +1,6 @@
 /*
  * paco_compile: compiles a Metal kernel for Polaris (GCN 3, gfx803), for
- * pectin-aco and the PectinPolaris Metal plug-in.
+ * windfall-aco and the WindfallMetal Metal plug-in.
  *
  * AIR bitcode -> NIR with Pectin's air2nir (pectin's graphics/compiler), then Mesa's
  * ACO compiler, the same back end RADV uses.
@@ -915,7 +915,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    NIR_PASS(_, s, nir_lower_load_const_to_scalar);
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_dce);
-   nir_validate_shader(s, "pectin-aco");
+   nir_validate_shader(s, "windfall-aco");
    if (print_nir)
       nir_print_shader(s, stdout);
 

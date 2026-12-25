@@ -1,7 +1,7 @@
 #include "atom_bios.hpp"
 bool g_atom_trace = false;
 #include <cstddef>
-using namespace pectin::pci;
+using namespace windfall::pci;
 extern "C" {
 uint32_t sim_rd(void *, uint32_t);
 void sim_wr(void *, uint32_t, uint32_t);

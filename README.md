@@ -109,7 +109,7 @@ sudo windfall-pi5/windfall install    # if an RX 580 drops out under load: add -
 sudo reboot
 ```
 
-Metal compute apps can now use the card. Check it with `/usr/local/windfall/polaris-metal-test --system`.
+Metal compute apps can now use the card. Check it with `/usr/local/windfall/windfall-metal-test --system`.
 
 | To | Run |
 |:---|:---|
@@ -172,9 +172,9 @@ cards need none. Don't commit recordings, firmware or VBIOS dumps.
 
 ```sh
 amdgpu/build.sh            # windfall-amdgpu (macos on a Mac, linux elsewhere, malum with ZIG=zig)
-aco/build.sh               # pectin-aco and libpaco.a; needs LLVM 21+, meson, ninja, mako
+aco/build.sh               # windfall-aco and libpaco.a; needs LLVM 21+, meson, ninja, mako
 package/build.sh           # the Pi 5 package on a Mac: everything here and the kernel module
-metal/build.sh             # PectinPolaris.bundle on a Mac (metal/build-zig.sh without Apple's SDK)
+metal/build.sh             # WindfallMetal.bundle on a Mac (metal/build-zig.sh without Apple's SDK)
 ci/kernel/build.sh         # the kernel module for every host configuration, against stub KPIs
 ci/pm_sim.sh [ROM]         # power management against a simulated register file and a VBIOS dump
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card

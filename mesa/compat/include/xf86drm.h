@@ -14,12 +14,12 @@
 extern "C" {
 #endif
 
-int pectin_drm_ioctl(int fd, unsigned long request, void *arg);
+int windfall_drm_ioctl(int fd, unsigned long request, void *arg);
 
 static inline int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
-   return pectin_drm_ioctl(fd, request, arg);
+   return windfall_drm_ioctl(fd, request, arg);
 }
 
 #ifdef __cplusplus

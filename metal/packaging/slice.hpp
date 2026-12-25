@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace pectin::metal {
+namespace windfall::metal {
 using Bytes = std::span<std::byte>;
 
 inline void require(bool valid, const char* message) {
@@ -130,4 +130,4 @@ inline void prepare_slice(Bytes file) {
     const cpu_subtype_t subtype = CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI;
     store(file, offsetof(mach_header_64, cpusubtype), subtype);
 }
-} // namespace pectin::metal
+} // namespace windfall::metal

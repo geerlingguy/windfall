@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 t=$(mktemp -d)
 trap 'rm -rf "${t:?}"' EXIT
-mkdir -p "$t/bin" "$t/boot" "$t/dest/var/run" "$t/pkg/PectinPolaris.bundle/Contents/MacOS" "$t/pkg/AddonDesktop.bundle/Contents/MacOS" \
+mkdir -p "$t/bin" "$t/boot" "$t/dest/var/run" "$t/pkg/WindfallMetal.bundle/Contents/MacOS" "$t/pkg/AddonDesktop.bundle/Contents/MacOS" \
     "$t/pkg/WindfallSound.driver/Contents/MacOS"
 fail() { echo "FAIL $*" >&2; exit 1; }
 # id: root; the rest: only note that they ran
@@ -25,7 +25,7 @@ sys.path.insert(0, sys.argv[1])
 import fake_image as fi
 t = Path(sys.argv[2])
 (t / "boot/kernel_2712.img").write_bytes(fi.build()[0])
-for n, kind in (("PectinPolaris", "bundle"), ("AddonDesktop", "bundle"), ("WindfallSound", "driver")):
+for n, kind in (("WindfallMetal", "bundle"), ("AddonDesktop", "bundle"), ("WindfallSound", "driver")):
     (t / f"pkg/{n}.{kind}/Contents/MacOS/{n}").write_bytes(fi.macho(n.encode(), fat=True)[0])
 EOF
 cp "$t/boot/kernel_2712.img" "$t/host.img"
@@ -34,7 +34,7 @@ cp "$2" "$t/pkg/windfall-kernel.so"
 cp "$root/package/windfall" "$root/renderer/desktop/windfall-desktop" "$root"/amdgpu/desk-a*.sh "$t/pkg/"
 for n in a b; do printf '%s  %s\n' "$(echo "fetched $n.bin" | sha256sum | cut -d' ' -f1)" "$n.bin"; done >"$t/pkg/firmware.sha256"
 printf '#!/bin/sh\n[ "$1" != gfx-ready ] || exit 1\necho "tool $*" >>"%s/calls"\n' "$t" >"$t/pkg/windfall-amdgpu"
-cp "$t/pkg/windfall-amdgpu" "$t/pkg/polaris-metal-test"
+cp "$t/pkg/windfall-amdgpu" "$t/pkg/windfall-metal-test"
 echo encoder >"$t/pkg/WindfallVideo.dylib"
 chmod +x "$t/pkg/windfall-amdgpu" "$t/pkg/windfall"
 echo 1.0 >"$t/pkg/VERSION"
@@ -54,7 +54,7 @@ says "Windfall 1.0 is installed" || fail status
 # shellcheck disable=SC2016
 [ "$("$inst/windfall" video sh -c 'echo "$DYLD_INSERT_LIBRARIES"')" = "$inst/WindfallVideo.dylib" ] || fail video
 "$inst/windfall" start >/dev/null
-grep -q -- "tool gfx-init --fw polaris-fw --card card.txt --power-limit 110" "$t/calls" || fail "start: $(cat "$t/calls")"
+grep -q -- "tool gfx-init --fw firmware --card card.txt --power-limit 110" "$t/calls" || fail "start: $(cat "$t/calls")"
 [ ! -e "$t/dest/var/run/windfall-start.lock" ] || fail "lock left behind"
 
 echo 1.1 >"$t/pkg/VERSION"
@@ -99,7 +99,7 @@ WINDFALL_BOOT='' "$inst/windfall" status >"$t/out" 2>&1 || fail "status with BOO
 grep -q "disk0s2 is still mounted: in use by mdsync" "$t/out" || fail "no warning that BOOT is still mounted"
 rm "$t/bin/sleep" "$t/bin/diskutil" "$t/bin/plutil"
 
-printf '#!/bin/sh\necho "renderer $* $AC_PECTIN_HEAP_MB" >>"%s/calls"\n' "$t" >"$inst/malum_gpud"
+printf '#!/bin/sh\necho "renderer $* $AC_WINDFALL_HEAP_MB" >>"%s/calls"\n' "$t" >"$inst/malum_gpud"
 chmod +x "$inst/malum_gpud"
 list="$t/dest/Library/GPUBundles/addon-apps"
 ! "$inst/windfall" apps Chess >/dev/null 2>&1 || fail "apps without a card's description"
@@ -125,7 +125,7 @@ grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu" "$t/de
 "$t/pkg/windfall" install >/dev/null || fail "update with the mirror on"
 [ "$("$inst/pectin-amdgpu" x; tail -1 "$t/calls")" = "tool x" ] || fail "the old name does not run the tool"
 grep -q "sh $inst/desk-agent.sh update" "$t/calls" || fail "the mirror's script was not updated"
-support="$t/home/Library/Application Support/pectin"
+support="$t/home/Library/Application Support/windfall"
 mkdir -p "$support"
 echo old >"$support/desk-auto.sh"
 HOME="$t/home" sh "$inst/desk-agent.sh" update || fail "desk-agent update"

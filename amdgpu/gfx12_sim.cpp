@@ -510,7 +510,7 @@ void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v)
 } // namespace
 
 // In place of gfx8.cpp's: nothing here compiles kernels, so this only sends an empty command buffer.
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 int gfx_client_run_kernel(const Bus &bus, const char *, const char *) {
     if (!bus.gfx10 || !bus.gfx12 || bus.rd || bus.wr) return 1;
     auto *ib = reinterpret_cast<volatile uint32_t *>(bus.vram + bus.area);
@@ -518,13 +518,13 @@ int gfx_client_run_kernel(const Bus &bus, const char *, const char *) {
     const uint32_t fence = bus.submit(bus.cookie, bus.fbMc + bus.area, 8);
     return fence && bus.wait(bus.cookie, fence) ? 0 : 1;
 }
-} // namespace pectin::amdgpu
+} // namespace windfall::amdgpu
 
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx12_sim DIR\n"), 2;
     make_firmware(argv[1]);
-    if (pectin::amdgpu::gfx12_firmware_check(argv[1])) return printf("SIM FAIL: the firmware files\n"), 1;
-    pectin::amdgpu::Gfx10Vbios vbios{};
+    if (windfall::amdgpu::gfx12_firmware_check(argv[1])) return printf("SIM FAIL: the firmware files\n"), 1;
+    windfall::amdgpu::Gfx10Vbios vbios{};
     vbios.capability = 0x400;
     int failed = 0;
     const auto check = [&](const char *name, bool pass) {
@@ -533,31 +533,31 @@ int main(int argc, char **argv) {
     };
     for (int f = 0; f < kFaults; ++f) {
         Card card{Fault(f)};
-        const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
+        const windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
         printf("--- %s\n", kFaultNames[f]);
-        const int r = pectin::amdgpu::gfx12_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
+        const int r = windfall::amdgpu::gfx12_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
         bool pass = !card.problems && (r == 0) == (f == NONE || f == WIDE_TABLE);
         if (!r) pass = pass && card.dispatches == 3 && card.copies == 2 && card.regList && card.highest <= kReservedMoreAt;
         if (f == NONE)
-            pass = pass && card.memory == 96 && card.watts == 150 && !pectin::amdgpu::gfx12_status(bus) &&
-                   !pectin::amdgpu::gfx12_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
-                   !pectin::amdgpu::gfx12_reset(bus) && card.reset;
+            pass = pass && card.memory == 96 && card.watts == 150 && !windfall::amdgpu::gfx12_status(bus) &&
+                   !windfall::amdgpu::gfx12_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
+                   !windfall::amdgpu::gfx12_reset(bus) && card.reset;
         if (f >= NO_FAN && r) pass = pass && !card.features; // no clocks above the boot clocks without every limit
         check(kFaultNames[f], pass);
     }
     {
         Card card{NONE};
-        const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
-        check("a client's command buffer", !pectin::amdgpu::gfx12_run_kernel(bus, argv[1], vbios, "", "") && !card.problems);
+        const windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
+        check("a client's command buffer", !windfall::amdgpu::gfx12_run_kernel(bus, argv[1], vbios, "", "") && !card.problems);
     }
     { // What the kernel and radeonsi get
         Card card{NONE};
-        pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
+        windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
         bus.hostBus = 0xa4c00000, bus.hostBytes = 768ull << 20;
-        pectin::amdgpu::Handoff h{};
+        windfall::amdgpu::Handoff h{};
         const std::string path = std::string(argv[1]) + "/card";
         vbios.refClock = 10000;
-        bool pass = !pectin::amdgpu::gfx12_init(bus, argv[1], vbios, {}, h) && h.gfx == 12 && h.fbMc == kFbMc &&
+        bool pass = !windfall::amdgpu::gfx12_init(bus, argv[1], vbios, {}, h) && h.gfx == 12 && h.fbMc == kFbMc &&
                     h.clientOffset + h.clientBytes <= kBar && *card.at(kFbMc + h.fenceOffset) == h.fence;
         pass = pass && uint64_t(h.vramMiB) << 20 <= kReservedMoreAt; // the kernel gives out VRAM up to there
         // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
@@ -567,7 +567,7 @@ int main(int argc, char **argv) {
         pass = pass && (*card.at(entry) & ~0xf80u) == (uint32_t(bus.hostBus) | 0x77) && *card.at(entry + 4) == 1u << 31;
         // Array 3 is off, and with it its two render backends
         card.reg[REG(GC, GRBM_CC_GC_SA_UNIT_DISABLE)] = 1u << 3 << GRBM_CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
-        pass = pass && pectin::amdgpu::gfx12_write_card(bus, argv[1], vbios, path.c_str()) && !card.problems;
+        pass = pass && windfall::amdgpu::gfx12_write_card(bus, argv[1], vbios, path.c_str()) && !card.problems;
         std::string text;
         if (FILE *in = fopen(path.c_str(), "r")) {
             for (int c; (c = fgetc(in)) != EOF;) text += char(c);
@@ -583,9 +583,9 @@ int main(int argc, char **argv) {
     }
     { // Looking at a card that is only posted must not touch its graphics engine.
         Card card{NONE};
-        const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
-        check("the state of a card that is only posted", !pectin::amdgpu::gfx12_status(bus) && !card.problems);
-        const int r = pectin::amdgpu::gfx12_ring_test(bus, argv[1], vbios, {true, 0, 0, 0});
+        const windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
+        check("the state of a card that is only posted", !windfall::amdgpu::gfx12_status(bus) && !card.problems);
+        const int r = windfall::amdgpu::gfx12_ring_test(bus, argv[1], vbios, {true, 0, 0, 0});
         check("a refused start without power management", r && !card.problems && !card.features && !card.dispatches);
     }
     printf("%s\n", failed ? "SIMULATION FAILED" : "all simulated cards behaved as expected");

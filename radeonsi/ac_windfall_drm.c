@@ -1,6 +1,6 @@
 /*
  * SPDX-License-Identifier: MIT
- * ac_pectin_drm: Mesa's ac_linux_drm.h on macOS, over PectinPolarisAccelerator (malum-kext/polaris_accel.hpp)
+ * ac_windfall_drm: Mesa's ac_linux_drm.h on macOS, over WindfallAccelerator (malum-kext/polaris_accel.hpp)
  * instead of Linux's amdgpu, so radeonsi and its amdgpu winsys run unchanged on the Astra's Polaris card.
  *
  * - The GPU runs VMID 0 without page tables, so a buffer's GPU address is its VRAM's MC address. Each process takes
@@ -14,7 +14,7 @@
  * - Queries replay amdgpu's own replies, recorded on the Astra's Linux by test/si_probe.c ($AC_DRM_REPLAY), except
  *   the few that describe Linux's virtual memory or rings we don't have.
  * - A Navi 22 card (WF_CAP_GFX10) has no recording: the replies are made from the description windfall-amdgpu gfx-init
- *   --card wrote ($AC_PECTIN_CARD), by amdgpu's rules. Its buffers are at their MC addresses too, through a page table
+ *   --card wrote ($AC_WINDFALL_CARD), by amdgpu's rules. Its buffers are at their MC addresses too, through a page table
  *   that maps all of VRAM and the host window, and it needs no tiling tables.
  * - Everything runs on the one GFX ring the kernel owns: a submission's IBs go to SUBMIT in order, and fences and
  *   syncobjs are the kernel's sequence numbers.
@@ -60,7 +60,7 @@ enum { MAP_HOSTALLOC = 0x10 };
 #define IO_TIMEOUT 0xe00002d6 /* kIOReturnTimeout */
 #define IO_BUSY 0xe00002d5    /* kIOReturnBusy */
 
-#define LOG(...) fprintf(stderr, "ac_pectin: " __VA_ARGS__)
+#define LOG(...) fprintf(stderr, "ac_windfall: " __VA_ARGS__)
 
 /* ------------------------------------------------------------------------------------------- recorded replies */
 
@@ -136,7 +136,7 @@ static uint32_t card_value(const char *text, const char *name, unsigned value)
  * amdgpu_gpu_info.c do. False without a whole description. */
 static bool describe_navi(uint64_t gtt_size, uint64_t *low_vram)
 {
-   const char *path = getenv("AC_PECTIN_CARD");
+   const char *path = getenv("AC_WINDFALL_CARD");
    if (!path)
       path = "/usr/local/malum-gpu/polaris/gpu.card";
    static char text[8192];
@@ -428,7 +428,7 @@ static void host_sync(const struct ac_drm_device *d)
 }
 
 static unsigned hangs; /* waits that gave up on a GPU that never got there */
-unsigned ac_pectin_hangs(void) { return hangs; }
+unsigned ac_windfall_hangs(void) { return hangs; }
 
 static void note_done(uint64_t done)
 {
@@ -482,9 +482,9 @@ static struct deferred *deferred_head, **deferred_tail = &deferred_head;
 
 static void release_later(struct ac_drm_device *d, uint64_t offset, uint64_t size)
 {
-   static int keep = -1; /* AC_PECTIN_NOFREE=1, for debugging: never reuse memory */
+   static int keep = -1; /* AC_WINDFALL_NOFREE=1, for debugging: never reuse memory */
    if (keep < 0)
-      keep = getenv("AC_PECTIN_NOFREE") != NULL;
+      keep = getenv("AC_WINDFALL_NOFREE") != NULL;
    if (keep)
       return;
    pthread_mutex_lock(&d->lock);
@@ -546,7 +546,7 @@ static bool kernel_alloc(struct ac_drm_device *d, enum heap heap, uint64_t size,
    return !r;
 }
 
-/* Another block from the kernel, for a process that started small (AC_PECTIN_STEP_MB): an app's renderer, of which
+/* Another block from the kernel, for a process that started small (AC_WINDFALL_STEP_MB): an app's renderer, of which
  * dozens share the card. False at the process's limit or when the kernel has none left. */
 static bool heap_grow(struct ac_drm_device *d, enum heap heap, uint64_t size, uint64_t align)
 {
@@ -744,12 +744,12 @@ static struct util_sync_provider *sync_clone(struct util_sync_provider *p)
 /* --- tiling: what amdgpu writes at start-up (gfx_8_0_d.h offsets, checked against amdgpu on the Astra's Linux) */
 
 /* Pectin's own register mapping (root), for a kernel without WF_CAP_IDS: the PCIe1 function whose BAR 5
- * (AC_PECTIN_REGS_BAR) maps, which is the GPU's register BAR and not its HDMI audio's. */
+ * (AC_WINDFALL_REGS_BAR) maps, which is the GPU's register BAR and not its HDMI audio's. */
 static bool map_pcie1_registers(uint64_t *addr)
 {
-   const unsigned bar = getenv("AC_PECTIN_REGS_BAR") ? strtoul(getenv("AC_PECTIN_REGS_BAR"), NULL, 0) : 5;
+   const unsigned bar = getenv("AC_WINDFALL_REGS_BAR") ? strtoul(getenv("AC_WINDFALL_REGS_BAR"), NULL, 0) : 5;
    io_object_t it = 0, s;
-   if (IOServiceGetMatchingServices(0, IOServiceMatching("PectinPCIe1Device"), &it))
+   if (IOServiceGetMatchingServices(0, IOServiceMatching("WindfallPCIDevice"), &it))
       return false;
    bool ok = false;
    while (!ok && (s = IOIteratorNext(it))) {
@@ -791,12 +791,12 @@ static void program_tiling(struct ac_drm_device *d)
 /* Two kinds of surface still go wrong here and not under Linux's amdgpu, so radeonsi is told to avoid them (it reads
  * AMD_DEBUG before it opens the device, hence before main):
  * - DCC compression: tiled textures read back scrambled, every time (boot 18, m13-render5), even without SDMA;
- *   AC_PECTIN_DCC=1 keeps it.
- * - 2D (macro) tiling: a cleared texture keeps 7 of its tiles unwritten (boots 19-20); AC_PECTIN_2D=1 keeps it. */
+ *   AC_WINDFALL_DCC=1 keeps it.
+ * - 2D (macro) tiling: a cleared texture keeps 7 of its tiles unwritten (boots 19-20); AC_WINDFALL_2D=1 keeps it. */
 __attribute__((constructor)) static void avoid_broken_surfaces(void)
 {
    /* Polaris only: Navi's tiling (swizzle modes) needs no tables, and it starts with everything on */
-   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
+   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("WindfallAccelerator"));
    io_connect_t conn = 0;
    if (svc && !IOServiceOpen(svc, mach_task_self_, 0, &conn)) {
       uint64_t info[9] = {0};
@@ -808,8 +808,8 @@ __attribute__((constructor)) static void avoid_broken_surfaces(void)
    }
    const char *was = getenv("AMD_DEBUG");
    char flags[256];
-   snprintf(flags, sizeof(flags), "%s%s%s", was ? was : "", getenv("AC_PECTIN_DCC") ? "" : ",nodcc",
-            getenv("AC_PECTIN_2D") ? "" : ",no2d");
+   snprintf(flags, sizeof(flags), "%s%s%s", was ? was : "", getenv("AC_WINDFALL_DCC") ? "" : ",nodcc",
+            getenv("AC_WINDFALL_2D") ? "" : ",no2d");
    setenv("AMD_DEBUG", flags[0] == ',' ? flags + 1 : flags, 1);
 }
 
@@ -826,9 +826,9 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    struct ac_drm_device *d = calloc(1, sizeof(*d));
    pthread_mutex_init(&d->lock, NULL);
    d->fd = fd;
-   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
+   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("WindfallAccelerator"));
    if (!svc || IOServiceOpen(svc, mach_task_self_, 0, &d->conn)) {
-      LOG("no PectinPolarisAccelerator\n");
+      LOG("no WindfallAccelerator\n");
       return -ENODEV;
    }
    uint64_t info[9] = {0};
@@ -845,7 +845,7 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
        d->caps);
    /* Altra (coherent host): a gathered write with a gap in it puts 0x01010101 in the gap and loses the word after it
     * (test/vram_store.c), so a plain mapping, 456 MB/s. Elsewhere write-combined. */
-   uint32_t map_opt = getenv("AC_PECTIN_MAP") ? strtoul(getenv("AC_PECTIN_MAP"), NULL, 0)
+   uint32_t map_opt = getenv("AC_WINDFALL_MAP") ? strtoul(getenv("AC_WINDFALL_MAP"), NULL, 0)
                       : d->caps & CAP_COHERENT ? 0 : 0x400;
    d->plain_map = !map_opt;
    uint64_t addr = 0, size = 0;
@@ -860,18 +860,18 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
    /* The CPU's window into VRAM: all of it on the Altra, 256 MiB on the Pi 5, which the desktop and Metal share;
     * there a small heap the CPU reaches, and the rest of this process's VRAM above the window (GPU-only). */
    const bool small = d->aperture_size <= (256ull << 20);
-   d->heap_size = (getenv("AC_PECTIN_HEAP_MB") ? strtoull(getenv("AC_PECTIN_HEAP_MB"), NULL, 0) : small ? 64 : 1024)
+   d->heap_size = (getenv("AC_WINDFALL_HEAP_MB") ? strtoull(getenv("AC_WINDFALL_HEAP_MB"), NULL, 0) : small ? 64 : 1024)
                   << 20;
    /* An app's renderer starts with little and grows (heap_grow); only on a coherent host, since host_sync goes over GTT
     * as one block */
-   const char *step = d->caps & CAP_COHERENT ? getenv("AC_PECTIN_STEP_MB") : NULL;
-   const char *gtt_step = d->caps & CAP_COHERENT ? getenv("AC_PECTIN_GTT_STEP_MB") : NULL;
+   const char *step = d->caps & CAP_COHERENT ? getenv("AC_WINDFALL_STEP_MB") : NULL;
+   const char *gtt_step = d->caps & CAP_COHERENT ? getenv("AC_WINDFALL_GTT_STEP_MB") : NULL;
    d->step[HEAP_VRAM] = step ? strtoull(step, NULL, 0) << 20 : 0;
    d->step[HEAP_GTT] = gtt_step ? strtoull(gtt_step, NULL, 0) << 20 : 0;
    if (d->step[HEAP_VRAM] > d->heap_size)
       d->step[HEAP_VRAM] = 0;
    const uint64_t first = d->step[HEAP_VRAM] ? d->step[HEAP_VRAM] : d->heap_size;
-   const uint64_t high = (getenv("AC_PECTIN_HIGH_MB") ? strtoull(getenv("AC_PECTIN_HIGH_MB"), NULL, 0) : 1024) << 20;
+   const uint64_t high = (getenv("AC_WINDFALL_HIGH_MB") ? strtoull(getenv("AC_WINDFALL_HIGH_MB"), NULL, 0) : 1024) << 20;
    uint64_t in[2] = {high, ALLOC_HIGH};
    n = 1;
    if (high && (info[2] << 20) > d->aperture_size &&
@@ -882,8 +882,8 @@ int ac_drm_device_initialize(int fd, bool is_virtio, uint32_t *major, uint32_t *
       LOG("%llu MiB of GPU-only VRAM at +%llu MiB\n", (unsigned long long)(high >> 20),
           (unsigned long long)(d->high_offset >> 20));
    }
-   /* GTT: a block of the host window, when the kext has one (AC_PECTIN_GTT_MB, 0 for none) */
-   uint64_t host[2] = {0}, gtt = (getenv("AC_PECTIN_GTT_MB") ? strtoull(getenv("AC_PECTIN_GTT_MB"), NULL, 0) : 128) << 20;
+   /* GTT: a block of the host window, when the kext has one (AC_WINDFALL_GTT_MB, 0 for none) */
+   uint64_t host[2] = {0}, gtt = (getenv("AC_WINDFALL_GTT_MB") ? strtoull(getenv("AC_WINDFALL_GTT_MB"), NULL, 0) : 128) << 20;
    n = 2;
    if (gtt && (d->caps & CAP_HOST_WINDOW) && !IOConnectCallScalarMethod(d->conn, SEL_HOST, NULL, 0, host, &n) && host[1] &&
        !IOConnectMapMemory64(d->conn, 3, mach_task_self_, &addr, &size, 1)) {
@@ -1120,9 +1120,9 @@ static void host_sync_submit(ac_drm_device *dev, int nchunks, const struct drm_a
 {
    if (!dev->host || (dev->caps & CAP_COHERENT))
       return;
-   static int whole = -1; /* AC_PECTIN_SYNC_ALL=1, to compare: the whole block each time */
+   static int whole = -1; /* AC_WINDFALL_SYNC_ALL=1, to compare: the whole block each time */
    if (whole < 0)
-      whole = getenv("AC_PECTIN_SYNC_ALL") != NULL;
+      whole = getenv("AC_WINDFALL_SYNC_ALL") != NULL;
    bool listed = false;
    for (int i = 0; i < nchunks && !whole; i++) {
       const void *data = (const void *)(uintptr_t)chunks[i].chunk_data;
@@ -1151,16 +1151,16 @@ static void host_sync_submit(ac_drm_device *dev, int nchunks, const struct drm_a
 
 /* For a renderer that publishes frames before the GPU has finished them: the fence of the newest submission, and a wait
  * for one. */
-uint64_t ac_pectin_submitted(void)
+uint64_t ac_windfall_submitted(void)
 {
    pthread_mutex_lock(&the_dev->lock);
    const uint64_t seq = last_submitted;
    pthread_mutex_unlock(&the_dev->lock);
    return seq;
 }
-bool ac_pectin_wait(uint64_t seq) { return wait_seq(the_dev, seq, INT64_MAX); }
+bool ac_windfall_wait(uint64_t seq) { return wait_seq(the_dev, seq, INT64_MAX); }
 /* Only asks. It doesn't record the answer: the winsys would then read buffers host_sync() hasn't been over. */
-bool ac_pectin_done(uint64_t seq)
+bool ac_windfall_done(uint64_t seq)
 {
    if (seq <= last_done)
       return true;
@@ -1241,9 +1241,9 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list,
    pthread_mutex_unlock(&dev->lock);
    free(signal);
    *seq_no = seq;
-   static int sync = -1; /* AC_PECTIN_SYNC=1, for debugging: each submission finishes before the next is made */
+   static int sync = -1; /* AC_WINDFALL_SYNC=1, for debugging: each submission finishes before the next is made */
    if (sync < 0)
-      sync = getenv("AC_PECTIN_SYNC") != NULL;
+      sync = getenv("AC_WINDFALL_SYNC") != NULL;
    if (sync)
       wait_seq(dev, seq, INT64_MAX);
    return 0;
@@ -1383,10 +1383,10 @@ const char *ac_drm_get_marketing_name(ac_drm_device *dev)
 /* On Navi 22 those that ask for VRAM stay there: its start has 32-bit addresses too (low_vram). Others:
  * 32-bit buffers (descriptors, constants) live in GTT (the host window, or the Pi's HOSTALLOC region): in VRAM the
  * GPU read stale descriptors and the desktop hung (Altra boots 30-34, 38; the Pi's first draws hang the same way).
- * AC_PECTIN_LOW32=0 puts them back in VRAM. */
+ * AC_WINDFALL_LOW32=0 puts them back in VRAM. */
 static bool low32(const struct ac_drm_device *d)
 {
-   const char *e = getenv("AC_PECTIN_LOW32");
+   const char *e = getenv("AC_WINDFALL_LOW32");
    return d->low_vram || (d->host && !(e && e[0] == '0'));
 }
 
@@ -1454,7 +1454,7 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    /* A full card: host memory, as Linux does. Only where the CPU's caches are snooped is there enough of it. */
    if (!in_gtt && !in_vram && (gtt || !dev->split || !dev->gtt_size || !(dev->caps & CAP_COHERENT) ||
                                !vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset))) {
-      LOG("out of VRAM for %llu bytes (AC_PECTIN_HEAP_MB is %llu)\n", (unsigned long long)req->alloc_size,
+      LOG("out of VRAM for %llu bytes (AC_WINDFALL_HEAP_MB is %llu)\n", (unsigned long long)req->alloc_size,
           (unsigned long long)(dev->heap_size >> 20));
       return -ENOMEM;
    }
@@ -1475,7 +1475,7 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
 }
 /* Mesa asks before it keeps a buffer for reuse: a spilled one it kept stayed slow for as long as it was in use, 0.8 s
  * for each desktop frame read back (navi-si-18) */
-bool ac_pectin_bo_spilled(ac_drm_bo bo)
+bool ac_windfall_bo_spilled(ac_drm_bo bo)
 {
    return bo.abo && ((struct amdgpu_bo *)bo.abo)->spilled;
 }
@@ -1513,14 +1513,14 @@ int ac_drm_bo_export(ac_drm_device *dev, ac_drm_bo bo, enum amdgpu_bo_handle_typ
 }
 /* An import names VRAM by its offset in MiB: the scanout surface windfall-amdgpu's modeset made (VRAM +16 MiB), which
  * the renderer draws the screen into (MALUM_GPU_SCANOUT): only below the processes' area, and only for root. Or this
- * process's own scanout buffers (ac_pectin_scanout_alloc). */
+ * process's own scanout buffers (ac_windfall_scanout_alloc). */
 #define IMPORT_BYTES (32ull << 20)
 
 /* This process's own scanout buffers, for a mirror to show (renderer/metal/rwa/malum_mirror.h): VRAM from the kernel's
  * allocator, which an import may name without being root. Asked again, it gives the same block, or a larger one in its
  * place. Returns its offset in MiB, 0 for none; *mc is its address. */
 static uint64_t scan_offset, scan_size, scan_block;
-unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
+unsigned ac_windfall_scanout_alloc(uint64_t bytes, uint64_t *mc)
 {
    if (!the_dev)
       return 0;
@@ -1550,7 +1550,7 @@ unsigned ac_pectin_scanout_alloc(uint64_t bytes, uint64_t *mc)
  * one. Returns the name an import takes, 0 for none; the next MiB is the next name. */
 #define IMPORT_HOST (1u << 30)
 static uint64_t vga_offset, vga_size, vga_block;
-unsigned ac_pectin_vga_alloc(uint64_t bytes)
+unsigned ac_windfall_vga_alloc(uint64_t bytes)
 {
    if (!the_dev || !(the_dev->caps & CAP_VGA) || geteuid() != 0)
       return 0;
@@ -1569,12 +1569,12 @@ unsigned ac_pectin_vga_alloc(uint64_t bytes)
 }
 /* Hands the frame in buffer `name` to the kernel, ready at the newest submission's fence; width 0 ends it. *held: the
  * name of the one the kernel may still read, 0 for none. 0 when that worked. */
-int ac_pectin_vga_show(unsigned name, unsigned w, unsigned h, unsigned pitch, unsigned *held)
+int ac_windfall_vga_show(unsigned name, unsigned w, unsigned h, unsigned pitch, unsigned *held)
 {
    if (!the_dev || !(the_dev->caps & CAP_VGA))
       return -1;
    const uint64_t in[4] = {HOST_OFFSET + ((uint64_t)(name & ~IMPORT_HOST) << 20), w | (uint64_t)h << 32, pitch,
-                           ac_pectin_submitted()};
+                           ac_windfall_submitted()};
    uint64_t out = 0;
    uint32_t n = 1;
    const int r = IOConnectCallScalarMethod(the_dev->conn, SEL_VGA, in, 4, &out, &n);
@@ -1648,7 +1648,7 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
    struct amdgpu_va *va = calloc(1, sizeof(*va));
    if (pending && !required) {
       /* the buffer this thread just allocated: its address is fixed already, but a 32-bit one must share the upper
-       * half address32_hi names (VRAM's, or the host window's with AC_PECTIN_LOW32), so it moves there while it
+       * half address32_hi names (VRAM's, or the host window's with AC_WINDFALL_LOW32), so it moves there while it
        * has no contents yet */
       uint64_t offset;
       /* on Navi 22 a host window above 4 GiB (Pi 5) has no 32-bit addresses, VRAM's start does */
@@ -1663,7 +1663,7 @@ int ac_drm_va_range_alloc(ac_drm_device *dev, enum amdgpu_gpu_va_range type, uin
             low = offset + pending->size <= dev->low_vram;
          } else {
             LOG("no room for a 32-bit buffer of %llu bytes in %s\n", (unsigned long long)pending->size,
-                want_host ? "GTT (AC_PECTIN_GTT_MB)" : "VRAM (AC_PECTIN_HEAP_MB)");
+                want_host ? "GTT (AC_WINDFALL_GTT_MB)" : "VRAM (AC_WINDFALL_HEAP_MB)");
             pending = NULL;
             free(va);
             return -ENOMEM;
@@ -1780,7 +1780,7 @@ int drmGetNodeTypeFromFd(int fd)
 char *drmGetRenderDeviceNameFromFd(int fd)
 {
    (void)fd;
-   return strdup("PectinPolarisAccelerator");
+   return strdup("WindfallAccelerator");
 }
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {

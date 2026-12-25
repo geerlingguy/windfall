@@ -7,13 +7,13 @@
 # The agent uses `desktop --scanout`, which needs no Screen Recording permission, so it
 # works outside Terminal. With --gfx-init, the agent runs `sudo windfall-amdgpu gfx-init ARGS`
 # (from the tool's folder) once the card is up after each boot; without it, run gfx-init by hand
-# and the agent waits. Log: ~/Library/Logs/pectin-desk.log
+# and the agent waits. Log: ~/Library/Logs/windfall-desk.log
 set -eu
-label=org.pectin.desk-mirror
+label=org.windfall.desk-mirror
 plist=$HOME/Library/LaunchAgents/$label.plist
 domain=gui/$(id -u)
 here=$(cd "$(dirname "$0")" && pwd)
-support="$HOME/Library/Application Support/pectin"
+support="$HOME/Library/Application Support/windfall"
 script=$support/desk-auto.sh
 
 case ${1:-status} in
@@ -47,8 +47,8 @@ install)
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>10</integer>
     <key>ProcessType</key><string>Interactive</string>
-    <key>StandardOutPath</key><string>$HOME/Library/Logs/pectin-desk.log</string>
-    <key>StandardErrorPath</key><string>$HOME/Library/Logs/pectin-desk.log</string>
+    <key>StandardOutPath</key><string>$HOME/Library/Logs/windfall-desk.log</string>
+    <key>StandardErrorPath</key><string>$HOME/Library/Logs/windfall-desk.log</string>
 </dict>
 </plist>
 EOF
@@ -71,7 +71,7 @@ restart)
     ;;
 status)
     launchctl print "$domain/$label" 2>/dev/null | grep -E '^\s*(state|pid|last exit code) =' || echo "$label is not loaded"
-    tail -n 5 "$HOME/Library/Logs/pectin-desk.log" 2>/dev/null || true
+    tail -n 5 "$HOME/Library/Logs/windfall-desk.log" 2>/dev/null || true
     ;;
 *)
     echo "usage: $0 install [windfall-amdgpu path] | update | uninstall | restart | status" >&2

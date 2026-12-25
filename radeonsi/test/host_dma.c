@@ -133,9 +133,9 @@ static int agp_test(uint64_t pa, volatile uint32_t *host)
 int main(void)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
-   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
+   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("WindfallAccelerator"));
    if (!svc || IOServiceOpen(svc, mach_task_self_, 0, &conn)) {
-      printf("no PectinPolarisAccelerator\n");
+      printf("no WindfallAccelerator\n");
       return 1;
    }
    uint64_t host_info[2] = {0}, info[9] = {0}, off = 0, mb = 8u << 20;

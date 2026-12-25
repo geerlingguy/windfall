@@ -1,21 +1,21 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Build pectin-aco, the Metal-kernel compiler for Polaris GPUs, and libpaco.a
+# Build windfall-aco, the Metal-kernel compiler for Polaris GPUs, and libpaco.a
 # (the same compiler as a library, for the Metal bundle), on a Mac or Linux.
 #
 # The AIR front end (compiler/air2nir.c, from pectin) turns AIR into NIR, and
 # Mesa's ACO compiler turns that into GCN 3 code. Mesa is the pinned 26.3.2
-# archive with mesa/patches, unpacked and built in build/pectin-aco.
+# archive with mesa/patches, unpacked and built in build/windfall-aco.
 # LLVM: LLVM_CONFIG (default Homebrew's on a Mac, llvm-config elsewhere); 21
 # or newer. Linux also needs meson, ninja, python3-mako and libexpat.
 #
 # Usage: aco/build.sh [--reconfigure]
-#   then build/pectin-aco/pectin-aco --builtin fill_buffer -o fill.paco
+#   then build/windfall-aco/windfall-aco --builtin fill_buffer -o fill.paco
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
-ROOT="${WINDFALL_ACO_BUILD:-$PROJECT/build/pectin-aco}"
-INPUTS="${PECTIN_INPUTS:-$ROOT/inputs}"
+ROOT="${WINDFALL_ACO_BUILD:-$PROJECT/build/windfall-aco}"
+INPUTS="${WINDFALL_INPUTS:-$ROOT/inputs}"
 DEPS="$PROJECT/mesa"
 ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.2.tar.xz}"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
@@ -88,7 +88,7 @@ fi
 
 # Reconfigure when the native file (compiler flags) changed since the last setup.
 config="$(cat "${NATIVE:-/dev/null}" 2>/dev/null; echo "$revision")"
-if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ] || [ "$(cat "$BUILD/.pectin-config" 2>/dev/null)" != "$config" ]; then
+if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ] || [ "$(cat "$BUILD/.windfall-config" 2>/dev/null)" != "$config" ]; then
     rm -rf "$BUILD"
     meson setup "$BUILD" "$MESA" "${NATIVE_ARGS[@]}" --wrap-mode=nodownload \
         -Dbuildtype=debugoptimized -Db_ndebug=true -Damd-compiler=true -Damd-use-llvm=false \
@@ -97,7 +97,7 @@ if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ] || [ "$(cat "
         -Dvulkan-layers= -Dtools= -Dzstd=disabled -Dexpat=enabled -Dxmlconfig=disabled \
         -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dbuild-tests=false \
         -Dvideo-codecs= -Dperfetto=false
-    printf '%s' "$config" > "$BUILD/.pectin-config"
+    printf '%s' "$config" > "$BUILD/.windfall-config"
 fi
 LIBS=(
     src/amd/compiler/libaco.a
@@ -138,16 +138,16 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_compile.c" -o "$OBJ/paco_compile.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_texture.c" -o "$OBJ/paco_texture.o"
-"$CC" "${CFLAGS[@]}" -I"$LLVM_INC" -c "$HERE/pectin_aco.c" -o "$OBJ/pectin_aco.o"
-# libpaco.a: the compiler without its command line, for the PectinPolaris
+"$CC" "${CFLAGS[@]}" -I"$LLVM_INC" -c "$HERE/windfall_aco.c" -o "$OBJ/windfall_aco.o"
+# libpaco.a: the compiler without its command line, for the WindfallMetal
 # Metal plug-in (metal/build.sh), with the Mesa archives it needs
 # listed in mesa.libs.
 rm -f "$ROOT/libpaco.a"
 "$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o"
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$ROOT/mesa.libs"
-"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/pectin-aco" "$OBJ/pectin_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" \
+"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/windfall-aco" "$OBJ/windfall_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_texture.o" \
     "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/amdgpu_devices.o" "${LIBS[@]/#/$BUILD/}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
-echo "built $ROOT/pectin-aco"
+echo "built $ROOT/windfall-aco"

@@ -119,7 +119,7 @@ fw_me 2590 29
 fw_mec 2800 29
 CARD
 run() {
-    AC_PECTIN_CARD="$tmp/$card" MESA_SHADER_CACHE_DISABLE=true env "$@" /dev/null > "$tmp/out" 2>&1 || true
+    AC_WINDFALL_CARD="$tmp/$card" MESA_SHADER_CACHE_DISABLE=true env "$@" /dev/null > "$tmp/out" 2>&1 || true
     grep -vE 'no recorded reply|pixels wrong|^  ' "$tmp/out"
     grep -q '^FAKE CARD: PASS' "$tmp/out"
     ! grep -E 'no 32-bit address|no room for a 32-bit|failed to (allocate|upload)' "$tmp/out"
@@ -134,7 +134,7 @@ card=card
 # An app's renderer (macos-on-ampere's settings) beside others' memory: with the card empty it takes little of the VRAM
 # that has 32-bit addresses; it starts and draws when Metal has all it can get; and when nothing is left there, with its
 # buffers in host memory.
-app="AC_PECTIN_STEP_MB=32 AC_PECTIN_GTT_STEP_MB=4 AC_PECTIN_GTT_MB=128"
+app="AC_WINDFALL_STEP_MB=32 AC_WINDFALL_GTT_STEP_MB=4 AC_WINDFALL_GTT_MB=128"
 for card in card card11 card12; do
     # shellcheck disable=SC2086
     run $app "$1"
@@ -148,7 +148,7 @@ for card in card card11 card12; do
 done
 # The Pi 5, with windfall-desktop's settings: a small heap, and host memory above 4 GiB
 for card in card card11; do
-    run FAKE_CARD_HOST=pi5 AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=160 AC_PECTIN_GTT_MB=16 "$1"
+    run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=160 AC_WINDFALL_GTT_MB=16 "$1"
     # an app's renderer there (package/windfall)
-    run FAKE_CARD_HOST=pi5 AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=64 AC_PECTIN_HIGH_MB=512 AC_PECTIN_GTT_MB=16 "$1"
+    run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=64 AC_WINDFALL_HIGH_MB=512 AC_WINDFALL_GTT_MB=16 "$1"
 done

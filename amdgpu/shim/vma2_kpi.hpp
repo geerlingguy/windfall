@@ -11,7 +11,7 @@
 
 extern bool g_atom_trace;
 
-namespace pectin {
+namespace windfall {
 template <typename... Args>
 inline void klog(const char *fmt, Args... args) noexcept {
     // One line per command table only with -v; problems always print.
@@ -34,7 +34,7 @@ inline void udelay(uint32_t us) noexcept {
     while (now_usec() < end) {
     }
 }
-} // namespace pectin
+} // namespace windfall
 
 inline void *kpi_IOMallocData(size_t size) { return malloc(size); }
 inline void kpi_IOFreeData(void *p, size_t) { free(p); }

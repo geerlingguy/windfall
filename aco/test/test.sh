@@ -5,7 +5,7 @@
 # Usage: LLVM_CONFIG=llvm-config-21 aco/test/test.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="${WINDFALL_ACO_BUILD:-$HERE/../../build/pectin-aco}"
+ROOT="${WINDFALL_ACO_BUILD:-$HERE/../../build/windfall-aco}"
 LLVM_CONFIG="${LLVM_CONFIG:-llvm-config}"
 BIN="$("$LLVM_CONFIG" --bindir)"
 OUT="$(mktemp -d)"
@@ -22,10 +22,10 @@ c++ -o "$OUT/texture_test" "$OUT/texture_test.o" "$ROOT/libpaco.a" "${LIBS[@]}" 
 "$OUT/texture_test" 12
 
 "$BIN/llvm-as" "$HERE/textures.ll" -o "$OUT/textures.air"
-"$ROOT/pectin-aco" --air "$OUT/textures.air" --all
-"$ROOT/pectin-aco" --gfx 10 --air "$OUT/textures.air" --all
-"$ROOT/pectin-aco" --gfx 11 --air "$OUT/textures.air" --all
-"$ROOT/pectin-aco" --gfx 12 --air "$OUT/textures.air" --all
+"$ROOT/windfall-aco" --air "$OUT/textures.air" --all
+"$ROOT/windfall-aco" --gfx 10 --air "$OUT/textures.air" --all
+"$ROOT/windfall-aco" --gfx 11 --air "$OUT/textures.air" --all
+"$ROOT/windfall-aco" --gfx 12 --air "$OUT/textures.air" --all
 GFX=8
 # Each kernel's image instructions, in order. "glc" on the reads of accumulate and fenced: they must see its own writes.
 # No "d16" anywhere: Polaris returns 16-bit texels unpacked, which this ACO doesn't expect.
@@ -40,7 +40,7 @@ PY
 }
 expect() {
     local kernel="$1" want="$2" got
-    "$ROOT/pectin-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > /dev/null
+    "$ROOT/windfall-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > /dev/null
     got="$(disassemble | awk '/image_/ { s = $1; if (/ glc/) s = s "+glc"; if (/ da/) s = s "+da"; if (/ d16/) s = s "+d16"; if (match($0, /SQ_RSRC_IMG_[A-Z0-9_]+/)) s = s "+" substr($0, RSTART + 12, RLENGTH - 12); printf "%s%s", sep, s; sep = " " }')"
     if [ "$got" = "$want" ]; then
         echo "$kernel (GFX$GFX): PASS"
@@ -74,7 +74,7 @@ expect accumulate "image_load+glc+2D image_store+2D image_load+glc+2D image_stor
 expect fenced "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
 GFX=8
 # threads_per_grid is s[5:7] (amdgpu/paco.h), stored as it is
-"$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel grid_size --local 8,8,1 -o "$OUT/k.paco" > /dev/null
+"$ROOT/windfall-aco" --air "$OUT/textures.air" --kernel grid_size --local 8,8,1 -o "$OUT/k.paco" > /dev/null
 CODE="$(disassemble)"
 if [ "$(grep -oE 'v_mov_b32_e32 v[0-9]+, s[567]$' <<< "$CODE" | grep -oE 's[567]$' | sort -u | tr '\n' ' ')" = "s5 s6 s7 " ] &&
     [[ "$CODE" != *mul* ]]; then
@@ -85,7 +85,7 @@ else
     FAILED=1
 fi
 # GFX8's 64- and 128-bit LDS stores need the alignment the AIR only claims
-"$ROOT/pectin-aco" --air "$OUT/textures.air" --kernel unaligned_tg --local 8,8,1 --tg 0=1296 -o "$OUT/k.paco" > /dev/null
+"$ROOT/windfall-aco" --air "$OUT/textures.air" --kernel unaligned_tg --local 8,8,1 --tg 0=1296 -o "$OUT/k.paco" > /dev/null
 CODE="$(disassemble)"
 if grep -q 'ds_write' <<< "$CODE" && ! grep -qE 'ds_write_b(64|128)' <<< "$CODE"; then
     echo "unaligned_tg: PASS"
@@ -95,7 +95,7 @@ else
     FAILED=1
 fi
 # A constant offset of -1 on a vector loaded in pieces: the next pieces' must not wrap to 0 and lose the carry
-"$ROOT/pectin-aco" --gfx 10 --air "$OUT/textures.air" --kernel bytes_below --local 64,1,1 -o "$OUT/k.paco" > /dev/null
+"$ROOT/windfall-aco" --gfx 10 --air "$OUT/textures.air" --kernel bytes_below --local 64,1,1 -o "$OUT/k.paco" > /dev/null
 GFX=10
 CODE="$(disassemble)"
 if [ "$(grep -c 'global_load_ubyte' <<< "$CODE")" -ge 2 ] && ! grep -qE 's_add_u32 s[0-9]+, s[0-9]+, 0$' <<< "$CODE"; then
@@ -109,7 +109,7 @@ fi
 for GFX in 8 10; do
     for kernel in mix_floats dot_floats; do
         rm -f "$OUT/k.paco"
-        "$ROOT/pectin-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > "$OUT/alu.log" 2>&1 || true
+        "$ROOT/windfall-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > "$OUT/alu.log" 2>&1 || true
         if [ -s "$OUT/k.paco" ] && ! grep -q 'ACO ERROR' "$OUT/alu.log" && grep -qE 'v_(ma[cd]|mul|fma|fmac)(_legacy)?_f32' <<< "$(disassemble)"; then
             echo "$kernel (GFX$GFX): PASS"
         else
