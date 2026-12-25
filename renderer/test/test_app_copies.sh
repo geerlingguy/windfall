@@ -12,7 +12,7 @@ mkdir -p "${1:?usage: $0 WORKDIR [SEED...]}"
 cd "$1"
 shift
 mesa=a2ca0acb9f3a830e9fb5d7063d753c3e8b71a8d1 air=14c2b4894156ecd74c9a6cb4854db53e2a293688 # as in altra-gpu/build.sh
-patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-raster-order}.patch)
+patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-raster-order,air-constants,air-bicubic,air-texture-buffers,air-tiles,air-tensors,air-thread-order}.patch)
 sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build

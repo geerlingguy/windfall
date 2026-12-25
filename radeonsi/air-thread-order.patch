@@ -1,0 +1,57 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1598,6 +1598,38 @@
+           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_NUM_SUBGROUPS);
+ }
+ 
++/* or on which threads share a SIMD group or a quad */
++static bool
++uses_thread_order(nir_shader *nir)
++{
++   if (uses_simd_group(nir))
++      return true;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_quad_broadcast:
++            case nir_intrinsic_quad_swap_horizontal:
++            case nir_intrinsic_quad_swap_vertical:
++            case nir_intrinsic_quad_swap_diagonal:
++            case nir_intrinsic_quad_swizzle_amd:
++            case nir_intrinsic_quad_vote_any:
++            case nir_intrinsic_quad_vote_all:
++            case nir_intrinsic_reduce:
++            case nir_intrinsic_inclusive_scan:
++            case nir_intrinsic_exclusive_scan:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return false;
++}
++
+ /* What the card does itself. Not every card has float atomics in buffers (adding came with GFX11, and GFX9 lacks the
+  * minimum and maximum too), so those become a compare-exchange loop. */
+ static bool
+@@ -1787,8 +1819,15 @@
+       /* Metal's SIMD groups have 32 lanes; left alone, radeonsi picks 32 or 64 for each shader */
+       if ((compute_cap(screen, subgroup_sizes) & 32) && uses_simd_group(nir))
+          nir->info.api_subgroup_size = nir->info.max_subgroup_size = nir->info.min_subgroup_size = 32;
++      bool ordered = nir->info.stage == MESA_SHADER_COMPUTE && uses_thread_order(nir);
+       if (screen->finalize_nir)
+          screen->finalize_nir(screen, nir, true);
++      /* Metal numbers a threadgroup's threads row by row, and 32 neighbors are a SIMD group and 4 a quad. GFX12 deals them
++       * out in tiles of up to 8 x 8 unless a shader takes derivatives along a line. Samples must not take any: level 0. */
++      if (ordered) {
++         NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_invalid_implicit_lod = true });
++         nir->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
++      }
+    }
+ #endif
+    if (screen->finalize_nir && strncmp(screen->get_name(screen), "llvmpipe", 8) == 0) {
