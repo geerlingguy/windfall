@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -546,6 +546,31 @@ static int stages(struct side *s, const uint8_t *air, uint32_t n) {
     }
     return 0;
 }
+/* a flat color comes from a triangle's first vertex, and a clip distance cuts off the left half. With the winding set, the renderer takes another path to its raster state */
+static int flats(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    for (uint32_t k = 0; k < 2; k++) {
+        len = 0;
+        if (!k) {
+            struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[10] + n[11]);
+            r->id = TINT, r->colors = 1, r->samples = 1;
+            r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+            code(&r->code, "shade", n[10], "tint", n[11]);
+            memcpy(r + 1, air[10], n[10]);
+            memcpy((uint8_t *)(r + 1) + n[10], air[11], n[11]);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_pass *p = add(MA_PASS, sizeof *p);
+        p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+        struct ma_draw *d = add(MA_DRAW, sizeof *d);
+        d->pipe = TINT, d->prim = 3, d->instances = 1, d->index_type = ~0u, d->count = 3;
+        d->v.buf[0].id = BUF0 + POINTS, d->winding = k;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        const uint8_t *g = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2);
+        if (g[8] != 64 || g[-8]) return printf("flat color %u instead of 64, and %u where it is clipped (%u)\n", g[8], g[-8], k), 1;
+    }
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1},
@@ -582,10 +607,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged"};
-    static uint8_t air[10][65536];
-    uint32_t n[10];
-    for (int i = 0; i < 10; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint"};
+    static uint8_t air[12][65536];
+    uint32_t n[12];
+    for (int i = 0; i < 12; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -602,8 +627,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9])))
-            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n)))
+            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
