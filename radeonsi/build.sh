@@ -37,7 +37,7 @@ AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
 revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch"; echo clear-state-3 barrier-1
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch"; }) | sha256 | cut -d' ' -f1)
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -62,7 +62,7 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         # HakiOS's AIR front end as DarwinTV ships it (MIT), with Malum's changes (air.patch), built as src/compiler/air
         mkdir -p "$tmp/src/compiler/air"
         for f in $AIR_FILES; do
-            curl -fsSL --retry 3 -o "$tmp/src/compiler/air/$f" \
+            curl -fsSL --retry 6 --retry-delay 10 -o "$tmp/src/compiler/air/$f" \
                 "https://raw.githubusercontent.com/elkir0/darwintv/$AIR_COMMIT/tools/gpu/air/$f"
         done
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air.patch")
@@ -90,6 +90,8 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-swizzle.patch")
         # One wait for all the buffers that come back from the card, and a compiled kernel for each threadgroup size
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-copies.patch")
+        # Results that differed from Apple's: rounding, atomics, stage-in, 16-bit colors, border colors, sample masks
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-results.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \

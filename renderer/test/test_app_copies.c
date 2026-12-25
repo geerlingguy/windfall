@@ -3,7 +3,7 @@
  * The renderer of one app with a copy of the app's memory on its own side (as on the graphics card), against the same
  * renderer using that memory in place. Both run on llvmpipe on Linux, get the same random command buffers, and must
  * leave the same bytes in the app's memory after each. Built and run by test_app_copies.sh.
- *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air, plain.air, member.air, answers.air and detail.air
+ *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air, plain.air, member.air, answers.air, detail.air and the rest
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60 };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -488,6 +488,38 @@ static int swizzles(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     }
     return 0;
 }
+/* a kernel's stage-in: shorts at offset 4 of 8 bytes for each thread, first all of them, then a region of 5 from the 3rd,
+ * whose last one the threads after it get too. Of 10 threads in groups of 4, the last group has 2 */
+static int stages(struct side *s, const uint8_t *air, uint32_t n) {
+    uint32_t *b = (void *)(s->mem + at[SMALL]);
+    for (uint32_t region = 0; region < 2; region++) {
+        uint16_t *v = (void *)(s->mem + at[SMALL] + 1024);
+        for (uint32_t i = 0; i < 64; i++) v[i] = (uint16_t)(100 + i);
+        memset(b, 0, 40);
+        len = 0;
+        if (!region) {
+            struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+            k->id = STAGED, k->staged = 1;
+            k->in.attr[0].format = 49, k->in.attr[0].offset = 4, k->in.attr[0].buffer = 5; /* UShort */
+            k->in.layout[5].stride = 8, k->in.layout[5].step = 5, k->in.layout[5].rate = 1; /* ThreadPositionInGridX */
+            code(&k->code, "staged", n, NULL, 0);
+            memcpy(k + 1, air, n);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+        d->pipe = STAGED, d->s.buf[0].id = BUF0 + SMALL, d->s.buf[5] = (struct ma_bind){BUF0 + SMALL, 0, 1024};
+        d->size[0] = 4, d->groups[0] = 3, d->threads[0] = 10;
+        d->size[1] = d->size[2] = d->groups[1] = d->groups[2] = d->threads[1] = d->threads[2] = 1;
+        if (region) d->region[0] = 3, d->region[2] = 5, d->region[3] = 1;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        for (uint32_t i = 0; i < 10; i++) {
+            const uint32_t from = region ? 3 + (i < 4 ? i : 4) : i, want = (102 + 4 * from) * 16 + (i < 8 ? 4 : 2);
+            if (b[i] != want) return printf("thread %u %s region gave %u instead of %u\n", i, region ? "with a" : "without a", b[i], want), 1;
+        }
+    }
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1},
@@ -524,10 +556,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil"};
-    static uint8_t air[9][65536];
-    uint32_t n[9];
-    for (int i = 0; i < 9; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged"};
+    static uint8_t air[10][65536];
+    uint32_t n[10];
+    for (int i = 0; i < 10; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -544,8 +576,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8])))
-            printf("textures of some kind, depths, blend colors, argument buffers, swizzles or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9])))
+            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

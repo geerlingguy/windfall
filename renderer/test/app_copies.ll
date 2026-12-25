@@ -3,6 +3,8 @@
 ; script splits this file at the ";;;" lines and puts what is above the first one before every part. In Metal:
 ;   kernel void add(device uint *b [[buffer(0)]], constant uint4 &c [[buffer(1)]], uint i [[thread_position_in_grid]]) { b[i] = b[i] * c.y + c.x + i; }
 ;   vertex float4 corner(const device float4 *v [[buffer(0)]], uint i [[vertex_id]]) { return v[i]; }
+;   kernel void staged(uint v [[stage_in]], device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]],
+;                      uint n [[threads_per_threadgroup]]) { b[i] = v * 16 + n; }
 ;   fragment float4 plain(constant float4 &c [[buffer(0)]]) { return c; }
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
@@ -185,3 +187,21 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), <2 x i3
 !82 = !{!83, !84}
 !83 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
 !84 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"t"}
+
+;;; staged
+define void @staged(i32 %v, ptr addrspace(1) %b, i32 %i, i32 %n) {
+  %x = mul i32 %v, 16
+  %y = add i32 %x, %n
+  %k = zext i32 %i to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %k
+  store i32 %y, ptr addrspace(1) %p, align 4
+  ret void
+}
+!air.kernel = !{!90}
+!90 = !{ptr @staged, !91, !92}
+!91 = !{}
+!92 = !{!93, !94, !95, !96}
+!93 = !{i32 0, !"air.stage_in", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"v"}
+!94 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!95 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!96 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}
