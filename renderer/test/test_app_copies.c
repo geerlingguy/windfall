@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <linux/futex.h>
 #include <stdio.h>
@@ -20,7 +21,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -484,6 +485,34 @@ static int tiles(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     }
     return 0;
 }
+/* a matrix multiplication of tensors in two SIMD groups of 32, added to what is there and into a cooperative tensor */
+static int products(struct side *s, const uint8_t *air, uint32_t n) {
+    float *b = (void *)(s->mem + at[SMALL]), sum[143], old[143];
+    for (int i = 0; i < 423; i++) b[i] = (float)(i * 7 % 23 - 11);
+    for (int k = 0; k < 5; k++) b[3 * 5 + k] = b[64 + k] < 0 ? 0.f : -0.f; /* -0 five times, which adds up to +0 */
+    memcpy(old, b + 132, sizeof old);
+    for (int i = 0; i < 143; i++) {
+        sum[i] = 0;
+        for (int k = 0; k < 5; k++) sum[i] += b[i / 13 * 5 + k] * b[64 + i % 13 * 5 + k];
+    }
+    len = 0;
+    struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+    k->id = PRODUCT;
+    code(&k->code, "product", n, NULL, 0);
+    memcpy(k + 1, air, n);
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+    d->pipe = PRODUCT, d->s.buf[0].id = BUF0 + SMALL;
+    for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
+    d->size[0] = 64;
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    for (int i = 0; i < 143; i++)
+        if (b[132 + i] != old[i] + sum[i] || b[280 + i] != sum[i])
+            return printf("element %d of a product is %g and %g instead of %g and %g\n", i, b[132 + i], b[280 + i], old[i] + sum[i], sum[i]), 1;
+    if (signbit(b[280 + 3 * 13])) return printf("a sum of zeros is -0\n"), 1;
+    return 0;
+}
 /* the levels that a shader asks for: 64 texels of a texture with levels 0 to 4 for each pixel are level 6, clamped to 4 */
 static int details(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
@@ -741,10 +770,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias"};
-    static uint8_t air[17][65536];
-    uint32_t n[17];
-    for (int i = 0; i < 17; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product"};
+    static uint8_t air[18][65536];
+    uint32_t n[18];
+    for (int i = 0; i < 18; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -761,8 +790,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15)))
-            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17])))
+            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

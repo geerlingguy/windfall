@@ -17,6 +17,8 @@
 ;   struct Raw { uint c; };
 ;   kernel void alias(imageblock<Raw, imageblock_layout_explicit> t [[alias_implicit_imageblock]], ushort2 p [[thread_position_in_threadgroup]]) {
 ;     t.data(p)->c += p.x + 256 * p.y; }
+; product has none either: C += A * B by matmul2d<{11, 13, dynamic k, transposed B}, execution_simdgroups<2>> on tensors, with A 5 x 11
+; at b[0], B 13 x 5 at b[64] and C 13 x 11 at b[132]; then A * B in a cooperative tensor, each element stored by its coordinates at b[280]
 ;   fragment float4 detail(float4 p [[position]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
 ;     return float4(t.calculate_clamped_lod(s, p.xy * 4) / 8, t.calculate_unclamped_lod(s, p.xy * 4) / 8, 0, 1); }
 ;   kernel void cubic(device float *b [[buffer(0)]], texture2d<float> t [[texture(0)]], uint i [[thread_position_in_grid]]) {
@@ -388,3 +390,84 @@ declare ptr addrspace(4) @air.imageblock_data(<2 x i16>, i32, i16)
 !93 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 4, !"air.struct_type_info", !95, !"air.alias_implicit_imageblock", !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"imageblock<Raw, layout_explicit>", !"air.arg_name", !"t"}
 !94 = !{i32 1, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"p"}
 !95 = !{i32 0, i32 4, i32 0, !"uint", !"c"}
+
+;;; product
+@accumulate = internal constant { i32, i32, i32, i8, i8, i8, i32 } { i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 1 }
+@multiply = internal constant { i32, i32, i32, i8, i8, i8, i32 } { i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 0 }
+define internal i64 @bytes() {
+  %n = call i32 @air.get_simdgroup_size.i32()
+  %t = shl i32 %n, 1
+  %z = call i64 @__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32 2, i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 0, i32 268435488, i32 268435488, i32 268435488, i32 %t)
+  ret i64 %z
+}
+define void @product(ptr addrspace(1) %b) {
+entry:
+  %size = call i16 @air.get_descriptor_size_tensor(i16 2, i16 4)
+  %wide = zext i16 %size to i64
+  %own = call i64 @bytes()
+  %ta = alloca i8, i64 %wide, align 8
+  %tb = alloca i8, i64 %wide, align 8
+  %tc = alloca i8, i64 %wide, align 8
+  %part = alloca i8, i64 %own, align 4
+  %e = alloca <2 x i32>, align 4
+  %s = alloca <2 x i32>, align 4
+  %at = alloca [2 x i32], align 4
+  %tap = getelementptr inbounds float, ptr addrspace(1) %b, i32 0
+  store <2 x i32> <i32 5, i32 11>, ptr %e, align 4
+  store <2 x i32> <i32 1, i32 5>, ptr %s, align 4
+  call void @air.init_strided_private_tensor.i32.global(ptr %ta, i16 2, ptr addrspace(1) %tap, ptr %e, ptr %s, i8 0)
+  %tbp = getelementptr inbounds float, ptr addrspace(1) %b, i32 64
+  store <2 x i32> <i32 5, i32 13>, ptr %e, align 4
+  store <2 x i32> <i32 1, i32 5>, ptr %s, align 4
+  call void @air.init_strided_private_tensor.i32.global(ptr %tb, i16 2, ptr addrspace(1) %tbp, ptr %e, ptr %s, i8 0)
+  %tcp = getelementptr inbounds float, ptr addrspace(1) %b, i32 132
+  store <2 x i32> <i32 13, i32 11>, ptr %e, align 4
+  store <2 x i32> <i32 1, i32 13>, ptr %s, align 4
+  call void @air.init_strided_private_tensor.i32.global(ptr %tc, i16 2, ptr addrspace(1) %tcp, ptr %e, ptr %s, i8 0)
+  %n = call i32 @air.get_simdgroup_size.i32()
+  %threads = shl i32 %n, 1
+  call void @__tensorops_impl_matmul2d_op_run_dv_f32_dv_f32_dv_f32(ptr @accumulate, ptr %ta, i32 2, ptr %tb, i32 2, ptr %tc, i32 2, i32 %threads)
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32 2, i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 0, ptr %part, i32 268435488, i32 268435488, i32 268435488, i32 %threads)
+  call void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f32_dv_f32_f32(ptr @multiply, ptr %ta, i32 2, ptr %tb, i32 2, ptr %part, i32 %threads)
+  %count = call i16 @__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements(i32 2, i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 0, ptr %part, i32 268435488, i32 268435488, i32 %threads)
+  br label %loop
+loop:
+  %i = phi i16 [ 0, %entry ], [ %j, %next ]
+  %ok = call i1 @__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(i32 2, i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 0, ptr %part, i16 %i, i32 268435488, i32 268435488, i32 268435488, i32 %threads)
+  br i1 %ok, label %keep, label %next
+keep:
+  call void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32 2, i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 0, ptr %part, i16 %i, ptr %at, i32 536870944, i32 %threads, i32 268435488, i32 268435488, i32 268435488)
+  %x = load i32, ptr %at, align 4
+  %py = getelementptr inbounds [2 x i32], ptr %at, i64 0, i64 1
+  %y = load i32, ptr %py, align 4
+  %pe = call ptr @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32 2, i32 11, i32 13, i32 -1, i8 0, i8 1, i8 0, i32 0, ptr %part, i16 %i, i32 268435488, i32 268435488, i32 268435488)
+  %v = load float, ptr %pe, align 4
+  %row = mul i32 %y, 13
+  %sum = add i32 %row, %x
+  %place = add i32 %sum, 280
+  %out = getelementptr inbounds float, ptr addrspace(1) %b, i32 %place
+  store float %v, ptr addrspace(1) %out, align 4
+  br label %next
+next:
+  %j = add i16 %i, 1
+  %more = icmp ult i16 %j, %count
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+declare i32 @air.get_simdgroup_size.i32()
+declare i16 @air.get_descriptor_size_tensor(i16, i16)
+declare void @air.init_strided_private_tensor.i32.global(ptr, i16, ptr addrspace(1), ptr, ptr, i8)
+declare void @__tensorops_impl_matmul2d_op_run_dv_f32_dv_f32_dv_f32(ptr, ptr, i32, ptr, i32, ptr, i32, i32)
+declare void @__tensorops_impl_matmul2d_op_run_cooperative_dv_f32_dv_f32_f32(ptr, ptr, i32, ptr, i32, ptr, i32)
+declare i64 @__tensorops_impl_matmul2d_op_cooperative_tensor_data_size(i32, i32, i32, i32, i8, i8, i8, i32, i32, i32, i32, i32)
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_init(i32, i32, i32, i32, i8, i8, i8, i32, ptr, i32, i32, i32, i32)
+declare i16 @__tensorops_impl_matmul2d_op_cooperative_tensor_num_elements(i32, i32, i32, i32, i8, i8, i8, i32, ptr, i32, i32, i32)
+declare i1 @__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(i32, i32, i32, i32, i8, i8, i8, i32, ptr, i16, i32, i32, i32, i32)
+declare void @__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(i32, i32, i32, i32, i8, i8, i8, i32, ptr, i16, ptr, i32, i32, i32, i32, i32)
+declare ptr @__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(i32, i32, i32, i32, i8, i8, i8, i32, ptr, i16, i32, i32, i32)
+!air.kernel = !{!120}
+!120 = !{ptr @product, !121, !122}
+!121 = !{}
+!122 = !{!123}
+!123 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"b"}
