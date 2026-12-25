@@ -363,7 +363,7 @@ static int arguments(struct side *s, const uint8_t *air, uint32_t n) {
 }
 /* comparisons with and without NaN, words at offsets that the shader's data layout decides, and a texture's levels */
 static int answers(struct side *s, const uint8_t *air, uint32_t n) {
-    static const uint32_t want[2][9] = {{1, 0, 1, 1, 1, 1, 0, 1, 5}, {0, 1, 0, 0, 1, 1, 1, 1, 5}};
+    static const uint32_t want[2][10] = {{1, 0, 1, 1, 1, 1, 0, 1, 5, 44}, {0, 1, 0, 0, 1, 1, 1, 1, 5, 33}};
     uint32_t *b = (void *)(s->mem + at[SMALL]);
     for (int nan = 1; nan >= 0; nan--) {
         const float two = 2, one = 1;
@@ -371,6 +371,7 @@ static int answers(struct side *s, const uint8_t *air, uint32_t n) {
         b[16] = 0x7fc00000;
         if (!nan) memcpy(b + 16, &one, 4);
         memcpy(b + 17, &two, 4);
+        b[18] = 2 + (uint32_t)nan;
         len = 0;
         if (nan) {
             struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
@@ -386,7 +387,7 @@ static int answers(struct side *s, const uint8_t *air, uint32_t n) {
         for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
         add(MA_END, sizeof(struct ma_cmd));
         if (post(s)) return 1;
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < 10; i++)
             if (b[i] != want[!nan][i]) return printf("answer %d %s NaN is %x\n", i, nan ? "with" : "without", b[i]), 1;
     }
     return 0;
