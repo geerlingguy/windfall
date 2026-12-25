@@ -49,7 +49,8 @@ enum {
     MA_ENCODE,  /* one member of an argument buffer */
     MA_USE,     /* a resource that the next draws or dispatches reach through an argument buffer */
     MA_VISIBLE, /* count the samples that the next draws leave visible */
-    MA_LAST = MA_VISIBLE,
+    MA_SWIZZLE, /* what shaders read from a texture or view, sent right after it */
+    MA_LAST = MA_SWIZZLE,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -63,6 +64,8 @@ struct ma_texture {
     uint64_t offset;
 };
 struct ma_view { struct ma_cmd h; uint32_t id, of, format, level, levels, slice, slices, type; };
+#define MA_PLAIN 0x05040302u /* red, green, blue, alpha */
+struct ma_swizzle { struct ma_cmd h; uint32_t id, swizzle; }; /* MTLTextureSwizzleChannels, red in the low byte */
 struct ma_sampler {
     struct ma_cmd h;
     uint32_t id, s, t, r, min, mag, mip, compare, aniso, normalized;
