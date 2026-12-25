@@ -1,0 +1,208 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -242,6 +242,7 @@
+    bool copied;
+    uint8_t *last;
+    size_t valid;
++   struct pipe_resource *back;   /* what the card wrote, on its way to the caller (rwa_buffer_out_begin) */
+ 
+    /* The encodings an MTLArgumentEncoder recorded into this buffer, and this buffer's
+     * place in the device's list of buffers that hold any -- joined when the first member
+@@ -367,17 +368,12 @@
+     */
+    bool compare_sampler[RWA_MAX_TEXTURES];
+ 
+-   /* One compiled state, not a cache. The threadgroup size is a dispatch argument in
+-    * Metal and a shader constant to both Gallium drivers here, so the state belongs to
+-    * a size; a caller that alternates two sizes recompiles each time, which is a cost
+-    * no caller here pays and cheaper than an eviction policy a library cannot choose.
++   /* The compiled states, the one used last first. The threadgroup size is a dispatch
++    * argument in Metal and a shader constant to both Gallium drivers here, so a state
++    * belongs to a size. The OpenGL layer's fixIndexBuffer changes it from draw to draw.
+     */
+-   void *cso;
+-   unsigned cso_block[3];
++   struct rwa_compute_state *states;
+    unsigned imageblock[2];        /* -setImageblockWidth:height:, 0 for the group's size */
+-   unsigned cso_imageblock[2];
+-   unsigned cso_tg_len[32];       /* the lengths its threadgroup bases were folded from */
+-   bool cso_guarded;              /* ... and whether it is the partial-group variant */
+ 
+    /* the threads the next dispatch asks for (rwa_grid_threads), zero for whole groups; a
+     * count the groups do not divide is run by the variant that guards its body on it, which
+@@ -386,8 +382,20 @@
+    unsigned grid_words[4];        /* ... as the constant buffer that hands them over */
+    /* for a kernel that compares buffers (AIR_BUFFER_ID_INPUT), the next dispatch's buffer
+     * per index, as the first index bound to it, and the offset each is bound at, two words
+-    * an index; and what the compiled state was folded from */
+-   unsigned buffer_ids[64], cso_buffer_ids[64];
++    * an index */
++   unsigned buffer_ids[64];
++};
++
++/* a kernel compiled for one threadgroup size, and what else was folded into it */
++#define RWA_COMPUTE_STATES 16
++struct rwa_compute_state {
++   struct rwa_compute_state *next;
++   void *cso;
++   unsigned block[3];
++   unsigned imageblock[2];
++   unsigned tg_len[32];           /* the lengths its threadgroup bases were folded from */
++   bool guarded;                  /* the partial-group variant */
++   unsigned buffer_ids[64];
+ };
+ 
+ /* The argument-buffer recorder, whose own block is further down beside the encode calls
+@@ -2381,6 +2389,23 @@
+    return ok ? 0 : -1;
+ }
+ 
++size_t
++rwa_buffer_out_begin(struct rwa_buffer *buffer, size_t most)
++{
++   if (!buffer->copied || !buffer->res || buffer->back || buffer->valid >= buffer->size ||
++       buffer->size - buffer->valid > most)
++      return 0;
++   struct pipe_context *pipe = buffer->device->pipe;
++   const size_t n = buffer->size - buffer->valid;
++   buffer->back = pipe_buffer_create(buffer->device->screen, 0, PIPE_USAGE_STAGING, (unsigned)n);
++   if (!buffer->back)
++      return 0;
++   struct pipe_box box;
++   u_box_1d((int)buffer->valid, (int)n, &box);
++   pipe->resource_copy_region(pipe, buffer->back, 0, 0, 0, 0, buffer->res, 0, &box);
++   return n;
++}
++
+ int
+ rwa_buffer_out(struct rwa_buffer *buffer, char *why, size_t why_size)
+ {
+@@ -2388,11 +2413,16 @@
+       return 0;
+    struct pipe_context *pipe = buffer->device->pipe;
+    uint8_t *mine = buffer->map;
++   struct pipe_resource *back = buffer->back; /* with nothing begun, each step waits for the card */
++   buffer->back = NULL;
+    for (size_t at = buffer->valid; at < buffer->size; at += RWA_COPY_BYTES) {
+       const size_t n = MIN2(buffer->size - at, RWA_COPY_BYTES);
+       struct pipe_transfer *xfer = NULL;
+-      const uint8_t *map = pipe_buffer_map_range(pipe, buffer->res, (unsigned)at, (unsigned)n, PIPE_MAP_READ, &xfer);
++      const uint8_t *map = pipe_buffer_map_range(pipe, back ? back : buffer->res,
++                                                 (unsigned)(back ? at - buffer->valid : at), (unsigned)n,
++                                                 PIPE_MAP_READ, &xfer);
+       if (!map) {
++         pipe_resource_reference(&back, NULL);
+          say(why, why_size, "the GPU driver would not map a buffer to read back");
+          return -1;
+       }
+@@ -2411,6 +2441,7 @@
+       }
+       pipe_buffer_unmap(pipe, xfer);
+    }
++   pipe_resource_reference(&back, NULL);
+    return 0;
+ }
+ 
+@@ -2467,6 +2498,7 @@
+    if (buffer->xfer)
+       pipe_buffer_unmap(buffer->device->pipe, buffer->xfer);
+    pipe_resource_reference(&buffer->res, NULL);
++   pipe_resource_reference(&buffer->back, NULL);
+    free(buffer->last);
+    free(buffer);
+ }
+@@ -4983,8 +5015,12 @@
+ {
+    if (!compute)
+       return;
+-   if (compute->cso)
+-      delete_compute_state(compute->device, compute->cso);
++   while (compute->states) {
++      struct rwa_compute_state *s = compute->states;
++      compute->states = s->next;
++      delete_compute_state(compute->device, s->cso);
++      free(s);
++   }
+    /* and the states built for the samplers the shader declared itself. Nothing is
+     * unbound first, for the reason rwa_sampler_destroy gives: a dispatch leaves
+     * nothing of its own bound.
+@@ -5021,19 +5057,17 @@
+ 
+    /* the threadgroup bases matter only to a kernel with a buffer past index 0 */
+    bool bases = compute->info.threadgroup_buffers & ~1u;
+-   if (compute->cso && compute->cso_block[0] == block[0] &&
+-       compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
+-       compute->cso_guarded == guarded &&
+-       !memcmp(compute->cso_imageblock, compute->imageblock, sizeof(compute->imageblock)) &&
+-       (!compute->info.compares_buffers ||
+-        !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
+-       (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
+-                          sizeof(compute->threadgroup_len))))
+-      return compute->cso;
+-
+-   if (compute->cso) {
+-      delete_compute_state(device, compute->cso);
+-      compute->cso = NULL;
++   unsigned kept = 0;
++   for (struct rwa_compute_state **at = &compute->states, *s; (s = *at); at = &s->next, kept++) {
++      if (memcmp(s->block, block, sizeof(s->block)) || s->guarded != guarded ||
++          memcmp(s->imageblock, compute->imageblock, sizeof(s->imageblock)) ||
++          (compute->info.compares_buffers && memcmp(s->buffer_ids, compute->buffer_ids, sizeof(s->buffer_ids))) ||
++          (bases && memcmp(s->tg_len, compute->threadgroup_len, sizeof(s->tg_len))))
++         continue;
++      *at = s->next;
++      s->next = compute->states;
++      compute->states = s;
++      return s->cso;
+    }
+ 
+    nir_shader *cs = nir_shader_clone(NULL, compute->nir);
+@@ -5088,14 +5122,28 @@
+       }
+    }
+ 
+-   compute->cso = cso;
+-   compute->cso_block[0] = block[0];
+-   compute->cso_block[1] = block[1];
+-   compute->cso_block[2] = block[2];
+-   memcpy(compute->cso_imageblock, compute->imageblock, sizeof(compute->imageblock));
+-   memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
+-   compute->cso_guarded = guarded;
+-   memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
++   struct rwa_compute_state *made = calloc(1, sizeof(*made));
++   if (!made) {
++      say(why, why_size, "out of memory compiling the shader");
++      delete_compute_state(device, cso);
++      return NULL;
++   }
++   if (kept >= RWA_COMPUTE_STATES) { /* the one used longest ago makes room */
++      struct rwa_compute_state **at = &compute->states;
++      while ((*at)->next)
++         at = &(*at)->next;
++      delete_compute_state(device, (*at)->cso);
++      free(*at);
++      *at = NULL;
++   }
++   made->cso = cso;
++   made->guarded = guarded;
++   memcpy(made->block, block, sizeof(made->block));
++   memcpy(made->imageblock, compute->imageblock, sizeof(made->imageblock));
++   memcpy(made->tg_len, compute->threadgroup_len, sizeof(made->tg_len));
++   memcpy(made->buffer_ids, compute->buffer_ids, sizeof(made->buffer_ids));
++   made->next = compute->states;
++   compute->states = made;
+    return cso;
+ }
+ 
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -137,6 +137,9 @@
+ struct rwa_buffer *rwa_buffer_copied(struct rwa_device *device, void *memory, size_t size, char *why, size_t why_size);
+ int rwa_buffer_in(struct rwa_buffer *buffer, size_t from, size_t to, char *why, size_t why_size);
+ int rwa_buffer_out(struct rwa_buffer *buffer, char *why, size_t why_size);
++/* For several buffers with one wait: this for each, then rwa_finish, then rwa_buffer_out for each, with no work that writes
++ * them in between. Returns the bytes of memory it took until then; 0 where it did nothing, as for more than `most`. */
++size_t rwa_buffer_out_begin(struct rwa_buffer *buffer, size_t most);
+ struct rwa_compute;
+ struct rwa_render;
+ /* the buffer indices a pipeline's shader uses, or with `written` those it writes, one bit each */

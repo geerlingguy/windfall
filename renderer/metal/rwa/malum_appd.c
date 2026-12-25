@@ -202,10 +202,12 @@ static int buf_in(struct obj *o, uint64_t offset) {
     pending = 1;
     return 0;
 }
+#define BACK_BYTES (4u << 20) /* of host memory at once for what comes back: the Pi 5 has little that the card can reach */
 /* before the CPU reads or writes it in the middle of a command buffer */
 static int buf_out(struct obj *o) {
     if (!copies || !o->dirty) return 0;
     o->dirty = 0;
+    if (rwa_buffer_out_begin(o->buf, BACK_BYTES)) pending = 1;
     if (settle()) return -1;
     return rwa_buffer_out(o->buf, why, sizeof why);
 }
@@ -248,7 +250,13 @@ static void tex_dirty(struct obj *t) {
     if (r && r->texels) r->dirty = 1;
 }
 static int tex_out_all(void) {
-    int rc = settle();
+    size_t room = copies ? BACK_BYTES : 0;
+    for (uint32_t i = 1; i < n_objs && room; i++) {
+        struct obj *r = objs[i];
+        size_t n = r && r->kind == K_BUFFER && r->dirty ? rwa_buffer_out_begin(r->buf, room) : 0;
+        if (n) room -= n, pending = 1;
+    }
+    int rc = settle(); /* once for all of them */
     for (uint32_t i = 1; i < n_objs; i++) {
         struct obj *r = objs[i];
         if (r && r->kind == K_BUFFER && r->dirty && buf_out(r)) rc = -1;
@@ -422,6 +430,10 @@ static int compute_pipe(const struct ma_compute_pipe *m, const uint8_t *end) {
     double t = now_ms();
     if (take_code(o, &c, (const uint8_t *)(m + 1), end)) return -1;
     snprintf(named, sizeof named, "kernel %s", o->name);
+    struct rwa_stage_in in;
+    _Static_assert(sizeof in == sizeof m->in, "both are Metal's numbers in the same order");
+    memcpy(&in, &m->in, sizeof in);
+    rwa_stage_in_register(o->code, c.vs_len, m->staged ? &in : NULL);
     o->cs = rwa_compute_create(dev, o->code, c.vs_len, entry(c.vs), &o->ci, why, sizeof why);
     if (!o->cs || declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
     o->uses[0] = rwa_compute_buffers(o->cs, 0), o->writes[0] = rwa_compute_buffers(o->cs, 1);
@@ -568,6 +580,7 @@ static int dispatch(const struct ma_dispatch *m) {
         if (m->tgmem[i]) rwa_threadgroup_memory_at(p->cs, i, m->tgmem[i]);
     rwa_imageblock_size(p->cs, m->imageblock & 0xffff, m->imageblock >> 16);
     rwa_grid_threads(p->cs, m->threads[0] ? m->threads : NULL);
+    rwa_stage_in_region(p->cs, m->region);
     pending = 1; /* with draw waits off, the dispatch no longer waits either: settle() before reading its buffers */
     return rwa_dispatch_buffers(p->cs, &r, b.tab, MA_BUFS, groups, m->size, why, sizeof why);
 }
@@ -1159,7 +1172,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         struct obj *o = put(m->id, K_SAMPLER);
         if (!o) return bad("a sampler ID in use");
         struct rwa_sampler_state s = {{m->s, m->t, m->r}, m->min, m->mag, m->mip, m->compare, m->aniso, m->normalized,
-                                      m->lod_min, m->lod_max};
+                                      m->lod_min, m->lod_max, m->border};
         o->smp = rwa_sampler_create(dev, &s, why, sizeof why);
         return o->smp ? 0 : -1;
     }
