@@ -1,0 +1,753 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -154,6 +154,7 @@
+    /* ... and a 1x1 texture for the texture slots nothing was bound to (null_view) */
+    struct pipe_resource *null_res;
+    struct pipe_sampler_view *null_view;
++   struct pipe_resource *null_constants;
+ 
+    /* Whether this is the rasterizer in plain C rather than the Adreno. Kept because one
+     * refusal has to name it: a software screen HAS a resource_from_handle, and it is the
+@@ -2357,6 +2358,7 @@
+    if (device->null_sampler)
+       device->pipe->delete_sampler_state(device->pipe, device->null_sampler);
+    pipe_resource_reference(&device->null_res, NULL);
++   pipe_resource_reference(&device->null_constants, NULL);
+    device->pipe->destroy(device->pipe);
+    device->screen->destroy(device->screen);
+ #ifdef GALLIUM_V3D
+@@ -4629,6 +4631,16 @@
+    return argbuf_encoding_for(dest, dest_offset, id, why, why_size);
+ }
+ 
++/* nil for a member: empty, as one that was never set */
++static int
++argbuf_unset(struct rwa_argbuf_encoding *e, unsigned id)
++{
++   if (e->slot[id].set)
++      e->members--;
++   e->slot[id] = (struct rwa_argbuf_slot){ 0 };
++   return 0;
++}
++
+ int
+ rwa_argbuf_encode_buffer(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
+                          struct rwa_buffer *buffer, size_t offset, char *why,
+@@ -4639,12 +4651,8 @@
+ 
+    if (!e)
+       return -1;
+-   if (!buffer) {
+-      say(why, why_size, "no buffer was encoded at id %u, and a member of a set cannot "
+-                         "be unbound: this library binds every member a shader declares "
+-                         "and refuses the draw otherwise", id);
+-      return -1;
+-   }
++   if (!buffer)
++      return argbuf_unset(e, id);
+    if (buffer->device != dest->device) {
+       say(why, why_size, "the buffer encoded at id %u belongs to another device", id);
+       return -1;
+@@ -4670,11 +4678,8 @@
+ 
+    if (!e)
+       return -1;
+-   if (!texture) {
+-      say(why, why_size, "no texture was encoded at id %u, and a member of a set cannot "
+-                         "be unbound", id);
+-      return -1;
+-   }
++   if (!texture)
++      return argbuf_unset(e, id);
+    if (texture->device != dest->device) {
+       say(why, why_size, "the texture encoded at id %u belongs to another device", id);
+       return -1;
+@@ -4695,11 +4700,8 @@
+ 
+    if (!e)
+       return -1;
+-   if (!sampler) {
+-      say(why, why_size, "no sampler was encoded at id %u, and a member of a set cannot "
+-                         "be unbound", id);
+-      return -1;
+-   }
++   if (!sampler)
++      return argbuf_unset(e, id);
+    if (sampler->device != dest->device) {
+       say(why, why_size, "the sampler encoded at id %u belongs to another device", id);
+       return -1;
+@@ -4888,45 +4890,14 @@
+       return -1;
+    }
+ 
+-   /*
+-    * THE REFUSAL THIS FEATURE IS MOSTLY MADE OF: a buffer is bound there, and it was
+-    * never filled through an MTLArgumentEncoder.
+-    *
+-    * Metal's argument buffer holds 8-byte handles, and an application may put them there
+-    * by any means: the processor writing them, a compute kernel writing them, a blit
+-    * copying them from another buffer. This library binds a member from the RECORD an
+-    * encoder left and never from the buffer's contents, so for those three there is
+-    * nothing to bind -- and nothing distinguishes such a buffer from a correctly encoded
+-    * one except the absence of that record. The alternative to this sentence is not a
+-    * worse picture, it is drawing over whatever resource index 0 happens to hold.
+-    */
+-   if (rwa_argbuf_encoded_members(bind->buffer, bind->offset) == 0) {
+-      say(why, why_size, "the buffer bound as the argument buffer at Metal buffer index "
+-                         "%u (offset %zu) was never filled through an MTLArgumentEncoder, "
+-                         "so there is no record of what %s's %s `%s` (id %u) should be. "
+-                         "This driver binds an argument buffer's members from what the "
+-                         "encoder recorded and never from the handles in the buffer, "
+-                         "which are an Apple GPU's descriptors; one written by the "
+-                         "processor, by a kernel or by a blit cannot be read here at all",
+-          r->argbuf_set, bind->offset, name, kind, member, r->argbuf_id);
+-      return -1;
+-   }
+-
++   /* A member that no encoder set is empty, and everything returned is NULL: bind_stage puts something harmless
++    * there. Metal doesn't look at such a member until a shader reads it, and VFX leaves many unset that its
++    * functions only read behind a condition (the lens flare's textures, a material's prebaked lighting). */
+    const struct rwa_argbuf_encoding *e = argbuf_find(bind->buffer, bind->offset);
+    const struct rwa_argbuf_slot *sl =
+       e && r->argbuf_id < e->slots ? &e->slot[r->argbuf_id] : NULL;
+-
+-   /* Encoded, but not this member: Metal would have written a handle of zero there and
+-    * the GPU would read descriptor zero of the device, which is some other resource.
+-    */
+-   if (!sl || !sl->set) {
+-      say(why, why_size, "%s reads %s `%s` at id %u of the argument buffer at Metal "
+-                         "buffer index %u, and that id was never set on the encoder "
+-                         "(%u member%s encoded at offset %zu)", name, kind, member,
+-          r->argbuf_id, r->argbuf_set, e ? e->members : 0,
+-          e && e->members == 1 ? "" : "s", bind->offset);
+-      return -1;
+-   }
++   if (!sl || !sl->set)
++      return 0;
+    if (sl->destroyed) {
+       say(why, why_size, "the %s encoded at id %u of the argument buffer at Metal buffer "
+                          "index %u has been destroyed since, and %s reads `%s` out of it",
+@@ -5761,6 +5732,22 @@
+    return device->null_view;
+ }
+ 
++/* what a constant buffer reads that an argument buffer has no buffer for */
++#define RWA_NULL_CONSTANTS 65536u
++static struct pipe_resource *
++null_constants(struct rwa_device *device)
++{
++   if (!device->null_constants) {
++      device->null_constants = pipe_buffer_create(device->screen, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT,
++                                                  RWA_NULL_CONSTANTS);
++      void *zeros = calloc(1, RWA_NULL_CONSTANTS);
++      if (device->null_constants && zeros)
++         device->pipe->buffer_subdata(device->pipe, device->null_constants, PIPE_MAP_WRITE, 0, RWA_NULL_CONSTANTS, zeros);
++      free(zeros);
++   }
++   return device->null_constants;
++}
++
+ /* An empty sampler slot where a fragment shader may sample: Metal's MTLSamplerDescriptor
+  * defaults, normalized. default_sampler is a compute read()'s and has UNNORMALIZED coordinates,
+  * which a sample with a level of detail or a gradient must not meet -- the first draws of
+@@ -5875,6 +5862,8 @@
+       if (member && argbuf_member(r, table, table_count, name, &mbuffer, &moffset,
+                                   &mtexture, NULL, why, why_size) != 0)
+          return -1;
++      if (member && !mbuffer && !mtexture)
++         continue;      /* a sampler, or one that was never set */
+ 
+       switch (r->kind) {
+       case AIR_RESOURCE_CONSTANT_BUFFER:
+@@ -6219,6 +6208,10 @@
+                                "slots for", name, r->index, (unsigned)ARRAY_SIZE(sb));
+             return -1;
+          }
++         if (!b) { /* a member that was never set: reads zero, writes nothing */
++            num_ssbo = MAX2(num_ssbo, r->index + 1);
++            break;
++         }
+          sb[r->index].buffer = b->res;
+          /* Metal's own `offset:`, for a member of a set and for a buffer argument
+           * alike, and an offset this GPU cannot fetch from has already been refused by
+@@ -6304,6 +6297,11 @@
+                 most);
+             return -1;
+          }
++         if (!b) { /* a member that was never set */
++            struct pipe_constant_buffer zeros = { .buffer = null_constants(device), .buffer_size = RWA_NULL_CONSTANTS };
++            bind_constants(pipe, stage, r->index + device->ubo_base, zeros.buffer ? &zeros : NULL);
++            break;
++         }
+          size_t left = b->size - MIN2(b->size, boffset);
+          /*
+           * AN OFFSET THIS GPU CANNOT FETCH FROM, served rather than refused.
+@@ -6379,8 +6377,12 @@
+                return -1;
+             num_views = MAX2(num_views, r->index + 1);
+          }
++         if (!t) { /* a member that was never set */
++            num_images = MAX2(num_images, r->index + 1);
++            break;
++         }
+          unsigned level = 0;
+-         if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
++         if (image_view_level(r, bindings, table, table_count, t, name, &level, why,
+                                    why_size) != 0)
+             return -1;
+          if (level == UINT32_MAX) { /* no such level: nothing bound, so nothing written */
+@@ -7566,6 +7568,29 @@
+    return 0;
+ }
+ 
++int
++rwa_module_reflect(const void *bitcode, size_t size, const char *entry, void **out, size_t *out_size,
++                   char *why, size_t why_size)
++{
++   *out = NULL;
++   if (!bitcode || size < 4) {
++      say(why, why_size, "%zu bytes is not a shader module", size);
++      return -1;
++   }
++   void *mem_ctx = ralloc_context(NULL);
++   struct air_constant_value *constants;
++   unsigned num_constants = module_constants(mem_ctx, bitcode, size, &constants);
++   const struct air_to_nir_options options = { .constants = constants, .num_constants = num_constants };
++   const char *error = NULL;
++   void *r = air_reflect(mem_ctx, bitcode, size, entry, &options, out_size, &error);
++   if (r && (*out = malloc(*out_size)))
++      memcpy(*out, r, *out_size);
++   else
++      say(why, why_size, "%s", error ? error : "out of memory reading a module");
++   ralloc_free(mem_ctx);
++   return *out ? 0 : -1;
++}
++
+ /*
+  * What argument buffers a module declares, and the two numbers an application allocates
+  * its buffer from (air_metal.h). Beside rwa_module_textures because it is the same kind
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -368,6 +368,13 @@
+ 			unsigned *count, char *why, size_t why_size);
+ 
+ /*
++ * What Metal's reflection says of a function's arguments, in air_reflect's format (nir_air.h), which the caller frees
++ * with free(). Unlike the calls above it does not translate the module.
++ */
++int rwa_module_reflect(const void *bitcode, size_t size, const char *entry, void **out, size_t *out_size,
++		       char *why, size_t why_size);
++
++/*
+  * A sampler, as Metal describes one. These fields are deliberately the same ones the front
+  * end already decodes out of a shader's `constexpr sampler` word (docs/air.md section 3.3),
+  * whose behaviour was checked against Apple's own rules in 15 cases: a driver that builds a
+--- a/air_private.h
++++ b/air_private.h
+@@ -137,6 +137,7 @@
+     */
+    bool value;
+    uint64_t size;
++   unsigned ids;                 /* a value: how many ids it takes, an array's length */
+ };
+ 
+ struct air_argbuf {
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -2537,13 +2537,27 @@
+           * 201), and an atomic is a struct of one int. */
+          if (inline_struct) {
+             const struct air_type *inner = st->members[n];
++            /* an array of them: the ids of each follow the last one's */
++            unsigned times = 1;
++            if (flag > 1 && inner->kind == AIR_TYPE_ARRAY && inner->count == flag) {
++               times = (unsigned)flag;
++               inner = inner->elem;
++            }
+             if (inner->kind != AIR_TYPE_STRUCT)
+                return air_error(c, "interface: the member %s of the argument buffer %s is "
+                                    "described as a struct and is not one in the module",
+                                 mname, ab->name ? ab->name : "unnamed");
+-            if (!argbuf_members(c, sti->ops[lead_at + 1], inner, ab, base + off,
+-                                id_base + (unsigned)vid))
+-               return false;
++            unsigned first = id_base + (unsigned)vid;
++            for (unsigned e = 0; e < times; e++) {
++               unsigned from = ab->num_members;
++               if (!argbuf_members(c, sti->ops[lead_at + 1], inner, ab,
++                                   base + off + e * (msize / times), first))
++                  return false;
++               for (unsigned k = from; k < ab->num_members; k++) {
++                  const struct air_argbuf_member *m = &ab->members[k];
++                  first = MAX2(first, m->metal_id + MAX2(m->ids, 1));
++               }
++            }
+             continue;
+          }
+          unsigned k = ab->num_members;
+@@ -2551,7 +2565,7 @@
+          ab->members[k] = (struct air_argbuf_member) {
+             .offset = base + off, .metal_id = id_base + (unsigned)vid, .index = ~0u,
+             .value = true, .size = msize, .read = true, .name = mname, .type_name = mtype,
+-            .node = desc,
++            .node = desc, .ids = MAX2(flag, 1),
+          };
+          ab->num_members = k + 1;
+          ab->has_values = true;
+@@ -2586,12 +2600,20 @@
+          return air_error(c, "interface: member %s of the argument buffer %s has no "
+                              "air.location_index", mname,
+                           ab->name ? ab->name : "unnamed");
+-      /* An ARRAY of descriptors in one member: the shader could then pick one
+-       * at run time, which no resolution can do. Every one of Resident Evil
+-       * 4's 82 048 members spans exactly one index, so this is a guard on a
+-       * shape not yet seen rather than a gap with modules behind it.
+-       */
+-      if (md_int(desc, mli + 2, &mspan) && mspan != 1)
++      /* An ARRAY of textures or samplers in one member, `array<texture2d<float>, 3>`: a
++       * metal::array struct around the array, which spans an index an element. From here on
++       * it is as an array that the third field counts. */
++      const struct air_type *spanned = NULL;
++      if (md_int(desc, mli + 2, &mspan) && mspan > 1 && flag <= 1 && n < st->num_members &&
++          st->members[n]->kind == AIR_TYPE_STRUCT && st->members[n]->num_members == 1 &&
++          st->members[n]->members[0]->kind == AIR_TYPE_ARRAY &&
++          st->members[n]->members[0]->count == mspan && msize % mspan == 0) {
++         spanned = st->members[n]->members[0];
++         msize /= mspan;
++         flag = mspan;
++         mspan = 1;
++      }
++      if (mspan != 1)
+          return air_error(c, "interface: member %s of the argument buffer %s spans %u "
+                              "descriptor indices", mname,
+                           ab->name ? ab->name : "unnamed", (unsigned)mspan);
+@@ -2601,7 +2623,7 @@
+          return air_error(c, "interface: the argument buffer %s declares more members "
+                              "than the %u its struct type has",
+                           ab->name ? ab->name : "unnamed", st->num_members);
+-      const struct air_type *mt = st->members[n];
++      const struct air_type *mt = spanned ? spanned : st->members[n];
+       uint64_t tyoff = air_struct_member_offset(c->m, st, n);
+       uint64_t tysize = air_type_alloc_size(c->m, mt);
+       /* An ARRAY of descriptors: the third field counts them, the size is one element's, and
+@@ -9164,3 +9186,378 @@
+    nir->info.fs.pixel_interlock_ordered = true;
+    nir_progress(true, impl, nir_metadata_control_flow);
+ }
++
++/* -- reflection: what Metal says of a function's arguments ----------------- */
++
++/* Written against what Apple's own Metal answers for renderer/test/app_reflection.metal. It reads the
++ * entry point's metadata alone, so a function that is not translated yet has an answer too.
++ */
++struct reflect {
++   struct air_ctx *c;
++   struct air_reflect_node *node;
++   unsigned num_nodes, max_nodes;
++   char *names;
++   size_t names_len, names_max;
++   bool full;
++};
++
++/* node 0 is what "none" points at */
++static unsigned
++reflect_node(struct reflect *r)
++{
++   if (r->num_nodes >= AIR_REFLECT_MAX_NODES) {
++      r->full = true;
++      return 0;
++   }
++   if (r->num_nodes == r->max_nodes) {
++      r->max_nodes = MAX2(64, r->max_nodes * 2);
++      r->node = reralloc(r->c->mem_ctx, r->node, struct air_reflect_node, r->max_nodes);
++   }
++   r->node[r->num_nodes] = (struct air_reflect_node) { 0 };
++   return r->num_nodes++;
++}
++
++static unsigned
++reflect_name(struct reflect *r, const char *s)
++{
++   size_t n = s ? strlen(s) + 1 : 0, at = r->names_len;
++   if (n <= 1)
++      return 0; /* the empty name */
++   if (at + n > r->names_max) {
++      r->names_max = MAX2(1024, 2 * (at + n));
++      r->names = reralloc_size(r->c->mem_ctx, r->names, r->names_max);
++   }
++   memcpy(r->names + at, s, n);
++   r->names_len = at + n;
++   return at;
++}
++
++/* MTLDataType of a value by its name in Metal's shading language, 0 for one it has no number for */
++static unsigned
++reflect_data_type(const char *s)
++{
++   static const struct {
++      const char *name;
++      unsigned type, matrix;
++   } kinds[] = {
++      { "float", 3, 7 }, { "half", 16, 20 }, { "int", 29 }, { "uint", 33 }, { "short", 37 },
++      { "ushort", 41 }, { "char", 45 }, { "uchar", 49 }, { "bool", 53 }, { "long", 81 },
++      { "ulong", 85 }, { "bfloat", 121 }, { "bfloat16_t", 121 },
++   };
++   if (!s)
++      return 0;
++   if (!strncmp(s, "packed_", 7))
++      s += 7;
++   for (unsigned i = 0; i < ARRAY_SIZE(kinds); i++) {
++      size_t n = strlen(kinds[i].name);
++      if (strncmp(s, kinds[i].name, n))
++         continue;
++      if (!s[n])
++         return kinds[i].type;
++      unsigned a = s[n] - '0', b = s[n + 1] == 'x' ? s[n + 2] - '0' : 0;
++      if (a < 2 || a > 4)
++         continue;
++      if (!s[n + 1])
++         return kinds[i].type + a - 1;
++      if (kinds[i].matrix && b >= 2 && b <= 4 && !s[n + 3])
++         return kinds[i].matrix + (a - 2) * 3 + b - 2;
++   }
++   return 0;
++}
++
++/* "texture2d<half, write>", or an array of such: its MTLTextureType and what a texel holds */
++static void
++reflect_texture(struct air_reflect_node *n, const char *s)
++{
++   static const struct {
++      const char *name;
++      unsigned type;
++   } kinds[] = {
++      { "1d", 0 }, { "1d_array", 1 }, { "2d", 2 }, { "2d_array", 3 }, { "2d_ms", 4 },
++      { "cube", 5 }, { "cube_array", 6 }, { "3d", 7 }, { "2d_ms_array", 8 }, { "_buffer", 9 },
++   };
++   n->type = AIR_REFLECT_TEXTURE;
++   n->texture_type = 2;
++   n->texture_data = 3;
++   while (s && !strncmp(s, "array<", 6))
++      s += 6;
++   if (!s)
++      return;
++   n->depth = !strncmp(s, "depth", 5);
++   if (!n->depth && strncmp(s, "texture", 7))
++      return;
++   s += n->depth ? 5 : 7;
++   size_t len = strcspn(s, "<");
++   for (unsigned i = 0; i < ARRAY_SIZE(kinds); i++)
++      if (strlen(kinds[i].name) == len && !strncmp(s, kinds[i].name, len))
++         n->texture_type = kinds[i].type;
++   if (s[len]) {
++      char word[32];
++      size_t w = strcspn(s + len + 1, ",>");
++      snprintf(word, sizeof(word), "%.*s", (int)MIN2(w, sizeof(word) - 1), s + len + 1);
++      unsigned t = reflect_data_type(word);
++      if (t)
++         n->texture_data = t;
++   }
++}
++
++/* MTLBindingAccess */
++static unsigned
++reflect_access(const struct air_md *d)
++{
++   return md_key(d, "air.read_write") >= 0 ? 1 : md_key(d, "air.write") >= 0 ? 2 : 0;
++}
++
++static unsigned reflect_members(struct reflect *r, const struct air_md *sti, unsigned depth);
++
++/* a value of the type `name`, whose members `sti` lists if it is a struct */
++static void
++reflect_value(struct reflect *r, unsigned at, const char *name, const struct air_md *sti, unsigned depth)
++{
++   r->node[at].type = sti ? AIR_REFLECT_STRUCT : reflect_data_type(name);
++   if (sti) {
++      unsigned first = reflect_members(r, sti, depth + 1);
++      r->node[at].child = first;
++   }
++}
++
++/* the pointer that a buffer argument or member is; what it points to is its child */
++static void
++reflect_pointer(struct reflect *r, unsigned at, const struct air_md *d, unsigned depth)
++{
++   uint64_t size = 0, align = 0;
++   md_key_int(d, "air.arg_type_size", &size);
++   md_key_int(d, "air.arg_type_align_size", &align);
++   struct air_reflect_node *n = &r->node[at];
++   n->type = AIR_REFLECT_POINTER;
++   n->access = reflect_access(d);
++   n->size = size;
++   n->align = align;
++   n->argument_buffer = md_key(d, "air.indirect_buffer") >= 0;
++   unsigned to = reflect_node(r);
++   r->node[at].child = to;
++   if (to) {
++      r->node[to].size = size;
++      r->node[to].align = align;
++   }
++   if (to)
++      reflect_value(r, to, md_key_str(d, "air.arg_type_name"), md_key_node(d, "air.struct_type_info"), depth);
++}
++
++/* a member that a descriptor describes: false for a plain value */
++static bool
++reflect_resource(struct reflect *r, unsigned at, const struct air_md *d, unsigned depth)
++{
++   static const struct {
++      const char *key;
++      unsigned type;
++   } kinds[] = {
++      { "air.sampler", AIR_REFLECT_SAMPLER },
++      { "air.render_pipeline_state", 78 },
++      { "air.compute_pipeline_state", 79 },
++      { "air.command_buffer", 80 },
++      { "air.visible_function_table", 115 },
++      { "air.intersection_function_table", 116 },
++      { "air.primitive_acceleration_structure", 117 },
++      { "air.instance_acceleration_structure", 118 },
++   };
++   if (md_key(d, "air.buffer") >= 0 || md_key(d, "air.indirect_buffer") >= 0) {
++      reflect_pointer(r, at, d, depth);
++      return true;
++   }
++   if (md_key(d, "air.texture") >= 0) {
++      reflect_texture(&r->node[at], md_key_str(d, "air.arg_type_name"));
++      r->node[at].access = reflect_access(d);
++      return true;
++   }
++   for (unsigned i = 0; i < ARRAY_SIZE(kinds); i++) {
++      if (md_key(d, kinds[i].key) >= 0) {
++         r->node[at].type = kinds[i].type;
++         return true;
++      }
++   }
++   return false;
++}
++
++/* how many ids of an argument buffer the members from `first` on take */
++static unsigned
++reflect_ids(const struct reflect *r, unsigned first)
++{
++   unsigned end = 1;
++   for (unsigned i = first; i; i = r->node[i].next) {
++      const struct air_reflect_node *n = &r->node[i];
++      unsigned span = n->type == AIR_REFLECT_ARRAY ? n->count * n->index_stride :
++                      n->type == AIR_REFLECT_STRUCT ? reflect_ids(r, n->child) : 1;
++      end = MAX2(end, n->index + span);
++   }
++   return end;
++}
++
++/* `air.struct_type_info`: five fields a member, as argbuf_members says. Returns the first one's node */
++static unsigned
++reflect_members(struct reflect *r, const struct air_md *sti, unsigned depth)
++{
++   unsigned first = 0, last = 0;
++   if (depth > 16) /* a list whose nodes point to nodes */
++      return 0;
++   for (unsigned i = 0; i < sti->num_ops && !r->full;) {
++      const struct air_md *inner = NULL, *d = NULL;
++      const char *key = md_str(sti, i);
++      if (key && !strcmp(key, "air.struct_type_info")) {
++         if (i + 1 < sti->num_ops && sti->ops[i + 1] && sti->ops[i + 1]->kind == AIR_MD_NODE)
++            inner = sti->ops[i + 1];
++         i += 2;
++      }
++      uint64_t offset = 0, size = 0, count = 0, id = 0, span = 1;
++      const char *type = md_str(sti, i + 3), *name = md_str(sti, i + 4);
++      if (!md_int(sti, i, &offset) || !md_int(sti, i + 1, &size) || !md_int(sti, i + 2, &count) ||
++          !type || !name)
++         break;
++      i += 5;
++      bool in_set = false;
++      while ((key = md_str(sti, i)) && strcmp(key, "air.struct_type_info")) {
++         if (!strcmp(key, "air.indirect_argument") && i + 1 < sti->num_ops) {
++            in_set = true;
++            if (!md_int(sti, i + 1, &id) && sti->ops[i + 1] && sti->ops[i + 1]->kind == AIR_MD_NODE) {
++               d = sti->ops[i + 1];
++               int li = md_key(d, "air.location_index");
++               if (li >= 0) {
++                  md_int(d, li + 1, &id);
++                  md_int(d, li + 2, &span);
++               }
++            }
++         }
++         i += 2;
++      }
++
++      unsigned at = reflect_node(r);
++      if (!at)
++         break;
++      if (last)
++         r->node[last].next = at;
++      else
++         first = at;
++      last = at;
++      unsigned label = reflect_name(r, name);
++      r->node[at].name = label;
++      r->node[at].offset = offset;
++      r->node[at].index = id;
++      r->node[at].size = size;
++
++      /* an array counts its elements in the third field, or, as array<texture2d<...>, n>, in its span of ids */
++      unsigned elem = at, elements = count ? count : span > 1 ? span : 0;
++      if (elements) {
++         elem = reflect_node(r);
++         if (!elem)
++            break;
++         r->node[at].type = AIR_REFLECT_ARRAY;
++         r->node[at].child = elem;
++         r->node[at].count = elements;
++         r->node[at].index_stride = in_set ? 1 : 0;
++         r->node[elem].size = size;
++      }
++      bool resource = d && reflect_resource(r, elem, d, depth);
++      if (!resource)
++         reflect_value(r, elem, type, inner, depth);
++      if (elements && !resource)
++         r->node[at].stride = size;
++      if (elements && in_set && r->node[elem].type == AIR_REFLECT_STRUCT)
++         r->node[at].index_stride = reflect_ids(r, r->node[elem].child);
++   }
++   return first;
++}
++
++static void
++reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last)
++{
++   static const struct {
++      const char *key;
++      unsigned kind;
++   } kinds[] = {
++      { "air.buffer", AIR_REFLECT_KIND_BUFFER },
++      { "air.indirect_buffer", AIR_REFLECT_KIND_BUFFER },
++      { "air.texture", AIR_REFLECT_KIND_TEXTURE },
++      { "air.sampler", AIR_REFLECT_KIND_SAMPLER },
++      { "air.visible_function_table", 24 },
++      { "air.primitive_acceleration_structure", 25 },
++      { "air.instance_acceleration_structure", 26 },
++      { "air.intersection_function_table", 27 },
++      { "air.vertex_input", AIR_REFLECT_KIND_ATTRIBUTE },
++   };
++   unsigned k = 0;
++   while (k < ARRAY_SIZE(kinds) && md_key(d, kinds[k].key) < 0)
++      k++;
++   if (k == ARRAY_SIZE(kinds) || gated_off(r->c, d))
++      return;
++   uint64_t index = 0, span = 1, space = 0;
++   int li = md_key(d, "air.location_index");
++   if (li >= 0) {
++      md_int_or_eval(r->c, d, li + 1, &index);
++      md_int(d, li + 2, &span);
++   }
++   md_key_int(d, "air.address_space", &space);
++
++   unsigned at = reflect_node(r);
++   if (!at)
++      return;
++   reflect_resource(r, at, d, 0);
++   unsigned label = reflect_name(r, md_key_str(d, "air.arg_name"));
++   struct air_reflect_node *n = &r->node[at];
++   n->kind = kinds[k].kind == AIR_REFLECT_KIND_BUFFER && space == 3 ? AIR_REFLECT_KIND_THREADGROUP : kinds[k].kind;
++   if (n->kind == AIR_REFLECT_KIND_BUFFER && n->align)
++      n->align = MAX2(n->align, 4);
++   n->index = index;
++   n->count = MAX2(span, 1);
++   n->used = md_key(d, "air.arg_unused") < 0;
++   n->name = label;
++   r->node[*last].next = at;
++   *last = at;
++}
++
++void *
++air_reflect(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
++            const struct air_to_nir_options *options, size_t *out_size, const char **error)
++{
++   void *ctx = ralloc_context(mem_ctx);
++   const char *why = NULL;
++   struct air_ctx c = { .mem_ctx = ctx, .options = options };
++   struct reflect r = { .c = &c, .names_len = 1 };
++   void *out = NULL;
++   c.m = air_module_read(ctx, bitcode, size, &why);
++   const struct air_md *entry = NULL;
++   if (!c.m)
++      goto done;
++   module_stage(c.m, &entry);
++   if (!entry || !entry->num_ops || !entry->ops[0] || entry->ops[0]->kind != AIR_MD_VALUE ||
++       entry->ops[0]->value->kind != AIR_VALUE_FUNCTION) {
++      why = "stage: no entry point metadata";
++      goto done;
++   }
++   c.fn = (const struct air_function *)entry->ops[0]->value;
++   if (entry_point && strcmp(entry_point, c.fn->base.name ? c.fn->base.name : "")) {
++      why = ralloc_asprintf(ctx, "stage: this module's entry point is %s", c.fn->base.name);
++      goto done;
++   }
++   r.names = rzalloc_size(ctx, r.names_max = 1024);
++   unsigned last = reflect_node(&r);
++   const struct air_md *args = entry->num_ops > 2 ? entry->ops[2] : NULL;
++   for (unsigned i = 0; args && args->kind == AIR_MD_NODE && i < args->num_ops; i++)
++      if (args->ops[i] && args->ops[i]->kind == AIR_MD_NODE)
++         reflect_argument(&r, args->ops[i], &last);
++   if (r.full) {
++      why = "interface: more members than a reflection holds";
++      goto done;
++   }
++   const struct air_reflect_header h = { r.num_nodes, r.names_len };
++   size_t nodes = r.num_nodes * sizeof(*r.node);
++   *out_size = sizeof(h) + nodes + r.names_len;
++   uint8_t *p = out = ralloc_size(mem_ctx, *out_size);
++   memcpy(p, &h, sizeof(h));
++   memcpy(p + sizeof(h), r.node, nodes);
++   memcpy(p + sizeof(h) + nodes, r.names, r.names_len);
++done:
++   if (!out && error)
++      *error = ralloc_strdup(mem_ctx, why ? why : "reader: not a module");
++   ralloc_free(ctx);
++   return out;
++}
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -407,6 +407,39 @@
+ unsigned air_module_constant_names(void *mem_ctx, const void *bitcode, size_t size, const char ***names,
+                                    unsigned **index);
+ 
++/* What a function's arguments are, for MTLRenderPipelineReflection and its like: a header, `nodes` nodes and
++ * `names` bytes of names, NUL-terminated. Node 0 is empty and its `next` is the first argument. Read from the
++ * entry point's metadata without translating. Allocated under mem_ctx; NULL and *error when it can't be read.
++ */
++struct air_reflect_header {
++   uint32_t nodes, names;
++};
++struct air_reflect_node {
++   uint32_t next, child;  /* the next argument or member; a struct's first member, or an array's or pointer's element */
++   uint32_t name;         /* offset into the names, 0 for none */
++   uint32_t type;         /* MTLDataType */
++   uint32_t kind;         /* an argument: MTLBindingType, or 0xffff for a vertex attribute */
++   uint32_t index;        /* an argument's or, in an argument buffer, a member's */
++   uint32_t offset;       /* a member's */
++   uint32_t access, used; /* MTLBindingAccess */
++   uint32_t count, stride, index_stride;             /* an array */
++   uint32_t size, align, argument_buffer;            /* a value; for a pointer, what it points to */
++   uint32_t texture_type, texture_data, depth;       /* MTLTextureType, MTLDataType */
++};
++#define AIR_REFLECT_MAX_NODES 65536u
++#define AIR_REFLECT_STRUCT 1u
++#define AIR_REFLECT_ARRAY 2u
++#define AIR_REFLECT_TEXTURE 58u
++#define AIR_REFLECT_SAMPLER 59u
++#define AIR_REFLECT_POINTER 60u
++#define AIR_REFLECT_KIND_BUFFER 0u
++#define AIR_REFLECT_KIND_THREADGROUP 1u
++#define AIR_REFLECT_KIND_TEXTURE 2u
++#define AIR_REFLECT_KIND_SAMPLER 3u
++#define AIR_REFLECT_KIND_ATTRIBUTE 0xffffu
++void *air_reflect(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
++                  const struct air_to_nir_options *options, size_t *out_size, const char **error);
++
+ /* What the module is, without translating it: the stage from its metadata
+  * (MESA_SHADER_NONE for visible functions, -1 when unknown) and the air.*
+  * functions it calls, NUL-separated in *calls.
