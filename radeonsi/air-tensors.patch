@@ -46,7 +46,7 @@
  bool air_control_point_call(struct air_ctx *c, const struct air_inst *in);
 --- /dev/null
 +++ b/air_tensor.c
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,907 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -604,7 +604,10 @@
 +      nir_def *y = right_element(c, &s[RIGHT], d.transpose_right, k, nir_iadd_imm(b, col, i)), *was = nir_channel(b, acc, i);
 +      if (!y)
 +         return false;
++      const unsigned kept = b->fp_math_ctrl;
++      b->fp_math_ctrl |= nir_fp_no_fast_math; /* the sum starts at +0, and -0 + 0 is +0 (tns_mm_flags) */
 +      next[i] = ints ? nir_iadd(b, was, nir_imul(b, x, y)) : nir_ffma(b, x, y, was);
++      b->fp_math_ctrl = kept;
 +   }
 +   nir_store_reg(b, nir_vec2(b, next[0], next[1]), sum_reg);
 +   nir_store_reg(b, nir_iadd_imm(b, k, 1), k_reg);
