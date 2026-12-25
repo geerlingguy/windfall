@@ -7,7 +7,7 @@ root=$(cd "$here/.." && pwd)
 out=${1:-"$root/build/WindfallVideo.dylib"}
 mkdir -p "$(dirname "$out")"
 xcrun clang++ -arch arm64 -mmacosx-version-min=14.0 -std=c++20 -O2 -Wall -Wextra -fvisibility=hidden -dynamiclib \
-    -install_name /usr/local/windfall/WindfallVideo.dylib -I"$root/include" -I"$root/amdgpu" "$here/encoder_mac.cpp" \
+    -install_name /usr/local/windfall/WindfallVideo.dylib -I"$root/include" -I"$root/amdgpu" "$here/encoder_mac.cpp" "$here/decoder_mac.cpp" \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework VideoToolbox -o "$out"
 codesign -s - -f "$out"
 echo "built $out"

@@ -5,6 +5,9 @@
 ;   vertex float4 corner(const device float4 *v [[buffer(0)]], uint i [[vertex_id]]) { return v[i]; }
 ;   kernel void staged(uint v [[stage_in]], device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]],
 ;                      uint n [[threads_per_threadgroup]]) { b[i] = v * 16 + n; }
+;   struct Shaded { float4 at [[position]]; float4 color [[flat]]; float clip [[clip_distance]] [1]; };
+;   vertex Shaded shade(const device float4 *v [[buffer(0)]], uint i [[vertex_id]]) { return {v[i], float4((i + 1) * 0.25), {v[i].x}}; }
+;   fragment float4 tint(Shaded in [[stage_in]]) { return in.color; }
 ;   fragment float4 plain(constant float4 &c [[buffer(0)]]) { return c; }
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
@@ -207,6 +210,45 @@ define void @staged(i32 %v, ptr addrspace(1) %b, i32 %i, i32 %n) {
 !94 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
 !95 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 !96 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}
+
+;;; shade
+%shaded = type <{ <4 x float>, <4 x float>, [1 x float] }>
+define %shaded @shade(ptr addrspace(1) %v, i32 %i) {
+  %x = getelementptr inbounds <4 x float>, ptr addrspace(1) %v, i32 %i
+  %p = load <4 x float>, ptr addrspace(1) %x, align 16
+  %n = add i32 %i, 1
+  %f = tail call float @air.convert.f.f32.u.i32(i32 %n)
+  %q = fmul float %f, 0.25
+  %c1 = insertelement <4 x float> undef, float %q, i32 0
+  %c = shufflevector <4 x float> %c1, <4 x float> undef, <4 x i32> zeroinitializer
+  %d = extractelement <4 x float> %p, i32 0
+  %r0 = insertvalue %shaded undef, <4 x float> %p, 0
+  %r1 = insertvalue %shaded %r0, <4 x float> %c, 1
+  %r2 = insertvalue %shaded %r1, float %d, 2, 0
+  ret %shaded %r2
+}
+declare float @air.convert.f.f32.u.i32(i32)
+!air.vertex = !{!100}
+!100 = !{ptr @shade, !101, !105}
+!101 = !{!102, !103, !104}
+!102 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
+!103 = !{!"air.vertex_output", !"generated(5colorDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!104 = !{!"air.clip_distance", !"air.clip_distance_array_size", i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"clip"}
+!105 = !{!106, !107}
+!106 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"v"}
+!107 = !{i32 1, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+
+;;; tint
+define <4 x float> @tint(<4 x float> %p, <4 x float> %c) {
+  ret <4 x float> %c
+}
+!air.fragment = !{!110}
+!110 = !{ptr @tint, !111, !113}
+!111 = !{!112}
+!112 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!113 = !{!114, !115}
+!114 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
+!115 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
 
 ;;; ordered
 %struct.Sums = type { ptr addrspace(1) }

@@ -1,45 +1,20 @@
 // SPDX-License-Identifier: MIT
-// WindfallVideo.dylib: the card's video encoder as a VideoToolbox encoder, for the program it is loaded into. It registers
+// Part of WindfallVideo.dylib: the card's video encoder as a VideoToolbox encoder, for the program it is loaded into. It registers
 // itself for H.264 and HEVC if `windfall-amdgpu video` runs, rated above macOS's own.
 // WINDFALL_VIDEO_LOG=1 in the environment: what the program asks for, on stderr.
-//
-// VideoToolbox has no public interface for encoders. What its objects look like was worked out by
-// https://github.com/mickys/nvenc (vt/nvencvt.c, docs/vt-encoder.md; MIT) and WebKit's CMBaseObjectSPI.h; the code is new.
-#include <CoreMedia/CoreMedia.h>
-#include <CoreVideo/CoreVideo.h>
-#include <IOKit/IOKitLib.h>
-#include <VideoToolbox/VideoToolbox.h>
-
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
-#include <cstddef>
-#include <cstdio>
-#include <cstdlib>
 #include <deque>
+#include <dispatch/dispatch.h>
 #include <memory>
 #include <mutex>
 #include <thread>
 
-#include "client.hpp"
-#include "windfall_abi.h"
+#include "toolbox_mac.hpp"
 
 extern "C" {
-typedef const struct OpaqueCMBaseObject *CMBaseObjectRef;
-typedef struct OpaqueCMBaseClassID *CMBaseClassID;
 #pragma pack(push, 4)
-struct CMBaseClass {
-    CMBaseClassVersion version;
-    size_t derivedStorageSize;
-    Boolean (*equal)(CMBaseObjectRef, CMBaseObjectRef);
-    OSStatus (*invalidate)(CMBaseObjectRef);
-    void (*finalize)(CMBaseObjectRef);
-    CFStringRef (*copyDebugDescription)(CMBaseObjectRef);
-    OSStatus (*copyProperty)(CMBaseObjectRef, CFStringRef, CFAllocatorRef, void *);
-    OSStatus (*setProperty)(CMBaseObjectRef, CFStringRef, CFTypeRef);
-    OSStatus (*notificationBarrier)(CMBaseObjectRef);
-    const void *protocolTable;
-};
 struct EncoderClass {
     CMBaseClassVersion version;
     OSStatus (*startSession)(CMBaseObjectRef, void *session, CMVideoDimensions);
@@ -54,8 +29,6 @@ struct EncoderVTable {
     const CMBaseClass *base;
     const EncoderClass *encoder;
 };
-OSStatus CMDerivedObjectCreate(CFAllocatorRef, const void *vtable, CMBaseClassID, CMBaseObjectRef *);
-void *CMBaseObjectGetDerivedStorage(CMBaseObjectRef);
 CMBaseClassID VTVideoEncoderGetClassID(void);
 OSStatus VTRegisterVideoEncoderWithInfo(FourCharCode, CFDictionaryRef, void *create);
 OSStatus VTEncoderSessionEmitEncodedFrame(void *session, void *frame, OSStatus, VTEncodeInfoFlags, CMSampleBufferRef);
@@ -64,41 +37,15 @@ OSStatus VTEncoderSessionSetPixelBufferAttributes(void *session, CFDictionaryRef
 
 namespace {
 
-// The version has 4 bytes on Intel and 8 on arm64. The padding puts the tables' pointers on 8-byte boundaries (the linker insists).
-template <class T> struct alignas(8) Aligned {
-    uint32_t padding[sizeof(CMBaseClassVersion) == 4 ? 1 : 2];
-    T table;
-};
-static_assert(offsetof(Aligned<CMBaseClass>, table.derivedStorageSize) % 8 == 0 && offsetof(Aligned<EncoderClass>, table.startSession) % 8 == 0);
-
 using namespace windfall;
+using video::Aligned, video::logging, video::vram;
+static_assert(offsetof(Aligned<EncoderClass>, table.startSession) % 8 == 0);
 
-// Not a global: add_encoders() runs before those are set.
-bool logging() {
-    static const bool on = getenv("WINDFALL_VIDEO_LOG") != nullptr;
-    return on;
-}
-#define LOG(...) (logging() ? (void)(fprintf(stderr, "windfall video: " __VA_ARGS__), fputc('\n', stderr)) : (void)0)
-
-// The VRAM aperture, mapped once for the process.
-struct Vram {
-    volatile uint8_t *at = nullptr;
-    uint64_t bytes = 0;
-    Vram() {
-        const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
-        io_connect_t conn = 0;
-        if (!service || IOServiceOpen(service, mach_task_self(), 0, &conn) != KERN_SUCCESS) return;
-        IOObjectRelease(service);
-        mach_vm_address_t address = 0;
-        mach_vm_size_t size = 0;
-        if (IOConnectMapMemory64(conn, WF_MAP_VRAM, mach_task_self(), &address, &size, kIOMapAnywhere) != KERN_SUCCESS) return;
-        at = reinterpret_cast<volatile uint8_t *>(address), bytes = size;
-    }
-};
-const Vram &vram() {
-    static const Vram v;
-    return v;
-}
+// macOS 26's newer names for the bit rate and quality, which HandBrake uses; older SDKs lack them
+#define kVariableBitRate CFSTR("VariableBitRate")
+#define kVbvMaxBitRate CFSTR("VBVMaxBitRate")
+#define kVbvDuration CFSTR("VBVBufferDuration")
+#define kConstantQuality CFSTR("ConstantQualityFactor")
 
 // CoreVideo's names for ITU-T H.273's numbers
 struct Color { int kind; uint32_t code; const CFStringRef *name; };
@@ -119,6 +66,8 @@ CFStringRef color_name(int kind, uint32_t code) {
         if (c.kind == kind && c.code == code) return *c.name;
     return nullptr;
 }
+
+constexpr uint32_t kPutThreads = 4; // on the Altra 2 were slower, and 8 too
 
 double number(CFTypeRef v) {
     double d = 0;
@@ -202,6 +151,7 @@ public:
         }
         const auto is = [&](CFStringRef name) { return CFEqual(key, name); };
         if (is(kVTCompressionPropertyKey_AverageBitRate)) average_ = number(v), constant_ = false;
+        else if (is(kVariableBitRate)) average_ = number(v), constant_ = false;
         else if (is(kVTCompressionPropertyKey_ConstantBitRate)) average_ = number(v), constant_ = average_ > 0;
         else if (is(kVTCompressionPropertyKey_DataRateLimits)) {
             peak_ = window_ = 0; // bytes, seconds, ...: the first pair
@@ -210,7 +160,9 @@ public:
                 const double seconds = number(CFArrayGetValueAtIndex(static_cast<CFArrayRef>(v), 1));
                 if (bytes > 0 && seconds > 0) peak_ = bytes * 8 / seconds, window_ = bytes * 8;
             }
-        } else if (is(kVTCompressionPropertyKey_Quality)) quality_ = number(v);
+        } else if (is(kVbvMaxBitRate)) vbvPeak_ = number(v);
+        else if (is(kVbvDuration)) vbvSeconds_ = number(v);
+        else if (is(kVTCompressionPropertyKey_Quality) || is(kConstantQuality)) quality_ = number(v);
         else if (is(kVTCompressionPropertyKey_MaxKeyFrameInterval)) interval_ = number(v);
         else if (is(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) seconds_ = number(v);
         else if (is(kVTCompressionPropertyKey_ExpectedFrameRate)) rate_ = number(v);
@@ -234,8 +186,11 @@ public:
         if (is(kVTCompressionPropertyKey_RealTime)) return flag(realTime_);
         if (is(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) return flag(fast_);
         if (is(kVTCompressionPropertyKey_AverageBitRate)) return number(average_);
+        if (is(kVariableBitRate)) return number(constant_ ? 0 : average_);
+        if (is(kVbvMaxBitRate)) return number(vbvPeak_);
+        if (is(kVbvDuration)) return number(vbvSeconds_);
         if (is(kVTCompressionPropertyKey_ConstantBitRate)) return number(constant_ ? average_ : 0);
-        if (is(kVTCompressionPropertyKey_Quality)) return number(quality_);
+        if (is(kVTCompressionPropertyKey_Quality) || is(kConstantQuality)) return number(quality_);
         if (is(kVTCompressionPropertyKey_MaxKeyFrameInterval)) return number(interval_);
         if (is(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) return number(seconds_);
         if (is(kVTCompressionPropertyKey_ExpectedFrameRate)) return number(rate_);
@@ -299,6 +254,7 @@ private:
         const double most = 400e6;
         format_.bitrate = uint32_t(std::clamp(average_, 0.0, most));
         if (!format_.bitrate && !(quality_ > 0)) format_.bitrate = uint32_t(std::clamp(format_.width * format_.height * fps * 0.1, 1e6, most));
+        if (!(peak_ > 0) && vbvPeak_ > 0) peak_ = vbvPeak_, window_ = vbvPeak_ * (vbvSeconds_ > 0 ? vbvSeconds_ : 1);
         format_.peak = constant_ ? 0 : uint32_t(std::clamp(peak_ > 0 ? peak_ : format_.bitrate * 1.5, 0.0, most));
         format_.vbvBits = uint32_t(std::clamp(window_, 0.0, 4e9));
         if (!format_.bitrate) format_.peak = format_.vbvBits = 0, format_.qp = uint32_t(lround(40 - 22 * std::clamp(quality_, 0.0, 1.0)));
@@ -340,7 +296,12 @@ private:
         p.slot = next_++ % video::kSlots;
         CVPixelBufferLockBaseAddress(p.image, kCVPixelBufferLock_ReadOnly);
         const auto plane = [&](size_t i) { return static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(p.image, i)); };
-        client_->put(p.slot, plane(0), CVPixelBufferGetBytesPerRowOfPlane(p.image, 0), plane(1), CVPixelBufferGetBytesPerRowOfPlane(p.image, 1));
+        const uint8_t *luma = plane(0), *chroma = plane(1);
+        const size_t lumaPitch = CVPixelBufferGetBytesPerRowOfPlane(p.image, 0), chromaPitch = CVPixelBufferGetBytesPerRowOfPlane(p.image, 1);
+        const uint32_t parts = format_.width * format_.height > 1920 * 1200 ? kPutThreads : 1; // one core is too slow for 4K
+        dispatch_apply(parts, DISPATCH_APPLY_AUTO, ^(size_t i) {
+          client_->put(p.slot, luma, lumaPitch, chroma, chromaPitch, uint32_t(i), parts);
+        });
         CVPixelBufferUnlockBaseAddress(p.image, kCVPixelBufferLock_ReadOnly);
         CFRelease(p.image), p.image = nullptr;
         {
@@ -405,7 +366,7 @@ private:
     const bool hevc_;
     void *session_ = nullptr;
     vcn::Format format_;
-    double average_ = 0, peak_ = 0, window_ = 0, quality_ = 0, interval_ = 0, seconds_ = 0, rate_ = 0;
+    double average_ = 0, peak_ = 0, window_ = 0, quality_ = 0, interval_ = 0, seconds_ = 0, rate_ = 0, vbvPeak_ = 0, vbvSeconds_ = 0;
     bool constant_ = false, realTime_ = false, fast_ = false, failed_ = false;
     CMVideoFormatDescriptionRef description_ = nullptr;
     std::unique_ptr<video::Client> client_;
@@ -419,7 +380,7 @@ private:
     std::thread worker_;
 };
 
-Encoder *&self(CMBaseObjectRef o) { return *static_cast<Encoder **>(CMBaseObjectGetDerivedStorage(o)); }
+Encoder *&self(CMBaseObjectRef o) { return video::self<Encoder>(o); }
 
 CFDictionaryRef supported() {
     static const CFDictionaryRef all = [] {
@@ -433,7 +394,7 @@ CFDictionaryRef supported() {
         add(kVTPropertyType_Number, kVTPropertyReadWriteStatus_ReadWrite,
             {kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ConstantBitRate, kVTCompressionPropertyKey_Quality,
              kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-             kVTCompressionPropertyKey_ExpectedFrameRate});
+             kVTCompressionPropertyKey_ExpectedFrameRate, kVariableBitRate, kVbvMaxBitRate, kVbvDuration, kConstantQuality});
         add(kVTPropertyType_Boolean, kVTPropertyReadWriteStatus_ReadWrite,
             {kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering,
              kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality});
