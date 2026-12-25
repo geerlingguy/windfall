@@ -71,3 +71,6 @@ __attribute__((visibility("default"))) id addon_desktop_device(mach_port_t port)
     ravyn_public_log(b);
     return [[RavynV3DMTLDevice alloc] initWithAcceleratorPort:port options:0];
 }
+
+/* The same for any other program that ADDON_APPS_LIST names: a renderer of its own on the card (MalumAppMetal.m) */
+__attribute__((visibility("default"))) id addon_app_device(mach_port_t port) { return malum_app_device(port); }

@@ -99,6 +99,27 @@ WINDFALL_BOOT='' "$inst/windfall" status >"$t/out" 2>&1 || fail "status with BOO
 grep -q "disk0s2 is still mounted: in use by mdsync" "$t/out" || fail "no warning that BOOT is still mounted"
 rm "$t/bin/sleep" "$t/bin/diskutil" "$t/bin/plutil"
 
+printf '#!/bin/sh\necho "renderer $* $AC_PECTIN_HEAP_MB" >>"%s/calls"\n' "$t" >"$inst/malum_gpud"
+chmod +x "$inst/malum_gpud"
+list="$t/dest/Library/GPUBundles/addon-apps"
+! "$inst/windfall" apps Chess >/dev/null 2>&1 || fail "apps without a card's description"
+[ ! -e "$list" ] || fail "a list of apps after a failure"
+echo card >"$inst/card.txt"
+"$inst/windfall" apps Chess "Photo Booth" >/dev/null || fail apps
+[ "$(cat "$list")" = "Chess
+Photo Booth" ] || fail "the list of apps"
+says "apps drawn by the card: Chess,Photo Booth" || fail "status of apps"
+python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' \
+    "$t/dest/Library/LaunchDaemons/org.windfall.apps.plist" || fail apps.plist
+"$inst/windfall" serve-apps >/dev/null || fail serve-apps
+[ "$(tail -1 "$t/calls")" = "renderer --apps 64" ] || fail "the apps' renderer: $(tail -1 "$t/calls")"
+"$inst/windfall" apps all >/dev/null || fail "apps all"
+[ "$(cat "$list")" = "*" ] || fail "the list of all apps"
+"$inst/windfall" apps off >/dev/null || fail "apps off"
+[ ! -e "$list" ] && [ ! -e "$t/dest/Library/LaunchDaemons/org.windfall.apps.plist" ] || fail "apps off left something"
+"$inst/windfall" serve-apps >/dev/null || fail "serve-apps when off"
+"$inst/windfall" apps Chess >/dev/null || fail "apps again" # for uninstall
+
 "$inst/windfall" mirror on >/dev/null || fail "mirror on"
 grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
 "$t/pkg/windfall" install >/dev/null || fail "update with the mirror on"
@@ -127,4 +148,4 @@ cmp -s "$t/boot/kernel_2712.img" "$t/before.img" || fail "a full BOOT changed th
 cmp "$t/boot/kernel_2712.img" "$t/host.img" || fail "uninstall must give back the host's kernel"
 left=$(find "$t/dest" "$t/boot" \( -type f -o -type l \) | grep -v kernel_2712.img || true)
 [ -z "$left" ] || fail "left behind: $left"
-echo "PASS: install, settings, start, update, host update, mirror, failed install, full BOOT, uninstall"
+echo "PASS: install, settings, start, update, host update, apps, mirror, failed install, full BOOT, uninstall"
