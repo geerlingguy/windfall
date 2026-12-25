@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Build WindfallMetal.bundle (the compute-only Metal device for Polaris GPUs)
+# Build WindfallMetal.bundle (the compute-only Metal device)
 # and windfall-metal-test on the Mac, into build/windfall-metal.
 #
 # The bundle's blit kernels come from windfall-aco (aco/build.sh),

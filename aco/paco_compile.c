@@ -1,6 +1,6 @@
 /*
- * paco_compile: compiles a Metal kernel for Polaris (GCN 3, gfx803), for
- * windfall-aco and the WindfallMetal Metal plug-in.
+ * paco_compile: compiles a Metal kernel for an AMD GPU (GFX8 and GFX10 to 12), for
+ * windfall-aco and the WindfallMetal plug-in.
  *
  * AIR bitcode -> NIR with Pectin's air2nir (pectin's graphics/compiler), then Mesa's
  * ACO compiler, the same back end RADV uses.

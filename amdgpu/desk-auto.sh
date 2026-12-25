@@ -15,7 +15,6 @@ dir=$(dirname "$tool")
 name=./$(basename "$tool")
 cd "$dir" || exit 1
 fw=firmware # a Navi card sets modes through its own firmware
-[ ! -d firmware ] || fw=firmware # the package's folder
 
 pick() {
     # Prints the indexes of the connectors with a display, space separated. A "!" follows a DisplayPort monitor that

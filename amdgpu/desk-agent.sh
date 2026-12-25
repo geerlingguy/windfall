@@ -16,9 +16,23 @@ here=$(cd "$(dirname "$0")" && pwd)
 support="$HOME/Library/Application Support/windfall"
 script=$support/desk-auto.sh
 
+# An item from before 2026-12 has the old names: it gets the new ones, and the loaded one runs on until the next login.
+old=org.pectin.desk-mirror
+oldplist=$HOME/Library/LaunchAgents/$old.plist
+rename_old() {
+    [ -f "$oldplist" ] || return 0
+    [ -e "$support" ] || [ ! -d "$HOME/Library/Application Support/pectin" ] ||
+        mv "$HOME/Library/Application Support/pectin" "$support"
+    sed -e "s|$old|$label|" -e 's|Application Support/pectin/|Application Support/windfall/|' \
+        -e 's|pectin-desk\.log|windfall-desk.log|' "$oldplist" >"$plist"
+    rm -f "$oldplist"
+}
+
 case ${1:-status} in
 install)
     shift
+    launchctl bootout "$domain/$old" 2>/dev/null || true
+    rename_old
     mkdir -p "$support"
     if [ "${1:-}" = --gfx-init ]; then
         printf '%s\n' "${2:?--gfx-init needs its arguments in one string}" >"$support/gfx-init.args"
@@ -57,11 +71,14 @@ EOF
     echo "installed $label ($plist)"
     ;;
 update)
+    rename_old
     [ -f "$script" ] || exit 0
     cp "$here/desk-auto.sh" "$script.new"
     mv "$script.new" "$script" # a running sh goes on reading the old file
     ;;
 uninstall)
+    launchctl bootout "$domain/$old" 2>/dev/null || true
+    rename_old
     launchctl bootout "$domain/$label" 2>/dev/null || true
     rm -f "$plist"
     echo "removed $label"
