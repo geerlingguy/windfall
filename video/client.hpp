@@ -3,6 +3,7 @@
 // Streams that the card encodes or decodes, for any program (protocol.hpp). Portable; the caller maps VRAM.
 #include <cerrno>
 #include <cstring>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -39,6 +40,36 @@ inline bool receive_all(int fd, void *data, size_t bytes) {
     }
     return true;
 }
+// A file descriptor, with one byte
+inline bool send_file(int fd, int file) {
+    char byte = 0;
+    iovec part{&byte, 1};
+    alignas(cmsghdr) char room[CMSG_SPACE(sizeof file)]{};
+    msghdr m{};
+    m.msg_iov = &part, m.msg_iovlen = 1, m.msg_control = room, m.msg_controllen = sizeof room;
+    cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET, c->cmsg_type = SCM_RIGHTS, c->cmsg_len = CMSG_LEN(sizeof file);
+    memcpy(CMSG_DATA(c), &file, sizeof file);
+    ssize_t n;
+    do n = sendmsg(fd, &m, 0);
+    while (n < 0 && errno == EINTR);
+    return n == 1;
+}
+inline int receive_file(int fd) { // -1: none came
+    char byte;
+    iovec part{&byte, 1};
+    int file = -1;
+    alignas(cmsghdr) char room[CMSG_SPACE(sizeof file)]{};
+    msghdr m{};
+    m.msg_iov = &part, m.msg_iovlen = 1, m.msg_control = room, m.msg_controllen = sizeof room;
+    ssize_t n;
+    do n = recvmsg(fd, &m, 0);
+    while (n < 0 && errno == EINTR);
+    const cmsghdr *c = n == 1 ? CMSG_FIRSTHDR(&m) : nullptr;
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof file))
+        memcpy(&file, CMSG_DATA(c), sizeof file);
+    return file;
+}
 inline bool address_of(const char *path, sockaddr_un &a) {
     a = {};
     a.sun_family = AF_UNIX;
@@ -72,7 +103,7 @@ protected:
     bool open(const Request &q, const char *path, uint64_t picture, uint64_t bitstream) {
         if (fd_ >= 0 || (fd_ = connect_to(path)) < 0 || !ask(q)) return false;
         for (uint32_t i = 0; i < kSlots; ++i)
-            if (reply_.pictures[i] + picture > bytes_ || reply_.bitstream[i] + bitstream > bytes_) return false;
+            if ((!reply_.shared && reply_.pictures[i] + picture > bytes_) || reply_.bitstream[i] + bitstream > bytes_) return false;
         opened_ = reply_;
         return true;
     }
@@ -186,13 +217,23 @@ private:
 class DecoderClient : Link {
 public:
     DecoderClient(volatile uint8_t *vram, uint64_t vramBytes) : Link(vram, vramBytes) {}
+    ~DecoderClient() {
+        if (pictures_) munmap(const_cast<uint8_t *>(pictures_), size_t(layout_.output) * kSlots);
+    }
 
     bool open(const vcn::CodedFormat &f, const char *path = kSocket) {
         if (!vcn::usable(f)) return false;
         Request q;
         q.what = OPEN_DECODER, q.coded = f;
         layout_ = vcn::CodedLayout(f), height_ = vcn::align(f.height, 16);
-        return Link::open(q, path, layout_.output, layout_.bitstream);
+        if (!Link::open(q, path, layout_.output, layout_.bitstream)) return false;
+        if (!opened_.shared) return true;
+        const int file = receive_file(fd_);
+        void *at = file < 0 ? MAP_FAILED : mmap(nullptr, size_t(layout_.output) * kSlots, PROT_READ, MAP_SHARED, file, 0);
+        if (file >= 0) close(file);
+        if (at == MAP_FAILED) return false;
+        pictures_ = static_cast<const uint8_t *>(at);
+        return true;
     }
 
     // The slices of a picture, in multiples of 128 bytes. Any thread, for a slot that nothing else uses.
@@ -212,6 +253,10 @@ public:
     // The decoded picture: luma, then pairs of chroma; P010 if the stream has 10 bits. Any thread.
     void get(uint32_t slot, const Crop &c, uint8_t *luma, size_t lumaPitch, uint8_t *chroma, size_t chromaPitch) const {
         const uint64_t at = opened_.pictures[slot] + c.x * layout_.sample;
+        const auto copy = [&](uint8_t *to, uint64_t from, size_t bytes) {
+            if (pictures_) memcpy(to, pictures_ + from, bytes);
+            else Link::copy(to, from, bytes);
+        };
         barrier();
         for (uint32_t y = 0; y < c.height; ++y)
             copy(luma + y * lumaPitch, at + uint64_t(c.y + y) * layout_.pitch, c.width * layout_.sample);
@@ -221,6 +266,7 @@ public:
 
 private:
     uint32_t height_ = 0;
+    const uint8_t *pictures_ = nullptr; // shared memory, if they come there
     vcn::CodedLayout layout_{vcn::CodedFormat{}};
 };
 

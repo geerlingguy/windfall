@@ -164,6 +164,8 @@ windfall-amdgpu decode in.nv12.hevc                         # in.nv12.hevc.yuv, 
   the stream and its reference pictures: [video/stream.hpp](../video/stream.hpp) finds that out, in the program that decodes
 - `navi_video.inc` starts the block and runs one command buffer at a time. The card ignores writes to some of the block's
   registers, such as the firmware's address, so the PSP gets the firmware and a list of register values and sets them itself
+- The CPU reads VRAM at about 35 MB/s over the Pi's PCIe, 90 ms for a 1080p picture. So on the Pi the decoder writes its pictures
+  straight to RAM, through page table entries that reach only the service's own buffer, and programs get them as shared memory
 - `video_server.cpp` owns every buffer the card writes to, so a program that crashes can't leave it writing into freed VRAM
 - `ci/gfx11_sim.sh` runs all of it against a simulated card and has ffmpeg read the streams; `ci/video_stream.sh` checks the
   reading of headers

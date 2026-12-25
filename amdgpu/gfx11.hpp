@@ -40,6 +40,22 @@ int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
 int gfx11_display_status(const Bus &bus);
 int gfx11_display_edid(const Bus &bus, const Gfx10Vbios &vbios);
 int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
+// RAM of this computer that the card reaches: contiguous, and mapped here.
+struct HostMemory {
+    uint64_t bus = 0, bytes = 0;
+    volatile uint8_t *cpu = nullptr;
+};
+// Before the CPU reads what the card wrote there: the Pi's PCIe doesn't snoop the caches.
+inline void discard_cache(const volatile void *at, uint64_t bytes) {
+#ifdef __aarch64__
+    const uintptr_t end = uintptr_t(at) + bytes;
+    for (uintptr_t a = uintptr_t(at) & ~uintptr_t(63); a < end; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)at, (void)bytes;
+    __sync_synchronize();
+#endif
+}
 // The card's video block, running its firmware until this object goes; for one process at a time.
 struct VideoBlock {
     virtual ~VideoBlock() = default;
@@ -47,6 +63,9 @@ struct VideoBlock {
     virtual bool run(const std::vector<uint32_t> &ib) = 0;
     virtual uint64_t address(uint64_t offset) const = 0; // the card's for this offset in VRAM
     virtual uint32_t interface() const = 0;              // the minor version of the firmware's encoder
+    // Lets the block reach this memory, one at a time, and returns its address for the start; 0: it can't. The last 4 KiB
+    // are its own. When run() comes back, what the commands wrote there has arrived.
+    virtual uint64_t share(const HostMemory &m) = 0;
 };
 // Needs a started card. Empty if the block doesn't start.
 std::unique_ptr<VideoBlock> gfx11_video(const Bus &bus, const char *fwDir);

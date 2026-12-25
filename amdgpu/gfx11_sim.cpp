@@ -85,7 +85,21 @@ struct Card {
     uint32_t memory = 0, watts = 0; // the clock it is held at, the power limit
     uint32_t started[3] = {};       // where PFP, ME and MEC begin, latched by a reset
 
-    VcnSim video{reg, [this](uint64_t mc) { return at(mc); }, [this](const char *what, uint64_t v) { bad(what, v); }};
+    // RAM that the video block may write, at a bus address above 64 GiB, and what the MM hub's VMID 0 makes of an address
+    static constexpr uint64_t kRam = (1ull << 36) + (3ull << 20);
+    std::vector<uint32_t> ram = std::vector<uint32_t>((4u << 20) / 4);
+    uint64_t gart(uint32_t page) {
+        const uint32_t lo = REG(MMHUB, MMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32);
+        const uint32_t *e = at(((uint64_t(reg[lo + 1]) << 32 | reg[lo]) & ~0xfffull) - kFbPa + kFbMc + uint64_t(page) * 8);
+        return uint64_t(e[1]) << 32 | e[0];
+    }
+    uint32_t *video_at(uint64_t mc) {
+        if (mc >= 64u << 20) return at(mc);
+        const uint64_t pte = gart(uint32_t(mc >> 12)), to = (pte & 0xfffffffff000ull) + (mc & 0xffc);
+        if ((pte & 0x67) == 0x67 && to >= kRam && to - kRam < ram.size() * 4) return &ram[(to - kRam) / 4];
+        return bad("the video block misses its RAM", mc), at(kFbMc);
+    }
+    VcnSim video{reg, [this](uint64_t mc) { return video_at(mc); }, [this](const char *what, uint64_t v) { bad(what, v); }};
     Card(const Card &) = delete;
 
     void bad(const char *what, uint64_t v) {
@@ -599,6 +613,10 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
         }
         return offset + bytes <= kBar && taken.emplace(offset, bytes).second;
     };
+    host.memory = [&](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
+        m = {Card::kRam, bytes, reinterpret_cast<volatile uint8_t *>(c.ram.data())};
+        return bytes <= c.ram.size() * 4;
+    };
     host.release = [&](uint64_t offset) { if (!taken.erase(offset)) c.bad("VRAM is given back twice", offset); };
     std::thread server([&] { result = serve_video(host, path.c_str()); });
     const auto wait = [](const std::function<bool()> &what) {
@@ -670,8 +688,12 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
     const bool again = program(17, 1, true);
     kill(getpid(), SIGTERM), server.join();
     if (!up || !ok[0] || !ok[1] || !ok[2]) return fail("a stream fails");
+    if (std::all_of(c.ram.begin(), c.ram.end(), [](uint32_t v) { return !v; })) return fail("no picture came through RAM");
+    if (c.gart((32u << 20) >> 12) & 2) return fail("the block keeps its way to RAM");
     if (!off || !strict || !again || starts != 2 || result || c.video.powered || !taken.empty()) return fail("it does not clean up");
+    host.memory = nullptr; // now they stay in VRAM
     server = std::thread([&] { result = serve_video(host, path.c_str()); });
+    if (!wait([&] { const int fd = video::connect_to(path.c_str()); return fd >= 0 && !close(fd); }) || !program(19, 8, false)) return fail("a stream without shared RAM fails");
     vcn::Format f;
     f.width = 640, f.height = 360, f.hevc = 1;
     bool key = false;

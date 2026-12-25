@@ -76,7 +76,7 @@ struct VcnSim {
         const uint64_t context = pair(regUVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH);
         if (get(regUVD_VCPU_CACHE_SIZE1) != 128u << 10 || get(regUVD_VCPU_CACHE_SIZE2) != 512u << 10 || *at(context))
             return bad("the video firmware's memory is wrong", context);
-        running = true, rptr = 0;
+        running = true, rptr = 0, decoders.clear();
     }
 
     void ring(uint32_t wptr) {

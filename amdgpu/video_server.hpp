@@ -11,6 +11,8 @@ struct VideoHost {
     std::function<std::unique_ptr<windfall::amdgpu::VideoBlock>()> start; // powers the block up; empty if it can't
     std::function<bool(uint64_t bytes, bool high, uint64_t &offset)> allocate; // 4 KiB aligned; high: may lie above the BAR
     std::function<void(uint64_t offset)> release;
+    // RAM that the card reaches, at least so much. None or false: decoded pictures stay in VRAM.
+    std::function<bool(uint64_t bytes, windfall::amdgpu::HostMemory &)> memory;
     unsigned idleMs = 5000; // without streams the block runs on for so long
 };
 // Serves until SIGTERM or SIGINT (0), or until the block hangs (1: a new process starts it afresh).

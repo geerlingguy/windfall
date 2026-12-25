@@ -540,6 +540,19 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
         return false;
     };
     host.release = [](uint64_t offset) { IOConnectCallScalarMethod(g_accel, WF_SEL_FREE, &offset, 1, nullptr, nullptr); };
+    if (kernel_caps() & WF_CAP_HOSTALLOC) // each is twice the last one or more, so there are few, and none is given back
+        host.memory = [](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
+            uint64_t out[2] = {};
+            uint32_t n = 2;
+            if (IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTALLOC, &bytes, 1, out, &n) != KERN_SUCCESS) return false;
+            mach_vm_address_t at = 0;
+            mach_vm_size_t size = 0;
+            const bool ok = IOConnectMapMemory64(g_accel, uint32_t(WF_MAP_HOSTALLOC + out[1]) | WF_MAP_CACHED, mach_task_self(), &at, &size,
+                                                 kIOMapAnywhere) == KERN_SUCCESS && size >= bytes;
+            if (!ok) return IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTFREE, &out[1], 1, nullptr, nullptr), false;
+            m = {out[0], bytes, reinterpret_cast<volatile uint8_t *>(at)};
+            return true;
+        };
     printf("Serving the video encoder and decoder at %s\n", windfall::video::kSocket);
     fflush(stdout);
     return serve_video(host, windfall::video::kSocket);
