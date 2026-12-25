@@ -1,0 +1,24 @@
+# Scratch: what Apple's compiler makes of ray tracing. Never merged.
+name: rt-probe
+on:
+  push:
+    branches: [claude/rt-probe]
+permissions:
+  contents: write
+jobs:
+  air:
+    runs-on: macos-26
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir out && cd out
+          clang -Wall -Wextra -O2 -fobjc-arc -I../renderer/metal ../renderer/test/app_rays_mac.m -framework Foundation -framework Metal -o app_rays_mac > log.txt 2>&1 || true
+          xcrun metal -std=metal3.1 -O2 ../renderer/test/app_rays.metal -o app_rays.metallib >> log.txt 2>&1 || true
+          ./app_rays_mac app_rays.metallib 1 2 >> log.txt 2>&1 || true
+          cat log.txt; ls -l
+      - if: always()
+        run: |
+          git config user.name rt-probe && git config user.email rt-probe@users.noreply.github.com
+          git checkout -q --orphan claude/rt-probe-out && git reset -q && git add -f out
+          git commit -qm "Scratch: compiler output" && git push -qf origin claude/rt-probe-out
