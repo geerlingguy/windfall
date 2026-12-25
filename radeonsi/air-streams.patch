@@ -1,0 +1,35 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -10731,19 +10731,11 @@
+     * attribute the vertex shader never declares is never fetched into a register -- ir3
+     * emits fetches for the inputs the shader has -- which is the ordinary case of a GL
+     * program with more arrays enabled than it reads.
+-    *
+-    * A reference is taken for the driver, not handed to it out of ours.
+     *
+-    * set_vertex_buffers TAKES OWNERSHIP of the reference in the pipe_vertex_buffer:
+-    * both drivers here pass take_ownership=true to util_set_vertex_buffers_* (softpipe
+-    * in sp_state_vertex.c, freedreno in freedreno_state.c), so a caller that passes
+-    * its own only reference has given it away and must not release it again. This did
+-    * release it again -- the pipeline's destroy unreferenced render->vbuf -- which
+-    * freed the quad out from under a context still holding it, and softpipe's own
+-    * teardown then decremented a dead reference. It aborted on
+-    * `pipe_reference_described: count != -1` in 53 of the corpus's 255 drawn fragment
+-    * shaders and not in the other 202, which is what a use-after-free looks like when
+-    * the assert only fires if the freed slab happens to hold a zero at that offset.
++    * The references taken here are ours, and go back after set_vertex_buffers: the drivers
++    * take their own (radeonsi in si_state.c, llvmpipe and softpipe through
++    * util_set_vertex_buffers_count). In older Mesa they took over the caller's
++    * (take_ownership), and giving it back was one release too many.
+     */
+    /*
+     * The streams, when the stage fetches attributes: one pipe_vertex_buffer per slot
+@@ -10780,6 +10772,8 @@
+     */
+    pipe->bind_vertex_elements_state(pipe, render->velem);
+    pipe->set_vertex_buffers(pipe, nvb, vbs);
++   for (unsigned k = 0; k < nvb; k++)
++      pipe_resource_reference(&vbs[k].buffer.resource, NULL);
+ 
+    struct rwa_bound fbound = { 0 }, vbound = { 0 };
+    struct pipe_sampler_view *fetch_views[8] = { 0 };   /* (softpipe's framebuffer fetch, below) */
