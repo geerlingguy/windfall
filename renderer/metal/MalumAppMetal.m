@@ -1375,6 +1375,16 @@ APP_STAGE(Tile, _t.s, 1)
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v { [self act:1 event:e value:v]; }
 /* one that comes after the others ran, as from Swift's `await completed()`, runs at once */
+/* TEST ONLY: `windfall apps Maps delay300 nowait` draws into surfaces 300 ms late, with the old return at once */
+static int tDelay, tNoWait;
+static void t_who(const char *what, void *pc, int late, id cb) {
+    RavynDlInfo d;
+    memset(&d, 0, sizeof d);
+    dladdr((void *)((uintptr_t)pc & 0x7fffffffffull), &d);
+    const char *f = d.dli_fname ? d.dli_fname : "?", *b = f;
+    for (; *f; f++) if (*f == '/') b = f + 1;
+    app_log("t: %s %p surface %d from %s %s at %.3f", what, (void *)cb, late, b, d.dli_sname ? d.dli_sname : "?", app_now());
+}
 static void app_handler(MalumAppCommands *cb, struct app_handlers *l, id b) {
     if (!b) return;
     os_unfair_lock_lock(&cb->_handlers);
@@ -1449,6 +1459,11 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     free(b);
     if (rc && !_error) _error = [app_error("MTLCommandBufferErrorDomain", 1, err) retain];
 }
+- (int)late {
+    for (unsigned i = 0; i < _nrefs; i++)
+        if (_wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface) return 1;
+    return 0;
+}
 - (void)schedule {
     __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
     app_tell(self, &_scheduled);
@@ -1463,6 +1478,11 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
         late = _wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface;
     if (!late) [self schedule];
     if (!ma_order_wait(&_order)) app_log("app: gave up waiting for another queue's work on a surface");
+    if (late && tDelay) {
+        uint32_t never = 0;
+        for (double end = app_now() + tDelay / 1000.0; app_now() < end;)
+            os_sync_wait_on_address_with_timeout(&never, 0, 4, 0, 32, 5000000);
+    }
     size_t at = 0;
     for (unsigned i = 0; i < _nacts; i++) {
         [self runFrom:at to:_acts[i].at];
@@ -1481,6 +1501,7 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     [self runFrom:at to:_n];
     ma_order_done(&_order); /* before the app hears of it, or presents */
     if (late) [self schedule];
+    if (late) app_log("t: pixels there %p at %.3f", (void *)self, app_now());
     for (int i = 0; i < _npresent; i++) [_present[i] present];
     _end = app_now();
     __atomic_store_n(&_status, _error ? 5 : 4, __ATOMIC_RELEASE);
@@ -1519,6 +1540,7 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
 - (void)commitAndHold { [self commit]; }
 - (void)commit {
     if (_status >= 2) return;
+    if ([self late]) t_who(_scheduled.n ? "commit with scheduled handler" : "commit", __builtin_return_address(0), 1, self);
     _status = 2;
     [self busy:1];
     unsigned n = [self surfaces];
@@ -1528,7 +1550,11 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     if (n) os_unfair_lock_unlock(&_queue->_commit);
 }
 /* Core Animation hands a surface to the window server after these: see -execute for why that has to wait */
-- (void)commitAndWaitUntilSubmitted { [self commit]; [self waitUntilScheduled]; }
+- (void)commitAndWaitUntilSubmitted {
+    t_who("submit", __builtin_return_address(0), [self late], self);
+    [self commit];
+    if (!tNoWait) [self waitUntilScheduled];
+}
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commitAndWaitUntilSubmitted]; return YES; }
 - (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
 - (void)waitUntilCompleted {
@@ -2214,6 +2240,7 @@ static int app_listed(const char *prog) {
     int fd = open(APP_LIST, 0);
     if (fd < 0) return APP_UNLISTED;
     char b[4096], line[128];
+    int yes = 0;
     long n = read(fd, b, sizeof b);
     close(fd);
     for (long i = 0, k = 0; i < n; i++) {
@@ -2223,9 +2250,12 @@ static int app_listed(const char *prog) {
         }
         line[k] = 0;
         k = 0;
-        if (!strcmp(line, "*") || !strcmp(line, prog)) return 1;
+        if (!strcmp(line, "nowait")) tNoWait = 1;
+        if (!strcmp(line, "delay300")) tDelay = 300;
+        if (!strcmp(line, "delay2000")) tDelay = 2000;
+        if (!strcmp(line, "*") || !strcmp(line, prog)) yes = 1;
     }
-    return 0;
+    return yes;
 }
 static id malum_app_device(mach_port_t port) {
     const char *prog = getprogname();
