@@ -19,6 +19,24 @@
  static bool
  math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
  {
+@@ -476,7 +488,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+          r = nir_bcsel(&c->b, nir_fge_imm(&c->b, ax, bits > 16 ? 0x1p-12 : 0x1p-5), m, x);
+       }
+ #undef LN
+-      r = nir_f2fN(&c->b, r, out_bits);
++      r = air_f2fN(&c->b, r, out_bits);
+    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
+       /* the natural one: Apple's compiler names exp and exp2 separately */
+       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
+@@ -631,7 +643,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       else
+          r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx_fine(&c->b, x)), nir_fabs(&c->b, nir_ddy_fine(&c->b, x)));
+       if (r->bit_size != a[0]->bit_size)
+-         r = nir_f2fN(&c->b, r, a[0]->bit_size);
++         r = air_f2fN(&c->b, r, a[0]->bit_size);
+    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
+               !strcmp(op, "get_simdgroup_size")) {
+       r = nir_u2uN(&c->b, nir_load_subgroup_size(&c->b), air_nir_bit_size(c, in->base.type));
 @@ -641,7 +653,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        /* OpenCL's names for the grid, one dimension at a time (the camera pipeline's
         * CMImaging kernels ask get_local_size(0) and (1)): the sysval's component,
@@ -28,7 +46,7 @@
                   : !strcmp(op, "get_global_size")
                      ? nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b))
                   : !strcmp(op, "get_local_id") ? nir_load_local_invocation_id(&c->b)
-@@ -737,6 +749,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -737,8 +749,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
         * into four extract_u8 and a divide.
         */
        r = nir_unpack_unorm_4x8(&c->b, a[0]);
@@ -37,8 +55,38 @@
 +         r = nir_vector_insert_imm(&c->b, nir_pad_vec4(&c->b, rgb), nir_channel(&c->b, r, 3), 3);
 +      }
        if (air_nir_bit_size(c, in->base.type) == 16)
-          r = nir_f2f16(&c->b, r);
+-         r = nir_f2f16(&c->b, r);
++         r = air_f2fN(&c->b, r, 16);
     } else if (!strcmp(op, "unpack") && n->num >= 2 &&
+               (!strcmp(n->part[1], "unorm2x16") || !strcmp(n->part[1], "snorm2x16") ||
+                !strcmp(n->part[1], "snorm4x8"))) {
+@@ -749,7 +765,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+         : !strcmp(n->part[1], "snorm2x16") ? nir_unpack_snorm_2x16(&c->b, w)
+                                            : nir_unpack_snorm_4x8(&c->b, w);
+       if (air_nir_bit_size(c, in->base.type) == 16)
+-         r = nir_f2f16(&c->b, r);
++         r = air_f2fN(&c->b, r, 16);
+    } else if (!strcmp(op, "unpack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
+               !strcmp(n->part[2], "rgb10a2")) {
+       /* 10, 10, 10 and 2 bits from the low end, each over its own maximum */
+@@ -762,7 +778,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+                      1.0 / ((1u << width[i]) - 1));
+       r = nir_vec(&c->b, ch, 4);
+       if (air_nir_bit_size(c, in->base.type) == 16)
+-         r = nir_f2f16(&c->b, r);
++         r = air_f2fN(&c->b, r, 16);
+    } else if (!strcmp(op, "unpack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
+               !strcmp(n->part[2], "rgb9e5")) {
+       /* three 9-bit mantissas from the low end and a 5-bit exponent shared by them, biased
+@@ -770,7 +786,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+        * RGB9E5 format, which is Metal's */
+       r = nir_format_unpack_r9g9b9e5(&c->b, nir_u2u32(&c->b, a[0]));
+       if (air_nir_bit_size(c, in->base.type) == 16)
+-         r = nir_f2f16(&c->b, r);
++         r = air_f2fN(&c->b, r, 16);
+    } else if (!strcmp(op, "pack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
+               !strcmp(n->part[2], "rgb9e5") && a[0]->num_components == 3) {
+       r = nir_format_pack_r9g9b9e5(&c->b, nir_f2f32(&c->b, a[0]));
 @@ -789,6 +805,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
                 !strcmp(n->part[1], "snorm2x16") || !strcmp(n->part[1], "snorm4x8"))) {
        /* Metal's pack_float_to_*: GLSL's packUnorm2x16 and friends, component 0 low */
@@ -52,6 +100,15 @@
        r = !strcmp(n->part[1], "unorm2x16") ? nir_pack_unorm_2x16(&c->b, f)
          : !strcmp(n->part[1], "unorm4x8")  ? nir_pack_unorm_4x8(&c->b, f)
          : !strcmp(n->part[1], "snorm2x16") ? nir_pack_snorm_2x16(&c->b, f)
+@@ -839,7 +861,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       if (bits == 1)
+          r = src_float ? nir_fneu_imm(&c->b, x, 0.0) : nir_ine_imm(&c->b, x, 0);
+       else if (dst_float && src_float)
+-         r = nir_f2fN(&c->b, x, bits);
++         r = air_f2fN(&c->b, x, bits);
+       else if (dst_float)
+          r = src_signed ? nir_i2fN(&c->b, x, bits) : nir_u2fN(&c->b, x, bits);
+       else if (src_float)
 @@ -1108,10 +1130,11 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
  
     nir_atomic_op aop;
@@ -86,6 +143,24 @@
                              nir_ishl_imm(&c->b, nir_iand_imm(&c->b, self, 1), 1));
        if (!strcmp(what, "init_diag") || !strcmp(what, "init_filled")) {
           const struct air_type *rt = in->base.type;
+@@ -1436,7 +1459,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+                                        nir_shuffle(&c->b, nir_channel(&c->b, m[1], j), from_b)));
+       }
+       air_set(c, &in->base,
+-              air_val_ssa(c, nir_f2fN(&c->b, nir_vec(&c->b, acc, 2), air_nir_bit_size(c, rt))));
++              air_val_ssa(c, air_f2fN(&c->b, nir_vec(&c->b, acc, 2), air_nir_bit_size(c, rt))));
+       return true;
+    }
+ 
+@@ -3139,7 +3162,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+        * and not mixed.
+        */
+       if (compare->bit_size != coord->bit_size)
+-         compare = nir_f2fN(&c->b, compare, coord->bit_size);
++         compare = air_f2fN(&c->b, compare, coord->bit_size);
+    }
+ 
+    /* Seven and not six: a compare sample in the gradient form carries a coordinate, a
 @@ -3173,7 +3196,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
        if (t.grad) {
           ddx = air_get_ssa(c, in->operands[arg++]);
@@ -126,6 +201,15 @@
     unsigned buffer_ids[64];
  };
  
+@@ -638,7 +640,7 @@ widen_16bit(nir_shader *nir)
+                if (info->num_inputs)
+                   x = nir_ssa_for_alu_src(&b, alu, 0);
+                switch (alu->op) {
+-               case nir_op_f2f16:
++               case nir_op_f2f16: case nir_op_f2f16_rtne:
+                   r = sw ? x : w16_quantize(&b, x);
+                   break;
+                case nir_op_f2f32:
 @@ -1022,22 +1024,49 @@ fold_threadgroup_bases(nir_shader *nir, const unsigned len[32], unsigned pixel_b
   * groups, the groups times their size; for one whose last groups are partial, the count it asked
   * for, read from the constant buffer at `slot` -- the one channel into a running kernel that
@@ -227,7 +311,7 @@
           /* a sampler's state sits in the descriptor slot of the texture of its number, and radeonsi
            * uploads only the slots below the last texture used */
           if (tex->sampler_index < BITSET_SIZE(b->shader->info.textures_used))
-@@ -1535,6 +1586,46 @@ rwa_out_probe(nir_shader *nir)
+@@ -1535,6 +1586,50 @@ rwa_out_probe(nir_shader *nir)
     fprintf(stderr, "RWA_OUT: %s writes %%%u%s\n", nir->info.name, idx, w ? ".w" : "");
  }
  
@@ -243,14 +327,18 @@
 +          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_NUM_SUBGROUPS);
 +}
 +
-+/* only GFX11 and later add floats in buffers: a compare-exchange loop does it on every card */
++/* What the card does itself. Not every card has float atomics in buffers (adding came with GFX11, and GFX9 lacks the
++ * minimum and maximum too), so those become a compare-exchange loop. */
 +static bool
-+si_float_add(const nir_instr *instr, const void *data)
++si_atomic_supported(const nir_instr *instr, const void *data)
 +{
 +   if (instr->type != nir_instr_type_intrinsic)
-+      return false;
++      return true;
 +   const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-+   return in->intrinsic == nir_intrinsic_ssbo_atomic && nir_intrinsic_atomic_op(in) == nir_atomic_op_fadd;
++   if (in->intrinsic != nir_intrinsic_ssbo_atomic && in->intrinsic != nir_intrinsic_global_atomic)
++      return true;
++   const nir_atomic_op op = nir_intrinsic_atomic_op(in);
++   return op != nir_atomic_op_fadd && op != nir_atomic_op_fmin && op != nir_atomic_op_fmax;
 +}
 +#endif
 +
@@ -274,7 +362,7 @@
  static void
  finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
  {
-@@ -1548,6 +1639,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+@@ -1548,6 +1643,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     /* (a compile that gave no lengths: compute_state_for folds the real ones first) */
     fold_threadgroup_bases(nir, NULL, 0, (const unsigned[2]){ 1, 1 });
     fold_grid_threads(nir, -1);
@@ -282,15 +370,15 @@
     fold_buffer_ids(nir, NULL);
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_tess_level_instr,
              nir_metadata_control_flow, NULL);
-@@ -1676,6 +1768,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+@@ -1676,6 +1772,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
              si_binding_var(nir, nir_var_image, glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), i,
                             "rwa_img");
        }
-+      NIR_PASS(_, nir, nir_lower_atomics, si_float_add);
++      NIR_PASS(_, nir, nir_lower_atomics, si_atomic_supported);
        bool shifted = false;
        NIR_PASS(shifted, nir, nir_shader_intrinsics_pass, si_shift_ubo, nir_metadata_control_flow, NULL);
        if (shifted || nir->info.num_ubos)
-@@ -1687,6 +1780,9 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+@@ -1687,6 +1784,9 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
        nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
        if (getenv("RWA_PRINT") && nir->info.name && strstr(nir->info.name, getenv("RWA_PRINT")))
           nir_print_shader(nir, stderr);
@@ -300,7 +388,7 @@
        if (screen->finalize_nir)
           screen->finalize_nir(screen, nir, true);
     }
-@@ -1819,23 +1915,26 @@ static unsigned num_registered_stage_ins;
+@@ -1819,23 +1919,26 @@ static unsigned num_registered_stage_ins;
  void
  rwa_stage_in_register(const void *bitcode, size_t size, const struct rwa_stage_in *stage_in)
  {
@@ -341,7 +429,7 @@
     r->bitcode = bitcode;
     r->size = size;
     STATIC_ASSERT(sizeof(r->stage_in) == sizeof(*stage_in));
-@@ -2114,7 +2213,7 @@ rwa_device_open(char *why, size_t why_size)
+@@ -2114,7 +2217,7 @@ rwa_device_open(char *why, size_t why_size)
     uint64_t v;
     device->max_threads_per_group = compute_cap(device->screen, max_threads_per_block);
     v = compute_cap(device->screen, subgroup_sizes);
@@ -350,7 +438,7 @@
  
     /* And what a bound buffer's offset has to be a multiple of, which an argument
      * buffer's member is the only thing here to have one. Taken from the screen and not
-@@ -2587,7 +2686,10 @@ texture_type_name(unsigned type)
+@@ -2587,7 +2690,10 @@ texture_type_name(unsigned type)
   * five-bit fields by a bit, and re-rendering the measured screen through it puts
   * horizontal striping across every icon. The real screen has none.
   *
@@ -362,7 +450,7 @@
   * was an inference -- from Metal's packed 32-bit names, whose layouts other standards
   * fix, and from its array names -- and the inference was wrong. Apple's own compositor,
   * drawing its own home screen through these formats, is what said so: see
-@@ -2628,10 +2730,10 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
+@@ -2628,10 +2734,10 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
      * Metal name is at the least significant bits, which is also Gallium's rule, so the
      * two names are the same letters in the same order.
      */
@@ -377,7 +465,7 @@
     {  53, "MTLPixelFormatR32Uint",         PIPE_FORMAT_R32_UINT },
     {  54, "MTLPixelFormatR32Sint",         PIPE_FORMAT_R32_SINT },
     {  55, "MTLPixelFormatR32Float",        PIPE_FORMAT_R32_FLOAT },
-@@ -2759,6 +2861,7 @@ format_is_depth_stencil(enum pipe_format f)
+@@ -2759,6 +2865,7 @@ format_is_depth_stencil(enum pipe_format f)
   * Re-rendered through the exchange, the whole page reads as Darwin: a solid blue ground,
   * white labels, a blue-to-violet Weather icon with a white cloud (logs/packed.png).
   *
@@ -385,7 +473,7 @@
   * So Gallium's names and Metal's run in OPPOSITE directions over the colour channels,
   * with the alpha where the name puts it -- Metal's B5G6R5 is Gallium's R5G6B5, Metal's
   * BGR5A1 is Gallium's R5G5B5A1. All four of the first mappings were made by one rule
-@@ -3887,11 +3990,7 @@ static bool compare_function_from_metal(unsigned f, unsigned *out, const char *w
+@@ -3887,11 +3994,7 @@ static bool compare_function_from_metal(unsigned f, unsigned *out, const char *w
   * obvious reading of that enum value is clamp_to_border with a default border, and one
   * of Apple's own binaries prints it that way (nir_air.h, docs/air.md 3.3).
   *
@@ -398,7 +486,7 @@
   */
  static bool
  sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler_state *out,
-@@ -3980,12 +4079,15 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
+@@ -3980,12 +4083,15 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
        .min_lod = st->lod_min,
        .max_lod = st->lod_max,
     };
@@ -420,7 +508,7 @@
  
     /* Apple's own header says non-normalized coordinates "should only be used with 1D
      * and 2D textures with the ClampToEdge wrap mode, otherwise the results of sampling
-@@ -4027,19 +4129,6 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
+@@ -4027,19 +4133,6 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
               a->address[i]);
           return false;
        }
@@ -440,7 +528,7 @@
     }
  
     /* Bicubic is a Metal filter with no MTLSamplerMinMagFilter and no Gallium
-@@ -4164,7 +4253,12 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
+@@ -4164,7 +4257,12 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
         */
        .lod_min = _mesa_half_to_float(a->lod_min),
        .lod_max = _mesa_half_to_float(a->lod_max),
@@ -453,7 +541,7 @@
     return true;
  }
  
-@@ -5049,17 +5143,17 @@ rwa_compute_destroy(struct rwa_compute *compute)
+@@ -5049,17 +5147,17 @@ rwa_compute_destroy(struct rwa_compute *compute)
   * the next size.
   */
  static void *
@@ -474,7 +562,7 @@
            memcmp(s->imageblock, compute->imageblock, sizeof(s->imageblock)) ||
            (compute->info.compares_buffers && memcmp(s->buffer_ids, compute->buffer_ids, sizeof(s->buffer_ids))) ||
            (bases && memcmp(s->tg_len, compute->threadgroup_len, sizeof(s->tg_len))))
-@@ -5082,6 +5176,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
+@@ -5082,6 +5180,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
     fold_threadgroup_bases(cs, compute->threadgroup_len, compute->info.imageblock_pixel_bytes,
                            compute->imageblock[0] ? compute->imageblock : block);
     fold_grid_threads(cs, grid_slot);
@@ -482,7 +570,7 @@
     fold_buffer_ids(cs, compute->buffer_ids);
     if (guarded)
        guard_grid(cs, (unsigned)grid_slot);
-@@ -5138,6 +5233,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
+@@ -5138,6 +5237,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
     }
     made->cso = cso;
     made->guarded = guarded;
@@ -490,7 +578,7 @@
     memcpy(made->block, block, sizeof(made->block));
     memcpy(made->imageblock, compute->imageblock, sizeof(made->imageblock));
     memcpy(made->tg_len, compute->threadgroup_len, sizeof(made->tg_len));
-@@ -6465,6 +6561,13 @@ rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3])
+@@ -6465,6 +6565,13 @@ rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3])
        compute->grid_threads[i] = threads ? threads[i] : 0;
  }
  
@@ -504,7 +592,7 @@
  void
  rwa_imageblock_size(struct rwa_compute *compute, unsigned width, unsigned height)
  {
-@@ -6564,8 +6667,11 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -6564,8 +6671,11 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
     /* A dispatch of threads the groups do not divide (Metal's -dispatchThreads:): the
      * partial-group variant, given the count in a constant buffer at the first index past
      * every one the kernel binds -- which ir3 has sixteen of. */
@@ -517,7 +605,7 @@
     for (unsigned i = 0; i < 3; i++)
        if (compute->grid_threads[i] && compute->grid_threads[i] != groups[i] * group_size[i])
           partial = true;
-@@ -6580,6 +6686,8 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -6580,6 +6690,8 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
              return -1;
           }
        }
@@ -526,7 +614,7 @@
        unsigned slot = 0;
        for (unsigned r = 0; r < compute->info.num_resources; r++)
           if (compute->info.resources[r].kind == AIR_RESOURCE_CONSTANT_BUFFER)
-@@ -6588,10 +6696,11 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -6588,10 +6700,11 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
        if (slot + device->ubo_base >= most) {
           say(why, why_size, "%s binds constant buffers up to index %u, which leaves none of "
                              "this GPU's %u to give it the threads of a dispatch whose "
@@ -540,7 +628,7 @@
     }
  
     /* which indices are one buffer and the offsets they are bound at, for a kernel that
-@@ -6613,7 +6722,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -6613,7 +6726,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
        }
     }
  
@@ -549,7 +637,7 @@
     if (!cso)
        return -1;
     pipe->bind_compute_state(pipe, cso);
-@@ -6629,15 +6738,16 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -6629,15 +6742,16 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
                    bindings, table, table_count, name, &bound, why, why_size) != 0)
        return -1;
  
@@ -569,7 +657,7 @@
                                  &cb);
     }
  
-@@ -9809,6 +9919,8 @@ rwa_render_create(struct rwa_device *device,
+@@ -9809,6 +9923,8 @@ rwa_render_create(struct rwa_device *device,
     if (!render->generated_vertex &&
         !link_varyings(vs, &render->vinfo, fs, &render->finfo, why, why_size))
        goto fail;
@@ -619,6 +707,19 @@
  
  /* an SSA value, with aggregates and pointers refused */
  nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
+@@ -379,4 +381,12 @@ struct air_val *air_val_ptr_select(struct air_ctx *c, nir_def *cond, struct air_
+ bool air_call_table_function(struct air_ctx *c, const struct air_inst *in,
+                              const struct air_function *placeholder);
+ 
++/* x as a float of another width. Metal rounds to the nearest half, which the shader has to say: radeonsi rounds a plain
++ * f2f16 toward zero, and so do its textures, like Metal's. */
++static inline nir_def *
++air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
++{
++   return bits == 16 && x->bit_size == 32 ? nir_f2f16_rtne(b, x) : nir_f2fN(b, x, bits);
++}
++
+ #endif /* AIR_PRIVATE_H */
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
 @@ -1449,6 +1449,13 @@ grid_threads(struct air_ctx *c)
@@ -660,6 +761,15 @@
     case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
     /* a quad is four consecutive lanes of the SIMD group, as quad_shuffle and quad_broadcast take it */
     case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+@@ -1691,7 +1694,7 @@ air_output_bits(struct air_ctx *c, nir_variable *var, nir_def *v)
+       return v;
+    if (v->bit_size == 1)
+       return nir_b2iN(&c->b, v, bits);           /* a bool output travels as an int */
+-   return glsl_type_is_float_16_32_64(glsl_without_array(var->type)) ? nir_f2fN(&c->b, v, bits)
++   return glsl_type_is_float_16_32_64(glsl_without_array(var->type)) ? air_f2fN(&c->b, v, bits)
+                                                                       : nir_i2iN(&c->b, v, bits);
+ }
+ 
 @@ -1918,7 +1921,12 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
                               "%u, which a patch has no meaning for", (unsigned)loc, step);
        elem = step == 4 ? cp_elem : step == 3 ? cp_patch : nir_imm_int(&c->b, 0);
@@ -674,6 +784,24 @@
     switch (step) {
     case 0: elem = nir_imm_int(&c->b, 0); break;                    /* Constant */
     case 5: case 7: elem = nir_channel(&c->b, gid, 0); break;        /* ThreadPositionInGridX(Indexed) */
+@@ -1976,7 +1984,7 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+       v[k] = flt ? nir_imm_float(&c->b, k == 3 ? 1.0f : 0.0f) : nir_imm_int(&c->b, k == 3 ? 1 : 0);
+    nir_def *val = nir_vec(&c->b, v, MAX2(want, 1));
+    if (kind == 'f' || kind == 'h' || kind == 'n' || kind == 's')
+-      val = want_bits == 16 ? nir_f2f16(&c->b, val) : val;
++      val = want_bits == 16 ? air_f2fN(&c->b, val, 16) : val;
+    else
+       val = nir_u2uN(&c->b, val, want_bits);
+    if (want == 1)
+@@ -2159,7 +2167,7 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
+        * 8- or 16-bit component to 32 bits is the format's business, and the
+        * format is the MTLVertexDescriptor's.
+        */
+-      v = is_float ? nir_f2f16(&c->b, v) : nir_u2uN(&c->b, v, bits);
++      v = is_float ? air_f2fN(&c->b, v, 16) : nir_u2uN(&c->b, v, bits);
+    }
+    add_vertex_attribute(c, node, index, comps, bits, is_float, true, driver_location);
+ 
 @@ -2930,10 +2938,11 @@ eval_shape(const struct air_type *t, struct air_eval *out)
        n = t->count;
        t = t->elem;
@@ -725,15 +853,35 @@
        if (!air_eval(c, env, in->operands[0], &a, depth + 1) ||
            !air_eval(c, env, in->operands[1], &b, depth + 1) || a.n != b.n)
           return false;
-@@ -8233,6 +8251,8 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
-    c.fn = fn;
+@@ -3887,7 +3905,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       if (want < 4)
+          fetched = nir_trim_vector(&c->b, fetched, want);
+       if (bits == 16)
+-         fetched = nir_f2f16(&c->b, fetched);
++         fetched = air_f2fN(&c->b, fetched, 16);
  
-    c.nir = nir_shader_create(mem_ctx, stage, nir_options);
-+   /* Metal rounds to the nearest half; radeonsi rounds toward zero where a shader doesn't say */
-+   c.nir->info.float_controls_execution_mode |= FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16;
-    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
-    c.nir->info.internal = false;
-    c.fns = _mesa_pointer_hash_table_create(ctx);
+       /* nir_shader_gather_info does not run on this path -- ir3 calls it only for a
+        * binning variant -- so what it would have set from the intrinsic
+@@ -3981,7 +3999,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       if (want == 1)
+          in_v = nir_ine_imm(&c->b, in_v, 0);     /* a bool varying travels as an int */
+       else if (want != in_v->bit_size)
+-         in_v = air_type_is_float(air_type_scalar(t)) ? nir_f2fN(&c->b, in_v, want)
++         in_v = air_type_is_float(air_type_scalar(t)) ? air_f2fN(&c->b, in_v, want)
+                                                       : nir_i2iN(&c->b, in_v, want);
+       c->params[param] = air_val_ssa(c, in_v);
+       return true;
+@@ -4531,8 +4549,8 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
+       res = x->bit_size == 1 ? nir_fneg(&c->b, nir_b2fN(&c->b, x, bits))
+                              : nir_i2fN(&c->b, x, bits);
+       break;
+-   case AIR_CAST_FPTRUNC: res = nir_f2fN(&c->b, x, bits); break;
+-   case AIR_CAST_FPEXT: res = nir_f2fN(&c->b, x, bits); break;
++   case AIR_CAST_FPTRUNC: res = air_f2fN(&c->b, x, bits); break;
++   case AIR_CAST_FPEXT: res = air_f2fN(&c->b, x, bits); break;
+    /* A bitcast moves no bits: it renames them. When the two types have the
+     * same shape -- the same component count and the same component width --
+     * the rename is a NIR `mov`, because a NIR def carries a width and a
 --- a/nir_air.h
 +++ b/nir_air.h
 @@ -181,6 +181,11 @@ struct air_varying {
