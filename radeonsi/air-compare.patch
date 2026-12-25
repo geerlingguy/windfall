@@ -1,0 +1,110 @@
+--- a/air_layout.c
++++ b/air_layout.c
+@@ -31,6 +31,19 @@
+    const char *s = m->datalayout ? m->datalayout : "";
+    unsigned best_bigger = 0, best_bigger_bits = ~0u, largest = 0, largest_bits = 0;
+    *found = false;
++   if (kind == 'i') {
++      /* LLVM leaves out of the string what equals its defaults: i32 is 32 bits, not the next wider integer's */
++      static const struct layout_entry defaults[] = {
++         { 'i', 1, 8 }, { 'i', 8, 8 }, { 'i', 16, 16 }, { 'i', 32, 32 }, { 'i', 64, 32 },
++      };
++      for (unsigned i = 0; i < ARRAY_SIZE(defaults); i++) {
++         if (defaults[i].bits >= bits) {
++            best_bigger_bits = defaults[i].bits;
++            best_bigger = defaults[i].abi_bits;
++            break;
++         }
++      }
++   }
+    while (*s) {
+       const char *end = strchr(s, '-');
+       size_t len = end ? (size_t)(end - s) : strlen(s);
+@@ -42,7 +55,7 @@
+             *found = true;
+             return abi;
+          }
+-         if (b > bits && b < best_bigger_bits) {
++         if (b > bits && b <= best_bigger_bits) {
+             best_bigger_bits = b;
+             best_bigger = abi;
+          }
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -4297,6 +4297,16 @@
+    return true;
+ }
+ 
++/* what an instruction without all of the fast-math flags has to keep: without this, Mesa takes no operand for a NaN */
++static uint32_t
++fp_keeps(unsigned flags)
++{
++   if (flags & AIR_FMF_UNSAFE_ALGEBRA)
++      return nir_fp_fast_math;
++   return (flags & AIR_FMF_REASSOC ? 0 : nir_fp_exact) | (flags & AIR_FMF_NNAN ? 0 : nir_fp_preserve_nan) |
++          (flags & AIR_FMF_NINF ? 0 : nir_fp_preserve_inf) | (flags & AIR_FMF_NSZ ? 0 : nir_fp_preserve_signed_zero);
++}
++
+ static bool
+ translate_binop(struct air_ctx *c, const struct air_inst *in)
+ {
+@@ -4344,7 +4354,7 @@
+     */
+    uint32_t was_exact = c->b.fp_math_ctrl;
+    if (is_float)
+-      c->b.fp_math_ctrl = (in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC)) ? 0 : nir_fp_exact;
++      c->b.fp_math_ctrl = fp_keeps(in->flags);
+ 
+    switch (in->sub) {
+    case AIR_BINOP_ADD: res = is_float ? nir_fadd(&c->b, x, y) : nir_iadd(&c->b, x, y); break;
+@@ -4707,18 +4717,29 @@
+       x = narrow_sext(c, x, narrow);
+       y = narrow_sext(c, y, narrow);
+    }
++   const bool nnan = in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_NNAN);
++   const uint32_t kept = c->b.fp_math_ctrl;
++   c->b.fp_math_ctrl = fp_keeps(in->flags);
+    nir_def *res;
+    switch (in->sub) {
+-   /* NaN never appears in these shaders (nnan is set on every one), so the
+-    * ordered and unordered forms of a comparison are the same comparison;
+-    * what differs is only the answer when an operand is NaN.
+-    */
+-   case AIR_FCMP_OEQ: case AIR_FCMP_UEQ: res = nir_feq(&c->b, x, y); break;
+-   case AIR_FCMP_ONE: case AIR_FCMP_UNE: res = nir_fneu(&c->b, x, y); break;
+-   case AIR_FCMP_OGT: case AIR_FCMP_UGT: res = nir_flt(&c->b, y, x); break;
+-   case AIR_FCMP_OGE: case AIR_FCMP_UGE: res = nir_fge(&c->b, x, y); break;
+-   case AIR_FCMP_OLT: case AIR_FCMP_ULT: res = nir_flt(&c->b, x, y); break;
+-   case AIR_FCMP_OLE: case AIR_FCMP_ULE: res = nir_fge(&c->b, y, x); break;
++   /* An unordered comparison is true when an operand is NaN. NIR's comparisons are ordered (fneu apart), so it is the
++    * opposite one, negated; with nnan the shader promises no NaN and the plain one will do. */
++   case AIR_FCMP_OEQ: res = nir_feq(&c->b, x, y); break;
++   case AIR_FCMP_UNE: res = nir_fneu(&c->b, x, y); break;
++   case AIR_FCMP_OGT: res = nir_flt(&c->b, y, x); break;
++   case AIR_FCMP_OGE: res = nir_fge(&c->b, x, y); break;
++   case AIR_FCMP_OLT: res = nir_flt(&c->b, x, y); break;
++   case AIR_FCMP_OLE: res = nir_fge(&c->b, y, x); break;
++   case AIR_FCMP_UEQ:
++      res = nnan ? nir_feq(&c->b, x, y) : nir_inot(&c->b, nir_ior(&c->b, nir_flt(&c->b, x, y), nir_flt(&c->b, y, x)));
++      break;
++   case AIR_FCMP_ONE:
++      res = nnan ? nir_fneu(&c->b, x, y) : nir_ior(&c->b, nir_flt(&c->b, x, y), nir_flt(&c->b, y, x));
++      break;
++   case AIR_FCMP_UGT: res = nnan ? nir_flt(&c->b, y, x) : nir_inot(&c->b, nir_fge(&c->b, y, x)); break;
++   case AIR_FCMP_UGE: res = nnan ? nir_fge(&c->b, x, y) : nir_inot(&c->b, nir_flt(&c->b, x, y)); break;
++   case AIR_FCMP_ULT: res = nnan ? nir_flt(&c->b, x, y) : nir_inot(&c->b, nir_fge(&c->b, x, y)); break;
++   case AIR_FCMP_ULE: res = nnan ? nir_fge(&c->b, y, x) : nir_inot(&c->b, nir_flt(&c->b, y, x)); break;
+    case AIR_FCMP_ORD: res = nir_iand(&c->b, nir_feq(&c->b, x, x), nir_feq(&c->b, y, y)); break;
+    case AIR_FCMP_UNO: res = nir_ior(&c->b, nir_fneu(&c->b, x, x), nir_fneu(&c->b, y, y)); break;
+    case AIR_FCMP_FALSE: res = nir_imm_false(&c->b); break;
+@@ -4734,8 +4755,10 @@
+    case AIR_ICMP_SLT: res = nir_ilt(&c->b, x, y); break;
+    case AIR_ICMP_SLE: res = nir_ige(&c->b, y, x); break;
+    default:
++      c->b.fp_math_ctrl = kept;
+       return air_error(c, "instruction: comparison %u", in->sub);
+    }
++   c->b.fp_math_ctrl = kept;
+    air_set(c, &in->base, air_val_ssa(c, res));
+    return true;
+ }

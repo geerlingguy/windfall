@@ -6,6 +6,7 @@
 ;   fragment float4 plain(constant float4 &c [[buffer(0)]]) { return c; }
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
+; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -78,3 +79,54 @@ define <4 x float> @member(ptr addrspace(2) %s) {
 !45 = !{i32 0, i32 8, i32 0, !"float4", !"a", !"air.indirect_argument", !46, i32 8, i32 8, i32 0, !"float4", !"b", !"air.indirect_argument", !47}
 !46 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"a"}
 !47 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"b"}
+
+;;; answers
+define void @answers(ptr addrspace(1) %b, ptr addrspace(1) %t) {
+  %px = getelementptr inbounds i32, ptr addrspace(1) %b, i32 16
+  %py = getelementptr inbounds i32, ptr addrspace(1) %b, i32 17
+  %x = load float, ptr addrspace(1) %px, align 4
+  %y = load float, ptr addrspace(1) %py, align 4
+  %c0 = fcmp ueq float %x, %y
+  %z0 = zext i1 %c0 to i32
+  %p0 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 0
+  store i32 %z0, ptr addrspace(1) %p0, align 4
+  %c1 = fcmp one float %x, %y
+  %z1 = zext i1 %c1 to i32
+  %p1 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 1
+  store i32 %z1, ptr addrspace(1) %p1, align 4
+  %c2 = fcmp ugt float %x, %y
+  %z2 = zext i1 %c2 to i32
+  %p2 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 2
+  store i32 %z2, ptr addrspace(1) %p2, align 4
+  %c3 = fcmp uge float %x, %y
+  %z3 = zext i1 %c3 to i32
+  %p3 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 3
+  store i32 %z3, ptr addrspace(1) %p3, align 4
+  %c4 = fcmp ult float %x, %y
+  %z4 = zext i1 %c4 to i32
+  %p4 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 4
+  store i32 %z4, ptr addrspace(1) %p4, align 4
+  %c5 = fcmp ule float %x, %y
+  %z5 = zext i1 %c5 to i32
+  %p5 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 5
+  store i32 %z5, ptr addrspace(1) %p5, align 4
+  %c6 = fcmp olt float %x, %y
+  %z6 = zext i1 %c6 to i32
+  %p6 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 6
+  store i32 %z6, ptr addrspace(1) %p6, align 4
+  %c7 = fcmp une float %x, %y
+  %z7 = zext i1 %c7 to i32
+  %p7 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 7
+  store i32 %z7, ptr addrspace(1) %p7, align 4
+  %n = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %t)
+  %p8 = getelementptr inbounds i32, ptr addrspace(1) %b, i32 8
+  store i32 %n, ptr addrspace(1) %p8, align 4
+  ret void
+}
+declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
+!air.kernel = !{!50}
+!50 = !{ptr @answers, !51, !52}
+!51 = !{}
+!52 = !{!53, !54}
+!53 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!54 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"t"}

@@ -3,7 +3,7 @@
  * The renderer of one app with a copy of the app's memory on its own side (as on the graphics card), against the same
  * renderer using that memory in place. Both run on llvmpipe on Linux, get the same random command buffers, and must
  * leave the same bytes in the app's memory after each. Built and run by test_app_copies.sh.
- *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air, plain.air and member.air
+ *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air, plain.air, member.air and answers.air
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -228,7 +228,7 @@ static void app_writes(uint8_t *m, int first) {
 
 /* Kinds of textures that apps make: BC1 with mip levels, whose rows are of blocks, a stencil without depth, and views of
  * slices. What is written has to come back, and a texture that can't be made must only refuse what uses it. */
-enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD };
+enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS };
 static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, uint32_t level, uint32_t w, uint32_t rows,
                   uint32_t bytes, uint8_t seed) {
     len = 0;
@@ -318,6 +318,36 @@ static int arguments(struct side *s, const uint8_t *air, uint32_t n) {
     }
     return 0;
 }
+/* comparisons with and without NaN, words at offsets that the shader's data layout decides, and a texture's levels */
+static int answers(struct side *s, const uint8_t *air, uint32_t n) {
+    static const uint32_t want[2][9] = {{1, 0, 1, 1, 1, 1, 0, 1, 5}, {0, 1, 0, 0, 1, 1, 1, 1, 5}};
+    uint32_t *b = (void *)(s->mem + at[SMALL]);
+    for (int nan = 1; nan >= 0; nan--) {
+        const float two = 2, one = 1;
+        memset(b, 0x55, 64);
+        b[16] = 0x7fc00000;
+        if (!nan) memcpy(b + 16, &one, 4);
+        memcpy(b + 17, &two, 4);
+        len = 0;
+        if (nan) {
+            struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+            *t = (struct ma_texture){t->h, MIPS, 80, 2, 16, 16, 1, 1, 5, 1, 3, 0, 0, 0};
+            struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+            k->id = ANSWERS;
+            code(&k->code, "answers", n, NULL, 0);
+            memcpy(k + 1, air, n);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+        d->pipe = ANSWERS, d->s.buf[0].id = BUF0 + SMALL, d->s.tex[0] = MIPS;
+        for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        for (int i = 0; i < 9; i++)
+            if (b[i] != want[!nan][i]) return printf("answer %d %s NaN is %x\n", i, nan ? "with" : "without", b[i]), 1;
+    }
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1}};
@@ -351,10 +381,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member"};
-    static uint8_t air[4][65536];
-    uint32_t n[4];
-    for (int i = 0; i < 4; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers"};
+    static uint8_t air[5][65536];
+    uint32_t n[5];
+    for (int i = 0; i < 5; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -371,8 +401,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3])))
-            printf("textures of some kind, blend colors or argument buffers don't work\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4])))
+            printf("textures of some kind, blend colors, argument buffers or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
