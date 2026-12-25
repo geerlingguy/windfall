@@ -1,0 +1,203 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -3232,8 +3232,6 @@
+    if (!parse_tex_name(n->part[0], &t))
+       return air_error(c, "intrinsic: air.%s (a texture name this cannot take apart)",
+                        n->part[0]);
+-   if (t.is_buffer)
+-      return air_error(c, "intrinsic: air.%s (texture buffers, not yet)", n->part[0]);
+    /* A comparison belongs to a depth texture and to a sample: Apple's header declares
+     * sample_compare and gather_compare on depth2d and depth2d_array and on nothing
+     * else, so a name claiming either of the other two shapes is a misparse and not a
+@@ -3347,6 +3345,9 @@
+       arg++;
+    }
+ 
++   if (t.is_buffer && tex.is_image)
++      BITSET_SET(c->nir->info.image_buffers, tex.binding);
++
+    unsigned ncoord = coord_components_of(&t);
+    nir_alu_type dest_type = tex_dest_type(c, in->base.type, n);
+    unsigned dest_bits = nir_alu_type_get_type_size(dest_type);
+@@ -3390,6 +3391,8 @@
+                return false;
+             lod = nir_u2u32(&c->b, given);
+          }
++         if (t.is_buffer && !tex.is_image)
++            lod = NULL;
+          nir_def *size = query_texture(c, &tex, &t, nir_texop_txs, lod, 0);
+          unsigned comp = !strcmp(t.query, "width") ? 0 :
+                          !strcmp(t.query, "height") ? 1 :
+@@ -3472,8 +3475,8 @@
+          dest_type = nir_type_uint32;
+       }
+       /* the level: the view's, which the resource records (level_place) */
+-      struct air_level_place lp;
+-      if (!level_place(c, in->operands[arg], &lp))
++      struct air_level_place lp = { .constant = true };
++      if (!t.is_buffer && !level_place(c, in->operands[arg], &lp))
+          return air_error(c, "intrinsic: air.%s to a mip level the shader computes, where "
+                              "an image is bound at one level", n->part[0]);
+       struct air_resource *r = image_resource(c, tex.binding);
+@@ -3524,7 +3527,7 @@
+        * the image is bound at that level, as a write to it is (image_at_level), and read at
+        * level 0 of that view -- a view has one level. */
+       struct air_level_place lp;
+-      struct air_resource *lr = !t.is_ms && arg < in->num_operands ? image_resource(c, tex.binding)
++      struct air_resource *lr = !t.is_ms && !t.is_buffer && arg < in->num_operands ? image_resource(c, tex.binding)
+                                                                     : NULL;
+       if (lr && level_place(c, in->operands[arg], &lp) &&
+           (!lp.constant || lp.value || lr->level_written)) {
+@@ -3535,7 +3538,7 @@
+             return air_error(c, "intrinsic: air.%s at a second mip level of an image taken "
+                                 "out of an array", n->part[0]);
+          tex.binding = at;
+-      } else if (!tex_flag(c, in, arg, &extra))
++      } else if (!t.is_buffer && !tex_flag(c, in, arg, &extra))
+          return false;
+       nir_def *res = nir_image_load(&c->b, 4, dest_bits,
+                                     tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
+@@ -3706,6 +3709,8 @@
+          srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_offset,
+                                        .src = nir_src_for_ssa(nir_u2u32(&c->b, offset)) };
+       op = nir_texop_tg4;
++   } else if (t.is_buffer) {
++      op = nir_texop_txf;
+    } else {
+       /* read: a fetch by integer coordinate, with a level or a sample. Neither
+        * has to be a constant -- read_texture_2d_ms is called with a computed
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -3153,13 +3153,19 @@
+       array_size = shape->type == RWA_TYPE_2D_MULTISAMPLE ? 1 : layers;
+       break;
+    case RWA_TYPE_TEXTURE_BUFFER:
+-      /* The frontend refuses a texture buffer by name as well (docs/air.md section 5);
+-       * it is a buffer with a texture's interface, and rwa_buffer_create is where one
+-       * comes from.
+-       */
+-      say(why, why_size, "a %s: this is a buffer behind a texture's interface, which the "
+-                         "frontend refuses on the shader side too", type_name);
+-      return NULL;
++      /* a buffer of texels: Gallium counts it in bytes, one row whatever its length */
++      if (height != 1 || depth != 1 || layers != 1 || mips != 1) {
++         say(why, why_size, "a %s of %ux%ux%u with %u slices and %u levels: it is one row of texels",
++             type_name, width, height, depth, layers, mips);
++         return NULL;
++      }
++      if (width > device->screen->caps.max_texel_buffer_elements) {
++         say(why, why_size, "a %s of %u texels, and %s has at most %u", type_name, width,
++             rwa_device_name(device), device->screen->caps.max_texel_buffer_elements);
++         return NULL;
++      }
++      target = PIPE_BUFFER;
++      break;
+    default:
+       UNREACHABLE("texture_type_name admitted a type this switch does not");
+    }
+@@ -3374,7 +3380,8 @@
+ 
+    struct pipe_resource templ = {
+       .target = target, .format = fmt->pipe,
+-      .width0 = width, .height0 = height, .depth0 = depth,
++      .width0 = target == PIPE_BUFFER ? width * util_format_get_blocksize(fmt->pipe) : width,
++      .height0 = height, .depth0 = depth,
+       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
+       .bind = bind, .usage = PIPE_USAGE_DEFAULT };
+ 
+@@ -3773,6 +3780,22 @@
+    return true;
+ }
+ 
++/* the bytes of a region of a texture buffer: some texels of its one row */
++static bool
++texel_buffer_range(const struct rwa_texture *texture, const unsigned origin[3], const unsigned size[3], unsigned *from,
++                   unsigned *n, char *why, size_t why_size)
++{
++   const unsigned texel = util_format_get_blocksize(texture->res->format), all = texture->res->width0 / texel;
++   const unsigned x = origin ? origin[0] : 0, w = size ? size[0] : all;
++   if (x > all || w > all - x || !w || (origin && (origin[1] || origin[2])) || (size && (size[1] > 1 || size[2] > 1))) {
++      say(why, why_size, "a region of %u texels at %u of a texture buffer of %u", w, x, all);
++      return false;
++   }
++   *from = x * texel;
++   *n = w * texel;
++   return true;
++}
++
+ int
+ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+                   const unsigned origin[3], const unsigned size[3], const void *bytes,
+@@ -3830,6 +3853,13 @@
+                          "into it", texture->format_name, texture->res->nr_samples);
+       return -1;
+    }
++   if (texture->res->target == PIPE_BUFFER) {
++      unsigned from, n;
++      if (!texel_buffer_range(texture, origin, size, &from, &n, why, why_size))
++         return -1;
++      pipe_buffer_write(texture->device->pipe, texture->res, from, n, bytes);
++      return 0;
++   }
+    level += texture->view_level;
+    if (stencil_beside_depth(texture)) {
+       if (!texture_box(texture, level, layer, origin, size, &box, why, why_size))
+@@ -3899,6 +3929,13 @@
+           texture->res->nr_samples);
+       return -1;
+    }
++   if (texture->res->target == PIPE_BUFFER) {
++      unsigned from, n;
++      if (!texel_buffer_range(texture, origin, size, &from, &n, why, why_size))
++         return -1;
++      pipe_buffer_read(pipe, texture->res, from, n, bytes);
++      return 0;
++   }
+    level += texture->view_level;
+    if (stencil_beside_depth(texture)) {
+       if (!texture_box(texture, level, layer, origin, size, &box, why, why_size))
+@@ -5947,7 +5984,10 @@
+    if (!t->view) {
+       struct pipe_sampler_view tmpl = { 0 };
+       u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
+-      if (t->one_level)
++      if (tmpl.target == PIPE_BUFFER) {
++         memset(&tmpl.u, 0, sizeof(tmpl.u));
++         tmpl.u.buf.size = t->res->width0;
++      } else if (t->one_level)
+          tmpl.u.tex.first_level = tmpl.u.tex.last_level = t->view_level;
+       if (t->view_slices) {
+          static const enum pipe_texture_target target[] = {
+@@ -6239,6 +6279,10 @@
+             .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? u_minify(t->res->depth0, level)
+                                  : t->view_slices ? t->view_slice + t->view_slices : t->layers) - 1,
+          };
++         if (t->res->target == PIPE_BUFFER) {
++            memset(&images[r->index].u, 0, sizeof(images[r->index].u));
++            images[r->index].u.buf.size = t->res->width0;
++         }
+          num_images = MAX2(num_images, r->index + 1);
+          break;
+       }
+@@ -6499,6 +6543,10 @@
+    enum pipe_format sf = src->res->format, df = dst->res->format;
+    struct pipe_box box;
+ 
++   if (src->res->target == PIPE_BUFFER || dst->res->target == PIPE_BUFFER) {
++      say(why, why_size, "a copy between textures of which one is a texture buffer");
++      return -1;
++   }
+    src_level += src->view_level;
+    dst_level += dst->view_level;
+    if (src_level > src->res->last_level || dst_level > dst->res->last_level) {
+@@ -6574,6 +6622,10 @@
+    struct pipe_box box;
+    unsigned depth = MAX2(size[2], 1u);
+ 
++   if (texture->res->target == PIPE_BUFFER) {
++      say(why, why_size, "a copy between a buffer and a texture buffer");
++      return -1;
++   }
+    level += texture->view_level;
+    u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], depth,
+             &box);

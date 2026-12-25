@@ -276,7 +276,7 @@ static int tex_out_all(void) {
 static struct rwa_texture_shape nothing_shape(const struct rwa_texture_decl *d) {
     unsigned e = d->element == RWA_ELEMENT_INT ? 1 : d->element == RWA_ELEMENT_UINT ? 2 : 0;
     return (struct rwa_texture_shape){.pixel_format = e == 1 ? 74 : e == 2 ? 73 : 70, .type = d->type & 15, .width = 4,
-                                      .height = 4, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3};
+                                      .height = (d->type & 15) == 9 ? 1 : 4, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1, .usage = 3};
 }
 static struct rwa_texture *nothing(const struct rwa_texture_decl *d) {
     static struct rwa_texture *have[16][3];
