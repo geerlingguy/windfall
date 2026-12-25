@@ -953,6 +953,115 @@
        box->depth = 1;
     } else {
        box->y = o[1];
+@@ -3729,6 +3738,41 @@ one_aspect(enum pipe_format f)
+    return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z32_FLOAT || f == PIPE_FORMAT_S8_UINT;
+ }
+ 
++/* Stencil8 where the GPU has it only beside a depth (device_format): the caller's texel is still one byte */
++static bool
++stencil_beside_depth(const struct rwa_texture *texture)
++{
++   return texture->res->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT &&
++          !strcmp(texture->format_name, "MTLPixelFormatStencil8");
++}
++
++/* Its bytes to or from `box`, rows `row` and slices `image` bytes apart. The depth beside them is written as 0. */
++static bool
++stencil_copy(struct rwa_texture *texture, unsigned level, const struct pipe_box *box, uint8_t *bytes, size_t row,
++             size_t image, bool to_texture)
++{
++   struct pipe_context *pipe = texture->device->pipe;
++   struct pipe_transfer *xfer = NULL;
++   uint8_t *map = pipe->texture_map(pipe, texture->res, level, to_texture ? PIPE_MAP_WRITE : PIPE_MAP_READ, box, &xfer);
++   if (!map)
++      return false;
++   for (int z = 0; z < box->depth; z++)
++      for (int y = 0; y < box->height; y++) {
++         uint8_t *texel = map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride;
++         uint8_t *byte = bytes + z * image + y * row;
++         for (int x = 0; x < box->width; x++, texel += 8) {
++            if (to_texture) {
++               memset(texel, 0, 8);
++               texel[4] = byte[x];
++            } else {
++               byte[x] = texel[4];
++            }
++         }
++      }
++   pipe->texture_unmap(pipe, xfer);
++   return true;
++}
++
+ int
+ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+                   const unsigned origin[3], const unsigned size[3], const void *bytes,
+@@ -3748,7 +3792,8 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+     * filled by the pass's clear and by the draw -- so this declines rather than
+     * inventing an aspect argument no caller has asked for.
+     */
+-   if (format_is_depth_stencil(texture->res->format) && !one_aspect(texture->res->format)) {
++   if (format_is_depth_stencil(texture->res->format) && !one_aspect(texture->res->format) &&
++       !stencil_beside_depth(texture)) {
+       say(why, why_size, "writing texels into a %s texture: a depth or stencil texel has "
+                          "an aspect and this call has nowhere to name it. A depth "
+                          "attachment is filled by the render pass's clearDepth and by what "
+@@ -3786,6 +3831,16 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+       return -1;
+    }
+    level += texture->view_level;
++   if (stencil_beside_depth(texture)) {
++      if (!texture_box(texture, level, layer, origin, size, &box, why, why_size))
++         return -1;
++      row = stride ? stride : (size_t)box.width;
++      if (row < (size_t)box.width || !stencil_copy(texture, level, &box, (uint8_t *)bytes, row, row * box.height, true)) {
++         say(why, why_size, "%zu bytes per row for %d stencil texels, or no memory for them", stride, box.width);
++         return -1;
++      }
++      return 0;
++   }
+    if (!texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
+        !caller_stride(texture, &box, stride, &row, why, why_size))
+       return -1;
+@@ -3814,7 +3869,8 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
+       say(why, why_size, "nowhere to read a texture into");
+       return -1;
+    }
+-   if (format_is_depth_stencil(texture->res->format) && !one_aspect(texture->res->format)) {
++   if (format_is_depth_stencil(texture->res->format) && !one_aspect(texture->res->format) &&
++       !stencil_beside_depth(texture)) {
+       say(why, why_size, "reading texels out of a %s texture: it has %s, and the one answer "
+                          "this call can give would be whichever aspect the caller did not "
+                          "mean. rwa_depth_read takes a float per texel, a byte per texel, "
+@@ -3844,6 +3900,16 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
+       return -1;
+    }
+    level += texture->view_level;
++   if (stencil_beside_depth(texture)) {
++      if (!texture_box(texture, level, layer, origin, size, &box, why, why_size))
++         return -1;
++      row = stride ? stride : (size_t)box.width;
++      if (row < (size_t)box.width || !stencil_copy(texture, level, &box, (uint8_t *)bytes, row, row * box.height, false)) {
++         say(why, why_size, "%zu bytes per row for %d stencil texels, or no memory for them", stride, box.width);
++         return -1;
++      }
++      return 0;
++   }
+    if (!texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
+        !caller_stride(texture, &box, stride, &row, why, why_size))
+       return -1;
+@@ -6513,6 +6579,12 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
+       say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
+       return -1;
+    }
++   if (stencil_beside_depth(texture)) {
++      if (stencil_copy(texture, level, &box, (uint8_t *)buffer->map + offset, bytes_per_row, bytes_per_image, to_texture))
++         return 0;
++      say(why, why_size, "the texture could not be mapped");
++      return -1;
++   }
+    if (to_texture) {
+       pipe->texture_subdata(pipe, texture->res, level, PIPE_MAP_WRITE, &box,
+                             (const char *)buffer->map + offset, (unsigned)bytes_per_row,
 --- a/air_private.h
 +++ b/air_private.h
 @@ -162,6 +162,7 @@ struct air_ctx {
@@ -1184,3 +1293,24 @@
     case AIR_BINOP_UREM: res = is_float ? nir_frem(&c->b, x, y) : nir_umod(&c->b, x, y); break;
     case AIR_BINOP_SREM: res = is_float ? nir_frem(&c->b, x, y) : nir_irem(&c->b, x, y); break;
     case AIR_BINOP_SHL: res = nir_ishl(&c->b, x, air_u32(&c->b, y)); break;
+@@ -8037,7 +8122,10 @@ widen_scratch(nir_shader *nir)
+  * other lanes) and to fetch the framebuffer -- and in exactly those draws the Adreno 830 stopped,
+  * every time, for good (runs glass25-37; the same draws finish when no fragment runs). So the
+  * discard only marks the invocation, the invocation runs to the end as the helper Metal says it
+- * is, and is terminated there, its outputs with it. AIR_DEMOTE=1 keeps the demote.
++ * is, and is terminated there, its outputs with it.
++ *
++ * Only with AIR_DEFER_DEMOTE=1: that is Adreno's problem. A discarded thread has to know that it is a helper, and its
++ * later writes to memory have no effect, which only the real demote gives.
+  */
+ static bool
+ defer_demote(nir_shader *nir)
+@@ -8567,7 +8655,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+          return NULL;
+       }
+    }
+-   if (stage == MESA_SHADER_FRAGMENT && !getenv("AIR_DEMOTE") && defer_demote(c.nir)) {
++   if (stage == MESA_SHADER_FRAGMENT && getenv("AIR_DEFER_DEMOTE") && defer_demote(c.nir)) {
+       NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+       NIR_PASS(_, c.nir, nir_opt_dce);
+    }
