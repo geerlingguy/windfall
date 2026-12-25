@@ -679,6 +679,11 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 }
 @end
 
+/* malum_app_rays.h */
+@class MalumAppRays;
+static MalumAppRays *app_rays(MalumAppDevice *dev, NSUInteger size);
+static MTLAccelerationStructureSizes app_rays_sizes(id desc);
+
 @implementation MalumAppHeap
 - (const char *)protocols { return "MTLHeap MTLAllocation"; }
 - (void)took:(MalumAppResource *)r {
@@ -714,6 +719,15 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     return t;
 }
 - (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)at { (void)at; return [self newTextureWithDescriptor:desc]; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)n {
+    if (_used + n > _size) return nil;
+    MalumAppRays *a = app_rays(_device, n);
+    [self took:(MalumAppResource *)a];
+    return a;
+}
+- (id)newAccelerationStructureWithSize:(NSUInteger)n offset:(NSUInteger)at { (void)at; return [self newAccelerationStructureWithSize:n]; }
+- (id)newAccelerationStructureWithDescriptor:(id)d { return [self newAccelerationStructureWithSize:app_rays_sizes(d).accelerationStructureSize]; }
+- (id)newAccelerationStructureWithDescriptor:(id)d offset:(NSUInteger)at { (void)at; return [self newAccelerationStructureWithDescriptor:d]; }
 @end
 
 @interface MalumAppPlain : MalumAppObject { @public const char *_kind; struct ma_depth _depth; } @end
@@ -943,6 +957,7 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 - (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) app_bind_sampler(_cb, &_m.s, s[i], r.location + i);
 }
+- (void)setAccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, a, 0, i, 0); }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { _m.imageblock = (uint32_t)(w | h << 16); }
 - (void)setStageInRegion:(MTLRegion)r {
@@ -1064,6 +1079,8 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 - (void)optimizeContentsForCPUAccess:(id)t slice:(NSUInteger)s level:(NSUInteger)l { (void)t; (void)s; (void)l; }
 @end
 
+#include "malum_app_rays.h"
+
 @interface MalumAppRender : MalumAppEncoder {
 @public
     struct ma_draw _d;
@@ -1116,6 +1133,7 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 - (void)set##Name##Buffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r { \
     for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &s, b[i], o[i], r.location + i, w); } \
 - (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { app_bind_bytes(_cb, &s, p, n, i); } \
+- (void)set##Name##AccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &s, a, 0, i, 0); } \
 - (void)set##Name##Texture:(id)t atIndex:(NSUInteger)i { app_bind_texture(_cb, &s, t, i); } \
 - (void)set##Name##Textures:(const id *)t withRange:(NSRange)r { \
     for (NSUInteger i = 0; i < r.length; i++) app_bind_texture(_cb, &s, t[i], r.location + i); } \
@@ -1295,6 +1313,8 @@ APP_STAGE(Tile, _t.s, 1)
 - (id)computeCommandEncoder { return [self encoder:objc_getClass("MalumAppCompute")]; }
 - (id)computeCommandEncoderWithDispatchType:(NSUInteger)t { (void)t; return [self computeCommandEncoder]; }
 - (id)computeCommandEncoderWithDescriptor:(id)d { (void)d; return [self computeCommandEncoder]; }
+- (id)accelerationStructureCommandEncoder { return [self encoder:objc_getClass("MalumAppBuild")]; }
+- (id)accelerationStructureCommandEncoderWithDescriptor:(id)d { (void)d; return [self accelerationStructureCommandEncoder]; }
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
     MalumAppRender *e = [self encoder:objc_getClass("MalumAppRender")];
     struct ma_pass m = {{MA_PASS, sizeof m}};
@@ -1693,6 +1713,7 @@ RAVYN_RESOLVE_FALLBACK
 - (void)setBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self put:b[i] kind:0 offset:o[i] at:r.location + i];
 }
+- (void)setAccelerationStructure:(id)a atIndex:(NSUInteger)i { [self put:a kind:0 offset:0 at:i]; }
 - (void)setTexture:(id)t atIndex:(NSUInteger)i { [self put:t kind:1 offset:0 at:i]; }
 - (void)setTextures:(const id *)t withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self put:t[i] kind:1 offset:0 at:r.location + i];
@@ -1828,9 +1849,10 @@ RAVYN_RESOLVE_FALLBACK
 - (BOOL)supportsFunctionPointersFromRender { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
-- (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportRayTracing { return NO; }
-- (BOOL)supportsRaytracingFromRender { return NO; }
+/* without intersection functions, motion and curves; the renderer refuses shaders that use them */
+- (BOOL)supportsRaytracing { return YES; }
+- (BOOL)supportRayTracing { return YES; }
+- (BOOL)supportsRaytracingFromRender { return YES; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
@@ -1978,6 +2000,13 @@ RAVYN_RESOLVE_FALLBACK
     return (MTLSizeAndAlign){(n + 255) & ~255ul, 256};
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(NSUInteger)o { (void)o; return (MTLSizeAndAlign){(n + 255) & ~255ul, 256}; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)n { return app_rays(self, n); }
+- (id)newAccelerationStructureWithDescriptor:(id)d { return app_rays(self, app_rays_sizes(d).accelerationStructureSize); }
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(id)d { return app_rays_sizes(d); }
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)n { return (MTLSizeAndAlign){(n + 255) & ~255ul, 256}; }
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(id)d {
+    return [self heapAccelerationStructureSizeAndAlignWithSize:app_rays_sizes(d).accelerationStructureSize];
+}
 - (id)newBinaryArchiveWithDescriptor:(id)d error:(NSError **)e {
     MalumAppArchive *a = [[MalumAppArchive alloc] init];
     a->_device = self;

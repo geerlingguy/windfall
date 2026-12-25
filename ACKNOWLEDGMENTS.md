@@ -14,3 +14,5 @@
 - **Project Malum** (github.com/Cam396/ProjectMalum): the arm64e slice method and the macOS-without-SDK build ideas
   used by `metal/build-zig.sh`.
 - **Pectin** (github.com/Cosmo/pectin) and **macos-on-ampere**: the hosts Windfall came from.
+- **AMDRadeonRDNA4** (github.com/RX4Darwin/AMDRadeonRDNA4): showed that Metal's ray queries work in software on these cards.
+  `renderer/metal/rwa/malum_rays.h` and `radeonsi/air-rays.patch` are written from scratch.
