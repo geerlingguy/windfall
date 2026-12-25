@@ -1859,6 +1859,15 @@ RAVYN_RESOLVE_FALLBACK
     h->_options = app_u(d, "resourceOptions", 0);
     return h;
 }
+/* neither sparse textures nor indirect command buffers: a caller that asks anyway gets no tile and no buffer */
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)t pixelFormat:(NSUInteger)f sampleCount:(NSUInteger)n { (void)t; (void)f; (void)n; return (MTLSize){0, 0, 0}; }
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)t pixelFormat:(NSUInteger)f sampleCount:(NSUInteger)n sparsePageSize:(NSInteger)p { (void)t; (void)f; (void)n; (void)p; return (MTLSize){0, 0, 0}; }
+- (NSUInteger)sparseTileSizeInBytes { return 0; }
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(NSInteger)p { (void)p; return 0; }
+- (id)newIndirectCommandBufferWithDescriptor:(id)d maxCommandCount:(NSUInteger)n options:(NSUInteger)o {
+    (void)d; (void)n; (void)o;
+    return app_log("app: no indirect command buffers"), nil;
+}
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)d {
     NSUInteger cubes = app_u(d, "textureType", 2) - 5 < 2 ? 6 : 1;
     NSUInteger n = app_texel_bytes(app_u(d, "pixelFormat", 70), app_u(d, "width", 1), app_u(d, "height", 1)) *
