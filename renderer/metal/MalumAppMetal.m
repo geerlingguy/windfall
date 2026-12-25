@@ -416,6 +416,7 @@ RAVYN_RESOLVE_FALLBACK
     NSUInteger _pf, _type, _w, _h, _d, _layers, _levels, _samples, _usage;
     NSUInteger _level0, _slice0;
     uint32_t _swizzle; /* its own; 0: none */
+    uint32_t _busy;    /* committed command buffers that use it or its views, and have not finished */
     MalumAppTexture *_parent;
     MalumAppBuffer *_linear; /* the texels: of a buffer, or a copy of the surface */
     MalumAppBuffer *_buffer;
@@ -423,6 +424,8 @@ RAVYN_RESOLVE_FALLBACK
     void *_surface;
     NSUInteger _plane;
 }
+- (void)swizzleBy:(uint32_t)sw;
+- (MalumAppTexture *)root;
 @end
 
 static MalumAppBuffer *app_buffer(MalumAppDevice *dev, size_t len, NSUInteger options) {
@@ -535,6 +538,17 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 - (NSUInteger)compressionType { return 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }
 - (NSUInteger)firstMipmapInTail { return _levels; }
+- (MalumAppTexture *)root {
+    MalumAppTexture *t = self;
+    while (t->_parent) t = t->_parent;
+    return t;
+}
+- (BOOL)isComplete { return !__atomic_load_n(&[self root]->_busy, __ATOMIC_ACQUIRE); }
+- (BOOL)isWriteComplete { return [self isComplete]; }
+- (void)waitUntilComplete { /* the OpenGL layer waits for a texture, not for a command buffer */
+    uint32_t *busy = &[self root]->_busy, n;
+    while ((n = __atomic_load_n(busy, __ATOMIC_ACQUIRE))) os_sync_wait_on_address_with_timeout(busy, n, 4, 0, 32, 500000000);
+}
 - (uint32_t)swizzle { return _swizzle ? _swizzle : MA_PLAIN; }
 - (uint32_t)swizzleKey { return [self swizzle]; }
 /* sw: MTLTextureSwizzleChannels, red in the low byte; 0 is what a descriptor without one gives */
@@ -702,10 +716,17 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 - (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)at { (void)at; return [self newTextureWithDescriptor:desc]; }
 @end
 
-@interface MalumAppPlain : MalumAppObject { @public const char *_kind; } @end
+@interface MalumAppPlain : MalumAppObject { @public const char *_kind; struct ma_depth _depth; } @end
 @implementation MalumAppPlain
 - (const char *)protocols { return _kind; }
 - (uint64_t)gpuResourceID { return _id; }
+/* what a depth and stencil state does; the OpenGL layer asks */
+static int app_stencil_reads(const struct ma_stencil *s) { return s->compare != 7 && s->compare != 0 && s->read_mask; }
+static int app_stencil_writes(const struct ma_stencil *s) { return s->write_mask && (s->fail || s->depth_fail || s->pass); }
+- (BOOL)readsDepth { return _depth.compare != 7 && _depth.compare != 0; }
+- (BOOL)writesDepth { return _depth.write && _depth.compare != 0; }
+- (BOOL)readsStencil { return _depth.stencil && (app_stencil_reads(&_depth.front) || app_stencil_reads(&_depth.back)); }
+- (BOOL)writesStencil { return _depth.stencil && (app_stencil_writes(&_depth.front) || app_stencil_writes(&_depth.back)); }
 @end
 static MalumAppPlain *app_plain(MalumAppDevice *d, const char *kind, id label) {
     MalumAppPlain *p = [[MalumAppPlain alloc] init];
@@ -806,7 +827,15 @@ static void app_invoke_listener(id blk, id ev, uint64_t v) {
 @end
 
 /* ---- command buffers ---- */
-@interface MalumAppQueue : MalumAppObject { @public id _work, _tell; NSUInteger _max; } @end
+static AppLock gOrderLock;
+#define MA_ORDER_LOCK() os_unfair_lock_lock(&gOrderLock)
+#define MA_ORDER_UNLOCK() os_unfair_lock_unlock(&gOrderLock)
+#define MA_ORDER_SLEEP(at, seen, ns) os_sync_wait_on_address_with_timeout(at, seen, 4, 0, 32, ns)
+#define MA_ORDER_WAKE(at) os_sync_wake_by_address_all(at, 4, 0)
+#define MA_ORDER_NOW() clock_gettime_nsec_np(8)
+#include "malum_app_order.h"
+
+@interface MalumAppQueue : MalumAppObject { @public id _work, _tell; NSUInteger _max; uint32_t _stalled; AppLock _commit; } @end
 struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /* kind: 0 wait, 1 signal */
 @interface MalumAppCommands : MalumAppObject {
 @public
@@ -823,6 +852,8 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
     id *_scheduled, *_completed, _present[4]; /* the OpenGL layer adds more than 16 handlers */
     int _nsched, _ncomp, _npresent;
     uint32_t _status, _done;
+    struct ma_order _order;
+    struct ma_order_use *_uses;
     id _error, _dict;
     void *_thread;
     double _start, _end;
@@ -832,6 +863,7 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
 - (void)put:(const void *)p size:(size_t)n;
 - (uint32_t)bytes:(const void *)p length:(size_t)n at:(uint64_t *)at;
 - (void)commit;
+- (unsigned)surfaces;
 @end
 
 @interface MalumAppEncoder : MalumAppObject { @public MalumAppCommands *_cb; } @end
@@ -973,31 +1005,29 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img
             sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)o {
+     destinationOrigin:(MTLOrigin)o options:(NSUInteger)opt {
     struct ma_copy m = {.src_offset = so, .row = row, .image = img, .size = APP_S(sz), .dst_slice = (uint32_t)ds,
-                        .dst_level = (uint32_t)dl, .dst_origin = APP_O(o)};
+                        .dst_level = (uint32_t)dl, .dst_origin = APP_O(o), .value = opt & 3};
     [self send:&m kind:MA_COPY_BT from:s to:d];
 }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img
             sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)o options:(NSUInteger)opt {
-    (void)opt;
+     destinationOrigin:(MTLOrigin)o {
     [self copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:sz toTexture:d
-        destinationSlice:ds destinationLevel:dl destinationOrigin:o];
-}
-- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
-               toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
-    destinationBytesPerImage:(NSUInteger)img {
-    struct ma_copy m = {.src_slice = (uint32_t)ss, .src_level = (uint32_t)sl, .src_origin = APP_O(o), .size = APP_S(sz),
-                        .dst_offset = dof, .row = row, .image = img};
-    [self send:&m kind:MA_COPY_TB from:s to:d];
+        destinationSlice:ds destinationLevel:dl destinationOrigin:o options:0];
 }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
                toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
     destinationBytesPerImage:(NSUInteger)img options:(NSUInteger)opt {
-    (void)opt;
+    struct ma_copy m = {.src_slice = (uint32_t)ss, .src_level = (uint32_t)sl, .src_origin = APP_O(o), .size = APP_S(sz),
+                        .dst_offset = dof, .row = row, .image = img, .value = opt & 3};
+    [self send:&m kind:MA_COPY_TB from:s to:d];
+}
+- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
+               toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
+    destinationBytesPerImage:(NSUInteger)img {
     [self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:sz toBuffer:d destinationOffset:dof
-        destinationBytesPerRow:row destinationBytesPerImage:img];
+        destinationBytesPerRow:row destinationBytesPerImage:img options:0];
 }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
               toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o {
@@ -1193,6 +1223,7 @@ APP_STAGE(Fragment, f)
     free(_refs);
     free(_wrote);
     free(_acts);
+    free(_uses);
     free(_b);
     [_error release];
     [_dict release];
@@ -1370,22 +1401,29 @@ static void app_handler(id **list, int *n, id b) {
     for (unsigned i = 0; i < _nrefs && !late; i++)
         late = _wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface;
     if (!late) [self schedule];
+    if (!ma_order_wait(&_order)) app_log("app: gave up waiting for another queue's work on a surface");
     size_t at = 0;
     for (unsigned i = 0; i < _nacts; i++) {
         [self runFrom:at to:_acts[i].at];
         at = _acts[i].at;
         if (_acts[i].kind) [_acts[i].event setSignaledValue:_acts[i].value];
         else {
+            /* another queue's work may have to signal it, and must not wait for what this queue does after it */
+            int stall = ![_acts[i].event wait:_acts[i].value ms:20];
+            if (stall) ma_order_stall(&_queue->_stalled, 1);
             /* the app may signal it only once this is scheduled */
             if (late && ![_acts[i].event wait:_acts[i].value ms:500]) late = 0, [self schedule];
             if (![_acts[i].event wait:_acts[i].value ms:10000]) app_log("app: gave up waiting for an event");
+            if (stall) ma_order_stall(&_queue->_stalled, -1);
         }
     }
     [self runFrom:at to:_n];
+    ma_order_done(&_order); /* before the app hears of it, or presents */
     if (late) [self schedule];
     for (int i = 0; i < _npresent; i++) [_present[i] present];
     _end = app_now();
     __atomic_store_n(&_status, _error ? 5 : 4, __ATOMIC_RELEASE);
+    [self busy:-1];
     dispatch_async(_queue->_tell, ^{
         _thread = pthread_self();
         for (int i = 0; i < _ncomp; i++) ravyn_invoke_block1(_completed[i], self);
@@ -1394,10 +1432,39 @@ static void app_handler(id **list, int *n, id b) {
     });
 }
 - (void)enqueue { if (!_status) _status = 1; }
+- (void)busy:(int)by {
+    for (unsigned i = 0; i < _nrefs; i++) {
+        if (![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+        uint32_t *busy = &[(MalumAppTexture *)_refs[i] root]->_busy;
+        if (!__atomic_add_fetch(busy, (uint32_t)by, __ATOMIC_ACQ_REL)) os_sync_wake_by_address_all(busy, 4, 0);
+    }
+}
+/* the IOSurfaces it uses, into _uses */
+- (unsigned)surfaces {
+    unsigned n = 0, room = 0;
+    for (unsigned i = 0; i < _nrefs; i++) {
+        MalumAppObject *o = _refs[i];
+        void *s = NULL;
+        if ([o respondsToSelector:@selector(iosurfacePlane)]) {
+            MalumAppTexture *t = (MalumAppTexture *)o;
+            s = t->_surface ? t->_surface : t->_buffer ? t->_buffer->_surface : NULL;
+        } else if ([o respondsToSelector:@selector(gpuAddress)]) s = ((MalumAppBuffer *)o)->_surface;
+        if (!s) continue;
+        if (n == room) _uses = realloc(_uses, (room = room * 2 + 4) * sizeof *_uses);
+        _uses[n++] = (struct ma_order_use){IOSurfaceGetID(s), _wrote[i]};
+    }
+    return n;
+}
+- (void)commitAndHold { [self commit]; }
 - (void)commit {
     if (_status >= 2) return;
     _status = 2;
+    [self busy:1];
+    unsigned n = [self surfaces];
+    if (n) os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */
+    ma_order_add(&_order, &_queue->_stalled, _uses, n);
     dispatch_async(_queue->_work, ^{ [self execute]; });
+    if (n) os_unfair_lock_unlock(&_queue->_commit);
 }
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
 - (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
@@ -1455,6 +1522,8 @@ static void app_handler(id **list, int *n, id b) {
 @end
 
 /* ---- pipelines ---- */
+#include "malum_app_gl.h"
+#include "malum_app_window.h"
 /* a pipeline request: head, the stages' code, then the linked functions' */
 static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, id linked2, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
@@ -1463,7 +1532,7 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
     memset(&c, 0, sizeof c);
     for (int i = 0; i < 2; i++) {
         if (!fn[i]) continue;
-        bc[i] = app_o(fn[i], "bitcodeData");
+        bc[i] = app_air(fn[i]);
         const char *name = [[fn[i] name] UTF8String];
         if (!bc[i] || ![bc[i] length]) return snprintf(err, n, "%s has no AIR", name ? name : "a function"), NULL;
         snprintf(i ? c.fs : c.vs, 128, "%s", name ? name : "");
@@ -1482,7 +1551,7 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
     for (int k = 0; k < 4; k++) {
         id list = sets[k / 2] ? app_o(sets[k / 2], lists[k % 2]) : nil;
         for (NSUInteger i = 0; i < [list count]; i++) {
-            id f = [list objectAtIndex:i], code = app_o(f, "bitcodeData");
+            id f = [list objectAtIndex:i], code = app_air(f);
             if (![code length]) {
                 snprintf(err, n, "linked function %s (%s) has no AIR", [[f name] UTF8String], object_getClassName(f));
                 free(b);
@@ -1700,7 +1769,7 @@ RAVYN_RESOLVE_FALLBACK
 - (NSUInteger)featureProfile { return 10001; }
 - (NSString *)name { return app_str("Malum llvmpipe"); }
 - (NSString *)productName { return [self name]; }
-- (NSString *)vendorName { return app_str("Mesa"); }
+- (NSString *)vendorName { return app_str(app_opengl() ? "AMD" : "Mesa"); } /* the OpenGL layer aborts for a vendor it doesn't know */
 - (NSString *)familyName { return app_str("llvmpipe"); }
 - (uint64_t)registryID { return _reg; }
 - (id)deviceWrapper { return self; }
@@ -1729,7 +1798,7 @@ RAVYN_RESOLVE_FALLBACK
  * WebKit is the exception (app_webgl) */
 - (BOOL)supportsFamily:(NSInteger)f { return f == 3001 || (f == 2002 && app_webgl()); }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { (void)f; return NO; }
-- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || (n == 4 && app_webgl()); }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || (n == 4 && (app_webgl() || app_opengl())); }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsCounterSampling:(NSUInteger)p { (void)p; return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
@@ -1863,6 +1932,8 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l { (void)l; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l options:(NSUInteger)o { (void)l; (void)o; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
+/* a window's buffers for the OpenGL layer, or nil */
+- (id)newGLDrawable { return app_drawable(_port); }
 - (id)newSharedTextureWithDescriptor:(id)d { return app_texture(self, d, nil, 0, 0); }
 - (id)newSharedTextureWithHandle:(id)h { (void)h; return nil; }
 - (id)newHeapWithDescriptor:(id)d {
@@ -1928,6 +1999,7 @@ static struct ma_stencil app_stencil(id s) {
     s->_id = app_id();
     struct ma_depth m = {{MA_DEPTH, sizeof m}, s->_id, (uint32_t)app_u(d, "depthCompareFunction", 7),
                          (uint32_t)app_b(d, "isDepthWriteEnabled"), f || b, app_stencil(f), app_stencil(b)};
+    s->_depth = m;
     app_setup(&m, sizeof m);
     return s;
 }
@@ -2008,8 +2080,9 @@ static struct ma_stencil app_stencil(id s) {
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     (void)o;
-    if (r) *r = nil;
-    return [self newRenderPipelineStateWithDescriptor:d error:err];
+    id p = [self newRenderPipelineStateWithDescriptor:d error:err];
+    if (r) *r = p ? app_gl_reflection(self, d) : nil;
+    return p;
 }
 /* the same, answered later */
 - (void)later:(void (^)(void))b {
