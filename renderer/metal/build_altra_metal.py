@@ -388,8 +388,10 @@ size_t strlen(const char *s);
     info = INFO_PLIST
     if ADDON:
         src = src.replace('#include "windfall_desktop.h"', (SRC_M.parent / "windfall_desktop.h").read_text())
+        src = src.replace('#include "MalumAppMetal.m"', (SRC_M.parent / "MalumAppMetal.m").read_text())
         for name in ("RavynV3DMTL", "RavynV3DMetal"):
             src = src.replace(name, name.replace("RavynV3D", "WindfallDesktop"))
+        src = src.replace("MalumApp", "WindfallApp")
         info = info.replace("com.ravynos.RavynV3DMetal", "org.windfall.AddonDesktop").replace(
             "RavynV3DMetal", NAME).replace("RavynV3DMTLDevice", "WindfallDesktopMTLDevice")
     patched_m = WORK / f"{NAME}_m27.m"
@@ -401,7 +403,7 @@ size_t strlen(const char *s);
 
     subprocess.run([
         "clang", "-target", "arm64-apple-macos15.0", "-x", "objective-c",
-        "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-isystem", res_inc,
+        "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-I", str(SRC_M.parents[2] / "include"), "-isystem", res_inc,
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-fobjc-runtime=macosx-15.0", "-fno-objc-arc",
         *(["-DTARGET_ALTRA=1", "-DWINDFALL_ADDON=1", "-fvisibility=hidden", *plain_calls()] if ADDON else []),

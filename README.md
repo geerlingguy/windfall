@@ -80,7 +80,7 @@ Other cards may work but are not yet verified.
 
 <sup>1</sup> The PRO W7700 has only DisplayPort connectors. An HDMI monitor needs a passive adapter.<br>
 <sup>2</sup> On the Raspberry Pi 5.<br>
-<sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics.
+<sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics, except in apps named with [`windfall apps`](package/README.md#apps-drawn-by-the-card) (untested).
 
 ## Install
 
@@ -119,6 +119,7 @@ Metal compute apps can now use the card. Check it with `/usr/local/windfall/pola
 | Show the desktop on the card's HDMI port | `sudo windfall mirror on` |
 | Let the card draw the desktop (needs a [recording](#card-recording); keep the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
 | The same on an RX 6700 XT or PRO W7700, which need no recording | `sudo windfall desktop on`, then restart |
+| Let the card draw an app, such as Chess (untested) | `sudo windfall apps Chess`, then open it again |
 | Encode video on a PRO W7700 | `windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4` |
 | Go back to the Pi's GPU for the desktop | `sudo windfall desktop off`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
