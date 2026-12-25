@@ -469,6 +469,84 @@ static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
     return answer(&r, sizeof r);
 }
 
+/* ---- what an argument buffer leads to, and visibility results ---- */
+static int args_of(const struct ma_args *m, const uint8_t *end) {
+    static struct rwa_argbuf_layout l[MA_BUFS];
+    char name[128];
+    unsigned n = 0;
+    snprintf(name, sizeof name, "%.127s", m->name);
+    snprintf(named, sizeof named, "argument buffer %u of %s", m->index, name);
+    if (m->code_len > (size_t)(end - (const uint8_t *)(m + 1))) return bad("cut-off code");
+    if (rwa_module_argbufs(dev, m + 1, m->code_len, entry(name), l, MA_BUFS, &n, why, sizeof why)) return -1;
+    for (unsigned i = 0; i < n; i++) {
+        if (l[i].metal_index != m->index) continue;
+        struct ma_args_info r = {l[i].encoded_length, l[i].alignment, l[i].member_count, 0, {{0}}};
+        for (unsigned k = 0; k < r.count && k < MA_MEMBERS; k++) {
+            const struct rwa_argbuf_member *x = &l[i].members[k];
+            r.member[k] = (struct ma_member){x->id, x->kind, x->offset, x->size};
+        }
+        return answer(&r, sizeof r);
+    }
+    /* one that the function declares and never reads is not listed: its encoder has nothing to write */
+    struct ma_args_info none = {8, 8, 0, 0, {{0}}};
+    return answer(&none, sizeof none);
+}
+static int encode(const struct ma_encode *m) {
+    struct obj *into = get(m->into, K_BUFFER);
+    snprintf(named, sizeof named, "argument buffer member %u", m->member);
+    if (!into) return bad("no such argument buffer");
+    if (m->kind == RWA_ARGBUF_TEXTURE) {
+        struct obj *t = get(m->id, K_TEXTURE);
+        return rwa_argbuf_encode_texture(into->buf, m->at, m->member, t ? t->tex : NULL, why, sizeof why);
+    }
+    if (m->kind == RWA_ARGBUF_SAMPLER) {
+        struct obj *s = get(m->id, K_SAMPLER);
+        return rwa_argbuf_encode_sampler(into->buf, m->at, m->member, s ? s->smp : NULL, why, sizeof why);
+    }
+    struct obj *b = get(m->id, K_BUFFER);
+    if (b && !b->seen && buf_in(b, 0)) return -1; /* the card needs its copy even if the app forgets MA_USE */
+    return rwa_argbuf_encode_buffer(into->buf, m->at, m->member, b ? b->buf : NULL, m->offset, why, sizeof why);
+}
+static int use(const struct ma_use *m) {
+    struct obj *b = get(m->id, K_BUFFER), *t = get(m->id, K_TEXTURE);
+    snprintf(named, sizeof named, "use of %u", m->id);
+    if (b) {
+        if (buf_in(b, 0)) return -1;
+        if (copies && m->write) b->dirty = 1;
+    }
+    if (t) {
+        if (tex_in(t)) return -1;
+        if (m->write) tex_dirty(t);
+    }
+    return 0;
+}
+static struct {
+    struct rwa_visibility *v;
+    uint32_t buffer;
+    uint64_t offset;
+} counting;
+static int count_end(void) {
+    struct rwa_visibility *v = counting.v;
+    if (!v) return 0;
+    struct obj *b = get(counting.buffer, K_BUFFER);
+    counting.v = NULL;
+    if (b && copies) b->dirty = 1;
+    pending = 1;
+    return rwa_visibility_end(dev, v, b ? b->buf : NULL, counting.offset, why, sizeof why);
+}
+static int count(const struct ma_visible *m) {
+    snprintf(named, sizeof named, "visibility result");
+    if (count_end()) return -1;
+    if (!m->buffer) return 0;
+    struct obj *b = get(m->buffer, K_BUFFER);
+    if (!b) return bad("no such buffer");
+    if (buf_in(b, 0)) return -1;
+    counting.v = rwa_visibility_begin(dev, why, sizeof why);
+    counting.buffer = m->buffer;
+    counting.offset = m->offset;
+    return counting.v ? 0 : -1;
+}
+
 /* ---- work ---- */
 static int dispatch(const struct ma_dispatch *m) {
     struct obj *p = get(m->pipe, K_COMPUTE);
@@ -1030,9 +1108,10 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_DRAW] = MA_DRAW_LEAST, [MA_TEX_WRITE] = sizeof(struct ma_tex_io), [MA_TEX_READ] = sizeof(struct ma_tex_io),
         [MA_COPY_BB] = sizeof(struct ma_copy), [MA_COPY_BT] = sizeof(struct ma_copy), [MA_COPY_TB] = sizeof(struct ma_copy),
         [MA_COPY_TT] = sizeof(struct ma_copy), [MA_FILL] = sizeof(struct ma_copy), [MA_MIPS] = sizeof(struct ma_copy),
-        [MA_END] = sizeof *c};
+        [MA_END] = sizeof *c, [MA_ARGS] = sizeof(struct ma_args), [MA_ENCODE] = sizeof(struct ma_encode),
+        [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible)};
     snprintf(named, sizeof named, "command %u", c->type);
-    if (c->type > MA_END || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
+    if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
     switch (c->type) {
     case MA_ARENA: {
@@ -1085,13 +1164,20 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_COMPUTE_PIPE: return compute_pipe(v, end);
     case MA_RENDER_PIPE: return render_pipe(v, end);
     case MA_STITCH: return stitch(v, end);
-    case MA_BEGIN: cb_no++; return 0;
+    case MA_BEGIN: cb_no++; return count_end();
     case MA_DISPATCH: return dispatch(v);
-    case MA_PASS: return begin_pass(v);
+    case MA_PASS: return count_end() ? -1 : begin_pass(v);
     case MA_DRAW: return draw(v);
     case MA_TEX_WRITE:
     case MA_TEX_READ: return tex_io(v, end);
-    case MA_END: return tex_out_all();
+    case MA_END: {
+        int rc = count_end();
+        return tex_out_all() ? -1 : rc;
+    }
+    case MA_ARGS: return args_of(v, end);
+    case MA_ENCODE: return encode(v);
+    case MA_USE: return use(v);
+    case MA_VISIBLE: return count(v);
     default: return copy(v);
     }
 }

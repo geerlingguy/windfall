@@ -866,6 +866,7 @@ bool display_power(const Gpu &g, uint32_t mhz) {
 }
 
 #define DCN32 1
+#define DCN41 0
 #define OFFSET(name) reg##name
 #include "navi_display.inc"
 #include "navi_video.inc"

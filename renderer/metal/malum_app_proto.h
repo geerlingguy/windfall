@@ -45,6 +45,11 @@ enum {
     MA_DISPATCH, MA_PASS, MA_DRAW, MA_TEX_WRITE, MA_TEX_READ,
     MA_COPY_BB, MA_COPY_BT, MA_COPY_TB, MA_COPY_TT, MA_FILL, MA_MIPS,
     MA_END, /* write linear textures back to their memory */
+    MA_ARGS,    /* a function's argument buffer: the reply is struct ma_args_info */
+    MA_ENCODE,  /* one member of an argument buffer */
+    MA_USE,     /* a resource that the next draws or dispatches reach through an argument buffer */
+    MA_VISIBLE, /* count the samples that the next draws leave visible */
+    MA_LAST = MA_VISIBLE,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -83,6 +88,17 @@ struct ma_render_pipe {
 struct ma_pipe_info { uint32_t max_threads, width, tgmem, argbufs; };
 /* len bytes of code follow; the reply is Metal's reflection record */
 struct ma_stitch { struct ma_cmd h; uint32_t code_len, pad; char name[128]; };
+
+/* argument buffers: code_len bytes of code follow. The renderer remembers what was encoded at each offset of a buffer and
+ * never reads handles from its memory */
+struct ma_args { struct ma_cmd h; uint32_t code_len, index; char name[128]; };
+struct ma_member { uint32_t id, kind, offset, size; }; /* kind: 0 buffer, 1 texture, 2 sampler, 3 a value, at offset */
+#define MA_MEMBERS 64u
+struct ma_args_info { uint32_t length, alignment, count, pad; struct ma_member member[MA_MEMBERS]; };
+struct ma_encode { struct ma_cmd h; uint32_t into, member, kind, id; uint64_t at, offset; }; /* at: in the argument buffer */
+struct ma_use { struct ma_cmd h; uint32_t id, write; };
+/* buffer 0 ends the count, as do a new pass and the command buffer's end; the result is 64 bits at offset */
+struct ma_visible { struct ma_cmd h; uint32_t buffer, pad; uint64_t offset; };
 
 struct ma_bind { uint32_t id, pad; uint64_t offset; };
 struct ma_stage { struct ma_bind buf[MA_BUFS]; uint32_t tex[MA_TEXS]; uint32_t smp[MA_SMPS]; };

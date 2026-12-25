@@ -5,6 +5,7 @@
 // After Linux v6.18 (MIT, Copyright Advanced Micro Devices, Inc.): dce_audio.c, dcn30_afmt.c,
 // dcn30_dio_stream_encoder.c, dcn10_stream_encoder.c, dcn31_dccg.c.
 
+#if !DCN41
 // The first sound endpoint's registers, behind an index: the pin that the HD Audio controller shows.
 constexpr uint32_t kHotPlug = 0x54, kSpeakers = 0x25, kDescriptors = 0x28, kSink = 0x3a;
 uint32_t endpoint(const Gpu &g, uint32_t index) {
@@ -119,3 +120,8 @@ void start_sound(const Gpu &g, const Port &port, uint32_t khz, const windfall::M
     announce_sound(g, true);
     printf("Sound: on, stereo%s\n", rates & 4 ? "" : ", but the monitor does NOT list 48 kHz");
 }
+#else // Navi 48 has no sound yet
+void stop_sound(const Gpu &) {}
+bool sound_is_on(const Gpu &) { return true; }
+void start_sound(const Gpu &, const Port &, uint32_t, const windfall::Monitor &) {}
+#endif
