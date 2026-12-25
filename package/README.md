@@ -96,10 +96,11 @@ such line without `pipelines.bin`).
 
 ## Apps drawn by the card
 
-Untested on a Pi so far. The Pi's own GPU draws apps' Metal graphics unless you name them:
+The Pi's own GPU draws apps' Metal graphics unless you name them. Maps works this way on the PRO W7700; other apps and
+cards are untested, and apps that use OpenGL, such as Chess, stay as they are.
 
 ```sh
-sudo windfall apps Chess              # or several names, or all
+sudo windfall apps Maps               # or several names, or all
 sudo windfall apps off
 ```
 

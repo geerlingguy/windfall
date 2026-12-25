@@ -108,13 +108,13 @@ rm "$t/bin/sleep" "$t/bin/diskutil" "$t/bin/plutil"
 printf '#!/bin/sh\necho "renderer $* $AC_WINDFALL_HEAP_MB" >>"%s/calls"\n' "$t" >"$inst/malum_gpud"
 chmod +x "$inst/malum_gpud"
 list="$t/dest/Library/GPUBundles/addon-apps"
-! "$inst/windfall" apps Chess >/dev/null 2>&1 || fail "apps without a card's description"
+! "$inst/windfall" apps Maps >/dev/null 2>&1 || fail "apps without a card's description"
 [ ! -e "$list" ] || fail "a list of apps after a failure"
 echo card >"$inst/card.txt"
-"$inst/windfall" apps Chess "Photo Booth" >/dev/null || fail apps
-[ "$(cat "$list")" = "Chess
+"$inst/windfall" apps Maps "Photo Booth" >/dev/null || fail apps
+[ "$(cat "$list")" = "Maps
 Photo Booth" ] || fail "the list of apps"
-says "apps drawn by the card: Chess,Photo Booth" || fail "status of apps"
+says "apps drawn by the card: Maps,Photo Booth" || fail "status of apps"
 python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' \
     "$t/dest/Library/LaunchDaemons/org.windfall.apps.plist" || fail apps.plist
 "$inst/windfall" serve-apps >/dev/null || fail serve-apps
@@ -124,7 +124,7 @@ python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' \
 "$inst/windfall" apps off >/dev/null || fail "apps off"
 [ ! -e "$list" ] && [ ! -e "$t/dest/Library/LaunchDaemons/org.windfall.apps.plist" ] || fail "apps off left something"
 "$inst/windfall" serve-apps >/dev/null || fail "serve-apps when off"
-"$inst/windfall" apps Chess >/dev/null || fail "apps again" # for uninstall
+"$inst/windfall" apps Maps >/dev/null || fail "apps again" # for uninstall
 
 "$inst/windfall" mirror on >/dev/null || fail "mirror on"
 grep -q "tester ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu" "$t/dest/etc/sudoers.d/windfall" || fail sudoers
