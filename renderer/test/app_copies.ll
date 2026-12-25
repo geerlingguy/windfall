@@ -22,6 +22,8 @@ target triple = "air64_v29-apple-macosx27.2.0"
 !30 = !{i32 2, i32 9, i32 0}
 !31 = !{!"Metal", i32 4, i32 0, i32 0}
 
+;   struct Sums { device uint *b [[id(0), raster_order_group(0)]]; };
+;   fragment void ordered(float4 p [[position]], constant Sums &s [[buffer(25)]]) { uint i = uint(p.y) * 64 + uint(p.x); s.b[i] = s.b[i] * 3 + 1; }
 ;;; add
 define void @add(ptr addrspace(1) %b, ptr addrspace(2) %c, i32 %i) {
   %x = getelementptr inbounds i32, ptr addrspace(1) %b, i32 %i
@@ -254,3 +256,32 @@ define <4 x float> @tint(<4 x float> %p, <4 x float> %c) {
 !113 = !{!114, !115}
 !114 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
 !115 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+
+;;; ordered
+%struct.Sums = type { ptr addrspace(1) }
+define void @ordered(<4 x float> %p, ptr addrspace(2) %s) {
+  %at = getelementptr inbounds %struct.Sums, ptr addrspace(2) %s, i32 0, i32 0
+  %b = load ptr addrspace(1), ptr addrspace(2) %at, align 8
+  %xf = extractelement <4 x float> %p, i64 0
+  %yf = extractelement <4 x float> %p, i64 1
+  %x = tail call i32 @air.convert.u.i32.f.f32(float %xf)
+  %y = tail call i32 @air.convert.u.i32.f.f32(float %yf)
+  %r = mul i32 %y, 64
+  %i = add i32 %r, %x
+  %k = zext i32 %i to i64
+  %q = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %k
+  %v = load i32, ptr addrspace(1) %q, align 4
+  %t = mul i32 %v, 3
+  %n = add i32 %t, 1
+  store i32 %n, ptr addrspace(1) %q, align 4
+  ret void
+}
+declare i32 @air.convert.u.i32.f.f32(float)
+!air.fragment = !{!100}
+!100 = !{ptr @ordered, !101, !102}
+!101 = !{}
+!102 = !{!103, !104}
+!103 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+!104 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 25, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !105, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Sums", !"air.arg_name", !"s"}
+!105 = !{i32 0, i32 8, i32 0, !"uint", !"b", !"air.indirect_argument", !106}
+!106 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.raster_order_group", i32 0, !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
