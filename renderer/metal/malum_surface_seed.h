@@ -63,8 +63,13 @@ static int surface_seed_both(void) {
 }
 /* taken before a copy: a write that was not finished then changes it at its unlock */
 static uint64_t surface_seed(void *s) {
-    if (!surface_seed_both()) return IOSurfaceGetSeed(s);
+    if (!surface_seed_both()) {
+        const uint64_t n = IOSurfaceGetSeed(s);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return n;
+    }
     const char *client = *(char *const *)((const char *)s + gSeedImpl);
-    const volatile uint32_t *w = *(const volatile uint32_t *const *)(client + SEED_SHARED);
-    return (uint64_t)w[SEED_UNLOCK] << 32 | w[SEED_LOCK];
+    const uint32_t *w = *(const uint32_t *const *)(client + SEED_SHARED);
+    /* acquire: the pixels must not be read before the counts */
+    return (uint64_t)__atomic_load_n(&w[SEED_UNLOCK], __ATOMIC_ACQUIRE) << 32 | __atomic_load_n(&w[SEED_LOCK], __ATOMIC_ACQUIRE);
 }
