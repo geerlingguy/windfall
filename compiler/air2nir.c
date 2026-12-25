@@ -2463,6 +2463,16 @@ gather_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
    return res;
 }
 
+/* What a ulong texture's read returns: the texel's low word is in red, its high word in green, and
+ * the other three lanes are 0, 0 and 1, as an M3 Max gives them. */
+static nir_def *
+ulong_texel(nir_builder *b, nir_def *rg, unsigned n)
+{
+   nir_def *zero = nir_imm_int64(b, 0);
+   nir_def *v = nir_vec4(b, nir_pack_64_2x32(b, nir_trim_vector(b, rg, 2)), zero, zero, nir_imm_int64(b, 1));
+   return n < 4 ? nir_trim_vector(b, v, n) : v;
+}
+
 /* air.read_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array,2d_ms}[.i16].*
  * air.read_depth_{2d,2d_array,cube,cube_array,2d_ms}[.i16].*
  * A cube face is read as image 'face' of a 2D array, a cube array's as image 6 * index + face. */
@@ -2515,6 +2525,8 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
          res = nir_channel(b, res, 0);
       if (rbits == 16)
          res = rf ? nir_f2f16(b, res) : (t->dest_type == nir_type_int32 ? nir_i2i16(b, res) : nir_u2u16(b, res));
+      else if (rbits == 64)
+         res = ulong_texel(b, res, rn);
       return res;
    }
    nir_def *layer = (di.is_array || is_cube_face) ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
@@ -2568,6 +2580,8 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
       res = nir_channel(b, res, 0);
    if (rbits == 16)
       res = rf ? nir_f2f16(b, res) : (t->dest_type == nir_type_int32 ? nir_i2i16(b, res) : nir_u2u16(b, res));
+   else if (rbits == 64)
+      res = ulong_texel(b, res, rn);
    return res;
 }
 
@@ -2611,7 +2625,9 @@ write_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    const bool is_uint = strstr(name, ".u.") != NULL;
    const bool is_float = !is_signed && !is_uint;
    nir_def *v32 = val;
-   if (val->bit_size != 32)
+   if (val->bit_size == 64) /* a ulong texture: see ulong_texel */
+      v32 = nir_unpack_64_2x32(b, nir_channel(b, val, 0));
+   else if (val->bit_size != 32)
       v32 = is_float ? nir_f2f32(b, val) : (is_signed ? nir_i2i32(b, val) : nir_u2u32(b, val));
    nir_def *v4 = nir_pad_vec4(b, v32);
    nir_image_store(b, nir_imm_int(b, tex->res), c4, nir_imm_int(b, 0), v4, lod32,
