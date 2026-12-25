@@ -447,9 +447,8 @@ static void order_test(struct pipe_screen *screen, struct pipe_context *ctx)
    ctx->bind_depth_stencil_alpha_state(ctx, dsa);
    ctx->bind_blend_state(ctx, blend);
    ctx->bind_vertex_elements_state(ctx, velems);
-   struct pipe_vertex_buffer vb = {0}; /* set_vertex_buffers takes the reference */
-   pipe_resource_reference(&vb.buffer.resource, vbuf);
-   ctx->set_vertex_buffers(ctx, 1, &vb);
+   struct pipe_vertex_buffer vb = {.buffer.resource = vbuf};
+   ctx->set_vertex_buffers(ctx, 1, &vb); /* the driver takes a reference of its own */
    ctx->bind_vs_state(ctx, vs);
    ctx->set_shader_buffers(ctx, MESA_SHADER_FRAGMENT, 0, 1, &(struct pipe_shader_buffer){.buffer = words, .buffer_size = WORDS * 4}, 1);
 
