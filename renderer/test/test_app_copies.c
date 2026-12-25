@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -419,6 +419,33 @@ static int cubics(struct side *s, const uint8_t *air, uint32_t n) {
         if (b[i] < want[i] - .001f || b[i] > want[i] + .001f) return printf("bicubic sample %d is %f, not %f\n", i, b[i], want[i]), 1;
     return 0;
 }
+/* 256 texels of two halves of 16 bits from one texture buffer to another, in the app's memory: twice, as the app changes them */
+static int rows(struct side *s, const uint8_t *air, uint32_t n) {
+    uint16_t *b = (void *)(s->mem + at[SMALL]);
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 1024; i++) b[i] = i < 512 ? (uint16_t)(i * 3 + turn) : 0xffff;
+        len = 0;
+        if (!turn) {
+            for (uint32_t i = 0; i < 2; i++) {
+                struct ma_texture *t = add(MA_TEXTURE, sizeof *t); /* RG16Uint */
+                *t = (struct ma_texture){t->h, ROW_IN + i, 63, 9, 256, 1, 1, 1, 1, 1, 1 + i, BUF0 + SMALL, 1024, 1024 * i};
+            }
+            struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+            k->id = ROW;
+            code(&k->code, "row", n, NULL, 0);
+            memcpy(k + 1, air, n);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+        d->pipe = ROW, d->s.tex[0] = ROW_IN, d->s.tex[1] = ROW_OUT;
+        for (int i = 0; i < 3; i++) d->size[i] = i ? 1 : 16, d->groups[i] = i ? 1 : 16;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        for (int i = 0; i < 512; i++)
+            if (b[512 + i] != i * 3 + turn + 256) return printf("texture buffer value %d is %u\n", i, b[512 + i]), 1;
+    }
+    return 0;
+}
 /* the levels that a shader asks for: 64 texels of a texture with levels 0 to 4 for each pixel are level 6, clamped to 4 */
 static int details(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
@@ -676,10 +703,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic"};
-    static uint8_t air[14][65536];
-    uint32_t n[14];
-    for (int i = 0; i < 14; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row"};
+    static uint8_t air[15][65536];
+    uint32_t n[15];
+    for (int i = 0; i < 15; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -696,8 +723,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13])))
-            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14])))
+            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

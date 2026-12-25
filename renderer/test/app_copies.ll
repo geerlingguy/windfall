@@ -17,6 +17,8 @@
 ;   kernel void cubic(device float *b [[buffer(0)]], texture2d<float> t [[texture(0)]], uint i [[thread_position_in_grid]]) {
 ;     constexpr sampler s(filter::bicubic, address::clamp_to_edge);
 ;     b[i] = t.sample(s, float2(b[i], b[i + 4])).x; }
+;   kernel void row(texture_buffer<uint> t [[texture(0)]], texture_buffer<uint, access::write> u [[texture(1)]],
+;                   uint i [[thread_position_in_grid]]) { u.write(t.read(i) + t.get_width(), i); }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -315,3 +317,28 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 !94 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
 !95 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 !96 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+
+;;; row
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 -8646911284551352256, i64 0], align 8
+define void @row(ptr addrspace(1) %t, ptr addrspace(1) %u, i32 %i) {
+  %r = tail call { <4 x i32>, i8 } @air.read_texture_buffer_1d.u.v4i32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, i32 %i, i32 1)
+  %v = extractvalue { <4 x i32>, i8 } %r, 0
+  %w = tail call i32 @air.get_width_texture_buffer_1d(ptr addrspace(1) %t)
+  %a = insertelement <4 x i32> undef, i32 %w, i32 0
+  %b = shufflevector <4 x i32> %a, <4 x i32> undef, <4 x i32> zeroinitializer
+  %s = add <4 x i32> %v, %b
+  tail call void @air.write_texture_buffer_1d.u.v4i32(ptr addrspace(1) %u, i32 %i, <4 x i32> %s, i32 2)
+  ret void
+}
+declare { <4 x i32>, i8 } @air.read_texture_buffer_1d.u.v4i32(ptr addrspace(1), ptr addrspace(2), i32, i32)
+declare i32 @air.get_width_texture_buffer_1d(ptr addrspace(1))
+declare void @air.write_texture_buffer_1d.u.v4i32(ptr addrspace(1), i32, <4 x i32>, i32)
+!air.kernel = !{!100}
+!air.sampler_states = !{!106}
+!100 = !{ptr @row, !101, !102}
+!101 = !{}
+!102 = !{!103, !104, !105}
+!103 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture_buffer<uint, read>", !"air.arg_name", !"t"}
+!104 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture_buffer<uint, write>", !"air.arg_name", !"u"}
+!105 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!106 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
