@@ -109,3 +109,5 @@ c2ffa9a87012f56cd420fec3823ad42a3dfc74d10800cc89446d3acbb57988bf  drivers/gpu/dr
 11f4dde3566ed41941ed9f6e88cbc3284ed66dee3d598132a28a8936c5e9145c  drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v14_0_2_ppsmc.h
 32d4a6e10c1852591102a5dd4ad2905c4453663e0ec9fafbb21cbd31175cd0fe  drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_4_0_0_offset.h
 a4bb1dadf3e9caa6188692c2e4a2b4ebc0faa7c7317809b0ec625b2f62ac6ee7  drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_4_0_0_sh_mask.h
+79da42a3f437323ed78319d062752dca47ffb728745220b186f04d2006fbaa2e  drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_5_0_0_offset.h
+5d696288f81775eb74cdd5f363f4b3e5ba35bf1175162f10a3b6de96242a28c9  drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_5_0_0_sh_mask.h

@@ -526,7 +526,9 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
     g_accel = open_accelerator();
     VideoHost host;
     host.vram = bus.vram;
-    host.start = [&] { return windfall::amdgpu::gfx11_video(bus, fwDir); };
+    host.start = [&] {
+        return windfall::amdgpu::is_navi48(bus.deviceId) ? windfall::amdgpu::gfx12_video(bus, fwDir) : windfall::amdgpu::gfx11_video(bus, fwDir);
+    };
     host.allocate = [&](uint64_t bytes, bool high, uint64_t &offset) {
         const auto from = [&](uint64_t flags) {
             const uint64_t in[2] = {bytes, flags};
@@ -571,6 +573,22 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
                                                  kIOMapAnywhere) == KERN_SUCCESS && size >= bytes;
             if (!ok) return IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTFREE, &out[1], 1, nullptr, nullptr), false;
             m = {out[0], bytes, reinterpret_cast<volatile uint8_t *>(at)};
+            return true;
+        };
+    windfall::amdgpu::Bus window{}; // or a piece of the host window, which PCIe keeps coherent
+    if ((kernel_caps() & (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT)) == (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT)) host_window(window);
+    mach_vm_address_t windowAt = 0;
+    mach_vm_size_t windowBytes = 0;
+    if (window.hostBytes && IOConnectMapMemory64(g_accel, WF_MAP_HOST_WINDOW | WF_MAP_CACHED, mach_task_self(), &windowAt, &windowBytes,
+                                                 kIOMapAnywhere) == KERN_SUCCESS)
+        host.memory = [&](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
+            const uint64_t in[2] = {bytes, WF_ALLOC_HOST};
+            uint64_t offset = 0;
+            uint32_t n = 1;
+            if (IOConnectCallScalarMethod(g_accel, WF_SEL_ALLOC, in, 2, &offset, &n) != KERN_SUCCESS) return false;
+            const uint64_t at = offset - WF_HOST_OFFSET;
+            if (at % 4096 || at + bytes > windowBytes) return IOConnectCallScalarMethod(g_accel, WF_SEL_FREE, &offset, 1, nullptr, nullptr), false;
+            m = {window.hostBus + at, bytes, reinterpret_cast<volatile uint8_t *>(windowAt + at)};
             return true;
         };
     printf("Serving the video encoder and decoder at %s\n", windfall::video::kSocket);
@@ -2953,7 +2971,7 @@ void usage() {
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       windfall-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
             "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
-            "       sudo windfall-amdgpu [--fw DIR] video   (Navi 32: share the video encoder; launchd runs it)\n"
+            "       sudo windfall-amdgpu [--fw DIR] video   (Navi 32 and 48: share the video block; launchd runs it)\n"
             "       windfall-amdgpu encode FILE.nv12 --size WxH [--fps N]   (no sudo; raw frames to FILE.nv12.h264 and .hevc)\n"
             "       windfall-amdgpu decode FILE.h264|FILE.hevc   (no sudo; to FILE.h264.yuv: NV12, or P010 with 10 bits)\n"
             "       windfall-amdgpu host-test [STEPS]   (no sudo; GPU access to host memory, step by step)\n"
@@ -3333,6 +3351,7 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "gfx-status") return windfall::amdgpu::gfx12_status(bus);
     if (cmd == "gfx-test") return windfall::amdgpu::gfx12_ring_test(bus, fwDir, vbios, power);
     if (cmd == "clocks") return windfall::amdgpu::gfx12_clocks(bus, sclkMHz, mclkMHz, profile);
+    if (cmd == "video") return video_service(bus, fwDir);
     if (cmd == "run-kernel") return windfall::amdgpu::gfx12_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
         host_window(bus);
@@ -3465,7 +3484,7 @@ int main(int argc, char **argv) {
     const bool navi32 = windfall::amdgpu::is_navi32(dev.deviceId);
     const bool navi48 = windfall::amdgpu::is_navi48(dev.deviceId);
     dev.soc15 = navi22 || navi32 || navi48;
-    if (cmd == "video" && !navi32) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that
+    if (cmd == "video" && !navi32 && !navi48) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that
     if (cmd == "regs") {
         // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
         // shader engine for per-SE registers, then goes back to broadcast.
