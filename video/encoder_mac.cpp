@@ -67,10 +67,7 @@ CFStringRef color_name(int kind, uint32_t code) {
     return nullptr;
 }
 
-#ifndef PUT_THREADS
-#define PUT_THREADS 4
-#endif
-constexpr uint32_t kPutThreads = PUT_THREADS;
+constexpr uint32_t kPutThreads = 4; // on the Altra 2 were slower, and 8 too
 
 double number(CFTypeRef v) {
     double d = 0;
