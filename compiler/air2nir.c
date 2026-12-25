@@ -3871,7 +3871,8 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
       }
       nir_def *d = is_local
          ? nir_load_shared(b, 1, 32, ptr->offset, .align_mul = 4, .align_offset = 0)
-         : nir_load_ssbo(b, 1, 32, nir_imm_int(b, ptr->res), ptr->offset, .align_mul = 4, .align_offset = 0);
+         : nir_load_ssbo(b, 1, 32, nir_imm_int(b, ptr->res), ptr->offset, .align_mul = 4, .align_offset = 0,
+                         .access = ACCESS_COHERENT | ACCESS_VOLATILE); /* sees what other threadgroups write */
       set_def(c, inst, d);
       return true;
    }
@@ -3888,7 +3889,7 @@ emit_atomic_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
          nir_store_shared(b, val, ptr->offset, .write_mask = 1, .align_mul = 4, .align_offset = 0);
       } else {
          nir_store_ssbo(b, val, nir_imm_int(b, ptr->res), ptr->offset, .write_mask = 1,
-                        .align_mul = 4, .align_offset = 0);
+                        .align_mul = 4, .align_offset = 0, .access = ACCESS_COHERENT | ACCESS_VOLATILE);
          b->shader->info.writes_memory = true;
       }
       return true;
@@ -4625,8 +4626,15 @@ metal_atan2(nir_builder *b, nir_def *y, nir_def *x)
 static nir_def *
 precise_div(nir_builder *b, nir_def *x, nir_def *y)
 {
-   if (x->bit_size == 16)
-      return nir_f2f16(b, nir_fmul(b, nir_f2f32(b, x), nir_frcp(b, nir_f2f32(b, y))));
+   if (x->bit_size == 16) {
+      /* one correction step: a quotient halfway between two denormal halves has to be exact */
+      x = nir_f2f32(b, x);
+      y = nir_f2f32(b, y);
+      nir_def *rcp = nir_frcp(b, y), *q = nir_fmul(b, x, rcp);
+      nir_def *near = nir_ffma(b, nir_ffma(b, nir_fneg(b, y), q, x), rcp, q);
+      nir_def *ok = nir_iand(b, nir_feq(b, near, near), nir_fneu_imm(b, q, 0.0));
+      return nir_f2f16(b, nir_bcsel(b, ok, near, q));
+   }
    if (!(b->shader->options->float_mul_add32 & nir_float_muladd_support_has_ffma))
       return nir_fdiv(b, x, y);
    nir_def *ex = nir_ubitfield_extract_imm(b, x, 23, 8), *ey = nir_ubitfield_extract_imm(b, y, 23, 8);
@@ -5226,6 +5234,8 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    else if (!strcmp(name, "air.discard_fragment")) {
       nir_demote(b);
       return;
+   } else if (starts(name, "llvm.agx3.yield")) {
+      return; /* only a hint */
    } else if (!starts(name, "air.")) {
       fail(c, "call to non-inlined function %.60s", name);
       return;
