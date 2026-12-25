@@ -111,3 +111,4 @@ c2ffa9a87012f56cd420fec3823ad42a3dfc74d10800cc89446d3acbb57988bf  drivers/gpu/dr
 a4bb1dadf3e9caa6188692c2e4a2b4ebc0faa7c7317809b0ec625b2f62ac6ee7  drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_4_0_0_sh_mask.h
 79da42a3f437323ed78319d062752dca47ffb728745220b186f04d2006fbaa2e  drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_5_0_0_offset.h
 5d696288f81775eb74cdd5f363f4b3e5ba35bf1175162f10a3b6de96242a28c9  drivers/gpu/drm/amd/include/asic_reg/vcn/vcn_5_0_0_sh_mask.h
+42847645eb8e22fa71cc1aa9b3e4381da66ec9a99ba25218d611dc769f9397a5  drivers/gpu/drm/amd/include/v12_structs.h
