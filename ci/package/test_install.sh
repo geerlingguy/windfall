@@ -35,6 +35,7 @@ cp "$root/package/windfall" "$root/renderer/desktop/windfall-desktop" "$root"/am
 for n in a b; do printf '%s  %s\n' "$(echo "fetched $n.bin" | sha256sum | cut -d' ' -f1)" "$n.bin"; done >"$t/pkg/firmware.sha256"
 printf '#!/bin/sh\n[ "$1" != gfx-ready ] || exit 1\necho "tool $*" >>"%s/calls"\n' "$t" >"$t/pkg/windfall-amdgpu"
 cp "$t/pkg/windfall-amdgpu" "$t/pkg/polaris-metal-test"
+echo encoder >"$t/pkg/WindfallVideo.dylib"
 chmod +x "$t/pkg/windfall-amdgpu" "$t/pkg/windfall"
 echo 1.0 >"$t/pkg/VERSION"
 export PATH="$t/bin:$PATH" WINDFALL_DESTDIR="$t/dest" WINDFALL_BOOT="$t/boot" SUDO_USER=tester
@@ -45,11 +46,13 @@ says() { grep -q "$1" <<<"$("$inst/windfall" status)"; }
 cmp -s "$t/boot/kernel_2712.img" "$t/host.img" && fail "the kernel did not change"
 [ -f "$t/dest/Library/GPUBundles/AddonDesktop.bundle/Contents/MacOS/AddonDesktop" ] || fail "no bundle"
 [ -f "$t/dest/Library/Audio/Plug-Ins/HAL/WindfallSound.driver/Contents/MacOS/WindfallSound" ] || fail "no sound plug-in"
-for n in card audio; do
+for n in card audio video; do
     python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' \
         "$t/dest/Library/LaunchDaemons/org.windfall.$n.plist" || fail "$n.plist"
 done
 says "Windfall 1.0 is installed" || fail status
+# shellcheck disable=SC2016
+[ "$("$inst/windfall" video sh -c 'echo "$DYLD_INSERT_LIBRARIES"')" = "$inst/WindfallVideo.dylib" ] || fail video
 "$inst/windfall" start >/dev/null
 grep -q -- "tool gfx-init --fw polaris-fw --card card.txt --power-limit 110" "$t/calls" || fail "start: $(cat "$t/calls")"
 [ ! -e "$t/dest/var/run/windfall-start.lock" ] || fail "lock left behind"

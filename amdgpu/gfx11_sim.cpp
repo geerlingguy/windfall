@@ -6,15 +6,21 @@
 #include "dp_sim.hpp"
 #include "gfx11.hpp"
 #include "modes.hpp"
+#include "vcn_sim.hpp"
+#include "video_server.hpp"
+#include "../video/client.hpp"
 
 #include <algorithm>
 #include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "asic_reg/dcn/dcn_3_2_0_offset.h"
@@ -32,14 +38,17 @@ namespace pectin::amdgpu {
 int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; } // gfx8.cpp's; nothing here compiles kernels
 }
 
+extern pectin::amdgpu::VideoBlock *gfx11_sim_killed;
+pectin::amdgpu::VideoBlock *gfx11_sim_killed; // so that it doesn't count as a leak
+
 namespace {
 
 constexpr uint64_t kBar = 256u << 20, kMem = 16368ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
 
 // Made-up bases, but for NBIO's and the PSP's first ones, which Linux has as constants: the code must use the card's table.
-enum { GC, MMHUB, NBIO, MP0, MP1, DMU, kIps };
-struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; };
+enum { GC, MMHUB, NBIO, MP0, MP1, DMU, VCN0, VCN1, kIps };
+struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; uint8_t inst = 0; };
 const Block kBlocks[kIps] = {
     {11, 11, 0, 3, {0x1270, 0xa100, 0x1c000, 0x2402c00}},
     {34, 3, 0, 0, {0x1a100, 0x2408800}},
@@ -47,6 +56,8 @@ const Block kBlocks[kIps] = {
     {255, 13, 0, 10, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
     {1, 13, 0, 10, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
     {271, 3, 2, 0, {0x112, 0x1c0, 0x735c0, 0x79100, 0x2403c00}},
+    {12, 4, 0, 0x80, {0x7000, 0x7400}}, // can't encode
+    {12, 4, 0, 0x40, {0x7800, VcnSim::kBase}, 1},
 };
 #define REG(ip, name) (kBlocks[ip].base[reg##name##_BASE_IDX] + reg##name)
 #define DCN41 0
@@ -73,6 +84,9 @@ struct Card {
     uint64_t features = 0, driver = 0, tmrAt = 0;
     uint32_t memory = 0, watts = 0; // the clock it is held at, the power limit
     uint32_t started[3] = {};       // where PFP, ME and MEC begin, latched by a reset
+
+    VcnSim video{reg, [this](uint64_t mc) { return at(mc); }, [this](const char *what, uint64_t v) { bad(what, v); }};
+    Card(const Card &) = delete;
 
     void bad(const char *what, uint64_t v) {
         ++problems;
@@ -145,6 +159,10 @@ struct Card {
         case GFX_CMD_ID_LOAD_IP_FW: {
             const auto &l = cmd->cmd.cmd_load_ip_fw;
             const uint32_t *image = at(uint64_t(l.fw_phy_addr_hi) << 32 | l.fw_phy_addr_lo);
+            if (l.fw_type == GFX_FW_TYPE_VCN1_RAM) {
+                video.load(image, l.fw_size);
+                break;
+            }
             if (!tmr) bad("firmware loaded before the trusted memory exists", l.fw_type);
             if (l.fw_type == GFX_FW_TYPE_SMU) smu = true;
             else if (!smu) bad("the SMU's firmware must be first", l.fw_type);
@@ -152,6 +170,7 @@ struct Card {
             if (image[0] != 0x1a6e0000u + (stack ? uint32_t(GFX_FW_TYPE_RS64_PFP_P0_STACK) : uint32_t(l.fw_type))) bad("an image under another image's type", image[0]);
             if (fault == REFUSE_FIRMWARE && l.fw_type == GFX_FW_TYPE_RS64_ME) status = 0xffff000d;
             loaded.push_back(l.fw_type);
+            if (l.fw_type == GFX_FW_TYPE_VCN1) video.firmware = true;
             break;
         }
         case GFX_CMD_ID_AUTOLOAD_RLC: {
@@ -265,7 +284,7 @@ struct Card {
             bad("a graphics register before the graphics engine runs", r);
     }
     uint32_t rd(uint32_t r) {
-        check_gfx(r);
+        check_gfx(r), video.check(r);
         if (r == 1) { // MM_DATA
             const uint64_t off = uint64_t(reg[6]) << 31 | (reg[0] & 0x7fffffff);
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
@@ -279,8 +298,9 @@ struct Card {
     }
     void wr(uint32_t r, uint32_t v) {
         check_gfx(r);
-        reg[r] = v;
+        const uint32_t before = std::exchange(reg[r], v);
         display_engine(r, v);
+        video.write(r, before, v);
         const uint32_t gcEng = regGCVM_INVALIDATE_ENG1_REQ - regGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = regMMVM_INVALIDATE_ENG1_REQ - regMMVM_INVALIDATE_ENG0_REQ;
         if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
@@ -353,6 +373,8 @@ struct Card {
             if (arg != (uint32_t(PPCLK_GFXCLK) << 16 | 2000)) bad("odd clock limit", arg);
             break;
         case PPSMC_MSG_SetPptLimit: watts = arg; break;
+        case PPSMC_MSG_PowerUpVcn: video.power(true, arg); break;
+        case PPSMC_MSG_PowerDownVcn: video.power(false, arg); break;
         default: bad("unknown SMU message", msg); return PPSMC_Result_UnknownCmd;
         }
         return PPSMC_Result_OK;
@@ -369,7 +391,7 @@ struct Card {
         uint32_t o = die + 4;
         for (const Block &b : kBlocks) {
             const uint8_t rev = fault == OTHER_HUB && b.hwid == 34 ? 2 : b.rev;
-            p16(o, b.hwid), t[o + 3] = uint8_t(b.base.size()), t[o + 4] = b.major, t[o + 5] = b.minor, t[o + 6] = rev;
+            p16(o, b.hwid), t[o + 2] = b.inst, t[o + 3] = uint8_t(b.base.size()), t[o + 4] = b.major, t[o + 5] = b.minor, t[o + 6] = rev;
             for (size_t k = 0; k < b.base.size(); ++k) p32(o + 8 + 4 * k, b.base[k]);
             o += 8 + 4 * uint32_t(b.base.size());
         }
@@ -474,9 +496,180 @@ void make_firmware(const std::string &dir) {
     File u;
     u.w[6] = u.image(GFX_FW_TYPE_DMUB, 8192), u.w[8] = 8192;
     u.save(dir, "dcn_3_2_0_dmcub", 1, 0);
+    File v;
+    v.w[6] = v.image(GFX_FW_TYPE_VCN1, VcnSim::kFirmware), v.w[5] = VcnSim::kFirmware, v.w[4] = 0x09118037;
+    v.save(dir, "vcn_4_0_0", 1, 0);
 }
 
 #include "navi_display_sim.inc"
+
+// Two sessions at once, whose streams ci/gfx11_sim.sh decodes; then a block that hangs, and a process that was killed.
+bool check_video(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir) {
+    using namespace windfall::vcn;
+    const auto fail = [](const char *what) { return printf("SIM: video: %s\n", what), false; };
+    struct Stream { const char *name; Format f; std::unique_ptr<Encoder> encoder; Encoder::Buffers b; std::vector<uint8_t> out; uint64_t base; };
+    std::vector<Stream> streams;
+    const auto add = [&](const char *name, Format f) { streams.push_back({name, f, nullptr, {}, headers(f), 0}); };
+    Format f;
+    f.width = 330, f.height = 242, f.profile = 66, f.keyInterval = 4;
+    add("baseline.h264", f);
+    f.width = 1280, f.height = 720, f.profile = 100, f.bitrate = 5000000, f.primaries = f.transfer = f.matrix = 1;
+    add("high.h264", f);
+    f.hevc = 1, f.fpsNum = 30000, f.fpsDen = 1001, f.height = 714;
+    add("main.hevc", f);
+    auto v = pectin::amdgpu::gfx11_video(bus, dir.c_str());
+    if (!v || !c.video.running || v->interface() != 24) return fail("it does not start");
+    const auto put = [&](uint64_t at, uint32_t x) { c.vram[at / 4] = x; };
+    uint64_t next = 224u << 20;
+    for (Stream &s : streams) {
+        const Layout l(s.f);
+        s.encoder = std::make_unique<Encoder>(s.f, v->interface()), s.base = next;
+        s.b.session = v->address(next), next += kSessionBytes;
+        s.b.references = v->address(next), next += l.references;
+        s.b.feedback = v->address(next), next += kFeedbackBytes;
+        s.b.input = v->address(next), next += l.input;
+        s.b.bitstream = v->address(next), next += l.bitstream, s.b.offset = 0;
+        if (next > kBar || !v->run(s.encoder->begin(s.b))) return fail("a session does not begin");
+    }
+    if (c.video.sessions != streams.size()) return fail("the sessions mix");
+    FILE *raw = fopen((dir + "/baseline.nv12").c_str(), "wb");
+    if (!raw) return fail("no file");
+    std::vector<uint8_t> shown;
+    for (unsigned n = 0; n < 9; ++n)
+        for (Stream &s : streams) {
+            const Layout l(s.f);
+            const bool key = s.encoder->next_is_key();
+            const uint64_t in = s.b.input - v->address(0), out = s.b.bitstream - v->address(0), back = s.b.feedback - v->address(0);
+            for (uint32_t i = 0; i < l.input; i += 4) put(in + i, (i * 2654435761u + n) & (i % 1024 < 960 ? ~0u : 0)); // zeros too
+            put(back + 4, 0);
+            if (!v->run(s.encoder->frame(s.b))) return fail("a frame fails");
+            const uint32_t bytes = coded_bytes([&](unsigned i) { return c.vram[(back + 4 * i) / 4]; });
+            if (!bytes || bytes > l.bitstream) return fail("a frame has no size");
+            const auto *p = reinterpret_cast<const uint8_t *>(&c.vram[out / 4]);
+            s.out.insert(s.out.end(), p, p + bytes);
+            if (&s != &streams[0]) continue;
+            if (key) { // what a decoder shows of it, until the next key frame
+                shown.clear();
+                const auto *q = reinterpret_cast<const uint8_t *>(&c.vram[in / 4]);
+                for (uint32_t i = 0; i < s.f.height * 3 / 2; ++i) {
+                    const uint8_t *row = q + (i < s.f.height ? i : l.height + i - s.f.height) * l.pitch;
+                    shown.insert(shown.end(), row, row + s.f.width);
+                }
+            }
+            fwrite(shown.data(), 1, shown.size(), raw);
+        }
+    fclose(raw);
+    for (Stream &s : streams) {
+        if (!v->run(s.encoder->end(s.b))) return fail("a session does not end");
+        FILE *file = fopen((dir + "/" + s.name).c_str(), "wb");
+        if (!file) return fail("no file");
+        fwrite(s.out.data(), 1, s.out.size(), file), fclose(file);
+    }
+    v.reset();
+    if (c.video.sessions || c.video.powered || c.video.frames != 27) return fail("it does not stop");
+    if (!(v = pectin::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start again");
+    c.video.hang = true;
+    if (v->run({0}) || v->run({0})) return fail("a hang is not noticed");
+    v.reset();
+    if (c.video.powered) return fail("a stuck block keeps its power");
+    c.video.hang = false;
+    // Killed: nobody has stopped it
+    if (!(v = pectin::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start after a hang");
+    auto second = pectin::amdgpu::gfx11_video(bus, dir.c_str());
+    const bool ok = second && c.video.powered;
+    second.reset(), gfx11_sim_killed = v.release(); // its owner never stops it
+    return ok && !c.video.powered;
+}
+
+// `windfall-amdgpu video` with two programs at once, one that goes away in the middle, and a block that hangs.
+bool check_video_server(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir) {
+    using namespace windfall;
+    const auto fail = [](const char *what) { return printf("SIM: video service: %s\n", what), false; };
+    const std::string path = dir + "/video.sock";
+    std::map<uint64_t, uint64_t> taken; // offset, bytes
+    int starts = 0, result = -1;
+    VideoHost host;
+    host.vram = bus.vram, host.idleMs = 700;
+    host.start = [&] { return ++starts, pectin::amdgpu::gfx11_video(bus, dir.c_str()); };
+    host.allocate = [&](uint64_t bytes, uint64_t &offset) {
+        offset = 224u << 20;
+        for (const auto &[at, size] : taken) {
+            if (offset + bytes <= at) break;
+            offset = (at + size + 4095) & ~4095ull;
+        }
+        return offset + bytes <= kBar && taken.emplace(offset, bytes).second;
+    };
+    host.release = [&](uint64_t offset) { if (!taken.erase(offset)) c.bad("VRAM is given back twice", offset); };
+    std::thread server([&] { result = serve_video(host, path.c_str()); });
+    const auto wait = [](const std::function<bool()> &what) {
+        for (int i = 0; i < 300; ++i, usleep(10000))
+            if (what()) return true;
+        return false;
+    };
+    const auto program = [&](uint32_t seed, unsigned frames, bool leaves) {
+        vcn::Format f;
+        f.width = 330, f.height = 242, f.profile = 66;
+        video::Client client(bus.vram, kBar);
+        if (!client.open(f, path.c_str())) return false;
+        std::vector<uint8_t> stream = vcn::headers(f), one, shown, last;
+        std::vector<uint8_t> luma(340 * 242), chroma(336 * 121);
+        for (unsigned n = 0; n < frames; ++n) {
+            for (size_t i = 0; i < luma.size(); ++i) luma[i] = uint8_t(i * seed + n + 1);
+            for (size_t i = 0; i < chroma.size(); ++i) chroma[i] = uint8_t(i * seed / 3 + n + 1);
+            client.put(n % video::kSlots, luma.data(), 340, chroma.data(), 336);
+            bool key = false;
+            if (!client.encode(n % video::kSlots, n == 5, one, key) || key != (n == 0 || n == 5)) return false;
+            if (vcn::nal_units(one.data(), one.size()).size() != 1) return false;
+            stream.insert(stream.end(), one.begin(), one.end());
+            if (key) {
+                last.clear();
+                for (size_t y = 0; y < 242; ++y) last.insert(last.end(), &luma[y * 340], &luma[y * 340] + 330);
+                for (size_t y = 0; y < 121; ++y) last.insert(last.end(), &chroma[y * 336], &chroma[y * 336] + 330);
+            }
+            shown.insert(shown.end(), last.begin(), last.end());
+        }
+        if (leaves) return true;
+        const std::string name = dir + "/service" + std::to_string(seed);
+        for (const auto &[suffix, data] : {std::pair{".h264", &stream}, std::pair{".nv12", &shown}}) {
+            FILE *file = fopen((name + suffix).c_str(), "wb");
+            if (!file) return false;
+            fwrite(data->data(), 1, data->size(), file), fclose(file);
+        }
+        return true;
+    };
+    bool ok[3] = {};
+    const bool up = wait([&] { const int fd = video::connect_to(path.c_str()); return fd >= 0 && !close(fd); });
+    if (up) {
+        std::thread a([&] { ok[0] = program(7, 8, false); }), b([&] { ok[1] = program(11, 8, false); });
+        ok[2] = program(13, 2, true);
+        a.join(), b.join();
+    }
+    const bool off = wait([&] { return !c.video.powered; });
+    vcn::Format bad;
+    bad.width = 100;
+    video::Client refused(bus.vram, kBar);
+    const bool strict = !refused.open(bad, path.c_str());
+    const bool again = program(17, 1, true);
+    kill(getpid(), SIGTERM), server.join();
+    if (!up || !ok[0] || !ok[1] || !ok[2]) return fail("a stream fails");
+    if (!off || !strict || !again || starts != 2 || result || c.video.powered || !taken.empty()) return fail("it does not clean up");
+    server = std::thread([&] { result = serve_video(host, path.c_str()); });
+    vcn::Format f;
+    f.width = 640, f.height = 360, f.hevc = 1;
+    bool key = false;
+    std::vector<uint8_t> one;
+    bool hangs = false;
+    {
+        video::Client client(bus.vram, kBar);
+        hangs = wait([&] { const int fd = video::connect_to(path.c_str()); return fd >= 0 && !close(fd); }) && client.open(f, path.c_str()) &&
+                client.encode(0, false, one, key);
+        c.video.hang = true;
+        hangs = hangs && !client.encode(1, false, one, key);
+    }
+    server.join();
+    c.video.hang = false;
+    return hangs && result == 1 ? true : fail("a hang does not end it");
+}
 
 uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
 void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v); }
@@ -555,6 +748,8 @@ int main(int argc, char **argv) {
         put_connectors(vbios);
         check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
         check("a DisplayPort monitor", check_displayport(card, bus, argv[1], vbios) && !card.problems);
+        check("the video encoder", check_video(card, bus, argv[1]) && !card.problems);
+        check("the video service", check_video_server(card, bus, argv[1]) && !card.problems);
     }
     printf("%s\n", failed ? "SIMULATION FAILED" : "all simulated cards behaved as expected");
     return failed ? 1 : 0;

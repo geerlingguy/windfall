@@ -4,6 +4,9 @@
 // As with Navi 22, everything it touches lives in VRAM: no bus mastering, no interrupts.
 #include "gfx10.hpp"
 
+#include <memory>
+#include <vector>
+
 namespace pectin::amdgpu {
 
 // Radeon PRO W7700. The RX 7700 XT and 7800 XT (747e) have the same chip, but nobody has tried them.
@@ -37,6 +40,16 @@ int gfx11_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbi
 int gfx11_display_status(const Bus &bus);
 int gfx11_display_edid(const Bus &bus, const Gfx10Vbios &vbios);
 int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
+// The card's video block, running its firmware until this object goes; for one process at a time.
+struct VideoBlock {
+    virtual ~VideoBlock() = default;
+    // Runs one buffer of commands (vcn_encode.hpp) to its end; false: it did not come to one, and the block is stuck.
+    virtual bool run(const std::vector<uint32_t> &ib) = 0;
+    virtual uint64_t address(uint64_t offset) const = 0; // the card's for this offset in VRAM
+    virtual uint32_t interface() const = 0;              // the minor version of the firmware's encoder
+};
+// Needs a started card. Empty if the block doesn't start.
+std::unique_ptr<VideoBlock> gfx11_video(const Bus &bus, const char *fwDir);
 int gfx11_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
 
 } // namespace pectin::amdgpu

@@ -22,7 +22,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck clang lld llvm ninja-build libexpat1-dev zlib1g-dev libdrm-dev bison flex
+          sudo apt-get install -y shellcheck clang lld llvm ninja-build libexpat1-dev zlib1g-dev libdrm-dev bison flex ffmpeg
           wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
           sudo bash /tmp/llvm.sh 21
           pip install --user meson mako pyyaml packaging
