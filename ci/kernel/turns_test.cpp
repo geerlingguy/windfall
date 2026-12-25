@@ -17,6 +17,8 @@
 namespace {
 constexpr uint64_t kVramCpu = 0x100000000, kRegsCpu = 0x200000000, kFbMc = 0x8000000000, kVram = 64u << 20;
 constexpr uint32_t kRptr = 0x100, kWptr = 0x102, kFlush = 0x110; // the simulated GFX12 card's registers
+constexpr uint32_t kPoll = 0x120, kQueueWptr = 0x130, kSelect = 0x138;
+constexpr uint32_t kQueuesAt = 24u << 20;
 unsigned problems;
 #define CHECK(cond, ...) \
     do { if (!(cond)) ++problems, printf("  WRONG (line %d): ", __LINE__), printf(__VA_ARGS__), printf("\n"); } while (0)
@@ -56,7 +58,41 @@ void ring_written(uint32_t wptr) {
         if (!steps.empty()) steps.back().rptr = parsed;
     }
 }
+// ---- its compute queues: each runs its own buffers in order, beside the ring (what they cost the others is not simulated)
+struct SimQueue { std::deque<Step> steps; uint64_t parsed = 0, busyUntil = 0; unsigned ran = 0; };
+SimQueue queues[8];
+unsigned queueCount, kick;
+void queue_written(uint32_t i, uint64_t wptr) {
+    SimQueue &q = queues[i];
+    const uint32_t at = kQueuesAt + i * WF_QUEUE_BYTES;
+    CHECK(i < queueCount && wptr > q.parsed && wptr - q.parsed <= WF_QUEUE_DWORDS && !(wptr & 7), "queue %u: a bad write pointer", i);
+    uint64_t ib = 0;
+    while (q.parsed < wptr) {
+        const auto dw = [&](uint32_t k) { return vram[at / 4 + (q.parsed + k) % WF_QUEUE_DWORDS]; };
+        const uint32_t head = dw(0), op = head >> 8 & 0xff, count = head >> 16 & 0x3fff;
+        CHECK(head >> 30 == 3, "not a packet in queue %u: 0x%08x", i, head);
+        if (head >> 30 != 3) exit(1);
+        if (op == 0x3f) {
+            ib = uint64_t(dw(2)) << 32 | dw(1);
+            CHECK(dw(3) == (64u | 1u << 24 | 1u << 23), "a compute queue's buffer needs VMID 1 and the valid bit: 0x%08x", dw(3));
+            q.busyUntil = std::max(clock_us, q.busyUntil) + cost.at(ib);
+        } else if (op == 0x49) {
+            q.steps.push_back({q.busyUntil, ib, uint64_t(dw(4)) << 32 | dw(3), dw(5), 0});
+        }
+        q.parsed += op == 0x10 && count == 0x3fff ? 1 : count + 2;
+    }
+}
+void queues_until(uint64_t t) {
+    for (SimQueue &q : queues)
+        for (; !q.steps.empty() && q.steps.front().at <= t; q.steps.pop_front()) {
+            const Step &s = q.steps.front();
+            CHECK(s.fence == kFbMc + kQueuesAt + uint64_t(&q - queues) * WF_QUEUE_BYTES + WF_QUEUE_FENCE, "a fence in the wrong place");
+            vram[(s.fence - kFbMc) / 4] = s.value;
+            ran.push_back(s.ib), ++q.ran;
+        }
+}
 void card_until(uint64_t t) {
+    queues_until(t);
     while (!steps.empty() && steps.front().at <= t) {
         const Step s = steps.front();
         steps.pop_front();
@@ -91,6 +127,8 @@ void advance(uint64_t us) { // the clock, with everything that happens on the wa
         uint64_t next = end;
         if (threadBody && !inThread) next = std::min(next, wakeAt);
         if (!steps.empty()) next = std::min(next, std::max(steps.front().at, clock_us));
+        for (const SimQueue &q : queues)
+            if (!q.steps.empty()) next = std::min(next, std::max(q.steps.front().at, clock_us));
         clock_us = std::max(clock_us, next);
         card_until(clock_us);
         if (clock_us == end && (inThread || !threadBody || (wakeAt > end && !woken))) return;
@@ -119,6 +157,17 @@ void MmioRegion::wr32(uint64_t off, uint32_t v) const noexcept {
     word(this, off) = v;
     if (regions.at(this).phys != kRegsCpu) return;
     if (off == (gfx8 ? 0x3045 : kWptr + 1) * 4) ring_written(v); // the high half comes last
+    if (gfx8 || !kick) return;
+    if (kick == WF_KICK_POLL && off == kPoll * 4) {
+        const uint32_t i = uint32_t(__builtin_ctz(v)), w = (kQueuesAt + i * WF_QUEUE_BYTES + WF_QUEUE_WPTR) / 4;
+        CHECK(v == 1u << i && i < 8, "a poll of 0x%x", v);
+        queue_written(i, uint64_t(vram[w + 1]) << 32 | vram[w]);
+    }
+    if (kick == WF_KICK_REGISTER && off == (kQueueWptr + 1) * 4) {
+        const uint32_t sel = regs[kSelect];
+        CHECK((sel >> 2 & 3) == 1 && (sel & 3) < 2, "the write pointer of no compute queue: 0x%x", sel);
+        queue_written((sel & 3) * 4 + (sel >> 8 & 3), uint64_t(v) << 32 | regs[kQueueWptr]);
+    }
 }
 bool CustomMetaClass::init(const char *, const void *, uint32_t, MetaFactory) noexcept { return true; }
 const OSMetaClass *CustomMetaClass::as_meta() const noexcept { return reinterpret_cast<const OSMetaClass *>(this); }
@@ -247,14 +296,24 @@ struct Client {
 };
 bool has_run(uint64_t ib) { return std::find(ran.begin(), ran.end(), ib) != ran.end(); }
 
-void hand_off(Client &root, uint32_t dwords, uint32_t seq) {
+void hand_off(Client &root, uint32_t dwords, uint32_t seq, unsigned computeQueues = 0, unsigned how = 0) {
     steps.clear();
+    queueCount = computeQueues, kick = how;
+    for (unsigned i = 0; i < 8; ++i) { // as windfall-amdgpu's tests leave them
+        queues[i] = {};
+        queues[i].parsed = 72;
+        vram[(kQueuesAt + i * WF_QUEUE_BYTES + WF_QUEUE_WPTR) / 4] = 72, vram[(kQueuesAt + i * WF_QUEUE_BYTES + WF_QUEUE_WPTR) / 4 + 1] = 0;
+        vram[(kQueuesAt + i * WF_QUEUE_BYTES + WF_QUEUE_FENCE) / 4] = 4;
+    }
     ran.clear();
     busyUntil = busy = parsed = 0;
     ringAt = 1u << 20, ringDwords = dwords;
     std::fill(regs.begin(), regs.end(), 0);
     std::vector<uint64_t> in{ringAt, dwords, 0, 0x180000 + 128, seq, kFbMc, 32u << 20, 16u << 20};
     if (!gfx8) in.insert(in.end(), {12, kRptr, kWptr, kFlush, 0, kVram >> 20});
+    if (computeQueues)
+        in.insert(in.end(), {kQueuesAt, how == WF_KICK_POLL ? WF_QUEUES(computeQueues, how, kPoll, 0)
+                                                            : WF_QUEUES(computeQueues, how, kQueueWptr, kSelect)});
     uint64_t none = 0;
     CHECK(!root.call(WF_SEL_HANDOFF, in, &none, 0), "HANDOFF was refused");
 }
@@ -443,6 +502,114 @@ void limits(Client &root) {
     b.close();
     advance(1000000);
 }
+uint64_t allocate(Client &c, uint64_t bytes) { // ~0: no room
+    uint64_t at = ~0ull;
+    return c.call(WF_SEL_ALLOC, {bytes, 0}, &at, 1) ? ~0ull : at;
+}
+
+void compute_queues(Client &root) {
+    uint64_t info[9] = {};
+    root.call(WF_SEL_INFO, {}, info, 9);
+    CHECK(info[8] & WF_CAP_QUEUES, "INFO has no compute queues");
+    { // four-second buffers beside the desktop
+        Client model;
+        CHECK(model.submit(4000000, WF_SUBMIT_COMPUTE) && model.submit(4000000, WF_SUBMIT_COMPUTE), "a compute buffer was refused");
+        root.submit(100, WF_SUBMIT_URGENT); // the desktop is in use: the app beside it gets the shared part of the ring
+        const Result r = desktop_and_apps(root, 1, 5000, 3);
+        printf("  %-42s frame done after %5.1f ms (worst %5.1f)\n", "one app, 5 ms, and 4 s compute buffers", r.mean, r.worst);
+        CHECK(r.worst < 7.5, "a frame took %.1f ms beside a compute program", r.worst);
+        CHECK(!model.done(model.sent[0].first), "a buffer of 4 s is done early");
+        CHECK(model.done(model.sent[1].first, 9000000), "a compute buffer never ends");
+        // Its queue is its own for good, with the flag or without
+        const auto total = [] {
+            unsigned n = 0;
+            for (const SimQueue &q : queues) n += q.ran;
+            return n;
+        };
+        const unsigned before = total();
+        model.done(model.submit(100), 1000000);
+        CHECK(total() == before + 1, "a compute client's later buffer went to the ring");
+        model.close();
+    }
+    { // as many clients as queues: one each
+        std::vector<Client> c(queueCount);
+        const uint64_t begin = clock_us;
+        for (Client &u : c) u.submit(50000, WF_SUBMIT_COMPUTE);
+        for (Client &u : c) CHECK(u.done(u.sent[0].first, 1000000), "a compute buffer never ends");
+        CHECK(clock_us - begin < 60000, "%u clients shared queues: %llu us", queueCount, (unsigned long long)(clock_us - begin));
+        for (Client &u : c) u.close();
+    }
+    { // too much for one queue, and the ring's end
+        Client u;
+        IOReturn r = 0;
+        unsigned n = 0;
+        while (n < 1000 && u.submit(1000, WF_SUBMIT_COMPUTE, &r)) ++n;
+        CHECK(n == 32 && r == kIOReturnBusy, "a compute client could submit %u, then 0x%x", n, unsigned(r));
+        for (int i = 0; i < 200; ++i) {
+            while (!u.submit(10, WF_SUBMIT_COMPUTE)) advance(500);
+        }
+        CHECK(u.done(u.sent.back().first, 1000000), "the ring's end stops a compute queue");
+        u.close();
+    }
+    { // memory of a client that has gone, while its buffer still writes there
+        Client u, v;
+        const uint64_t mine = allocate(u, 12u << 20);
+        CHECK(mine != ~0ull, "no memory");
+        u.submit(300000, WF_SUBMIT_COMPUTE);
+        const uint64_t ib = u.sent[0].second;
+        u.close();
+        CHECK(allocate(v, 12u << 20) == ~0ull, "memory that the card still writes to was given away");
+        CHECK(!has_run(ib), "the test is too slow");
+        advance(400000);
+        CHECK(has_run(ib) && allocate(v, 12u << 20) == mine, "memory of a client that has gone is lost");
+        v.close();
+    }
+    { // a buffer that never ends: the others go on, and new clients keep away from it
+        Client stuck;
+        stuck.submit(2000000000, WF_SUBMIT_COMPUTE);
+        stuck.close();
+        for (int i = 0; i < 20; ++i) {
+            Client u;
+            CHECK(u.done(u.submit(1000, WF_SUBMIT_COMPUTE), 10000), "a compute client got the queue that hangs");
+            u.close();
+        }
+        CHECK(root.done(root.submit(1000, WF_SUBMIT_URGENT), 5000), "a compute queue that hangs stops the desktop");
+    }
+}
+
+// Clients at random, some on the compute queues
+void random_mix(Client &root) {
+    for (unsigned round = 0; round < 10; ++round) {
+        std::vector<Client> c(12);
+        for (unsigned step = 0; step < 2000; ++step) {
+            const size_t k = unsigned(rand()) % c.size();
+            Client &u = c[k];
+            if (rand() % 2) {
+                if (!u.submit(1u + unsigned(rand()) % 3000, k % 2 ? WF_SUBMIT_COMPUTE : 0)) advance(1000);
+            } else {
+                advance(unsigned(rand()) % 1000);
+            }
+            if (u.sent.empty()) continue;
+            const auto &[ticket, ib] = u.sent[unsigned(rand()) % u.sent.size()];
+            uint64_t last;
+            CHECK(!u.done(ticket, 0, &last) || has_run(ib), "ticket %u is done but its buffer has not run", ticket);
+            for (size_t i = u.sent.size() > 40 ? u.sent.size() - 40 : 0; i < u.sent.size(); ++i)
+                if (int32_t(uint32_t(last) - u.sent[i].first) >= 0)
+                    CHECK(has_run(u.sent[i].second), "the last is %u, but %u has not run", uint32_t(last), u.sent[i].first);
+            CHECK(!root.done(ticket) || has_run(ib), "another client hears that %u is done", ticket);
+        }
+        for (Client &u : c) {
+            CHECK(u.sent.empty() || u.done(u.sent.back().first, 60000000), "the last submission never ends");
+            size_t at = 0;
+            for (const uint64_t ib : ran)
+                if (at < u.sent.size() && ib == u.sent[at].second) ++at;
+            CHECK(at == u.sent.size(), "a client's buffers ran out of order (%zu of %zu)", at, u.sent.size());
+            u.close();
+        }
+        ran.clear();
+        advance(100000);
+    }
+}
 } // namespace
 
 int main() {
@@ -467,6 +634,18 @@ int main() {
             }
         }
     }
-    printf("%s\n", problems ? "FAILED" : "Clients take turns: passed");
+    gfx8 = false;
+    for (const unsigned how : {WF_KICK_POLL, WF_KICK_REGISTER})
+        for (const uint32_t seq : {7u, 0xfffffff0u}) {
+            printf("GFX12 with compute queues, told %s, tickets from %u:\n", how == WF_KICK_POLL ? "to poll" : "by register", seq);
+            hand_off(root, 16384, seq, 8, how);
+            random_mix(root);
+            compute_queues(root);
+        }
+    hand_off(root, 16384, 7); // without them, the flag means nothing
+    Client plain;
+    CHECK(plain.done(plain.submit(1000, WF_SUBMIT_COMPUTE), 100000), "a compute buffer on the ring never ends");
+    CHECK(steps.empty() && ran.size() == 1, "it did not run on the ring");
+    printf("%s\n", problems ? "FAILED" : "Clients take turns, and compute queues: passed");
     return problems != 0;
 }

@@ -53,4 +53,10 @@ static inline void wf_blocks_free(struct wf_block *b, uint32_t *count, const voi
     *count = kept;
 }
 
+/* Every block of one owner's becomes another's. */
+static inline void wf_blocks_give(struct wf_block *b, uint32_t count, const void *from, const void *to) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (b[i].owner == from) b[i].owner = to;
+}
+
 #endif

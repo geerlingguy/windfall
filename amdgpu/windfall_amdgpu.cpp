@@ -524,9 +524,10 @@ void host_window(windfall::amdgpu::Bus &bus) {
 // Root: gives the GFX ring that gfx_init started to the kernel.
 void hand_off(const windfall::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
-    const uint64_t in[14] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
-                             h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB};
-    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
+    const uint64_t in[16] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
+                             h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB,
+                             h.queuesOffset, h.queues};
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.queues ? 16 : h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
 }

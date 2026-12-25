@@ -50,12 +50,18 @@ The host has to offer a thread and a clock (`WF_CAP_TURNS`, [kernel/windfall_hos
 
 Those are the simulation's times, not a card's. On a card, `sudo windfall-amdgpu turns` prints how long the desktop's and the other programs' work waited since the last call, and `turns off` goes back to the order it comes, to compare.
 
-## Compute queues (next)
+## Compute queues
 
-A Metal compute program can put seconds of work into one command buffer (llama.cpp's prompt processing does), and taking turns can't shorten that. The card has compute queues of its own that run beside the graphics ring: 8 on the RX 9070 XT. They need no MES. RX4Darwin runs its clients' compute work on such queues, set up through registers, with the program's address space named in the packet that starts each command buffer.
+A Metal compute program can put seconds of work into one command buffer (llama.cpp's prompt processing does), and taking turns can't shorten that. The RX 9070 XT has 8 compute queues that run beside the graphics ring, so such a program shares the shader cores with the desktop instead of stopping it. They need no MES. RX4Darwin runs its clients' compute work on such queues, set up through registers. As there, the queue itself stays in the kernel's address space, and the packet that starts each command buffer names the programs'.
 
-Compute programs would go there, so that they share the shader cores with the desktop instead of stopping it. That needs:
+**None of this has run on a card yet**, only in the simulations below.
 
-1. `windfall-amdgpu gfx-init` to set up the queues, and `HANDOFF` to give them to the kernel module.
-2. The kernel module to pick a queue for each compute client, with its own fence.
-3. The Metal compute device to ask for one. Its packets have to be ones that a compute queue accepts.
+- `windfall-amdgpu gfx-init` starts the 8 queues after the ring's own tests, runs fences and a shader on each, and gives them to the kernel module with `HANDOFF`. If they don't work, it says so and goes on without them: everything then runs on the ring, as on the other cards. `WINDFALL_NO_QUEUES=1` leaves them off.
+- Linux rings a doorbell to tell the card of new work. The kernel module has no mapping of that BAR, so `gfx-init` tries two other ways and keeps the first that works on every queue: asking the card to read the write pointer from memory once, as amdgpu's compute driver does when it loads a queue, or writing the queue's register.
+- [kernel/windfall_queues.hpp](../kernel/windfall_queues.hpp) gives each compute client the queue with the least to do. It keeps that queue for good, so its command buffers run in order. With more than 8 clients some share one.
+- The Metal compute device asks for a queue with `WF_SUBMIT_COMPUTE`. `WINDFALL_COMPUTE_QUEUE=0` keeps a program on the ring, to compare. Apps' renderers and the desktop stay on the ring.
+- When a program quits while its command buffer still runs, its memory is not given to anyone else until that ends.
+
+A compute queue that hangs leaves the ring alone, as far as the kernel module goes. Whether the card does too is one of the things to find out, and so is how much a busy compute queue slows the desktop.
+
+`ci/gfx12_sim.sh` runs the setup against a simulated card, also one whose queues don't poll, don't run at all, or can't run shaders. `ci/kernel/turns_test.sh` runs the kernel's part: beside a program with 4 s command buffers and an app with 5 ms ones, the slowest frame of the simulated desktop is done after 5.8 ms. That simulation doesn't slow the ring down when a compute queue is busy, and a card will.
