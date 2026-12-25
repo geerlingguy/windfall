@@ -112,7 +112,7 @@ metal/build.sh
 On the Pi, after `sudo ./windfall-amdgpu gfx-init --fw polaris-fw`:
 
 ```
-./polaris-metal-test PectinPolaris.bundle
+./polaris-metal-test
 ```
 
 or, with the bundle installed in `/Library/GPUBundles` and a kernel built
