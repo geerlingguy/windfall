@@ -15,12 +15,18 @@ dir=$(dirname "$tool")
 name=./$(basename "$tool")
 cd "$dir" || exit 1
 fw=firmware # a Navi card sets modes through its own firmware
+# `desk-agent.sh install --connector "2 1920x1080@60"`: only this connector, and the mode (default edid)
+port="" mode=edid
+if [ -f "$HOME/Library/Application Support/windfall/connector" ]; then
+    read -r port mode <"$HOME/Library/Application Support/windfall/connector" || true
+    : "${mode:=edid}"
+fi
 
 pick() {
     # Prints the indexes of the connectors with a display, space separated. A "!" follows a DisplayPort monitor that
     # does not receive the card's link: one that was pulled, even for a moment, has forgotten it.
-    sudo "$name" info 2>/dev/null | awk '
-        function put() { if (known && (mon || (high && !dp))) out = out (out ? " " : "") idx lost }
+    sudo "$name" ${port:+--connector "$port"} info 2>/dev/null | awk -v port="$port" '
+        function put() { if (known && (port == "" || idx == port) && (mon || (high && !dp))) out = out (out ? " " : "") idx lost }
         /^Connector [0-9]+:/ {
             put()
             idx = $2; sub(":", "", idx); known = ($0 ~ /HDMI|DVI|DisplayPort/); dp = ($0 ~ /DisplayPort/)
@@ -41,8 +47,8 @@ modeset_all() {
     done
     crtc=0
     for c in $1; do
-        echo "$(date '+%H:%M:%S') display on connector $c: CRTC $crtc, its preferred mode"
-        sudo "$name" modeset --fw "$fw" --connector "$c" --crtc "$crtc" --mode edid || return 1
+        echo "$(date '+%H:%M:%S') display on connector $c: CRTC $crtc, mode $mode"
+        sudo "$name" modeset --fw "$fw" --connector "$c" --crtc "$crtc" --mode "$mode" || return 1
         crtc=$((crtc + 1))
     done
 }
@@ -87,7 +93,7 @@ while :; do
     started=$(date +%s)
     # --scanout costs WindowServer nothing; older kernels lack it, so fall back to screen capture.
     if [ $scanout_only = 1 ]; then
-        sudo "$name" desktop --fps 60 --scanout &
+        sudo "$name" ${port:+--connector "$port"} desktop --fps 60 --scanout &
     else
         { sudo "$name" desktop --fps 60 --scanout || sudo "$name" desktop --fps 60 --capture-main; } &
     fi
