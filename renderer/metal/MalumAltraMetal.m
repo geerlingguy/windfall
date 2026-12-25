@@ -26,6 +26,7 @@ typedef struct { NSUInteger width, height, depth; } MTLSize;
 typedef struct { MTLOrigin origin; MTLSize size; } MTLRegion;
 typedef struct { NSUInteger location, length; } NSRange;
 typedef struct { NSUInteger size, align; } MTLSizeAndAlign;
+typedef struct { NSUInteger accelerationStructureSize, buildScratchBufferSize, refitScratchBufferSize; } MTLAccelerationStructureSizes;
 typedef struct { double red, green, blue, alpha; } MTLClearColor;
 typedef struct { double originX, originY, width, height, znear, zfar; } MTLViewport;
 typedef struct { NSUInteger x, y, width, height; } MTLScissorRect;

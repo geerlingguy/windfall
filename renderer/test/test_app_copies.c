@@ -5,24 +5,11 @@
  * leave the same bytes in the app's memory after each. Built and run by test_app_copies.sh.
  *   test_app_copies GPUD DIR SEED ROUNDS      DIR has add.air, corner.air, plain.air, member.air, answers.air, detail.air and the rest
  */
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
 #include <math.h>
-#include <signal.h>
-#include <linux/futex.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
-#include "malum_app_proto.h"
+#define ARENA_BYTES (4u << 20)
+#include "app_side.h"
 
 enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT };
-#define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -31,73 +18,6 @@ static const uint64_t at[BUFS] = {0, 3u << 20, (3u << 20) + 65536, (3u << 20) + 
 static const uint64_t size[BUFS] = {(2u << 20) + 4096, 10007, 65536, 65536, STRIDE * H + 256};
 enum { BIG, ODD, SMALL, POINTS, WINDOW };
 
-struct side {
-    struct ma_ctl *ctl;
-    uint8_t *data, *mem;
-    pid_t pid;
-    int id;
-};
-static uint8_t req[1 << 20];
-static uint32_t len;
-static void *add(uint32_t type, size_t n) {
-    struct ma_cmd *c = memset(req + len, 0, n);
-    *c = (struct ma_cmd){type, (uint32_t)n};
-    len += (uint32_t)((n + 7) & ~7ul);
-    return c;
-}
-static uint8_t *shared(int id, size_t n) {
-    char path[64];
-    snprintf(path, sizeof path, "/dev/shm/malum-app-%d", id);
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0 || ftruncate(fd, (off_t)n)) exit((perror(path), 1));
-    uint8_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    return p == MAP_FAILED ? NULL : p;
-}
-static void unshare(int id) {
-    char path[64];
-    snprintf(path, sizeof path, "/dev/shm/malum-app-%d", id);
-    unlink(path);
-}
-static void start(struct side *s, const char *gpud, int id, int copies) {
-    s->id = id;
-    s->ctl = (void *)shared(id, MA_DATA + (size_t)MA_DATA_SIZE);
-    s->mem = shared(id + 1, ARENA_BYTES);
-    s->data = (uint8_t *)s->ctl + MA_DATA;
-    s->ctl->pid = (uint32_t)getpid();
-    s->ctl->version = MA_VERSION;
-    s->ctl->magic = MA_MAGIC;
-    if (!(s->pid = fork())) {
-        char name[16];
-        snprintf(name, sizeof name, "%d", id);
-        setenv("RWA_SOFTWARE", "1", 1);
-        setenv("MALUM_APP_WARM", "0", 1);
-        if (copies) setenv("MALUM_APP_COPIES", "1", 1);
-        execl(gpud, gpud, "--serve", name, NULL);
-        _exit(1);
-    }
-}
-static int post(struct side *s) {
-    memcpy(s->data, req, len);
-    s->ctl->len = len;
-    uint32_t was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE), want = s->ctl->req + 1;
-    __atomic_store_n(&s->ctl->req, want, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &s->ctl->req, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
-    while ((was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE)) != want) {
-        struct timespec t = {0, 100000000};
-        syscall(SYS_futex, &s->ctl->rep, FUTEX_WAIT, was, &t, NULL, 0);
-        int st;
-        if (waitpid(s->pid, &st, WNOHANG) == s->pid) return printf("the renderer died (status %x)\n", st), 2;
-    }
-    return s->ctl->status ? printf("refused: %s\n", s->ctl->err), 1 : 0;
-}
-static uint32_t rnd(uint32_t n) { return (uint32_t)(((uint64_t)rand() * n) / ((uint64_t)RAND_MAX + 1)); }
-
-static void code(struct ma_code *c, const char *vs, uint32_t vl, const char *fs, uint32_t fl) {
-    c->vs_len = vl, c->fs_len = fl;
-    snprintf(c->vs, sizeof c->vs, "%s", vs);
-    if (fs) snprintf(c->fs, sizeof c->fs, "%s", fs);
-}
 static void setup(uint32_t surface, uint8_t (*air)[65536], const uint32_t *n) {
     len = 0;
     struct ma_arena *a = add(MA_ARENA, sizeof *a);
