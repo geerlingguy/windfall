@@ -1550,6 +1550,7 @@ static void app_handler(id **list, int *n, id b) {
 /* ---- pipelines ---- */
 #include "malum_app_gl.h"
 #include "malum_app_window.h"
+#include "malum_app_reflect.h"
 /* a pipeline request: head, the stages' code, then the linked functions' */
 static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, id linked2, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
@@ -1758,7 +1759,14 @@ static id app_new_args(id self, SEL sel, NSUInteger i) {
 }
 static id app_new_args_reflect(id self, SEL sel, NSUInteger i, id *r) {
     if (!app_ours(self)) return gAppNewArgsReflect(self, sel, i, r);
-    if (r) *r = nil;
+    if (r) {
+        id all = app_bindings([self device], self, nil);
+        *r = nil;
+        for (NSUInteger k = 0; k < [all count] && !*r; k++) {
+            MalumAppBinding *b = [all objectAtIndex:k];
+            if (!b->_t.kind && b->_t.index == i) *r = [[b retain] autorelease];
+        }
+    }
     return app_arguments([self device], self, i);
 }
 static void app_hook_functions(void) {
@@ -2053,18 +2061,18 @@ static struct ma_stencil app_stencil(id s) {
 }
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err]; }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    if (r) *r = nil;
-    return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
+    id p = [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
+    if (r) *r = p ? app_compute_reflection(self, fn, o) : nil;
+    return p;
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
     return [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
                   label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    if (r) *r = nil;
-    return [self newComputePipelineStateWithDescriptor:d error:err];
+    id p = [self newComputePipelineStateWithDescriptor:d error:err];
+    if (r) *r = p ? app_compute_reflection(self, app_o(d, "computeFunction"), o) : nil;
+    return p;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)err {
     struct ma_render_pipe m = {{MA_RENDER_PIPE, 0}};
@@ -2105,13 +2113,11 @@ static struct ma_stencil app_stencil(id s) {
     return p;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    id p = [self newRenderPipelineStateWithDescriptor:d error:err];
-    if (r) *r = p ? app_gl_reflection(self, d) : nil;
+    id p = [self newRenderPipelineStateWithDescriptor:d error:err], gl = p && r ? app_gl_reflection(self, d) : nil;
+    if (r) *r = gl ? gl : p ? app_render_reflection(self, d, o) : nil;
     return p;
 }
 - (id)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
     struct ma_tile_pipe m = {{MA_TILE_PIPE, 0}};
     id fn = app_o(d, "tileFunction"), all = app_o(d, "colorAttachments");
     if (r) *r = nil;
@@ -2129,9 +2135,11 @@ static struct ma_stencil app_stencil(id s) {
     if (p) {
         p->_pixel = pixel;
         p->_whole = app_b(d, "threadgroupSizeMatchesTileSize");
+        if (r) *r = app_render_reflection(self, d, o);
     }
     return p;
 }
+- (id)newArgumentEncoderWithBufferBinding:(MalumAppBinding *)b { return app_arguments(self, b ? b->_function : nil, b ? b->_t.index : 0); }
 /* the same, answered later */
 - (void)later:(void (^)(void))b {
     if (!_work) _work = dispatch_queue_create("org.malum.gpu.compile", nil);
@@ -2145,14 +2153,14 @@ static void app_invoke3(id blk, id a1, id a2, id a3) {
 }
 /* the handler may be a block on the caller's stack, which capturing as an object does not copy */
 #define APP_LATER2(decl, make) decl { id hc = [h copy]; [self later:^{ NSError *e = nil; id p = make; ravyn_invoke_block2(hc, p, e); [p release]; [hc release]; }]; }
-#define APP_LATER3(decl, make) decl { (void)o; id hc = [h copy]; [self later:^{ NSError *e = nil; id p = make; app_invoke3(hc, p, nil, e); [p release]; [hc release]; }]; }
+#define APP_LATER3(decl, make) decl { id hc = [h copy]; [self later:^{ NSError *e = nil; id r = nil, p = make; app_invoke3(hc, p, r, e); [p release]; [hc release]; }]; }
 APP_LATER2(- (void)newComputePipelineStateWithFunction:(id)f completionHandler:(id)h, [self newComputePipelineStateWithFunction:f error:&e])
 APP_LATER2(- (void)newComputePipelineStateWithDescriptor:(id)d completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d error:&e])
 APP_LATER2(- (void)newRenderPipelineStateWithDescriptor:(id)d completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newComputePipelineStateWithFunction:(id)f options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithFunction:f error:&e])
-APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithTileDescriptor:d options:0 reflection:NULL error:&e])
+APP_LATER3(- (void)newComputePipelineStateWithFunction:(id)f options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithFunction:f options:o reflection:&r error:&e])
+APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d options:o reflection:&r error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d options:o reflection:&r error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithTileDescriptor:d options:o reflection:&r error:&e])
 @end
 
 /* names the only programs that get a device; "*" is all of them */

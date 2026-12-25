@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # An app's renderer that keeps copies of the app's memory, as on the graphics card, against one that uses it in place:
 # builds both on llvmpipe for Linux in WORKDIR (Malum's Mesa and patches; a few minutes the first time) and runs
-# test_app_copies with a few seeds, after test_app_streams, which counts the buffers that draws leave behind. Needs
-# clang, meson, ninja, bison, flex, mako and LLVM 21 (LLVM_CONFIG).
+# test_app_copies with a few seeds, after test_app_streams, which counts the buffers that draws leave behind, and
+# test_app_reflection. Needs clang, meson, ninja, bison, flex, mako and LLVM 21 (LLVM_CONFIG).
 # Usage: LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh WORKDIR [SEED...]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -13,7 +13,7 @@ mkdir -p "${1:?usage: $0 WORKDIR [SEED...]}"
 cd "$1"
 shift
 mesa=a2ca0acb9f3a830e9fb5d7063d753c3e8b71a8d1 air=14c2b4894156ecd74c9a6cb4854db53e2a293688 # as in altra-gpu/build.sh
-patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams}.patch)
+patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams,air-reflection}.patch)
 sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build
@@ -58,7 +58,7 @@ inc="-I$wf/renderer/metal/rwa -I$wf/renderer/metal -I$wf/compiler -Imesa/src/com
 for d in include src src/gallium/{include,auxiliary,winsys/sw,winsys,drivers} src/compiler src/compiler/nir; do inc+=" -Imesa/$d"; done
 for d in src src/util src/compiler src/compiler/nir src/gallium/auxiliary; do inc+=" -Ibuild/$d"; done
 echo 'int malum_appd(int, char **); int main(int c, char **v) { return malum_appd(c, v); }' > main.c
-for f in main.c mesa/src/compiler/air/air_metal.c "$wf/renderer/metal/rwa/malum_appd.c" "$wf/compiler/air_stitch.c" "$here/test_app_streams.c"; do
+for f in main.c mesa/src/compiler/air/air_metal.c "$wf/renderer/metal/rwa/malum_appd.c" "$wf/compiler/air_stitch.c" "$here/test_app_streams.c" "$here/test_app_reflection.c"; do
     eval "clang $defs -DTARGET_ALTRA=1 -DGALLIUM_LLVMPIPE -DGALLIUM_SOFTPIPE $inc -O2 -g -std=gnu11 -w -c '$f' -o '$(basename "$f" .c).o'"
 done
 llvm="$("$LLVM_CONFIG" --libdir)"
@@ -70,6 +70,7 @@ link() {
 }
 link main.o air_metal.o malum_appd.o air_stitch.o -o gpud
 link test_app_streams.o -o test_app_streams
+link test_app_reflection.o air_metal.o -o test_app_reflection
 # the shaders: a module each, from the parts of app_copies.ll
 for n in add corner plain member answers detail texel stencil staged shade tint ordered cubic row tile alias product fetch; do
     { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_copies.ll" | grep -v '^;;;'; } |
@@ -79,9 +80,17 @@ done
 # as the OpenGL layer's shaders are: the metadata names no address space
 { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n '/^;;; corner$/,/^;;; /p' "$here/app_copies.ll" | grep -v '^;;;'; } |
     sed 's/!"air.address_space", i32 [0-9], //' | "$("$LLVM_CONFIG" --bindir)/llvm-as" -o bare.air
+for n in vertex fragment kernel; do
+    sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_reflection.ll" | grep -v '^;;;' | "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "refl_$n.air"
+done
 clang -Wall -Wextra -O1 -I"$wf/renderer/metal" "$here/test_app_copies.c" -o test_app_copies
 [ $# -gt 0 ] || set -- 1 2 3 4 5 6 7 8
 rc=0
 RWA_SOFTWARE=1 ./test_app_streams . || rc=1
+# as Apple's Metal describes them, but for the vertex buffers, which the plug-in adds ("argument 0")
+if diff <(sed -n '/^== extra 1/,$p' "$here/app_reflection.txt" | grep -v '^==\|^options\|argument 0 ') \
+        <(./test_app_reflection vertex=refl_vertex.air fragment=refl_fragment.air kernel=refl_kernel.air); then
+    echo "the arguments of functions, as Apple's Metal says them: PASS"
+else rc=1; fi
 for seed in "$@"; do ./test_app_copies ./gpud . "$seed" 150 > run.log 2>&1 || rc=1; grep '^seed' run.log || cat run.log; done
 exit $rc

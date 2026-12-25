@@ -54,7 +54,8 @@ enum {
     MA_SWIZZLE, /* what shaders read from a texture or view, sent right after it */
     MA_TILE_PIPE, /* a tile function's pipeline: the reply is a compute pipeline's */
     MA_TILE,    /* dispatch one over the tiles of the current pass */
-    MA_LAST = MA_TILE,
+    MA_REFLECT, /* a function's arguments: a struct ma_args without its index; the reply is struct ma_reflected */
+    MA_LAST = MA_REFLECT,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -110,6 +111,16 @@ struct ma_args { struct ma_cmd h; uint32_t code_len, index; char name[128]; };
 struct ma_member { uint32_t id, kind, offset, size; }; /* kind: 0 buffer, 1 texture, 2 sampler, 3 a value, at offset */
 #define MA_MEMBERS 64u
 struct ma_args_info { uint32_t length, alignment, count, pad; struct ma_member member[MA_MEMBERS]; };
+/* what a pipeline's reflection says: `nodes` nodes and `names` bytes of names follow. Node 0 is empty, and its `next` is
+ * the first argument. This is air_reflect's format, in radeonsi/air-reflection.patch */
+struct ma_reflected { uint32_t nodes, names; };
+struct ma_node {
+    uint32_t next, child; /* the next argument or member; the first member, or an array's or pointer's element */
+    uint32_t name, type;  /* an offset into the names; MTLDataType */
+    uint32_t kind, index, offset, access, used; /* kind: MTLBindingType, or 0xffff for a vertex attribute */
+    uint32_t count, stride, index_stride, size, align, argument_buffer;
+    uint32_t texture_type, texture_data, depth;
+};
 struct ma_encode { struct ma_cmd h; uint32_t into, member, kind, id; uint64_t at, offset; }; /* at: in the argument buffer */
 struct ma_use { struct ma_cmd h; uint32_t id, write; };
 /* buffer 0 ends the count, as do a new pass and the command buffer's end; the result is 64 bits at offset */
