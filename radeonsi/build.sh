@@ -98,8 +98,13 @@ if [ "$(cat "$DRM/.revision" 2>/dev/null)" != "$DRM_COMMIT" ]; then
     DRM_ARCHIVE="$INPUTS/libdrm-$DRM_COMMIT.tar.gz" # kept: GitLab refuses CI's machines now and then (429)
     if [ ! -f "$DRM_ARCHIVE" ]; then
         mkdir -p "$INPUTS"
-        curl -fsSL --retry 6 --retry-delay 10 -o "$DRM_ARCHIVE.tmp" \
-            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
+        curl -fsSL --retry 2 --retry-delay 5 -o "$DRM_ARCHIVE.tmp" \
+            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz" || {
+            rm -rf "$ROOT/libdrm.git" # the same archive, made here: the limit is on GitLab's archives, not on git
+            git init -q --bare "$ROOT/libdrm.git"
+            git -C "$ROOT/libdrm.git" fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/libdrm.git "$DRM_COMMIT"
+            git -C "$ROOT/libdrm.git" archive --format=tar.gz --prefix=libdrm/ "$DRM_COMMIT" > "$DRM_ARCHIVE.tmp"
+        }
         mv "$DRM_ARCHIVE.tmp" "$DRM_ARCHIVE"
     fi
     gzip -dc "$DRM_ARCHIVE" > "$ROOT/libdrm.tar"
