@@ -104,16 +104,6 @@
  
     struct pipe_resource templ = {
        .target = target, .format = fmt->pipe,
-@@ -3460,5 +3468,9 @@
-     * its last owner left. Compressed ones can't be drawn into, and are always uploaded. */
-    if (strstr(device->screen->get_name(device->screen), "radeonsi") && !util_format_is_compressed(templ.format)) {
-       static const uint8_t zero[16];
-+      if (target == PIPE_BUFFER) { /* clear_texture crashes on one */
-+         device->pipe->clear_buffer(device->pipe, texture->res, 0, templ.width0, zero, 1);
-+         return texture;
-+      }
-       for (unsigned l = 0; l <= templ.last_level; l++) {
-          struct pipe_box box = {
 @@ -3773,6 +3781,22 @@
     return true;
  }
