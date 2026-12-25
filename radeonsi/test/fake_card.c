@@ -38,7 +38,8 @@
 static bool pi5;
 #define LOW_VRAM (2048ull << 20) /* low_vram_mib */
 static uint8_t *vram, *host;
-static uint64_t host_next;
+static uint64_t host_sizes[4]; /* the Pi 5's regions, HOST_APART from each other */
+#define HOST_APART (64ull << 20)
 static struct wf_block blocks[WF_MAX_BLOCKS];
 static uint32_t nblocks;
 static uint64_t in_low, in_low_most; /* what the program has below low_vram_mib */
@@ -64,7 +65,11 @@ static void *at(uint64_t va, uint64_t size, const char *what)
       return vram + (va - FB_MC);
    if (va >= 2ull << 20 && va + size <= LOW_VRAM)
       return vram + va;
-   if (va >= HOST_PA && va + size <= HOST_PA + HOST_BYTES)
+   if (pi5) {
+      for (unsigned i = 0; i < 4; i++)
+         if (va >= HOST_PA + i * HOST_APART && va + size <= HOST_PA + i * HOST_APART + host_sizes[i])
+            return host + (va - HOST_PA);
+   } else if (va >= HOST_PA && va + size <= HOST_PA + HOST_BYTES)
       return host + (va - HOST_PA);
    bad(what, va);
    return NULL;
@@ -404,7 +409,12 @@ int IOObjectRelease(unsigned object) { return (void)object, 0; }
 int IOConnectMapMemory64(unsigned c, uint32_t type, unsigned task, uint64_t *addr, uint64_t *size, uint32_t opt)
 {
    (void)c, (void)task, (void)opt;
-   if (type != WF_MAP_VRAM && type != (pi5 ? WF_MAP_HOSTALLOC : WF_MAP_HOST_WINDOW))
+   if (pi5 && type >= WF_MAP_HOSTALLOC && type < WF_MAP_HOSTALLOC + 4) {
+      *addr = (uintptr_t)host + (type - WF_MAP_HOSTALLOC) * HOST_APART;
+      *size = host_sizes[type - WF_MAP_HOSTALLOC];
+      return 0;
+   }
+   if (type != WF_MAP_VRAM && (pi5 || type != WF_MAP_HOST_WINDOW))
       return -1;
    *addr = (uintptr_t)(type == WF_MAP_VRAM ? vram : host);
    *size = type == WF_MAP_VRAM ? WINDOW_BYTES : HOST_BYTES;
@@ -439,11 +449,19 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
       wf_blocks_free(blocks, &nblocks, NULL, in[0], 0);
       count_low();
       return 0;
-   case WF_SEL_HOSTALLOC: /* one region is all radeonsi asks for */
-      if (!pi5 || host_next)
+   case WF_SEL_HOSTALLOC: { /* FAKE_CARD_HOST_MB: no region of the RAM is larger */
+      const char *most = getenv("FAKE_CARD_HOST_MB");
+      unsigned i = 0;
+      while (i < 4 && host_sizes[i])
+         i++;
+      if (!pi5 || i == 4 || in[0] > (most ? strtoull(most, NULL, 0) << 20 : 32ull << 20))
          return -1;
-      host_next = in[0];
-      out[0] = HOST_PA, out[1] = 0;
+      host_sizes[i] = in[0];
+      out[0] = HOST_PA + i * HOST_APART, out[1] = i;
+      return 0;
+   }
+   case WF_SEL_HOSTFREE:
+      host_sizes[in[0]] = 0;
       return 0;
    case WF_SEL_HOST:
       out[0] = HOST_PA, out[1] = HOST_BYTES;
