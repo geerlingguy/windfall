@@ -4227,6 +4227,18 @@ static int is_private(NSUInteger options) {
     };
     return s;
 }
+/* Metal's validation ends a program that builds a mesh pipeline if a count of 1 isn't supported */
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
+/* Not supported. Callers that check for a method before they call it (Rust's objc2) end the program without these. */
+- (id)newIndirectCommandBufferWithDescriptor:(id)desc maxCommandCount:(NSUInteger)count options:(NSUInteger)options {
+    (void)desc, (void)count, (void)options;
+    return nil;
+}
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type pixelFormat:(NSUInteger)format sampleCount:(NSUInteger)samples
+                          sparsePageSize:(NSInteger)page {
+    (void)type, (void)format, (void)samples, (void)page;
+    return MTLSizeMake(0, 0, 0);
+}
 /* offset and bytesPerRow of a texture on a buffer: 64 texels, and 256 bytes */
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format { return paco_linear_pitch_align((uint32_t)format); }
 - (NSUInteger)readWriteTextureSupport { return 2; /* MTLReadWriteTextureTier2: kernels load any format from its descriptor */ }

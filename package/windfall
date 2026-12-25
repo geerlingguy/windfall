@@ -4,7 +4,8 @@
 #
 #   sudo ./windfall install [--gfx-init "ARGS"]   install or update; ARGS: extra windfall-amdgpu gfx-init arguments
 #   windfall status
-#   sudo windfall mirror on | off                 show the desktop on the card's own HDMI port too
+#   sudo windfall mirror on [CONNECTOR [MODE]]    show the desktop on the card's own ports too, or on just that one
+#   sudo windfall mirror off
 #   sudo windfall desktop CARD.REC [PIPELINES]    let the card draw the desktop, with a recording of the card
 #   sudo windfall desktop on | off                on: with the last recording, or on a Navi card, which needs none
 #   windfall video COMMAND...                     run a program, such as ffmpeg, with the card's video encoder
@@ -226,25 +227,27 @@ start_card() {
     ./windfall-amdgpu gfx-init --fw firmware --card card.txt ${args[@]+"${args[@]}"} $(cat gfx-init.args 2>/dev/null || true)
 }
 
-mirror() { # on|off, for the user who ran sudo
+mirror() { # on [CONNECTOR [MODE]] | off, for the user who ran sudo
     local user=${SUDO_USER:?run it with sudo from the account whose desktop it is}
     case $1 in
     on)
         [ -x "$ROOT/windfall-amdgpu" ] || die "install Windfall first"
+        case ${2:-0} in *[!0-9]*) die "mirror on [CONNECTOR [MODE]], for example: mirror on 2 1920x1080@60" ;; esac
         # the login item reads the card's connectors and copies the picture as root, with nobody there to type a password
         mkdir -p "$(dirname "$SUDOERS")"
         printf '%s ALL=(root) NOPASSWD: /usr/local/windfall/windfall-amdgpu\n' "$user" >"$SUDOERS.new"
         chmod 440 "$SUDOERS.new"
         visudo -cqf "$SUDOERS.new" || { rm -f "${SUDOERS:?}.new"; die "cannot allow $user to run windfall-amdgpu"; }
         mv "$SUDOERS.new" "$SUDOERS"
-        sudo -H -u "$user" sh "$ROOT/desk-agent.sh" install /usr/local/windfall/windfall-amdgpu
+        sudo -H -u "$user" sh "$ROOT/desk-agent.sh" install ${2:+--connector "$2${3:+ $3}"} \
+            /usr/local/windfall/windfall-amdgpu
         echo "$user may now run windfall-amdgpu as root without a password; mirror off takes that back"
         ;;
     off)
         sudo -H -u "$user" sh "$ROOT/desk-agent.sh" uninstall
         rm -f "${SUDOERS:?}"
         ;;
-    *) die "mirror on | off" ;;
+    *) die "mirror on [CONNECTOR [MODE]] | off" ;;
     esac
 }
 
@@ -292,7 +295,7 @@ uninstall) need_root; uninstall_all ;;
 status) status ;;
 video) shift; video "$@" ;;
 start) need_root; start_card ;;
-mirror) need_root; mirror "${2:-}" ;;
+mirror) need_root; shift; mirror "${1:-}" "${2:-}" "${3:-}" ;;
 desktop) need_root; [ $# -ge 2 ] || die "desktop on | CARD.REC [PIPELINES] | off"; desktop "$2" "${3:-}" ;;
-*) sed -n '3,14s/^# \{0,1\}//p' "$self"; exit 2 ;;
+*) sed -n '3,15s/^# \{0,1\}//p' "$self"; exit 2 ;;
 esac
