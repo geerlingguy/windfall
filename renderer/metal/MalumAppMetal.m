@@ -1138,6 +1138,19 @@ APP_STAGE(Fragment, f)
                 instanceCount:(NSUInteger)ic {
     [self drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:ic baseVertex:0 baseInstance:0];
 }
+/* no tessellation: a pipeline with it is refused, and a caller that goes on anyway draws nothing */
+- (void)setTessellationFactorBuffer:(id)b offset:(NSUInteger)o instanceStride:(NSUInteger)n { (void)b; (void)o; (void)n; }
+- (void)setTessellationFactorScale:(float)f { (void)f; }
+- (void)drawPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
+      instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
+    (void)n; (void)s; (void)c; (void)b; (void)o; (void)i; (void)bi;
+    app_log("app: no tessellation: a draw of patches left out");
+}
+- (void)drawIndexedPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
+    controlPointIndexBuffer:(id)x controlPointIndexBufferOffset:(NSUInteger)xo instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
+    (void)n; (void)s; (void)c; (void)b; (void)o; (void)x; (void)xo; (void)i; (void)bi;
+    app_log("app: no tessellation: a draw of patches left out");
+}
 - (void)drawPrimitives:(NSUInteger)p indirectBuffer:(MalumAppBuffer *)b indirectBufferOffset:(NSUInteger)o {
     if (!b) return;
     [_cb keep:b wrote:0];
