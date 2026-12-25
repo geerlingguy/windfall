@@ -1,0 +1,1 @@
+device: Apple Paravirtual device, ray tracing 0, from render 0
