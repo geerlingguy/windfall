@@ -100,7 +100,7 @@
        r = !strcmp(n->part[1], "unorm2x16") ? nir_pack_unorm_2x16(&c->b, f)
          : !strcmp(n->part[1], "unorm4x8")  ? nir_pack_unorm_4x8(&c->b, f)
          : !strcmp(n->part[1], "snorm2x16") ? nir_pack_snorm_2x16(&c->b, f)
-@@ -839,7 +861,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -839,10 +861,17 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        if (bits == 1)
           r = src_float ? nir_fneu_imm(&c->b, x, 0.0) : nir_ine_imm(&c->b, x, 0);
        else if (dst_float && src_float)
@@ -108,8 +108,19 @@
 +         r = air_f2fN(&c->b, x, bits);
        else if (dst_float)
           r = src_signed ? nir_i2fN(&c->b, x, bits) : nir_u2fN(&c->b, x, bits);
-       else if (src_float)
-@@ -1108,10 +1130,11 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+-      else if (src_float)
++      else if (src_float && bits < 32) {
++         /* to the nearest value that the type has: a card's own conversion to 16 bits wraps around */
++         if (n->part[1][0] == 's')
++            r = nir_i2iN(&c->b, nir_iclamp(&c->b, nir_f2i32(&c->b, x), nir_imm_int(&c->b, -(1 << (bits - 1))),
++                                           nir_imm_int(&c->b, (1 << (bits - 1)) - 1)), bits);
++         else
++            r = nir_u2uN(&c->b, nir_umin_imm(&c->b, nir_f2u32(&c->b, x), (1u << bits) - 1), bits);
++      } else if (src_float)
+          r = n->part[1][0] == 's' ? nir_f2iN(&c->b, x, bits) : nir_f2uN(&c->b, x, bits);
+       else
+          r = src_signed ? nir_i2iN(&c->b, x, bits) : nir_u2uN(&c->b, x, bits);
+@@ -1108,10 +1137,11 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
  
     nir_atomic_op aop;
     bool negate = false;   /* sub: an add of the negation, as NIR has no atomic subtract */
@@ -125,7 +136,7 @@
     else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
     else if (!strcmp(op, "or")) aop = nir_atomic_op_ior;
     else if (!strcmp(op, "xor")) aop = nir_atomic_op_ixor;
-@@ -1122,7 +1145,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -1122,7 +1152,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
     if (!v)
        return false;
     if (negate)
@@ -134,7 +145,7 @@
     nir_def *r;
     if (shared) {
        r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
-@@ -1332,7 +1355,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1332,7 +1362,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        /* fm = 4 l4 + 2 l2 + l1, fn = 4 l3 + 2 l0 */
        nir_def *fm = nir_ior(&c->b, nir_iand_imm(&c->b, nir_ushr_imm(&c->b, self, 2), 4),
                              nir_iand_imm(&c->b, nir_ushr_imm(&c->b, self, 1), 3));
@@ -143,7 +154,7 @@
                              nir_ishl_imm(&c->b, nir_iand_imm(&c->b, self, 1), 1));
        if (!strcmp(what, "init_diag") || !strcmp(what, "init_filled")) {
           const struct air_type *rt = in->base.type;
-@@ -1436,7 +1459,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1436,7 +1466,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
                                         nir_shuffle(&c->b, nir_channel(&c->b, m[1], j), from_b)));
        }
        air_set(c, &in->base,
@@ -152,7 +163,7 @@
        return true;
     }
  
-@@ -3139,7 +3162,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -3139,7 +3169,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
         * and not mixed.
         */
        if (compare->bit_size != coord->bit_size)
@@ -161,7 +172,7 @@
     }
  
     /* Seven and not six: a compare sample in the gradient form carries a coordinate, a
-@@ -3173,7 +3196,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -3173,7 +3203,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
        if (t.grad) {
           ddx = air_get_ssa(c, in->operands[arg++]);
           ddy = air_get_ssa(c, in->operands[arg++]);
@@ -172,7 +183,7 @@
           if (!ddx || !ddy || !min_lod)
              return false;
           if (!t.no_offset) {
-@@ -3195,7 +3220,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -3195,7 +3227,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
              return false;
           arg++;
           level = air_get_ssa(c, in->operands[arg++]);
