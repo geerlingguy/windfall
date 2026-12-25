@@ -95,17 +95,16 @@
     default:
        UNREACHABLE("texture_type_name admitted a type this switch does not");
     }
-@@ -3374,7 +3380,8 @@
+@@ -3371,6 +3377,8 @@
+    texture->pretended_samples = pretend ? samples : 0;
+    texture->shader_read = read;
+    texture->shader_write = write;
++   if (target == PIPE_BUFFER)
++      width *= util_format_get_blocksize(fmt->pipe);
  
     struct pipe_resource templ = {
        .target = target, .format = fmt->pipe,
--      .width0 = width, .height0 = height, .depth0 = depth,
-+      .width0 = target == PIPE_BUFFER ? width * util_format_get_blocksize(fmt->pipe) : width,
-+      .height0 = height, .depth0 = depth,
-       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
-       .bind = bind, .usage = PIPE_USAGE_DEFAULT };
- 
-@@ -3773,6 +3780,22 @@
+@@ -3773,6 +3781,22 @@
     return true;
  }
  
@@ -128,7 +127,7 @@
  int
  rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                    const unsigned origin[3], const unsigned size[3], const void *bytes,
-@@ -3830,6 +3853,13 @@
+@@ -3830,6 +3854,13 @@
                           "into it", texture->format_name, texture->res->nr_samples);
        return -1;
     }
@@ -142,7 +141,7 @@
     level += texture->view_level;
     if (stencil_beside_depth(texture)) {
        if (!texture_box(texture, level, layer, origin, size, &box, why, why_size))
-@@ -3899,6 +3929,13 @@
+@@ -3899,6 +3930,13 @@
            texture->res->nr_samples);
        return -1;
     }
@@ -156,7 +155,7 @@
     level += texture->view_level;
     if (stencil_beside_depth(texture)) {
        if (!texture_box(texture, level, layer, origin, size, &box, why, why_size))
-@@ -5947,7 +5984,10 @@
+@@ -5947,7 +5985,10 @@
     if (!t->view) {
        struct pipe_sampler_view tmpl = { 0 };
        u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
@@ -168,7 +167,7 @@
           tmpl.u.tex.first_level = tmpl.u.tex.last_level = t->view_level;
        if (t->view_slices) {
           static const enum pipe_texture_target target[] = {
-@@ -6239,6 +6279,10 @@
+@@ -6239,6 +6280,10 @@
              .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? u_minify(t->res->depth0, level)
                                   : t->view_slices ? t->view_slice + t->view_slices : t->layers) - 1,
           };
@@ -179,7 +178,7 @@
           num_images = MAX2(num_images, r->index + 1);
           break;
        }
-@@ -6499,6 +6543,10 @@
+@@ -6499,6 +6544,10 @@
     enum pipe_format sf = src->res->format, df = dst->res->format;
     struct pipe_box box;
  
@@ -190,7 +189,7 @@
     src_level += src->view_level;
     dst_level += dst->view_level;
     if (src_level > src->res->last_level || dst_level > dst->res->last_level) {
-@@ -6574,6 +6622,10 @@
+@@ -6574,6 +6623,10 @@
     struct pipe_box box;
     unsigned depth = MAX2(size[2], 1u);
  
