@@ -138,6 +138,7 @@ struct ma_draw {
     uint64_t index_offset, indirect_offset;
     struct ma_stage v, f;
     float blend[4]; /* at the end: a plug-in from before it sends a shorter message */
+    uint32_t provoking_last, pad; /* flat inputs from the last vertex, not the first */
 };
 #define MA_DRAW_LEAST offsetof(struct ma_draw, blend)
 /* A compressed format's blocks, from Metal's pixel format numbers; false for every other format. The sizes are those of the

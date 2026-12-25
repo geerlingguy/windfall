@@ -1,0 +1,53 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -9505,12 +9505,14 @@
+    .line_width = 1.0f,                                                                                              \
+    .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT
+ 
++/* Metal takes a flat input from a primitive's first vertex (Metal Shading Language specification, [[flat]]). OpenGL
++ * takes it from the last, and its layer over Metal asks for that: rwa_draw.provoking_last */
+ static void *
+ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *why, size_t why_size)
+ {
+    struct pipe_context *pipe = render->device->pipe;
+    struct pipe_rasterizer_state key = {
+-      .half_pixel_center = 1, .bottom_edge_rule = 1,
++      .half_pixel_center = 1, .bottom_edge_rule = 1, .flatshade_first = !draw->provoking_last,
+       .clip_halfz = render->rast_halfz, .multisample = render->rast_multisample,
+       .scissor = draw->scissor != NULL,
+       .cull_face = draw->cull_mode == 1 ? PIPE_FACE_FRONT
+@@ -10079,12 +10081,12 @@
+    render->rast_multisample = samples > 1;
+    render->rast = device->pipe->create_rasterizer_state(device->pipe,
+       &(struct pipe_rasterizer_state){
+-         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
++         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1, .flatshade_first = 1,
+          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
+          .multisample = samples > 1, RWA_POINT_STATE(render) });
+    render->rast_scissor = device->pipe->create_rasterizer_state(device->pipe,
+       &(struct pipe_rasterizer_state){
+-         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
++         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1, .flatshade_first = 1,
+          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
+          .multisample = samples > 1, .scissor = 1, RWA_POINT_STATE(render) });
+    if (!render->blend || !render->dsa || !render->rast) {
+@@ -10815,7 +10817,7 @@
+       .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
+                      (uint8_t)(draw->stencil_reference[1] & 0xff) } });
+    void *rast = draw->scissor && render->rast_scissor ? render->rast_scissor : render->rast;
+-   if (draw->cull_mode || draw->winding || draw->fill_mode || draw->depth_clamp ||
++   if (draw->cull_mode || draw->winding || draw->fill_mode || draw->depth_clamp || draw->provoking_last ||
+        draw->depth_bias != 0.0f || draw->depth_slope_scale != 0.0f) {
+       rast = raster_state_for(render, draw, why, why_size);
+       if (!rast)
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -1521,6 +1521,8 @@
+ 
+ 	/* -setBlendColorRed:green:blue:alpha:, which Metal keeps on the encoder. */
+ 	float blend_color[4];
++
++	unsigned provoking_last; /* flat inputs come from the last vertex, as in OpenGL, and not from the first */
+ };
+ 
+ /* The pipeline on another device, sharing all but its shaders; refused for one that writes memory.

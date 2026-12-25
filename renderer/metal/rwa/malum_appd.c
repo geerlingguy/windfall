@@ -685,7 +685,8 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     dp->depth_stencil = ds ? ds->ds : NULL;
     dp->stencil_reference[0] = m->stencil_ref[0];
     dp->stencil_reference[1] = m->stencil_ref[1];
-    if (m->h.len >= sizeof *m) memcpy(dp->blend_color, m->blend, sizeof m->blend);
+    if (m->h.len >= offsetof(struct ma_draw, provoking_last)) memcpy(dp->blend_color, m->blend, sizeof m->blend);
+    if (m->h.len >= sizeof *m) dp->provoking_last = m->provoking_last;
     dp->vertex_streams = w->v.vs;
     dp->vertex_stream_count = p->ri.vertex_streams;
     dp->vertex_buffer_table = w->v.tab;
