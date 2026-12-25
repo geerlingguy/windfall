@@ -1119,7 +1119,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_COPY_BB] = sizeof(struct ma_copy), [MA_COPY_BT] = sizeof(struct ma_copy), [MA_COPY_TB] = sizeof(struct ma_copy),
         [MA_COPY_TT] = sizeof(struct ma_copy), [MA_FILL] = sizeof(struct ma_copy), [MA_MIPS] = sizeof(struct ma_copy),
         [MA_END] = sizeof *c, [MA_ARGS] = sizeof(struct ma_args), [MA_ENCODE] = sizeof(struct ma_encode),
-        [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible)};
+        [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible),
+        [MA_SWIZZLE] = sizeof(struct ma_swizzle)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1147,6 +1148,12 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     }
     case MA_TEXTURE: return make_texture(v);
     case MA_VIEW: return make_view(v);
+    case MA_SWIZZLE: {
+        const struct ma_swizzle *m = v;
+        struct obj *o = get(m->id, K_TEXTURE);
+        if (!o || !o->tex) return bad("a swizzle of no texture");
+        return rwa_texture_swizzle(o->tex, m->swizzle, why, sizeof why);
+    }
     case MA_SAMPLER: {
         const struct ma_sampler *m = v;
         struct obj *o = put(m->id, K_SAMPLER);

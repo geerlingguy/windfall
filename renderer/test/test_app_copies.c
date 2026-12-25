@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -236,7 +236,7 @@ static void app_writes(uint8_t *m, int first) {
 
 /* Kinds of textures that apps make: BC1 with mip levels, whose rows are of blocks, a stencil without depth, and views of
  * slices. What is written has to come back, and a texture that can't be made must only refuse what uses it. */
-enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32 };
+enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32, FOUR, SWAPPED, TWICE, ALPHA, GRAY };
 static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, uint32_t level, uint32_t w, uint32_t rows,
                   uint32_t bytes, uint8_t seed) {
     len = 0;
@@ -413,6 +413,54 @@ static int details(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
         return printf("levels of detail %u and %u instead of 128 and 191\n", t[2], t[1]), 1;
     return 0;
 }
+/* swizzled textures, a view of a swizzled one, and a vertex shader whose buffer names no address space. In a swizzle,
+ * red's comes last, and 0 to 5 are zero, one, red, green, blue and alpha */
+static int swizzles(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    static const uint8_t texel[4] = {10, 20, 30, 40}; /* BGRA */
+    static const struct { uint32_t id, of, swizzle; uint8_t bgra[4]; } t[] = {
+        {FOUR, 0, 0, {10, 20, 30, 40}}, {SWAPPED, FOUR, 0x02030405, {20, 10, 40, 30}},
+        {TWICE, SWAPPED, 0x02020401, {40, 20, 255, 40}}, {ALPHA, 0, 0x02000000, {0, 0, 0, 30}},
+        {GRAY, 0, 0x01020202, {30, 30, 30, 255}}};
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        len = 0;
+        if (!i) {
+            struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[7] + n[6]);
+            r->id = TEXEL, r->colors = 1, r->samples = 1;
+            r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+            code(&r->code, "corner", n[7], "texel", n[6]);
+            memcpy(r + 1, air[7], n[7]);
+            memcpy((uint8_t *)(r + 1) + n[7], air[6], n[6]);
+        }
+        if (t[i].of) {
+            struct ma_view *v = add(MA_VIEW, sizeof *v);
+            *v = (struct ma_view){v->h, t[i].id, t[i].of, 80, 0, 1, 0, 1, 2};
+        } else {
+            struct ma_texture *m = add(MA_TEXTURE, sizeof *m);
+            *m = (struct ma_texture){m->h, t[i].id, 80, 2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0};
+        }
+        if (t[i].swizzle) {
+            struct ma_swizzle *z = add(MA_SWIZZLE, sizeof *z);
+            z->id = t[i].id, z->swizzle = t[i].swizzle;
+        }
+        if (!t[i].of) {
+            struct ma_tex_io *w = add(MA_TEX_WRITE, sizeof *w + 4);
+            w->tex = t[i].id, w->stride = 4, w->size[0] = w->size[1] = w->size[2] = 1;
+            memcpy(w + 1, texel, 4);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_pass *p = add(MA_PASS, sizeof *p);
+        p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+        struct ma_draw *d = add(MA_DRAW, sizeof *d);
+        d->pipe = TEXEL, d->prim = 3, d->instances = 1, d->index_type = ~0u, d->count = 3;
+        d->v.buf[0].id = BUF0 + POINTS, d->f.tex[0] = t[i].id, d->f.smp[0] = TRILINEAR;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        const uint8_t *g = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2);
+        if (memcmp(g, t[i].bgra, 4))
+            return printf("swizzle %08x of texture %u reads as %u %u %u %u\n", t[i].swizzle, t[i].of, g[0], g[1], g[2], g[3]), 1;
+    }
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1},
@@ -449,10 +497,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail"};
-    static uint8_t air[6][65536];
-    uint32_t n[6];
-    for (int i = 0; i < 6; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare"};
+    static uint8_t air[8][65536];
+    uint32_t n[8];
+    for (int i = 0; i < 8; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -469,8 +517,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n)))
-            printf("textures of some kind, depths, blend colors, argument buffers or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n)))
+            printf("textures of some kind, depths, blend colors, argument buffers, swizzles or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
