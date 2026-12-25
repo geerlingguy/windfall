@@ -26,7 +26,12 @@ if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     mkdir -p mesa/src/compiler/air
     for f in air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c \
              air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h; do
-        curl -fsSL --retry 3 -o "mesa/src/compiler/air/$f" "https://raw.githubusercontent.com/elkir0/darwintv/$air/tools/gpu/air/$f"
+        [ -f "air-$air/$f" ] || { # kept too: the server answers bursts from CI with 503
+            mkdir -p "air-$air"
+            curl -fsSL --retry 6 --retry-delay 10 -o air.tmp "https://raw.githubusercontent.com/elkir0/darwintv/$air/tools/gpu/air/$f"
+            mv air.tmp "air-$air/$f"
+        }
+        cp "air-$air/$f" "mesa/src/compiler/air/$f"
     done
     for p in "${patches[@]:1}"; do patch -s -d mesa/src/compiler/air -p1 < "$p"; done
     echo "$sum" > mesa/.sum

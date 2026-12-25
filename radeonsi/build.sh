@@ -62,7 +62,7 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         # HakiOS's AIR front end as DarwinTV ships it (MIT), with Malum's changes (air.patch), built as src/compiler/air
         mkdir -p "$tmp/src/compiler/air"
         for f in $AIR_FILES; do
-            curl -fsSL --retry 3 -o "$tmp/src/compiler/air/$f" \
+            curl -fsSL --retry 6 --retry-delay 10 -o "$tmp/src/compiler/air/$f" \
                 "https://raw.githubusercontent.com/elkir0/darwintv/$AIR_COMMIT/tools/gpu/air/$f"
         done
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air.patch")
