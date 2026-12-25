@@ -17,7 +17,7 @@ FLAG=/Library/GPUBundles/windfall-desktop.on # WindowServer's sandbox lets it re
 LOG=/var/log/windfall-desktop.log
 # the card's firmware, a radeonsi recording from the card (its tiling tables and facts; a Navi card has card.txt from
 # gfx-init instead), and pipelines to build early
-FILES=(malum_gpud windfall-amdgpu polaris-fw card.rec pipelines.bin)
+FILES=(malum_gpud windfall-amdgpu firmware card.rec pipelines.bin)
 
 die() { echo "windfall-desktop: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run it with sudo"
@@ -81,16 +81,16 @@ run) # launchd's job
     if [ -x ./windfall ]; then # the package's command, which also starts the card at boot without this renderer
         ./windfall start || { sleep 5; exit 1; }
     elif ! ./windfall-amdgpu gfx-ready; then
-        ./windfall-amdgpu gfx-init --fw polaris-fw --tiling card.rec || { sleep 5; exit 1; }
+        ./windfall-amdgpu gfx-init --fw firmware --tiling card.rec || { sleep 5; exit 1; }
     fi
-    rm -f /private/tmp/malum-gpu.* /private/tmp/pectin_rx_scanout # another user's would be in the way
+    rm -f /private/tmp/malum-gpu.* /private/tmp/windfall_rx_scanout # another user's would be in the way
     q=/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib
     s=/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib
     m=/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSImage.framework/Versions/A/Resources/default.metallib
     # WindowServer's own account: the renderer needs no root, and both sides can replace the shared files
     exec sudo -n -u _windowserver /usr/bin/env RWA_RADEONSI=/dev/null AC_DRM_REPLAY="$ROOT/card.rec" \
-        AC_PECTIN_CARD="$ROOT/card.txt" \
-        AC_PECTIN_LOW32=0 AC_PECTIN_HEAP_MB=160 AC_PECTIN_GTT_MB=16 MALUM_GPU_MIRROR=1 \
+        AC_WINDFALL_CARD="$ROOT/card.txt" \
+        AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=160 AC_WINDFALL_GTT_MB=16 MALUM_GPU_MIRROR=1 \
         MESA_SHADER_CACHE_DIR="$ROOT/cache" "$ROOT/malum_gpud" "$q" "$ROOT/pipelines.bin" "$s" "$m"
     ;;
 on)

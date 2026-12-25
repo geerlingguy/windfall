@@ -4,7 +4,7 @@
  * the card's memory into one of the BGRA scanout buffers in VRAM ("WindowServer" below is that renderer), and the mirror
  * (amdgpu `desktop --scanout`, root) points the card's display at it at the next vertical blank.
  * No pixel crosses PCIe for the card's display. The Pi's own display gets the changed areas copied back by the
- * mirror, at a limited rate (/private/tmp/pectin_rx_scanout_nopi: not at all, it stays frozen).
+ * mirror, at a limited rate (/private/tmp/windfall_rx_scanout_nopi: not at all, it stays frozen).
  *
  * Two small shared files, one per writer, all little-endian:
  *   RV_RXS_PATH      written by WindowServer: the buffers and a ring of finished frames.
@@ -22,12 +22,12 @@
  * for the same Pi buffer, and never the one in 'pending'. It first stores the new frame number in owner[i], then
  * (after a full barrier) reads 'pending'; the mirror stores 'pending', then reads owner[i] and drops the flip if
  * it changed. One of the two always sees the other. The mirror makes a new flip only after the last one latched. */
-#ifndef PECTIN_RX_SCANOUT_H
-#define PECTIN_RX_SCANOUT_H
+#ifndef WINDFALL_RX_SCANOUT_H
+#define WINDFALL_RX_SCANOUT_H
 #include <stdint.h>
 
-#define RV_RXS_PATH "/private/tmp/pectin_rx_scanout"
-#define RV_RXS_ACK_PATH "/private/tmp/pectin_rx_scanout_ack"
+#define RV_RXS_PATH "/private/tmp/windfall_rx_scanout"
+#define RV_RXS_ACK_PATH "/private/tmp/windfall_rx_scanout_ack"
 #define RV_RXS_MAGIC 0x53585250u     /* "PRXS" */
 #define RV_RXS_ACK_MAGIC 0x4b585250u /* "PRXK" */
 #define RV_RXS_VERSION 2u

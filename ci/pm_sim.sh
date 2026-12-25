@@ -15,8 +15,8 @@ amd="$linux/drivers/gpu/drm/amd"
 # libc defines __BIG_ENDIAN, which atom-types.h takes for a big-endian host: as in build.sh.
 pminc="-DATOM_BIG_ENDIAN=0 -I$here/pm/shim -I$here/pm -I$amd/pm/powerplay/inc -I$amd/pm/powerplay/hwmgr -I$amd/pm/powerplay/smumgr"
 pminc="$pminc -I$amd/include -I$amd/include/asic_reg -I$linux/include"
-for src in "$amd"/pm/powerplay/hwmgr/*.c "$amd"/pm/powerplay/smumgr/*.c "$here"/pm/pectin_pm.c \
-    "$here"/pm/pectin_pm_dump.c "$here"/pm/stubs_other.c "$here"/pm/pm_sim.c; do
+for src in "$amd"/pm/powerplay/hwmgr/*.c "$amd"/pm/powerplay/smumgr/*.c "$here"/pm/windfall_pm.c \
+    "$here"/pm/windfall_pm_dump.c "$here"/pm/stubs_other.c "$here"/pm/pm_sim.c; do
     # shellcheck disable=SC2086
     $cc -std=gnu11 -O2 -w $pminc -c "$src" -o "$obj/pm_$(basename "$src" .c).o"
 done

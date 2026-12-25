@@ -18,7 +18,7 @@ git checkout b9a53082df8e6e95a979919c80d7e5118435c8ef
 git apply ../windfall/metal/metal2vulkan/corpus-metal.patch
 cargo build --release -p metal2vulkan-validation --bin corpus-metal
 
-export M2V_METAL_DEVICE=MalumAppDevice # or PectinPolarisDevice
+export M2V_METAL_DEVICE=MalumAppDevice # or WindfallDevice
 target/release/corpus-metal --identity # prints the device it found, and runs nothing on it
 
 cases=../windfall/metal/metal2vulkan/cases.py

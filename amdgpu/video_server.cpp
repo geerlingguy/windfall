@@ -133,7 +133,7 @@ private:
 
     const VideoHost &host_;
     std::mutex mutex_; // the block, and everything below
-    std::unique_ptr<pectin::amdgpu::VideoBlock> block_;
+    std::unique_ptr<windfall::amdgpu::VideoBlock> block_;
     unsigned streams_ = 0;
     bool stuck_ = false;
     Clock::time_point last_ = Clock::now();

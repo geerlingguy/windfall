@@ -5,7 +5,7 @@
 #include "smumgr.h"
 #include "smu7_hwmgr.h"
 #include "polaris10_smumgr.h"
-#include "pectin_pm.h"
+#include "windfall_pm.h"
 
 #define BE32(x) __builtin_bswap32(x)
 #define BE16(x) __builtin_bswap16(x)
@@ -17,7 +17,7 @@ static void dep(const char *what, const struct phm_ppt_v1_clock_voltage_dependen
     printf("\n");
 }
 
-void pectin_pm_dump(struct pp_hwmgr *hwmgr) {
+void windfall_pm_dump(struct pp_hwmgr *hwmgr) {
     const struct phm_ppt_v1_information *ti = (const struct phm_ppt_v1_information *)hwmgr->pptable;
     const struct polaris10_smumgr *smu = (const struct polaris10_smumgr *)hwmgr->smu_backend;
     const struct smu7_hwmgr *data = (const struct smu7_hwmgr *)hwmgr->backend;

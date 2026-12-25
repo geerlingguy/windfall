@@ -1,7 +1,7 @@
 #pragma once
 #include "kshim.h"
 struct pci_dev { uint16_t device, subsystem_vendor, subsystem_device; uint8_t revision; };
-struct atom_context { uint8_t *bios; void *pectin; };
+struct atom_context { uint8_t *bios; void *windfall; };
 struct amdgpu_dpm_thermal {
     int min_temp, max_temp, edge_min_temp, sw_ctf_threshold, min_mem_temp, max_mem_crit_temp, max_mem_emergency_temp,
         min_hotspot_temp, max_hotspot_crit_temp, max_hotspot_emergency_temp, max_edge_emergency_temp;
@@ -19,7 +19,7 @@ struct amdgpu_clock { struct amdgpu_clock_spll spll; };
 struct amdgpu_device {
     uint32_t family;
     struct amdgpu_clock clock;
-    void *pectin;
+    void *windfall;
     struct pci_dev *pdev;
     int asic_type;
     struct amdgpu_mode_info mode_info;

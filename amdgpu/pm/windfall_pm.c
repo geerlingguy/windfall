@@ -22,7 +22,7 @@
  *   Pi 5, x8 for the RX 460, x16 for the RX 580 on the Altra), as amdgpu's
  *   platform cap does; the SMC's link levels must not ask for another width.
  */
-#include "pectin_pm.h"
+#include "windfall_pm.h"
 #include "amdgpu.h"
 #include <drm/amdgpu_drm.h>
 #include "amd_pcie.h"
@@ -48,17 +48,17 @@ int smu7_init_function_pointers(struct pp_hwmgr *hwmgr);
 int hwmgr_early_init(struct pp_hwmgr *hwmgr);
 int hwmgr_sw_init(struct pp_hwmgr *hwmgr);
 
-struct pectin_cgs {
+struct windfall_cgs {
     struct cgs_device base;
-    const struct pectin_pm_host *host;
+    const struct windfall_pm_host *host;
 };
 
-static const struct pectin_pm_host *g_host;
+static const struct windfall_pm_host *g_host;
 
 void pm_udelay(unsigned us) { usleep(us); }
 
 static uint32_t rd(uint32_t r) { return g_host->rd(g_host->cookie, r); }
-static int g_trace; /* PECTIN_PM_TRACE=1: print every register write, to compare with what amdgpu sends */
+static int g_trace; /* WINDFALL_PM_TRACE=1: print every register write, to compare with what amdgpu sends */
 static void wr(uint32_t r, uint32_t v) {
     if (g_trace) printf("pm: w %05x %08x\n", r, v);
     g_host->wr(g_host->cookie, r, v);
@@ -97,7 +97,7 @@ static int cgs_fw(struct cgs_device *d, enum cgs_ucode_id type, struct cgs_firmw
     (void)d; (void)type; (void)info;
     return -EINVAL; /* firmware is loaded by gfx8.cpp */
 }
-static const struct cgs_ops pectin_cgs_ops = {cgs_rd, cgs_wr, cgs_rd_ind, cgs_wr_ind, cgs_fw};
+static const struct cgs_ops windfall_cgs_ops = {cgs_rd, cgs_wr, cgs_rd_ind, cgs_wr_ind, cgs_fw};
 
 /* ATOM entry points used by ppatomctrl.c */
 int amdgpu_atom_execute_table(struct atom_context *ctx, int index, uint32_t *params, int params_size) {
@@ -156,7 +156,7 @@ static struct amdgpu_device g_adev;
 static struct pci_dev g_pdev;
 static struct atom_context g_atom;
 static struct amd_pp_display_configuration g_display;
-static struct pectin_cgs g_cgs;
+static struct windfall_cgs g_cgs;
 static struct pp_hwmgr *g_hwmgr;
 
 /* FirmwareInfo usReferenceClock, as amdgpu_atombios_get_clock_info */
@@ -168,7 +168,7 @@ static uint32_t reference_clock(void) {
     return le16_to_cpu(fw->usReferenceClock);
 }
 
-void pectin_pm_dump(struct pp_hwmgr *hwmgr);
+void windfall_pm_dump(struct pp_hwmgr *hwmgr);
 
 /* What amdgpu reports for one 60 Hz display. 500 us of blank is less than any mode we set has (1080p60: 667), and
  * more than the 450 us under which smu7 stops switching memory clocks. */
@@ -215,7 +215,7 @@ static bool voltages_sane(struct pp_hwmgr *hwmgr) {
         for (unsigned i = 0; i < t[k]->count; ++i) {
             const unsigned mv = t[k]->entries[i].vddc;
             if (mv < 700 || mv > 1200) {
-                pectin_pm_dump(hwmgr);
+                windfall_pm_dump(hwmgr);
                 printf("pm: %s level %u (%u MHz) asks for %u mV, outside 700-1200 mV; not enabling DPM\n",
                        k ? "memory" : "engine", i, t[k]->entries[i].clk / 100, mv);
                 return false;
@@ -225,11 +225,11 @@ static bool voltages_sane(struct pp_hwmgr *hwmgr) {
     return true;
 }
 
-int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
+int windfall_pm_enable(const struct windfall_pm_host *host, int verbose) {
     (void)verbose;
     g_host = host;
-    g_trace = getenv("PECTIN_PM_TRACE") != NULL;
-    g_cgs.base.ops = &pectin_cgs_ops;
+    g_trace = getenv("WINDFALL_PM_TRACE") != NULL;
+    g_cgs.base.ops = &windfall_cgs_ops;
     g_cgs.host = host;
     g_pdev.device = host->device;
     g_pdev.revision = host->revision;
@@ -238,7 +238,7 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
     g_atom.bios = host->bios;
     g_adev.pdev = &g_pdev;
     g_adev.family = AMDGPU_FAMILY_VI;
-    const int chip = pectin_polaris_chip(host->device, host->revision);
+    const int chip = polaris_chip(host->device, host->revision);
     g_adev.asic_type = chip == 10 ? CHIP_POLARIS10 : chip == 12 ? CHIP_POLARIS12 : CHIP_POLARIS11;
     g_adev.mode_info.atom_context = &g_atom;
     g_adev.clock.spll.reference_freq = reference_clock();
@@ -394,7 +394,7 @@ int pectin_pm_enable(const struct pectin_pm_host *host, int verbose) {
                 printf("pm: engine limited to levels 0x%x (top %u MHz)\n", mask, top);
         }
     }
-    if (verbose) pectin_pm_dump(hwmgr);
+    if (verbose) windfall_pm_dump(hwmgr);
     printf("pm: DPM enabled\n");
     return 0;
 }

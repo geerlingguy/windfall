@@ -54,7 +54,7 @@
 
 namespace {
 
-const pectin_desktop::Target *g_target = nullptr;
+const windfall_desktop::Target *g_target = nullptr;
 bool g_gpu = false; // frames go by the target's copy_rects (GPU DMA)
 uint64_t g_frames = 0, g_pixels = 0, g_idle = 0, g_start_ms = 0;
 
@@ -90,10 +90,10 @@ void copy_rect(const uint8_t *base, size_t stride, uint32_t x, uint32_t y, uint3
 
 } // namespace
 
-@interface PectinFrameSink : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface WindfallFrameSink : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 
-@implementation PectinFrameSink
+@implementation WindfallFrameSink
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
     CFArrayRef infos = CMSampleBufferGetSampleAttachmentsArray(sample, false);
@@ -154,7 +154,7 @@ void copy_rect(const uint8_t *base, size_t stride, uint32_t x, uint32_t y, uint3
 }
 @end
 
-namespace pectin_desktop {
+namespace windfall_desktop {
 
 int run(const Target &target, double fps, bool left) {
     g_target = &target;
@@ -168,7 +168,7 @@ int run(const Target &target, double fps, bool left) {
             fprintf(stderr, "this macOS has no CGVirtualDisplay\n");
             return 1;
         }
-        dispatch_queue_t queue = dispatch_queue_create("pectin.amdgpu.desktop", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t queue = dispatch_queue_create("windfall.amdgpu.desktop", DISPATCH_QUEUE_SERIAL);
 
         // Mirroring the main display needs no virtual display: WindowServer would composite it for nothing.
         CGDirectDisplayID displayID = CGMainDisplayID();
@@ -259,7 +259,7 @@ int run(const Target &target, double fps, bool left) {
         config.minimumFrameInterval = CMTimeMake(1000, int32_t(fps * 1000));
         config.queueDepth = 3;
         config.showsCursor = YES;
-        PectinFrameSink *sink = [[PectinFrameSink alloc] init];
+        WindfallFrameSink *sink = [[WindfallFrameSink alloc] init];
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:sink];
         g_keep[1] = sink;
         g_keep[2] = stream;
@@ -341,4 +341,4 @@ int run(const Target &target, double fps, bool left) {
     }
 }
 
-} // namespace pectin_desktop
+} // namespace windfall_desktop

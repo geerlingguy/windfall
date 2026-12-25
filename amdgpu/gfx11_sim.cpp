@@ -34,12 +34,12 @@
 #include "pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_0.h"
 #include "pm/swsmu/inc/pmfw_if/smu_v13_0_0_ppsmc.h"
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; } // gfx8.cpp's; nothing here compiles kernels
 }
 
-extern pectin::amdgpu::VideoBlock *gfx11_sim_killed;
-pectin::amdgpu::VideoBlock *gfx11_sim_killed; // so that it doesn't count as a leak
+extern windfall::amdgpu::VideoBlock *gfx11_sim_killed;
+windfall::amdgpu::VideoBlock *gfx11_sim_killed; // so that it doesn't count as a leak
 
 namespace {
 
@@ -504,7 +504,7 @@ void make_firmware(const std::string &dir) {
 #include "navi_display_sim.inc"
 
 // Two sessions at once, whose streams ci/gfx11_sim.sh decodes; then a block that hangs, and a process that was killed.
-bool check_video(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir) {
+bool check_video(Card &c, const windfall::amdgpu::Bus &bus, const std::string &dir) {
     using namespace windfall::vcn;
     const auto fail = [](const char *what) { return printf("SIM: video: %s\n", what), false; };
     struct Stream { const char *name; Format f; std::unique_ptr<Encoder> encoder; Encoder::Buffers b; std::vector<uint8_t> out; uint64_t base; };
@@ -517,7 +517,7 @@ bool check_video(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir
     add("high.h264", f);
     f.hevc = 1, f.fpsNum = 30000, f.fpsDen = 1001, f.height = 714;
     add("main.hevc", f);
-    auto v = pectin::amdgpu::gfx11_video(bus, dir.c_str());
+    auto v = windfall::amdgpu::gfx11_video(bus, dir.c_str());
     if (!v || !c.video.running || v->interface() != 24) return fail("it does not start");
     const auto put = [&](uint64_t at, uint32_t x) { c.vram[at / 4] = x; };
     uint64_t next = 224u << 20;
@@ -567,22 +567,22 @@ bool check_video(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir
     }
     v.reset();
     if (c.video.sessions || c.video.powered || c.video.frames != 27) return fail("it does not stop");
-    if (!(v = pectin::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start again");
+    if (!(v = windfall::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start again");
     c.video.hang = true;
     if (v->run({0}) || v->run({0})) return fail("a hang is not noticed");
     v.reset();
     if (c.video.powered) return fail("a stuck block keeps its power");
     c.video.hang = false;
     // Killed: nobody has stopped it
-    if (!(v = pectin::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start after a hang");
-    auto second = pectin::amdgpu::gfx11_video(bus, dir.c_str());
+    if (!(v = windfall::amdgpu::gfx11_video(bus, dir.c_str()))) return fail("it does not start after a hang");
+    auto second = windfall::amdgpu::gfx11_video(bus, dir.c_str());
     const bool ok = second && c.video.powered;
     second.reset(), gfx11_sim_killed = v.release(); // its owner never stops it
     return ok && !c.video.powered;
 }
 
 // `windfall-amdgpu video` with two programs at once, one that goes away in the middle, and a block that hangs.
-bool check_video_server(Card &c, const pectin::amdgpu::Bus &bus, const std::string &dir) {
+bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::string &dir) {
     using namespace windfall;
     const auto fail = [](const char *what) { return printf("SIM: video service: %s\n", what), false; };
     const std::string path = dir + "/video.sock";
@@ -590,7 +590,7 @@ bool check_video_server(Card &c, const pectin::amdgpu::Bus &bus, const std::stri
     int starts = 0, result = -1;
     VideoHost host;
     host.vram = bus.vram, host.idleMs = 700;
-    host.start = [&] { return ++starts, pectin::amdgpu::gfx11_video(bus, dir.c_str()); };
+    host.start = [&] { return ++starts, windfall::amdgpu::gfx11_video(bus, dir.c_str()); };
     host.allocate = [&](uint64_t bytes, uint64_t &offset) {
         offset = 224u << 20;
         for (const auto &[at, size] : taken) {
@@ -679,8 +679,8 @@ void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v)
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "usage: gfx11_sim DIR\n"), 2;
     make_firmware(argv[1]);
-    if (pectin::amdgpu::gfx11_firmware_check(argv[1])) return printf("SIM FAIL: the firmware files\n"), 1;
-    pectin::amdgpu::Gfx10Vbios vbios{};
+    if (windfall::amdgpu::gfx11_firmware_check(argv[1])) return printf("SIM FAIL: the firmware files\n"), 1;
+    windfall::amdgpu::Gfx10Vbios vbios{};
     vbios.capability = 0x400;
     int failed = 0;
     const auto check = [&](const char *name, bool pass) {
@@ -689,33 +689,33 @@ int main(int argc, char **argv) {
     };
     for (int f = 0; f < kFaults; ++f) {
         Card card{Fault(f)};
-        const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
+        const windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
         printf("--- %s\n", kFaultNames[f]);
-        const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
+        const int r = windfall::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {false, 150, 2000, 0});
         bool pass = !card.problems && (r == 0) == (f == NONE);
         if (f == NONE) pass = pass && card.dispatches == 3 && card.copies == 2;
         if (f == NONE)
-            pass = pass && card.memory == 96 && card.watts == 150 && !pectin::amdgpu::gfx11_status(bus) &&
-                   !pectin::amdgpu::gfx11_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
-                   !pectin::amdgpu::gfx11_reset(bus) && card.reset;
+            pass = pass && card.memory == 96 && card.watts == 150 && !windfall::amdgpu::gfx11_status(bus) &&
+                   !windfall::amdgpu::gfx11_clocks(bus, -1, INT_MAX, -1) && card.memory == 1124 && !card.problems &&
+                   !windfall::amdgpu::gfx11_reset(bus) && card.reset;
         if (f >= NO_FAN) pass = pass && !card.features; // no clocks above the boot clocks without every limit
         check(kFaultNames[f], pass);
     }
     { // Looking at a card that is only posted must not touch its graphics engine.
         Card card{NONE};
-        const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
-        check("the state of a card that is only posted", !pectin::amdgpu::gfx11_status(bus) && !card.problems);
-        const int r = pectin::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {true, 0, 0, 0});
+        const windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
+        check("the state of a card that is only posted", !windfall::amdgpu::gfx11_status(bus) && !card.problems);
+        const int r = windfall::amdgpu::gfx11_ring_test(bus, argv[1], vbios, {true, 0, 0, 0});
         check("a refused start without power management", r && !card.problems && !card.features && !card.dispatches);
     }
     { // What the kernel and radeonsi get
         Card card{NONE};
-        pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
+        windfall::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7470, 0};
         bus.hostBus = 0xa4c00000, bus.hostBytes = 768ull << 20;
-        pectin::amdgpu::Handoff h{};
+        windfall::amdgpu::Handoff h{};
         const std::string path = std::string(argv[1]) + "/card";
         vbios.refClock = 10000;
-        bool pass = !pectin::amdgpu::gfx11_init(bus, argv[1], vbios, {}, h) && h.gfx == 11 && h.fbMc == kFbMc &&
+        bool pass = !windfall::amdgpu::gfx11_init(bus, argv[1], vbios, {}, h) && h.gfx == 11 && h.fbMc == kFbMc &&
                     h.clientOffset + h.clientBytes <= std::min(kBar, card.tmrAt) && h.vramMiB == kMem >> 20 &&
                     *card.at(kFbMc + h.fenceOffset) == h.fence;
         // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
@@ -725,7 +725,7 @@ int main(int argc, char **argv) {
         pass = pass && (*card.at(table + (bus.hostBus >> 21) * 8) & ~0xf80u) == (uint32_t(bus.hostBus) | 0x77);
         // Array 3 is off, and with it its two render backends
         card.reg[REG(GC, CC_GC_SA_UNIT_DISABLE)] = 1u << 3 << CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
-        pass = pass && pectin::amdgpu::gfx11_write_card(bus, argv[1], vbios, path.c_str()) && !card.problems;
+        pass = pass && windfall::amdgpu::gfx11_write_card(bus, argv[1], vbios, path.c_str()) && !card.problems;
         std::string text;
         if (FILE *in = fopen(path.c_str(), "r")) {
             for (int c; (c = fgetc(in)) != EOF;) text += char(c);
@@ -736,10 +736,10 @@ int main(int argc, char **argv) {
             if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
         check("the hand-over to the kernel", pass && !card.problems);
         Card pi{NONE}; // the Pi 5's RAM: 16 GiB from 64 GiB on the bus, so more of VRAM has 32-bit addresses
-        pectin::amdgpu::Bus piBus = bus;
+        windfall::amdgpu::Bus piBus = bus;
         piBus.cookie = &pi, piBus.vram = reinterpret_cast<volatile uint8_t *>(pi.vram.data());
         piBus.hostBus = 1ull << 36, piBus.hostBytes = 16ull << 30;
-        pass = !pectin::amdgpu::gfx11_init(piBus, argv[1], vbios, {}, h) && !pi.problems &&
+        pass = !windfall::amdgpu::gfx11_init(piBus, argv[1], vbios, {}, h) && !pi.problems &&
                pi.virt(1, 3ull << 30) == pi.at(kFbMc + (3ull << 30));
         for (const uint64_t at : {piBus.hostBus, piBus.hostBus + piBus.hostBytes - (2u << 20)})
             pass = pass && (*pi.at(table + (at >> 21) * 8) & ~0xf80u) == (uint32_t(at) | 0x77) && 

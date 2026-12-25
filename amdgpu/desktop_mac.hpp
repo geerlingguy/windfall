@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace pectin_desktop {
+namespace windfall_desktop {
 
 struct Target {
     volatile uint32_t *fb; // scanout surface in the VRAM aperture
@@ -24,4 +24,4 @@ struct Target {
 // Runs until Ctrl-C. Returns only on failure.
 int run(const Target &target, double fps, bool left);
 
-} // namespace pectin_desktop
+} // namespace windfall_desktop

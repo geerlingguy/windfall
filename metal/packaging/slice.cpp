@@ -10,7 +10,7 @@ int main(int argc, char** argv) try {
     std::vector<std::byte> bytes(input.tellg());
     input.seekg(0);
     input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-    pectin::metal::prepare_slice(bytes);
+    windfall::metal::prepare_slice(bytes);
     std::ofstream output(argv[2], std::ios::binary);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
