@@ -32,7 +32,7 @@ static struct {
 #define MA_ORDER_READER 100000000ull  /* and for an earlier reader, before writing */
 
 static void ma_order_changed(void) { /* with the lock */
-    gOrder.change++;
+    __atomic_add_fetch(&gOrder.change, 1, __ATOMIC_RELEASE); /* the sleepers look at it without the lock */
     if (gOrder.sleepers) MA_ORDER_WAKE(&gOrder.change);
 }
 /* at commit, in commit order; o and use stay until ma_order_done */
