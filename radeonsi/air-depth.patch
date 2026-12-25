@@ -1,0 +1,36 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -3643,6 +3643,15 @@
+    return true;
+ }
+ 
++/* Depth16Unorm, Depth32Float and Stencil8: a texel is one value, laid out as Metal's, so
++ * -replaceRegion: and -getBytes: can only mean that one (Chess finds the square under the
++ * pointer by reading a texel of its Depth32Float). */
++static bool
++one_aspect(enum pipe_format f)
++{
++   return f == PIPE_FORMAT_Z16_UNORM || f == PIPE_FORMAT_Z32_FLOAT || f == PIPE_FORMAT_S8_UINT;
++}
++
+ int
+ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+                   const unsigned origin[3], const unsigned size[3], const void *bytes,
+@@ -3662,7 +3671,7 @@
+     * filled by the pass's clear and by the draw -- so this declines rather than
+     * inventing an aspect argument no caller has asked for.
+     */
+-   if (format_is_depth_stencil(texture->res->format)) {
++   if (format_is_depth_stencil(texture->res->format) && !one_aspect(texture->res->format)) {
+       say(why, why_size, "writing texels into a %s texture: a depth or stencil texel has "
+                          "an aspect and this call has nowhere to name it. A depth "
+                          "attachment is filled by the render pass's clearDepth and by what "
+@@ -3728,7 +3737,7 @@
+       say(why, why_size, "nowhere to read a texture into");
+       return -1;
+    }
+-   if (format_is_depth_stencil(texture->res->format)) {
++   if (format_is_depth_stencil(texture->res->format) && !one_aspect(texture->res->format)) {
+       say(why, why_size, "reading texels out of a %s texture: it has %s, and the one answer "
+                          "this call can give would be whichever aspect the caller did not "
+                          "mean. rwa_depth_read takes a float per texel, a byte per texel, "

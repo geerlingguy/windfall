@@ -571,6 +571,16 @@ static int dispatch(const struct ma_dispatch *m) {
     pending = 1; /* with draw waits off, the dispatch no longer waits either: settle() before reading its buffers */
     return rwa_dispatch_buffers(p->cs, &r, b.tab, MA_BUFS, groups, m->size, why, sizeof why);
 }
+/* whether the pass is as large as this target: it is as large as its smallest one */
+static int covers(const struct obj *t) {
+    for (unsigned i = 0; i <= pass.colors; i++) {
+        const uint32_t id = i < pass.colors ? pass.color[i].tex : pass.depth;
+        const unsigned level = i < pass.colors ? pass.color[i].level : 0;
+        const struct obj *o = get(id, K_TEXTURE);
+        if (id && (!o || o->shape.width >> level < t->shape.width || o->shape.height >> level < t->shape.height)) return 0;
+    }
+    return 1;
+}
 static int begin_pass(const struct ma_pass *m) {
     pass = *m;
     if (pass.colors > 8) pass.colors = 8;
@@ -584,7 +594,7 @@ static int begin_pass(const struct ma_pass *m) {
         if (lost(pass.color[i].tex)) return bad(NO_TEXTURE);
         if (!t) continue;
         layer[i] = pass.color[i].slice += t->slice;
-        if (copies && t->texels && t->seen != cb_no && pass.color[i].clear && pass.colors == 1 && !pass.depth && !pass.stencil)
+        if (copies && t->texels && t->seen != cb_no && pass.color[i].clear && covers(t))
             t->seen = cb_no, t->known = 0; /* all of it is cleared: what the app has there isn't needed */
         if (tex_in(t)) return -1;
         tex_dirty(t);
@@ -592,7 +602,7 @@ static int begin_pass(const struct ma_pass *m) {
         memcpy(value[i], pass.color[i].color, sizeof value[i]);
         if (pass.color[i].clear) mask |= 1u << i;
     }
-    if (lost(pass.depth) || lost(pass.stencil)) return bad(NO_TEXTURE);
+    if (lost(pass.depth)) return bad(NO_TEXTURE);
     struct obj *d = get(pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
     if (d) depth = d->tex;
     if (!mask && !pass.clear_depth && !pass.clear_stencil) return 0;
@@ -625,7 +635,7 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
         w->level[i] = ps->color[i].level;
         w->layer[i] = ps->color[i].slice;
     }
-    if (lost(ps->depth) || lost(ps->stencil)) return bad(NO_TEXTURE);
+    if (lost(ps->depth)) return bad(NO_TEXTURE);
     struct obj *z = get(ps->depth ? ps->depth : ps->stencil, K_TEXTURE), *ds = get(m->depth_state, K_DEPTH);
     struct obj *ib = get(m->index, K_BUFFER), *ind = get(m->indirect, K_BUFFER);
     if (m->index_type != ~0u) {
