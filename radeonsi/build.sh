@@ -100,7 +100,8 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         # Results that differed from Apple's: rounding, atomics, stage-in, 16-bit colors, border colors, sample masks
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-results.patch")
         # Quad group functions, votes and the integer and math functions that the front end refused
-        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-functions.patch")
+        # git apply, because the Mac's patch puts hunks with an offset in the wrong place here
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-functions.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \
