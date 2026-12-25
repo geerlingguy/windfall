@@ -1,0 +1,606 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -1481,6 +1481,8 @@
+       modes |= nir_var_mem_shared;
+    if (flags & 4)
+       modes |= nir_var_image;
++   if (flags & 8) /* the imageblock: a tile's attachments, or threadgroup memory */
++      modes |= nir_var_image | nir_var_mem_shared;
+    if (!modes)
+       modes = nir_var_mem_shared;
+ 
+@@ -3114,6 +3116,69 @@
+    return true;
+ }
+ 
++/* air.load.implicit_imageblock.<type>(target, <2 x i16> pixel, sample, layer) and air.store.implicit_imageblock.<type>(
++ * value, ...): a pixel of the tile, in a color attachment of the pass. It is read and written where it is, so the format
++ * rounds what is written, as Metal's imageblock does. */
++static bool
++implicit_imageblock(struct air_ctx *c, const struct air_inst *in, bool store)
++{
++   const struct air_tile *tile = c->options ? c->options->tile : NULL;
++   nir_builder *b = &c->b;
++   uint64_t target, v;
++   const unsigned first = store ? 2 : 1;
++   const char *what = store ? "store" : "load";
++   if (!tile || in->num_operands < first + 4)
++      return air_error(c, "intrinsic: air.%s.implicit_imageblock outside a tile function", what);
++   if (!air_const_uint(in->operands[first], &target) || target >= 8)
++      return air_error(c, "intrinsic: air.%s.implicit_imageblock of an attachment the shader computes", what);
++   for (unsigned i = 2; i < 4; i++)
++      if (!air_const_uint(in->operands[first + i], &v) || v)
++         return air_error(c, "intrinsic: air.%s.implicit_imageblock of a sample or layer past the first", what);
++   const struct air_type *t = store ? in->operands[1]->type : in->base.type;
++   const unsigned comps = air_nir_components(t), bits = air_nir_bit_size(c, t);
++   nir_def *value = NULL;
++   if (store && !(value = air_get_ssa(c, in->operands[1])))
++      return false;
++   nir_def *at = air_get_ssa(c, in->operands[first + 1]);
++   if (!at)
++      return false;
++   if (!tile->bytes[target]) { /* the pass has no such attachment */
++      if (!store)
++         air_set(c, &in->base, air_val_ssa(c, nir_imm_zero(b, comps, bits)));
++      return true;
++   }
++   const unsigned slot = air_target_slot(c, target, false);
++   if (slot == ~0u)
++      return false;
++   nir_def *tg = nir_load_workgroup_id(b);
++   nir_def *origin = nir_vec2(b, nir_imul(b, nir_channel(b, tg, 0), imageblock_size(c, 0)),
++                              nir_imul(b, nir_channel(b, tg, 1), imageblock_size(c, 1)));
++   at = nir_pad_vector(b, nir_iadd(b, nir_u2u32(b, nir_trim_vector(b, at, 2)), origin), 4);
++   const bool srgb = tile->srgb >> target & 1;
++   const nir_alu_type type = air_type_is_float(t->kind == AIR_TYPE_VECTOR ? t->elem : t) ? nir_type_float32 : nir_type_uint32;
++   nir_def *zero = nir_imm_int(b, 0);
++   if (store) {
++      value = type == nir_type_float32 ? air_f2fN(b, value, 32) : nir_u2u32(b, value);
++      if (srgb)
++         value = nir_vec4(b, nir_format_linear_to_srgb(b, nir_channel(b, value, 0)),
++                          comps > 1 ? nir_format_linear_to_srgb(b, nir_channel(b, value, 1)) : nir_imm_float(b, 0),
++                          comps > 2 ? nir_format_linear_to_srgb(b, nir_channel(b, value, 2)) : nir_imm_float(b, 0),
++                          comps > 3 ? nir_channel(b, value, 3) : nir_imm_float(b, 1));
++      nir_image_store(b, nir_imm_int(b, slot), at, zero, nir_pad_vector(b, value, 4), zero,
++                      .image_dim = GLSL_SAMPLER_DIM_2D, .src_type = type, .access = ACCESS_COHERENT);
++      return true;
++   }
++   nir_def *texel = nir_image_load(b, 4, 32, nir_imm_int(b, slot), at, zero, zero,
++                                   .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = type, .access = ACCESS_COHERENT);
++   if (srgb)
++      texel = nir_vec4(b, nir_format_srgb_to_linear(b, nir_channel(b, texel, 0)),
++                       nir_format_srgb_to_linear(b, nir_channel(b, texel, 1)),
++                       nir_format_srgb_to_linear(b, nir_channel(b, texel, 2)), nir_channel(b, texel, 3));
++   texel = nir_trim_vector(b, texel, comps);
++   air_set(c, &in->base, air_val_ssa(c, type == nir_type_float32 ? air_f2fN(b, texel, bits) : nir_u2uN(b, texel, bits)));
++   return true;
++}
++
+ /* air.write_imageblock_slice_to_texture_2d.<coord>.<value>(tex, slice, i1, origin, size, dst,
+  * lod, i1, i32): the size.x by size.y pixels of one member of the block (the slice: a pixel's
+  * data pointer, imageblock_data at (0, 0) plus the member's offset) from origin on, written to
+@@ -3999,6 +4064,8 @@
+       return true;
+    }
+ 
++   if (n.num >= 2 && !strcmp(n.part[1], "implicit_imageblock") && (!strcmp(n.part[0], "load") || !strcmp(n.part[0], "store")))
++      return implicit_imageblock(c, in, n.part[0][0] == 's');
+    if (!strcmp(n.part[0], "imageblock_data"))
+       return imageblock_data(c, in);
+    /* air.get_imageblock_width / _height: the block is the threadgroup's, a pixel a thread
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1949,6 +1949,43 @@
+    simple_mtx_unlock(&registered_lock);
+ }
+ 
++/* the pipelines' color attachments of tile functions (rwa_tile_register), kept as the stage-ins are */
++struct registered_tile {
++   const uint8_t *bitcode;
++   size_t size;
++   unsigned format[8];
++};
++static struct registered_tile *registered_tiles;
++static unsigned num_registered_tiles;
++
++void
++rwa_tile_register(const void *bitcode, size_t size, const unsigned color_format[8])
++{
++   if (!bitcode || !size)
++      return;
++   simple_mtx_lock(&registered_lock);
++   const uint8_t *code = bitcode;
++   for (unsigned i = 0; i < num_registered_tiles;) {
++      struct registered_tile *old = &registered_tiles[i];
++      if (old->bitcode < code + size && code < old->bitcode + old->size)
++         *old = registered_tiles[--num_registered_tiles];
++      else
++         i++;
++   }
++   struct registered_tile *grown =
++      color_format ? realloc(registered_tiles, (num_registered_tiles + 1) * sizeof(*grown)) : NULL;
++   if (grown) {
++      registered_tiles = grown;
++      struct registered_tile *r = &registered_tiles[num_registered_tiles++];
++      r->bitcode = bitcode;
++      r->size = size;
++      memcpy(r->format, color_format, sizeof(r->format));
++   }
++   simple_mtx_unlock(&registered_lock);
++}
++
++static const struct air_tile *module_tile(void *mem_ctx, const void *bitcode);
++
+ /* the stage-in registered for these bytes, copied under mem_ctx, or NULL */
+ static const struct air_stage_in *
+ module_stage_in(void *mem_ctx, const void *bitcode)
+@@ -2926,6 +2963,29 @@
+    return NULL;
+ }
+ 
++/* what the translation needs of them, under mem_ctx, or NULL for a kernel that is no tile function */
++static const struct air_tile *
++module_tile(void *mem_ctx, const void *bitcode)
++{
++   struct air_tile *tile = NULL;
++   simple_mtx_lock(&registered_lock);
++   for (unsigned i = 0; i < num_registered_tiles && !tile; i++) {
++      const struct registered_tile *r = &registered_tiles[i];
++      if ((const uint8_t *)bitcode < r->bitcode || (const uint8_t *)bitcode >= r->bitcode + r->size)
++         continue;
++      tile = rzalloc(mem_ctx, struct air_tile);
++      for (unsigned k = 0; k < 8; k++) {
++         const struct rwa_pixel_format *fmt = r->format[k] ? pixel_format(r->format[k]) : NULL;
++         if (!fmt)
++            continue;
++         tile->bytes[k] = util_format_get_blocksize(fmt->pipe);
++         tile->srgb |= util_format_is_srgb(fmt->pipe) << k;
++      }
++   }
++   simple_mtx_unlock(&registered_lock);
++   return tile;
++}
++
+ /* The same, as this GPU can hold it: radeonsi has no stencil buffer without depth, so there Stencil8 is the stencil of
+  * a depth and stencil texture, whose depth nothing uses */
+ static const struct rwa_pixel_format *
+@@ -5029,6 +5089,7 @@
+       .constants = constants,
+       .num_constants = num_constants,
+       .stage_in = module_stage_in(compute->mem_ctx, bitcode),
++      .tile = module_tile(compute->mem_ctx, bitcode),
+       .linked = linked,
+       .num_linked = num_linked,
+    };
+@@ -5110,7 +5171,7 @@
+           * (air_to_nir.c), which is why the two are counted apart as well. (Another level
+           * of one is no slot the driver fills.)
+           */
+-         if (r->alias)
++         if (r->alias || r->target)
+             break;
+          compute->caps.textures = MAX2(compute->caps.textures, r->index + 1);
+          if (r->index < RWA_MAX_TEXTURES) {
+@@ -5715,8 +5776,8 @@
+    for (unsigned i = 0; i < info->num_resources; i++) {
+       const struct air_resource *r = &info->resources[i];
+ 
+-      if (r->unused)
+-         continue;      /* declared, never reached once translated: not required */
++      if (r->unused || r->target)
++         continue;      /* declared, never reached once translated: not required; an attachment: rwa_dispatch_tiles */
+ 
+       /*
+        * A MEMBER OF AN ARGUMENT BUFFER comes from the encoder's record and not from the
+@@ -6056,7 +6117,7 @@
+          case AIR_RESOURCE_TEXTURE:
+          case AIR_RESOURCE_IMAGE: {
+             unsigned src = r->alias ? r->alias_of : r->index;
+-            t = src < bindings->texture_count ? bindings->textures[src] : NULL;
++            t = !r->target && src < bindings->texture_count ? bindings->textures[src] : NULL;
+             break;
+          }
+          case AIR_RESOURCE_SAMPLER:
+@@ -6210,6 +6271,25 @@
+          break;
+ 
+       case AIR_RESOURCE_IMAGE: {
++         if (r->target) {
++            const struct rwa_tile_target *at = &bindings->targets[r->target - 1];
++            num_images = MAX2(num_images, r->index + 1);
++            if (!at->texture)
++               break;
++            const enum pipe_format own = TEXFMT(at->texture);
++            const unsigned bytes = util_format_get_blocksize(own);
++            images[r->index] = (struct pipe_image_view){
++               .resource = at->texture->res,
++               .format = !r->target_raw ? util_format_linear(own) : bytes == 1 ? PIPE_FORMAT_R8_UINT
++                         : bytes == 2 ? PIPE_FORMAT_R16_UINT : bytes == 4 ? PIPE_FORMAT_R32_UINT
++                         : bytes == 8 ? PIPE_FORMAT_R32G32_UINT : PIPE_FORMAT_R32G32B32A32_UINT,
++               .access = PIPE_IMAGE_ACCESS_READ_WRITE | PIPE_IMAGE_ACCESS_COHERENT,
++               .shader_access = PIPE_IMAGE_ACCESS_READ_WRITE | PIPE_IMAGE_ACCESS_COHERENT,
++               .u.tex.level = at->level + at->texture->view_level,
++               .u.tex.first_layer = at->slice, .u.tex.last_layer = at->slice,
++            };
++            break;
++         }
+          if (r->levels_read) {
+             views[r->index] = t ? texture_view(device, t, r->index, why, why_size) : null_view(device);
+             if (t && !views[r->index])
+@@ -6921,6 +7001,46 @@
+ }
+ 
+ int
++rwa_dispatch_tiles(struct rwa_compute *compute, const struct rwa_bindings *bindings,
++                   const struct rwa_buffer_bind *table, unsigned table_count,
++                   const unsigned tile[2], const unsigned threads[2], char *why, size_t why_size)
++{
++   const char *name = compute->info.entry_point ? compute->info.entry_point : "the shader";
++   unsigned width = 0, height = 0;
++
++   for (unsigned i = 0; i < 8; i++) {
++      const struct rwa_texture *t = bindings->targets[i].texture;
++      if (!t)
++         continue;
++      const unsigned level = bindings->targets[i].level + t->view_level;
++      if (t->res->nr_samples > 1 || t->res->target == PIPE_TEXTURE_3D || t->res->target == PIPE_BUFFER) {
++         say(why, why_size, "%s, a tile function, over a %s: color attachment %u", name,
++             t->res->nr_samples > 1 ? "multisampled texture" : "3D texture", i);
++         return -1;
++      }
++      const unsigned w = u_minify(t->res->width0, level), h = u_minify(t->res->height0, level);
++      width = width ? MIN2(width, w) : w;
++      height = height ? MIN2(height, h) : h;
++   }
++   for (unsigned i = 0; i < compute->info.num_resources; i++) {
++      const struct air_resource *r = &compute->info.resources[i];
++      if (r->target && !bindings->targets[r->target - 1].texture) {
++         say(why, why_size, "%s uses color attachment %u, which the pass does not have", name, r->target - 1);
++         return -1;
++      }
++   }
++   if (!width || !tile[0] || !tile[1]) {
++      say(why, why_size, "%s, a tile function, in a pass without a color attachment or a tile size", name);
++      return -1;
++   }
++   rwa_imageblock_size(compute, tile[0], tile[1]);
++   rwa_grid_threads(compute, NULL);
++   const unsigned groups[3] = { DIV_ROUND_UP(width, tile[0]), DIV_ROUND_UP(height, tile[1]), 1 };
++   const unsigned size[3] = { threads[0], threads[1], 1 };
++   return rwa_dispatch_buffers(compute, bindings, table, table_count, groups, size, why, why_size);
++}
++
++int
+ rwa_finish(struct rwa_device *device, char *why, size_t why_size)
+ {
+    return finish_or_say_why(device, false, "work", why, why_size);
+@@ -7164,8 +7284,8 @@
+          }
+          break;
+       case AIR_RESOURCE_IMAGE:
+-         if (r->alias)
+-            break;   /* (another level of an image: no slot a driver fills) */
++         if (r->alias || r->target)
++            break;   /* (a tile's attachment, or another level of an image: no slot a driver fills) */
+          *textures = MAX2(*textures, r->index + 1);
+          if (r->index < RWA_MAX_TEXTURES) {
+             slots[r->index].stored = true;
+@@ -7249,6 +7369,7 @@
+    const struct air_to_nir_options options = {
+       .constants = constants,
+       .num_constants = num_constants,
++      .tile = module_tile(mem_ctx, bitcode),
+       .linked = linked,
+       .num_linked = num_linked,
+    };
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -117,6 +117,11 @@
+ };
+ void rwa_stage_in_register(const void *bitcode, size_t size, const struct rwa_stage_in *stage_in);
+ 
++/* The kernel at `bitcode` is a tile function, whose pipeline has color attachments of these MTLPixelFormats (0: none):
++ * rwa_compute_create then makes a pipeline for rwa_dispatch_tiles. NULL: it is an ordinary kernel. As with
++ * rwa_stage_in_register, for the memory at `bitcode`. */
++void rwa_tile_register(const void *bitcode, size_t size, const unsigned color_format[8]);
++
+ /* Memory a shader can read and write, and the processor can too. The mapping is write
+  * combined, as the kernel makes it, so a driver has nothing to flush.
+  *
+@@ -640,6 +645,12 @@
+ 	unsigned texture_count;
+ 	struct rwa_sampler *const *samplers;
+ 	unsigned sampler_count;
++	const struct rwa_tile_target *targets;	/* a tile function's eight color attachments (rwa_dispatch_tiles) */
++};
++/* a color attachment of the pass: a level and a slice of a texture, or none */
++struct rwa_tile_target {
++	struct rwa_texture *texture;
++	unsigned level, slice;
+ };
+ 
+ /*
+@@ -731,6 +742,13 @@
+ 			 const unsigned groups[3], const unsigned group_size[3],
+ 			 char *why, size_t why_size);
+ 
++/* A tile function over the pass whose color attachments are bindings->targets (Metal's -dispatchThreadsPerTile:): a
++ * threadgroup of `threads` for each tile of `tile` pixels, the ones at the pass's edges whole as well. Attachments have
++ * one sample. What a function writes to a tile's pixels past the pass's edge is lost, and reading them gives zeros. */
++int rwa_dispatch_tiles(struct rwa_compute *compute, const struct rwa_bindings *bindings,
++                       const struct rwa_buffer_bind *table, unsigned table_count,
++                       const unsigned tile[2], const unsigned threads[2], char *why, size_t why_size);
++
+ /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
+ int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
+ /* Hand what was recorded so far to the GPU, without waiting: it starts while the rest of the frame comes in */
+--- a/air_private.h
++++ b/air_private.h
+@@ -212,6 +212,8 @@
+    /* specialised callees by what they were specialised on (spec_key): one translation per
+     * distinct resolution of the arguments rather than one per call site */
+    struct hash_table *spec_fns;
++   bool imageblock_aliased;    /* the explicit imageblock is the tile's color attachments (air_tile_copies) */
++   unsigned target_slot[8];    /* the image slot of each of them, one more than it; 0: none yet */
+    unsigned imageblock_base;   /* where the explicit imageblock starts in threadgroup memory */
+ 
+    /* The values a callee being translated takes from its caller beyond its arguments
+@@ -331,6 +333,8 @@
+ };
+ struct air_resource *air_image_alias(struct air_ctx *c, unsigned of);
+ struct air_loop { nir_block *head, *body, *exit; };
++/* the image slot of a tile's color attachment, taken when it is first used; ~0u and an error when there is none left */
++unsigned air_target_slot(struct air_ctx *c, unsigned target, bool raw);
+ void air_loop_head(struct air_ctx *c, struct air_loop *lp);
+ void air_loop_test(struct air_ctx *c, struct air_loop *lp, nir_def *go_on);
+ void air_loop_end(struct air_ctx *c, struct air_loop *lp);
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -1553,8 +1553,44 @@
+ }
+ 
+ static nir_def *
++tile_thread_index(struct air_ctx *c)
++{
++   nir_builder *b = &c->b; /* (llvmpipe has no load_local_invocation_index) */
++   nir_def *at = nir_load_local_invocation_id(b), *size = nir_load_workgroup_size(b);
++   return nir_iadd(b, nir_imul(b, nir_channel(b, at, 1), nir_channel(b, size, 0)), nir_channel(b, at, 0));
++}
++
++/* A tile function's threads are numbered by quads: 2x2 of them, left to right, then the next two rows, so that a quad's
++ * and a SIMD group's threads are neighbors in the tile (measured on an M3 Max, 2x2 to 16x16 threads). The place comes
++ * from the index: then the lanes are in that order on every GPU. */
++static nir_def *
++tile_thread_position(struct air_ctx *c)
++{
++   nir_builder *b = &c->b;
++   nir_def *i = tile_thread_index(c), *size = nir_load_workgroup_size(b);
++   nir_def *w = nir_channel(b, size, 0), *h = nir_channel(b, size, 1);
++   nir_def *quads = nir_ieq_imm(b, nir_iand_imm(b, nir_ior(b, w, h), 1), 0);
++   nir_def *two = nir_ishl_imm(b, w, 1), *in = nir_umod(b, i, two);
++   nir_def *qx = nir_iadd(b, nir_iand_imm(b, nir_ushr_imm(b, in, 1), ~1u), nir_iand_imm(b, i, 1));
++   nir_def *qy = nir_iadd(b, nir_ishl_imm(b, nir_udiv(b, i, two), 1), nir_iand_imm(b, nir_ushr_imm(b, i, 1), 1));
++   return nir_vec3(b, nir_bcsel(b, quads, qx, nir_umod(b, i, w)), nir_bcsel(b, quads, qy, nir_udiv(b, i, w)),
++                   nir_imm_int(b, 0));
++}
++
++static nir_def *
+ load_sysval(struct air_ctx *c, enum air_sysval sv)
+ {
++   if (c->options && c->options->tile) {
++      nir_def *at;
++      switch (sv) {
++      case AIR_SV_THREAD_POS_TG: return tile_thread_position(c);
++      case AIR_SV_THREAD_POS_GRID:
++         at = tile_thread_position(c);
++         return nir_iadd(&c->b, nir_imul(&c->b, nir_load_workgroup_id(&c->b), nir_load_workgroup_size(&c->b)), at);
++      case AIR_SV_THREAD_INDEX_TG: return tile_thread_index(c);
++      default: break;
++      }
++   }
+    switch (sv) {
+    case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
+    /* Metal's instance id counts from the base instance, GL's does not */
+@@ -1598,7 +1634,7 @@
+    /* a quad is four consecutive lanes of the SIMD group, as quad_shuffle and quad_broadcast take it */
+    case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+    /* the quad's place in the threadgroup: four threads a quad, in thread index order */
+-   case AIR_SV_QUAD_INDEX: return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 2);
++   case AIR_SV_QUAD_INDEX: return nir_ushr_imm(&c->b, air_thread_index(c), 2);
+    /* the primitive a fragment belongs to, counted in the draw as the vertex stage sees it */
+    case AIR_SV_PRIMITIVE_ID: return nir_load_primitive_id(&c->b);
+    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
+@@ -3787,11 +3823,16 @@
+    if (md_key(node, "air.imageblock") >= 0) {
+       const char *layout = md_str(node, md_key(node, "air.imageblock") + 1);
+       uint64_t bytes = 0;
+-      if (c->nir->info.stage != MESA_SHADER_COMPUTE || !layout || strcmp(layout, "explicit") ||
+-          !md_key_int(node, "air.imageblock_data_size", &bytes) || !bytes)
++      const struct air_tile *tile = c->options ? c->options->tile : NULL;
++      const bool implicit = tile && layout && !strcmp(layout, "implicit");
++      if (c->nir->info.stage != MESA_SHADER_COMPUTE || !layout || (!implicit && (strcmp(layout, "explicit") ||
++          !md_key_int(node, "air.imageblock_data_size", &bytes) || !bytes)))
+          return air_error(c, "interface: input air.imageblock (%s, in a %s)",
+                           layout ? layout : "no layout",
+                           c->nir->info.stage == MESA_SHADER_COMPUTE ? "kernel" : "render stage");
++      c->imageblock_aliased = md_key(node, "air.alias_implicit_imageblock") >= 0;
++      if (c->imageblock_aliased && !tile)
++         return air_error(c, "interface: input air.imageblock of a render pass, in a kernel outside one");
+       c->info->imageblock_pixel_bytes = (unsigned)bytes;
+       struct air_constant z = { .base = { .kind = AIR_VALUE_CONSTANT, .type = t },
+                                 .ckind = AIR_CONST_NULL };
+@@ -3799,6 +3840,12 @@
+       return c->params[param] != NULL;
+    }
+ 
++   /* a tile function's layer: its pass draws to one */
++   if (c->options && c->options->tile && md_key(node, "air.render_target_array_index") >= 0) {
++      c->params[param] = air_val_ssa(c, nir_imm_intN_t(&c->b, 0, air_nir_bit_size(c, t)));
++      return true;
++   }
++
+    /* system values */
+    for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
+       if (md_key(node, sysvals[i].key) < 0)
+@@ -5440,6 +5487,30 @@
+    return r;
+ }
+ 
++unsigned
++air_target_slot(struct air_ctx *c, unsigned target, bool raw)
++{
++   if (c->target_slot[target])
++      return c->target_slot[target] - 1;
++   unsigned next = 0;
++   for (unsigned i = 0; i < c->info->num_resources; i++) {
++      const struct air_resource *r = &c->info->resources[i];
++      if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE)
++         next = MAX2(next, r->index + 1);
++   }
++   if (next >= 16) {
++      air_error(c, "interface: no texture slot left for color attachment %u", target);
++      return ~0u;
++   }
++   struct air_resource *r = add_resource(c, AIR_RESOURCE_IMAGE, next, 0, true, true, ~0u, NULL);
++   if (!r)
++      return ~0u;
++   r->target = target + 1;
++   r->target_raw = raw;
++   c->target_slot[target] = next + 1;
++   return next;
++}
++
+ /* -- a two-way split inside one AIR block ----------------------------------
+  *
+  * This translator builds an UNSTRUCTURED impl (nir_goto, nir_goto_if; nir_lower_goto_ifs makes it
+@@ -8228,6 +8299,70 @@
+ #define AIR_T(label) do { if (air_timing) { double _n = air_ms(); \
+    fprintf(stderr, "AIR_TIME %-14s %7.2f ms\n", label, _n - air_t); air_t = air_ms(); } } while (0)
+ 
++/* An explicit imageblock that aliases the implicit one ([[alias_implicit_imageblock]]): the kernel reaches the tile's
++ * pixels through pointers, so they are threadgroup memory, which the threads fill from the color attachments before
++ * the kernel's own code and write back after it. A pixel is the attachments' texels one after the other, each at a
++ * multiple of its size, as they are in memory (the layout an M3 Max shows). */
++static void
++tile_copy(struct air_ctx *c, bool in)
++{
++   static const nir_alu_type raw = nir_type_uint32;
++   const struct air_tile *tile = c->options->tile;
++   nir_builder *b = &c->b;
++   nir_def *size[2];
++   for (unsigned i = 0; i < 2; i++)
++      size[i] = nir_load_kernel_input(b, 1, 32, nir_imm_int(b, 4 * (AIR_IMAGEBLOCK_SIZE_WORD + i)),
++                                      .base = AIR_THREADGROUP_BASE_INPUT, .range = 4 * 34);
++   nir_def *group = nir_load_workgroup_size(b), *tg = nir_load_workgroup_id(b);
++   nir_def *step = nir_imul(b, nir_imul(b, nir_channel(b, group, 0), nir_channel(b, group, 1)), nir_channel(b, group, 2));
++   nir_variable *var = nir_local_variable_create(b->impl, glsl_uint_type(), "pixel");
++   nir_store_var(b, var, tile_thread_index(c), 1);
++   nir_push_loop(b);
++   nir_def *pixel = nir_load_var(b, var);
++   nir_break_if(b, nir_uge(b, pixel, nir_imul(b, size[0], size[1])));
++   nir_def *at = nir_vec4(b, nir_iadd(b, nir_imul(b, nir_channel(b, tg, 0), size[0]), nir_umod(b, pixel, size[0])),
++                          nir_iadd(b, nir_imul(b, nir_channel(b, tg, 1), size[1]), nir_udiv(b, pixel, size[0])),
++                          nir_undef(b, 1, 32), nir_undef(b, 1, 32));
++   nir_def *base = nir_iadd_imm(b, nir_imul_imm(b, pixel, c->info->imageblock_pixel_bytes), c->imageblock_base);
++   for (unsigned i = 0, to = 0; i < 8; i++) {
++      const unsigned bytes = tile->bytes[i];
++      if (!bytes)
++         continue;
++      to = ALIGN_POT(to, bytes);
++      if (to + bytes > c->info->imageblock_pixel_bytes)
++         break;
++      const unsigned words = MAX2(bytes / 4, 1), bits = MIN2(bytes * 8, 32), align = MIN2(bytes, 4);
++      nir_def *slot = nir_imm_int(b, c->target_slot[i] - 1), *zero = nir_imm_int(b, 0);
++      nir_def *off = nir_iadd_imm(b, base, to);
++      if (in) {
++         nir_def *v = nir_image_load(b, 4, 32, slot, at, zero, zero, .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = raw);
++         nir_store_shared(b, nir_u2uN(b, nir_trim_vector(b, v, words), bits), off, .write_mask = BITFIELD_MASK(words),
++                          .align_mul = align);
++      } else {
++         nir_def *v = nir_u2u32(b, nir_load_shared(b, words, bits, off, .align_mul = align));
++         nir_image_store(b, slot, at, zero, nir_pad_vector(b, v, 4), zero, .image_dim = GLSL_SAMPLER_DIM_2D, .src_type = raw);
++      }
++      to += bytes;
++   }
++   nir_store_var(b, var, nir_iadd(b, pixel, step), 1);
++   nir_pop_loop(b, NULL);
++}
++
++static void
++tile_copies(struct air_ctx *c)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(c->nir);
++   c->b = nir_builder_at(nir_before_impl(impl));
++   tile_copy(c, true);
++   nir_barrier(&c->b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++   c->b.cursor = nir_after_impl(impl);
++   nir_barrier(&c->b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++   tile_copy(c, false);
++   nir_progress(true, impl, nir_metadata_none);
++}
++
+ static nir_shader *
+ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+                    const struct air_to_nir_options *options,
+@@ -8465,6 +8600,10 @@
+             v->ptr.offset = base;
+       }
+    }
++   /* (while the slots after the shader's own are free) */
++   for (unsigned i = 0; i < 8 && !c.error[0] && c.imageblock_aliased; i++)
++      if (options->tile->bytes[i])
++         air_target_slot(&c, i, true);
+    if (!c.error[0])
+       materialise_globals(&c);
+    if (!c.error[0])
+@@ -8581,6 +8720,8 @@
+       nir_foreach_function_impl(impl, c.nir) nir_foreach_block(block, impl) nir_foreach_instr(instr, block) n++;
+       fprintf(stderr, "AIR_TIME instructions before the opt loops: %u\n", n);
+    }
++   if (c.imageblock_aliased)
++      tile_copies(&c);
+    /* (and where nothing was inlined: the static initializer's stores are in the entry point) */
+    NIR_PASS(_, c.nir, nir_lower_global_vars_to_local);
+    NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -122,6 +122,12 @@
+     * a direct argument, which Metal names by .index. */
+    unsigned argbuf_set, argbuf_id;
+ 
++   /* a tile function's color attachment (air_tile), one more than its number, and not a texture the API binds: its
++    * pixels are read and written at the pass's level and slice, in a format without sRGB -- the shader converts --
++    * or, target_raw, as unsigned words of the pixel's size (R8, R16, R32, RG32, RGBA32) */
++   unsigned target;
++   bool target_raw;
++
+    /* nothing in the shader, once specialized, reads it: a runtime need not bind it */
+    bool unused;
+ 
+@@ -328,6 +334,14 @@
+    unsigned index_buffer_index, index_type;
+ };
+ 
++/* A tile function: a kernel dispatched inside a render pass, a threadgroup per tile, whose implicit imageblock is the
++ * pass's color attachments. The tile's size is the imageblock's (AIR_IMAGEBLOCK_SIZE_WORD), and group (x, y) is the
++ * tile x across and y down. */
++struct air_tile {
++   uint8_t bytes[8];    /* a pixel of each color attachment; 0: there is none */
++   uint8_t srgb;        /* a bit per attachment with an sRGB format */
++};
++
+ struct air_to_nir_options {
+    const struct air_constant_value *constants;
+    unsigned num_constants;
+@@ -353,6 +367,9 @@
+ 
+    /* a render pipeline's sample count, what air.get_num_samples answers; 0 is one */
+    unsigned sample_count;
++
++   /* the kernel is a tile function; NULL: it is not */
++   const struct air_tile *tile;
+ };
+ 
+ /* Translates one AIR module (one function of a .metallib). entry_point may
