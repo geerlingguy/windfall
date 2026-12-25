@@ -11,8 +11,13 @@
  *               [3] VRAM MC base, [4] client area offset, [5] its bytes,
  *               [6] last fence. With 9 outputs: [7] WF_ABI_VERSION,
  *               [8] WF_CAP_* bits. A kernel before ABI 1 returns 7.
- *   1 SUBMIT    in[0] IB MC address, [1] dwords -> out[0] fence sequence
- *   2 WAIT      in[0] sequence, [1] timeout us -> out[0] last sequence
+ *   1 SUBMIT    in[0] IB MC address, [1] dwords -> out[0] fence sequence.
+ *               Optional in[2] WF_SUBMIT_URGENT (root, WF_CAP_TURNS): the
+ *               desktop's, ahead of what other clients have waiting
+ *   2 WAIT      in[0] sequence, [1] timeout us -> out[0] last sequence: all
+ *               of this client's submissions up to it are done. With
+ *               WF_CAP_TURNS a client's submissions run in order, but
+ *               another's with a higher sequence may finish before them
  *   3 HANDOFF   root: in[0] ring offset, [1] ring dwords, [2] wptr,
  *               [3] fence offset, [4] last sequence, [5] VRAM MC base,
  *               [6] client area offset, [7] its bytes. For a GFX10 card (Navi
@@ -68,6 +73,12 @@
  *               for none: that and the one just given stay as they are until
  *               the next call. Width 0 stops it: the host shows
  *               WindowServer's surfaces again
+ *  14 TURNS     (WF_CAP_TURNS) root: in[0] 0, or WF_TURNS_ON or _OFF, for
+ *               taking turns or first come, first served. out[0] whether
+ *               clients take turns, [1] submissions held now, then of those
+ *               that ended since the last call [2] how many were urgent, [3]
+ *               microseconds they waited, together, [4] the longest wait, [5]
+ *               the card's time on them, and [6-9] the same of the others
  *
  * clientMemoryForType: WF_MAP_* below. A new HANDOFF forgets all VRAM and
  * host-window allocations.
@@ -95,8 +106,11 @@ enum {
     WF_SEL_SCANOUT = 11,
     WF_SEL_DISPLAY = 12,
     WF_SEL_VGA = 13,
-    WF_SEL_COUNT = 14,
+    WF_SEL_TURNS = 14,
+    WF_SEL_COUNT = 15,
 };
+enum { WF_SUBMIT_URGENT = 1 };
+enum { WF_TURNS_ON = 1, WF_TURNS_OFF = 2 };
 enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3 };
 enum { WF_DISPLAY_MODES = 1, WF_DISPLAY_WANTED = 2, WF_DISPLAY_HOLD = 3, WF_DISPLAY_SHOWN = 4 };
 
@@ -128,6 +142,7 @@ struct wf_display {
 #define WF_CAP_VGA (1u << 10)          /* VGA */
 #define WF_CAP_GFX11 (1u << 11)        /* with WF_CAP_GFX10: a GFX11 card, whose packets are the same but whose shaders are not */
 #define WF_CAP_GFX12 (1u << 12)        /* with WF_CAP_GFX10, not GFX11: a GFX12 card; fences with wf12_release, other shaders */
+#define WF_CAP_TURNS (1u << 13)        /* clients take turns on the card (docs/gpu-queues.md); SUBMIT in[2], TURNS */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 /* ALLOC in[1] */

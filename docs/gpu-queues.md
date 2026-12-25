@@ -1,0 +1,70 @@
+<!-- SPDX-License-Identifier: MIT -->
+# GPU queues
+
+The card runs one graphics ring for every program, in order, and it can't interrupt a command buffer. So a program that keeps the card busy makes the desktop wait behind everything it has already submitted. This is what Windfall does about it, and what is left.
+
+## Why not a hardware queue for each app
+
+RDNA4 has a scheduler in firmware (MES) that can run a graphics queue for each program. [RX4Darwin](https://github.com/RX4Darwin/AMDRadeonRDNA4) started it on real RX 9070 XTs and measured what it brings, in its `docs/mes-plan.md` and `docs/gpu-parallel-plan.md`:
+
+- With a hardware queue for each program and equal priorities, a terminal's work waited as long behind WindowServer's as in one ring (0.52 against 0.54 ms). Priorities and shorter time slices changed nothing that could be measured.
+- The scheduler changes graphics queues only between command buffers. Nothing Linux uses on GFX12 interrupts one.
+- What helped was to let one program have only one command buffer on the card at a time: that wait fell from 0.59 to 0.31 ms. It works in one ring too, and there it made a heavy game's slowest frames rarer.
+- A queue whose shader hangs still stops the others. The card did not take the queue's reset.
+
+Those numbers are theirs, from a PC. We have not repeated them.
+
+So the gain comes from what the driver keeps back, not from MES. The kernel module does that for every card, without the firmware.
+
+## Taking turns
+
+[kernel/windfall_turns.hpp](../kernel/windfall_turns.hpp) gives every client of the kernel module a queue of its own. A client is a program that opened the accelerator: the desktop's renderer, each app's renderer, or a Metal compute program.
+
+- The desktop's renderer marks its work urgent (only root can). That goes straight into the ring.
+- Everybody else shares a small part of the ring: about 2 ms of work, or 20 ms while only one program uses the card. There is always at least one command buffer. The estimate for each program comes from how long its last ones took; it rises at once and falls slowly.
+- Of the programs that wait, the one served longest ago goes next, so one that submits a lot gets no more turns than one that submits a little.
+- When a program quits, what it still had waiting never runs.
+
+No interrupt tells the CPU that a command buffer has ended, so a kernel thread looks every 0.1 ms while something is held. Programs that wait for the card look too.
+
+The desktop then waits for the command buffer that is running, and not for the ones behind it. It still waits for that one: a single command buffer of 100 ms stops the desktop for 100 ms, and one that never ends stops it for good.
+
+### Sequence numbers
+
+`SUBMIT` returns a sequence number, as before, but the card no longer reaches them in order. The ring has a count of its own, which the kernel keeps to itself. `WAIT` answers for the program that asks: all of its submissions up to the number it returns are done. A program may ask about another's number, as the mirror does about WindowServer's frames.
+
+### Which hosts
+
+The host has to offer a thread and a clock (`WF_CAP_TURNS`, [kernel/windfall_host.hpp](../kernel/windfall_host.hpp)). Malum on the Altra does. The Pi 5's module doesn't yet, and works as before.
+
+### Tests
+
+`ci/kernel/turns_test.sh` runs the kernel module against a simulated ring that takes time. A desktop draws 1 ms frames at 60 Hz beside programs that always have work waiting. The time from submitting a frame to its end, on average (and at worst):
+
+| Programs beside the desktop | In the order it comes | Taking turns |
+|:---|---:|---:|
+| One, 10 ms command buffers | 27.1 ms (31.9) | 6.1 ms (10.9) |
+| One, 30 ms command buffers | 81.0 ms (96.0) | 17.0 ms (31.9) |
+| Three, 10 ms command buffers | 91.0 ms (96.0) | 6.1 ms (10.9) |
+| One, 0.1 ms command buffers | 7.0 ms (7.0) | 3.0 ms (3.0) |
+
+Those are the simulation's times. On an RX 9070 XT in the Ampere Altra machine (2026-12-25, 20 s each, a window kept moving):
+
+| Program beside the desktop | Taking turns | A desktop frame every | The desktop's work waited, average (worst) |
+|:---|:---|---:|---:|
+| Metal test, 10.5 ms command buffers | off | 38.8 ms | 16.5 ms (22.8) |
+| | on | 22.8 to 29.5 ms | 5.9 ms (11.9) |
+| Safari, WebGL with 1000 draws | off | 16.7 to 18.7 ms | 0.20 ms (1.7) |
+| | on | 16.7 to 18.6 ms | 0.19 ms (1.6) |
+
+On a card, `sudo windfall-amdgpu turns` prints how long the desktop's and the other programs' work waited since the last call, and `turns off` goes back to the order it comes, to compare.
+
+## Compute queues (next)
+
+A Metal compute program can put seconds of work into one command buffer (llama.cpp's prompt processing does), and taking turns can't shorten that. The card has compute queues of its own that run beside the graphics ring: 8 on the RX 9070 XT. They need no MES. RX4Darwin runs its clients' compute work on such queues, set up through registers, with the program's address space named in the packet that starts each command buffer.
+
+Compute programs would go there, so that they share the shader cores with the desktop instead of stopping it. That needs:
+
+1. `windfall-amdgpu gfx-init` to set up the queues, and `HANDOFF` to give them to the kernel module.
+2. The kernel module to pick a queue for each compute client, with its own fence.
+3. The Metal compute device to ask for one. Its packets have to be ones that a compute queue accepts.

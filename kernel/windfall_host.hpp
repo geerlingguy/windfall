@@ -70,6 +70,16 @@
  *                                         read after it returns. held: the
  *                                         offset the host may still read,
  *                                         ~0 for none
+ *   With WF_CAP_TURNS:
+ *     uint64_t now_us()                   a clock that only goes forward
+ *     bool start_thread(void (*)(void *), void *ctx)
+ *                                         a kernel thread that never ends
+ *     void polling_thread()               called on it first: it must not be
+ *                                         woken late when the CPUs are busy
+ *     void sleep(IOLock *, void *event, uint32_t us)
+ *                                         lets go of the lock until wake() or
+ *                                         `us` have passed; 0: only wake()
+ *     void wake(IOLock *, void *event)
  *
  * And the KPI layer (vma2_kpi.hpp: kpi_* calls, MmioRegion,
  * CustomMetaClass, clone_vtable, set_vslot, install_vptr, mem_zero, klog),
