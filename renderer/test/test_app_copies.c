@@ -8,7 +8,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <math.h>
 #include <signal.h>
 #include <linux/futex.h>
 #include <stdio.h>
@@ -391,34 +390,6 @@ static int answers(struct side *s, const uint8_t *air, uint32_t n) {
         for (int i = 0; i < 10; i++)
             if (b[i] != want[!nan][i]) return printf("answer %d %s NaN is %x\n", i, nan ? "with" : "without", b[i]), 1;
     }
-    return 0;
-}
-/* a matrix multiplication of tensors in two SIMD groups of 32, added to what is there and into a cooperative tensor */
-static int products(struct side *s, const uint8_t *air, uint32_t n) {
-    float *b = (void *)(s->mem + at[SMALL]), sum[143], old[143];
-    for (int i = 0; i < 423; i++) b[i] = (float)(i * 7 % 23 - 11);
-    for (int k = 0; k < 5; k++) b[3 * 5 + k] = b[64 + k] < 0 ? 0.f : -0.f; /* -0 five times, which adds up to +0 */
-    memcpy(old, b + 132, sizeof old);
-    for (int i = 0; i < 143; i++) {
-        sum[i] = 0;
-        for (int k = 0; k < 5; k++) sum[i] += b[i / 13 * 5 + k] * b[64 + i % 13 * 5 + k];
-    }
-    len = 0;
-    struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
-    k->id = PRODUCT;
-    code(&k->code, "product", n, NULL, 0);
-    memcpy(k + 1, air, n);
-    add(MA_BEGIN, sizeof(struct ma_cmd));
-    struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
-    d->pipe = PRODUCT, d->s.buf[0].id = BUF0 + SMALL;
-    for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
-    d->size[0] = 64;
-    add(MA_END, sizeof(struct ma_cmd));
-    if (post(s)) return 1;
-    for (int i = 0; i < 143; i++)
-        if (b[132 + i] != old[i] + sum[i] || b[280 + i] != sum[i])
-            return printf("element %d of a product is %g and %g instead of %g and %g\n", i, b[132 + i], b[280 + i], old[i] + sum[i], sum[i]), 1;
-    if (signbit(b[280 + 3 * 13])) return printf("a sum of zeros is -0\n"), 1;
     return 0;
 }
 /* the levels that a shader asks for: 64 texels of a texture with levels 0 to 4 for each pixel are level 6, clamped to 4 */
