@@ -36,7 +36,7 @@ struct app_act { size_t at; int kind; Event *event; uint64_t value; };
 @public
     pthread_t _thread;
     double _start, _end;
-    int _status, _nsched, _npresent, _done, _ncomp;
+    int _status, _nsched, _npresent, _done, _ncomp, _freed;
     unsigned _nrefs, _nacts;
     size_t _n;
     id _scheduled[1], _completed[1], _present[1], _error;
@@ -47,6 +47,7 @@ struct app_act { size_t at; int kind; Event *event; uint64_t value; };
 @end
 @implementation Commands
 - (void)runFrom:(size_t)from to:(size_t)to { if (from != to) note(_status == 2 ? "run" : "run(scheduled)"); }
+- (void)busy:(int)by { if (by == -1 && _status >= 4) _freed++; } /* its textures are done only when it is */
 #include "execute.inc"
 @end
 
@@ -63,7 +64,7 @@ static void check(const char *name, int surface, int wrote, int kind, uint64_t v
     if (kind >= 0) c->_nacts = 1, c->_acts[0] = (struct app_act){8, kind, e, value};
     seen[0] = 0;
     [c execute];
-    int ok = !strcmp(seen, want) && c->_status == 4;
+    int ok = !strcmp(seen, want) && c->_status == 4 && c->_freed == 1;
     printf("%s %s: %s\n", ok ? "ok  " : "FAIL", name, seen);
     failed |= !ok;
 }
