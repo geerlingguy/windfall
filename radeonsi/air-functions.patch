@@ -148,6 +148,15 @@
     nir_def *a[4] = { 0 };
     for (unsigned i = 0; i < argc && i < 4; i++)
        if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))
+@@ -520,7 +654,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+        */
+       r = air_fmod(&c->b, a[0], a[1]);
+    } else if (!strcmp(op, "fast_divide") || !strcmp(op, "divide")) {
+-      r = nir_fdiv(&c->b, a[0], a[1]);
++      r = op[0] == 'f' ? nir_fdiv(&c->b, a[0], a[1]) : air_divide(&c->b, a[0], a[1]);
+    } else if (!strcmp(op, "saturate") || !strcmp(op, "fast_saturate")) {
+       r = nir_fsat(&c->b, a[0]);
+    } else if (!strcmp(op, "sign") && is_float) {
 @@ -590,7 +724,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     } else if (!strcmp(op, "abs")) {
        r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
@@ -277,7 +286,7 @@
     } else if (!strcmp(op, "unpack") && n->num >= 3 && !strcmp(n->part[1], "unorm") &&
                !strcmp(n->part[2], "rgb10a2")) {
        /* 10, 10, 10 and 2 bits from the low end, each over its own maximum */
-@@ -925,6 +1137,71 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
+@@ -925,6 +1137,81 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
  
  /* -- atomics ------------------------------------------------------------ */
  
@@ -288,6 +297,16 @@
 +   nir_barrier(&c->b, .execution_scope = SCOPE_NONE, .memory_scope = shared ? SCOPE_WORKGROUP : SCOPE_DEVICE,
 +               .memory_semantics = NIR_MEMORY_ACQ_REL,
 +               .memory_modes = nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared | nir_var_image);
++}
++
++/* A thread that waits for another's store reads the memory each time, not its own cache's copy */
++static nir_def *
++atomic_load(struct air_ctx *c, struct air_ptr p, const struct air_type *type)
++{
++   c->access = ACCESS_COHERENT | ACCESS_VOLATILE;
++   nir_def *r = air_load_ptr(c, p, type, 0);
++   c->access = 0;
++   return r;
 +}
 +
 +/* air.atomic.private: an atomic in the thread's own memory, which no other thread sees */
@@ -349,7 +368,7 @@
  static bool
  atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
  {
-@@ -994,6 +1271,9 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -994,6 +1281,9 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
     if (p.class == AIR_PTR_ARGBUF && !air_argbuf_data_ptr(c, &p))
        return false;
  
@@ -359,7 +378,7 @@
     bool shared = !strcmp(where, "local");
     if (shared != (p.class == AIR_PTR_SHARED))
        return air_error(c, "intrinsic: air.atomic.%s on %s memory", where,
-@@ -1039,9 +1319,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -1039,9 +1329,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
            !air_const_uint(in->operands[5], &fo))
           return air_error(c, "intrinsic: air.atomic.%s.cmpxchg whose memory orders are not "
                               "constants", where);
@@ -370,7 +389,7 @@
        struct air_val *ev = air_get(c, in->operands[2]);
        nir_def *desired = air_get_ssa(c, in->operands[3]);
        if (!ev || !desired)
-@@ -1053,6 +1331,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -1053,6 +1341,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
        nir_def *expected = air_load_ptr(c, ev->ptr, vt, 4);
        if (!expected)
           return false;
@@ -379,7 +398,7 @@
        nir_def *was;
        if (shared) {
           was = nir_shared_atomic_swap(&c->b, desired->bit_size, off, expected, desired,
-@@ -1063,6 +1343,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -1063,6 +1353,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
        } else {
           return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
        }
@@ -388,7 +407,16 @@
        /* what was there goes back through `expected`; on success that is what it already held */
        if (!air_store_ptr(c, ev->ptr, was, 4))
           return false;
-@@ -1102,16 +1384,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -1086,7 +1378,7 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+          return false;
+       struct air_loop lp;
+       air_loop_head(c, &lp);
+-      nir_def *now = air_load_ptr(c, p, in->base.type, 0);
++      nir_def *now = atomic_load(c, p, in->base.type);
+       if (!now)
+          return false;
+       air_loop_test(c, &lp, nir_ieq(&c->b, now, old));
+@@ -1102,16 +1394,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
        return true;
     }
  
@@ -407,7 +435,7 @@
     unsigned iorder = !strcmp(op, "load") ? 2 : 3;
     uint64_t order;
     if (in->num_operands <= iorder ||
-@@ -1119,20 +1393,24 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -1119,20 +1403,29 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
        return air_error(c, "intrinsic: air.atomic.%s.%s with a memory order that is "
                            "not a constant", where, op);
     if (order != 0)
@@ -417,7 +445,8 @@
 +      atomic_barrier(c, shared);
  
     if (!strcmp(op, "load")) {
-       nir_def *r = air_load_ptr(c, p, in->base.type, 0);
+-      nir_def *r = air_load_ptr(c, p, in->base.type, 0);
++      nir_def *r = atomic_load(c, p, in->base.type);
        if (!r)
           return false;
 +      if (order != 0)
@@ -428,7 +457,12 @@
     if (!strcmp(op, "store")) {
        nir_def *v = air_get_ssa(c, in->operands[2]);
 -      return v && air_store_ptr(c, p, v, 0);
-+      if (!v || !air_store_ptr(c, p, v, 0))
++      if (!v)
++         return false;
++      c->access = ACCESS_COHERENT | ACCESS_VOLATILE;
++      const bool ok = air_store_ptr(c, p, v, 0);
++      c->access = 0;
++      if (!ok)
 +         return false;
 +      if (order != 0)
 +         atomic_barrier(c, shared);
@@ -436,7 +470,7 @@
     }
  
     nir_atomic_op aop;
-@@ -1162,6 +1440,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
+@@ -1162,6 +1455,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
     } else {
        return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
     }
@@ -445,7 +479,7 @@
     if (in->base.type && in->base.type->kind != AIR_TYPE_VOID)
        air_set(c, &in->base, air_val_ssa(c, r));
     return true;
-@@ -1324,6 +1604,108 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
+@@ -1324,6 +1619,108 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
   * SIMD-group's width is, and nir_lower_subgroups leaves the quad intrinsics
   * alone for ir3 (no lower_quad, and lower_vote_trivial does not reach them).
   */
@@ -554,7 +588,7 @@
  static bool
  simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
          bool *handled)
-@@ -1470,17 +1852,14 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1470,17 +1867,14 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        return true;
     }
  
@@ -575,7 +609,7 @@
        return true;
     }
  
-@@ -1491,19 +1870,53 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1491,19 +1885,53 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        return true;
     }
  
@@ -637,7 +671,7 @@
     if (!strcmp(op, "simd_all") || !strcmp(op, "simd_any")) {
        bool all = !strcmp(op, "simd_all");
        air_note(c, "air.%s is taken over the SIMD group this implementation has, "
-@@ -1551,30 +1964,18 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1551,30 +1979,18 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        return true;
     }
  
@@ -674,7 +708,7 @@
        return true;
     }
  
-@@ -1585,18 +1986,17 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1585,18 +2001,17 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
         * 1 swaps the two columns, 2 the two rows, 3 the diagonal. A mask of 0
         * is the identity.
         *
@@ -700,7 +734,7 @@
        uint64_t m = nir_src_as_uint(nir_src_for_ssa(mask));
        switch (m) {
        case 0: air_set(c, &in->base, air_val_ssa(c, a0)); return true;
-@@ -1621,7 +2021,8 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1621,7 +2036,8 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
      * 128 lanes), not Metal's 32, as for the votes above. MPSImage uses all of these. */
     if (!strcmp(op, "simd_shuffle_down") || !strcmp(op, "simd_shuffle_up") ||
         !strcmp(op, "quad_shuffle_down") || !strcmp(op, "quad_shuffle_up") ||
@@ -710,7 +744,7 @@
        nir_def *d = air_get_ssa(c, in->operands[2]);
        if (!d)
           return false;
-@@ -1634,7 +2035,8 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1634,7 +2050,8 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        nir_def *to = up ? nir_isub(&c->b, pos, d) : nir_iadd(&c->b, pos, d);
        nir_def *lane;
        if (rot) {
@@ -720,7 +754,7 @@
        } else {
           nir_def *inside = up ? nir_uge(&c->b, pos, d) : nir_ult(&c->b, to, size);
           lane = nir_bcsel(&c->b, inside, nir_iadd(&c->b, base, to), inv);
-@@ -1642,33 +2044,8 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1642,33 +2059,8 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, lane)));
        return true;
     }
@@ -756,7 +790,7 @@
     /* simd_shuffle_xor(data, mask): the lane whose number is this one's exclusive-ored with the mask */
     if (!strcmp(op, "simd_shuffle_xor")) {
        nir_def *mask = air_get_ssa(c, in->operands[2]);
-@@ -1944,18 +2321,12 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+@@ -1944,18 +2336,12 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
     }
     /* llvm.bitreverse.i32: reverse_bits() (ARKit's blur_cubemap: a radical inverse, the
      * Hammersley sequence). NIR reverses 32 bits; a narrower type is reversed in 32 and
@@ -777,7 +811,7 @@
        return true;
     }
     /* The saturating ones, LLVM's spelling of add_sat / sub_sat (MetalFX, MTLBVHBuilder,
-@@ -2598,14 +2969,9 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
+@@ -2598,14 +2984,9 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
      * and write(value, uint2 coord, uint face, ...) name the face as an argument of its own,
      * after the coordinate, as an array index is (ARKit's blur_cubemap and
      * compute_cubemap_from_latlong, Darwin 27). NIR addresses a cube image as (x, y, face). A
@@ -794,7 +828,7 @@
           air_error(c, "intrinsic: air.%s without the face its signature has", n->part[0]);
           return NULL;
        }
-@@ -2617,8 +2983,18 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
+@@ -2617,8 +2998,18 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
                     face->num_components);
           return NULL;
        }
@@ -815,7 +849,7 @@
     }
  
     if (t->is_array) {
-@@ -2771,10 +3147,12 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+@@ -2771,10 +3162,12 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
     size = nir_u2u32(&c->b, size);
     dst = nir_u2u32(&c->b, dst);
  
@@ -829,7 +863,16 @@
     nir_builder at = nir_builder_at(nir_before_impl(c->b.impl));
     nir_def *ry = nir_decl_reg(&at, 1, 32, 0), *rx = nir_decl_reg(&at, 1, 32, 0);
     nir_store_reg(&c->b, nir_imm_int(&c->b, 0), ry);
-@@ -2832,11 +3210,6 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -2798,7 +3191,7 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+    nir_image_store(&c->b, tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
+                                     : nir_imm_int(&c->b, tex.binding),
+                    nir_pad_vector(&c->b, to, 4), nir_imm_int(&c->b, 0),
+-                   nir_pad_vector(&c->b, v, 4), nir_imm_int(&c->b, 0),
++                   nir_pad_vector_imm_int(&c->b, v, 0, 4), nir_imm_int(&c->b, 0),
+                    .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+                    .src_type = (kind == 'f' ? nir_type_float : nir_type_uint) | v->bit_size);
+    nir_store_reg(&c->b, nir_iadd_imm(&c->b, x, 1), rx);
+@@ -2832,11 +3225,6 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     if (t.compare && !t.depth)
        return air_error(c, "intrinsic: air.%s (a comparison of a colour texture, which "
                            "Metal declares on depth textures only)", n->part[0]);
@@ -841,7 +884,7 @@
     /* Only a sample has a gradient form -- Apple's header has
      * __metal_sample_*_t_grad and no gather, read or write counterpart -- and a
      * name that claimed one would be read by the sample branch's rules below,
-@@ -3326,12 +3699,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -3326,12 +3714,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
      * accident; this says what the operation is.
      */
     tex_instr->is_shadow = t.compare;
@@ -857,7 +900,7 @@
        uint64_t component;
        if (!tex_flag(c, in, arg, &component))
           return false;
-@@ -3405,6 +3779,23 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+@@ -3405,6 +3794,23 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
     /* the function a [[stage_in]] patch's control points are read with, which Metal makes */
     if (c->cp_fn && in->operands[0] == c->cp_fn)
        return air_control_point_call(c, in);
@@ -893,13 +936,39 @@
        NIR_PASS(_, nir, nir_shader_intrinsics_pass, lp_image_16bit_instr, nir_metadata_control_flow, NULL);
        /* llvmpipe compiles the bound samplers' states into the shader variant, for the
         * samplers info.samplers_used names; one it does not name samples with defaults
+@@ -3684,9 +3687,15 @@ texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
+ 
+    *box = (struct pipe_box){ .x = o[0], .width = s[0] };
+    if (!rows) {
++#ifdef GALLIUM_RADEONSI
++      /* (radeonsi takes it from z, as Gallium's documents say) */
++      box->y = 0;
++      box->z = layer;
++#else
+       box->y = layer;
+-      box->height = 1;
+       box->z = 0;
++#endif
++      box->height = 1;
+       box->depth = 1;
+    } else {
+       box->y = o[1];
 --- a/air_private.h
 +++ b/air_private.h
-@@ -341,6 +341,9 @@ struct air_val *air_split_load(struct air_ctx *c, struct air_val *regs);
+@@ -162,6 +162,7 @@ struct air_ctx {
+    const struct air_function *fn;
+    nir_shader *nir;
+    nir_builder b;
++   enum gl_access_qualifier access;   /* of the device memory air_load_ptr and air_store_ptr touch: an atomic's */
+ 
+    /* a post-tessellation vertex function's [[stage_in]] control points: the function Metal makes at
+     * pipeline time that reads one (air.patch_control_point_function), and the attributes it returns,
+@@ -341,6 +342,10 @@ struct air_val *air_split_load(struct air_ctx *c, struct air_val *regs);
  void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
  /* the threads of the running threadgroup, a uvec3 */
  nir_def *air_group_threads(struct air_ctx *c);
 +nir_def *air_thread_index(struct air_ctx *c);
++nir_def *air_divide(nir_builder *b, nir_def *x, nir_def *y);
 +/* a built-in value by its AIR name, "air.thread_index_in_quadgroup"; NULL where there is none */
 +nir_def *air_builtin(struct air_ctx *c, const char *key);
  
@@ -907,6 +976,24 @@
  nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
+@@ -1051,7 +1051,7 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
+       break;
+    case AIR_PTR_SSBO:
+       res = nir_load_ssbo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
+-                          .align_mul = align, .align_offset = 0);
++                          .access = c->access, .align_mul = align, .align_offset = 0);
+       break;
+    case AIR_PTR_SHARED:
+       res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
+@@ -1175,7 +1175,7 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
+    switch (ptr.class) {
+    case AIR_PTR_SSBO:
+       nir_store_ssbo(&c->b, value, nir_imm_int(&c->b, ptr.binding), off,
+-                     .write_mask = BITFIELD_MASK(comps), .align_mul = align);
++                     .access = c->access, .write_mask = BITFIELD_MASK(comps), .align_mul = align);
+       return true;
+    case AIR_PTR_SHARED:
+       nir_store_shared(&c->b, value, off, .base = 0, .write_mask = BITFIELD_MASK(comps),
 @@ -1341,6 +1341,29 @@ air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **c
     return stage;
  }
@@ -1048,3 +1135,52 @@
        for (unsigned i = 0; i < a.n; i++)
           out->lane[i] = a.lane[i] != 0;
        return true;
+@@ -4326,6 +4380,37 @@ fp_keeps(unsigned flags)
+           (flags & AIR_FMF_NINF ? 0 : nir_fp_preserve_inf) | (flags & AIR_FMF_NSZ ? 0 : nir_fp_preserve_signed_zero);
+ }
+ 
++/* Division as Metal's precise one: rounded once. A card divides by multiplying with a reciprocal (lower_fdiv), which
++ * can be a bit or two off, so the remainder corrects it; a half goes through a float, whose rounding then can't be told. */
++nir_def *
++air_divide(nir_builder *b, nir_def *x, nir_def *y)
++{
++   if (x->bit_size == 64 || !b->shader->options->lower_fdiv)
++      return nir_fdiv(b, x, y);
++   const uint32_t was = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_no_fast_math;
++   const bool half = x->bit_size == 16;
++   if (half) {
++      x = nir_f2f32(b, x);
++      y = nir_f2f32(b, y);
++   }
++   nir_def *q = nir_fdiv(b, x, y);
++   nir_def *better = nir_ffma(b, nir_ffma(b, nir_fneg(b, q), y, x), nir_frcp(b, y), q);
++   /* (a zero, an infinity or a NaN is right as it is, and has no remainder) */
++   nir_def *finite = nir_flt(b, nir_fabs(b, better), nir_imm_float(b, INFINITY));
++   q = nir_bcsel(b, nir_iand(b, finite, nir_fneu_imm(b, q, 0.0)), better, q);
++   if (half)
++      q = nir_f2f16_rtne(b, q);
++   b->fp_math_ctrl = was;
++   return q;
++}
++
++static nir_def *
++divide(nir_builder *b, nir_def *x, nir_def *y, unsigned flags)
++{
++   return flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_ARCP | AIR_FMF_REASSOC) ? nir_fdiv(b, x, y) : air_divide(b, x, y);
++}
++
+ static bool
+ translate_binop(struct air_ctx *c, const struct air_inst *in)
+ {
+@@ -4379,8 +4464,8 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
+    case AIR_BINOP_ADD: res = is_float ? nir_fadd(&c->b, x, y) : nir_iadd(&c->b, x, y); break;
+    case AIR_BINOP_SUB: res = is_float ? nir_fsub(&c->b, x, y) : nir_isub(&c->b, x, y); break;
+    case AIR_BINOP_MUL: res = is_float ? nir_fmul(&c->b, x, y) : nir_imul(&c->b, x, y); break;
+-   case AIR_BINOP_UDIV: res = is_float ? nir_fdiv(&c->b, x, y) : nir_udiv(&c->b, x, y); break;
+-   case AIR_BINOP_SDIV: res = is_float ? nir_fdiv(&c->b, x, y) : nir_idiv(&c->b, x, y); break;
++   case AIR_BINOP_UDIV: res = is_float ? divide(&c->b, x, y, in->flags) : nir_udiv(&c->b, x, y); break;
++   case AIR_BINOP_SDIV: res = is_float ? divide(&c->b, x, y, in->flags) : nir_idiv(&c->b, x, y); break;
+    case AIR_BINOP_UREM: res = is_float ? nir_frem(&c->b, x, y) : nir_umod(&c->b, x, y); break;
+    case AIR_BINOP_SREM: res = is_float ? nir_frem(&c->b, x, y) : nir_irem(&c->b, x, y); break;
+    case AIR_BINOP_SHL: res = nir_ishl(&c->b, x, air_u32(&c->b, y)); break;
