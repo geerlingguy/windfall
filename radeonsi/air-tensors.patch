@@ -1,0 +1,1044 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -3838,8 +3838,12 @@
+          break;
+       }
+    }
++   if (!strncmp(name, "__tensorops_impl_", 17))
++      return air_matmul_op(c, in, name);
+    if (strncmp(name, "air.", 4))
+       return air_call_in_module(c, in, name);
++   if (strstr(name, "_private_tensor") || !strncmp(name, "air.get_descriptor_size_tensor", 30))
++      return air_tensor_op(c, in, name);
+ 
+    struct air_name n;
+    if (!split_name(name, &n))
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -5029,6 +5029,7 @@
+       .constants = constants,
+       .num_constants = num_constants,
+       .stage_in = module_stage_in(compute->mem_ctx, bitcode),
++      .narrow_simd = !(compute_cap(device->screen, subgroup_sizes) & 32),
+       .linked = linked,
+       .num_linked = num_linked,
+    };
+--- a/air_private.h
++++ b/air_private.h
+@@ -377,6 +377,15 @@
+ 
+ /* air.* and llvm.* calls; the result is set on the instruction by the callee */
+ bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
++/* tensors (air_tensor.c): air.*_tensor*, matmul2d's functions, a local's size when it is one the tensor headers work out,
++ * and a data pointer some bytes on */
++bool air_tensor_op(struct air_ctx *c, const struct air_inst *in, const char *name);
++bool air_matmul_op(struct air_ctx *c, const struct air_inst *in, const char *name);
++bool air_tensor_known_size(struct air_ctx *c, const struct air_value *v, uint64_t *out);
++struct air_val *air_tensor_step(struct air_ctx *c, struct air_val *p, nir_def *bytes);
++/* a pointer kept in private memory (air_to_nir.c) */
++bool air_store_local_pointer(struct air_ctx *c, struct air_ptr at, struct air_val *v);
++struct air_val *air_load_local_pointer(struct air_ctx *c, struct air_ptr at, const struct air_type *type);
+ /* a call of a function defined in this module, folded in by nir_inline_functions */
+ bool air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name);
+ bool air_control_point_call(struct air_ctx *c, const struct air_inst *in);
+--- /dev/null
++++ b/air_tensor.c
+@@ -0,0 +1,905 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * TENSORS MADE IN A SHADER, AND THEIR MATRIX MULTIPLICATION.
++ *
++ * A `tensor<..., tensor_inline>` is an object in private memory that only air.*_private_tensor calls look into, so its
++ * layout is this file's own (TENSOR_*). MetalPerformancePrimitives' matmul2d arrives as calls of functions no module
++ * defines, __tensorops_impl_matmul2d_op_*, which Metal supplies when it makes the pipeline.
++ *
++ * A COOPERATIVE TENSOR is one spread over the threads of its scope, each holding some elements in private memory. Where
++ * they lie is as an M3 Max has them (metal2vulkan's tns_coop_layout and tns_coop_left cases): in blocks of 8 x 8, of which
++ * lane L of a SIMD group holds two neighbors,
++ *
++ *    row     = (L >> 1 & 3) | (L >> 4) << 2
++ *    columns = (L >> 3 & 1) * 4 + (L & 1) * 2, and the one after
++ *
++ * and the blocks are dealt to the scope's SIMD groups in a grid of split_rows x split_cols. Shapes nobody has measured
++ * follow the same rule, with the elements past the shape's edge invalid.
++ *
++ * The sum of a product starts at the destination's old value, or at zero, and adds k = 0, 1, ... one at a time, each with a
++ * fused multiply-add, as an M3 Max does (tns_mm_float).
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "air_private.h"
++#include "util/ralloc.h"
++
++/* a tensor object: the data pointer, the bytes of an element, then the extents and the strides (in elements) */
++#define TENSOR_DATA 0
++#define TENSOR_BYTES 8
++#define TENSOR_EXTENTS 16
++#define TENSOR_MAX_RANK 16
++
++/* Metal's SIMD group, which the layouts are made for */
++#define LANES 32
++
++static const struct air_type type_u8 = { .kind = AIR_TYPE_INT, .bits = 8 };
++static const struct air_type type_u16 = { .kind = AIR_TYPE_INT, .bits = 16 };
++static const struct air_type type_u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++
++/* the element types: matmul2d's number for each, how its functions' names spell it, and the one air.init_strided_private_tensor
++ * gives (-1: not known) */
++enum element { EL_F32, EL_F16, EL_BF16, EL_I8, EL_U8, EL_I32, EL_E4M3, EL_E5M2, NUM_ELEMENTS };
++static const struct {
++   uint32_t id;
++   const char *name;
++   int kind;
++   unsigned bytes;
++} elements[NUM_ELEMENTS] = {
++   [EL_F32] = { 0x10000020, "f32", 0, 4 },
++   [EL_F16] = { 0x10000010, "f16", 1, 2 },
++   [EL_BF16] = { 0x90000010, "b16", 2, 2 },
++   [EL_I8] = { 0x20000008, "i8", 3, 1 },
++   [EL_U8] = { 0x00000008, "ui8", -1, 1 },
++   [EL_I32] = { 0x20000020, "i32", -1, 4 },
++   [EL_E4M3] = { 0x10000008, "fp8e4m3", 25, 1 },
++   [EL_E5M2] = { 0x90000008, "fp8e5m2", 26, 1 },
++};
++
++static bool
++element_is_int(enum element e)
++{
++   return e == EL_I8 || e == EL_U8 || e == EL_I32;
++}
++
++enum operand { LEFT, RIGHT, DEST };
++
++struct matmul {
++   int32_t m, n, k;
++   bool transpose_left, transpose_right, accumulate;
++};
++
++/* -- numbers known while translating ----------------------------------------------------------- */
++
++static bool tensor_constant_call(struct air_ctx *c, const struct air_inst *in, unsigned depth, uint64_t *out);
++
++/* A number the shader's text decides: the arguments of matmul2d's functions, and the sizes of the locals that hold tensors,
++ * which come out of small functions (thread_storage_size). A SIMD group has 32 lanes here whatever the device's has, since the
++ * layouts are made for that. */
++static bool
++known_value(struct air_ctx *c, const struct air_value *v, unsigned depth, uint64_t *out)
++{
++   if (air_const_uint(v, out))
++      return true;
++   const struct air_inst *in = air_value_as_inst(v);
++   if (!in || depth > 16 || in->base.type->kind != AIR_TYPE_INT)
++      return false;
++   unsigned bits = in->base.type->bits;
++   uint64_t mask = bits >= 64 ? ~0ull : (1ull << bits) - 1, a, b;
++   switch (in->op) {
++   case AIR_OP_CAST: {
++      if (in->operands[0]->type->kind != AIR_TYPE_INT || !known_value(c, in->operands[0], depth + 1, &a))
++         return false;
++      unsigned from = in->operands[0]->type->bits;
++      if (from < 64)
++         a &= (1ull << from) - 1;
++      if (in->sub == AIR_CAST_SEXT && from < 64)
++         a = (uint64_t)((int64_t)(a << (64 - from)) >> (64 - from));
++      else if (in->sub != AIR_CAST_TRUNC && in->sub != AIR_CAST_ZEXT && in->sub != AIR_CAST_SEXT)
++         return false;
++      *out = a & mask;
++      return true;
++   }
++   case AIR_OP_BINOP:
++      if (!known_value(c, in->operands[0], depth + 1, &a) || !known_value(c, in->operands[1], depth + 1, &b))
++         return false;
++      switch (in->sub) {
++      case AIR_BINOP_ADD: a += b; break;
++      case AIR_BINOP_MUL: a *= b; break;
++      case AIR_BINOP_SHL:
++         if (b >= bits)
++            return false;
++         a <<= b;
++         break;
++      default: return false;
++      }
++      *out = a & mask;
++      return true;
++   case AIR_OP_CALL:
++      return tensor_constant_call(c, in, depth, out);
++   default:
++      return false;
++   }
++}
++
++bool
++air_tensor_known_size(struct air_ctx *c, const struct air_value *v, uint64_t *out)
++{
++   return known_value(c, v, 0, out);
++}
++
++/* -- the layouts --------------------------------------------------------------------------------- */
++
++struct layout {
++   unsigned rows, cols;               /* of elements */
++   unsigned split_rows, split_cols;   /* the SIMD groups' grid */
++   unsigned blocks_down, blocks_across;   /* of one SIMD group */
++};
++
++static unsigned
++layout_capacity(const struct layout *l)
++{
++   return 2 * l->blocks_down * l->blocks_across;
++}
++
++static bool
++layout_of(struct air_ctx *c, const struct matmul *d, enum operand which, uint64_t threads, struct layout *l)
++{
++   if (!threads || threads % LANES || threads / LANES > 64)
++      return air_error(c, "tensor: a matrix multiplication over %u threads", (unsigned)threads);
++   unsigned groups = threads / LANES;
++   if (which != DEST && groups != 1)
++      return air_error(c, "tensor: a cooperative input over %u SIMD groups", groups);
++   int32_t rows = which == RIGHT ? d->k : d->m, cols = which == LEFT ? d->k : d->n;
++   if (rows <= 0 || cols <= 0 || rows > 4096 || cols > 4096)
++      return air_error(c, "tensor: a cooperative tensor of %d by %d", rows, cols);
++   *l = (struct layout){ .rows = rows, .cols = cols };
++   unsigned down = DIV_ROUND_UP(l->rows, 8), across = DIV_ROUND_UP(l->cols, 8);
++   /* the squarest grid that shares the blocks out evenly, with no more rows than columns */
++   l->split_rows = 1;
++   for (unsigned r = 1; r * r <= groups; r++) {
++      if (groups % r == 0 && down % r == 0 && across % (groups / r) == 0)
++         l->split_rows = r;
++   }
++   l->split_cols = groups / l->split_rows;
++   l->blocks_down = DIV_ROUND_UP(down, l->split_rows);
++   l->blocks_across = DIV_ROUND_UP(across, l->split_cols);
++   return true;
++}
++
++/* the row of this thread's elements 2 * pair and 2 * pair + 1, and the first one's column */
++static void
++layout_place(struct air_ctx *c, const struct layout *l, nir_def *pair, nir_def **row, nir_def **col)
++{
++   nir_builder *b = &c->b;
++   nir_def *index = air_thread_index(c), *lane = nir_iand_imm(b, index, LANES - 1);
++   nir_def *group = nir_umod_imm(b, nir_udiv_imm(b, index, LANES), l->split_rows * l->split_cols);
++   nir_def *in_row = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 3), nir_ishl_imm(b, nir_ushr_imm(b, lane, 4), 2));
++   nir_def *in_col = nir_iadd(b, nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 4), nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 1));
++   nir_def *down = nir_iadd(b, nir_imul_imm(b, nir_udiv_imm(b, pair, l->blocks_across), l->split_rows),
++                            nir_udiv_imm(b, group, l->split_cols));
++   nir_def *across = nir_iadd(b, nir_imul_imm(b, nir_umod_imm(b, pair, l->blocks_across), l->split_cols),
++                              nir_umod_imm(b, group, l->split_cols));
++   *row = nir_iadd(b, nir_ishl_imm(b, down, 3), in_row);
++   *col = nir_iadd(b, nir_ishl_imm(b, across, 3), in_col);
++}
++
++/* -- elements ------------------------------------------------------------------------------------- */
++
++/* an element's bits as the number the product is made in: a float, or an int */
++static nir_def *
++element_widen(nir_builder *b, enum element e, nir_def *x)
++{
++   switch (e) {
++   case EL_F16: return nir_f2f32(b, x);
++   case EL_BF16: return nir_ishl_imm(b, nir_u2u32(b, x), 16);
++   case EL_I8: return nir_i2i32(b, x);
++   case EL_U8: return nir_u2u32(b, x);
++   case EL_E4M3: {
++      /* four exponent bits and no infinity or NaN: all ones is 480 */
++      nir_def *w = nir_u2u32(b, x), *sign = nir_ishl_imm(b, nir_iand_imm(b, w, 0x80), 24);
++      nir_def *mag = nir_iand_imm(b, w, 0x7f);
++      nir_def *normal = nir_iadd_imm(b, nir_ishl_imm(b, mag, 20), (127 - 7) << 23);
++      nir_def *small = nir_fmul_imm(b, nir_u2f32(b, mag), 1.0 / 512);
++      return nir_ior(b, sign, nir_bcsel(b, nir_ult_imm(b, mag, 8), small, normal));
++   }
++   case EL_E5M2: {
++      /* a half's upper byte */
++      nir_def *w = nir_u2u32(b, x), *f = nir_f2f32(b, nir_u2u16(b, nir_ishl_imm(b, w, 8)));
++      return nir_bcsel(b, nir_ugt_imm(b, nir_iand_imm(b, w, 0x7f), 0x7c), nir_imm_int(b, 0x7fc00000), f);
++   }
++   default: return x;
++   }
++}
++
++static const struct air_type *
++element_type(enum element e)
++{
++   return elements[e].bytes == 1 ? &type_u8 : elements[e].bytes == 2 ? &type_u16 : &type_u32;
++}
++
++static bool
++private_pointer(struct air_ctx *c, const struct air_value *v, struct air_ptr *p)
++{
++   struct air_val *val = air_get(c, v);
++   if (!val)
++      return false;
++   if (val->kind != AIR_VAL_PTR || val->ptr.class != AIR_PTR_SCRATCH)
++      return air_error(c, "tensor: a tensor that is not in private memory");
++   *p = val->ptr;
++   return true;
++}
++
++static nir_def *
++load_word(struct air_ctx *c, struct air_ptr p, unsigned at)
++{
++   return air_load_ptr(c, air_ptr_add(c, p, nir_imm_int(&c->b, at)), &type_u32, 4);
++}
++
++static bool
++store_word(struct air_ctx *c, struct air_ptr p, unsigned at, nir_def *v)
++{
++   return air_store_ptr(c, air_ptr_add(c, p, nir_imm_int(&c->b, at)), v, 4);
++}
++
++/* a load and a store through a data pointer, which can be one chosen at run time */
++static nir_def *
++load_data(struct air_ctx *c, const struct air_val *p, nir_def *bytes, const struct air_type *type, unsigned align)
++{
++   if (p->kind == AIR_VAL_PTR)
++      return air_load_ptr(c, air_ptr_add(c, p->ptr, bytes), type, align);
++   nir_def *x = load_data(c, p->elems[0], bytes, type, align), *y = x ? load_data(c, p->elems[1], bytes, type, align) : NULL;
++   return y ? nir_bcsel(&c->b, p->def, x, y) : NULL;
++}
++
++static bool
++store_data(struct air_ctx *c, const struct air_val *p, nir_def *bytes, nir_def *v, unsigned align)
++{
++   if (p->kind == AIR_VAL_PTR)
++      return air_store_ptr(c, air_ptr_add(c, p->ptr, bytes), v, align);
++   struct air_split sp;
++   air_split_begin(c, p->def, &sp);
++   if (!store_data(c, p->elems[0], bytes, v, align))
++      return false;
++   air_split_else(c, &sp);
++   if (!store_data(c, p->elems[1], bytes, v, align))
++      return false;
++   air_split_end(c, &sp);
++   return true;
++}
++
++/* -- a run's operands ----------------------------------------------------------------------------- */
++
++struct source {
++   enum element el;
++   bool cooperative;
++   /* a cooperative one: its part in this thread */
++   struct air_ptr own;
++   struct layout layout;
++   /* a tensor */
++   struct air_val *data;
++   nir_def *extent[2], *stride[2];
++};
++
++/* the element of a tensor at (i0, i1), zero past its extents */
++static nir_def *
++tensor_element(struct air_ctx *c, const struct source *s, nir_def *i0, nir_def *i1)
++{
++   nir_builder *b = &c->b;
++   nir_def *in = nir_iand(b, nir_ult(b, i0, s->extent[0]), nir_ult(b, i1, s->extent[1]));
++   nir_def *at = nir_iadd(b, nir_imul(b, i0, s->stride[0]), nir_imul(b, i1, s->stride[1]));
++   at = nir_bcsel(b, in, at, nir_imm_int(b, 0));
++   unsigned bytes = elements[s->el].bytes;
++   nir_def *x = load_data(c, s->data, nir_imul_imm(b, at, bytes), element_type(s->el), bytes);
++   return x ? nir_bcsel(b, in, element_widen(b, s->el, x), nir_imm_int(b, 0)) : NULL;
++}
++
++/* An element of a cooperative input, from the lane that holds it. The lanes go through the sum together, so each one's element
++ * number is the same in all of them and only the lane it comes from differs. */
++static nir_def *
++cooperative_element(struct air_ctx *c, const struct source *s, nir_def *element, nir_def *lane)
++{
++   unsigned bytes = elements[s->el].bytes;
++   nir_def *x = air_load_ptr(c, air_ptr_add(c, s->own, nir_imul_imm(&c->b, element, bytes)), element_type(s->el), bytes);
++   return x ? nir_shuffle(&c->b, element_widen(&c->b, s->el, x), lane) : NULL;
++}
++
++/* the left input's element at row m, one of this thread's own, and any k */
++static nir_def *
++left_element(struct air_ctx *c, const struct source *s, bool transposed, nir_def *m, nir_def *k)
++{
++   nir_builder *b = &c->b;
++   if (!s->cooperative)
++      return tensor_element(c, s, transposed ? m : k, transposed ? k : m);
++   nir_def *lane = nir_iand_imm(b, air_thread_index(c), 0x16);
++   lane = nir_ior(b, lane, nir_iand_imm(b, nir_ushr_imm(b, k, 1), 1));
++   lane = nir_ior(b, lane, nir_ishl_imm(b, nir_iand_imm(b, nir_ushr_imm(b, k, 2), 1), 3));
++   nir_def *block = nir_iadd(b, nir_imul_imm(b, nir_ushr_imm(b, m, 3), s->layout.blocks_across), nir_ushr_imm(b, k, 3));
++   return cooperative_element(c, s, nir_iadd(b, nir_ishl_imm(b, block, 1), nir_iand_imm(b, k, 1)), lane);
++}
++
++/* the right input's at any k and column n, one of this thread's own */
++static nir_def *
++right_element(struct air_ctx *c, const struct source *s, bool transposed, nir_def *k, nir_def *n)
++{
++   nir_builder *b = &c->b;
++   if (!s->cooperative)
++      return tensor_element(c, s, transposed ? k : n, transposed ? n : k);
++   nir_def *lane = nir_iand_imm(b, air_thread_index(c), 0x09);
++   lane = nir_ior(b, lane, nir_ishl_imm(b, nir_iand_imm(b, k, 3), 1));
++   lane = nir_ior(b, lane, nir_ishl_imm(b, nir_iand_imm(b, nir_ushr_imm(b, k, 2), 1), 4));
++   nir_def *block = nir_iadd(b, nir_imul_imm(b, nir_ushr_imm(b, k, 3), s->layout.blocks_across), nir_ushr_imm(b, n, 3));
++   return cooperative_element(c, s, nir_iadd(b, nir_ishl_imm(b, block, 1), nir_iand_imm(b, n, 1)), lane);
++}
++
++/* -- matmul2d ------------------------------------------------------------------------------------- */
++
++static bool
++matmul_fields(struct air_ctx *c, const uint64_t v[7], struct matmul *d)
++{
++   *d = (struct matmul){ .m = (int32_t)v[0], .n = (int32_t)v[1], .k = (int32_t)v[2], .transpose_left = v[3] & 1,
++                         .transpose_right = v[4] & 1, .accumulate = v[6] == 1 };
++   return v[6] <= 1 || air_error(c, "tensor: a matrix multiplication of mode %u", (unsigned)v[6]);
++}
++
++/* the descriptor a cooperative tensor's functions take as seven numbers */
++static bool
++matmul_of_args(struct air_ctx *c, const struct air_inst *in, struct matmul *d)
++{
++   uint64_t v[7];
++   for (unsigned i = 0; i < 7; i++) {
++      if (in->num_operands < 9 || !known_value(c, in->operands[2 + i], 0, &v[i]))
++         return air_error(c, "tensor: a matrix multiplication whose shape is not known here");
++   }
++   return matmul_fields(c, v, d);
++}
++
++/* a pointer's value without the casts, and the zero steps into an object, that lead to it */
++static const struct air_value *
++through_casts(const struct air_value *v)
++{
++   const struct air_inst *in;
++   while ((in = air_value_as_inst(v)) != NULL && in->op == AIR_OP_CAST &&
++          (in->sub == AIR_CAST_BITCAST || in->sub == AIR_CAST_ADDRSPACECAST))
++      v = in->operands[0];
++   const struct air_constant *k;
++   while ((k = air_value_as_constant(v)) != NULL && k->ckind == AIR_CONST_EXPR && k->num_operands &&
++          (k->expr_op == AIR_OP_CAST || k->expr_op == AIR_OP_GEP)) {
++      uint64_t step;
++      for (unsigned i = 1; i < k->num_operands; i++) {
++         if (!air_const_uint(k->operands[i], &step) || step)
++            return v;
++      }
++      v = k->operands[0];
++   }
++   return v;
++}
++
++/* The descriptor a run takes by reference: a program-scope constant, itself or copied whole into a local. */
++static bool
++matmul_of_pointer(struct air_ctx *c, const struct air_value *v, struct matmul *d)
++{
++   v = through_casts(v);
++   const struct air_value *from = v;
++   if (v->kind == AIR_VALUE_INSTRUCTION) {
++      from = NULL;
++      const struct air_function *f = c->fn;
++      for (unsigned i = 0; i < f->num_blocks; i++) {
++         for (unsigned j = 0; j < f->blocks[i].num_insts; j++) {
++            const struct air_inst *in = f->blocks[i].insts[j];
++            uint64_t bytes;
++            if (in->op == AIR_OP_STORE && through_casts(in->operands[1]) == v)
++               return air_error(c, "tensor: a matrix multiplication's descriptor written by the shader");
++            if (in->op != AIR_OP_CALL || in->num_operands < 4 || !in->operands[0]->name ||
++                strncmp(in->operands[0]->name, "llvm.memcpy", 11) || through_casts(in->operands[1]) != v)
++               continue;
++            const struct air_value *src = through_casts(in->operands[2]);
++            if ((from && from != src) || !air_const_uint(in->operands[3], &bytes) || bytes < 20)
++               return air_error(c, "tensor: a matrix multiplication's descriptor put together by the shader");
++            from = src;
++         }
++      }
++   }
++   const struct air_global *g = from && from->kind == AIR_VALUE_GLOBAL ? (const struct air_global *)from : NULL;
++   const struct air_constant *init = g && g->is_const ? air_value_as_constant(g->init) : NULL;
++   uint64_t f[7] = { 0 };
++   if (init && init->ckind == AIR_CONST_AGGREGATE && init->num_elems >= 7) {
++      for (unsigned i = 0; i < 7; i++) {
++         if (!air_const_uint(init->elems[i], &f[i]))
++            return air_error(c, "tensor: a matrix multiplication's descriptor of something else than numbers");
++      }
++   } else if (!init || init->ckind != AIR_CONST_NULL) {
++      return air_error(c, "tensor: a matrix multiplication whose descriptor is not known here");
++   }
++   return matmul_fields(c, f, d);
++}
++
++/* one operand of a run's name: [dv_|tg_|th_]type; the rest of the name after it */
++static const char *
++run_operand(const char *s, struct source *src)
++{
++   src->cooperative = true;
++   if (!strncmp(s, "dv_", 3) || !strncmp(s, "tg_", 3) || !strncmp(s, "th_", 3)) {
++      src->cooperative = false;
++      s += 3;
++   }
++   for (unsigned e = 0; e < NUM_ELEMENTS; e++) {
++      size_t len = strlen(elements[e].name);
++      if (!strncmp(s, elements[e].name, len) && (s[len] == '_' || !s[len])) {
++         src->el = e;
++         return s + len + (s[len] == '_');
++      }
++   }
++   return NULL;
++}
++
++static bool
++matmul_run(struct air_ctx *c, const struct air_inst *in, const char *name, const char *form)
++{
++   nir_builder *b = &c->b;
++   struct source s[3] = { 0 };
++   if (!strncmp(form, "single_thread_", 14))
++      return air_error(c, "tensor: %s, a matrix multiplication by one thread", name);
++   if (!strncmp(form, "cooperative_", 12))
++      form += 12;
++   for (unsigned i = 0; i < 3; i++) {
++      if (!(form = run_operand(form, &s[i])))
++         return air_error(c, "tensor: %s, of element types this cannot multiply", name);
++   }
++   bool v2 = !strcmp(form, "v2");
++   if (*form && !v2)
++      return air_error(c, "tensor: %s, a form this does not know", name);
++   bool ints = element_is_int(s[DEST].el);
++   if ((s[DEST].el != EL_F32 && s[DEST].el != EL_I32) || element_is_int(s[LEFT].el) != ints ||
++       element_is_int(s[RIGHT].el) != ints)
++      return air_error(c, "tensor: %s, of element types this cannot multiply", name);
++
++   unsigned want = 3;   /* the function, the descriptor, the threads */
++   for (unsigned i = 0; i < 3; i++)
++      want += s[i].cooperative ? 1 : v2 ? 7 : 2;
++   uint64_t threads;
++   struct matmul d;
++   if (in->num_operands != want || !known_value(c, in->operands[want - 1], 0, &threads))
++      return air_error(c, "tensor: %s, with other arguments than it has", name);
++   if (!matmul_of_pointer(c, in->operands[1], &d))
++      return false;
++
++   const struct air_type data_type[2] = { { .kind = AIR_TYPE_POINTER, .addrspace = 1 }, { .kind = AIR_TYPE_POINTER, .addrspace = 3 } };
++   const char *space = strstr(name, "run_") + 4;
++   if (!strncmp(space, "cooperative_", 12))
++      space += 12;
++   for (unsigned i = 0, arg = 2; i < 3; i++) {
++      struct air_ptr p;
++      if (!private_pointer(c, in->operands[arg], &p))
++         return false;
++      if (s[i].cooperative) {
++         s[i].own = p;
++         if (!layout_of(c, &d, i, threads, &s[i].layout))
++            return false;
++         if (i != DEST && c->options && c->options->narrow_simd)
++            return air_error(c, "tensor: %s, whose input lies in 32 lanes, on a device without SIMD groups of 32", name);
++         arg++;
++      } else {
++         uint64_t kind, scale = 0;
++         if (!known_value(c, in->operands[arg + 1], 0, &kind) || kind != 2)
++            return air_error(c, "tensor: %s of a tensor that was not made in the shader", name);
++         if (v2 && (!known_value(c, in->operands[arg + 2], 0, &scale) || scale))
++            return air_error(c, "tensor: %s of a tensor with scale factors", name);
++         if (!strncmp(space, "th_", 3))
++            return air_error(c, "tensor: %s of a tensor in private memory", name);
++         if (!(s[i].data = air_load_local_pointer(c, p, &data_type[!strncmp(space, "tg_", 3)])))
++            return false;
++         for (unsigned j = 0; j < 2; j++) {
++            s[i].extent[j] = load_word(c, p, TENSOR_EXTENTS + 4 * j);
++            s[i].stride[j] = load_word(c, p, TENSOR_EXTENTS + 8 + 4 * j);
++            if (!s[i].extent[j] || !s[i].stride[j])
++               return false;
++         }
++         arg += v2 ? 7 : 2;
++      }
++      struct source skip;
++      space = run_operand(space, &skip);
++   }
++
++   /* where the sum stops: a k left to the operands (dynamic_extent, dynamic_length_v, 0) is the tensors' own */
++   nir_def *k_end;
++   if (d.k > 0 && d.k != INT32_MAX)
++      k_end = nir_imm_int(b, d.k);
++   else if (!s[LEFT].cooperative)
++      k_end = s[LEFT].extent[d.transpose_left ? 1 : 0];
++   else
++      return air_error(c, "tensor: %s, whose inner length is not known here", name);
++
++   struct layout l;
++   if (!layout_of(c, &d, DEST, threads, &l))
++      return false;
++   unsigned bytes = elements[s[DEST].el].bytes;
++
++   nir_def *pair_reg = nir_decl_reg(b, 1, 32, 0), *k_reg = nir_decl_reg(b, 1, 32, 0), *sum_reg = nir_decl_reg(b, 2, 32, 0);
++   struct air_loop pairs, sum;
++   nir_store_reg(b, nir_imm_int(b, 0), pair_reg);
++   air_loop_head(c, &pairs);
++   nir_def *pair = nir_load_reg(b, pair_reg);
++   air_loop_test(c, &pairs, nir_ult_imm(b, pair, layout_capacity(&l) / 2));
++
++   nir_def *row, *col, *old[2];
++   layout_place(c, &l, pair, &row, &col);
++   nir_def *at[2], *valid[2];
++   for (unsigned i = 0; i < 2; i++) {
++      nir_def *n = nir_iadd_imm(b, col, i);
++      if (s[DEST].cooperative) {
++         at[i] = nir_imul_imm(b, nir_iadd_imm(b, nir_ishl_imm(b, pair, 1), i), bytes);
++         old[i] = d.accumulate ? air_load_ptr(c, air_ptr_add(c, s[DEST].own, at[i]), &type_u32, bytes) : nir_imm_int(b, 0);
++      } else {
++         valid[i] = nir_iand(b, nir_iand(b, nir_ult_imm(b, row, l.rows), nir_ult_imm(b, n, l.cols)),
++                             nir_iand(b, nir_ult(b, n, s[DEST].extent[0]), nir_ult(b, row, s[DEST].extent[1])));
++         at[i] = nir_imul_imm(b, nir_iadd(b, nir_imul(b, n, s[DEST].stride[0]), nir_imul(b, row, s[DEST].stride[1])), bytes);
++         old[i] = d.accumulate ? tensor_element(c, &s[DEST], n, row) : nir_imm_int(b, 0);
++      }
++      if (!old[i])
++         return false;
++   }
++   nir_store_reg(b, nir_vec2(b, old[0], old[1]), sum_reg);
++   nir_store_reg(b, nir_imm_int(b, 0), k_reg);
++   air_loop_head(c, &sum);
++   nir_def *k = nir_load_reg(b, k_reg);
++   air_loop_test(c, &sum, nir_ult(b, k, k_end));
++   nir_def *x = left_element(c, &s[LEFT], d.transpose_left, row, k), *acc = nir_load_reg(b, sum_reg), *next[2];
++   if (!x)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      nir_def *y = right_element(c, &s[RIGHT], d.transpose_right, k, nir_iadd_imm(b, col, i)), *was = nir_channel(b, acc, i);
++      if (!y)
++         return false;
++      next[i] = ints ? nir_iadd(b, was, nir_imul(b, x, y)) : nir_ffma(b, x, y, was);
++   }
++   nir_store_reg(b, nir_vec2(b, next[0], next[1]), sum_reg);
++   nir_store_reg(b, nir_iadd_imm(b, k, 1), k_reg);
++   air_loop_end(c, &sum);
++
++   nir_def *result = nir_load_reg(b, sum_reg);
++   /* a sum that is no number is Metal's one NaN, whichever went in (tns_mm_edge) */
++   if (!ints)
++      result = nir_bcsel(b, nir_ugt_imm(b, nir_iand_imm(b, result, 0x7fffffff), 0x7f800000), nir_imm_int(b, 0x7fc00000), result);
++   for (unsigned i = 0; i < 2; i++) {
++      struct air_split sp;
++      if (s[DEST].cooperative) {
++         if (!air_store_ptr(c, air_ptr_add(c, s[DEST].own, at[i]), nir_channel(b, result, i), bytes))
++            return false;
++         continue;
++      }
++      air_split_begin(c, valid[i], &sp);
++      if (!store_data(c, s[DEST].data, at[i], nir_channel(b, result, i), bytes))
++         return false;
++      air_split_else(c, &sp);
++      air_split_end(c, &sp);
++   }
++   nir_store_reg(b, nir_iadd_imm(b, pair, 1), pair_reg);
++   air_loop_end(c, &pairs);
++   return true;
++}
++
++static int
++element_of_id(uint64_t id)
++{
++   for (unsigned e = 0; e < NUM_ELEMENTS; e++) {
++      if (elements[e].id == (uint32_t)id)
++         return e;
++   }
++   return -1;
++}
++
++/* the element type of a cooperative tensor, from its function's three, which start at operand `first` */
++static int
++operand_element(struct air_ctx *c, const struct air_inst *in, uint64_t which, unsigned first)
++{
++   uint64_t id;
++   int e = which <= DEST && first + which < in->num_operands && known_value(c, in->operands[first + which], 0, &id)
++              ? element_of_id(id) : -1;
++   if (e < 0)
++      air_error(c, "tensor: a cooperative tensor of an element type this does not know");
++   return e;
++}
++
++#define MATMUL "__tensorops_impl_matmul2d_op_"
++
++/* The functions of a cooperative tensor: (operand, the descriptor's seven fields, ...). Operand numbers count the function. */
++static bool
++cooperative_op(struct air_ctx *c, const struct air_inst *in, const char *name, const char *op)
++{
++   nir_builder *b = &c->b;
++   uint64_t which, threads;
++   struct matmul d;
++   struct layout l;
++   if (in->num_operands < 11 || !known_value(c, in->operands[1], 0, &which) || which > DEST)
++      return air_error(c, "tensor: %s of an operand this does not know", name);
++   if (!matmul_of_args(c, in, &d))
++      return false;
++
++   if (!strcmp(op, "get_element_pointer")) {
++      uint64_t whole;
++      struct air_ptr p;
++      int e = operand_element(c, in, which, 11);
++      if (e < 0 || !private_pointer(c, in->operands[9], &p))
++         return false;
++      /* 0xffff stands for the storage itself, which a run is then handed */
++      if (!(air_const_uint(in->operands[10], &whole) && (whole & 0xffff) == 0xffff)) {
++         nir_def *i = air_get_ssa(c, in->operands[10]);
++         if (!i)
++            return false;
++         p = air_ptr_add(c, p, nir_imul_imm(b, nir_u2u32(b, i), elements[e].bytes));
++      }
++      air_set(c, &in->base, air_val_ptr(c, p));
++      return true;
++   }
++
++   /* the other functions end with the threads, but for get_coordinate, which goes on with the types */
++   bool coordinate = !strcmp(op, "get_coordinate");
++   unsigned at = coordinate ? 13 : in->num_operands - 1;
++   if (at >= in->num_operands || !known_value(c, in->operands[at], 0, &threads))
++      return air_error(c, "tensor: %s over threads this does not know", name);
++   if (!layout_of(c, &d, which, threads, &l))
++      return false;
++
++   if (!strcmp(op, "init")) {
++      struct air_ptr p;
++      int e = operand_element(c, in, which, 10);
++      if (e < 0 || !private_pointer(c, in->operands[9], &p))
++         return false;
++      nir_def *zero = nir_imm_intN_t(b, 0, elements[e].bytes * 8);
++      for (unsigned i = 0; i < layout_capacity(&l); i++) {
++         if (!air_store_ptr(c, air_ptr_add(c, p, nir_imm_int(b, i * elements[e].bytes)), zero, elements[e].bytes))
++            return false;
++      }
++      return true;
++   }
++   if (!strcmp(op, "num_elements")) {
++      air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(b, layout_capacity(&l), air_nir_bit_size(c, in->base.type))));
++      return true;
++   }
++   if (!strcmp(op, "data_size")) {
++      uint64_t size;
++      if (!tensor_constant_call(c, in, 0, &size))
++         return air_error(c, "tensor: %s of an element type this does not know", name);
++      air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(b, size, air_nir_bit_size(c, in->base.type))));
++      return true;
++   }
++
++   nir_def *i = in->num_operands > 11 ? air_get_ssa(c, in->operands[10]) : NULL, *row, *col;
++   if (!i)
++      return c->error[0] ? false : air_error(c, "tensor: %s with other arguments than it has", name);
++   i = nir_u2u32(b, i);
++   layout_place(c, &l, nir_ushr_imm(b, i, 1), &row, &col);
++   col = nir_iadd(b, col, nir_iand_imm(b, i, 1));
++   if (!strcmp(op, "is_valid_element")) {
++      nir_def *ok = nir_iand(b, nir_ult_imm(b, i, layout_capacity(&l)),
++                             nir_iand(b, nir_ult_imm(b, row, l.rows), nir_ult_imm(b, col, l.cols)));
++      unsigned bits = in->base.type->bits;
++      air_set(c, &in->base, air_val_ssa(c, bits == 1 ? ok : nir_b2iN(b, ok, bits)));
++      return true;
++   }
++   if (coordinate) {
++      uint64_t type;
++      struct air_val *out = air_get(c, in->operands[11]);
++      if (!out)
++         return false;
++      if (out->kind != AIR_VAL_PTR || !known_value(c, in->operands[12], 0, &type) || (type & 0xd0000000))
++         return air_error(c, "tensor: %s into something else than integers", name);
++      unsigned bits = type & 0xffff;
++      if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
++         return air_error(c, "tensor: %s into integers of %u bits", name, bits);
++      bool swap = (which == LEFT && d.transpose_left) || (which == RIGHT && d.transpose_right);
++      nir_def *v[2] = { swap ? row : col, swap ? col : row };
++      for (unsigned j = 0; j < 2; j++) {
++         if (!air_store_ptr(c, air_ptr_add(c, out->ptr, nir_imm_int(b, j * bits / 8)), nir_u2uN(b, v[j], bits), bits / 8))
++            return false;
++      }
++      return true;
++   }
++   return air_error(c, "tensor: %s", name);
++}
++
++bool
++air_matmul_op(struct air_ctx *c, const struct air_inst *in, const char *name)
++{
++   if (strncmp(name, MATMUL, strlen(MATMUL)))
++      return air_error(c, "tensor: %s", name);
++   if (c->nir->info.stage != MESA_SHADER_COMPUTE)
++      return air_error(c, "tensor: %s outside a kernel", name);
++   const char *op = name + strlen(MATMUL);
++   if (!strncmp(op, "run_", 4))
++      return matmul_run(c, in, name, op + 4);
++   if (!strncmp(op, "cooperative_tensor_", 19))
++      return cooperative_op(c, in, name, op + 19);
++   return air_error(c, "tensor: %s", name);
++}
++
++/* -- air.*_tensor ----------------------------------------------------------------------------------- */
++
++static bool
++tensor_rank(struct air_ctx *c, const struct air_inst *in, unsigned operand, const char *name, unsigned *rank)
++{
++   uint64_t v;
++   if (operand >= in->num_operands || !known_value(c, in->operands[operand], 0, &v) || !v || v > TENSOR_MAX_RANK)
++      return air_error(c, "tensor: %s of a rank this does not know", name);
++   *rank = v;
++   return true;
++}
++
++/* an argument Metal's header passes as nothing: null, 0 or -1 */
++static bool
++is_nothing(const struct air_value *v)
++{
++   const struct air_constant *k = air_value_as_constant(v);
++   uint64_t u;
++   if (k && k->ckind == AIR_CONST_NULL)
++      return true;
++   return air_const_uint(v, &u) && (u == 0 || (v->type->kind == AIR_TYPE_INT && v->type->bits < 64 &&
++                                               u == (1ull << v->type->bits) - 1));
++}
++
++bool
++air_tensor_op(struct air_ctx *c, const struct air_inst *in, const char *name)
++{
++   nir_builder *b = &c->b;
++   unsigned rank;
++   struct air_ptr t;
++   if (!strncmp(name, "air.get_descriptor_size_tensor", 30)) {
++      uint64_t size;
++      if (!tensor_constant_call(c, in, 0, &size))
++         return air_error(c, "tensor: %s of a rank or an index type this does not know", name);
++      air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(b, size, air_nir_bit_size(c, in->base.type))));
++      return true;
++   }
++   if (!strstr(name, ".i32") || in->num_operands < 4)
++      return air_error(c, "tensor: %s", name);
++   if (!private_pointer(c, in->operands[1], &t))
++      return false;
++
++   if (!strncmp(name, "air.init_strided_private_tensor.", 32)) {
++      uint64_t kind;
++      int e = -1;
++      if (in->num_operands < 7 || !tensor_rank(c, in, 2, name, &rank))
++         return c->error[0] ? false : air_error(c, "tensor: %s with other arguments than it has", name);
++      for (unsigned i = 7; i < in->num_operands; i++) {
++         if (!is_nothing(in->operands[i]))
++            return air_error(c, "tensor: %s with more than a pointer, extents and strides", name);
++      }
++      if (air_const_uint(in->operands[6], &kind)) {
++         for (unsigned i = 0; i < NUM_ELEMENTS; i++) {
++            if (elements[i].kind == (int)kind)
++               e = i;
++         }
++      }
++      if (e < 0)
++         return air_error(c, "tensor: %s of an element type this does not know", name);
++      struct air_val *data = air_get(c, in->operands[3]);
++      if (!data || !air_store_local_pointer(c, t, data) ||
++          !store_word(c, t, TENSOR_BYTES, nir_imm_int(b, elements[e].bytes)))
++         return false;
++      for (unsigned part = 0; part < 2; part++) {
++         struct air_val *from = air_get(c, in->operands[4 + part]);
++         if (!from)
++            return false;
++         if (from->kind != AIR_VAL_PTR)
++            return air_error(c, "tensor: %s from extents chosen at run time", name);
++         for (unsigned i = 0; i < rank; i++) {
++            nir_def *v = load_word(c, from->ptr, 4 * i);
++            if (!v || !store_word(c, t, TENSOR_EXTENTS + 4 * (part * rank + i), v))
++               return false;
++         }
++      }
++      return true;
++   }
++
++   if (!strncmp(name, "air.slice_private_tensor_private_tensor.", 40)) {
++      /* the copy of a whole one: Metal's copy constructor */
++      struct air_ptr from;
++      const struct air_type data_type = { .kind = AIR_TYPE_POINTER, .addrspace = 1 };
++      if (!tensor_rank(c, in, 3, name, &rank) || !private_pointer(c, in->operands[2], &from))
++         return false;
++      for (unsigned i = 4; i < in->num_operands; i++) {
++         if (!is_nothing(in->operands[i]))
++            return air_error(c, "tensor: %s of a part of a tensor", name);
++      }
++      struct air_val *data = air_load_local_pointer(c, from, &data_type);
++      if (!data || !air_store_local_pointer(c, t, data))
++         return false;
++      for (unsigned i = TENSOR_BYTES; i < TENSOR_EXTENTS + 8 * rank; i += 4) {
++         nir_def *v = i == TENSOR_BYTES + 4 ? NULL : load_word(c, from, i);
++         if (i != TENSOR_BYTES + 4 && (!v || !store_word(c, t, i, v)))
++            return false;
++      }
++      return true;
++   }
++
++   if (!tensor_rank(c, in, 2, name, &rank))
++      return false;
++   bool extent = !strncmp(name, "air.get_extent_private_tensor.", 30);
++   if (extent || !strncmp(name, "air.get_stride_private_tensor.", 30)) {
++      nir_def *i = air_get_ssa(c, in->operands[3]);
++      if (!i)
++         return false;
++      i = nir_ishl_imm(b, nir_umin_imm(b, nir_u2u32(b, i), rank - 1), 2);
++      nir_def *v = air_load_ptr(c, air_ptr_add(c, t, nir_iadd_imm(b, i, TENSOR_EXTENTS + (extent ? 0 : 4 * rank))), &type_u32, 4);
++      if (v)
++         air_set(c, &in->base, air_val_ssa(c, nir_u2uN(b, v, air_nir_bit_size(c, in->base.type))));
++      return v != NULL;
++   }
++   if (!strncmp(name, "air.get_data_pointer_private_tensor.", 36)) {
++      struct air_val *at = air_get(c, in->operands[3]), *data = air_load_local_pointer(c, t, in->base.type);
++      if (!at || !data)
++         return false;
++      if (at->kind != AIR_VAL_PTR)
++         return air_error(c, "tensor: %s at a place chosen at run time", name);
++      nir_def *sum = nir_imm_int(b, 0);
++      if (at->ptr.class != AIR_PTR_NONE) {
++         for (unsigned i = 0; i < rank; i++) {
++            nir_def *x = load_word(c, at->ptr, 4 * i), *stride = load_word(c, t, TENSOR_EXTENTS + 4 * (rank + i));
++            if (!x || !stride)
++               return false;
++            sum = nir_iadd(b, sum, nir_imul(b, x, stride));
++         }
++      }
++      nir_def *bytes = load_word(c, t, TENSOR_BYTES);
++      air_set(c, &in->base, bytes ? air_tensor_step(c, data, nir_imul(b, sum, bytes)) : NULL);
++      return bytes != NULL;
++   }
++   return air_error(c, "tensor: %s", name);
++}
++
++/* a data pointer, which can be one chosen at run time, some bytes on */
++struct air_val *
++air_tensor_step(struct air_ctx *c, struct air_val *p, nir_def *bytes)
++{
++   if (p->kind == AIR_VAL_PTR)
++      return air_val_ptr(c, air_ptr_add(c, p->ptr, bytes));
++   return air_val_ptr_select(c, p->def, air_tensor_step(c, p->elems[0], bytes), air_tensor_step(c, p->elems[1], bytes));
++}
++
++static bool
++tensor_constant_call(struct air_ctx *c, const struct air_inst *in, unsigned depth, uint64_t *out)
++{
++   const char *name = in->operands[0]->name;
++   if (!name)
++      return false;
++   if (!strncmp(name, "air.get_simdgroup_size", 22)) {
++      *out = LANES;
++      return true;
++   }
++   if (!strncmp(name, "air.get_descriptor_size_tensor", 30)) {
++      uint64_t rank, index;
++      if (in->num_operands < 3 || !known_value(c, in->operands[1], depth + 1, &rank) ||
++          !known_value(c, in->operands[2], depth + 1, &index) || rank > TENSOR_MAX_RANK || index != 4)
++         return false;
++      *out = TENSOR_EXTENTS + 8 * rank;
++      return true;
++   }
++   if (!strcmp(name, MATMUL "cooperative_tensor_data_size")) {
++      uint64_t which, threads;
++      struct matmul d;
++      struct layout l;
++      if (in->num_operands < 13 || !known_value(c, in->operands[1], depth + 1, &which) || which > DEST ||
++          !known_value(c, in->operands[12], depth + 1, &threads) || !matmul_of_args(c, in, &d) ||
++          !layout_of(c, &d, which, threads, &l))
++         return false;
++      int e = operand_element(c, in, which, 9);
++      if (e < 0)
++         return false;
++      *out = (uint64_t)layout_capacity(&l) * elements[e].bytes;
++      return true;
++   }
++   /* a function of the module that is one block and takes nothing */
++   if (in->operands[0]->kind != AIR_VALUE_FUNCTION || in->num_operands != 1)
++      return false;
++   const struct air_function *f = (const struct air_function *)in->operands[0];
++   if (f->is_declaration || f->num_blocks != 1 || !f->blocks[0].num_insts)
++      return false;
++   const struct air_inst *ret = f->blocks[0].insts[f->blocks[0].num_insts - 1];
++   return ret->op == AIR_OP_RET && ret->num_operands == 1 && known_value(c, ret->operands[0], depth + 1, out);
++}
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -217,6 +217,57 @@
+    return chosen;
+ }
+ 
++static struct air_val *import_val(struct air_ctx *c, struct air_val *v);
++
++/* A pointer stored into and loaded from private memory by a call rather than an instruction (air_tensor.c): as AIR_OP_STORE
++ * and AIR_OP_LOAD do it, in a slot of the translation, or as numbers when it has turned to those. */
++bool
++air_store_local_pointer(struct air_ctx *c, struct air_ptr at, struct air_val *v)
++{
++   uint64_t slot;
++   if (!val_is_pointerish(v))
++      return air_error(c, "instruction: a number stored where a pointer belongs");
++   nir_def *words = c->num && c->num->on ? ptr_encode(c, v) : NULL;
++   if (words)
++      return air_store_ptr(c, at, words, 4);
++   struct air_val *had = NULL;
++   bool known = ptr_slot_of(&at, &slot);
++   if (known) {
++      if (!c->ptr_slots)
++         c->ptr_slots = _mesa_hash_table_u64_create(c->mem_ctx);
++      had = _mesa_hash_table_u64_search(c->ptr_slots, slot);
++   }
++   if (!known || (had && had != v)) {
++      if (c->num)
++         c->num->want = true;
++      return air_error(c, "instruction: a pointer stored into a local where another one is, or at an index");
++   }
++   _mesa_hash_table_u64_insert(c->ptr_slots, slot, v);
++   return true;
++}
++
++
++struct air_val *
++air_load_local_pointer(struct air_ctx *c, struct air_ptr at, const struct air_type *type)
++{
++   uint64_t slot;
++   struct air_val *had = c->ptr_slots && ptr_slot_of(&at, &slot) ? _mesa_hash_table_u64_search(c->ptr_slots, slot) : NULL;
++   if (had) {
++      had = import_val(c, had);
++      if (!had && !c->error[0])
++         air_error(c, "instruction: a pointer a caller stored, loaded in a callee shared between call sites");
++      return had;
++   }
++   if (c->num && c->num->on) {
++      nir_def *words = air_load_ptr(c, at, &num_word_pair, 4);
++      return words ? ptr_decode(c, words, type) : NULL;
++   }
++   if (c->num)
++      c->num->want = true;
++   air_error(c, "instruction: a load of a pointer from a local no pointer was stored into");
++   return NULL;
++}
++
+ /*
+  * A FUNCTION TABLE IN A LOCAL ARRAY, read at an index the shader computes. MercuryPoster's shippou
+  * kernels (a lock screen wallpaper) fill `[4 x ptr]` with four material functions and call
+@@ -5151,8 +5202,8 @@
+       return c->error[0] == 0;
+    case AIR_OP_ALLOCA: {
+       uint64_t count;
+-      if (!air_const_uint(in->operands[0], &count))
+-         return air_error(c, "instruction: an alloca of a run-time size");
++      if (!air_const_uint(in->operands[0], &count) && !air_tensor_known_size(c, in->operands[0], &count))
++         return c->error[0] ? false : air_error(c, "instruction: an alloca of a run-time size");
+       /* A local holding a POINTER. Scratch memory cannot hold one -- a pointer
+        * here is a resolution and not bytes -- so it becomes a translation-time
+        * slot instead, when and only when that is sound: see AIR_VAL_SLOT. The
+--- a/meson.build
++++ b/meson.build
+@@ -14,6 +14,7 @@
+   'air_module.h',
+   'air_print.c',
+   'air_private.h',
++  'air_tensor.c',
+   'air_to_nir.c',
+   'air_intrinsics.c',
+   'nir_air.h',
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -353,6 +353,9 @@
+ 
+    /* a render pipeline's sample count, what air.get_num_samples answers; 0 is one */
+    unsigned sample_count;
++
++   /* the device has no SIMD groups of 32 threads, which a cooperative input of matmul2d needs (air_tensor.c) */
++   bool narrow_simd;
+ };
+ 
+ /* Translates one AIR module (one function of a .metallib). entry_point may
