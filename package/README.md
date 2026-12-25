@@ -83,6 +83,24 @@ It is drawn by radeonsi (tested on the RX 460, RX 580, RX 6700 XT and PRO W7700)
 it lists the shaders to build at boot, as an earlier run logged them, and without it the first session stutters. Before the restart, let `/var/log/windfall-desktop.log` reach "warmed" (no
 such line without `pipelines.bin`).
 
+## Apps drawn by the card
+
+Untested on a Pi so far. The Pi's own GPU draws apps' Metal graphics unless you name them:
+
+```sh
+sudo windfall apps Chess              # or several names, or all
+sudo windfall apps off
+```
+
+It takes effect when an app is next opened, with the desktop drawn by either GPU. Names are those of the programs, as Activity
+Monitor shows them. It needs a host that asks the add-on for apps too (`addon_app_device` in
+[include/addon_slot.h](../include/addon_slot.h)); with an older one nothing changes.
+
+Each app gets a renderer of its own, which logs to `/var/log/windfall.log` ("app 123: ready on ..."), with up to 64 MiB of
+the VRAM that the CPU reaches, 512 MiB of the rest and 16 MiB of the Pi's RAM. An app for which there isn't enough left is
+drawn by the Pi's GPU: beside the desktop's 160 MiB, a 256 MiB window has room for one app. So name the ones that need
+it rather than all.
+
 ## Switching the desktop off and on
 
 To let the Pi's own GPU (V3D) draw the desktop and keep the card for Metal compute:
