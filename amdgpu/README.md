@@ -159,7 +159,8 @@ windfall-amdgpu encode in.nv12 --size 1920x1080 --fps 30    # in.nv12.h264 and i
 ```
 
 - `vcn_encode.hpp` writes the encoder's commands and the streams' headers: one reference picture, no B pictures
-- `navi_video.inc` loads the firmware through the PSP, starts the block and runs one command buffer at a time
+- `navi_video.inc` starts the block and runs one command buffer at a time. The card ignores writes to some of the block's
+  registers, such as the firmware's address, so the PSP gets the firmware and a list of register values and sets them itself
 - `video_server.cpp` owns every buffer the encoder writes to, so a program that crashes can't leave it writing into freed VRAM
 - `ci/gfx11_sim.sh` runs all of it against a simulated card and has ffmpeg read the streams
 
