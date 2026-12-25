@@ -58,8 +58,10 @@ static int shm_open_id(uint32_t id, int control, struct shm *m) {
     return m->p ? 0 : -1;
 }
 static void shm_close_it(struct shm *m) { CFRelease(m->s); }
-static void wait_word(uint32_t *w, uint32_t old) {
-    os_sync_wait_on_address_with_timeout(w, old, 4, 1 /* shared */, 32 /* mach absolute time */, 500000000);
+/* true when half a second passed without a wake */
+static int wait_word(uint32_t *w, uint32_t old) {
+    return os_sync_wait_on_address_with_timeout(w, old, 4, 1 /* shared */, 32 /* mach absolute time */, 500000000) < 0 &&
+           errno == ETIMEDOUT;
 }
 static void wake_word(uint32_t *w) { os_sync_wake_by_address_all(w, 4, 1); }
 #else
@@ -84,9 +86,9 @@ static int shm_open_id(uint32_t id, int control, struct shm *m) {
     return m->p == MAP_FAILED ? -1 : 0;
 }
 static void shm_close_it(struct shm *m) { munmap(m->p, m->size); }
-static void wait_word(uint32_t *w, uint32_t old) {
+static int wait_word(uint32_t *w, uint32_t old) {
     struct timespec t = {0, 500000000};
-    syscall(SYS_futex, w, FUTEX_WAIT, old, &t, NULL, 0);
+    return syscall(SYS_futex, w, FUTEX_WAIT, old, &t, NULL, 0) < 0 && errno == ETIMEDOUT;
 }
 static void wake_word(uint32_t *w) { syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, NULL, NULL, 0); }
 #endif
@@ -1296,11 +1298,9 @@ static int serve(char **argv, uint32_t id, const char *record) {
     for (unsigned logged = 0, lost = 0, slow = 0;;) {
         uint32_t want = __atomic_load_n(&ctl->req, __ATOMIC_ACQUIRE);
         if (want == done) {
-            double w = now_ms();
-            wait_word(&ctl->req, done);
-            /* a wait that ran out with a request waiting means its wake was lost */
-            if (now_ms() - w > 400 && __atomic_load_n(&ctl->req, __ATOMIC_ACQUIRE) != done && lost++ < 50)
-                printf("app %d: a request waited %.0f ms for its wake\n", (int)app, now_ms() - w);
+            /* a wait that ran out with a request there: its wake was lost, or it came just then */
+            if (wait_word(&ctl->req, done) && __atomic_load_n(&ctl->req, __ATOMIC_ACQUIRE) != done && lost++ < 50)
+                printf("app %d: found a request without a wake, up to 500 ms late\n", (int)app);
             if (kill(app, 0) && errno == ESRCH) return 0;
             continue;
         }
