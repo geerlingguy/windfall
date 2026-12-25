@@ -94,7 +94,7 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-results.patch")
         # Copies of only the depth or only the stencil
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-aspects.patch")
-        # Flat inputs come from a primitive's first vertex, or its last for OpenGL
+        # Flat inputs come from a primitive's first vertex
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-provoking.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"

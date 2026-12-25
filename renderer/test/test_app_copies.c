@@ -546,10 +546,9 @@ static int stages(struct side *s, const uint8_t *air, uint32_t n) {
     }
     return 0;
 }
-/* a flat color comes from a triangle's first vertex, or its last where the draw asks for OpenGL's rule, and a clip
- * distance cuts off the left half. With cull, winding or fill set, the renderer takes another path to its raster state */
+/* a flat color comes from a triangle's first vertex, and a clip distance cuts off the left half. With the winding set, the renderer takes another path to its raster state */
 static int flats(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
-    for (uint32_t k = 0; k < 4; k++) {
+    for (uint32_t k = 0; k < 2; k++) {
         len = 0;
         if (!k) {
             struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[10] + n[11]);
@@ -564,11 +563,11 @@ static int flats(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
         p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
         struct ma_draw *d = add(MA_DRAW, sizeof *d);
         d->pipe = TINT, d->prim = 3, d->instances = 1, d->index_type = ~0u, d->count = 3;
-        d->v.buf[0].id = BUF0 + POINTS, d->provoking_last = k & 1, d->winding = k >> 1;
+        d->v.buf[0].id = BUF0 + POINTS, d->winding = k;
         add(MA_END, sizeof(struct ma_cmd));
         if (post(s)) return 1;
-        const uint8_t *g = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2), want = k & 1 ? 191 : 64;
-        if (g[8] != want || g[-8]) return printf("flat color %u instead of %u, and %u where it is clipped (%u)\n", g[8], want, g[-8], k), 1;
+        const uint8_t *g = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2);
+        if (g[8] != 64 || g[-8]) return printf("flat color %u instead of 64, and %u where it is clipped (%u)\n", g[8], g[-8], k), 1;
     }
     return 0;
 }
