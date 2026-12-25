@@ -1,8 +1,8 @@
 # Windfall
 
-A Metal driver for AMD Polaris GPUs (RX 400 and RX 500 series), the RX 6700 XT (RDNA2) and the Radeon PRO W7700
-(RDNA3), under macOS on hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum) and the Ampere
-Altra (Malum). Support for the RX 9070 XT (RDNA4) is in progress.
+A Metal driver for AMD Polaris GPUs (RX 400 and RX 500 series), the RX 6700 XT (RDNA2), the Radeon PRO W7700 (RDNA3)
+and the RX 9070 XT (RDNA4), under macOS on hardware Apple never shipped them with: the Raspberry Pi 5 (Pectin or Malum)
+and the Ampere Altra (Malum).
 
 <p align="center">
   <img src="docs/images/amd-gpu-raspberry-pi.jpg" alt="A Raspberry Pi 5 next to a Sapphire AMD Radeon graphics card" width="600">
@@ -10,12 +10,12 @@ Altra (Malum). Support for the RX 9070 XT (RDNA4) is in progress.
 
 ## Benchmark results
 
-| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Pi 5, PRO W7700 16 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB |
-|---|---:|---:|---:|---:|---:|---:|
-| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [87348](https://browser.geekbench.com/v7/gpu/537987) | [93373](https://browser.geekbench.com/v7/gpu/540574) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) |
-| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 1360.6 | 423.9 | 1179.5 | 1382.9 |
-| Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 109.8 | 62.7 | 123.8 | 128.9 |
-| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | About 60 | 57-58 | 57-59 | 56-59 |
+| Benchmark | Pi 5, RX 580 8 GB | Pi 5, RX 6700 XT 12 GB | Pi 5, PRO W7700 16 GB | Ampere Altra, RX 580 8 GB | Ampere Altra, RX 6700 XT 12 GB | Ampere Altra, PRO W7700 16 GB | Ampere Altra, RX 9070 XT 16 GB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Geekbench 7 Metal GPU | [25463](https://browser.geekbench.com/v7/gpu/536374) | [90340](https://browser.geekbench.com/v7/gpu/538681) | [93373](https://browser.geekbench.com/v7/gpu/540574) | [4682](https://browser.geekbench.com/v7/gpu/533753) <sup>1</sup> | [119074](https://browser.geekbench.com/v7/gpu/536071) | [117190](https://browser.geekbench.com/v7/gpu/537853) | [158304](https://browser.geekbench.com/v7/gpu/540763) |
+| Llama 3.2 3B prompt processing (tokens/s) | 417.7 | 1141.7 | 1360.6 | 423.9 | 1179.5 | 1382.9 | 2534.2 |
+| Llama 3.2 3B token generation (tokens/s) | 59.0 | 107.4 | 109.8 | 62.7 | 123.8 | 128.9 | 182.8 |
+| Desktop frames while a window moves (capped at 60 fps) | About 60 | About 60 | About 60 | 57-58 | 57-59 | 56-59 | 57-58 |
 
 <sup>1</sup> Probably far too low: this run is from before Windfall stopped copying buffers needlessly
 ([#48](https://github.com/geerlingguy/windfall/pull/48), [#56](https://github.com/geerlingguy/windfall/pull/56)), and the
@@ -23,8 +23,8 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 
 - **Llama:** `llama-bench` with Llama 3.2 3B Instruct Q4_K_M, a 512-token prompt and 128 generated tokens, all layers on
   the card, with [Windfall's patch and GCN prompt kernel](metal/llama.cpp) (`GGML_METAL_MUL_MM_GCN=2` on the RX 6700 XT).
-- **High clocks:** the RX 6700 XT and the PRO W7700 idle in a low-power mode, in which short work is slower. Their
-  Geekbench runs had the memory clock held high. For benchmarks, do the same with
+- **High clocks:** the RX 6700 XT, the PRO W7700 and the RX 9070 XT idle in a low-power mode, in which short work is
+  slower. Their Geekbench runs had the memory clock held high. For benchmarks, do the same with
   `sudo windfall-amdgpu clocks --mclk-level max`, which lasts until the next restart. Llama runs as fast without it.
 - **Desktop frames:** frames the card drew during a scripted window move. Each host used its own script. The Pi's own
   HDMI port shows about 28 of those frames a second.
@@ -36,15 +36,15 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 | | RX 460 | RX 580 | RX 6700 XT | PRO W7700 | RX 9070 XT |
 |---|:---:|:---:|:---:|:---:|:---:|
 | Raspberry Pi 5 | ✅ | ✅ | ✅ | ✅ | Untested |
-| Ampere Altra | ✅ | ✅ | ✅ | ✅ | Untested |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ | Untested |
+| Ampere Altra | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Desktop on a DisplayPort monitor | Untested | Untested | ✅ | ✅ | Untested |
 | Sound to the card's monitor, on the Raspberry Pi 5 | ❌ | ❌ | Untested | ✅ | ❌ |
-| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | Untested |
-| Metal compute | ✅ | ✅ | ✅ | ✅ | Untested |
-| Metal textures | ✅ | ✅ | ✅ | ✅ | Untested |
-| Metal graphics in apps | Untested | Untested | ✅ | ✅ | Untested |
-| Power management | ✅ | ✅ | ✅ | ✅ | Untested |
+| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | ✅ |
+| Metal compute | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Metal textures | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Metal graphics in apps | Untested | Untested | ✅ | ✅ | ✅ |
+| Power management | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 The PRO W7700 has only DisplayPort connectors. An HDMI monitor needs a passive adapter.
 
@@ -60,7 +60,7 @@ Other cards may work but are not yet verified.
 | RX 6800, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | Needs driver changes |
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
 | RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
-| RX 9070 | Navi 48 | 7550 | In progress |
+| RX 9070 | Navi 48 | 7550 | Should work |
 
 ## Install
 
@@ -70,9 +70,8 @@ You need:
 
 - A Polaris card, an RX 6700 XT or a PRO W7700
 - macOS 27.2.1 (26B131) on a Pectin or Malum main branch from Dec 22, 2026 or later
-- For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port. With
-  [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-o0thme) the port can stay empty,
-  and the desktop takes the resolution of the monitor on the card
+- For the desktop, a monitor or HDMI dummy plug in the Pi's own HDMI port. With Pectin's main branch from Dec 24, 2026
+  or later the port can stay empty, and the desktop takes the resolution of the monitor on the card
   ([details](amdgpu/README.md#mirroring-the-pis-desktop))
 
 Build the package on an Apple silicon Mac (Command Line Tools, and `brew install llvm lld meson ninja`):

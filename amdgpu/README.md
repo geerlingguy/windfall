@@ -72,18 +72,18 @@ The agent waits until `gfx-init` has run after each boot, or runs it itself when
 Where each part lives: the mirror (`desktop --scanout`, `modeset --crtc`, `desk-auto.sh`, `desk-agent.sh`)
 is Windfall's; keeping the Pi's display alive while the mirror runs is in Pectin's display driver
 (`drivers/display/display_bcm2712.cpp`), because macOS stops drawing a display it is told is gone. That last part is
-only on [this Pectin branch](https://github.com/geerlingguy/pectin/tree/claude/project-thread-o0thme), not on Pectin's
-main branch, where the Pi's HDMI port needs a monitor or an EDID emulator all the time.
+on Pectin's main branch since Dec 24, 2026 ([`e84cba8`](https://github.com/Cosmo/pectin/commit/e84cba8)). With an older
+Pectin, the Pi's HDMI port needs a monitor or an EDID emulator all the time.
 
-What works on a Pi 5 with that branch (`pectin_dual_hdmi=1` too):
+What works on a Pi 5 with it (`pectin_dual_hdmi=1` too), as tested before Pectin merged it:
 
 | Pi's HDMI0 | Card ports | Result |
 |---|---|---|
 | Monitor or EDID emulator | One or more displays | Same desktop on all of them, at the Pi's resolution |
 | Pulled while running | One or more displays | Stays live; the Pi keeps its resolution while the mirror reads it |
-| Empty | One or more displays | The size the card shows (below), or 1920x1080 at boot until the mirror runs. On Pectin's main branch: 1024x768 in the corner of the card's mode, black around it |
+| Empty | One or more displays | The size the card shows (below), or 1920x1080 at boot until the mirror runs. On an older Pectin: 1024x768 in the corner of the card's mode, black around it |
 
-On Pectin's main branch, a card-only setup needs an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
+On an older Pectin, a card-only setup needs an HDMI EDID emulator (dummy plug) that offers 1920x1080 in HDMI0.
 All card displays show one picture at CRTC 0's size. `--mode edid` picks the largest size that every connected HDMI and
 DVI monitor lists at 50 Hz or more, and that none of them has to shrink; each runs it at its own rate nearest to 60 Hz.
 A monitor without a readable EDID counts as 1080p only. The limit is 340 MHz on HDMI (2560x1440 and 3440x1440 at 60 Hz
@@ -150,16 +150,21 @@ What the first card showed:
 
 ### Navi 48 (RX 9070, RX 9070 XT)
 
-`gfx-test` passes on an RX 9070 XT under Linux on an Ampere Altra (2026-12-24, `navi48-7` and `-8`), each time from a reset, and `run-kernel` passes too (`navi48-9`, once); nothing has run under macOS. The tool accepts PCI ID 7550 with `info`, `regs`, `post`, `clocks`, `gfx-status`, `gfx-test`, `run-kernel`, `gfx-reset` and `fw-check --chip navi48`; there is no display, Metal plug-in or `gfx-init` yet. Kernels for it come from `pectin-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
+An RX 9070 XT runs under macOS on an Ampere Altra (2026-12-24, `navi48-mac-1` to `-4`): the desktop on HDMI from boot, resolution changes, Metal compute with textures, apps' windows and power management, also after a cold start. The tool takes PCI ID 7550 with the same commands as Navi 32, and `fw-check --chip navi48`. DisplayPort has only run on simulated cards. Kernels for it come from `pectin-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
 
 - The security processor reserves its memory while the card boots; the tool asks where it is and stays below it.
 - Page table entries have another format, and the clear state is a list that only the RLC reads.
 - Compute shaders find their workgroup's number in `ttmp9` instead of an SGPR.
 - The copy engines read VRAM as compressed when they use it without a page table: the data of a write came out as one repeated value. The two `COMP_EN` bits that are set in `SDMA0_DCC_CNTL` and `SDMA1_DCC_CNTL` have to be cleared.
 - After `gfx-reset`, don't reset the bus above the card as well: its link stayed down until a power cycle. Removing the card from Linux and scanning the bus again is enough.
-- Until clock gating runs, the card draws 300 W with nothing to do. After a failed start the tool holds the engine clock at its lowest; with the start complete it idles at 9 to 10 W.
+- The display engine is Navi 32's with more switches: each end of a link has its own clock and enable register, and the SMU says separately when a display clock is reached. HDMI needs the front end with its link's number, and the display firmware stops without 0x19f40 bytes of state. The settings come from recordings of amdgpu at 1920x1080 over HDMI and 3840x2160 over DisplayPort.
+- Reading a monitor's modes needs the I2C block's own clock on for the port (`DC_I2C_DDCx_CLK_EN`).
+- HDMI info frames are lost until the front end has its clock, so they are sent again once the link is connected. Without them the monitor clips dark grays.
+- For a new mode, the timing generator has to stop before the link goes off. Otherwise HDMI sometimes stays black: 38 of 165 changes before, none of 400 after.
+- The rows of a linear texture are aligned to 128 bytes, where older cards use 256.
+- Until clock gating runs, the card draws 300 W with nothing to do. After a failed start the tool holds the engine clock at its lowest; with the start complete it idles at 9 to 10 W, and at 14 to 15 W with a desktop on HDMI (42 W with the memory clock held high).
 
-`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc` (each `.bin`).
+`--fw` needs these linux-firmware files: `psp_14_0_3_sos`, `smu_14_0_3`, `sdma_7_0_1` and `gc_12_0_1_` `pfp`, `me`, `mec`, `uni_mes`, `imu` and `rlc`, and `dcn_4_0_1_dmcub` (each `.bin`).
 
 ## Metal kernels
 

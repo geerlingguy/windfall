@@ -3,6 +3,7 @@
 // the PSP, SMU, RLC and command processor to answer it. It checks the order of the steps, the addresses and the
 // packets; it can't tell whether real hardware agrees. The firmware files are made up.
 // Usage: gfx12_sim DIR   (DIR receives the firmware files)
+#include "dp_sim.hpp"
 #include "gfx12.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "asic_reg/dcn/dcn_4_1_0_offset.h"
 #include "asic_reg/gc/gc_12_0_0_offset.h"
 #include "asic_reg/gc/gc_12_0_0_sh_mask.h"
 #include "asic_reg/mmhub/mmhub_4_1_0_offset.h"
@@ -31,7 +33,7 @@ constexpr uint64_t kBar = 256u << 20, kMem = 16368ull << 20;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
 
 // Made-up bases, but for NBIO's and the PSP's first ones, which Linux has as constants: the code must use the card's table.
-enum { GC, MMHUB, NBIO, MP0, MP1, kIps };
+enum { GC, MMHUB, NBIO, MP0, MP1, DMU, kIps };
 struct Block { uint16_t hwid; uint8_t major, minor, rev; std::vector<uint32_t> base; };
 const Block kBlocks[kIps] = {
     {11, 12, 0, 1, {0x1270, 0xa100, 0x1c000, 0x2402c00}},
@@ -39,8 +41,11 @@ const Block kBlocks[kIps] = {
     {108, 6, 3, 1, {0, 0x14, 0xd20, 0x10400, 0x241b000}},
     {255, 14, 0, 3, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
     {1, 14, 0, 3, {0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00}},
+    {271, 4, 0, 1, {0x112, 0x1c0, 0x735c0, 0x79100, 0x2403c00}},
 };
 #define REG(ip, name) (kBlocks[ip].base[reg##name##_BASE_IDX] + reg##name)
+#define DCN41 1
+#define NAVI(name) gfx12_##name
 
 enum Fault { NONE, UNPOSTED, PSP_RUNS, NO_DISCOVERY, OTHER_HUB, REFUSE_DRIVER, REFUSE_FIRMWARE, RLC_STUCK, SHADER_WRONG, NO_FAN,
              REFUSE_POWER, NO_SCPM, OTHER_TABLE, HUGE_RESERVE, WIDE_TABLE, kFaults };
@@ -155,6 +160,7 @@ struct Card {
                 regList = true;
                 break;
             }
+            if (l.fw_type == GFX_FW_TYPE_DMUB && (!autoload || features)) bad("the display controller's firmware belongs between the autoload and the SMU's features", features);
             loaded.push_back(l.fw_type);
             break;
         }
@@ -278,6 +284,10 @@ struct Card {
         ++copies;
     }
 
+#define CARD_PART
+#include "navi_display_sim.inc"
+#undef CARD_PART
+
     // On the real card a register of an engine that is off may never answer.
     void check_gfx(uint32_t r) {
         if (!powered && ((r >= kBlocks[GC].base[0] && r < 0x3200) || (r >= kBlocks[GC].base[1] && r < 0x10000)))
@@ -290,12 +300,15 @@ struct Card {
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
             return off < kBar ? vram[off / 4] : high.count(off) ? high[off] : 0;
         }
+        if (r == aux().data) return dp.readData();
+        if (r == REG(DMU, DC_I2C_DATA)) return i2cAt < i2c.size() ? uint32_t(i2c[i2cAt++]) << 8 : 0;
         if (r == REG(NBIO, BIF_BX_PF0_RSMU_DATA)) return reg[REG(NBIO, BIF_BX_PF0_RSMU_INDEX)] == (0x03b00000 | 0x3010024) ? smu : 0;
         return reg[r];
     }
     void wr(uint32_t r, uint32_t v) {
         check_gfx(r);
         reg[r] = v;
+        display_engine(r, v);
         const uint32_t gcEng = regGCVM_INVALIDATE_ENG1_REQ - regGCVM_INVALIDATE_ENG0_REQ;
         const uint32_t mmEng = regMMVM_INVALIDATE_ENG1_REQ - regMMVM_INVALIDATE_ENG0_REQ;
         if (r == REG(GC, GCVM_INVALIDATE_ENG0_REQ) + 17 * gcEng) reg[REG(GC, GCVM_INVALIDATE_ENG0_ACK) + 17 * gcEng] = 1;
@@ -390,12 +403,18 @@ struct Card {
             for (size_t k = 0; k < b.base.size(); ++k) p32(o + 8 + wide * k, b.base[k]);
             o += 8 + wide * uint32_t(b.base.size());
         }
+        for (uint32_t i = 0; i < 16; ++i, o += 8) p16(o, 150), t[o + 2] = uint8_t(i), t[o + 4] = 8; // memory controllers
         p16(20, o);
         p32(o, 0x4347), p16(o + 4, 1), p16(o + 6, 2);
-        const uint32_t gc[] = {4, 4, 0, 8}; // four engines of eight WGPs; the rest is left out
+        const uint32_t gc[] = {4, 4, 0, 4}; // four engines of eight WGPs; the rest is left out
         for (uint32_t i = 0; i < 4; ++i) p32(o + 12 + 4 * i, gc[i]);
         p32(o + 12 + 4 * 16, 2);
+        const uint32_t caches[] = {32, 1, 32, 16, 1, 256, 8192}; // KiB where they are sizes
+        for (uint32_t i = 0; i < 7; ++i) p32(o + 12 + 4 * (23 + i), caches[i]);
         o += 12 + 30 * 4;
+        p16(44, o);
+        p32(o, 0x4c4c414d), p16(o + 4, 1), p32(o + 12, 0x400000);
+        o += 48;
         p16(10, o);
         uint32_t sum = 0;
         for (uint32_t i = 10; i < o; ++i) sum += t[i];
@@ -409,6 +428,9 @@ struct Card {
         reg[REG(GC, CP_ME_CNTL)] = CP_ME_CNTL__ME_HALT_MASK | CP_ME_CNTL__PFP_HALT_MASK;
         reg[REG(GC, CP_MEC_RS64_CNTL)] = CP_MEC_RS64_CNTL__MEC_HALT_MASK;
         reg[REG(MP0, MPASP_SMN_C2PMSG_35)] = 0x80000000;
+        reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12; reg[REG(DMU, VPG3_VPG_MEM_PWR)] = 0x200;
+        reg[REG(DMU, DMCUB_CNTL2)] = 1, reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0x1002;
+        reg[REG(DMU, DC_GPIO_DDC4_MASK)] = 0xcf410101, reg[REG(DMU, DC_GPIO_DDC4_Y)] = 0x101; // the adapter's pull-ups
         if (f == PSP_RUNS) reg[REG(MP0, MPASP_SMN_C2PMSG_81)] = 1;
         if (f != NO_DISCOVERY) put_discovery();
         // PSP_RUNTIME_DB: a boot configuration entry, then the SCPM one
@@ -475,7 +497,12 @@ void make_firmware(const std::string &dir) {
                                  {39, GFX_FW_TYPE_RLC_IRAM}, {41, GFX_FW_TYPE_RLC_DRAM_BOOT}}; // the dword with the size; the offset follows
     for (const auto &p : parts) r.w[p[0] + 1] = r.image(p[1], 512), r.w[p[0]] = 512;
     r.save(dir, "gc_12_0_1_rlc", 2, 2);
+    File u;
+    u.w[6] = u.image(GFX_FW_TYPE_DMUB, 8192), u.w[8] = 8192;
+    u.save(dir, "dcn_4_0_1_dmcub", 1, 0);
 }
+
+#include "navi_display_sim.inc"
 
 uint32_t card_rd(void *c, uint32_t r) { return static_cast<Card *>(c)->rd(r); }
 void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v); }
@@ -522,6 +549,37 @@ int main(int argc, char **argv) {
         Card card{NONE};
         const pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
         check("a client's command buffer", !pectin::amdgpu::gfx12_run_kernel(bus, argv[1], vbios, "", "") && !card.problems);
+    }
+    { // What the kernel and radeonsi get
+        Card card{NONE};
+        pectin::amdgpu::Bus bus{&card, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(card.vram.data()), kBar, 0x7550, 0};
+        bus.hostBus = 0xa4c00000, bus.hostBytes = 768ull << 20;
+        pectin::amdgpu::Handoff h{};
+        const std::string path = std::string(argv[1]) + "/card";
+        vbios.refClock = 10000;
+        bool pass = !pectin::amdgpu::gfx12_init(bus, argv[1], vbios, {}, h) && h.gfx == 12 && h.fbMc == kFbMc &&
+                    h.clientOffset + h.clientBytes <= kBar && *card.at(kFbMc + h.fenceOffset) == h.fence;
+        pass = pass && uint64_t(h.vramMiB) << 20 <= kReservedMoreAt; // the kernel gives out VRAM up to there
+        // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
+        pass = pass && card.virt(1, 512ull << 20) == card.at(kFbMc + (512ull << 20));
+        const uint32_t lo = REG(GC, GCVM_CONTEXT1_PAGE_TABLE_BASE_ADDR_LO32);
+        const uint64_t entry = ((uint64_t(card.reg[lo + 1]) << 32 | card.reg[lo]) & ~0xfffull) - kFbPa + kFbMc + (bus.hostBus >> 21) * 8;
+        pass = pass && (*card.at(entry) & ~0xf80u) == (uint32_t(bus.hostBus) | 0x77) && *card.at(entry + 4) == 1u << 31;
+        // Array 3 is off, and with it its two render backends
+        card.reg[REG(GC, GRBM_CC_GC_SA_UNIT_DISABLE)] = 1u << 3 << GRBM_CC_GC_SA_UNIT_DISABLE__SA_DISABLE__SHIFT;
+        pass = pass && pectin::amdgpu::gfx12_write_card(bus, argv[1], vbios, path.c_str()) && !card.problems;
+        std::string text;
+        if (FILE *in = fopen(path.c_str(), "r")) {
+            for (int c; (c = fgetc(in)) != EOF;) text += char(c);
+            fclose(in);
+        }
+        for (const char *line : {"gc_version 12 0 1\n", "gl2c_kib 8192\n", "l3_mib 64\n", "vram_mib 16368\n", "low_vram_mib 2636\n",
+                                 "wgps 1 0 0xf\n", "wgps 1 1 0x0\n", "wgps 3 1 0xf\n", "rb_mask 0xff3f\n", "clocks_10khz 10000 0 0\n", "fw_mec "})
+            if (text.find(line) == std::string::npos) card.bad((std::string("the card's description lacks ") + line).c_str(), 0);
+        check("the hand-over to the kernel", pass && !card.problems);
+        put_connectors(vbios);
+        check("a monitor on a DisplayPort adapter", check_display(card, bus, argv[1], vbios) && !card.problems);
+        check("a DisplayPort monitor", check_displayport(card, bus, argv[1], vbios) && !card.problems);
     }
     { // Looking at a card that is only posted must not touch its graphics engine.
         Card card{NONE};
