@@ -74,6 +74,14 @@ int main(int argc, char **argv) {
             printf("%-24s no session: %d\n", t.name, int(made));
             continue;
         }
+        for (CFStringRef key : {kVTDecompressionPropertyKey_PixelBufferPoolIsShared, kVTDecompressionPropertyKey_PixelBufferPool,
+                                kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder}) {
+            CFTypeRef v = nullptr;
+            const OSStatus status = VTSessionCopyProperty(session, key, nullptr, &v);
+            printf("    "), fflush(stdout), CFShow(key), printf("    = %d ", int(status)), fflush(stdout);
+            if (v) CFShow(v);
+            else printf("\n");
+        }
         unsigned n = 0, bad = 0;
         g_shown = 0;
         const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

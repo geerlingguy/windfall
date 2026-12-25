@@ -11,3 +11,6 @@ xcrun clang++ -arch arm64 -mmacosx-version-min=14.0 -std=c++20 -O2 -Wall -Wextra
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$out"
 codesign -s - -f "$out"
 echo "built $out"
+# TEMPORARY
+xcrun clang++ -arch arm64 -mmacosx-version-min=14.0 -std=c++20 -O2 "$here/probe_mac.cpp" -framework CoreFoundation -framework CoreMedia \
+    -framework CoreVideo -framework IOSurface -framework VideoToolbox -o "$(dirname "$out")/video-probe"

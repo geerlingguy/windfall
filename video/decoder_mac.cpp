@@ -245,7 +245,7 @@ private:
             if (item->picture && !item->status && item->shown) item->status = fetch(*item, image);
             if (item->status) LOG("a picture failed: %d", int(item->status));
             const bool held = item->picture || item->holds;
-            VTDecoderSessionEmitDecodedFrame(session_, item->frame, item->status, item->dropped ? VTDecodeInfoFlags(kVTDecodeInfo_FrameDropped) : 0, image);
+            VTDecoderSessionEmitDecodedFrame(session_, item->frame, item->status, (item->dropped ? VTDecodeInfoFlags(kVTDecodeInfo_FrameDropped) : 0) | (getenv("WINDFALL_VIDEO_ATTRIBUTES") && atoi(getenv("WINDFALL_VIDEO_ATTRIBUTES")) & 512 ? 4u : 0u), image);
             if (image) CVPixelBufferRelease(image);
             {
                 const std::lock_guard lock(mutex_); // only now: finish() waits for the program to have it
@@ -257,7 +257,12 @@ private:
     OSStatus fetch(const Item &item, CVPixelBufferRef &image) const {
         CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session_);
         const int knobs = getenv("WINDFALL_VIDEO_ATTRIBUTES") ? atoi(getenv("WINDFALL_VIDEO_ATTRIBUTES")) : 0; // TEMPORARY
-        const OSStatus status = pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &image) : OSStatus(kVTAllocationFailedErr);
+        if (knobs & 256) {
+            const auto wanted = reinterpret_cast<CFDictionaryRef (*)(void *)>(dlsym(RTLD_DEFAULT, "VTDecoderSessionGetDestinationPixelBufferAttributes"));
+            pool = nullptr;
+            CVPixelBufferCreate(nullptr, crop_.width, crop_.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, wanted ? wanted(session_) : nullptr, &image);
+        }
+        const OSStatus status = image ? OSStatus(noErr) : pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &image) : OSStatus(kVTAllocationFailedErr);
         if (status) return status;
         if (logging() && !shown_++) show("the first picture's buffer", CVPixelBufferCopyCreationAttributes(image));
         CVPixelBufferLockBaseAddress(image, 0);
@@ -311,11 +316,13 @@ const Aligned<CMBaseClass> kBase = {{}, {
     [](CMBaseObjectRef o) { delete self(o), self(o) = nullptr; },
     [](CMBaseObjectRef) -> CFStringRef { return CFSTR("Windfall video decoder"); },
     [](CMBaseObjectRef, CFStringRef key, CFAllocatorRef, void *out) -> OSStatus {
+        LOG("asked for %s", CFStringGetCStringPtr(key, kCFStringEncodingUTF8));
         if (!CFEqual(key, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) return kVTPropertyNotSupportedErr;
         *static_cast<CFTypeRef *>(out) = CFRetain(kCFBooleanTrue);
         return noErr;
     },
     [](CMBaseObjectRef, CFStringRef key, CFTypeRef) -> OSStatus {
+        LOG("told %s", CFStringGetCStringPtr(key, kCFStringEncodingUTF8));
         return CFEqual(key, kVTDecompressionPropertyKey_RealTime) ? OSStatus(noErr) : OSStatus(kVTPropertyNotSupportedErr);
     }, nullptr, nullptr}};
 const Aligned<DecoderClass> kDecoder = {{}, {
