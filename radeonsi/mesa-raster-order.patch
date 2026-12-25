@@ -1,0 +1,125 @@
+--- a/src/amd/compiler/aco_insert_waitcnt.cpp
++++ b/src/amd/compiler/aco_insert_waitcnt.cpp
+@@ -1089,6 +1089,12 @@
+    if (block.kind & block_kind_end_with_regs) {
+       for (std::pair<const PhysReg, wait_entry>& e : ctx.gpr_map)
+          queued_imm.combine(e.second.imm);
++
++      /* The next part's export ends the ordered section, and that part doesn't know about our stores. */
++      if (ctx.program->has_pops_overlapped_waves_wait) {
++         for (unsigned i = 0; i < storage_count; i++)
++            queued_imm.combine(ctx.bar[barrier_info_release].imm[i]);
++      }
+    }
+ 
+    if (!queued_imm.empty())
+--- a/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_gfx_screen.c
+@@ -656,6 +656,8 @@
+    caps->polygon_stipple = true;
+    caps->glsl_bindless_handles_are_32bit = true;
+    caps->fbfetch = 1;
++   /* GFX9 can do it too, but would need more registers set */
++   caps->fragment_shader_interlock = sscreen->info.gfx_level >= GFX10 && sscreen->use_aco;
+ 
+    caps->graphics = sscreen->info.has_graphics;
+    caps->mesh_shader = sscreen->b.nir_options[MESA_SHADER_MESH];
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+@@ -1897,6 +1897,7 @@
+    key->ps_epilog.use_aco = info->base.use_aco_amd;
+    key->ps_epilog.wave32 = shader->wave_size == 32;
+    key->ps_epilog.uses_discard = shader->info.uses_discard ||
++                                 info->base.fs.pops || /* the export ends the ordered section */
+                                  shader->key.ps.part.prolog.poly_stipple ||
+                                  shader->key.ps.part.epilog.alpha_func != PIPE_FUNC_ALWAYS;
+    key->ps_epilog.colors_written = info->colors_written;
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_args.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_args.c
+@@ -482,6 +482,10 @@
+       if (info->use_aco_amd) {
+          ac_compact_ps_vgpr_args(&args->ac, shader->config.spi_ps_input_addr);
+ 
++         /* the wave that an ordered section waits for */
++         if (sel->info.base.fs.pops && sel->screen->info.gfx_level < GFX11)
++            ac_add_arg(&args->ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args->ac.pops_collision_wave_id);
++
+          /* GFX11 set FLAT_SCRATCH directly instead of using this arg. */
+          if (sel->screen->info.gfx_level < GFX11)
+             ac_add_arg(&args->ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args->ac.scratch_offset);
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_info.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_info.c
+@@ -525,6 +525,8 @@
+       info->base.fs.uses_sample_shading = nir->info.fs.uses_sample_shading;
+       info->base.fs.early_fragment_tests = nir->info.fs.early_fragment_tests;
+       info->base.fs.post_depth_coverage = nir->info.fs.post_depth_coverage;
++      info->base.fs.pops = nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered ||
++                           nir->info.fs.sample_interlock_ordered || nir->info.fs.sample_interlock_unordered;
+       info->base.fs.depth_layout = nir->info.fs.depth_layout;
+       break;
+ 
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_info.h
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_info.h
+@@ -70,6 +70,7 @@
+             bool uses_sample_shading:1;
+             bool early_fragment_tests:1;
+             bool post_depth_coverage:1;
++            bool pops:1; /* Windfall: Metal's raster order groups (primitive ordered pixel shading) */
+             enum gl_frag_depth_layout depth_layout:3;
+          } fs;
+ 
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader_variant_info.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader_variant_info.c
+@@ -67,7 +67,7 @@
+          value = V_028714_SPI_SHADER_32_R;
+       } else if (!has_mrtz) {
+          if (shader->selector->screen->info.gfx_level >= GFX10) {
+-            if (shader->info.uses_discard)
++            if (shader->info.uses_discard || shader->selector->info.base.fs.pops)
+                value = V_028714_SPI_SHADER_32_R;
+          } else {
+             value = V_028714_SPI_SHADER_32_R;
+--- a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
++++ b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+@@ -1593,6 +1593,10 @@
+                                shader->info.spi_shader_col_format);
+    radeon_opt_set_context_reg(R_02823C_CB_SHADER_MASK, AC_TRACKED_CB_SHADER_MASK,
+                               shader->ps.cb_shader_mask);
++   if (sctx->gfx_level >= GFX10 && sctx->gfx_level < GFX11) {
++      radeon_opt_set_context_reg(R_028C40_PA_SC_SHADER_CONTROL, AC_TRACKED_PA_SC_SHADER_CONTROL,
++                                 S_028C40_LOAD_COLLISION_WAVEID(shader->selector->info.base.fs.pops));
++   }
+    radeon_end_update_context_roll();
+ }
+ 
+@@ -1758,6 +1762,12 @@
+    if (sscreen->info.has_rbplus && !sscreen->info.rbplus_allowed)
+       shader->ps.db_shader_control |= S_02880C_DUAL_QUAD_DISABLE(1);
+ 
++   /* The order is per pixel. GFX11+ needs the rate override (1x) with it. */
++   if (info->base.fs.pops) {
++      shader->ps.db_shader_control |= S_02880C_PRIMITIVE_ORDERED_PIXEL_SHADER(1) |
++                                      S_02880C_OVERRIDE_INTRINSIC_RATE_ENABLE(sscreen->info.gfx_level >= GFX11);
++   }
++
+    shader->ps.cb_shader_mask = ac_get_cb_shader_mask(shader->key.ps.part.epilog.spi_shader_col_format);
+    shader->ps.spi_ps_input_ena = shader->config.spi_ps_input_ena;
+    shader->ps.spi_ps_input_addr = shader->config.spi_ps_input_addr;
+@@ -1834,6 +1844,7 @@
+                   S_00B02C_EXTRA_LDS_SIZE(lds_alloc) |
+                   S_00B02C_USER_SGPR(SI_PS_NUM_USER_SGPR) |
+                   S_00B02C_SCRATCH_EN(shader->config.scratch_bytes_per_wave > 0) |
++                  S_00B02C_LOAD_COLLISION_WAVEID(info->base.fs.pops && sscreen->info.gfx_level < GFX11) |
+                   S_00B02C_SHARED_VGPR_CNT(shader->config.num_shared_vgprs / 8));
+    ac_pm4_finalize(&pm4->base);
+ }
+--- a/src/gallium/drivers/radeonsi/si_state.c
++++ b/src/gallium/drivers/radeonsi/si_state.c
+@@ -1797,6 +1797,7 @@
+ 
+    if (sctx->screen->info.has_export_conflict_bug &&
+        sctx->queued.named.blend->blend_enable_4bit &&
++       !G_02880C_PRIMITIVE_ORDERED_PIXEL_SHADER(db_shader_control) &&
+        si_get_num_coverage_samples(sctx) == 1) {
+       db_shader_control |= S_02880C_OVERRIDE_INTRINSIC_RATE_ENABLE(1) |
+                            S_02880C_OVERRIDE_INTRINSIC_RATE(2);

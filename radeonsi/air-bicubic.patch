@@ -1,0 +1,149 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -4201,16 +4201,8 @@
+       }
+    }
+ 
+-   /* Bicubic is a Metal filter with no MTLSamplerMinMagFilter and no Gallium
+-    * equivalent. air_run samples it as linear and says so in its own line; a library
+-    * hands a driver a result, so it refuses instead. No module of the corpus carries
+-    * it (docs/air.md 3.3).
+-    */
+-   if (a->mag_filter == AIR_SAMPLER_BICUBIC || a->min_filter == AIR_SAMPLER_BICUBIC) {
+-      say(why, why_size, "the shader's own sampler at index %u asks for filter::bicubic, "
+-                         "which neither MTLSamplerDescriptor nor this GPU has", index);
+-      return false;
+-   }
++   /* The translator does the bicubic filter itself with samples at the texels' centers
++    * (air_lower_bicubic), and what stays with the sampler is linear on an M3 Max too. */
+    if (a->mag_filter > AIR_SAMPLER_BICUBIC || a->min_filter > AIR_SAMPLER_BICUBIC ||
+        a->mip_filter > AIR_SAMPLER_MIP_LINEAR) {
+       say(why, why_size, "the shader's own sampler at index %u carries filters %u/%u/%u, "
+@@ -4298,6 +4290,7 @@
+    static const unsigned filter[] = {
+       [AIR_SAMPLER_NEAREST] = RWA_FILTER_NEAREST,
+       [AIR_SAMPLER_LINEAR] = RWA_FILTER_LINEAR,
++      [AIR_SAMPLER_BICUBIC] = RWA_FILTER_LINEAR,
+    };
+    /* AIR_SAMPLER_MIP_* and MTLSamplerMipFilter happen to be in the same order; said as
+     * a table anyway, so that the next field someone adds is not cast through by habit.
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "air_private.h"
++#include "nir_builtin_builder.h"
+ 
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -8235,6 +8236,101 @@
+                    struct air_shader_info *info, const char **error,
+                    struct air_ptr_numeric *num);
+ 
++static bool
++bicubic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   const struct air_shader_info *info = data;
++   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl &&
++        tex->op != nir_texop_txd) || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_shadow ||
++       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
++      return false;
++   const struct air_sampler_state *state = NULL;
++   for (unsigned i = 0; i < info->num_resources; i++) {
++      const struct air_resource *r = &info->resources[i];
++      if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && r->index == tex->sampler_index)
++         state = &r->sampler;
++   }
++   if (!state || state->mag_filter != AIR_SAMPLER_BICUBIC || state->min_filter != AIR_SAMPLER_BICUBIC ||
++       nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0)
++      return false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
++   nir_def *at = nir_f2f32(b, nir_trim_vector(b, coord, 2));
++   nir_def *size = nir_u2f32(b, nir_trim_vector(b, nir_get_texture_size(b, tex), 2));
++   if (!state->pixel_coord)
++      at = nir_fmul(b, at, size);
++
++   /* the second of the four texels on each axis, and the way from it to the third in steps of 1/256 */
++   nir_def *steps = nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fadd_imm(b, at, -0.5), 256), 0.5));
++   nir_def *base = nir_ffloor(b, nir_fmul_imm(b, steps, 1.0 / 256));
++   nir_def *k = nir_fsub(b, steps, nir_fmul_imm(b, base, 256));
++
++   /* Catmull-Rom, in units of 1/131072: k * 256, k^2 and k^3 / 256, the last one to the nearest 16. That is within
++    * 1/7000 of the weights that an M3 Max gives. */
++   nir_def *k2 = nir_fmul(b, k, k);
++   nir_def *k3 = nir_fmul_imm(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fmul(b, k2, k), 1.0 / 4096), 0.5)), 16);
++   nir_def *k1 = nir_fmul_imm(b, k, 256);
++   nir_def *weight[4] = {
++      nir_fsub(b, nir_fmul_imm(b, k2, 2), nir_fadd(b, k3, k1)),
++      nir_fadd_imm(b, nir_fsub(b, nir_fmul_imm(b, k3, 3), nir_fmul_imm(b, k2, 5)), 131072),
++      nir_fadd(b, nir_fsub(b, nir_fmul_imm(b, k2, 4), nir_fmul_imm(b, k3, 3)), k1),
++      nir_fsub(b, k3, k2),
++   };
++
++   static const nir_tex_src_type kept[] = { nir_tex_src_offset, nir_tex_src_texture_offset };
++   nir_tex_src src[2 + ARRAY_SIZE(kept)];
++   unsigned srcs = 2;
++   for (unsigned i = 0; i < ARRAY_SIZE(kept); i++) {
++      nir_def *v = nir_get_tex_src(tex, kept[i]);
++      if (v)
++         src[srcs++] = nir_tex_src_for_ssa(kept[i], v);
++   }
++
++   nir_def *sum = NULL;
++   for (unsigned y = 0; y < 4; y++) {
++      nir_def *row = NULL;
++      for (unsigned x = 0; x < 4; x++) {
++         nir_def *texel = nir_fadd(b, base, nir_imm_vec2(b, x - 0.5f, y - 0.5f));
++         if (!state->pixel_coord)
++            texel = nir_fdiv(b, texel, size);
++         nir_def *c[3] = { nir_channel(b, texel, 0), nir_channel(b, texel, 1),
++                           coord->num_components > 2 ? nir_f2f32(b, nir_channel(b, coord, 2)) : NULL };
++         nir_tex_instr *tap = nir_tex_instr_create(b->shader, srcs);
++         tap->op = nir_texop_txl;
++         tap->sampler_dim = tex->sampler_dim;
++         tap->is_array = tex->is_array;
++         tap->coord_components = tex->coord_components;
++         tap->dest_type = nir_type_float32;
++         tap->texture_index = tex->texture_index;
++         tap->sampler_index = tex->sampler_index;
++         tap->texture_non_uniform = tex->texture_non_uniform;
++         src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec(b, c, tex->coord_components));
++         src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0));
++         memcpy(tap->src, src, srcs * sizeof *src);
++         nir_def_init(&tap->instr, &tap->def, nir_tex_instr_dest_size(tap), 32);
++         nir_builder_instr_insert(b, &tap->instr);
++         nir_def *v = nir_fmul(b, &tap->def, nir_channel(b, weight[x], 0));
++         row = row ? nir_fadd(b, row, v) : v;
++      }
++      nir_def *v = nir_fmul(b, row, nir_channel(b, weight[y], 1));
++      sum = sum ? nir_fadd(b, sum, v) : v;
++   }
++   sum = nir_fmul_imm(b, sum, 1.0 / (131072.0 * 131072.0));
++   sum = nir_trim_vector(b, sum, tex->def.num_components);
++   nir_def_replace(&tex->def, tex->def.bit_size == 16 ? nir_f2f16_rtz(b, sum) : sum);
++   return true;
++}
++
++/* Metal's filter::bicubic, which a shader's own sampler can ask for and no GPU of ours has: 16 samples for each one of a
++ * 2D texture. A constexpr sampler takes it only for both filters and without levels, so the level is always the first.
++ * An M3 Max filters 1D textures linearly, and 32-bit floats too; ours are bicubic, as the format isn't known here. */
++static void
++air_lower_bicubic(nir_shader *nir, struct air_shader_info *info)
++{
++   nir_shader_tex_pass(nir, bicubic_sample, nir_metadata_control_flow, info);
++}
++
+ /* One translation, and again with pointers in private memory kept as numbers where the first said
+  * it needed that (air_ptr_numeric), and again where that met a place too late (each time with
+  * the places met so far known, which a translation that stopped early had not all met). */
+@@ -8738,6 +8834,7 @@
+       info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
+       air_find_written_buffers(c.nir, info);
+       air_find_unused_resources(c.nir, info);
++      air_lower_bicubic(c.nir, info);
+    }
+    ralloc_free(ctx);
+    /* What the passes above removed -- the callees before inlining, the code the function constants

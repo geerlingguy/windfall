@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW };
 #define ARENA_BYTES (4u << 20)
 #define W 64u
 #define H 48u
@@ -363,7 +363,7 @@ static int arguments(struct side *s, const uint8_t *air, uint32_t n) {
 }
 /* comparisons with and without NaN, words at offsets that the shader's data layout decides, and a texture's levels */
 static int answers(struct side *s, const uint8_t *air, uint32_t n) {
-    static const uint32_t want[2][9] = {{1, 0, 1, 1, 1, 1, 0, 1, 5}, {0, 1, 0, 0, 1, 1, 1, 1, 5}};
+    static const uint32_t want[2][10] = {{1, 0, 1, 1, 1, 1, 0, 1, 5, 44}, {0, 1, 0, 0, 1, 1, 1, 1, 5, 33}};
     uint32_t *b = (void *)(s->mem + at[SMALL]);
     for (int nan = 1; nan >= 0; nan--) {
         const float two = 2, one = 1;
@@ -371,6 +371,7 @@ static int answers(struct side *s, const uint8_t *air, uint32_t n) {
         b[16] = 0x7fc00000;
         if (!nan) memcpy(b + 16, &one, 4);
         memcpy(b + 17, &two, 4);
+        b[18] = 2 + (uint32_t)nan;
         len = 0;
         if (nan) {
             struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
@@ -386,8 +387,100 @@ static int answers(struct side *s, const uint8_t *air, uint32_t n) {
         for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
         add(MA_END, sizeof(struct ma_cmd));
         if (post(s)) return 1;
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < 10; i++)
             if (b[i] != want[!nan][i]) return printf("answer %d %s NaN is %x\n", i, nan ? "with" : "without", b[i]), 1;
+    }
+    return 0;
+}
+/* a bicubic sampler on one texel of 1 at (1, 1) of 4x4 halves: at its center, halfway to the next one on both axes, at that
+ * one's center, and halfway on from there */
+static int cubics(struct side *s, const uint8_t *air, uint32_t n) {
+    static const float at_x[8] = {1.5f / 4, 2.f / 4, 2.5f / 4, 3.f / 4, 1.5f / 4, 2.f / 4, 1.5f / 4, 1.5f / 4};
+    static const float want[4] = {1, .31640625f, 0, -.0625f};
+    float *b = (void *)(s->mem + at[SMALL]);
+    memcpy(b, at_x, sizeof at_x);
+    len = 0;
+    struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+    *t = (struct ma_texture){t->h, IMPULSE, 115, 2, 4, 4, 1, 1, 1, 1, 1, 0, 0, 0};
+    struct ma_tex_io *w = add(MA_TEX_WRITE, sizeof *w + 128);
+    w->tex = IMPULSE, w->stride = 32, w->size[0] = w->size[1] = 4, w->size[2] = 1;
+    ((uint16_t *)(w + 1))[(4 + 1) * 4] = 0x3c00;
+    struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+    k->id = CUBIC;
+    code(&k->code, "cubic", n, NULL, 0);
+    memcpy(k + 1, air, n);
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+    d->pipe = CUBIC, d->s.buf[0].id = BUF0 + SMALL, d->s.tex[0] = IMPULSE;
+    for (int i = 0; i < 3; i++) d->size[i] = 1, d->groups[i] = i ? 1 : 4;
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    for (int i = 0; i < 4; i++)
+        if (b[i] < want[i] - .001f || b[i] > want[i] + .001f) return printf("bicubic sample %d is %f, not %f\n", i, b[i], want[i]), 1;
+    return 0;
+}
+/* 256 texels of two halves of 16 bits from one texture buffer to another, in the app's memory: twice, as the app changes them */
+static int rows(struct side *s, const uint8_t *air, uint32_t n) {
+    uint16_t *b = (void *)(s->mem + at[SMALL]);
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 1024; i++) b[i] = i < 512 ? (uint16_t)(i * 3 + turn) : 0xffff;
+        len = 0;
+        if (!turn) {
+            for (uint32_t i = 0; i < 2; i++) {
+                struct ma_texture *t = add(MA_TEXTURE, sizeof *t); /* RG16Uint */
+                *t = (struct ma_texture){t->h, ROW_IN + i, 63, 9, 256, 1, 1, 1, 1, 1, 1 + i, BUF0 + SMALL, 1024, 1024 * i};
+            }
+            struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+            k->id = ROW;
+            code(&k->code, "row", n, NULL, 0);
+            memcpy(k + 1, air, n);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+        d->pipe = ROW, d->s.tex[0] = ROW_IN, d->s.tex[1] = ROW_OUT;
+        for (int i = 0; i < 3; i++) d->size[i] = i ? 1 : 16, d->groups[i] = i ? 1 : 16;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        for (int i = 0; i < 512; i++)
+            if (b[512 + i] != i * 3 + turn + 256) return printf("texture buffer value %d is %u\n", i, b[512 + i]), 1;
+    }
+    return 0;
+}
+/* tile functions on a pass whose size is not a multiple of the tile's: one halves an sRGB color, in linear values, and one
+ * adds each thread's place in the tile to the pixel's bytes, with fewer threads than the tile has pixels in the second round */
+static int tiles(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    enum { TW = 20, TH = 12 };
+    len = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+        *t = (struct ma_texture){t->h, i ? TILED_RAW : TILED, i ? 70 : 81, 3, TW * 2, TH * 2, 1, 2, 2, 1, 4, 0, 0, 0};
+        struct ma_tile_pipe *k = add(MA_TILE_PIPE, sizeof *k + n[i]);
+        k->id = i ? ALIAS : TILE, k->format[0] = i ? 70 : 81;
+        code(&k->code, i ? "alias" : "tile", n[i], NULL, 0);
+        memcpy(k + 1, air[i], n[i]);
+    }
+    if (post(s)) return 1;
+    for (uint32_t i = 0; i < 3; i++) {
+        const uint32_t id = i ? TILED_RAW : TILED;
+        len = 0;
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_pass *p = add(MA_PASS, sizeof *p);
+        p->colors = 1, p->color[0] = (struct ma_target){id, 1, 1, 1, {i ? 0 : 1, i ? 0 : 0.5f, 0, 1}};
+        struct ma_tile *d = add(MA_TILE, sizeof *d);
+        d->pipe = i ? ALIAS : TILE, d->tile[0] = 16, d->tile[1] = 8;
+        d->threads[0] = i == 2 ? 4 : 16, d->threads[1] = i == 2 ? 2 : 8;
+        add(MA_END, sizeof(struct ma_cmd));
+        struct ma_tex_io *r = add(MA_TEX_READ, sizeof *r);
+        r->tex = id, r->level = r->slice = 1, r->stride = TW * 4, r->size[0] = TW, r->size[1] = TH, r->size[2] = 1;
+        if (post(s)) return 1;
+        for (uint32_t y = 0; y < TH; y++)
+            for (uint32_t x = 0; x < TW; x++) {
+                const uint8_t *c = s->data + 4 * (TW * y + x), px = x % 16, py = y % 8, on = i == 1 || (px < 4 && py < 2);
+                const uint8_t want[4] = {i ? on * px : 0, i ? on * py : 137, i ? 0 : 188, 255};
+                for (int k = 0; k < 4; k++)
+                    if (c[k] + 1 < want[k] || c[k] > want[k] + (i ? 0 : 1))
+                        return printf("tile round %u: byte %d at %u, %u is %u, not %u\n", i, k, x, y, c[k], want[k]), 1;
+            }
     }
     return 0;
 }
@@ -571,6 +664,47 @@ static int flats(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     }
     return 0;
 }
+/* a raster order group on a member of an argument buffer: 16 triangles over the whole target, each of which turns v into
+ * 3v + 1 at every pixel, and one that ran beside another would lose a turn */
+static int orders(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    enum { SET = 1024, SUMS = 16384 };
+    static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    memcpy(s->mem + at[POINTS], corners, sizeof corners);
+    uint32_t *sum = (void *)(s->mem + at[SMALL] + SUMS);
+    for (uint32_t i = 0; i < W * H; i++) sum[i] = i;
+    len = 0;
+    struct ma_args *a = add(MA_ARGS, sizeof *a + n[12]);
+    a->code_len = n[12], a->index = 25;
+    strcpy(a->name, "ordered");
+    memcpy(a + 1, air[12], n[12]);
+    if (post(s)) return 1;
+    len = 0;
+    struct ma_encode *e = add(MA_ENCODE, sizeof *e);
+    e->into = BUF0 + SMALL, e->at = SET, e->id = BUF0 + SMALL, e->offset = SUMS;
+    struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[1] + n[12]);
+    r->id = ORDERED, r->colors = 1, r->samples = 1;
+    r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+    code(&r->code, "corner", n[1], "ordered", n[12]);
+    memcpy(r + 1, air[1], n[1]);
+    memcpy((uint8_t *)(r + 1) + n[1], air[12], n[12]);
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    struct ma_pass *p = add(MA_PASS, sizeof *p);
+    p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+    struct ma_use *u = add(MA_USE, sizeof *u);
+    u->id = BUF0 + SMALL, u->write = 1;
+    struct ma_draw *d = add(MA_DRAW, sizeof *d);
+    d->pipe = ORDERED, d->prim = 3, d->instances = 16, d->index_type = ~0u, d->count = 3;
+    d->v.buf[0].id = BUF0 + POINTS;
+    d->f.buf[25] = (struct ma_bind){BUF0 + SMALL, 0, SET};
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    for (uint32_t i = 0; i < W * H; i++) {
+        uint32_t want = i;
+        for (int k = 0; k < 16; k++) want = want * 3 + 1;
+        if (sum[i] != want) return printf("ordered pixel %u is %u instead of %u\n", i, sum[i], want), 1;
+    }
+    return 0;
+}
 static int kinds(struct side *s) {
     static const uint32_t made[][8] = {/* id, format, type, w, h, layers, levels, usage */
         {BC1, 130, 2, 64, 64, 1, 7, 7}, {STENCIL, 253, 2, 64, 64, 1, 1, 4}, {SLICES, 80, 3, 16, 16, 4, 1, 1}, {LINES, 80, 1, 16, 1, 4, 1, 1},
@@ -607,10 +741,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint"};
-    static uint8_t air[12][65536];
-    uint32_t n[12];
-    for (int i = 0; i < 12; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias"};
+    static uint8_t air[17][65536];
+    uint32_t n[17];
+    for (int i = 0; i < 17; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -627,8 +761,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n)))
-            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15)))
+            printf("textures of some kind, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
