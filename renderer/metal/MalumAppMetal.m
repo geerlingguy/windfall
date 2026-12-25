@@ -827,7 +827,15 @@ static void app_invoke_listener(id blk, id ev, uint64_t v) {
 @end
 
 /* ---- command buffers ---- */
-@interface MalumAppQueue : MalumAppObject { @public id _work, _tell; NSUInteger _max; } @end
+static AppLock gOrderLock;
+#define MA_ORDER_LOCK() os_unfair_lock_lock(&gOrderLock)
+#define MA_ORDER_UNLOCK() os_unfair_lock_unlock(&gOrderLock)
+#define MA_ORDER_SLEEP(at, seen, ns) os_sync_wait_on_address_with_timeout(at, seen, 4, 0, 32, ns)
+#define MA_ORDER_WAKE(at) os_sync_wake_by_address_all(at, 4, 0)
+#define MA_ORDER_NOW() clock_gettime_nsec_np(8)
+#include "malum_app_order.h"
+
+@interface MalumAppQueue : MalumAppObject { @public id _work, _tell; NSUInteger _max; uint32_t _stalled; AppLock _commit; } @end
 struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /* kind: 0 wait, 1 signal */
 @interface MalumAppCommands : MalumAppObject {
 @public
@@ -844,6 +852,8 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
     id *_scheduled, *_completed, _present[4]; /* the OpenGL layer adds more than 16 handlers */
     int _nsched, _ncomp, _npresent;
     uint32_t _status, _done;
+    struct ma_order _order;
+    struct ma_order_use *_uses;
     id _error, _dict;
     void *_thread;
     double _start, _end;
@@ -853,6 +863,7 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
 - (void)put:(const void *)p size:(size_t)n;
 - (uint32_t)bytes:(const void *)p length:(size_t)n at:(uint64_t *)at;
 - (void)commit;
+- (unsigned)surfaces;
 @end
 
 @interface MalumAppEncoder : MalumAppObject { @public MalumAppCommands *_cb; } @end
@@ -1199,6 +1210,7 @@ APP_STAGE(Fragment, f)
     free(_refs);
     free(_wrote);
     free(_acts);
+    free(_uses);
     free(_b);
     [_error release];
     [_dict release];
@@ -1376,18 +1388,24 @@ static void app_handler(id **list, int *n, id b) {
     for (unsigned i = 0; i < _nrefs && !late; i++)
         late = _wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface;
     if (!late) [self schedule];
+    if (!ma_order_wait(&_order)) app_log("app: gave up waiting for another queue's work on a surface");
     size_t at = 0;
     for (unsigned i = 0; i < _nacts; i++) {
         [self runFrom:at to:_acts[i].at];
         at = _acts[i].at;
         if (_acts[i].kind) [_acts[i].event setSignaledValue:_acts[i].value];
         else {
+            /* another queue's work may have to signal it, and must not wait for what this queue does after it */
+            int stall = ![_acts[i].event wait:_acts[i].value ms:20];
+            if (stall) ma_order_stall(&_queue->_stalled, 1);
             /* the app may signal it only once this is scheduled */
             if (late && ![_acts[i].event wait:_acts[i].value ms:500]) late = 0, [self schedule];
             if (![_acts[i].event wait:_acts[i].value ms:10000]) app_log("app: gave up waiting for an event");
+            if (stall) ma_order_stall(&_queue->_stalled, -1);
         }
     }
     [self runFrom:at to:_n];
+    ma_order_done(&_order); /* before the app hears of it, or presents */
     if (late) [self schedule];
     for (int i = 0; i < _npresent; i++) [_present[i] present];
     _end = app_now();
@@ -1408,12 +1426,32 @@ static void app_handler(id **list, int *n, id b) {
         if (!__atomic_add_fetch(busy, (uint32_t)by, __ATOMIC_ACQ_REL)) os_sync_wake_by_address_all(busy, 4, 0);
     }
 }
+/* the IOSurfaces it uses, into _uses */
+- (unsigned)surfaces {
+    unsigned n = 0, room = 0;
+    for (unsigned i = 0; i < _nrefs; i++) {
+        MalumAppObject *o = _refs[i];
+        void *s = NULL;
+        if ([o respondsToSelector:@selector(iosurfacePlane)]) {
+            MalumAppTexture *t = (MalumAppTexture *)o;
+            s = t->_surface ? t->_surface : t->_buffer ? t->_buffer->_surface : NULL;
+        } else if ([o respondsToSelector:@selector(gpuAddress)]) s = ((MalumAppBuffer *)o)->_surface;
+        if (!s) continue;
+        if (n == room) _uses = realloc(_uses, (room = room * 2 + 4) * sizeof *_uses);
+        _uses[n++] = (struct ma_order_use){IOSurfaceGetID(s), _wrote[i]};
+    }
+    return n;
+}
 - (void)commitAndHold { [self commit]; }
 - (void)commit {
     if (_status >= 2) return;
     _status = 2;
     [self busy:1];
+    unsigned n = [self surfaces];
+    if (n) os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */
+    ma_order_add(&_order, &_queue->_stalled, _uses, n);
     dispatch_async(_queue->_work, ^{ [self execute]; });
+    if (n) os_unfair_lock_unlock(&_queue->_commit);
 }
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
 - (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
@@ -1472,6 +1510,7 @@ static void app_handler(id **list, int *n, id b) {
 
 /* ---- pipelines ---- */
 #include "malum_app_gl.h"
+#include "malum_app_window.h"
 /* a pipeline request: head, the stages' code, then the linked functions' */
 static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, id linked2, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
@@ -1880,6 +1919,8 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l { (void)l; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l options:(NSUInteger)o { (void)l; (void)o; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
+/* a window's buffers for the OpenGL layer, or nil */
+- (id)newGLDrawable { return app_drawable(_port); }
 - (id)newSharedTextureWithDescriptor:(id)d { return app_texture(self, d, nil, 0, 0); }
 - (id)newSharedTextureWithHandle:(id)h { (void)h; return nil; }
 - (id)newHeapWithDescriptor:(id)d {

@@ -42,6 +42,8 @@ jobs:
         run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: An app's frame is finished before it is presented
         run: sudo apt-get install -y gobjc && renderer/test/test_app_present.sh
+      - name: Order between an app's queues over a surface
+        run: cc -O2 -Wall -Wextra -Wno-missing-field-initializers -Irenderer/metal renderer/test/test_app_order.c -o /tmp/app-order -lpthread && /tmp/app-order
       - name: An app's texels, compressed formats too
         run: renderer/test/test_app_texels.sh
       - name: Video pixel conversion
