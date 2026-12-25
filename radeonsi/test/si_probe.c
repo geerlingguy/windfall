@@ -320,10 +320,7 @@ static void triangle_test(struct pipe_screen *screen, struct pipe_context *ctx)
    ctx->set_sample_mask(ctx, ~0u);
    ctx->bind_rasterizer_state(ctx, rast);
    ctx->bind_vertex_elements_state(ctx, velems);
-   struct pipe_vertex_buffer vb_ref = vb; /* set_vertex_buffers takes the reference */
-   vb_ref.buffer.resource = NULL;
-   pipe_resource_reference(&vb_ref.buffer.resource, vbuf);
-   ctx->set_vertex_buffers(ctx, 1, &vb_ref);
+   ctx->set_vertex_buffers(ctx, 1, &vb); /* the driver takes a reference of its own */
    ctx->bind_vs_state(ctx, vs);
    ctx->bind_fs_state(ctx, fs);
 
