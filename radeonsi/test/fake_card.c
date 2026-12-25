@@ -44,7 +44,7 @@ static uint32_t nblocks;
 static uint64_t in_low, in_low_most; /* what the program has below low_vram_mib */
 static uint32_t seq;
 static uint32_t regs[0x10000]; /* by dword offset: SH, context and uconfig registers */
-static unsigned problems, draws, dispatches, copies;
+static unsigned problems, draws, ordered, dispatches, copies;
 static FILE *dump;
 static unsigned gfx = 10; /* the generation */
 
@@ -102,6 +102,18 @@ static void check_draw(void)
 {
    draws++;
    check_shader("a pixel shader outside memory", reg(R_00B020_SPI_SHADER_PGM_LO_PS), reg(R_00B024_SPI_SHADER_PGM_HI_PS));
+   /* fragments that wait for each other: only an export ends that, and GFX11+ hangs without one */
+   const uint32_t control = reg(gfx == 12 ? R_02806C_DB_SHADER_CONTROL : R_02880C_DB_SHADER_CONTROL);
+   if (G_02880C_PRIMITIVE_ORDERED_PIXEL_SHADER(control)) {
+      ordered++;
+      if (!reg(gfx == 12 ? R_028650_SPI_SHADER_Z_FORMAT : R_028710_SPI_SHADER_Z_FORMAT) &&
+          !reg(gfx == 12 ? R_028654_SPI_SHADER_COL_FORMAT : R_028714_SPI_SHADER_COL_FORMAT))
+         bad("an ordered pixel shader without an export", control);
+      if (gfx >= 11 ? !G_02880C_OVERRIDE_INTRINSIC_RATE_ENABLE(control)
+                    : !G_00B02C_LOAD_COLLISION_WAVEID(reg(R_00B02C_SPI_SHADER_PGM_RSRC2_PS)) ||
+                      !G_028C40_LOAD_COLLISION_WAVEID(reg(R_028C40_PA_SC_SHADER_CONTROL)))
+         bad("an ordered pixel shader without its registers", control);
+   }
    if (gfx >= 11)
       check_attribute_ring();
    if (gfx == 12) {
@@ -303,8 +315,8 @@ __attribute__((destructor)) static void verdict(void)
    if (!seq)
       return;
    const bool ok = !problems && draws;
-   printf("FAKE CARD: %s: %u submissions, %u draws, %u dispatches, %u CP copies, %u problems\n", ok ? "PASS" : "FAIL", seq,
-          draws, dispatches, copies, problems);
+   printf("FAKE CARD: %s: %u submissions, %u draws (%u ordered), %u dispatches, %u CP copies, %u problems\n", ok ? "PASS" : "FAIL", seq,
+          draws, ordered, dispatches, copies, problems);
    printf("FAKE CARD: at most %" PRIu64 " MiB in the part of VRAM with 32-bit addresses\n", in_low_most >> 20);
    fflush(stdout);
    if (!ok)

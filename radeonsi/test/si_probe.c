@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "compiler/nir/nir_builder.h"
+#include "nir/pipe_nir.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -399,6 +400,124 @@ static void triangle_test(struct pipe_screen *screen, struct pipe_context *ctx)
    pipe_resource_reference(&depth, NULL);
 }
 
+/* Metal's raster order groups: 32 triangles over the same 128x128 pixels, and each fragment does v = v * 3 + k on its
+ * pixel's word of a buffer, with a k for each triangle. Only one after another and in order gives the right words.
+ * Without a color, as such shaders often are, and with one. Unordered as well, to see that the test can fail. */
+static void order_test(struct pipe_screen *screen, struct pipe_context *ctx)
+{
+   enum { SIDE = 128, LAYERS = 32, WORDS = SIDE * SIDE };
+   if (!screen->caps.fragment_shader_interlock) {
+      printf("ordered fragments: not on this card\n");
+      return;
+   }
+   struct pipe_resource ct = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM, .width0 = SIDE, .height0 = SIDE,
+      .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *color = screen->resource_create(screen, &ct);
+   float v[LAYERS * 3][8];
+   uint32_t want = 0;
+   for (unsigned i = 0; i < LAYERS * 3; i++) {
+      const float k = (i / 3 * 7 % 32 + 1) / 64.0f;
+      const float corner[8] = {i % 3 == 1 ? 3 : -1, i % 3 == 2 ? 3 : -1, 0, 1, k, k, k, 1};
+      memcpy(v[i], corner, sizeof(corner));
+      if (i % 3 == 0)
+         want = want * 3 + i / 3 * 7 % 32 + 1;
+   }
+   struct pipe_resource *vbuf = pipe_buffer_create_with_data(ctx, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE, sizeof(v), v);
+   struct pipe_resource *words = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, WORDS * 4);
+   struct pipe_vertex_element ve[2] = {
+      {.src_offset = 0, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 32},
+      {.src_offset = 16, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 32},
+   };
+   void *velems = ctx->create_vertex_elements_state(ctx, 2, ve);
+   const enum tgsi_semantic names[2] = {TGSI_SEMANTIC_POSITION, TGSI_SEMANTIC_COLOR};
+   const unsigned indexes[2] = {0, 0};
+   void *vs = util_make_vertex_passthrough_shader(ctx, 2, names, indexes, false);
+   void *rast = ctx->create_rasterizer_state(ctx, &(struct pipe_rasterizer_state){
+      .half_pixel_center = 1, .bottom_edge_rule = 1, .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = 1,
+      .line_width = 1, .point_size = 1});
+   void *dsa = ctx->create_depth_stencil_alpha_state(ctx, &(struct pipe_depth_stencil_alpha_state){0});
+   struct pipe_blend_state opaque = {0};
+   opaque.rt[0].colormask = PIPE_MASK_RGBA;
+   void *blend = ctx->create_blend_state(ctx, &opaque);
+   struct pipe_framebuffer_state fb = {.width = SIDE, .height = SIDE, .layers = 1, .nr_cbufs = 1};
+   fb.cbufs[0] = (struct pipe_surface){.texture = color, .format = ct.format};
+   ctx->set_framebuffer_state(ctx, &fb);
+   ctx->set_viewport_states(ctx, 0, 1, &(struct pipe_viewport_state){.scale = {SIDE / 2, SIDE / 2, 1}, .translate = {SIDE / 2, SIDE / 2, 0}});
+   ctx->set_sample_mask(ctx, ~0u);
+   ctx->bind_rasterizer_state(ctx, rast);
+   ctx->bind_depth_stencil_alpha_state(ctx, dsa);
+   ctx->bind_blend_state(ctx, blend);
+   ctx->bind_vertex_elements_state(ctx, velems);
+   struct pipe_vertex_buffer vb = {0}; /* set_vertex_buffers takes the reference */
+   pipe_resource_reference(&vb.buffer.resource, vbuf);
+   ctx->set_vertex_buffers(ctx, 1, &vb);
+   ctx->bind_vs_state(ctx, vs);
+   ctx->set_shader_buffers(ctx, MESA_SHADER_FRAGMENT, 0, 1, &(struct pipe_shader_buffer){.buffer = words, .buffer_size = WORDS * 4}, 1);
+
+   static const char *const kinds[3] = {"unordered fragments", "ordered fragments", "ordered fragments with a color"};
+   for (unsigned kind = 0; kind < 3; kind++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, screen->nir_options[MESA_SHADER_FRAGMENT], "%s", kinds[kind]);
+      b.shader->info.num_ssbos = 1;
+      b.shader->info.io_lowered = true;
+      nir_def *k = nir_load_interpolated_input(&b, 4, 32, nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH),
+                                               nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+                                               .io_semantics = {.location = VARYING_SLOT_COL0, .num_slots = 1});
+      nir_def *at = nir_u2u32(&b, nir_load_pixel_coord(&b));
+      nir_def *offset = nir_imul_imm(&b, nir_iadd(&b, nir_imul_imm(&b, nir_channel(&b, at, 1), SIDE), nir_channel(&b, at, 0)), 4);
+      nir_def *add = nir_f2u32(&b, nir_fround_even(&b, nir_fmul_imm(&b, nir_channel(&b, k, 0), 64)));
+      if (kind) {
+         b.shader->info.fs.pixel_interlock_ordered = true;
+         nir_begin_invocation_interlock(&b);
+         nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_QUEUE_FAMILY,
+                     .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = nir_var_mem_ssbo);
+      }
+      nir_def *old = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), offset, .align_mul = 4);
+      nir_store_ssbo(&b, nir_iadd(&b, nir_imul_imm(&b, old, 3), add), nir_imm_int(&b, 0), offset, .align_mul = 4);
+      if (kind) {
+         nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_QUEUE_FAMILY,
+                     .memory_semantics = NIR_MEMORY_RELEASE, .memory_modes = nir_var_mem_ssbo);
+         nir_end_invocation_interlock(&b);
+      }
+      if (kind == 2)
+         nir_store_output(&b, k, nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      void *fs = pipe_shader_from_nir(ctx, b.shader);
+      const uint32_t zero = 0;
+      ctx->clear_buffer(ctx, words, 0, WORDS * 4, &zero, 4);
+      ctx->memory_barrier(ctx, PIPE_BARRIER_ALL);
+      ctx->bind_fs_state(ctx, fs);
+      util_draw_arrays(ctx, MESA_PRIM_TRIANGLES, 0, LAYERS * 3);
+      ctx->memory_barrier(ctx, PIPE_BARRIER_ALL);
+      struct pipe_transfer *t = NULL;
+      const uint32_t *m = pipe_buffer_map(ctx, words, PIPE_MAP_READ, &t);
+      unsigned bad = 0;
+      for (unsigned i = 0; m && i < WORDS; i++)
+         bad += m[i] != want;
+      printf("%s: %u of %u words wrong%s\n", kinds[kind], bad, WORDS, kind ? "" : " (some are expected)");
+      if (kind)
+         check(kinds[kind], m && !bad);
+      if (m)
+         pipe_buffer_unmap(ctx, t);
+      ctx->bind_fs_state(ctx, NULL);
+      ctx->delete_fs_state(ctx, fs);
+   }
+
+   ctx->set_framebuffer_state(ctx, &(struct pipe_framebuffer_state){0});
+   ctx->set_shader_buffers(ctx, MESA_SHADER_FRAGMENT, 0, 1, NULL, 0);
+   ctx->set_vertex_buffers(ctx, 0, NULL);
+   ctx->bind_vs_state(ctx, NULL);
+   ctx->delete_vs_state(ctx, vs);
+   ctx->delete_rasterizer_state(ctx, rast);
+   ctx->delete_depth_stencil_alpha_state(ctx, dsa);
+   ctx->delete_blend_state(ctx, blend);
+   ctx->delete_vertex_elements_state(ctx, velems);
+   pipe_resource_reference(&vbuf, NULL);
+   pipe_resource_reference(&words, NULL);
+   pipe_resource_reference(&color, NULL);
+}
+
 int main(int argc, char **argv)
 {
    if (argc != 2) {
@@ -578,6 +697,7 @@ int main(int argc, char **argv)
    texture_test(screen, ctx, "texture clear", 0, false);
    triangle_test(screen, ctx);
    scratch_test(screen, ctx);
+   order_test(screen, ctx);
 
    pipe_resource_reference(&buf, NULL);
    ctx->destroy(ctx);
