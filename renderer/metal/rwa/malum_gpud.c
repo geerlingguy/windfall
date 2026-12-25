@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <malloc/malloc.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -1080,6 +1081,7 @@ static void *pipeline_worker(void *unused) {
     pthread_mutex_lock(&pipeline_lock);
     if (!start) start = now_ms();
     for (;;) {
+        int last = 0;
         struct rcache *rc = queued_pipeline();
         if (!rc) {
             pthread_cond_wait(&pipeline_work, &pipeline_lock);
@@ -1096,14 +1098,21 @@ static void *pipeline_worker(void *unused) {
                 refused++;
                 printf("warm %s fmt %u: %s\n", rc->pipeline->label, rc->fmt, rc->why);
             }
-            if (warmed + refused == nwarm)
+            if (warmed + refused == nwarm) {
                 printf("warmed %u pipelines (%u refused) in %.1f s\n", warmed, refused,
                        (now_ms() - start) / 1e3);
+                last = 1;
+            }
         }
         rc->state = PIPE_READY;
 #if TARGET_ALTRA
         pthread_cond_broadcast(&pipeline_done);
 #endif
+        if (last) { /* macOS keeps what so many compiles freed: 30 GB on a Mac with 128 cores */
+            pthread_mutex_unlock(&pipeline_lock);
+            malloc_zone_pressure_relief(NULL, 0);
+            pthread_mutex_lock(&pipeline_lock);
+        }
     }
     return NULL;
 }
