@@ -14,6 +14,28 @@ diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdg
  {
     struct amdgpu_winsys *aws = amdgpu_winsys(rws);
     struct amdgpu_winsys_bo *bo = amdgpu_winsys_bo(_buf);
+@@ -677,11 +677,7 @@ static struct amdgpu_winsys_bo *amdgpu_create_bo(struct amdgpu_winsys *aws,
+    if (r == -EAGAIN) /* GTT is full: the caller empties the cache and asks again */
+       goto error_bo_alloc;
+    if (r) {
+-      mesa_loge("amdgpu: Failed to allocate a buffer:\n");
+-      mesa_loge("amdgpu:    size      : %"PRIu64" bytes\n", size);
+-      mesa_loge("amdgpu:    alignment : %u bytes\n", alignment);
+-      mesa_loge("amdgpu:    domains   : %u\n", initial_domain);
+-      mesa_loge("amdgpu:    flags   : %" PRIx64 "\n", request.flags);
++      /* ac_windfall_drm.c logs it, but not every time */
+       goto error_bo_alloc;
+    }
+ 
+@@ -697,8 +693,6 @@ static struct amdgpu_winsys_bo *amdgpu_create_bo(struct amdgpu_winsys *aws,
+                                 (flags & RADEON_FLAG_32BIT ? AMDGPU_VA_RANGE_32_BIT : 0) |
+                                 AMDGPU_VA_RANGE_HIGH);
+       if (r) {
+-         mesa_loge("amdgpu: failed to allocate %"PRIu64" bytes from the %u-bit address space\n",
+-                   size + va_gap_size, flags & RADEON_FLAG_32BIT ? 32 : 64);
+          goto error_va_alloc;
+       }
+ 
 diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
 --- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
 +++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
@@ -28,7 +50,19 @@ diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdg
 diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
 --- a/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
 +++ b/src/gallium/winsys/amdgpu/drm/amdgpu_cs.cpp
-@@ -784,8 +784,14 @@ static bool amdgpu_get_new_ib(struct amdgpu_winsys *aws,
+@@ -729,10 +729,8 @@ static bool amdgpu_ib_new_buffer(struct amdgpu_winsys *aws,
+    pb = amdgpu_bo_create(aws, buffer_size,
+                          aws->info.gart_page_size,
+                          domain, (radeon_bo_flag)flags);
+-   if (!pb) {
+-      mesa_loge("amdgpu: failed to create IB buffer: size=%u\n", buffer_size);
++   if (!pb)
+       return false;
+-   }
+ 
+    mapped = (uint8_t*)amdgpu_bo_map(&aws->dummy_sws.base, pb, NULL, PIPE_MAP_WRITE);
+    if (!mapped) {
+@@ -784,8 +782,14 @@ static bool amdgpu_get_new_ib(struct amdgpu_winsys *aws,
     /* Allocate a new buffer for IBs if the current buffer is all used. */
     if (!main_ib->big_buffer ||
         main_ib->used_ib_space + ib_size > main_ib->big_buffer->size) {
