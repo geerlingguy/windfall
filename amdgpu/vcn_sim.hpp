@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// The video block (VCN 4.0) of a simulated card, for gfx11_sim.cpp. It wants navi_video.inc's steps in order, and reads
+// The video block of a simulated card, for gfx11_sim.cpp (VCN 4.0) and gfx12_sim.cpp (VCN 5.0), which define VCN5. It wants navi_video.inc's steps in order, and reads
 // vcn_encode.hpp's and vcn_decode.hpp's packages as the firmware would. Its pictures are real streams for a decoder only in H.264 Baseline: a
 // key frame holds the input's samples, and every other frame repeats the last. For the rest only the headers are right.
 // It decodes just that kind of stream.
@@ -10,12 +10,19 @@
 #include <map>
 #include <vector>
 
+#if VCN5
+#include "asic_reg/vcn/vcn_5_0_0_offset.h"
+#include "asic_reg/vcn/vcn_5_0_0_sh_mask.h"
+#else
 #include "asic_reg/vcn/vcn_4_0_0_offset.h"
 #include "asic_reg/vcn/vcn_4_0_0_sh_mask.h"
+#endif
 #include "../video/stream.hpp"
 
 struct VcnSim {
     static constexpr uint32_t kBase = 0x7e00, kFirmware = 0x18000; // the second base address; bytes in the file
+    static constexpr uint32_t kInstance = !VCN5, kFirst = VCN5 ? 0x100 : 0xc0; // the block in use; its first register that isn't always on
+    static constexpr uint32_t kEncoder = VCN5 ? 10 : 24, kVersion = 0x09100037 | kEncoder << 12; // the firmware's
     std::map<uint32_t, uint32_t> &reg;
     std::function<uint32_t *(uint64_t)> at; // a dword of VRAM
     std::function<void(const char *, uint64_t)> bad;
@@ -29,7 +36,7 @@ struct VcnSim {
     uint64_t pair(uint32_t low, uint32_t high) { return uint64_t(get(high)) << 32 | get(low); }
 
     void power(bool on, uint32_t arg) {
-        if (arg != 1u << 16) bad("power for the wrong video block", arg); // the first one is fused off
+        if (arg != kInstance << 16) bad("power for the wrong video block", arg); // Navi 32's first one is fused off
         if (on == powered) bad("the video block's power is switched twice", on);
         if (!on && get(regUVD_POWER_STATUS) & UVD_POWER_STATUS__UVD_PG_MODE_MASK) bad("the video block loses its power while it runs", 0);
         powered = on, running = false;
@@ -58,8 +65,8 @@ struct VcnSim {
         if ((get(regUVD_POWER_STATUS) & (mode | 3)) != (mode | 1)) return bad("the video block's power mode is wrong", get(regUVD_POWER_STATUS));
         if (bytes % 8 || bytes > 512) return bad("a bad list of video registers", bytes);
         for (uint32_t i = 0; i < bytes / 4; i += 2) {
-            const uint32_t a = list[i], offset = a >= 0xc000 ? a - 0xc000 : a + 0xc0;
-            if (a >= 0xc0c0 || (a < 0xc000 && a >= 0x980)) return bad("a register outside the video block", a);
+            const uint32_t a = list[i], offset = a >= 0xc000 ? a - 0xc000 : a + kFirst;
+            if (a >= 0xc000 + kFirst || (a < 0xc000 && a >= 0x980)) return bad("a register outside the video block", a);
             const bool held = get(regUVD_VCPU_CNTL) & UVD_VCPU_CNTL__BLK_RST_MASK;
             reg[r(offset)] = list[i + 1];
             if (offset == regUVD_VCPU_CNTL && held && list[i + 1] == (0x0ff00000 | UVD_VCPU_CNTL__CLK_EN_MASK)) boot();
@@ -72,7 +79,7 @@ struct VcnSim {
             pair(regUVD_LMI_VCPU_CACHE1_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE1_64BIT_BAR_HIGH))
             return bad("the PSP fills in where the video firmware is", 0);
         const uint64_t shared = pair(regUVD_LMI_VCPU_NC0_64BIT_BAR_LOW, regUVD_LMI_VCPU_NC0_64BIT_BAR_HIGH);
-        if (*at(shared) != 0x804 || *at(shared + 16) != 1) return bad("the video firmware's settings are wrong", *at(shared));
+        if (*at(shared) != (VCN5 ? 4 : 0x804) || *at(shared + 16) != 1) return bad("the video firmware's settings are wrong", *at(shared));
         const uint64_t context = pair(regUVD_LMI_VCPU_CACHE2_64BIT_BAR_LOW, regUVD_LMI_VCPU_CACHE2_64BIT_BAR_HIGH);
         if (get(regUVD_VCPU_CACHE_SIZE1) != 128u << 10 || get(regUVD_VCPU_CACHE_SIZE2) != 512u << 10 || *at(context))
             return bad("the video firmware's memory is wrong", context);
@@ -108,7 +115,7 @@ struct VcnSim {
     }
 
     using Package = std::vector<uint32_t>;
-    struct Session { Package init, control, spec, header, params, target, feedback, blocks; };
+    struct Session { Package init, control, spec, header, params, target, feedback, blocks; uint32_t before = 0; };
     std::map<uint64_t, Session> open{};
 
     void run(const std::vector<uint32_t> &ib) {
@@ -123,7 +130,7 @@ struct VcnSim {
             const auto sized = [&](size_t want) { if (p.size() != want) bad("a video package has the wrong size", what); };
             if (what == 1) {
                 sized(4), id = uint64_t(p[1]) << 32 | p[2];
-                if (p[0] != (1u << 16 | 15)) bad("the video interface is wrong", p[0]);
+                if (p[0] != (1u << 16 | (VCN5 ? 10 : 15))) bad("the video interface is wrong", p[0]);
                 at(id), at(id + windfall::vcn::kSessionBytes - 4);
             }
             if (what == 2 && (sized(3), p[0] != (ib.size() - i) * 4)) bad("a video task has the wrong size", p[0]);
@@ -131,15 +138,22 @@ struct VcnSim {
             else if (!s && open.count(id)) s = &open[id];
             if (!s && what > 2) return bad("a video package without a session", what);
             switch (what) {
-            case 3: sized(11), s->init = p; break;
+            case 3: sized(VCN5 ? 10 : 11), s->init = p; break;
+            case VCN5 ? 8 : 0x1d: sized(16); break; // the rate control's limits
             case 0xb: sized(48), s->header = p; break;
-            case 0xf: sized(11), s->params = p; break;
+            case 0xd: sized(VCN5 ? 5 : 4); break;
+            case 0xf:
+                sized(VCN5 ? 10 : 11), s->params = p;
+                if (!VCN5) s->before = p[9];
+                break;
             case 0x10: sized(3); break;
             case 0x11: references(p, *s); break;
             case 0x12: sized(5), s->target = p; break;
             case 0x15: sized(5), s->feedback = p; break;
             case 0x100001: case 0x200001: s->blocks = p; break;
-            case 0x200002: sized(9), s->spec = p; break;
+            case 0x100002: sized(VCN5 ? 10 : 9); break;
+            case 0x100004: case 0x200003: lists(p, *s, what == 0x100004); break;
+            case 0x200002: sized(VCN5 ? 10 : 9), s->spec = p; break;
             case 0x01000002: open.erase(id), --sessions; return;
             case 0x01000003: encode(*s); break;
             }
@@ -174,13 +188,13 @@ struct VcnSim {
         const uint32_t *d = part(2, 188), *s = part(0x10, 168);
         const bool hevc = decoders[m[4]] == 0x10;
         const uint32_t *codec = hevc ? part(0xd, sizeof(vcn::HevcMessage)) : part(6, sizeof(vcn::AvcMessage));
-        if (!d || !s || !codec || d[0] != decoders[m[4]] || d[1] != 1 || (d[17] | 0x100000) != ib[6]) return bad("a bad decoding message", m[3]);
+        if (!d || !s || !codec || d[0] != decoders[m[4]] || d[1] != 1 || d[21] != (VCN5 ? 1 : 2) || (d[17] | 0x100000) != ib[6]) return bad("a bad decoding message", m[3]);
         const uint64_t context = buffer(0x800, 11), stream = buffer(4, 9), target = buffer(8, 5), lists = buffer(0x200, 21);
         at(context), at(context + d[9] - 4), at(lists + 991 - 3), at(target + d[6] - 4), at(stream + d[4] - 4);
         const uint32_t width = d[2], height = d[3];
         if (d[25] < width || d[36] < d[25] * height || d[6] < d[36] + d[26] * 2 * (height / 2)) bad("the shown picture does not fit", d[6]);
         const uint32_t sample = d[25] == d[26] * 2 && hevc && reinterpret_cast<const vcn::HevcMessage *>(codec)->p010 ? 2 : 1;
-        if (d[18] != s[1] || s[1] < width || s[2] < height || s[3] != s[1] * s[2] * sample || s[6] != s[3] / 2 || d[4] % 128) bad("the surfaces are wrong", s[3]);
+        if (d[18] != s[1] || s[1] < width || s[2] < height || s[3] != s[1] * s[2] * sample || s[6] != s[3] / 2 || d[4] % 128 || (VCN5 && (s[1] | s[2]) % 64)) bad("the surfaces are wrong", s[3]);
         const uint64_t surface = uint64_t(s[9]) << 32 | s[8];
         at(surface), at(surface + s[3] + s[6] - 4);
         for (uint32_t i = 0; i < 16; ++i) at((uint64_t(s[26 + i]) << 32 | s[10 + i]) + s[3] + s[6] - 4);
@@ -228,7 +242,33 @@ struct VcnSim {
                     for (uint32_t i = 0; i < 64; ++i) put(mx + i % 8 * 2 + c, my / 2 + i / 8, true, uint8_t(b.u(8)));
             }
     }
+    // VCN 5 has the reference picture in a list of its codec's
+    void lists(const Package &p, Session &s, bool hevc) {
+        if (!VCN5) {
+            if (hevc || p.size() != 18) bad("a video package has the wrong size", p.size());
+            return;
+        }
+        if (p.size() != (hevc ? 17 : 75)) return bad("the reference lists have the wrong size", p.size());
+        s.before = p[hevc ? 0 : 5];
+        const bool none = s.before == ~0u;
+        if (p[hevc ? 15 : 37] != !none || (!hevc && (p[72] != (none ? ~0u : 0) || p[74] != ~0u))) bad("the reference lists are wrong", s.before);
+    }
     void references(const Package &p, const Session &s) {
+#if VCN5
+        if (p.size() != 3 + 2 * 15 * 34 + 6 || p[2] != 2) return bad("the video references are wrong", p.size());
+        uint64_t end = 0;
+        for (unsigned i = 0; i < 2; ++i) {
+            const uint32_t *x = &p[3 + 15 * i];
+            const uint64_t luma = uint64_t(x[0]) << 32 | x[1], chroma = uint64_t(x[3]) << 32 | x[4], notes = uint64_t(x[10]) << 32 | x[11];
+            if (x[2] < s.init[1] || x[5] != x[2] / 2 || x[9] != 1 || (luma | chroma | notes) % 256 || x[12] != (s.init[0] ? ~0u : 0))
+                bad("a video reference is wrong", i);
+            if (luma < end || chroma < luma + uint64_t(x[2]) * s.init[2]) bad("the video references overlap", luma);
+            end = chroma + uint64_t(x[2]) * s.init[2] / 2;
+            at(luma), at(end - 4), at(notes), at(notes + 1020);
+            if (notes < end) bad("the encoder's notes are in a picture", notes);
+        }
+        return;
+#endif
         const uint64_t base = uint64_t(p[0]) << 32 | p[1];
         if (p.size() != 6 + 4 * 34 + 2 + 4 * 34 + 5 || p[2] != 2 || p[3] < s.init[1]) return bad("the video references are wrong", p.size());
         for (unsigned i = 0; i < 2; ++i) at(base + p[6 + 4 * i]), at(base + p[7 + 4 * i] + uint64_t(p[4]) * s.init[2] / 2 - 4);
@@ -239,7 +279,8 @@ struct VcnSim {
         using windfall::vcn::Bits;
         ++frames;
         const bool h264 = s.init[0] == 1, key = s.params[0] == 2;
-        const uint32_t width = s.init[1], height = s.init[2];
+        const uint32_t width = s.init[1], height = s.init[2], recon = s.params[VCN5 ? 9 : 10];
+        if (recon > 1 || s.before != (key ? ~0u : recon ^ 1)) bad("the wrong reference picture", s.before);
         // The header from its template
         Bits b;
         size_t word = 0;
@@ -256,7 +297,10 @@ struct VcnSim {
             case 0x20001: b.se(0); break;                            // slice_qp_delta
             case 0x10000: break;                                     // where a dependent slice's header would end
             case 0x10001: b.u(1, 1); break;                          // first_slice_segment_in_pic_flag
-            case 0x10002: break;                                     // no address in the first one
+            case 0x10002: case 0x10006:                              // no address in the first one
+                if ((step == 0x10006) != VCN5) bad("the slice's address in another block's way", step);
+                break;
+            case 0x10007: break;                                     // nor whether it is a dependent one
             case 0x10003: b.se(0); break;
             case 0x10004: b.u(3, 2); break;                          // SAO for luma and chroma
             case 0x10005: b.u(1, 1); break;

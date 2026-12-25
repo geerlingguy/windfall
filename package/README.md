@@ -37,7 +37,7 @@ connector 2 and its mode, also after restarts, and `sudo windfall mirror on` goe
 
 ## Video encoding and decoding
 
-The PRO W7700 encodes and decodes H.264 and HEVC (4:2:0, up to 4096 and 8192 pixels wide; 8 bits, and HEVC with 10 bits to
+The PRO W7700 and the RX 9070 XT encode and decode H.264 and HEVC (4:2:0, up to 4096 and 8192 pixels wide; 8 bits, and HEVC with 10 bits to
 decode). `windfall video` runs a program in which macOS's VideoToolbox finds the card, here Homebrew's ffmpeg:
 
 ```sh
@@ -58,6 +58,8 @@ ffmpeg asks for a key frame every 12 pictures; `-g 240` spends those bits on qua
 - `WindfallVideo.dylib` gives VideoToolbox the encoder and the decoder. macOS loads such plug-ins only from Apple, so `windfall video` puts
   it into the program with `DYLD_INSERT_LIBRARIES`. `WINDFALL_VIDEO_LOG=1` shows what the program asks for.
 
+HandBrake works too, with its VideoToolbox encoders: `windfall video HandBrakeCLI -i in.mp4 -o out.mp4 -e vt_h265 -b 8000`.
+
 OBS records with it too. macOS names the encoders "Dynamically Registered avc1 Video Encoder" (H.264) and "... hvc1 ..."
 (HEVC); pick one in OBS's advanced output settings:
 
@@ -67,6 +69,9 @@ windfall video /Applications/OBS.app/Contents/MacOS/OBS
 
 On the Pi 5, set OBS to its Metal renderer first (`Renderer=Metal` under `[Video]` in `~/Library/Application
 Support/obs-studio/global.ini`): with OpenGL, which macOS draws in software there, OBS writes no recording.
+
+On the Ampere Altra with an RX 9070 XT, OBS records with either renderer. 1080p encodes at about 115 fps there, 4K at 47 (HEVC) and
+61 (H.264).
 
 Without `windfall video`, programs keep macOS's own encoders and decoders.
 

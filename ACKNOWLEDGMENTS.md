@@ -5,7 +5,7 @@
   MIT) is downloaded at build time by `amdgpu/pm/fetch.sh`, checksummed, and compiled unmodified.
   `amdgpu/gfx10.cpp` follows the start sequence of amdgpu's Navi 22 code (PSP, memory hubs, GFX10, MIT) and includes its
   register, PSP and packet headers, downloaded the same way.
-  `amdgpu/navi_video.inc` follows its VCN 4.0 code the same way.
+  `amdgpu/navi_video.inc` follows its VCN 4.0 and 5.0 code the same way.
 - **libdrm** `amdgpu.ids` (MIT): marketing names by PCI ID and revision.
 - **Mesa** (MIT): NIR, ACO, addrlib and radeonsi, from the pinned 26.3.2 release with the patches in `mesa/`.
   `amdgpu/vcn_encode.hpp` follows radeonsi's video encoder code, and `amdgpu/vcn_decode.hpp` its `ac_vcn_dec.c`.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 // `windfall-amdgpu video`: shares the card's video encoder and decoder between programs (video/protocol.hpp).
-#include "gfx11.hpp"
+#include "video_block.hpp"
 
 #include <functional>
 #include <memory>

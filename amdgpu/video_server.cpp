@@ -108,7 +108,7 @@ private:
     video::Reply open(Stream &s, const vcn::Format &f) {
         const std::lock_guard lock(mutex_);
         if (!ready()) return {};
-        s.encoder = std::make_unique<vcn::Encoder>(f, block_->interface());
+        s.encoder = std::make_unique<vcn::Encoder>(f, block_->interface(), block_->generation());
         const vcn::Layout &l = s.encoder->layout();
         bool ok = take(s, vcn::kSessionBytes, false, s.session) && take(s, l.references, false, s.references) &&
                   take(s, vcn::kFeedbackBytes, false, s.feedback);
@@ -211,7 +211,7 @@ private:
     video::Reply open(Stream &s, const vcn::CodedFormat &f) {
         const std::scoped_lock lock(ramMutex_, mutex_);
         if (!ready()) return {};
-        s.decoder = std::make_unique<vcn::Decoder>(f, ++handle_);
+        s.decoder = std::make_unique<vcn::Decoder>(f, ++handle_, block_->generation());
         const vcn::CodedLayout &l = s.decoder->layout();
         bool ok = take(s, vcn::kSessionBytes, false, s.session) && take(s, vcn::kCodedMessageBytes, false, s.message) &&
                   take(s, l.context, true, s.context) && take(s, uint64_t(l.reference) * f.slots, true, s.references);
