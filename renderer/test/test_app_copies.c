@@ -307,7 +307,8 @@ static int blends(struct side *s) {
     return 0;
 }
 /* A color that the shader reaches through an argument buffer, and visibility results: of a draw over the whole target, of
- * none, and of a copy of them in the same command buffer. Twice, for a color that the app changed in between */
+ * none, and of a copy of them in the same command buffer. Twice, for a color that the app changed in between, and once
+ * without the color's buffer, which then reads as zeros */
 static int arguments(struct side *s, const uint8_t *air, uint32_t n) {
     enum { SET = 1024, COLOR = 48, RESULTS = 4096 };
     static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
@@ -327,14 +328,20 @@ static int arguments(struct side *s, const uint8_t *air, uint32_t n) {
         e->into = BUF0 + SMALL, e->at = SET, e->member = k, e->id = BUF0 + POINTS, e->offset = k ? COLOR : 0;
     }
     if (post(s)) return 1;
-    for (int round = 1; round < 3; round++) {
+    for (int round = 1; round < 4; round++) {
+        const int unset = round == 3;
         const float color[4] = {(float)round / 5, 0.2f, 0.4f, 1};
         memcpy(s->mem + at[POINTS] + COLOR, color, sizeof color);
         memset(s->mem + at[SMALL] + RESULTS, 0x55, 32);
         len = 0;
+        if (unset) {
+            struct ma_encode *e = add(MA_ENCODE, sizeof *e);
+            e->into = BUF0 + SMALL, e->at = SET, e->member = 1;
+        }
         add(MA_BEGIN, sizeof(struct ma_cmd));
         struct ma_pass *p = add(MA_PASS, sizeof *p);
         p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+        for (int c = 0; c < 4; c++) p->color[0].color[c] = 1;
         struct ma_use *u = add(MA_USE, sizeof *u);
         u->id = BUF0 + POINTS;
         for (uint32_t k = 0; k < 2; k++) {
@@ -352,7 +359,7 @@ static int arguments(struct side *s, const uint8_t *air, uint32_t n) {
         add(MA_END, sizeof(struct ma_cmd));
         if (post(s)) return 1;
         const uint8_t *t = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2); /* BGRA */
-        if (t[0] != 102 || t[1] != 51 || t[2] != 51 * round)
+        if (t[0] != (unset ? 0 : 102) || t[1] != (unset ? 0 : 51) || t[2] != (unset ? 0 : 51 * round))
             return printf("a color from an argument buffer is %u %u %u\n", t[2], t[1], t[0]), 1;
         uint64_t r[4];
         memcpy(r, s->mem + at[SMALL] + RESULTS, sizeof r);

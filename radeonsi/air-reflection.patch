@@ -1,6 +1,202 @@
 --- a/air_metal.c
 +++ b/air_metal.c
-@@ -7566,6 +7566,29 @@
+@@ -154,6 +154,7 @@
+    /* ... and a 1x1 texture for the texture slots nothing was bound to (null_view) */
+    struct pipe_resource *null_res;
+    struct pipe_sampler_view *null_view;
++   struct pipe_resource *null_constants;
+ 
+    /* Whether this is the rasterizer in plain C rather than the Adreno. Kept because one
+     * refusal has to name it: a software screen HAS a resource_from_handle, and it is the
+@@ -2357,6 +2358,7 @@
+    if (device->null_sampler)
+       device->pipe->delete_sampler_state(device->pipe, device->null_sampler);
+    pipe_resource_reference(&device->null_res, NULL);
++   pipe_resource_reference(&device->null_constants, NULL);
+    device->pipe->destroy(device->pipe);
+    device->screen->destroy(device->screen);
+ #ifdef GALLIUM_V3D
+@@ -4629,6 +4631,16 @@
+    return argbuf_encoding_for(dest, dest_offset, id, why, why_size);
+ }
+ 
++/* nil for a member: empty, as one that was never set */
++static int
++argbuf_unset(struct rwa_argbuf_encoding *e, unsigned id)
++{
++   if (e->slot[id].set)
++      e->members--;
++   e->slot[id] = (struct rwa_argbuf_slot){ 0 };
++   return 0;
++}
++
+ int
+ rwa_argbuf_encode_buffer(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
+                          struct rwa_buffer *buffer, size_t offset, char *why,
+@@ -4639,12 +4651,8 @@
+ 
+    if (!e)
+       return -1;
+-   if (!buffer) {
+-      say(why, why_size, "no buffer was encoded at id %u, and a member of a set cannot "
+-                         "be unbound: this library binds every member a shader declares "
+-                         "and refuses the draw otherwise", id);
+-      return -1;
+-   }
++   if (!buffer)
++      return argbuf_unset(e, id);
+    if (buffer->device != dest->device) {
+       say(why, why_size, "the buffer encoded at id %u belongs to another device", id);
+       return -1;
+@@ -4670,11 +4678,8 @@
+ 
+    if (!e)
+       return -1;
+-   if (!texture) {
+-      say(why, why_size, "no texture was encoded at id %u, and a member of a set cannot "
+-                         "be unbound", id);
+-      return -1;
+-   }
++   if (!texture)
++      return argbuf_unset(e, id);
+    if (texture->device != dest->device) {
+       say(why, why_size, "the texture encoded at id %u belongs to another device", id);
+       return -1;
+@@ -4695,11 +4700,8 @@
+ 
+    if (!e)
+       return -1;
+-   if (!sampler) {
+-      say(why, why_size, "no sampler was encoded at id %u, and a member of a set cannot "
+-                         "be unbound", id);
+-      return -1;
+-   }
++   if (!sampler)
++      return argbuf_unset(e, id);
+    if (sampler->device != dest->device) {
+       say(why, why_size, "the sampler encoded at id %u belongs to another device", id);
+       return -1;
+@@ -4888,45 +4890,14 @@
+       return -1;
+    }
+ 
+-   /*
+-    * THE REFUSAL THIS FEATURE IS MOSTLY MADE OF: a buffer is bound there, and it was
+-    * never filled through an MTLArgumentEncoder.
+-    *
+-    * Metal's argument buffer holds 8-byte handles, and an application may put them there
+-    * by any means: the processor writing them, a compute kernel writing them, a blit
+-    * copying them from another buffer. This library binds a member from the RECORD an
+-    * encoder left and never from the buffer's contents, so for those three there is
+-    * nothing to bind -- and nothing distinguishes such a buffer from a correctly encoded
+-    * one except the absence of that record. The alternative to this sentence is not a
+-    * worse picture, it is drawing over whatever resource index 0 happens to hold.
+-    */
+-   if (rwa_argbuf_encoded_members(bind->buffer, bind->offset) == 0) {
+-      say(why, why_size, "the buffer bound as the argument buffer at Metal buffer index "
+-                         "%u (offset %zu) was never filled through an MTLArgumentEncoder, "
+-                         "so there is no record of what %s's %s `%s` (id %u) should be. "
+-                         "This driver binds an argument buffer's members from what the "
+-                         "encoder recorded and never from the handles in the buffer, "
+-                         "which are an Apple GPU's descriptors; one written by the "
+-                         "processor, by a kernel or by a blit cannot be read here at all",
+-          r->argbuf_set, bind->offset, name, kind, member, r->argbuf_id);
+-      return -1;
+-   }
+-
++   /* A member that no encoder set is empty, and everything returned is NULL: bind_stage puts something harmless
++    * there. Metal doesn't look at such a member until a shader reads it, and VFX leaves many unset that its
++    * functions only read behind a condition (the lens flare's textures, a material's prebaked lighting). */
+    const struct rwa_argbuf_encoding *e = argbuf_find(bind->buffer, bind->offset);
+    const struct rwa_argbuf_slot *sl =
+       e && r->argbuf_id < e->slots ? &e->slot[r->argbuf_id] : NULL;
+-
+-   /* Encoded, but not this member: Metal would have written a handle of zero there and
+-    * the GPU would read descriptor zero of the device, which is some other resource.
+-    */
+-   if (!sl || !sl->set) {
+-      say(why, why_size, "%s reads %s `%s` at id %u of the argument buffer at Metal "
+-                         "buffer index %u, and that id was never set on the encoder "
+-                         "(%u member%s encoded at offset %zu)", name, kind, member,
+-          r->argbuf_id, r->argbuf_set, e ? e->members : 0,
+-          e && e->members == 1 ? "" : "s", bind->offset);
+-      return -1;
+-   }
++   if (!sl || !sl->set)
++      return 0;
+    if (sl->destroyed) {
+       say(why, why_size, "the %s encoded at id %u of the argument buffer at Metal buffer "
+                          "index %u has been destroyed since, and %s reads `%s` out of it",
+@@ -5761,6 +5732,22 @@
+    return device->null_view;
+ }
+ 
++/* what a constant buffer reads that an argument buffer has no buffer for */
++#define RWA_NULL_CONSTANTS 65536u
++static struct pipe_resource *
++null_constants(struct rwa_device *device)
++{
++   if (!device->null_constants) {
++      device->null_constants = pipe_buffer_create(device->screen, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT,
++                                                  RWA_NULL_CONSTANTS);
++      void *zeros = calloc(1, RWA_NULL_CONSTANTS);
++      if (device->null_constants && zeros)
++         device->pipe->buffer_subdata(device->pipe, device->null_constants, PIPE_MAP_WRITE, 0, RWA_NULL_CONSTANTS, zeros);
++      free(zeros);
++   }
++   return device->null_constants;
++}
++
+ /* An empty sampler slot where a fragment shader may sample: Metal's MTLSamplerDescriptor
+  * defaults, normalized. default_sampler is a compute read()'s and has UNNORMALIZED coordinates,
+  * which a sample with a level of detail or a gradient must not meet -- the first draws of
+@@ -5875,6 +5862,8 @@
+       if (member && argbuf_member(r, table, table_count, name, &mbuffer, &moffset,
+                                   &mtexture, NULL, why, why_size) != 0)
+          return -1;
++      if (member && !mbuffer && !mtexture)
++         continue;      /* a sampler, or one that was never set */
+ 
+       switch (r->kind) {
+       case AIR_RESOURCE_CONSTANT_BUFFER:
+@@ -6219,6 +6208,10 @@
+                                "slots for", name, r->index, (unsigned)ARRAY_SIZE(sb));
+             return -1;
+          }
++         if (!b) { /* a member that was never set: reads zero, writes nothing */
++            num_ssbo = MAX2(num_ssbo, r->index + 1);
++            break;
++         }
+          sb[r->index].buffer = b->res;
+          /* Metal's own `offset:`, for a member of a set and for a buffer argument
+           * alike, and an offset this GPU cannot fetch from has already been refused by
+@@ -6304,6 +6297,11 @@
+                 most);
+             return -1;
+          }
++         if (!b) { /* a member that was never set */
++            struct pipe_constant_buffer zeros = { .buffer = null_constants(device), .buffer_size = RWA_NULL_CONSTANTS };
++            bind_constants(pipe, stage, r->index + device->ubo_base, zeros.buffer ? &zeros : NULL);
++            break;
++         }
+          size_t left = b->size - MIN2(b->size, boffset);
+          /*
+           * AN OFFSET THIS GPU CANNOT FETCH FROM, served rather than refused.
+@@ -6379,8 +6377,12 @@
+                return -1;
+             num_views = MAX2(num_views, r->index + 1);
+          }
++         if (!t) { /* a member that was never set */
++            num_images = MAX2(num_images, r->index + 1);
++            break;
++         }
+          unsigned level = 0;
+-         if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
++         if (image_view_level(r, bindings, table, table_count, t, name, &level, why,
+                                    why_size) != 0)
+             return -1;
+          if (level == UINT32_MAX) { /* no such level: nothing bound, so nothing written */
+@@ -7566,6 +7568,29 @@
     return 0;
  }
  

@@ -112,6 +112,29 @@ int main(int argc, char **argv) {
                 printf(", struct %s, encoder %lu\n", b.bufferStructType ? "yes" : "no",
                        b ? [dev newArgumentEncoderWithBufferBinding:b].encodedLength : 0);
             }
+            static const struct { NSUInteger index, type, length, align; } lists[2][12] = {
+                {{0, 3}, {1, 3}, {10, 60}, {20, 58}, {33, 60}, {34, 58}},
+                {{0, 58}, {2, 5}, {3, 53}, {4, 18, 3}, {8, 15}, {9, 3, 5}, {20, 58, 2}, {30, 45, 0, 64}, {31, 34}, {32, 20}},
+            };
+            for (int l = 0; l < 2; l++) {
+                NSMutableArray *list = [NSMutableArray new];
+                for (int i = 0; i < 12 && lists[l][i].type; i++) {
+                    MTLArgumentDescriptor *a = [MTLArgumentDescriptor argumentDescriptor];
+                    a.index = lists[l][i].index;
+                    a.dataType = lists[l][i].type;
+                    a.arrayLength = lists[l][i].length;
+                    a.constantBlockAlignment = lists[l][i].align;
+                    [list addObject:a];
+                }
+                id<MTLArgumentEncoder> enc = [dev newArgumentEncoderWithArguments:list];
+                id<MTLBuffer> buf = [dev newBufferWithLength:enc.encodedLength options:MTLResourceStorageModeShared];
+                [enc setArgumentBuffer:buf offset:0];
+                printf("described %d: length %lu align %lu, values", l, enc.encodedLength, enc.alignment);
+                for (int i = 0; i < 12 && lists[l][i].type; i++)
+                    if (lists[l][i].type != 58 && lists[l][i].type != 60)
+                        printf(" %lu at %ld", lists[l][i].index, (long)((char *)[enc constantDataAtIndex:lists[l][i].index] - (char *)buf.contents));
+                printf("\n");
+            }
             for (NSUInteger set = 0; set < 2; set++) { /* where the values are that an encoder hands out */
                 static const NSUInteger values[2][9] = {{6, 31, 42, 52, 66, 92}, {2, 3, 7, 10, 16}};
                 id<MTLArgumentEncoder> enc = [f[1] newArgumentEncoderWithBufferIndex:set];

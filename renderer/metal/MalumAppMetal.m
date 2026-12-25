@@ -1695,8 +1695,8 @@ RAVYN_RESOLVE_FALLBACK
 /* A shared buffer's bytes change at once, whatever is still running, and so does this. The app keeps what it encodes
  * alive, as for Metal, and says what it uses (MA_USE) */
 - (void)put:(MalumAppObject *)o kind:(uint32_t)kind offset:(NSUInteger)off at:(NSUInteger)i {
-    if (!_into || !o) return;
-    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o->_id, _at, off};
+    if (!_into) return;
+    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o ? o->_id : 0, _at, o ? off : 0};
     app_setup(&m, sizeof m);
 }
 - (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self put:b kind:0 offset:o at:i]; }
@@ -1742,15 +1742,67 @@ static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
     }
     return app_encoder(dev, nil);
 }
-/* the same by a struct type alone, which VFX uses: a private part of Metal's device */
-@interface MalumAppLayout : MalumAppObject { @public MalumAppStructType *_type; } @end
-@implementation MalumAppLayout
-- (const char *)protocols { return "MTLIndirectArgumentBufferLayout"; }
-- (void)dealloc { [_type release]; [super dealloc]; }
-- (NSUInteger)encodedLength { return _type->_t.size; }
-- (NSUInteger)alignment { return _type->_t.align; }
-- (id)structType { return _type; }
-@end
+/* bytes and alignment of a value of an MTLDataType; 0 for what isn't one */
+static uint32_t app_data_size(NSUInteger type, uint32_t *align) {
+    static const struct { uint8_t first, bytes; } kinds[] = {{3, 4}, {16, 2}, {29, 4}, {33, 4}, {37, 2}, {41, 2},
+                                                             {45, 1}, {49, 1}, {53, 1}, {81, 8}, {85, 8}, {121, 2}};
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        NSUInteger n = type - kinds[i].first + 1; /* 1 to 4 of them */
+        if (type >= kinds[i].first && n <= 4) return *align = kinds[i].bytes * (n == 3 ? 4 : (uint32_t)n);
+    }
+    int half = type >= 20 && type <= 28;
+    if (!half && (type < 7 || type > 15)) return 0;
+    NSUInteger m = type - (half ? 20 : 7), rows = m % 3 + 2; /* a matrix: columns of vectors */
+    *align = (half ? 2 : 4) * (rows == 3 ? 4 : (uint32_t)rows);
+    return *align * (uint32_t)(m / 3 + 2);
+}
+/* An encoder for a list of MTLArgumentDescriptor: the members in the order of their indices, each at the next place that
+ * is aligned for it, resources eight bytes each. Metal's own version asks the device for private objects (VFX calls it) */
+static id app_described(MalumAppDevice *dev, id list) {
+    MalumAppStructType *type = [[MalumAppStructType alloc] init];
+    id members = [objc_getClass("NSMutableArray") array];
+    uint32_t at = 0, most = 8;
+    NSUInteger from = 0;
+    for (NSUInteger left = [list count]; left; left--) {
+        id d = nil;
+        for (NSUInteger i = 0; i < [list count]; i++) {
+            id x = [list objectAtIndex:i];
+            if (app_u(x, "index", 0) >= from && (!d || app_u(x, "index", 0) < app_u(d, "index", 0))) d = x;
+        }
+        if (!d) break; /* an index given twice */
+        MalumAppStructMember *m = [[MalumAppStructMember alloc] init];
+        uint32_t align = 8, size = 0, block = (uint32_t)app_u(d, "constantBlockAlignment", 0);
+        NSUInteger n = app_u(d, "arrayLength", 0);
+        m->_t = (struct ma_node){.type = (uint32_t)app_u(d, "dataType", 0), .index = (uint32_t)app_u(d, "index", 0)};
+        size = app_data_size(m->_t.type, &align);
+        if (!size) size = align = 8;
+        if (align > most) most = align; /* a block's own alignment doesn't count */
+        if (block > align) align = block;
+        at = (at + align - 1) & ~(align - 1);
+        m->_t.offset = at;
+        m->_t.size = size;
+        m->_name = [app_str("") copy];
+        if (n) {
+            MalumAppArrayType *a = [[MalumAppArrayType alloc] init];
+            a->_t = m->_t;
+            a->_of = m->_t;
+            a->_of.type = m->_t.type = APP_DATA_ARRAY;
+            a->_of.count = (uint32_t)n;
+            a->_of.stride = size;
+            a->_of.index_stride = 1;
+            m->_inner = a;
+        }
+        at += size * (uint32_t)(n ? n : 1);
+        from = app_u(d, "index", 0) + 1;
+        [members addObject:m];
+        [m release];
+    }
+    type->_t = (struct ma_node){.type = APP_DATA_STRUCT, .size = (at + most - 1) & ~(most - 1), .align = most};
+    type->_inner = [members copy];
+    id e = app_encoder(dev, type);
+    [type release];
+    return e;
+}
 /* Functions are Apple's objects. Their own method asks the device's compiler for reflection in a format we don't write,
  * and stops the app without it */
 typedef id (*AppNewArgs)(id, SEL, NSUInteger);
@@ -2144,14 +2196,7 @@ static struct ma_stencil app_stencil(id s) {
     return p;
 }
 - (id)newArgumentEncoderWithBufferBinding:(MalumAppBinding *)b { return app_encoder(self, [b bufferStructType]); }
-- (id)newIndirectArgumentBufferLayoutWithStructType:(id)t {
-    if (![t isKindOfClass:objc_getClass("MalumAppStructType")]) return nil;
-    MalumAppLayout *l = [[MalumAppLayout alloc] init];
-    l->_device = self;
-    l->_type = [t retain];
-    return l;
-}
-- (id)newIndirectArgumentEncoderWithLayout:(MalumAppLayout *)l { return l ? app_encoder(self, l->_type) : nil; }
+- (id)newArgumentEncoderWithArguments:(id)list { return app_described(self, list); }
 /* the same, answered later */
 - (void)later:(void (^)(void))b {
     if (!_work) _work = dispatch_queue_create("org.malum.gpu.compile", nil);
