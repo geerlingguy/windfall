@@ -6,6 +6,8 @@
   `amdgpu/gfx10.cpp` follows the start sequence of amdgpu's Navi 22 code (PSP, memory hubs, GFX10, MIT) and includes its
   register, PSP and packet headers, downloaded the same way.
   `amdgpu/navi_video.inc` follows its VCN 4.0 and 5.0 code the same way.
+- **AMDRadeonRDNA4** (github.com/RX4Darwin/AMDRadeonRDNA4, BSD 3-Clause, Copyright (c) 2026 Sunneva N. Mariu): its notes and
+  its record of what Linux does on DCN 4.0.1 are what the RX 9070 XT's DisplayPort code was checked against. No code was copied.
 - **libdrm** `amdgpu.ids` (MIT): marketing names by PCI ID and revision.
 - **Mesa** (MIT): NIR, ACO, addrlib and radeonsi, from the pinned 26.3.2 release with the patches in `mesa/`.
   `amdgpu/vcn_encode.hpp` follows radeonsi's video encoder code, and `amdgpu/vcn_decode.hpp` its `ac_vcn_dec.c`.
