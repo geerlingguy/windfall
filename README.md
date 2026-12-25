@@ -37,16 +37,6 @@ card needs a rerun. With both changes and faster waits, the RX 6700 XT went from
 |---|:---:|:---:|:---:|:---:|:---:|
 | Raspberry Pi 5 | ✅ | ✅ | ✅ | ✅ | Untested |
 | Ampere Altra | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Desktop on the card's HDMI | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Desktop on a DisplayPort monitor | Untested | Untested | ✅ | ✅ | Untested |
-| Sound to the card's monitor, on the Raspberry Pi 5 | ❌ | ❌ | Untested | ✅ | ❌ |
-| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | ✅ |
-| Metal compute | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Metal textures | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Metal graphics in apps | Untested | Untested | ✅ | ✅ | ✅ |
-| Power management | ✅ | ✅ | ✅ | ✅ | ✅ |
-
-The PRO W7700 has only DisplayPort connectors. An HDMI monitor needs a passive adapter.
 
 Other cards may work but are not yet verified.
 
@@ -61,6 +51,36 @@ Other cards may work but are not yet verified.
 | RX 6400, 6500 XT | Navi 24 | 743f | Needs driver changes |
 | RX 7700 XT, 7800 XT | Navi 32 | 747e | Needs driver changes |
 | RX 9070 | Navi 48 | 7550 | Should work |
+
+## Supported features
+
+| | RX 460 | RX 580 | RX 6700 XT | PRO W7700 | RX 9070 XT |
+|---|:---:|:---:|:---:|:---:|:---:|
+| **Displays** | | | | | |
+| HDMI | ✅ | ✅ | ✅ | ✅ <sup>1</sup> | ✅ |
+| DisplayPort | Untested | Untested | ✅ | ✅ | Untested |
+| DVI | Untested | Untested | – | – | – |
+| Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | ✅ |
+| Same picture on several monitors <sup>2</sup> | Untested | ✅ | ❌ | ❌ | ❌ |
+| Sound over HDMI and DisplayPort <sup>2</sup> | ❌ | ❌ | Untested | ✅ | ❌ |
+| **Graphics and compute** | | | | | |
+| Desktop drawn by the card | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Metal compute | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Metal textures | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Metal graphics in apps <sup>3</sup> | Untested | Untested | ✅ | ✅ | ✅ |
+| Metal ray tracing | – | – | ❌ | ❌ | ❌ |
+| Metal mesh shaders | – | – | ❌ | ❌ | ❌ |
+| **Video** | | | | | |
+| Hardware video encoder (VCE on Polaris, VCN on newer cards) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Hardware video decoder (UVD on Polaris, VCN on newer cards) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **Power** | | | | | |
+| Clock, power and fan control | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+✅ works, ❌ not supported by Windfall yet, – not on this card.
+
+<sup>1</sup> The PRO W7700 has only DisplayPort connectors. An HDMI monitor needs a passive adapter.<br>
+<sup>2</sup> On the Raspberry Pi 5.<br>
+<sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics.
 
 ## Install
 
