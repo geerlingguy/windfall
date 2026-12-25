@@ -26,18 +26,26 @@
     uint32_t held[PPCLK_COUNT] = {}; // the display's clocks
     // A monitor with 1920x1080 at 60 Hz and 1280x720 behind a passive adapter in the DisplayPort connector on DDC4
     static std::vector<uint8_t> edid() {
-        std::vector<uint8_t> e(128);
+        std::vector<uint8_t> e(256);
         const auto put = [&](size_t at, std::initializer_list<int> v) { for (const int x : v) e[at++] = uint8_t(x); };
         put(0, {0, 255, 255, 255, 255, 255, 255, 0, 0x5c, 0x85, 1, 0});
         for (unsigned i = 38; i < 54; ++i) e[i] = 1;
         put(54, {0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0, 0, 0, 0, 0, 0, 0x1e});
         put(72, {0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0, 0, 0, 0, 0, 0, 0x1a}); // too fast for the adapter
         put(90, {0x01, 0x1d, 0x00, 0x72, 0x51, 0xd0, 0x1e, 0x20, 0x6e, 0x28, 0x55, 0, 0, 0, 0, 0, 0, 0x1e});
-        uint8_t sum = 0;
-        for (unsigned i = 0; i < 127; ++i) sum = uint8_t(sum + e[i]);
-        e[127] = uint8_t(-sum);
+        put(90 + 18, {0, 0, 0, 0xfc, 0, 'S', 'i', 'm', '\n', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '});
+        put(126, {1});
+        // Sound: PCM at 48 kHz with 16 and 24 bits, AC-3; front speakers; HDMI 1.4b
+        put(128, {2, 3, 4 + 7 + 4 + 6, 0, 0x26, 0x09, 0x04, 0x05, 0x15, 0x07, 0x50, 0x83, 1, 0, 0, 0x65, 0x03, 0x0c, 0, 0x10, 0});
+        for (const size_t b : {0, 128}) {
+            uint8_t sum = 0;
+            for (unsigned i = 0; i < 127; ++i) sum = uint8_t(sum + e[b + i]);
+            e[b + 127] = uint8_t(-sum);
+        }
         return e;
     }
+    std::map<uint32_t, uint32_t> sound; // the first endpoint's registers
+    bool announced() const { return DCN41 || (sound.count(0x54) && sound.at(0x54) >> 31); } // no sound on Navi 48 yet
     bool i2cStuck = false; // until a SOFT_RESET
     void i2c_transfer(uint32_t control) {
         const uint32_t first = reg[REG(DMU, DC_I2C_TRANSACTION0)], second = reg[REG(DMU, DC_I2C_TRANSACTION1)];
@@ -48,7 +56,7 @@
         if (first != 0x11100 || (second & 0xffff) != 0x3101 || i2c[2] != (i2c[0] | 1)) bad("odd I2C transactions", first);
         const uint8_t to = i2c[0] >> 1;
         reg[REG(DMU, DC_I2C_SW_STATUS)] = to == 0x50 ? 4 : 0x100; // this adapter doesn't say what it is
-        for (uint32_t i = 0; to == 0x50 && i < second >> 16; ++i) i2c[3 + i] = edid()[(i2c[1] + i) % 128];
+        for (uint32_t i = 0; to == 0x50 && i < second >> 16; ++i) i2c[3 + i] = edid()[(i2c[1] + i) % 256];
     }
     // A DisplayPort monitor, and what its link sends it
     DpMonitor dp;
@@ -109,6 +117,14 @@
             if (v & 1 && i2cStuck) reg[REG(DMU, DC_I2C_SW_STATUS)] = 1;
             else if (v & 1) i2c_transfer(v);
         }
+#if !DCN41
+        if (r == REG(DMU, DIG0_AFMT_CNTL)) reg[r] = (v & ~0x100u) | (v & 1) << 8;
+        if (r == REG(DMU, AZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_DATA)) {
+            const uint32_t index = reg[REG(DMU, AZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_INDEX)];
+            if (index != 0x54 && !(sound[0x54] & 1)) bad("a sound register while its clock may be off", index);
+            sound[index] = v;
+        }
+#endif
         if (r == REG(DMU, DOMAIN0_PG_CONFIG)) {
             if (!(reg[REG(DMU, DC_IP_REQUEST_CNTL)] & 1)) bad("a pipe's power switched without asking", v);
             reg[REG(DMU, DOMAIN0_PG_STATUS)] = v >> 8 & 1 ? 2u << 30 : 0;
@@ -235,6 +251,16 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, con
     if (pectin::amdgpu::gfx12_display_edid(bus, vbios)) return false;
 #else
     if (!is({{REG(DMU, DIG0_DIG_CLOCK_PATTERN), 0x1f}})) return false;
+    // Its sound: the clock from the pixels, 48 kHz as N and CTS, and what the sound controller says of the monitor
+    if (!c.announced() || c.sound[0x25] != 0x10001 || c.sound[0x28] != 0x04050401 || c.sound[0x29] || c.sound[0x3a] != 0x0001855c ||
+        c.sound[0x3b] != 4 || c.sound[0x3e] != 0x006d6953 ||
+        !is({{REG(DMU, DCCG_AUDIO_DTO_SOURCE), 0}, {REG(DMU, DCCG_AUDIO_DTO0_MODULE), 1485000}, {REG(DMU, DCCG_AUDIO_DTO0_PHASE), 240000},
+             {REG(DMU, DIG0_AFMT_CNTL), 0x101}, {REG(DMU, AFMT0_AFMT_AUDIO_PACKET_CONTROL), 0x04000001},
+             {REG(DMU, AFMT0_AFMT_AUDIO_PACKET_CONTROL2), 0x300}, {REG(DMU, DIG0_HDMI_ACR_PACKET_CONTROL), 0x1000},
+             {REG(DMU, DIG0_HDMI_ACR_44_0), 165000u << 12}, {REG(DMU, DIG0_HDMI_ACR_44_1), 6272},
+             {REG(DMU, DIG0_HDMI_ACR_48_0), 148500u << 12}, {REG(DMU, DIG0_HDMI_ACR_48_1), 6144},
+             {REG(DMU, DIG0_HDMI_INFOFRAME_CONTROL0), 0x10}, {REG(DMU, DP0_DP_SEC_CNTL), 0}}))
+        return printf("SIM: HDMI's sound is wrong\n"), false;
     // The same adapter on the second link, in front of an I2C block that hangs once
     std::vector<uint8_t> second(vbios.connectors, vbios.connectors + 58);
     pectin::amdgpu::Gfx10Vbios moved = vbios;
@@ -301,6 +327,12 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
              {FRONT(DP, _DP_MSA_TIMING_PARAM4), 2560u << 16 | 1440}, {FRONT(DP, _DP_VID_N), 0x8000},
              {FRONT(DP, _DP_VID_M), 29309}, {FRONT(DP, _DP_VID_STREAM_CNTL), 0x10001}, {FRONT(DP, _DP_STEER_FIFO), DCN41}}))
         return fail("2560x1440 is not set as it should be");
+#if !DCN41
+    if (!c.announced() || c.sound[0x25] != 0x20001 ||
+        !is({{REG(DMU, DCCG_AUDIO_DTO_SOURCE), 0x100010}, {REG(DMU, DCCG_AUDIO_DTO1_MODULE), 7166660}, {REG(DMU, DCCG_AUDIO_DTO1_PHASE), 240000},
+             {REG(DMU, DP0_DP_SEC_CNTL), 0x1111}, {REG(DMU, DP0_DP_SEC_AUD_N), 0x8000}, {REG(DMU, DIG0_HDMI_INFOFRAME_CONTROL0), 0}}))
+        return fail("the sound is wrong");
+#endif
 
     // The picture is there already. Then the monitor loses the link, is unplugged (the adapter takes over), and comes back.
     unsigned rounds = 0, held = 0, offered = 0;
@@ -323,7 +355,7 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
     host.modes = [&](const wf_display &) { return ++offered, true; };
     host.wanted = [&]() -> DisplayPick {
         if (++rounds == 3) plug(true);
-        if (rounds == 6) c.dp.dpcd[0x200] = 0; // an adapter whose monitor goes keeps the pin up
+        if (rounds == 6) wrong |= !c.announced(), c.dp.dpcd[0x200] = 0; // an adapter whose monitor goes keeps the pin up
         return {0, 0, 0, 0};
     };
     if (NAVI(display_watch)(bus, dir, vbios, host, 5) || held != 1 || offered != 1 || !c.dp.receives()) return fail("a late monitor");
@@ -343,11 +375,13 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
     held = offered = rounds = 0;
     host.wanted = [&]() -> DisplayPick {
         ++rounds;
-        if (rounds == 2) c.dp.dpcd[0x200] = 0;
-        if (rounds == 12) c.dp.dpcd[0x200] = 1;
+        if (rounds == 2) wrong |= !c.announced(), c.dp.dpcd[0x200] = 0;
         return {0, 0, 0, 0};
     };
-    if (NAVI(display_watch)(bus, dir, vbios, host, 16) || offered != 1 || held) return fail("an adapter without a monitor");
+    if (NAVI(display_watch)(bus, dir, vbios, host, 16) || offered != 1 || held || wrong || (!DCN41 && c.announced()))
+        return fail("an adapter without a monitor");
+    c.dp.dpcd[0x200] = 1; // the monitor is back: the picture still runs, and the sound has to start again
+    if (NAVI(display_watch)(bus, dir, vbios, host, 3) || offered != 2 || held || !c.announced()) return fail("no sound after a cable came back");
     // Back to the passive adapter
     plug(false), c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
     return !NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60}) && !c.dp.problems &&

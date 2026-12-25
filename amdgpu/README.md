@@ -148,6 +148,22 @@ What the first card showed:
 
 `--fw` needs these linux-firmware files: `psp_13_0_10_sos`, `smu_13_0_10`, `sdma_6_0_3` and `gc_11_0_3_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, and `dcn_3_2_0_dmcub` for the display (each `.bin`).
 
+#### Video encoder
+
+`sudo windfall-amdgpu video` starts the card's video block (VCN 4.0) for the first program that asks and shares it over a Unix
+socket ([video/protocol.hpp](../video/protocol.hpp)). To try it without VideoToolbox, with raw frames:
+
+```sh
+ffmpeg -i in.mp4 -t 10 -pix_fmt nv12 -f rawvideo in.nv12
+windfall-amdgpu encode in.nv12 --size 1920x1080 --fps 30    # in.nv12.h264 and in.nv12.hevc
+```
+
+- `vcn_encode.hpp` writes the encoder's commands and the streams' headers: one reference picture, no B pictures
+- `navi_video.inc` starts the block and runs one command buffer at a time. The card ignores writes to some of the block's
+  registers, such as the firmware's address, so the PSP gets the firmware and a list of register values and sets them itself
+- `video_server.cpp` owns every buffer the encoder writes to, so a program that crashes can't leave it writing into freed VRAM
+- `ci/gfx11_sim.sh` runs all of it against a simulated card and has ffmpeg read the streams
+
 ### Navi 48 (RX 9070, RX 9070 XT)
 
 An RX 9070 XT runs under macOS on an Ampere Altra (2026-12-24, `navi48-mac-1` to `-4`): the desktop on HDMI from boot, resolution changes, Metal compute with textures, apps' windows and power management, also after a cold start. The tool takes PCI ID 7550 with the same commands as Navi 32, and `fw-check --chip navi48`. DisplayPort has only run on simulated cards. Kernels for it come from `pectin-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:

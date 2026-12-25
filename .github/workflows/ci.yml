@@ -22,7 +22,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck clang lld llvm ninja-build libexpat1-dev zlib1g-dev libdrm-dev bison flex
+          sudo apt-get install -y shellcheck clang lld llvm ninja-build libexpat1-dev zlib1g-dev libdrm-dev bison flex ffmpeg
           wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
           sudo bash /tmp/llvm.sh 21
           pip install --user meson mako pyyaml packaging
@@ -65,6 +65,8 @@ jobs:
         run: ci/gfx10_sim.sh
       - name: Navi 32 bring-up against a simulated card
         run: ci/gfx11_sim.sh
+      - name: Sound against a simulated HD Audio controller
+        run: ci/hda_sim.sh
       - name: Navi 48 bring-up against a simulated card
         run: ci/gfx12_sim.sh
       - uses: actions/cache@v4

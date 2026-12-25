@@ -377,7 +377,7 @@ def main():
     assert gpu and accel and accel in k.published, "the service is not published"
     assert "RX 580" in k.props[accel]["model"] and k.props[accel]["VRAM,totalMB"] == 8192, k.props[accel]
     assert k.lock == 0 and "__ZN5IOGPUC2EPK11OSMetaClass" in k.calls
-    assert k.card.cfg[0][4] & 7 == 6 and k.card.cfg[1][4] & 7 == 2, "bus mastering for the GPU only"
+    assert k.card.cfg[0][4] & 7 == 6 and k.card.cfg[1][4] & 7 == 6, "bus mastering for the GPU and its sound"
 
     # A process opens the service and uses it.
     out = HEAP + 0x400
@@ -409,6 +409,12 @@ def main():
     assert r == 0 and v[0] == 64 << 20, "ALLOC"
     r, v = method(9, [1 << 20], 2)
     assert r == 0 and v[0] == 1 << 36 | 0x80000000, "HOSTALLOC"
+    index = v[1]
+    assert method(10, [index], 0)[0] == 0, "HOSTFREE"
+    r, v = method(9, [1 << 16], 2)
+    assert r == 0 and v[1] != index, "a small HOSTALLOC takes the Metal driver's region"
+    r, v = method(9, [1 << 20], 2)
+    assert r == 0 and v[1] == index, "HOSTALLOC does not take the kept region again"
     r, v = method(11, [], 8)
     assert r == 0 and v[0] == 1 << 36 | 0x10000000 and v[1] == 1920 | 1080 << 32 and v[7] == 5 | 2 << 32, "SCANOUT"
     r, _ = method(11, [1], 4)

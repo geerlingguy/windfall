@@ -8,8 +8,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <functional>
 #include <string>
+#include <sys/file.h>
+#include <unistd.h>
 #include <vector>
 
 namespace pectin::amdgpu {
@@ -71,6 +74,24 @@ struct Card {
 inline bool wait_reg(const Card &g, uint32_t reg, uint32_t mask, uint32_t want, int ms) {
     return wait_for([&] { return (g.rd(reg) & mask) == want; }, ms);
 }
+
+// The PSP's and the SMU's mailboxes take one message at a time, and more than one process may run on a started card:
+// the display's, the video encoder's, `clocks`. Nests; for one thread at a time.
+class CardLock {
+public:
+    CardLock() {
+        if (depth_++) return;
+        fd_ = open("/var/run/windfall-card.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        if (fd_ >= 0) flock(fd_, LOCK_EX);
+    }
+    CardLock(const CardLock &) = delete;
+    ~CardLock() {
+        if (!--depth_ && fd_ >= 0) close(fd_);
+    }
+
+private:
+    static inline int depth_ = 0, fd_ = -1;
+};
 
 constexpr uint64_t kMiB = 1u << 20;
 constexpr uint64_t kHugePage = 2 * kMiB;
