@@ -11,6 +11,7 @@ struct DpMonitor {
     std::vector<uint8_t> edid;
     std::vector<uint8_t> dpcd = std::vector<uint8_t>(0x3100);
     unsigned goodLanes = 4, goodRate = 0x14; // what its cable carries
+    unsigned deaf = 0; // it misses this many attempts, and hears the next only after a sleep
     unsigned problems = 0;
 
     // The card's side, which the simulator keeps up to date
@@ -44,6 +45,10 @@ struct DpMonitor {
                 if (at + i < dpcd.size()) dpcd[at + i] = q[4 + i];
             }
             if (at <= 0x101 && at + count > 0x100) clock = symbols = false;
+            if (at == 0x600 && count) {
+                if (dpcd[0x600] == 2) asleep = true;
+                else if (dpcd[0x600] == 1 && asleep) asleep = false, deaf -= deaf > 0;
+            }
             train();
         } else if ((command & 0xb0) == 0 || (command & 0xb0) == 0x10) { // I2C over AUX
             if (at != 0x50 || edid.empty()) return {0x40};
@@ -54,7 +59,8 @@ struct DpMonitor {
     }
     void train() {
         const uint8_t set = dpcd[0x101] & 0x1f, told = dpcd[0x102] & 0xf, swing = drive & 3, pre = drive >> 3 & 3;
-        const bool carried = on && fed && rate == dpcd[0x100] && lanes == set && lanes <= goodLanes && rate <= goodRate;
+        const bool carried = on && fed && rate == dpcd[0x100] && lanes == set && lanes <= goodLanes && rate <= goodRate &&
+                             !deaf && !asleep;
         if (!carried) clock = symbols = false;
         else if (told && (told == 7 ? 4 : told) != pattern) bad("the card sends another pattern than it told", told << 4 | pattern);
         else if (told) {
@@ -100,6 +106,6 @@ struct DpMonitor {
 private:
     unsigned requests = 0;
     uint32_t from = 0, at = 0;
-    bool clock = false, symbols = false;
+    bool clock = false, symbols = false, asleep = false;
     std::vector<uint8_t> buffer;
 };

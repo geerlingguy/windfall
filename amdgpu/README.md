@@ -173,7 +173,7 @@ windfall-amdgpu decode in.nv12.hevc                         # in.nv12.hevc.yuv, 
 
 ### Navi 48 (RX 9070, RX 9070 XT)
 
-An RX 9070 XT runs under macOS on an Ampere Altra (2026-12-24, `navi48-mac-1` to `-4`): the desktop on HDMI from boot, resolution changes, Metal compute with textures, apps' windows and power management, also after a cold start. The tool takes PCI ID 7550 with the same commands as Navi 32, and `fw-check --chip navi48`. DisplayPort has only run on simulated cards. Kernels for it come from `windfall-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
+An RX 9070 XT runs under macOS on an Ampere Altra (2026-12-24, `navi48-mac-1` to `-4`): the desktop on HDMI from boot, resolution changes, Metal compute with textures, apps' windows and power management, also after a cold start. The tool takes PCI ID 7550 with the same commands as Navi 32, and `fw-check --chip navi48`. DisplayPort has only run on simulated cards; it was checked step by step against Linux 6.18 and [AMDRadeonRDNA4](https://github.com/RX4Darwin/AMDRadeonRDNA4). Kernels for it come from `windfall-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
 
 - The security processor reserves its memory while the card boots; the tool asks where it is and stays below it.
 - Page table entries have another format, and the clear state is a list that only the RLC reads.
