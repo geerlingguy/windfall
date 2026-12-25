@@ -4,7 +4,6 @@
 #include <condition_variable>
 #include <deque>
 #include <dlfcn.h>
-#include <IOSurface/IOSurfaceRef.h>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -160,24 +159,7 @@ private:
         const void *keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey};
         const void *is[] = {n[0], n[1], n[2], none};
         CFDictionaryRef gives = CFDictionaryCreate(nullptr, keys, is, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        gives = attributes(gives, n);
-        const int knobs = getenv("WINDFALL_VIDEO_ATTRIBUTES") ? atoi(getenv("WINDFALL_VIDEO_ATTRIBUTES")) : 0; // TEMPORARY
-        if (knobs & 128) {
-            using Wanted = CFDictionaryRef (*)(void *);
-            const auto wanted = reinterpret_cast<Wanted>(dlsym(RTLD_DEFAULT, "VTDecoderSessionGetDestinationPixelBufferAttributes"));
-            CFDictionaryRef w = wanted ? wanted(session_) : nullptr;
-            if (w) CFRelease(gives), gives = CFDictionaryCreateCopy(nullptr, w);
-        }
         const OSStatus status = VTDecoderSessionSetPixelBufferAttributes(session_, gives);
-        if (logging()) {
-            using Wanted = CFDictionaryRef (*)(void *);
-            const auto wanted = reinterpret_cast<Wanted>(dlsym(RTLD_DEFAULT, "VTDecoderSessionGetDestinationPixelBufferAttributes"));
-            LOG("asked where the pictures go: %s", wanted ? "" : "no such function");
-            if (wanted) show("the program wants", wanted(session_));
-            show("the decoder gives", gives);
-            CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session_);
-            show("the pool", pool ? CVPixelBufferPoolGetPixelBufferAttributes(pool) : nullptr);
-        }
         CFRelease(gives), CFRelease(none);
         for (CFTypeRef v : n) CFRelease(v);
         if (status) return LOG("the session takes no such pictures: %d", int(status)), status;
@@ -188,31 +170,6 @@ private:
         client_ = std::move(client), format_ = f;
         if (!decoding_.joinable()) decoding_ = std::thread([this] { decode_all(); }), fetching_ = std::thread([this] { fetch_all(); });
         return noErr;
-    }
-
-    static void show(const char *what, CFTypeRef v) {
-        CFStringRef s = v ? CFCopyDescription(v) : nullptr;
-        char text[4096] = "nothing";
-        if (s) CFStringGetCString(s, text, sizeof text, kCFStringEncodingUTF8), CFRelease(s);
-        LOG("%s: %s", what, text);
-    }
-    // TEMPORARY, to find out when VideoToolbox stops copying the pictures once more: WINDFALL_VIDEO_ATTRIBUTES
-    static CFDictionaryRef attributes(CFDictionaryRef usual, const CFTypeRef *n) {
-        const char *want = getenv("WINDFALL_VIDEO_ATTRIBUTES");
-        const int which = want ? atoi(want) : 0;
-        if (!which) return usual;
-        CFMutableDictionaryRef d = CFDictionaryCreateMutableCopy(nullptr, 0, usual);
-        CFRelease(usual);
-        if (which & 1) { // as WebKit's decoders do
-            CFArrayRef formats = CFArrayCreate(nullptr, const_cast<const void **>(n), 1, &kCFTypeArrayCallBacks);
-            CFDictionarySetValue(d, kCVPixelBufferPixelFormatTypeKey, formats);
-            CFRelease(formats);
-        }
-        if (which & 2) CFDictionaryRemoveValue(d, kCVPixelBufferIOSurfacePropertiesKey);
-        if (which & 4) CFDictionaryRemoveValue(d, kCVPixelBufferWidthKey), CFDictionaryRemoveValue(d, kCVPixelBufferHeightKey);
-        if (which & 8) CFDictionarySetValue(d, CFSTR("IOSurfaceOpenGLTextureCompatibility"), kCFBooleanTrue);
-        if (which & 16) CFDictionarySetValue(d, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
-        return d;
     }
 
     void decode_all() {
@@ -245,7 +202,7 @@ private:
             if (item->picture && !item->status && item->shown) item->status = fetch(*item, image);
             if (item->status) LOG("a picture failed: %d", int(item->status));
             const bool held = item->picture || item->holds;
-            VTDecoderSessionEmitDecodedFrame(session_, item->frame, item->status, (item->dropped ? VTDecodeInfoFlags(kVTDecodeInfo_FrameDropped) : 0) | (getenv("WINDFALL_VIDEO_ATTRIBUTES") && atoi(getenv("WINDFALL_VIDEO_ATTRIBUTES")) & 512 ? 4u : 0u), image);
+            VTDecoderSessionEmitDecodedFrame(session_, item->frame, item->status, item->dropped ? VTDecodeInfoFlags(kVTDecodeInfo_FrameDropped) : 0, image);
             if (image) CVPixelBufferRelease(image);
             {
                 const std::lock_guard lock(mutex_); // only now: finish() waits for the program to have it
@@ -256,26 +213,13 @@ private:
     }
     OSStatus fetch(const Item &item, CVPixelBufferRef &image) const {
         CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(session_);
-        const int knobs = getenv("WINDFALL_VIDEO_ATTRIBUTES") ? atoi(getenv("WINDFALL_VIDEO_ATTRIBUTES")) : 0; // TEMPORARY
-        if (knobs & 256) {
-            const auto wanted = reinterpret_cast<CFDictionaryRef (*)(void *)>(dlsym(RTLD_DEFAULT, "VTDecoderSessionGetDestinationPixelBufferAttributes"));
-            pool = nullptr;
-            CVPixelBufferCreate(nullptr, crop_.width, crop_.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, wanted ? wanted(session_) : nullptr, &image);
-        }
-        const OSStatus status = image ? OSStatus(noErr) : pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &image) : OSStatus(kVTAllocationFailedErr);
+        const OSStatus status = pool ? CVPixelBufferPoolCreatePixelBuffer(nullptr, pool, &image) : OSStatus(kVTAllocationFailedErr);
         if (status) return status;
-        if (logging() && !shown_++) show("the first picture's buffer", CVPixelBufferCopyCreationAttributes(image));
+        if (CVPixelBufferGetPlaneCount(image) != 2) return kVTAllocationFailedErr;
         CVPixelBufferLockBaseAddress(image, 0);
         const auto plane = [&](size_t i) { return static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image, i)); };
         client_->get(item.slot, item.crop, plane(0), CVPixelBufferGetBytesPerRowOfPlane(image, 0), plane(1), CVPixelBufferGetBytesPerRowOfPlane(image, 1));
         CVPixelBufferUnlockBaseAddress(image, 0);
-        if (logging() && shown_ < 3) ++shown_, LOG("decoded into surface %u", IOSurfaceGetID(CVPixelBufferGetIOSurface(image)));
-        if (knobs & 32) return noErr;
-        if (knobs & 64) { // everything that the format says
-            CFDictionaryRef all = CMFormatDescriptionGetExtensions(description_);
-            if (all) CVBufferSetAttachments(image, all, kCVAttachmentMode_ShouldPropagate);
-            return noErr;
-        }
         const struct { CFStringRef from, to; } about[] = {
             {kCMFormatDescriptionExtension_ColorPrimaries, kCVImageBufferColorPrimariesKey},
             {kCMFormatDescriptionExtension_TransferFunction, kCVImageBufferTransferFunctionKey},
@@ -298,7 +242,6 @@ private:
     std::vector<uint8_t> data_, slices_;
     std::unique_ptr<video::DecoderClient> client_;
     uint32_t next_ = 0;
-    mutable unsigned shown_ = 0; // TEMPORARY
 
     std::mutex mutex_; // what follows, but for the threads
     std::condition_variable more_, done_;
@@ -316,13 +259,11 @@ const Aligned<CMBaseClass> kBase = {{}, {
     [](CMBaseObjectRef o) { delete self(o), self(o) = nullptr; },
     [](CMBaseObjectRef) -> CFStringRef { return CFSTR("Windfall video decoder"); },
     [](CMBaseObjectRef, CFStringRef key, CFAllocatorRef, void *out) -> OSStatus {
-        LOG("asked for %s", CFStringGetCStringPtr(key, kCFStringEncodingUTF8));
         if (!CFEqual(key, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) return kVTPropertyNotSupportedErr;
         *static_cast<CFTypeRef *>(out) = CFRetain(kCFBooleanTrue);
         return noErr;
     },
     [](CMBaseObjectRef, CFStringRef key, CFTypeRef) -> OSStatus {
-        LOG("told %s", CFStringGetCStringPtr(key, kCFStringEncodingUTF8));
         return CFEqual(key, kVTDecompressionPropertyKey_RealTime) ? OSStatus(noErr) : OSStatus(kVTPropertyNotSupportedErr);
     }, nullptr, nullptr}};
 const Aligned<DecoderClass> kDecoder = {{}, {
@@ -339,6 +280,20 @@ OSStatus create(FourCharCode codec, CFAllocatorRef allocator, CMBaseObjectRef *o
     else LOG("CoreMedia does not make the decoder: %d", int(status));
     return status;
 }
+
+// Programs such as ffmpeg ask for pictures that OpenGL can use. VideoToolbox then copies every picture once more, from any
+// decoder, which takes 70 ms at 1080p on the Pi. Without that wish they get the decoder's own.
+OSStatus create_session(CFAllocatorRef allocator, CMVideoFormatDescriptionRef format, CFDictionaryRef specification, CFDictionaryRef wanted,
+                        const VTDecompressionOutputCallbackRecord *output, VTDecompressionSessionRef *session) {
+    CFMutableDictionaryRef less = wanted ? CFDictionaryCreateMutableCopy(nullptr, 0, wanted) : nullptr;
+    if (less) CFDictionaryRemoveValue(less, CFSTR("IOSurfaceOpenGLTextureCompatibility")), CFDictionaryRemoveValue(less, CFSTR("OpenGLCompatibility"));
+    const OSStatus status = VTDecompressionSessionCreate(allocator, format, specification, less ? less : wanted, output, session);
+    if (less) CFRelease(less);
+    return status;
+}
+// dyld gives other images the first function for the second
+__attribute__((used, section("__DATA,__interpose"))) const struct { const void *ours, *theirs; } kInstead = {
+    reinterpret_cast<const void *>(create_session), reinterpret_cast<const void *>(VTDecompressionSessionCreate)};
 
 __attribute__((constructor)) void add_decoders() {
     const int fd = video::connect_to(video::kSocket);
