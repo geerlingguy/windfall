@@ -1408,7 +1408,11 @@ static void app_handler(id **list, int *n, id b) {
 }
 - (void)schedule {
     __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
-    for (int i = 0; i < _nsched; i++) ravyn_invoke_block1(_scheduled[i], self);
+    for (int i = 0; i < _nsched; i++) { /* released at once: an app's handler may hold this command buffer */
+        ravyn_invoke_block1(_scheduled[i], self);
+        [_scheduled[i] release];
+    }
+    _nsched = 0;
 }
 - (void)execute {
     _thread = pthread_self();
@@ -1444,7 +1448,11 @@ static void app_handler(id **list, int *n, id b) {
     [self busy:-1];
     dispatch_async(_queue->_tell, ^{
         _thread = pthread_self();
-        for (int i = 0; i < _ncomp; i++) ravyn_invoke_block1(_completed[i], self);
+        for (int i = 0; i < _ncomp; i++) {
+            ravyn_invoke_block1(_completed[i], self);
+            [_completed[i] release];
+        }
+        _ncomp = 0;
         __atomic_store_n(&_done, 1, __ATOMIC_RELEASE);
         os_sync_wake_by_address_all(&_done, 4, 0);
     });
@@ -1513,7 +1521,7 @@ static void app_handler(id **list, int *n, id b) {
 
 @implementation MalumAppQueue
 - (const char *)protocols { return "MTLCommandQueue"; }
-- (void)dealloc { [_work release]; [super dealloc]; }
+- (void)dealloc { [_work release]; [_tell release]; [super dealloc]; }
 - (id)commandBuffer {
     MalumAppCommands *c = [[MalumAppCommands alloc] init];
     c->_device = _device;
