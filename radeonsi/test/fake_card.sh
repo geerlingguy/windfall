@@ -149,4 +149,7 @@ done
 # The Pi 5, with windfall-desktop's settings: a small heap, and host memory above 4 GiB
 for card in card card11; do
     run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=160 AC_WINDFALL_GTT_MB=16 "$1"
+    # ... when the Pi's RAM has no 16 MiB in one piece
+    run FAKE_CARD_HOST=pi5 FAKE_CARD_HOST_MB=4 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=160 AC_WINDFALL_GTT_MB=16 "$1"
+    [ "$(grep -c 'GTT: 4 MiB of host RAM' "$tmp/out")" = 4 ] || { echo "not four blocks of the Pi's RAM"; exit 1; }
 done
