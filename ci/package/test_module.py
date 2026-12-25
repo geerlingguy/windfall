@@ -373,7 +373,7 @@ def main():
     k = Kernel(image, kc)
     k.start()
     print("\n".join("  " + x.rstrip() for x in k.log))
-    gpu, accel = find(k, "PectinPCIe1Device"), find(k, "PectinPolarisAccelerator")
+    gpu, accel = find(k, "WindfallPCIDevice"), find(k, "WindfallAccelerator")
     assert gpu and accel and accel in k.published, "the service is not published"
     assert "RX 580" in k.props[accel]["model"] and k.props[accel]["VRAM,totalMB"] == 8192, k.props[accel]
     assert k.lock == 0 and "__ZN5IOGPUC2EPK11OSMetaClass" in k.calls
@@ -440,7 +440,7 @@ def main():
     # A host from before addon_host.monitor keeps its scanout.
     k = Kernel(image, kc, monitor=False)
     k.start()
-    accel = find(k, "PectinPolarisAccelerator")
+    accel = find(k, "WindfallAccelerator")
     assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
     client = k.u64(out)
     assert method(0, [], 9)[1][8] == 0xA4 and method(11, [], 8)[0] == 0
@@ -449,9 +449,9 @@ def main():
     # Malum: an IOAccelerator, and no display functions means no scanout capability.
     m = Kernel(image, kc, name=b"malum", display=False)
     m.start()
-    assert find(m, "PectinPolarisAccelerator") and "__ZN13IOAcceleratorC2EPK11OSMetaClass" in m.calls
+    assert find(m, "WindfallAccelerator") and "__ZN13IOAcceleratorC2EPK11OSMetaClass" in m.calls
     assert "__ZN5IOGPUC2EPK11OSMetaClass" not in m.calls and "load com.apple.iokit.IOGraphicsFamily" in m.log
-    k, accel = m, find(m, "PectinPolarisAccelerator")
+    k, accel = m, find(m, "WindfallAccelerator")
     assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
     client = k.u64(out)
 
@@ -459,7 +459,7 @@ def main():
     v = Kernel(image, kc, card=Navi())
     v.start()
     print("\n".join("  " + x.rstrip() for x in v.log if "function 0" in x or "switch" in x))
-    k, accel = v, find(v, "PectinPolarisAccelerator")
+    k, accel = v, find(v, "WindfallAccelerator")
     assert accel in k.published and k.props[accel]["model"] == "AMD Radeon RX 6700 XT" and "VRAM,totalMB" not in k.props[accel]
     assert not k.card.regs, "a register of a card that is not posted was written"
     assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
@@ -476,7 +476,7 @@ def main():
     # A PRO W7700 the same way: none of its registers are where Polaris has them, so the module may not touch any.
     w = Kernel(image, kc, card=Navi(0x7470, 0))
     w.start()
-    k, accel = w, find(w, "PectinPolarisAccelerator")
+    k, accel = w, find(w, "WindfallAccelerator")
     assert accel in k.published and k.props[accel]["model"] == "AMD Radeon PRO W7700" and "VRAM,totalMB" not in k.props[accel]
     assert not k.card.regs and not k.card.vram, "a card that is not posted was written to"
     assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0

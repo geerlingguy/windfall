@@ -1,8 +1,8 @@
 /*
- * PectinPolaris: a compute-only Metal device for Polaris GPUs (RX 460,
+ * WindfallMetal: a compute-only Metal device for Polaris GPUs (RX 460,
  * Polaris 11) on PCIe1, stage 4c of the RX 460 Metal plan.
  *
- * The kernel's PectinPolarisAccelerator (kernel/windfall_accel.cpp) owns
+ * The kernel's WindfallAccelerator (kernel/windfall_accel.cpp) owns
  * the GFX ring that `sudo windfall-amdgpu gfx-init` started; this plug-in opens
  * it as any user, maps the VRAM aperture and submits indirect buffers:
  *
@@ -22,7 +22,7 @@
  *
  * Blits run the plug-in's own Metal kernels (pectin's graphics/compiler/
  * mfcs_fill_buffer.metal and mfcs_copy_bytes.metal), compiled for gfx803 by
- * pectin-aco at build time (kernels.h). Every operation is one submission
+ * windfall-aco at build time (kernels.h). Every operation is one submission
  * that the command buffer waits for: correct before fast.
  *
  * Compute pipelines compile the function's AIR with paco_compile
@@ -31,7 +31,7 @@
  *
  * Built by metal/build.sh on the Mac. Until the kernel names this
  * bundle in the accelerator's MetalPluginName, tools load it directly
- * (polaris_metal_test.m).
+ * (windfall_metal_test.m).
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -63,7 +63,7 @@
 
 @interface _MTLDevice : NSObject
 @end
-@interface NSObject (PectinPolarisAIR)
+@interface NSObject (WindfallAIR)
 - (id)bitcodeData; /* -[_MTLFunction bitcodeData]: the function's AIR module */
 @end
 
@@ -71,13 +71,13 @@
  * relabelled (graphics/metal/packaging), with no pointer authentication: in
  * an arm64e process a block's invoke pointer is signed, so it is stripped
  * (user addresses are below 2^47) before the call, as PectinMetal does. */
-struct polaris_block {
+struct wf_block {
     void *isa;
     int flags, reserved;
     void *invoke;
 };
 static void *block_invoke(id block) {
-    return (void *)((uintptr_t)((struct polaris_block *)(void *)block)->invoke & 0x00007fffffffffffull);
+    return (void *)((uintptr_t)((struct wf_block *)(void *)block)->invoke & 0x00007fffffffffffull);
 }
 static void call_block1(id block, id a) {
     if (block) ((void (*)(id, id))block_invoke(block))(block, a);
@@ -93,7 +93,7 @@ static void call_block3(id block, id a, id b, id c) {
  * stderr (once each), instead of an unrecognized-selector exception, so a
  * test run shows what Metal or an app expected. The signature comes from the
  * Metal protocol that declares the selector when there is one. */
-static NSMethodSignature *polaris_signature(SEL sel, const char *const *protocols) {
+static NSMethodSignature *wf_signature(SEL sel, const char *const *protocols) {
     for (; protocols && *protocols; ++protocols) {
         Protocol *p = objc_getProtocol(*protocols);
         for (int required = 1; p && required >= 0; --required) {
@@ -108,7 +108,7 @@ static NSMethodSignature *polaris_signature(SEL sel, const char *const *protocol
     enc[n] = 0;
     return [NSMethodSignature signatureWithObjCTypes:enc];
 }
-static void polaris_forward(id self, NSInvocation *inv) {
+static void wf_forward(id self, NSInvocation *inv) {
     const NSUInteger len = [[inv methodSignature] methodReturnLength];
     if (len && len <= 256) {
         uint8_t zero[256] = {0};
@@ -120,16 +120,16 @@ static void polaris_forward(id self, NSInvocation *inv) {
     for (unsigned i = 0; i < count; ++i)
         if (seen[i] == sel) return;
     if (count < 64) seen[count++] = sel;
-    fprintf(stderr, "PectinPolaris: -[%s %s] is not implemented; answered with zeros\n", object_getClassName(self),
+    fprintf(stderr, "WindfallMetal: -[%s %s] is not implemented; answered with zeros\n", object_getClassName(self),
             sel_getName(sel));
 }
-#define POLARIS_FORWARDING(...)                                                                                        \
+#define WF_FORWARDING(...)                                                                                        \
     -(NSMethodSignature *)methodSignatureForSelector : (SEL)sel {                                                      \
         static const char *const kProtocols[] = {__VA_ARGS__, NULL};                                                   \
         NSMethodSignature *sig = [super methodSignatureForSelector:sel];                                               \
-        return sig ? sig : polaris_signature(sel, kProtocols);                                                         \
+        return sig ? sig : wf_signature(sel, kProtocols);                                                         \
     }                                                                                                                  \
-    -(void)forwardInvocation : (NSInvocation *)inv { polaris_forward(self, inv); }
+    -(void)forwardInvocation : (NSInvocation *)inv { wf_forward(self, inv); }
 
 /* ------------------------------------------------------------------------- */
 /* PM4 (gfx_v8_0.c, vid.h)                                                   */
@@ -189,7 +189,7 @@ enum {
 typedef struct {
     struct paco_header h;
     uint64_t codeOffset; /* aperture offset */
-} PolarisKernel;
+} WfKernel;
 
 static struct {
     io_connect_t conn;
@@ -209,26 +209,26 @@ static struct {
     os_unfair_lock heapLock;  /* allocated */
     uint64_t allocated;
     os_unfair_lock gpuLock;   /* the batch and submissions */
-    PolarisKernel fill, copy;
+    WfKernel fill, copy;
     uint64_t commitGen;       /* counts commits, for once-per-commit upload and readback */
     int ready;
 } gPol = {.heapLock = OS_UNFAIR_LOCK_INIT, .gpuLock = OS_UNFAIR_LOCK_INIT};
 
-static void polaris_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void polaris_log(const char *fmt, ...) {
-    if (!getenv("PECTIN_POLARIS_TRACE")) return;
+static void wf_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void wf_log(const char *fmt, ...) {
+    if (!getenv("WINDFALL_TRACE")) return;
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "[PectinPolaris] ");
+    fprintf(stderr, "[WindfallMetal] ");
     vfprintf(stderr, fmt, ap);
     fprintf(stderr, "\n");
     va_end(ap);
 }
 
-/* With PECTIN_POLARIS_TRACE: on a crash, print the stack to stderr (a GUI-less
+/* With WINDFALL_TRACE: on a crash, print the stack to stderr (a GUI-less
  * process over SSH gets no crash report, and lldb can't attach there). */
-static void polaris_crash(int sig) {
-    static const char hdr[] = "[PectinPolaris] crashed, stack:\n";
+static void wf_crash(int sig) {
+    static const char hdr[] = "[WindfallMetal] crashed, stack:\n";
     write(2, hdr, sizeof hdr - 1);
     void *frames[64];
     const int n = backtrace(frames, 64);
@@ -236,10 +236,10 @@ static void polaris_crash(int sig) {
     signal(sig, SIG_DFL);
     raise(sig);
 }
-static void polaris_trace_crashes(void) {
-    if (!getenv("PECTIN_POLARIS_TRACE")) return;
+static void wf_trace_crashes(void) {
+    if (!getenv("WINDFALL_TRACE")) return;
     const int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
-    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; ++i) signal(sigs[i], polaris_crash);
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; ++i) signal(sigs[i], wf_crash);
 }
 
 /* Aligned accesses only: the aperture is device memory. */
@@ -285,10 +285,10 @@ static uint64_t hash_bytes(const void *p, uint64_t n) {
  * gathering, unaligned accesses fault), so wider instructions move more per
  * round trip: 8-byte accesses gave about 70 MB/s of uploads. The width is
  * 64 bytes (four NEON registers per instruction) unless
- * PECTIN_POLARIS_BAR_BYTES says 8 or 16. */
+ * WINDFALL_BAR_BYTES says 8 or 16. */
 static unsigned gBarBytes = 64;
 static void bar_width_from_env(void) {
-    const char *e = getenv("PECTIN_POLARIS_BAR_BYTES");
+    const char *e = getenv("WINDFALL_BAR_BYTES");
     if (e && (atoi(e) == 8 || atoi(e) == 16)) gBarBytes = (unsigned)atoi(e);
 }
 static inline void bar_put8(volatile uint8_t *d, const uint8_t *s) {
@@ -364,7 +364,7 @@ static void vram_read_any(void *dst, uint64_t offset, uint64_t n) {
 static void vram_read_parallel(void *dst, uint64_t offset, uint64_t n) {
     static int threads = -1;
     if (threads < 0) {
-        const char *e = getenv("PECTIN_POLARIS_READ_THREADS");
+        const char *e = getenv("WINDFALL_READ_THREADS");
         threads = e ? atoi(e) : 4;
         if (threads < 1) threads = 1;
         if (threads > 8) threads = 8;
@@ -390,7 +390,7 @@ static void vram_write(uint64_t offset, const void *src, uint64_t n) { vram_writ
  * (~100 MB/s on the Pi, 78 MB/s reads on the Altra).
  *   WF_CAP_HOSTALLOC (Pi 5): a contiguous region from HOSTALLOC at its bus
  *     address (gfx-init's AGP aperture). Mapped write-combined, or cacheable
- *     with PECTIN_POLARIS_HOST_CACHED=1; lines are flushed around GPU use
+ *     with WINDFALL_HOST_CACHED=1; lines are flushed around GPU use
  *     either way: the BCM2712's PCIe doesn't snoop.
  *   WF_CAP_HOST_WINDOW (Altra): a block of the loader's host window, from
  *     ALLOC flag WF_ALLOC_HOST. With WF_CAP_COHERENT it is mapped cacheable
@@ -447,7 +447,7 @@ static void host_read(void *dst, uint64_t offset, uint64_t n) {
     }
 }
 
-/* --- VRAM: the kernel allocates (PectinPolarisAccelerator ALLOC/FREE), so
+/* --- VRAM: the kernel allocates (WindfallAccelerator ALLOC/FREE), so
  * processes using the GPU at once get separate ranges; a process's blocks
  * are freed when it exits. --- */
 static int heap_alloc_in(uint64_t size, uint64_t flags, uint64_t *offset) {
@@ -501,7 +501,7 @@ static double gWaitAll; /* every fence wait, stats */
 static volatile uint32_t gSubmitted, gCompleted; /* last fence submitted / known complete */
 /* On a coherent host every submission ends by writing its own number to host memory, and waiting for it reads that
  * word: no PCIe access, and no kernel call that sleeps past the end. The word is in the page after the staging area,
- * a cache line away from the completion marker. PECTIN_POLARIS_HOST_FENCE=0: off (A/B). */
+ * a cache line away from the completion marker. WINDFALL_HOST_FENCE=0: off (A/B). */
 enum { kHostFenceAt = 128 };
 static int gHostFenceOn;
 static uint32_t gHostFenceSeq, gHostFenceIb; /* last number given out; the one in the batch being submitted, or 0 */
@@ -511,7 +511,7 @@ static struct {
 /* On a coherent host the indirect buffer and the arena are built in host memory: the CP reads the first from there,
  * and starts with a copy of the arena's used part into VRAM, where the shaders read it. Per slot kIbBytes + kArenaBytes,
  * after the page with the markers. Writing them over PCIe took a tenth of llama.cpp's time per token.
- * PECTIN_POLARIS_HOST_LISTS=0: off (A/B). */
+ * WINDFALL_HOST_LISTS=0: off (A/B). */
 enum { kListPrefix = 8 }; /* dwords before the batch's own: the copy, or a NOP */
 static uint8_t *gHostLists; /* NULL: off */
 static uint64_t gHostListsMc;
@@ -534,7 +534,7 @@ static uint32_t gpu_submit(const uint32_t *ib, uint32_t dwords) {
     uint32_t n = 1;
     kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_SUBMIT, in, 2, &fence, &n);
     if (kr != KERN_SUCCESS || !fence) {
-        polaris_log("SUBMIT failed: 0x%x", kr);
+        wf_log("SUBMIT failed: 0x%x", kr);
         return 0;
     }
     __atomic_store_n(&gHostFence[gSlot].fence, 0, __ATOMIC_SEQ_CST); /* gpu_wait reads the pair without gpuLock */
@@ -584,10 +584,10 @@ static int gpu_wait_inner(uint32_t fence) {
     uint32_t n;
     /* One submission can hold a whole command buffer: a 3B model's 512-token
      * prompt batch runs for several seconds, so the default wait is 60 s
-     * (PECTIN_POLARIS_WAIT_S overrides it). */
+     * (WINDFALL_WAIT_S overrides it). */
     static uint64_t waitUs;
     if (!waitUs) {
-        const char *e = getenv("PECTIN_POLARIS_WAIT_S");
+        const char *e = getenv("WINDFALL_WAIT_S");
         const long s = e ? strtol(e, NULL, 10) : 0;
         waitUs = (s > 0 ? (uint64_t)s : 60) * 1000000ull;
     }
@@ -595,11 +595,11 @@ static int gpu_wait_inner(uint32_t fence) {
      * oversleeps on long command buffers. The fence word lives in gfx-init's area at the top
      * of the aperture (writeback + 192, amdgpu/gfx8.cpp), which this process
      * has mapped, so spin on it here; it is only trusted once it has matched what WAIT
-     * returned. PECTIN_POLARIS_POLL=0 turns this off. */
+     * returned. WINDFALL_POLL=0 turns this off. */
     static volatile int poll = -1;
     static uint64_t fenceOff;
     if (poll < 0) {
-        const char *e = getenv("PECTIN_POLARIS_POLL");
+        const char *e = getenv("WINDFALL_POLL");
         poll = !e || atoi(e) ? 2 : 0;
         fenceOff = gPol.clientOffset + gPol.clientBytes + (64u << 10) + 192u;
         if (fenceOff + 4 > gPol.apertureBytes) poll = 0;
@@ -625,10 +625,10 @@ static int gpu_wait_inner(uint32_t fence) {
         poll = 0; /* not the fence word after all */
     if (kr == KERN_SUCCESS && poll == 2 && (uint32_t)last == *(const volatile uint32_t *)(gPol.vram + fenceOff)) {
         poll = 1;
-        polaris_log("polling the fence at aperture offset 0x%llx", (unsigned long long)fenceOff);
+        wf_log("polling the fence at aperture offset 0x%llx", (unsigned long long)fenceOff);
     }
     if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "[PectinPolaris] WAIT for fence %llu failed after %.1f s: 0x%x\n",
+        fprintf(stderr, "[WindfallMetal] WAIT for fence %llu failed after %.1f s: 0x%x\n",
                 (unsigned long long)fence, CFAbsoluteTimeGetCurrent() - t0, kr);
         return 0;
     }
@@ -640,10 +640,10 @@ static void gpu_wait_idle(void) { gpu_wait(gSubmitted); }
 /* The CPU reads VRAM through the card's HDP, which caches. Only the kernel can invalidate that cache, and WAIT does;
  * a fence polled from here (gpu_wait_inner) does not. Without it, a small readback now and then returned what the CPU
  * had written to the same place before (llama.cpp's test-backend-ops: 1 in 5546 "sentinel mismatch").
- * PECTIN_POLARIS_HDP=0: off (A/B). */
+ * WINDFALL_HDP=0: off (A/B). */
 static void vram_read_begin(void) {
     static int on = -1;
-    if (on < 0) on = !getenv("PECTIN_POLARIS_HDP") || atoi(getenv("PECTIN_POLARIS_HDP"));
+    if (on < 0) on = !getenv("WINDFALL_HDP") || atoi(getenv("WINDFALL_HDP"));
     if (!on || !gSubmitted) return;
     const uint64_t w[2] = {gCompleted, 1000};
     uint64_t last = 0;
@@ -683,7 +683,7 @@ static void ib_sh_regs(uint32_t reg, const uint32_t *v, uint32_t count) {
     ib_emit(reg - PM4_SET_SH_REG_START);
     for (uint32_t i = 0; i < count; ++i) ib_emit(v[i]);
 }
-/* PECTIN_POLARIS_STATS: where a process's GPU time went, printed at exit */
+/* WINDFALL_STATS: where a process's GPU time went, printed at exit */
 static struct {
     double prepare, record, gpu, finish;
     uint64_t commits, submits, asyncSubmits, dispatches, uploaded, staged;
@@ -718,28 +718,28 @@ static int copy_stat_order(const void *a, const void *b) {
 }
 static void print_stats(void) {
     fprintf(stderr,
-            "[PectinPolaris] %llu commits, %llu submissions, %llu dispatches; upload %.1f ms (%.1f MiB, %.1f MiB "
+            "[WindfallMetal] %llu commits, %llu submissions, %llu dispatches; upload %.1f ms (%.1f MiB, %.1f MiB "
             "of it staged), record %.1f ms, GPU wait %.1f ms, readback %.1f ms; %llu submissions not waited for\n",
             (unsigned long long)gStats.commits, (unsigned long long)gStats.submits,
             (unsigned long long)gStats.dispatches, gStats.prepare * 1e3, gStats.uploaded / 1048576.0,
             gStats.staged / 1048576.0, gStats.record * 1e3, gStats.gpu * 1e3, gStats.finish * 1e3,
             (unsigned long long)gStats.asyncSubmits);
-    fprintf(stderr, "[PectinPolaris] all fence waits %.1f ms\n", gWaitAll * 1e3);
-    fprintf(stderr, "[PectinPolaris] hashing %.1f ms (%.1f MiB), readback reads %.1f ms (%.1f MiB)\n",
+    fprintf(stderr, "[WindfallMetal] all fence waits %.1f ms\n", gWaitAll * 1e3);
+    fprintf(stderr, "[WindfallMetal] hashing %.1f ms (%.1f MiB), readback reads %.1f ms (%.1f MiB)\n",
             gStats.hashT * 1e3, gStats.hashed / 1048576.0, gStats.readT * 1e3, gStats.readBytes / 1048576.0);
-    fprintf(stderr, "[PectinPolaris] host memory: %.1f MiB up, %.1f MiB down through it, CPU copies %.1f ms\n",
+    fprintf(stderr, "[WindfallMetal] host memory: %.1f MiB up, %.1f MiB down through it, CPU copies %.1f ms\n",
             gStats.hostUp / 1048576.0, gStats.hostDown / 1048576.0, gStats.hostT * 1e3);
-    fprintf(stderr, "[PectinPolaris] read back: shared %.1f MiB (%.1f MiB of it unchanged); managed %.1f MiB of the "
+    fprintf(stderr, "[WindfallMetal] read back: shared %.1f MiB (%.1f MiB of it unchanged); managed %.1f MiB of the "
                     "%.1f MiB written\n",
             gStats.sharedBack / 1048576.0, gStats.sharedSame / 1048576.0, gStats.managedBack / 1048576.0,
             gStats.managedWritten / 1048576.0);
-    fprintf(stderr, "[PectinPolaris] shared buffers the app never asked for: %.1f MiB written, not read back\n",
+    fprintf(stderr, "[WindfallMetal] shared buffers the app never asked for: %.1f MiB written, not read back\n",
             gStats.unreadWritten / 1048576.0);
-    fprintf(stderr, "[PectinPolaris] new managed buffers nobody wrote: %.1f MiB of zeros not uploaded\n",
+    fprintf(stderr, "[WindfallMetal] new managed buffers nobody wrote: %.1f MiB of zeros not uploaded\n",
             gStats.zeroFilled / 1048576.0);
     qsort(gCopyStats, gCopyStatCount, sizeof gCopyStats[0], copy_stat_order);
     for (uint32_t i = 0; i < gCopyStatCount && i < 24; ++i)
-        fprintf(stderr, "[PectinPolaris]  copied %9.1f MiB in %6llu, buffers of %llu bytes: %s\n",
+        fprintf(stderr, "[WindfallMetal]  copied %9.1f MiB in %6llu, buffers of %llu bytes: %s\n",
                 gCopyStats[i].bytes / 1048576.0, (unsigned long long)gCopyStats[i].count,
                 (unsigned long long)gCopyStats[i].length, gCopyStats[i].name);
 }
@@ -756,7 +756,7 @@ static uint64_t hash_bytes_timed(const void *p, uint64_t n) {
     return h;
 }
 
-/* PECTIN_POLARIS_PROFILE=1 (debug): every operation is its own submission,
+/* WINDFALL_PROFILE=1 (debug): every operation is its own submission,
  * timed from submit to fence; at exit, the time per kernel. Includes one
  * submit and wait per operation (see the fill/copy rows for that cost). */
 enum { kProfMax = 256 };
@@ -785,13 +785,13 @@ static void print_prof(void) {
     qsort(gProf, (size_t)gProfCount, sizeof gProf[0], prof_cmp);
     double all = 0;
     for (int i = 0; i < gProfCount; ++i) all += gProf[i].total;
-    fprintf(stderr, "[PectinPolaris] PROFILE %.1f ms in all\n", all * 1e3);
+    fprintf(stderr, "[WindfallMetal] PROFILE %.1f ms in all\n", all * 1e3);
     for (int i = 0; i < gProfCount && i < 30; ++i)
-        fprintf(stderr, "[PectinPolaris] PROFILE %8.1f ms %5.1f%% %6llu x avg %7.1f us max %7.1f us  %s\n",
+        fprintf(stderr, "[WindfallMetal] PROFILE %8.1f ms %5.1f%% %6llu x avg %7.1f us max %7.1f us  %s\n",
                 gProf[i].total * 1e3, 100 * gProf[i].total / (all > 0 ? all : 1), (unsigned long long)gProf[i].count,
                 gProf[i].total / gProf[i].count * 1e6, gProf[i].max * 1e6, gProf[i].name);
 }
-/* PECTIN_POLARIS_PROFILE=gpu: GPU timestamps (EVENT_WRITE_EOP, BOTTOM_OF_PIPE_TS, 64-bit GPU
+/* WINDFALL_PROFILE=gpu: GPU timestamps (EVENT_WRITE_EOP, BOTTOM_OF_PIPE_TS, 64-bit GPU
  * clock) after every dispatch of a batch, so a kernel's time is measured inside the batch it
  * normally runs in, without a submission per operation. The clock is the reference: 27 MHz, Navi 100 MHz. */
 enum { kTsMax = 512, kTsHz = 27000000, kTsHzGfx10 = 100000000 };
@@ -804,7 +804,7 @@ static struct {
 static const char *gTsNext;    /* set by record_op before a dispatch */
 static int ts_mode(void) {
     if (gTsMode < 0) {
-        const char *e = getenv("PECTIN_POLARIS_PROFILE");
+        const char *e = getenv("WINDFALL_PROFILE");
         gTsMode = e && !strcmp(e, "gpu");
     }
     return gTsMode;
@@ -839,7 +839,7 @@ static int host_marker_wait(uint32_t seq) {
         __asm__ volatile("dc civac, %0\n\tdsb sy" ::"r"(m) : "memory");
         if (*m == seq) return 1;
         if (now_s() - t0 > 2.0) {
-            polaris_log("host memory marker %u never arrived (have %u)", seq, *m);
+            wf_log("host memory marker %u never arrived (have %u)", seq, *m);
             return 0;
         }
     }
@@ -874,7 +874,7 @@ static int batch_flush(void) {
     if (gBatch.n) {
         host_fence_emit();
         while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
-        polaris_log("submit: %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
+        wf_log("submit: %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
         const int tsSlot = gSlot;
         const double t0 = now_s();
         ok = gpu_submit_and_wait(gBatch.dw, gBatch.n);
@@ -902,7 +902,7 @@ static uint32_t batch_flush_async(int *ok) {
     if (gBatch.n) {
         host_fence_emit();
         while (gBatch.n & 7) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
-        polaris_log("submit (async): %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
+        wf_log("submit (async): %u dwords, %u dispatches", gBatch.n, gBatch.dispatches);
         fence = gpu_submit(gBatch.dw, gBatch.n);
         *ok = fence != 0;
         gTs.n = 0;
@@ -960,7 +960,7 @@ static uint64_t arena_need(uint32_t length) { return (length + 255u) & ~255u; }
 typedef struct {
     uint64_t addr;
     uint32_t size;
-} PolarisBinding;
+} WfBinding;
 
 /* Adds a dispatch of groups[0..2] threadgroups of the code at codeOffset with
  * the given binding table (batch_reserve first, with room for the table).
@@ -975,9 +975,9 @@ static int gDispatchConcurrent;
 typedef struct {
     uint32_t texture[PACO_TEXTURE_SLOTS][PACO_TEXTURE_BYTES / 4];
     uint32_t sampler[PACO_SAMPLER_SLOTS][PACO_SAMPLER_BYTES / 4];
-} PolarisImages;
-static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const PolarisBinding table[PACO_TABLE_SLOTS],
-                               const PolarisImages *images, const uint32_t groups[3], const uint32_t partial[3]) {
+} WfImages;
+static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const WfBinding table[PACO_TABLE_SLOTS],
+                               const WfImages *images, const uint32_t groups[3], const uint32_t partial[3]) {
     /* only the slots the kernel declares (up to the highest): every byte goes through the BAR */
     const uint32_t slots = paco_buffer_slots(h);
     uint32_t entries[PACO_TABLE_MAX_BYTES / 4];
@@ -998,16 +998,16 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     const int first = !gBatch.dispatches;
     if (first) ts_batch_start();
     static int fullSync = -1;
-    if (fullSync < 0) fullSync = getenv("PECTIN_POLARIS_FULLSYNC") != NULL; /* debug: L2 too, every dispatch */
+    if (fullSync < 0) fullSync = getenv("WINDFALL_FULLSYNC") != NULL; /* debug: L2 too, every dispatch */
     const int overlap = gDispatchConcurrent && !first && !fullSync && !ts_mode(); /* GPU timestamps need one at a time */
-    /* debug: PECTIN_POLARIS_CONCURRENT_SKIP bits for an overlapping dispatch:
+    /* debug: WINDFALL_CONCURRENT_SKIP bits for an overlapping dispatch:
      * 1 no wait for the previous one, 2 no cache invalidate (default 3) */
     static int skip = -1;
-    if (skip < 0) skip = getenv("PECTIN_POLARIS_CONCURRENT_SKIP") ? atoi(getenv("PECTIN_POLARIS_CONCURRENT_SKIP")) : 3;
+    if (skip < 0) skip = getenv("WINDFALL_CONCURRENT_SKIP") ? atoi(getenv("WINDFALL_CONCURRENT_SKIP")) : 3;
     /* With async submission the previous submission may still be running when this one starts
      * (the ring does not wait between indirect buffers), so the first dispatch waits too. */
-    static int submitWait = -1; /* PECTIN_POLARIS_SUBMIT_WAIT=0: off (A/B only; consecutive submissions may overlap) */
-    if (submitWait < 0) submitWait = !getenv("PECTIN_POLARIS_SUBMIT_WAIT") || atoi(getenv("PECTIN_POLARIS_SUBMIT_WAIT"));
+    static int submitWait = -1; /* WINDFALL_SUBMIT_WAIT=0: off (A/B only; consecutive submissions may overlap) */
+    if (submitWait < 0) submitWait = !getenv("WINDFALL_SUBMIT_WAIT") || atoi(getenv("WINDFALL_SUBMIT_WAIT"));
     if ((gBatch.dispatches++ || (gAsyncSlots && submitWait)) && !(overlap && (skip & 1))) {
         /* the previous dispatch finishes before this one starts (Metal's
          * serial dispatch type, or a memory barrier): EVENT_WRITE CS_PARTIAL_FLUSH */
@@ -1038,9 +1038,9 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     ib_sh_regs(mmCOMPUTE_PGM_RSRC1, rsrc, 2);
     /* the same for every dispatch: once per submission. Rewriting
      * COMPUTE_TMPRING_SIZE / STATIC_THREAD_MGMT while an overlapping dispatch
-     * still runs may disturb it (PECTIN_POLARIS_LIMITS_EVERY=1: every dispatch) */
+     * still runs may disturb it (WINDFALL_LIMITS_EVERY=1: every dispatch) */
     static int limitsEvery = -1;
-    if (limitsEvery < 0) limitsEvery = getenv("PECTIN_POLARIS_LIMITS_EVERY") != NULL;
+    if (limitsEvery < 0) limitsEvery = getenv("WINDFALL_LIMITS_EVERY") != NULL;
     if (first || limitsEvery) ib_sh_regs(mmCOMPUTE_RESOURCE_LIMITS, limits, 6);
     if (first && gPol.gfx10) ib_sh_regs(WF10_COMPUTE_PGM_RSRC3, &(uint32_t){0}, 1);
     ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, PACO_USER_SGPRS);
@@ -1062,7 +1062,7 @@ static int batch_copy_rows(uint64_t dst, uint64_t dstEnd, uint32_t dstPitch, uin
                            uint32_t srcPitch, uint64_t length, uint32_t rows) {
     static const uint32_t kFull[3] = {0, 0, 0};
     if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
-    PolarisBinding table[PACO_TABLE_SLOTS];
+    WfBinding table[PACO_TABLE_SLOTS];
     memset(table, 0, sizeof table);
     const uint64_t dw = dst & ~3ull, sw = src & ~3ull;
     /* rows start at different bytes of a word when the pitch isn't whole words */
@@ -1070,9 +1070,9 @@ static int batch_copy_rows(uint64_t dst, uint64_t dstEnd, uint32_t dstPitch, uin
     const uint32_t threadsPerRow = (uint32_t)((lead + length + 3) / 4), local = gPol.copy.h.local[0];
     const uint32_t params[8] = {(uint32_t)(dst & 3), (uint32_t)(src & 3), (uint32_t)length, rows,
                                 dstPitch, srcPitch, threadsPerRow, 0};
-    table[0] = (PolarisBinding){dw, (uint32_t)(dstEnd - dw)};
-    table[1] = (PolarisBinding){sw, (uint32_t)(srcEnd - sw)};
-    table[2] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
+    table[0] = (WfBinding){dw, (uint32_t)(dstEnd - dw)};
+    table[1] = (WfBinding){sw, (uint32_t)(srcEnd - sw)};
+    table[2] = (WfBinding){arena_put(params, sizeof params), sizeof params};
     const uint32_t groups[3] = {(threadsPerRow + local - 1) / local, rows, 1};
     if (!gCopyTag) {
         gTsNext = rows > 1 ? "(blit copy rows)" : length < (64u << 10) ? "(blit copy <64K)" : length < (1u << 20) ? "(blit copy <1M)"
@@ -1087,14 +1087,14 @@ static int batch_copy_rows(uint64_t dst, uint64_t dstEnd, uint32_t dstPitch, uin
 static int batch_fill(uint64_t dst, uint64_t dstEnd, uint64_t length, uint8_t value) {
     static const uint32_t kFull[3] = {0, 0, 0};
     if (!batch_reserve(arena_need(PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES) + arena_need(32))) return 0;
-    PolarisBinding table[PACO_TABLE_SLOTS];
+    WfBinding table[PACO_TABLE_SLOTS];
     memset(table, 0, sizeof table);
     const uint64_t word = dst & ~3ull;
     const uint32_t first = (uint32_t)(dst & 3);
     const uint64_t threads = (first + length + 3) / 4, local = gPol.fill.h.local[0];
     const uint32_t params[4] = {first, (uint32_t)length, value * 0x01010101u, 0};
-    table[0] = (PolarisBinding){word, (uint32_t)(dstEnd - word)};
-    table[1] = (PolarisBinding){arena_put(params, sizeof params), sizeof params};
+    table[0] = (WfBinding){word, (uint32_t)(dstEnd - word)};
+    table[1] = (WfBinding){arena_put(params, sizeof params), sizeof params};
     const uint32_t groups[3] = {(uint32_t)((threads + local - 1) / local), 1, 1};
     gTsNext = "(blit fill)";
     batch_dispatch(gPol.fill.codeOffset, &gPol.fill.h, table, NULL, groups, kFull);
@@ -1107,7 +1107,7 @@ static int batch_copy(uint64_t dst, uint64_t dstEnd, uint64_t src, uint64_t srcE
     return batch_copy_mc(vram_mc(dst), vram_mc(dstEnd), vram_mc(src), vram_mc(srcEnd), length);
 }
 
-/* PECTIN_POLARIS_WATCH=<VRAM byte offset>[:<bytes>] (debug): after every
+/* WINDFALL_WATCH=<VRAM byte offset>[:<bytes>] (debug): after every
  * command buffer, reads that VRAM range (128 KiB by default) and reports the
  * first commits that change it, with the commit's operations and the VRAM
  * addresses they bind. For finding what overwrites a buffer. Up to four
@@ -1230,7 +1230,7 @@ static int stage_download(void *dst, uint64_t src, uint64_t n) {
     return 1;
 }
 
-static int load_kernel(PolarisKernel *k, const uint32_t *file, size_t words, uint64_t *codeOffset) {
+static int load_kernel(WfKernel *k, const uint32_t *file, size_t words, uint64_t *codeOffset) {
     if (words * 4 < sizeof(struct paco_header)) return 0;
     memcpy(&k->h, file, sizeof k->h);
     if (k->h.magic != PACO_MAGIC || k->h.version != PACO_VERSION ||
@@ -1307,7 +1307,7 @@ static int batch_cp_dma(uint64_t dst, uint64_t src, uint64_t length, int tcl2) {
     return 1;
 }
 
-/* PECTIN_POLARIS_HOST_PERF=1 (diagnostic): after the host memory check,
+/* WINDFALL_HOST_PERF=1 (diagnostic): after the host memory check,
  * times the PCIe DMA paths a GPU compositor would use: GPU copies of the
  * whole host region into VRAM and back (GPU only, best of 4), and the CPU's
  * side of each (memcpy plus cache maintenance). Prints one line each. */
@@ -1368,16 +1368,16 @@ static void host_perf(void) {
             (unsigned long long)(len >> 10), len / up / 1e6, len / down / 1e6, len / cw / 1e6, len / cr / 1e6);
 }
 
-/* After the built-in kernels are loaded: get host memory (PECTIN_POLARIS_HOST
+/* After the built-in kernels are loaded: get host memory (WINDFALL_HOST
  * MiB, 16 by default, 0 for none) and check the GPU reads and writes it. */
 static void host_open(void) {
-    const char *e = getenv("PECTIN_POLARIS_HOST");
+    const char *e = getenv("WINDFALL_HOST");
     uint64_t mib = e ? strtoull(e, NULL, 0) : 16;
     if (!mib) return;
     if (mib > 32) mib = 32;
-    const char *m = getenv("PECTIN_POLARIS_HOST_MIN"); /* smaller copies stay CPU accesses over PCIe */
+    const char *m = getenv("WINDFALL_HOST_MIN"); /* smaller copies stay CPU accesses over PCIe */
     gHost.minBytes = m ? strtoull(m, NULL, 0) : (16u << 10);
-    const char *c = getenv("PECTIN_POLARIS_HOST_CACHED");
+    const char *c = getenv("WINDFALL_HOST_CACHED");
     gHost.cached = c && atoi(c);
     uint64_t in = mib << 20, out[2] = {0, 0};
     kern_return_t hk = KERN_FAILURE;
@@ -1387,7 +1387,7 @@ static void host_open(void) {
         if (!gHost.coherent) gHost.cached = 0;
         hk = host_window_open(&in);
         if (hk != KERN_SUCCESS) {
-            fprintf(stderr, "PectinPolaris: no host memory (host window 0x%x); using PCIe CPU copies\n", hk);
+            fprintf(stderr, "WindfallMetal: no host memory (host window 0x%x); using PCIe CPU copies\n", hk);
             gHost.coherent = 0;
             return;
         }
@@ -1400,7 +1400,7 @@ static void host_open(void) {
             if (hk == KERN_SUCCESS) break;
         }
         if (hk != KERN_SUCCESS) {
-            fprintf(stderr, "PectinPolaris: no host memory (HOSTALLOC 0x%x); using PCIe CPU copies\n", hk);
+            fprintf(stderr, "WindfallMetal: no host memory (HOSTALLOC 0x%x); using PCIe CPU copies\n", hk);
             return;
         }
         gHost.index = out[1];
@@ -1409,7 +1409,7 @@ static void host_open(void) {
         if (IOConnectMapMemory64(gPol.conn, (uint32_t)(WF_MAP_HOSTALLOC + out[1]) | (gHost.cached ? WF_MAP_CACHED : 0u),
                                  mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS ||
             size < in) {
-            fprintf(stderr, "PectinPolaris: can't map host memory; using PCIe CPU copies\n");
+            fprintf(stderr, "WindfallMetal: can't map host memory; using PCIe CPU copies\n");
             host_close();
             return;
         }
@@ -1421,7 +1421,7 @@ static void host_open(void) {
     mib = in >> 20;
     const uint64_t lists = 2ull * (kIbBytes + kArenaBytes);
     const int hostLists = gHost.coherent && in >= 4 * lists &&
-                          (!getenv("PECTIN_POLARIS_HOST_LISTS") || atoi(getenv("PECTIN_POLARIS_HOST_LISTS")));
+                          (!getenv("WINDFALL_HOST_LISTS") || atoi(getenv("WINDFALL_HOST_LISTS")));
     gHost.bytes = in - 4096 - (hostLists ? lists : 0); /* then a page with the completion marker, and the lists */
     /* the kernel keeps host regions between clients: a marker left by an
      * earlier process must not match one of ours */
@@ -1444,7 +1444,7 @@ static void host_open(void) {
         uint32_t bad = 0;
         while (ok && bad < kCheck / 4 && a[bad] == b[bad]) ++bad;
         if (ok && bad < kCheck / 4) {
-            fprintf(stderr, "PectinPolaris: GPU reads of host memory are wrong from word %u (0x%08x, want 0x%08x)\n",
+            fprintf(stderr, "WindfallMetal: GPU reads of host memory are wrong from word %u (0x%08x, want 0x%08x)\n",
                     bad, b[bad], a[bad]);
             ok = 0;
         }
@@ -1459,7 +1459,7 @@ static void host_open(void) {
         if (ok) host_marker_emit(seq);
         ok = ok && batch_flush();
         if (ok && !host_marker_wait(seq)) {
-            fprintf(stderr, "PectinPolaris: the host memory completion marker never arrived\n");
+            fprintf(stderr, "WindfallMetal: the host memory completion marker never arrived\n");
             ok = 0;
         }
         if (ok) host_read(b, kCheck, kCheck);
@@ -1468,7 +1468,7 @@ static void host_open(void) {
         if (ok && bad < kCheck / 4) {
             uint32_t nbad = 0;
             for (uint32_t i = bad; i < kCheck / 4; ++i) nbad += a[i] != b[i];
-            fprintf(stderr, "PectinPolaris: GPU writes to host memory are wrong: %u of %u words, first at word %u "
+            fprintf(stderr, "WindfallMetal: GPU writes to host memory are wrong: %u of %u words, first at word %u "
                             "(0x%08x, want 0x%08x)\n", nbad, kCheck / 4, bad, b[bad], a[bad]);
             ok = 0;
         }
@@ -1476,11 +1476,11 @@ static void host_open(void) {
     free(a);
     free(b);
     if (!ok) {
-        fprintf(stderr, "PectinPolaris: host memory disabled; using PCIe CPU copies\n");
+        fprintf(stderr, "WindfallMetal: host memory disabled; using PCIe CPU copies\n");
         host_close();
         return;
     }
-    if (gHost.coherent && (!getenv("PECTIN_POLARIS_HOST_FENCE") || atoi(getenv("PECTIN_POLARIS_HOST_FENCE")))) {
+    if (gHost.coherent && (!getenv("WINDFALL_HOST_FENCE") || atoi(getenv("WINDFALL_HOST_FENCE")))) {
         const uint32_t zero[2] = {0, 0}; /* the last process's number may still be there */
         host_write(gHost.bytes + kHostFenceAt, zero, sizeof zero);
         gHostFenceOn = 1;
@@ -1489,10 +1489,10 @@ static void host_open(void) {
         gHostListsMc = gHost.mc + gHost.bytes + 4096;
         gHostLists = (uint8_t *)(uintptr_t)gHost.cpu + gHost.bytes + 4096;
     }
-    if (getenv("PECTIN_POLARIS_STATS") || getenv("PECTIN_POLARIS_TRACE"))
-        fprintf(stderr, "[PectinPolaris] host memory: %llu MiB at GPU 0x%llx (%s), checked\n", (unsigned long long)mib,
+    if (getenv("WINDFALL_STATS") || getenv("WINDFALL_TRACE"))
+        fprintf(stderr, "[WindfallMetal] host memory: %llu MiB at GPU 0x%llx (%s), checked\n", (unsigned long long)mib,
                 (unsigned long long)gHost.mc, gHost.coherent ? "cached, coherent" : gHost.cached ? "cached" : "write-combined");
-    if (getenv("PECTIN_POLARIS_HOST_PERF")) host_perf();
+    if (getenv("WINDFALL_HOST_PERF")) host_perf();
 }
 
 /* Host memory is taken on first use (a commit, or a staged upload), not at
@@ -1506,13 +1506,13 @@ static void host_ensure(void) {
     host_open();
 }
 
-static int polaris_open(io_service_t service) {
+static int wf_open(io_service_t service) {
     if (gPol.ready) return 1;
     if (IOServiceOpen(service, mach_task_self(), 0, &gPol.conn) != KERN_SUCCESS) return 0;
     uint64_t info[9] = {0};
     uint32_t n = 9;
     if (IOConnectCallScalarMethod(gPol.conn, WF_SEL_INFO, NULL, 0, info, &n) != KERN_SUCCESS || !info[0]) {
-        polaris_log("the GPU is not running; run 'sudo windfall-amdgpu gfx-init' first");
+        wf_log("the GPU is not running; run 'sudo windfall-amdgpu gfx-init' first");
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
         return 0;
@@ -1541,14 +1541,14 @@ static int polaris_open(io_service_t service) {
     /* GPU-only VRAM above the aperture, if this kernel hands it out (an
      * older one ignores the flag and returns an aperture block) */
     uint64_t probe = 0;
-    const char *highEnv = getenv("PECTIN_POLARIS_HIGH"); /* 0: aperture only, for comparisons */
+    const char *highEnv = getenv("WINDFALL_HIGH"); /* 0: aperture only, for comparisons */
     if ((!highEnv || atoi(highEnv)) && gPol.vramTotal > gPol.vramBytes + kTopReserve &&
         heap_alloc_in(1u << 16, WF_ALLOC_HIGH, &probe)) {
         if (probe >= gPol.vramBytes) gPol.highBytes = gPol.vramTotal - kTopReserve - gPol.vramBytes;
         heap_free(probe, 1u << 16);
     }
     if (!heap_alloc(kPrivateBytes, &gPol.priv)) {
-        fprintf(stderr, "PectinPolaris: no VRAM for the command area (a kernel without ALLOC, or VRAM is full)\n");
+        fprintf(stderr, "WindfallMetal: no VRAM for the command area (a kernel without ALLOC, or VRAM is full)\n");
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
         return 0;
@@ -1556,8 +1556,8 @@ static int polaris_open(io_service_t service) {
     gSlotIb[0] = gPol.priv + kIbOffset;
     gSlotArena[0] = gPol.priv + kArenaOffset;
     {
-        /* the second slot (PECTIN_POLARIS_ASYNC=0: one slot, every command buffer waited for) */
-        const char *e = getenv("PECTIN_POLARIS_ASYNC");
+        /* the second slot (WINDFALL_ASYNC=0: one slot, every command buffer waited for) */
+        const char *e = getenv("WINDFALL_ASYNC");
         uint64_t second = 0;
         if ((!e || atoi(e)) && heap_alloc(kIbBytes + kArenaBytes, &second)) {
             gSlotIb[1] = second;
@@ -1574,7 +1574,7 @@ static int polaris_open(io_service_t service) {
                          !load_kernel(&gPol.copy, kNaviCopyPaco, sizeof kNaviCopyPaco / 4, &code)
                    : !load_kernel(&gPol.fill, kPolarisFillPaco, sizeof kPolarisFillPaco / 4, &code) ||
                          !load_kernel(&gPol.copy, kPolarisCopyPaco, sizeof kPolarisCopyPaco / 4, &code)) {
-        fprintf(stderr, "PectinPolaris: built-in kernels are damaged\n");
+        fprintf(stderr, "WindfallMetal: built-in kernels are damaged\n");
         return 0;
     }
     vram_barrier();
@@ -1587,13 +1587,13 @@ static int polaris_open(io_service_t service) {
     if (model) CFRelease(model);
     IORegistryEntryGetRegistryEntryID(service, &gPol.registryID);
     gPol.ready = 1;
-    polaris_trace_crashes();
+    wf_trace_crashes();
     bar_width_from_env();
-    if (getenv("PECTIN_POLARIS_STATS")) {
+    if (getenv("WINDFALL_STATS")) {
         gStatsOn = 1;
         atexit(print_stats);
     }
-    polaris_log("opened: VRAM %llu MiB (aperture %llu MiB), client area %llu MiB at aperture offset 0x%llx, "
+    wf_log("opened: VRAM %llu MiB (aperture %llu MiB), client area %llu MiB at aperture offset 0x%llx, "
                 "%llu MiB GPU-only above the aperture",
                 (unsigned long long)(gPol.vramTotal >> 20), (unsigned long long)(gPol.vramBytes >> 20),
                 (unsigned long long)(gPol.clientBytes >> 20), (unsigned long long)gPol.clientOffset,
@@ -1604,9 +1604,9 @@ static int polaris_open(io_service_t service) {
 /* ------------------------------------------------------------------------- */
 /* Buffers                                                                   */
 /* ------------------------------------------------------------------------- */
-@class PectinPolarisDevice;
+@class WindfallDevice;
 
-@interface PectinPolarisBuffer : NSObject {
+@interface WindfallBuffer : NSObject {
 @public
     id _device;
     NSString *_label;
@@ -1625,7 +1625,7 @@ static int polaris_open(io_service_t service) {
     uint64_t _writtenStart, _writtenEnd;
     id _heapOwner;       /* the heap it was made from (retained): its usedSize counts this buffer */
     BOOL _placed;        /* a part of that heap's own VRAM block (and its host copy), at _heapOffset */
-    PectinPolarisBuffer *_block; /* that block, if it has a host copy; not retained: the heap keeps it */
+    WindfallBuffer *_block; /* that block, if it has a host copy; not retained: the heap keeps it */
     uint64_t *_chunkHash; /* of a shared heap's block, per kChunk: the host copy's hash when it last matched VRAM, */
     uint8_t *_chunkSynced; /* and whether it did. Its buffers may overlap, so they can't keep their own */
     BOOL _aliasable;     /* makeAliasable: no longer counted */
@@ -1655,7 +1655,7 @@ enum { kChunk = 65536 };
 static int upload_bytes(uint64_t offset, BOOL high, const uint8_t *host, uint64_t n) {
     if (high || (gHost.cpu && n >= gHost.minBytes)) {
         if (!stage_upload(offset, host, n)) {
-            polaris_log("staged upload of %llu bytes failed", (unsigned long long)n);
+            wf_log("staged upload of %llu bytes failed", (unsigned long long)n);
             return 0;
         }
     } else {
@@ -1667,7 +1667,7 @@ static int upload_bytes(uint64_t offset, BOOL high, const uint8_t *host, uint64_
     return 1;
 }
 /* Uploads the chunks of a shared heap's block that [start, end) touches and the CPU changed. */
-static void block_upload(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+static void block_upload(WindfallBuffer *b, uint64_t start, uint64_t end) {
     BOOL idle = NO;
     for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
         const uint64_t at = c * kChunk, n = MIN((uint64_t)kChunk, b->_hostBytes - at);
@@ -1680,7 +1680,7 @@ static void block_upload(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
     }
 }
 /* [start, end) of the block was read back after the GPU wrote it (ok: whether that worked). */
-static void block_read_back(PectinPolarisBuffer *b, uint64_t start, uint64_t end, BOOL ok) {
+static void block_read_back(WindfallBuffer *b, uint64_t start, uint64_t end, BOOL ok) {
     for (uint64_t c = start / kChunk; c * kChunk < end; ++c) {
         const uint64_t at = c * kChunk, n = MIN((uint64_t)kChunk, b->_hostBytes - at);
         if (!ok) {
@@ -1694,18 +1694,18 @@ static void block_read_back(PectinPolarisBuffer *b, uint64_t start, uint64_t end
 }
 
 /* --- managed buffers --- */
-static BOOL managed_on(void) { /* PECTIN_POLARIS_MANAGED=0: treat them as shared, for comparisons */
+static BOOL managed_on(void) { /* WINDFALL_MANAGED=0: treat them as shared, for comparisons */
     static int on = -1;
-    if (on < 0) on = !getenv("PECTIN_POLARIS_MANAGED") || atoi(getenv("PECTIN_POLARIS_MANAGED"));
+    if (on < 0) on = !getenv("WINDFALL_MANAGED") || atoi(getenv("WINDFALL_MANAGED"));
     return on != 0;
 }
-static void managed_init(PectinPolarisBuffer *b) {
+static void managed_init(WindfallBuffer *b) {
     const NSUInteger mode = (b->_options >> MTLResourceStorageModeShift) & 0xf;
     b->_managed = b->_managedNew = b->_host && mode == MTLStorageModeManaged && managed_on();
 }
 /* The CPU changed [start, end). Ranges are only joined where they touch: the host copy between two of them may be older
  * than what the GPU wrote there. */
-static void managed_dirty(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+static void managed_dirty(WindfallBuffer *b, uint64_t start, uint64_t end) {
     if (end > b->_hostBytes) end = b->_hostBytes;
     if (end <= start) return;
     os_unfair_lock_lock(&gDirtyLock);
@@ -1722,16 +1722,16 @@ static void managed_dirty(PectinPolarisBuffer *b, uint64_t start, uint64_t end) 
     }
     os_unfair_lock_unlock(&gDirtyLock);
 }
-static int private_write(PectinPolarisBuffer *b, uint64_t offset, const void *src, uint64_t n);
-static int private_read(PectinPolarisBuffer *b, uint64_t offset, void *dst, uint64_t n);
+static int private_write(WindfallBuffer *b, uint64_t offset, const void *src, uint64_t n);
+static int private_read(WindfallBuffer *b, uint64_t offset, void *dst, uint64_t n);
 /* Part of an 8-byte word, once the GPU is idle: the rest of the word stays as it is in VRAM. */
-static int managed_upload_part(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+static int managed_upload_part(WindfallBuffer *b, uint64_t start, uint64_t end) {
     uint8_t word[8];
     if (!private_read(b, start & ~7ull, word, 8)) return 0;
     memcpy(word + (start & 7), b->_host + start, end - start);
     return private_write(b, start & ~7ull, word, 8);
 }
-static int managed_upload_range(PectinPolarisBuffer *b, uint64_t start, uint64_t end) {
+static int managed_upload_range(WindfallBuffer *b, uint64_t start, uint64_t end) {
     int ok = 1;
     if (start & 7) {
         const uint64_t stop = MIN(end, (start + 7) & ~7ull);
@@ -1747,7 +1747,7 @@ static int managed_upload_range(PectinPolarisBuffer *b, uint64_t start, uint64_t
     return ok;
 }
 /* Before the GPU uses the buffer. Holds gpuLock. */
-static void managed_upload(PectinPolarisBuffer *b, BOOL fresh) {
+static void managed_upload(WindfallBuffer *b, BOOL fresh) {
     os_unfair_lock_lock(&gDirtyLock);
     const uint32_t count = b->_dirtyCount;
     __typeof__(b->_dirty) ranges = b->_dirty;
@@ -1779,7 +1779,7 @@ static void managed_upload(PectinPolarisBuffer *b, BOOL fresh) {
     free(ranges);
 }
 /* The host copy gets what the GPU wrote. Holds gpuLock. */
-static void managed_read_back(PectinPolarisBuffer *b) {
+static void managed_read_back(WindfallBuffer *b) {
     const uint64_t start = b->_gpuStart, end = b->_gpuEnd;
     if (end <= start) return;
     managed_upload(b, NO); /* the range may cover bytes the CPU changed since: they mustn't be lost */
@@ -1789,16 +1789,16 @@ static void managed_read_back(PectinPolarisBuffer *b) {
 }
 
 /* --- shared buffers nobody has asked the contents of --- */
-static BOOL unread_on(void) { /* PECTIN_POLARIS_UNREAD=0: read them back like any other, for comparisons */
+static BOOL unread_on(void) { /* WINDFALL_UNREAD=0: read them back like any other, for comparisons */
     static int on = -1;
-    if (on < 0) on = !getenv("PECTIN_POLARIS_UNREAD") || atoi(getenv("PECTIN_POLARIS_UNREAD"));
+    if (on < 0) on = !getenv("WINDFALL_UNREAD") || atoi(getenv("WINDFALL_UNREAD"));
     return on != 0;
 }
 /* The buffer whose _unread counts: a heap's block, or b itself. */
-static PectinPolarisBuffer *unread_root(PectinPolarisBuffer *b) { return b->_block ? b->_block : b; }
+static WindfallBuffer *unread_root(WindfallBuffer *b) { return b->_block ? b->_block : b; }
 /* A command buffer is about to use b: whether it is still unread, which then only -contents under gpuLock changes. */
-static BOOL unread_use(PectinPolarisBuffer *b) {
-    PectinPolarisBuffer *root = unread_root(b);
+static BOOL unread_use(WindfallBuffer *b) {
+    WindfallBuffer *root = unread_root(b);
     os_unfair_lock_lock(&gDirtyLock);
     root->_gpuUsed = YES;
     const BOOL unread = root->_unread;
@@ -1806,7 +1806,7 @@ static BOOL unread_use(PectinPolarisBuffer *b) {
     return unread;
 }
 /* First GPU use of an unread buffer: VRAM gets its initial bytes, zeros mostly. Queued before the commit's work. */
-static void unread_prepare(PectinPolarisBuffer *b) {
+static void unread_prepare(WindfallBuffer *b) {
     if (b->_vramSet) return;
     if (!b->_hostSet) {
         b->_vramSet = batch_fill(vram_mc(b->_offset), vram_mc(b->_offset + b->_allocLength), b->_allocLength, 0) != 0;
@@ -1818,8 +1818,8 @@ static void unread_prepare(PectinPolarisBuffer *b) {
     }
 }
 /* The host copy catches up, and is kept in step from now on. Holds gpuLock, outside a batch. */
-static void unread_take(PectinPolarisBuffer *b) {
-    PectinPolarisBuffer *root = unread_root(b);
+static void unread_take(WindfallBuffer *b) {
+    WindfallBuffer *root = unread_root(b);
     if (!root->_unread) return;
     const uint64_t start = root->_gpuStart, end = root->_gpuEnd;
     root->_gpuStart = root->_gpuEnd = 0;
@@ -1831,17 +1831,17 @@ static void unread_take(PectinPolarisBuffer *b) {
 }
 
 /* Read-only client memory above the aperture (a mmap'd model), for
- * PECTIN_POLARIS_VERIFY. Holds gpuLock or is set up before any commit. */
+ * WINDFALL_VERIFY. Holds gpuLock or is set up before any commit. */
 enum { kVerifyMax = 64 };
-static PectinPolarisBuffer *gVerifyBufs[kVerifyMax];
-static void verify_forget(PectinPolarisBuffer *b) {
+static WindfallBuffer *gVerifyBufs[kVerifyMax];
+static void verify_forget(WindfallBuffer *b) {
     for (int i = 0; i < kVerifyMax; ++i)
         if (gVerifyBufs[i] == b) gVerifyBufs[i] = nil;
 }
 
-static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *desc, NSUInteger offset, NSUInteger bytesPerRow);
+static id new_texture_on_buffer(WindfallBuffer *b, MTLTextureDescriptor *desc, NSUInteger offset, NSUInteger bytesPerRow);
 
-@implementation PectinPolarisBuffer
+@implementation WindfallBuffer
 - (void)dealloc {
     if (_readOnlyHost && _high) { /* only those are in gVerifyBufs */
         os_unfair_lock_lock(&gPol.gpuLock);
@@ -1880,7 +1880,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         os_unfair_lock_unlock(&gDirtyLock);
         return _host;
     }
-    PectinPolarisBuffer *root = unread_root(self);
+    WindfallBuffer *root = unread_root(self);
     if (!__atomic_load_n(&root->_unread, __ATOMIC_ACQUIRE)) return _host;
     os_unfair_lock_lock(&gDirtyLock);
     const BOOL used = root->_gpuUsed;
@@ -1956,8 +1956,8 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     const uint64_t h = hash_bytes_timed(_host, _hostBytes);
     if (_synced && h == _syncedHash) return;
     if (!fresh) gpu_wait_idle(); /* a command buffer still running may read the old contents */
-    static int ringOk = -1; /* PECTIN_POLARIS_RING=0: new buffers' uploads wait for the GPU as before (A/B) */
-    if (ringOk < 0) ringOk = !getenv("PECTIN_POLARIS_RING") || atoi(getenv("PECTIN_POLARIS_RING"));
+    static int ringOk = -1; /* WINDFALL_RING=0: new buffers' uploads wait for the GPU as before (A/B) */
+    if (ringOk < 0) ringOk = !getenv("WINDFALL_RING") || atoi(getenv("WINDFALL_RING"));
     if (fresh && ringOk && gHost.cpu && (_high || _hostBytes >= gHost.minBytes) && ring_upload(_offset, _host, _hostBytes)) {
         /* queued: copied by the GPU just before this commit's work */
         gStats.uploaded += _hostBytes;
@@ -1977,7 +1977,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
         else _gpuStart = MIN(_gpuStart, start), _gpuEnd = MAX(_gpuEnd, end);
         return;
     }
-    PectinPolarisBuffer *root = unread_root(self);
+    WindfallBuffer *root = unread_root(self);
     if (root->_unread) {
         const uint64_t at = _block ? _heapOffset : 0;
         gStats.unreadWritten += end - start;
@@ -2007,11 +2007,11 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     end = (end + 7) & ~7ull;
     if (end > _hostBytes) end = _hostBytes;
     if (end <= start) return;
-    PectinPolarisBuffer *block = _block ? _block : _chunkHash ? self : nil; /* a heap's block, or part of it */
+    WindfallBuffer *block = _block ? _block : _chunkHash ? self : nil; /* a heap's block, or part of it */
     const uint64_t blockAt = _block ? _heapOffset : 0;
     if (_high || (gHost.cpu && end - start >= gHost.minBytes)) {
         if (!stage_download(_host + start, _offset + start, end - start)) {
-            polaris_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
+            wf_log("staged readback of %llu bytes failed", (unsigned long long)(end - start));
             _synced = NO;
             if (_managed) _gpuStart = start, _gpuEnd = end;
             if (block) block_read_back(block, blockAt + start, blockAt + end, NO);
@@ -2045,7 +2045,7 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
     _syncedHash = h;
     _synced = YES;
 }
-POLARIS_FORWARDING("MTLBuffer", "MTLResource")
+WF_FORWARDING("MTLBuffer", "MTLResource")
 @end
 
 /* Whether any page of [p, p + n) is mapped writable in this process (llama.cpp
@@ -2071,13 +2071,13 @@ static BOOL host_range_writable(const void *p, uint64_t n) {
 
 /* preferHigh: GPU-only VRAM above the aperture first (private buffers, big
  * or read-only host-backed ones), else the aperture first. */
-static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger options, int preferHigh) {
+static WindfallBuffer *new_buffer(id device, NSUInteger length, NSUInteger options, int preferHigh) {
     if (!length || !gPol.ready) return nil;
     const uint64_t alloc = ((uint64_t)length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
     uint64_t offset = 0;
     int high = 0;
     if (!heap_alloc_any(alloc, preferHigh, &offset, &high)) return nil;
-    PectinPolarisBuffer *b = [[PectinPolarisBuffer alloc] init];
+    WindfallBuffer *b = [[WindfallBuffer alloc] init];
     b->_device = [device retain];
     b->_length = length;
     b->_allocLength = alloc;
@@ -2105,17 +2105,17 @@ static PectinPolarisBuffer *new_buffer(id device, NSUInteger length, NSUInteger 
  * (newTextureWithDescriptor:offset:bytesPerRow: of a buffer). Kernels reach it through a hardware descriptor made
  * here. Textures of their own have no host copy, whatever their storage mode: the CPU only gets at their texels
  * through replaceRegion: and getBytes:, which copy them. */
-@interface PectinPolarisTexture : NSObject {
+@interface WindfallTexture : NSObject {
 @public
     id _device;
     NSString *_label;
-    PectinPolarisBuffer *_buf;      /* retained */
+    WindfallBuffer *_buf;      /* retained */
     uint64_t _base;                 /* offset of the texture in _buf */
     struct paco_texture_layout _layout;
     struct paco_texture_view _view;
     uint32_t _desc[PACO_TEXTURE_BYTES / 4];
     NSUInteger _options, _usage, _bytesPerRow; /* _bytesPerRow: of a texture on a buffer, else 0 */
-    PectinPolarisTexture *_parent;  /* a view's (retained) */
+    WindfallTexture *_parent;  /* a view's (retained) */
     NSUInteger _parentLevel, _parentSlice;
 }
 @end
@@ -2148,9 +2148,9 @@ static BOOL texture_layout(MTLTextureDescriptor *desc, NSUInteger bytesPerRow, s
 }
 
 /* A texture at base in buf (retained), or nil. */
-static PectinPolarisTexture *new_texture_at(id device, MTLTextureDescriptor *desc, const struct paco_texture_layout *l,
-                                            PectinPolarisBuffer *buf, uint64_t base) {
-    PectinPolarisTexture *t = [[PectinPolarisTexture alloc] init];
+static WindfallTexture *new_texture_at(id device, MTLTextureDescriptor *desc, const struct paco_texture_layout *l,
+                                            WindfallBuffer *buf, uint64_t base) {
+    WindfallTexture *t = [[WindfallTexture alloc] init];
     t->_device = [device retain];
     t->_buf = [buf retain];
     t->_base = base;
@@ -2161,25 +2161,25 @@ static PectinPolarisTexture *new_texture_at(id device, MTLTextureDescriptor *des
     t->_view = (struct paco_texture_view){.format = l->format, .type = l->type, .levels = l->levels, .layers = l->layers,
                                           .swizzle = {z.red, z.green, z.blue, z.alpha}};
     if (!paco_texture_descriptor(l, &t->_view, vram_mc(buf->_offset + base), t->_desc)) {
-        fprintf(stderr, "PectinPolaris: no descriptor for a texture of format %u, type %u\n", l->format, l->type);
+        fprintf(stderr, "WindfallMetal: no descriptor for a texture of format %u, type %u\n", l->format, l->type);
         [t release];
         return nil;
     }
     return t;
 }
-static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *desc, NSUInteger offset, NSUInteger bytesPerRow) {
+static id new_texture_on_buffer(WindfallBuffer *b, MTLTextureDescriptor *desc, NSUInteger offset, NSUInteger bytesPerRow) {
     struct paco_texture_layout l;
     char err[200] = "";
     if (!desc || !bytesPerRow || !texture_layout(desc, bytesPerRow, &l, err, sizeof err)) {
-        fprintf(stderr, "PectinPolaris: texture on a buffer: %s\n", err[0] ? err : "no descriptor or bytesPerRow");
+        fprintf(stderr, "WindfallMetal: texture on a buffer: %s\n", err[0] ? err : "no descriptor or bytesPerRow");
         return nil;
     }
     if (offset % PACO_TEX_BASE_ALIGN || offset > b->_length || l.size > b->_length - offset) {
-        fprintf(stderr, "PectinPolaris: texture on a buffer: %llu bytes at %lu of %llu don't fit or aren't %d-byte aligned\n",
+        fprintf(stderr, "WindfallMetal: texture on a buffer: %llu bytes at %lu of %llu don't fit or aren't %d-byte aligned\n",
                 (unsigned long long)l.size, (unsigned long)offset, (unsigned long long)b->_length, PACO_TEX_BASE_ALIGN);
         return nil;
     }
-    PectinPolarisTexture *t = new_texture_at(b->_device, desc, &l, b, offset);
+    WindfallTexture *t = new_texture_at(b->_device, desc, &l, b, offset);
     if (!t) return nil;
     t->_options = b->_options;
     t->_bytesPerRow = bytesPerRow;
@@ -2188,27 +2188,27 @@ static id new_texture_on_buffer(PectinPolarisBuffer *b, MTLTextureDescriptor *de
 
 /* Byte offset in the texture's buffer of texel (x, y) of a slice; slice counts array layers, cube faces, or the planes
  * of a 3D texture, from the view's first. */
-static uint64_t texture_at(const PectinPolarisTexture *t, NSUInteger slice, NSUInteger level, uint64_t x, uint64_t y) {
+static uint64_t texture_at(const WindfallTexture *t, NSUInteger slice, NSUInteger level, uint64_t x, uint64_t y) {
     const uint32_t l = t->_view.first_level + (uint32_t)level;
     return t->_base + t->_layout.level[l].offset + (t->_view.first_layer + slice) * t->_layout.level[l].slice_bytes +
            y * t->_layout.level[l].pitch + x * t->_layout.bpp;
 }
-static uint32_t texture_pitch(const PectinPolarisTexture *t, NSUInteger level) {
+static uint32_t texture_pitch(const WindfallTexture *t, NSUInteger level) {
     return t->_layout.level[t->_view.first_level + level].pitch;
 }
-static MTLSize texture_size(const PectinPolarisTexture *t, NSUInteger level) {
+static MTLSize texture_size(const WindfallTexture *t, NSUInteger level) {
     const uint32_t l = t->_view.first_level + (uint32_t)level;
     return MTLSizeMake(mip_size(t->_layout.width, l), mip_size(t->_layout.height, l), mip_size(t->_layout.depth, l));
 }
 /* Whether a region is inside a level; says so on stderr if not. */
-static BOOL texture_has(const PectinPolarisTexture *t, NSUInteger slice, NSUInteger level, MTLOrigin o, MTLSize s) {
+static BOOL texture_has(const WindfallTexture *t, NSUInteger slice, NSUInteger level, MTLOrigin o, MTLSize s) {
     if (t && level < t->_view.levels && slice < t->_view.layers) {
         const MTLSize n = texture_size(t, level);
         if (o.x <= n.width && s.width <= n.width - o.x && o.y <= n.height && s.height <= n.height - o.y &&
             o.z <= n.depth && s.depth <= n.depth - o.z)
             return YES;
     }
-    fprintf(stderr, "PectinPolaris: texture region %lu,%lu,%lu %lux%lux%lu of slice %lu, level %lu is outside the texture\n",
+    fprintf(stderr, "WindfallMetal: texture region %lu,%lu,%lu %lux%lux%lu of slice %lu, level %lu is outside the texture\n",
             (unsigned long)o.x, (unsigned long)o.y, (unsigned long)o.z, (unsigned long)s.width, (unsigned long)s.height,
             (unsigned long)s.depth, (unsigned long)slice, (unsigned long)level);
     return NO;
@@ -2216,13 +2216,13 @@ static BOOL texture_has(const PectinPolarisTexture *t, NSUInteger slice, NSUInte
 
 /* The CPU's copies to and from a buffer without a host copy, which the GPU isn't using. Hold gpuLock; offset
  * 8-byte aligned. */
-static int private_write(PectinPolarisBuffer *b, uint64_t offset, const void *src, uint64_t n) {
+static int private_write(WindfallBuffer *b, uint64_t offset, const void *src, uint64_t n) {
     if (b->_high || (gHost.cpu && n >= gHost.minBytes)) return stage_upload(b->_offset + offset, src, n);
     vram_write_any(b->_offset + offset, src, n);
     vram_barrier();
     return 1;
 }
-static int private_read(PectinPolarisBuffer *b, uint64_t offset, void *dst, uint64_t n) {
+static int private_read(WindfallBuffer *b, uint64_t offset, void *dst, uint64_t n) {
     if (b->_high || (gHost.cpu && n >= gHost.minBytes)) return stage_download(dst, b->_offset + offset, n);
     vram_read_begin();
     vram_read_parallel(dst, b->_offset + offset, n);
@@ -2230,12 +2230,12 @@ static int private_read(PectinPolarisBuffer *b, uint64_t offset, void *dst, uint
 }
 
 /* replaceRegion: and getBytes: */
-static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger level, NSUInteger slice, void *bytes,
+static BOOL texture_cpu_copy(WindfallTexture *t, MTLRegion r, NSUInteger level, NSUInteger slice, void *bytes,
                              NSUInteger bytesPerRow, NSUInteger bytesPerImage, BOOL write) {
     if (!bytes || !r.size.width || !r.size.height || !r.size.depth || !texture_has(t, slice, level, r.origin, r.size)) return NO;
     const uint64_t rowBytes = (uint64_t)r.size.width * t->_layout.bpp, skip = (uint64_t)r.origin.x * t->_layout.bpp;
     const uint32_t pitch = texture_pitch(t, level);
-    PectinPolarisBuffer *b = t->_buf;
+    WindfallBuffer *b = t->_buf;
     if (write && b->_readOnlyHost) return NO;
     /* whole rows go at once; the texels around a narrower region are read first and written back */
     const BOOL whole = r.size.width == texture_size(t, level).width;
@@ -2265,11 +2265,11 @@ static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger le
     }
     os_unfair_lock_unlock(&gPol.gpuLock);
     free(tmp);
-    if (!ok) fprintf(stderr, "PectinPolaris: copying a texture region %s the CPU failed\n", write ? "from" : "to");
+    if (!ok) fprintf(stderr, "WindfallMetal: copying a texture region %s the CPU failed\n", write ? "from" : "to");
     return ok;
 }
 
-@implementation PectinPolarisTexture
+@implementation WindfallTexture
 - (void)dealloc {
     [_buf release];
     [_parent release];
@@ -2344,14 +2344,14 @@ static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger le
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format textureType:(NSUInteger)type levels:(NSRange)levels
                              slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)z {
     struct paco_texture_view v = {.format = (uint32_t)format, .type = (uint32_t)type, .swizzle = {z.red, z.green, z.blue, z.alpha}};
-    PectinPolarisTexture *t = nil;
+    WindfallTexture *t = nil;
     if (levels.location <= _view.levels && levels.length <= _view.levels - levels.location &&
         slices.location <= _view.layers && slices.length <= _view.layers - slices.location) {
         v.first_level = _view.first_level + (uint32_t)levels.location;
         v.levels = (uint32_t)levels.length;
         v.first_layer = _view.first_layer + (uint32_t)slices.location;
         v.layers = (uint32_t)slices.length;
-        t = [[PectinPolarisTexture alloc] init];
+        t = [[WindfallTexture alloc] init];
         if (paco_texture_descriptor(&_layout, &v, vram_mc(_buf->_offset + _base), t->_desc)) {
             t->_device = [_device retain];
             t->_buf = [_buf retain];
@@ -2368,7 +2368,7 @@ static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger le
         }
         [t release];
     }
-    fprintf(stderr, "PectinPolaris: no view of a format %u, type %u texture as format %lu, type %lu\n", _view.format, _view.type,
+    fprintf(stderr, "WindfallMetal: no view of a format %u, type %u texture as format %lu, type %lu\n", _view.format, _view.type,
             (unsigned long)format, (unsigned long)type);
     return nil;
 }
@@ -2379,17 +2379,17 @@ static BOOL texture_cpu_copy(PectinPolarisTexture *t, MTLRegion r, NSUInteger le
     return [self newTextureViewWithPixelFormat:format textureType:_view.type levels:NSMakeRange(0, _view.levels)
                                         slices:NSMakeRange(0, _view.layers)];
 }
-POLARIS_FORWARDING("MTLTexture", "MTLResource")
+WF_FORWARDING("MTLTexture", "MTLResource")
 @end
 
-@interface PectinPolarisSampler : NSObject {
+@interface WindfallSampler : NSObject {
 @public
     id _device;
     NSString *_label;
     struct paco_sampler _state;
 }
 @end
-@implementation PectinPolarisSampler
+@implementation WindfallSampler
 - (void)dealloc {
     [_label release];
     [_device release];
@@ -2401,14 +2401,14 @@ POLARIS_FORWARDING("MTLTexture", "MTLResource")
 }
 - (id)device { return _device; }
 - (NSString *)label { return _label; }
-POLARIS_FORWARDING("MTLSamplerState")
+WF_FORWARDING("MTLSamplerState")
 @end
 
 /* MTLHeap (MPSGraph allocates through heaps). A placement heap of private storage is a block of VRAM, and what is made
  * in it lies at the offset the app gives, so resources can share memory. Any other heap is a budget: each buffer or
  * texture is its own allocation, as from the device, and counts against the heap's size until it is freed or made
  * aliasable. */
-@interface PectinPolarisHeap : NSObject {
+@interface WindfallHeap : NSObject {
 @public
     id _device;
     NSString *_label;
@@ -2417,16 +2417,16 @@ POLARIS_FORWARDING("MTLSamplerState")
     NSUInteger _options; /* storage and CPU cache mode, as resource options */
     MTLHazardTrackingMode _hazard;
     MTLHeapType _type;
-    PectinPolarisBuffer *_block; /* the memory of a placement heap, else nil: buffers that overlap share it */
+    WindfallBuffer *_block; /* the memory of a placement heap, else nil: buffers that overlap share it */
 }
 @end
 static void heap_owner_uncount(id heap, uint64_t bytes) {
-    PectinPolarisHeap *h = heap;
+    WindfallHeap *h = heap;
     __atomic_fetch_sub(&h->_used, bytes, __ATOMIC_RELAXED);
 }
 /* length bytes of a heap; offset: where in a placement heap, or NSUIntegerMax. hostCopy: whether shared memory needs
  * its host copy (buffers do, textures don't). */
-static PectinPolarisBuffer *heap_take_quiet(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+static WindfallBuffer *heap_take_quiet(WindfallHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
     const uint64_t alloc = (length + kAlign - 1) & ~(uint64_t)(kAlign - 1);
     const BOOL placed = offset != NSUIntegerMax;
     if (!length || length > h->_size) return nil;
@@ -2436,10 +2436,10 @@ static PectinPolarisBuffer *heap_take_quiet(PectinPolarisHeap *h, uint64_t lengt
     /* the heap's storage mode wins over the options' */
     const NSUInteger kMode = (NSUInteger)0xf << MTLResourceStorageModeShift;
     const NSUInteger opts = (options & ~kMode) | (h->_options & kMode);
-    PectinPolarisBuffer *b;
+    WindfallBuffer *b;
     /* a texture has no host copy to keep in step with the block's, so in a shared heap it gets memory of its own */
     if (placed && h->_block && (hostCopy || !h->_block->_host)) {
-        b = [[PectinPolarisBuffer alloc] init];
+        b = [[WindfallBuffer alloc] init];
         b->_device = [h->_device retain];
         b->_length = length;
         b->_allocLength = MIN(alloc, h->_size - offset);
@@ -2463,32 +2463,32 @@ static PectinPolarisBuffer *heap_take_quiet(PectinPolarisHeap *h, uint64_t lengt
     __atomic_fetch_add(&h->_used, b->_allocLength, __ATOMIC_RELAXED);
     return b;
 }
-static PectinPolarisBuffer *heap_take(PectinPolarisHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
-    PectinPolarisBuffer *b = heap_take_quiet(h, length, options, offset, hostCopy);
+static WindfallBuffer *heap_take(WindfallHeap *h, uint64_t length, NSUInteger options, NSUInteger offset, BOOL hostCopy) {
+    WindfallBuffer *b = heap_take_quiet(h, length, options, offset, hostCopy);
     if (!b)
-        fprintf(stderr, "PectinPolaris: heap of %llu bytes (type %ld, options 0x%lx, %llu used): no room for %llu at %lld\n",
+        fprintf(stderr, "WindfallMetal: heap of %llu bytes (type %ld, options 0x%lx, %llu used): no room for %llu at %lld\n",
                 (unsigned long long)h->_size, (long)h->_type, (unsigned long)h->_options,
                 (unsigned long long)__atomic_load_n(&h->_used, __ATOMIC_RELAXED), (unsigned long long)length,
                 offset == NSUIntegerMax ? -1ll : (long long)offset);
     return b;
 }
 /* A texture of the device (heap nil) or of a heap. */
-static PectinPolarisTexture *new_texture(id device, PectinPolarisHeap *heap, MTLTextureDescriptor *desc, NSUInteger offset) {
+static WindfallTexture *new_texture(id device, WindfallHeap *heap, MTLTextureDescriptor *desc, NSUInteger offset) {
     struct paco_texture_layout l;
     char err[200] = "no descriptor";
     if (!desc || !gPol.ready || !texture_layout(desc, 0, &l, err, sizeof err)) {
-        fprintf(stderr, "PectinPolaris: texture: %s\n", err);
+        fprintf(stderr, "WindfallMetal: texture: %s\n", err);
         return nil;
     }
-    PectinPolarisBuffer *b = heap ? heap_take(heap, l.size, (NSUInteger)[desc resourceOptions], offset, NO)
+    WindfallBuffer *b = heap ? heap_take(heap, l.size, (NSUInteger)[desc resourceOptions], offset, NO)
                                   : new_buffer(device, (NSUInteger)l.size, MTLResourceStorageModePrivate, 1);
     if (!b) return nil;
-    PectinPolarisTexture *t = new_texture_at(device, desc, &l, b, 0);
+    WindfallTexture *t = new_texture_at(device, desc, &l, b, 0);
     if (t && heap) t->_options = b->_options;
     [b release];
     return t;
 }
-@implementation PectinPolarisHeap
+@implementation WindfallHeap
 - (void)dealloc {
     [_block release];
     [_label release];
@@ -2531,25 +2531,25 @@ static PectinPolarisTexture *new_texture(id device, PectinPolarisHeap *heap, MTL
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
     return new_texture(_device, self, desc, offset);
 }
-POLARIS_FORWARDING("MTLHeap", "MTLAllocation")
+WF_FORWARDING("MTLHeap", "MTLAllocation")
 @end
 
 /* ------------------------------------------------------------------------- */
 /* Command queue, command buffer, blit encoder                               */
 /* ------------------------------------------------------------------------- */
-typedef enum { OpFill, OpCopy, OpCopyRows, OpDispatch, OpSync } PolarisOpKind;
-struct PolarisDispatch;
+typedef enum { OpFill, OpCopy, OpCopyRows, OpDispatch, OpSync } WfOpKind;
+struct WfDispatch;
 typedef struct {
-    PolarisOpKind kind;
-    PectinPolarisBuffer *dst, *src; /* retained */
+    WfOpKind kind;
+    WindfallBuffer *dst, *src; /* retained */
     uint64_t dstOffset, srcOffset, length;
     uint32_t rows, dstPitch, srcPitch; /* OpCopyRows: rows of length bytes */
     uint8_t value;
-    struct PolarisDispatch *dispatch; /* OpDispatch: owned */
-} PolarisOp;
-static void free_dispatch(struct PolarisDispatch *d);
+    struct WfDispatch *dispatch; /* OpDispatch: owned */
+} WfOp;
+static void free_dispatch(struct WfDispatch *d);
 
-@interface PectinPolarisCommandQueue : NSObject {
+@interface WindfallCommandQueue : NSObject {
 @public
     id _device;
     NSString *_label;
@@ -2562,11 +2562,11 @@ static void free_dispatch(struct PolarisDispatch *d);
 }
 @end
 
-@interface PectinPolarisCommandBuffer : NSObject {
+@interface WindfallCommandBuffer : NSObject {
 @public
-    PectinPolarisCommandQueue *_queue;
+    WindfallCommandQueue *_queue;
     NSString *_label;
-    PolarisOp *_ops;
+    WfOp *_ops;
     uint32_t _opCount, _opCap;
     NSMutableArray *_completedHandlers, *_scheduledHandlers;
     MTLCommandBufferStatus _status;
@@ -2578,12 +2578,12 @@ static void free_dispatch(struct PolarisDispatch *d);
     BOOL _pending;
     NSMutableDictionary *_userDictionary; /* MPS keeps per-command-buffer state here (made on first use) */
 }
-- (void)addOp:(PolarisOp)op;
+- (void)addOp:(WfOp)op;
 @end
 
-@interface PectinPolarisBlitEncoder : NSObject {
+@interface WindfallBlitEncoder : NSObject {
 @public
-    PectinPolarisCommandBuffer *_cb; /* not retained: the command buffer outlives encoding */
+    WindfallCommandBuffer *_cb; /* not retained: the command buffer outlives encoding */
     NSString *_label;
 }
 @end
@@ -2594,7 +2594,7 @@ static CFTimeInterval host_seconds(void) {
     return (double)mach_absolute_time() * tb.numer / tb.denom * 1e-9;
 }
 
-@implementation PectinPolarisBlitEncoder
+@implementation WindfallBlitEncoder
 - (void)dealloc {
     [_label release];
     [super dealloc];
@@ -2614,35 +2614,35 @@ static CFTimeInterval host_seconds(void) {
  * 4 GiB for a 131072-token context, which cleared nothing. */
 enum { kBlitPiece = 1u << 30 };
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
-    PectinPolarisBuffer *b = buffer;
+    WindfallBuffer *b = buffer;
     if (!b || !range.length || range.location + range.length > b->_length) return;
     for (NSUInteger at = 0; at < range.length; at += kBlitPiece)
-        [_cb addOp:(PolarisOp){.kind = OpFill, .dst = [b retain], .dstOffset = range.location + at,
+        [_cb addOp:(WfOp){.kind = OpFill, .dst = [b retain], .dstOffset = range.location + at,
                                .length = range.length - at < kBlitPiece ? range.length - at : kBlitPiece, .value = value}];
 }
 - (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so toBuffer:(id)dst destinationOffset:(NSUInteger)dO
                   size:(NSUInteger)size {
-    PectinPolarisBuffer *s = src, *d = dst;
+    WindfallBuffer *s = src, *d = dst;
     if (!s || !d || !size || so + size > s->_length || dO + size > d->_length) return;
     for (NSUInteger at = 0; at < size; at += kBlitPiece)
-        [_cb addOp:(PolarisOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO + at, .srcOffset = so + at,
+        [_cb addOp:(WfOp){.kind = OpCopy, .dst = [d retain], .src = [s retain], .dstOffset = dO + at, .srcOffset = so + at,
                                .length = size - at < kBlitPiece ? size - at : kBlitPiece}];
 }
 /* Rows of bytes between two buffers, in pieces whose offsets stay well inside the copy kernel's 32 bits. */
-- (void)copyRows:(uint64_t)rows of:(uint64_t)rowBytes from:(PectinPolarisBuffer *)src at:(uint64_t)so pitch:(uint64_t)srcPitch
-              to:(PectinPolarisBuffer *)dst at:(uint64_t)dO pitch:(uint64_t)dstPitch {
+- (void)copyRows:(uint64_t)rows of:(uint64_t)rowBytes from:(WindfallBuffer *)src at:(uint64_t)so pitch:(uint64_t)srcPitch
+              to:(WindfallBuffer *)dst at:(uint64_t)dO pitch:(uint64_t)dstPitch {
     const uint64_t pitch = srcPitch > dstPitch ? srcPitch : dstPitch;
     const uint64_t most = pitch > (1u << 30) ? 1 : pitch ? (1u << 30) / pitch : rows;
     for (uint64_t at = 0; at < rows; at += most) {
         const uint64_t n = rows - at < most ? rows - at : most;
-        [_cb addOp:(PolarisOp){.kind = OpCopyRows, .dst = [dst retain], .src = [src retain], .dstOffset = dO + at * dstPitch,
+        [_cb addOp:(WfOp){.kind = OpCopyRows, .dst = [dst retain], .src = [src retain], .dstOffset = dO + at * dstPitch,
                                .srcOffset = so + at * srcPitch, .length = rowBytes, .rows = (uint32_t)n,
                                .dstPitch = n > 1 ? (uint32_t)dstPitch : 0, .srcPitch = n > 1 ? (uint32_t)srcPitch : 0}];
     }
 }
 /* A texture region to or from a buffer. */
-- (void)copyTexture:(PectinPolarisTexture *)t slice:(NSUInteger)slice level:(NSUInteger)level origin:(MTLOrigin)o
-               size:(MTLSize)size buffer:(PectinPolarisBuffer *)b offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
+- (void)copyTexture:(WindfallTexture *)t slice:(NSUInteger)slice level:(NSUInteger)level origin:(MTLOrigin)o
+               size:(MTLSize)size buffer:(WindfallBuffer *)b offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
       bytesPerImage:(NSUInteger)bytesPerImage toTexture:(BOOL)toTexture {
     if (!size.width || !size.height || !size.depth) return;
     if (!b || !texture_has(t, slice, level, o, size)) {
@@ -2652,7 +2652,7 @@ enum { kBlitPiece = 1u << 30 };
     const uint64_t rowBytes = (uint64_t)size.width * t->_layout.bpp;
     const uint64_t last = (uint64_t)(size.depth - 1) * bytesPerImage + (uint64_t)(size.height - 1) * bytesPerRow + rowBytes;
     if (offset > b->_length || last > b->_length - offset) {
-        fprintf(stderr, "PectinPolaris: blit between a texture and a buffer: %llu bytes at %lu are outside the buffer's %llu\n",
+        fprintf(stderr, "WindfallMetal: blit between a texture and a buffer: %llu bytes at %lu are outside the buffer's %llu\n",
                 (unsigned long long)last, (unsigned long)offset, (unsigned long long)b->_length);
         _cb->_encodeFailed = YES;
         return;
@@ -2694,7 +2694,7 @@ enum { kBlitPiece = 1u << 30 };
 - (void)copyFromTexture:(id)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so
              sourceSize:(MTLSize)size toTexture:(id)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
       destinationOrigin:(MTLOrigin)dO {
-    PectinPolarisTexture *s = src, *d = dst;
+    WindfallTexture *s = src, *d = dst;
     if (!size.width || !size.height || !size.depth) return;
     if (!texture_has(s, ss, sl, so, size) || !texture_has(d, ds, dl, dO, size) || s->_layout.bpp != d->_layout.bpp) {
         _cb->_encodeFailed = YES;
@@ -2710,14 +2710,14 @@ enum { kBlitPiece = 1u << 30 };
     const MTLOrigin zero = {0, 0, 0};
     for (NSUInteger l = 0; l < levels; ++l)
         for (NSUInteger i = 0; i < slices; ++i) {
-            const MTLSize size = src && sl + l < ((PectinPolarisTexture *)src)->_view.levels ? texture_size(src, sl + l)
+            const MTLSize size = src && sl + l < ((WindfallTexture *)src)->_view.levels ? texture_size(src, sl + l)
                                                                                              : MTLSizeMake(1, 1, 1);
             [self copyFromTexture:src sourceSlice:ss + i sourceLevel:sl + l sourceOrigin:zero sourceSize:size toTexture:dst
                  destinationSlice:ds + i destinationLevel:dl + l destinationOrigin:zero];
         }
 }
 - (void)copyFromTexture:(id)src toTexture:(id)dst {
-    PectinPolarisTexture *s = src, *d = dst;
+    WindfallTexture *s = src, *d = dst;
     if (!s || !d) return;
     /* the levels of the larger texture that the other one's largest matches, and on */
     NSUInteger sl = 0, dl = 0;
@@ -2728,14 +2728,14 @@ enum { kBlitPiece = 1u << 30 };
 }
 - (void)generateMipmapsForTexture:(id)t {
     (void)t;
-    fprintf(stderr, "PectinPolaris: generateMipmapsForTexture: is not supported\n");
+    fprintf(stderr, "WindfallMetal: generateMipmapsForTexture: is not supported\n");
     _cb->_encodeFailed = YES;
 }
 /* Only managed buffers wait for it; textures of their own are read from VRAM by getBytes:. */
 - (void)synchronizeResource:(id)resource {
-    PectinPolarisBuffer *b = [resource isKindOfClass:[PectinPolarisTexture class]] ? ((PectinPolarisTexture *)resource)->_buf
+    WindfallBuffer *b = [resource isKindOfClass:[WindfallTexture class]] ? ((WindfallTexture *)resource)->_buf
                                                                                    : resource;
-    if (b && b->_managed) [_cb addOp:(PolarisOp){.kind = OpSync, .dst = [b retain]}];
+    if (b && b->_managed) [_cb addOp:(WfOp){.kind = OpSync, .dst = [b retain]}];
 }
 - (void)synchronizeTexture:(id)t slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)slice;
@@ -2752,7 +2752,7 @@ enum { kBlitPiece = 1u << 30 };
 - (void)updateFence:(id)fence { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
 - (void)endEncoding { _cb->_encoding = NO; }
-POLARIS_FORWARDING("MTLBlitCommandEncoder", "MTLCommandEncoder")
+WF_FORWARDING("MTLBlitCommandEncoder", "MTLCommandEncoder")
 @end
 
 /* ------------------------------------------------------------------------- */
@@ -2765,11 +2765,11 @@ typedef struct {
     struct paco_header h;
     uint32_t tgLen[PACO_MAX_TG_BUFFERS]; /* setThreadgroupMemoryLength: lengths it was compiled for */
     uint64_t codeOffset, codeBytes; /* heap allocation */
-} PolarisVariant;
+} WfVariant;
 
 static pthread_mutex_t gCompileLock = PTHREAD_MUTEX_INITIALIZER; /* paco_compile isn't thread-safe */
 
-@interface PectinPolarisComputePipeline : NSObject {
+@interface WindfallComputePipeline : NSObject {
 @public
     id _device;
     NSString *_label;
@@ -2777,7 +2777,7 @@ static pthread_mutex_t gCompileLock = PTHREAD_MUTEX_INITIALIZER; /* paco_compile
     struct mf_air_linked_function *_linked; /* the descriptor's linkedFunctions, copied */
     uint32_t _linkedCount;
     char *_name;
-    PolarisVariant _variants[kMaxVariants];
+    WfVariant _variants[kMaxVariants];
     uint32_t _variantCount;
     NSUInteger _maxThreads;
     uint32_t _lds;
@@ -2787,7 +2787,7 @@ static pthread_mutex_t gCompileLock = PTHREAD_MUTEX_INITIALIZER; /* paco_compile
 
 /* VRAM for a variant's code, filled: in the CPU's aperture, or (when buffers filled it: Geekbench) above it
  * through staging. */
-static int code_alloc(PolarisVariant *v, const struct paco_kernel *k) {
+static int code_alloc(WfVariant *v, const struct paco_kernel *k) {
     if (heap_alloc(v->codeBytes, &v->codeOffset)) {
         for (uint32_t i = 0; i < k->h.code_dw; ++i) *vram32(v->codeOffset + 4u * i) = k->code[i];
         vram_barrier();
@@ -2804,10 +2804,10 @@ static int code_alloc(PolarisVariant *v, const struct paco_kernel *k) {
 
 /* Copies a compiled kernel into VRAM as the pipeline's next variant (under gCompileLock). NULL with a
  * reason in err if it can't run. */
-static const PolarisVariant *install_variant(PectinPolarisComputePipeline *p, const struct paco_kernel *k,
+static const WfVariant *install_variant(WindfallComputePipeline *p, const struct paco_kernel *k,
                                              const uint32_t *tgLen, CFTimeInterval t0, char *err, size_t errlen) {
     const uint32_t *l = k->h.local;
-    PolarisVariant v = {.h = k->h, .codeBytes = ((uint64_t)k->h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
+    WfVariant v = {.h = k->h, .codeBytes = ((uint64_t)k->h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
     if (tgLen) memcpy(v.tgLen, tgLen, sizeof v.tgLen);
     p->_tgMask = k->tg_mask;
     if (k->h.scratch_bytes_per_wave) {
@@ -2822,7 +2822,7 @@ static const PolarisVariant *install_variant(PectinPolarisComputePipeline *p, co
         snprintf(err, errlen, "%s: out of VRAM for the kernel's code", p->_name);
     } else {
         p->_variants[p->_variantCount] = v;
-        polaris_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
+        wf_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
                     l[0], l[1], l[2], k->h.code_dw, k->h.num_sgprs, k->h.num_vgprs, k->h.lds_bytes,
                     (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
         return &p->_variants[p->_variantCount++];
@@ -2839,14 +2839,14 @@ static void dump_file(const char *path, const void *bytes, size_t n) {
 
 /* The variant for a threadgroup size, compiled on first use. NULL with a
  * reason in err if it doesn't compile. */
-static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, const uint32_t local[3],
+static const WfVariant *pipeline_variant(WindfallComputePipeline *p, const uint32_t local[3],
                                               const uint32_t *tgLenIn, char *err, size_t errlen) {
     pthread_mutex_lock(&gCompileLock);
     /* only the kernel's own threadgroup buffers matter, rounded as laid out */
     uint32_t tgLen[PACO_MAX_TG_BUFFERS] = {0};
     for (uint32_t i = 0; tgLenIn && i < PACO_MAX_TG_BUFFERS; ++i)
         if (p->_tgMask & (1u << i)) tgLen[i] = (tgLenIn[i] + 15u) & ~15u;
-    const PolarisVariant *found = NULL;
+    const WfVariant *found = NULL;
     for (uint32_t i = 0; i < p->_variantCount && !found; ++i)
         if (!memcmp(p->_variants[i].h.local, local, sizeof(uint32_t) * 3) &&
             !memcmp(p->_variants[i].tgLen, tgLen, sizeof tgLen))
@@ -2863,14 +2863,14 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     }
     struct paco_kernel k = {0};
     const CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-    polaris_log("compiling %s for %ux%ux%u", p->_name, local[0], local[1], local[2]);
+    wf_log("compiling %s for %ux%ux%u", p->_name, local[0], local[1], local[2]);
     const unsigned l[3] = {local[0], local[1], local[2]};
-    /* PECTIN_POLARIS_DUMP=substring (debug): prints the code of matching kernels as hex words */
-    const char *dump = getenv("PECTIN_POLARIS_DUMP");
-    /* PECTIN_POLARIS_DUMP_IR=1 with it: also NIR and ACO's code, on stdout */
-    const bool ir = dump && strstr(p->_name, dump) && getenv("PECTIN_POLARIS_DUMP_IR");
-    /* and its AIR, for pectin-aco, also if it doesn't compile: PECTIN_POLARIS_DUMP_AIR=directory */
-    const char *dir = dump && strstr(p->_name, dump) ? getenv("PECTIN_POLARIS_DUMP_AIR") : NULL;
+    /* WINDFALL_DUMP=substring (debug): prints the code of matching kernels as hex words */
+    const char *dump = getenv("WINDFALL_DUMP");
+    /* WINDFALL_DUMP_IR=1 with it: also NIR and ACO's code, on stdout */
+    const bool ir = dump && strstr(p->_name, dump) && getenv("WINDFALL_DUMP_IR");
+    /* and its AIR, for windfall-aco, also if it doesn't compile: WINDFALL_DUMP_AIR=directory */
+    const char *dir = dump && strstr(p->_name, dump) ? getenv("WINDFALL_DUMP_AIR") : NULL;
     if (dir) {
         char path[512];
         snprintf(path, sizeof path, "%s/%s-%ux%ux%u-tg%u.air", dir, p->_name, l[0], l[1], l[2], tgLen[0]);
@@ -2883,10 +2883,10 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     if (paco_compile_linked([p->_air bytes], [p->_air length], p->_name, p->_linked, p->_linkedCount, l, tgLen, ir, ir,
                             &k, err, errlen)) {
         if (dump && strstr(p->_name, dump)) {
-            fprintf(stderr, "[PectinPolaris] DUMP %s %ux%ux%u rsrc1 0x%08x rsrc2 0x%08x, %u dwords\n", p->_name, l[0], l[1],
+            fprintf(stderr, "[WindfallMetal] DUMP %s %ux%ux%u rsrc1 0x%08x rsrc2 0x%08x, %u dwords\n", p->_name, l[0], l[1],
                     l[2], k.h.rsrc1, k.h.rsrc2, k.h.code_dw);
             for (uint32_t i = 0; i < k.h.code_dw; i += 8) {
-                fprintf(stderr, "[PectinPolaris] CODE");
+                fprintf(stderr, "[WindfallMetal] CODE");
                 for (uint32_t j = i; j < i + 8 && j < k.h.code_dw; ++j) fprintf(stderr, " %08x", k.code[j]);
                 fprintf(stderr, "\n");
             }
@@ -2898,7 +2898,7 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
     return found;
 }
 
-@implementation PectinPolarisComputePipeline
+@implementation WindfallComputePipeline
 - (void)dealloc {
     gpu_wait_idle();
     for (uint32_t i = 0; i < _variantCount; ++i) heap_free(_variants[i].codeOffset, _variants[i].codeBytes);
@@ -2927,7 +2927,7 @@ static const PolarisVariant *pipeline_variant(PectinPolarisComputePipeline *p, c
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { (void)d; return 0; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
-POLARIS_FORWARDING("MTLComputePipelineState")
+WF_FORWARDING("MTLComputePipelineState")
 @end
 
 static NSError *library_error(const char *msg) {
@@ -2937,7 +2937,7 @@ static NSError *library_error(const char *msg) {
 
 /* Keeps the visible functions a pipeline links, for the variants compiled later. One without AIR stops the
  * pipeline only if the kernel calls it. */
-static void copy_linked_functions(PectinPolarisComputePipeline *p, id linked) {
+static void copy_linked_functions(WindfallComputePipeline *p, id linked) {
     NSArray *lists[2] = {[linked functions], [linked privateFunctions]};
     const NSUInteger n = [lists[0] count] + [lists[1] count];
     if (!n || !(p->_linked = calloc(n, sizeof *p->_linked))) return;
@@ -2955,7 +2955,7 @@ static void copy_linked_functions(PectinPolarisComputePipeline *p, id linked) {
                 f->bitcode = copy;
                 f->size = [bc length];
             } else {
-                polaris_log("linked function %s (%s) has no AIR", f->name, object_getClassName(fn));
+                wf_log("linked function %s (%s) has no AIR", f->name, object_getClassName(fn));
             }
         }
 }
@@ -2963,7 +2963,7 @@ static void copy_linked_functions(PectinPolarisComputePipeline *p, id linked) {
 /* A pipeline for an AIR kernel function, compiled for 64x1x1 to check it
  * (and to size maxTotalThreadsPerThreadgroup); other sizes compile when
  * dispatched. linked: the descriptor's linkedFunctions, or nil. descMax: its maxTotalThreadsPerThreadgroup, or 0. */
-static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, id linked, NSString *label,
+static WindfallComputePipeline *new_compute_pipeline(id device, id fn, id linked, NSString *label,
                                                           NSUInteger descMax, NSError **error) {
     char err[400] = "";
     NSString *nm = fn && [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
@@ -2974,18 +2974,18 @@ static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, id l
         if (error) *error = library_error(err);
         return nil;
     }
-    PectinPolarisComputePipeline *p = [[PectinPolarisComputePipeline alloc] init];
+    WindfallComputePipeline *p = [[WindfallComputePipeline alloc] init];
     p->_device = [device retain];
     p->_label = [label copy];
     p->_air = [[NSData alloc] initWithBytes:[bc bytes] length:[bc length]];
     p->_name = strdup([nm UTF8String]);
     copy_linked_functions(p, linked);
     static const uint32_t kProbe[3] = {64, 1, 1};
-    const PolarisVariant *v = pipeline_variant(p, kProbe, NULL, err, sizeof err);
+    const WfVariant *v = pipeline_variant(p, kProbe, NULL, err, sizeof err);
     if (!v) {
-        fprintf(stderr, "PectinPolaris: %s\n", err);
+        fprintf(stderr, "WindfallMetal: %s\n", err);
         for (uint32_t i = 0; i < p->_linkedCount; ++i)
-            fprintf(stderr, "PectinPolaris:   links %s (%zu bytes of AIR)\n", p->_linked[i].name, p->_linked[i].size);
+            fprintf(stderr, "WindfallMetal:   links %s (%zu bytes of AIR)\n", p->_linked[i].name, p->_linked[i].size);
         if (error) *error = library_error(err);
         [p release];
         return nil;
@@ -3008,20 +3008,20 @@ static PectinPolarisComputePipeline *new_compute_pipeline(id device, id fn, id l
 /* A dispatch as encoded: the pipeline variant, grid, and what each Metal
  * buffer slot held. */
 enum { kSlots = 31 };
-struct PolarisDispatch {
-    PectinPolarisComputePipeline *pso; /* retained */
-    const PolarisVariant *variant;
+struct WfDispatch {
+    WindfallComputePipeline *pso; /* retained */
+    const WfVariant *variant;
     uint32_t groups[3], partial[3];
-    PectinPolarisBuffer *buf[kSlots]; /* retained */
+    WindfallBuffer *buf[kSlots]; /* retained */
     uint64_t off[kSlots];
     uint8_t *bytes[kSlots];           /* setBytes: copies */
     uint32_t len[kSlots];
-    PectinPolarisTexture *tex[PACO_TEXTURE_SLOTS]; /* retained; only those the kernel uses */
-    PolarisImages *images; /* NULL if the kernel uses no textures */
+    WindfallTexture *tex[PACO_TEXTURE_SLOTS]; /* retained; only those the kernel uses */
+    WfImages *images; /* NULL if the kernel uses no textures */
     uint64_t tableMc; /* binding table of the last recording (debug output) */
     BOOL concurrent;  /* may overlap the dispatch before it (concurrent encoder, no barrier between) */
 };
-static void free_dispatch(struct PolarisDispatch *d) {
+static void free_dispatch(struct WfDispatch *d) {
     if (!d) return;
     for (uint32_t i = 0; i < kSlots; ++i) {
         [d->buf[i] release];
@@ -3034,44 +3034,44 @@ static void free_dispatch(struct PolarisDispatch *d) {
 }
 
 /* Uploads what a dispatch reads; holds gpuLock. */
-static void prepare_dispatch(const PolarisOp *op) {
+static void prepare_dispatch(const WfOp *op) {
     for (uint32_t s = 0; s < kSlots; ++s) [op->dispatch->buf[s] prepareForGPU];
     for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s)
         if (op->dispatch->tex[s]) [op->dispatch->tex[s]->_buf prepareForGPU];
 }
 /* Adds the dispatch to the batch; holds gpuLock. */
-static int record_dispatch(const PolarisOp *op) {
+static int record_dispatch(const WfOp *op) {
     static const uint32_t kNone[3] = {0, 0, 0};
-    const struct PolarisDispatch *d = op->dispatch;
+    const struct WfDispatch *d = op->dispatch;
     uint64_t need = arena_need(d->images ? PACO_TABLE_MAX_BYTES : PACO_TABLE_SLOTS * PACO_TABLE_ENTRY_BYTES);
     for (uint32_t s = 0; s < kSlots; ++s)
         if (!d->buf[s] && d->bytes[s]) need += arena_need(d->len[s]);
     if (!batch_reserve(need)) return 0;
-    PolarisBinding table[PACO_TABLE_SLOTS];
+    WfBinding table[PACO_TABLE_SLOTS];
     memset(table, 0, sizeof table);
     for (uint32_t s = 0; s < kSlots; ++s) {
         if (d->buf[s]) {
-            table[s] = (PolarisBinding){vram_mc(d->buf[s]->_offset + d->off[s]), (uint32_t)(d->buf[s]->_length - d->off[s])};
+            table[s] = (WfBinding){vram_mc(d->buf[s]->_offset + d->off[s]), (uint32_t)(d->buf[s]->_length - d->off[s])};
             /* Read back only what the kernel may store to: a read-only
              * slot can be the client's read-only memory (llama.cpp wraps
              * its mmap'd model file with newBufferWithBytesNoCopy:). */
             if (d->variant->h.write_mask & (1u << s)) [d->buf[s] willWriteFrom:d->off[s] to:d->buf[s]->_length];
         } else if (d->bytes[s]) {
-            table[s] = (PolarisBinding){arena_put(d->bytes[s], d->len[s]), d->len[s]};
+            table[s] = (WfBinding){arena_put(d->bytes[s], d->len[s]), d->len[s]};
         }
     }
     for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s) {
-        const PectinPolarisTexture *t = d->tex[s];
+        const WindfallTexture *t = d->tex[s];
         if (t && (d->variant->h.texture_write_mask & (1u << s))) [t->_buf willWriteFrom:t->_base to:t->_base + t->_layout.size];
     }
     const uint32_t *partial = d->partial[0] | d->partial[1] | d->partial[2] ? d->partial : kNone;
     gTsNext = d->pso->_name;
-    /* debug: PECTIN_POLARIS_CONCURRENT_ONLY=name,name: only a dispatch of a
+    /* debug: WINDFALL_CONCURRENT_ONLY=name,name: only a dispatch of a
      * kernel whose name contains one of these may overlap, and only one
      * that also matched before it */
     static const char *only = (const char *)-1;
     static int prevMatched;
-    if (only == (const char *)-1) only = getenv("PECTIN_POLARIS_CONCURRENT_ONLY");
+    if (only == (const char *)-1) only = getenv("WINDFALL_CONCURRENT_ONLY");
     int overlap = d->concurrent;
     if (only) {
         int match = 0;
@@ -3089,10 +3089,10 @@ static int record_dispatch(const PolarisOp *op) {
         overlap = overlap && match && prevMatched;
         prevMatched = match;
     }
-    /* debug: PECTIN_POLARIS_CONCURRENT_LOG=N prints the first N overlapping pairs */
+    /* debug: WINDFALL_CONCURRENT_LOG=N prints the first N overlapping pairs */
     static int logLeft = -1;
     static const char *prevName;
-    if (logLeft < 0) logLeft = getenv("PECTIN_POLARIS_CONCURRENT_LOG") ? atoi(getenv("PECTIN_POLARIS_CONCURRENT_LOG")) : 0;
+    if (logLeft < 0) logLeft = getenv("WINDFALL_CONCURRENT_LOG") ? atoi(getenv("WINDFALL_CONCURRENT_LOG")) : 0;
     static char prevSlots[256];
     if (logLeft > 0) { /* formatting the addresses for every dispatch took 6% of llama.cpp's time per token */
         char slots[256];
@@ -3102,7 +3102,7 @@ static int record_dispatch(const PolarisOp *op) {
             sl += snprintf(slots + sl, sizeof slots - sl, " %u:%llx", s, (unsigned long long)table[s].addr);
         if (overlap) {
             logLeft--;
-            fprintf(stderr, "[PectinPolaris] overlap %s [%s] -> %s [%s] groups %ux%ux%u local %ux%ux%u\n",
+            fprintf(stderr, "[WindfallMetal] overlap %s [%s] -> %s [%s] groups %ux%ux%u local %ux%ux%u\n",
                     prevName ? prevName : "?", prevSlots, d->pso->_name, slots, d->groups[0], d->groups[1], d->groups[2],
                     d->variant->h.local[0], d->variant->h.local[1], d->variant->h.local[2]);
         }
@@ -3110,29 +3110,29 @@ static int record_dispatch(const PolarisOp *op) {
         memcpy(prevSlots, slots, sizeof slots);
     }
     gDispatchConcurrent = overlap;
-    ((struct PolarisDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->images, d->groups, partial);
+    ((struct WfDispatch *)d)->tableMc = batch_dispatch(d->variant->codeOffset, &d->variant->h, table, d->images, d->groups, partial);
     gDispatchConcurrent = 0;
     return 1;
 }
 
-@interface PectinPolarisComputeEncoder : NSObject {
+@interface WindfallComputeEncoder : NSObject {
 @public
-    PectinPolarisCommandBuffer *_cb; /* not retained, as the blit encoder */
+    WindfallCommandBuffer *_cb; /* not retained, as the blit encoder */
     NSString *_label;
-    PectinPolarisComputePipeline *_pso;
-    PectinPolarisBuffer *_buf[kSlots];
+    WindfallComputePipeline *_pso;
+    WindfallBuffer *_buf[kSlots];
     uint64_t _off[kSlots];
     uint8_t *_bytes[kSlots];
     uint32_t _len[kSlots];
     uint32_t _tgLen[PACO_MAX_TG_BUFFERS];
-    PectinPolarisTexture *_tex[PACO_TEXTURE_SLOTS];
+    WindfallTexture *_tex[PACO_TEXTURE_SLOTS];
     struct paco_sampler _smp[PACO_SAMPLER_SLOTS]; /* zeros: none, nearest and clamped to the edge */
     BOOL _concurrent; /* MTLDispatchTypeConcurrent */
     BOOL _overlapOK;  /* the next dispatch may overlap the previous one (no barrier since) */
 }
 @end
 
-@implementation PectinPolarisComputeEncoder
+@implementation WindfallComputeEncoder
 - (void)dealloc {
     for (uint32_t i = 0; i < kSlots; ++i) {
         [_buf[i] release];
@@ -3193,7 +3193,7 @@ static int record_dispatch(const PolarisOp *op) {
 }
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index {
     if (index >= PACO_TEXTURE_SLOTS) {
-        if (texture) fprintf(stderr, "PectinPolaris: texture index %lu: only %u are supported\n", (unsigned long)index, PACO_TEXTURE_SLOTS);
+        if (texture) fprintf(stderr, "WindfallMetal: texture index %lu: only %u are supported\n", (unsigned long)index, PACO_TEXTURE_SLOTS);
         return;
     }
     [texture retain];
@@ -3205,7 +3205,7 @@ static int record_dispatch(const PolarisOp *op) {
 }
 - (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index {
     if (index >= PACO_SAMPLER_SLOTS) return;
-    if (sampler) _smp[index] = ((PectinPolarisSampler *)sampler)->_state;
+    if (sampler) _smp[index] = ((WindfallSampler *)sampler)->_state;
     else memset(&_smp[index], 0, sizeof _smp[index]);
 }
 - (void)setSamplerState:(id)sampler lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)index {
@@ -3227,7 +3227,7 @@ static int record_dispatch(const PolarisOp *op) {
 - (void)encodeGroups:(const uint32_t[3])groups partial:(const uint32_t[3])partial local:(MTLSize)tg {
     char err[400] = "";
     const uint32_t local[3] = {(uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth};
-    const PolarisVariant *v = NULL;
+    const WfVariant *v = NULL;
     if (!_pso) {
         snprintf(err, sizeof err, "dispatch without a compute pipeline state");
     } else if (!local[0] || !local[1] || !local[2] || (NSUInteger)local[0] * local[1] * local[2] > _pso->_maxThreads) {
@@ -3238,11 +3238,11 @@ static int record_dispatch(const PolarisOp *op) {
     }
     if (!groups[0] || !groups[1] || !groups[2]) return; /* an empty grid does nothing */
     if (!v) {
-        fprintf(stderr, "PectinPolaris: %s\n", err);
+        fprintf(stderr, "WindfallMetal: %s\n", err);
         _cb->_encodeFailed = YES;
         return;
     }
-    struct PolarisDispatch *d = calloc(1, sizeof *d);
+    struct WfDispatch *d = calloc(1, sizeof *d);
     d->pso = [_pso retain];
     d->variant = v;
     memcpy(d->groups, groups, sizeof d->groups);
@@ -3269,7 +3269,7 @@ static int record_dispatch(const PolarisOp *op) {
         for (uint32_t i = 0; i < PACO_SAMPLER_SLOTS; ++i)
             if (v->h.sampler_mask & (1u << i)) paco_sampler_descriptor(&_smp[i], d->images->sampler[i]);
     }
-    [_cb addOp:(PolarisOp){.kind = OpDispatch, .dispatch = d}];
+    [_cb addOp:(WfOp){.kind = OpDispatch, .dispatch = d}];
 }
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)tg {
     const uint32_t g[3] = {(uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth};
@@ -3316,7 +3316,7 @@ static int record_dispatch(const PolarisOp *op) {
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup { }
 - (void)endEncoding { _cb->_encoding = NO; }
-POLARIS_FORWARDING("MTLComputeCommandEncoder", "MTLCommandEncoder")
+WF_FORWARDING("MTLComputeCommandEncoder", "MTLCommandEncoder")
 @end
 
 
@@ -3324,7 +3324,7 @@ POLARIS_FORWARDING("MTLComputeCommandEncoder", "MTLCommandEncoder")
 /* Marks the buffers an operation reads (before any prepare_op of the commit):
  * dispatch bindings always count as read; a blit destination doesn't when it
  * covers whole 8-byte words (the readback granule). */
-static void mark_reads(const PolarisOp *op) {
+static void mark_reads(const WfOp *op) {
     const uint64_t gen = gPol.commitGen;
     if (op->kind == OpSync) return;
     if (op->kind == OpDispatch) {
@@ -3337,7 +3337,7 @@ static void mark_reads(const PolarisOp *op) {
     if (op->src) op->src->_readGen = gen;
     if (op->dst && (op->kind == OpCopyRows || ((op->dstOffset | op->length) & 7))) op->dst->_readGen = gen;
 }
-static void prepare_op(const PolarisOp *op) {
+static void prepare_op(const WfOp *op) {
     if (op->kind == OpSync) return;
     if (op->kind == OpDispatch) {
         prepare_dispatch(op);
@@ -3348,14 +3348,14 @@ static void prepare_op(const PolarisOp *op) {
 }
 
 /* Adds one operation to the batch. Holds gpuLock. */
-static int record_op(const PolarisOp *op) {
+static int record_op(const WfOp *op) {
     if (op->kind == OpDispatch) return record_dispatch(op);
     if (op->kind == OpSync) return 1; /* finish_op */
     if (op->kind == OpFill) {
         const uint64_t at = op->dst->_offset + op->dstOffset;
         if (!batch_fill(vram_mc(at), vram_mc(op->dst->_offset + op->dst->_allocLength), op->length, (uint8_t)op->value)) return 0;
     } else if (op->kind == OpCopyRows) {
-        const PectinPolarisBuffer *d = op->dst, *s = op->src;
+        const WindfallBuffer *d = op->dst, *s = op->src;
         if (!batch_copy_rows(vram_mc(d->_offset + op->dstOffset), vram_mc(d->_offset + d->_allocLength), op->dstPitch,
                              vram_mc(s->_offset + op->srcOffset), vram_mc(s->_offset + s->_allocLength), op->srcPitch,
                              op->length, op->rows))
@@ -3371,7 +3371,7 @@ static int record_op(const PolarisOp *op) {
 }
 
 /* Reads back what the commit wrote. Holds gpuLock. */
-static void finish_op(const PolarisOp *op) {
+static void finish_op(const WfOp *op) {
     if (op->kind == OpSync) {
         managed_read_back(op->dst);
         return;
@@ -3388,48 +3388,48 @@ static void finish_op(const PolarisOp *op) {
 }
 
 /* Debug output: the VRAM range each buffer slot of a dispatch binds. */
-static void print_slots(const struct PolarisDispatch *d) {
+static void print_slots(const struct WfDispatch *d) {
     for (uint32_t s = 0; s < kSlots; ++s) {
-        PectinPolarisBuffer *b = d->buf[s];
+        WindfallBuffer *b = d->buf[s];
         if (!b) continue;
-        fprintf(stderr, "[PectinPolaris]   slot %u%s: VRAM 0x%llx (buffer 0x%llx-0x%llx%s)\n", s,
+        fprintf(stderr, "[WindfallMetal]   slot %u%s: VRAM 0x%llx (buffer 0x%llx-0x%llx%s)\n", s,
                 (d->variant->h.write_mask & (1u << s)) ? " writes" : "", (unsigned long long)(b->_offset + d->off[s]),
                 (unsigned long long)b->_offset, (unsigned long long)(b->_offset + b->_allocLength), b->_high ? ", high" : "");
     }
     for (uint32_t s = 0; s < PACO_TEXTURE_SLOTS; ++s) {
-        const PectinPolarisTexture *t = d->tex[s];
+        const WindfallTexture *t = d->tex[s];
         if (!t) continue;
-        fprintf(stderr, "[PectinPolaris]   texture %u%s: VRAM 0x%llx, %llu bytes, format %u, type %u, %ux%ux%u\n", s,
+        fprintf(stderr, "[WindfallMetal]   texture %u%s: VRAM 0x%llx, %llu bytes, format %u, type %u, %ux%ux%u\n", s,
                 (d->variant->h.texture_write_mask & (1u << s)) ? " writes" : "",
                 (unsigned long long)(t->_buf->_offset + t->_base), (unsigned long long)t->_layout.size, t->_view.format,
                 t->_view.type, t->_layout.width, t->_layout.height, t->_layout.depth);
     }
 }
-static void print_op(uint32_t i, const PolarisOp *op) {
+static void print_op(uint32_t i, const WfOp *op) {
     if (op->kind == OpFill) {
-        fprintf(stderr, "[PectinPolaris]  op %u fill VRAM 0x%llx, %llu bytes\n", i,
+        fprintf(stderr, "[WindfallMetal]  op %u fill VRAM 0x%llx, %llu bytes\n", i,
                 (unsigned long long)(op->dst->_offset + op->dstOffset), (unsigned long long)op->length);
     } else if (op->kind == OpCopy || op->kind == OpCopyRows) {
-        fprintf(stderr, "[PectinPolaris]  op %u copy to VRAM 0x%llx from 0x%llx, %llu bytes, %u rows\n", i,
+        fprintf(stderr, "[WindfallMetal]  op %u copy to VRAM 0x%llx from 0x%llx, %llu bytes, %u rows\n", i,
                 (unsigned long long)(op->dst->_offset + op->dstOffset),
                 (unsigned long long)(op->src->_offset + op->srcOffset), (unsigned long long)op->length,
                 op->kind == OpCopyRows ? op->rows : 1);
     } else if (op->kind == OpSync) {
-        fprintf(stderr, "[PectinPolaris]  op %u synchronize VRAM 0x%llx\n", i, (unsigned long long)op->dst->_offset);
+        fprintf(stderr, "[WindfallMetal]  op %u synchronize VRAM 0x%llx\n", i, (unsigned long long)op->dst->_offset);
     } else {
-        const struct PolarisDispatch *d = op->dispatch;
-        fprintf(stderr, "[PectinPolaris]  op %u %s grid %ux%ux%u local %ux%ux%u\n", i, d->pso->_name, d->groups[0],
+        const struct WfDispatch *d = op->dispatch;
+        fprintf(stderr, "[WindfallMetal]  op %u %s grid %ux%ux%u local %ux%ux%u\n", i, d->pso->_name, d->groups[0],
                 d->groups[1], d->groups[2], d->variant->h.local[0], d->variant->h.local[1], d->variant->h.local[2]);
         print_slots(d);
     }
 }
 
-/* PECTIN_POLARIS_WATCH: see watch_note_upload. Holds gpuLock. */
+/* WINDFALL_WATCH: see watch_note_upload. Holds gpuLock. */
 /* opIndex >= 0: called right after that operation ran on its own. */
-static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
+static void watch_check(const WfOp *ops, uint32_t count, int opIndex) {
     if (!gWatchInit) {
         gWatchInit = 1;
-        const char *e = getenv("PECTIN_POLARIS_WATCH");
+        const char *e = getenv("WINDFALL_WATCH");
         while (e && *e && gWatchCount < kWatchMax) {
             char *end = NULL;
             const uint64_t at = strtoull(e, &end, 0) & ~7ull;
@@ -3443,7 +3443,7 @@ static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
             gWatchAt[w] = at;
             gWatchLen[w] = len;
             ++gWatchCount;
-            fprintf(stderr, "[PectinPolaris] WATCH %d: VRAM 0x%llx, %llu bytes\n", w, (unsigned long long)at,
+            fprintf(stderr, "[WindfallMetal] WATCH %d: VRAM 0x%llx, %llu bytes\n", w, (unsigned long long)at,
                     (unsigned long long)len);
             e = (end && *end == ',') ? end + 1 : NULL;
         }
@@ -3478,14 +3478,14 @@ static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
         }
         if (!changed) continue;
         any = 1;
-        fprintf(stderr, "[PectinPolaris] WATCH %d changed in commit %llu (%u ops)%s: %llu bytes in +0x%llx..+0x%llx%s\n", w,
+        fprintf(stderr, "[WindfallMetal] WATCH %d changed in commit %llu (%u ops)%s: %llu bytes in +0x%llx..+0x%llx%s\n", w,
                 (unsigned long long)gPol.commitGen, count, opIndex >= 0 ? ", by the op below" : "",
                 (unsigned long long)changed, (unsigned long long)first, (unsigned long long)last,
                 uploads ? ", an upload covered it" : "");
         const uint64_t at = first & ~15ull;
-        fprintf(stderr, "[PectinPolaris]   was:");
+        fprintf(stderr, "[WindfallMetal]   was:");
         for (uint64_t i = at; i < at + 32 && i < gWatchLen[w]; ++i) fprintf(stderr, " %02x", gWatchSnap[w][i]);
-        fprintf(stderr, "\n[PectinPolaris]   now:");
+        fprintf(stderr, "\n[WindfallMetal]   now:");
         for (uint64_t i = at; i < at + 32 && i < gWatchLen[w]; ++i) fprintf(stderr, " %02x", gWatchNow[w][i]);
         fprintf(stderr, "\n");
         memcpy(gWatchSnap[w], gWatchNow[w], gWatchLen[w]);
@@ -3494,7 +3494,7 @@ static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
         for (uint32_t i = opIndex >= 0 ? (uint32_t)opIndex : 0; i < count && i < (opIndex >= 0 ? (uint32_t)opIndex + 1 : 24); ++i) {
             print_op(i, &ops[i]);
             if (ops[i].kind != OpDispatch || !ops[i].dispatch->tableMc) continue;
-            fprintf(stderr, "[PectinPolaris]   table at MC 0x%llx as the GPU read it:",
+            fprintf(stderr, "[WindfallMetal]   table at MC 0x%llx as the GPU read it:",
                     (unsigned long long)ops[i].dispatch->tableMc);
             const uint32_t *tb = tables[opIndex >= 0 ? 0 : i];
             for (uint32_t t = 0; t < PACO_TABLE_SLOTS; ++t)
@@ -3507,14 +3507,14 @@ static void watch_check(const PolarisOp *ops, uint32_t count, int opIndex) {
     if (any) ++gWatchReports;
 }
 
-/* PECTIN_POLARIS_VERIFY=N (debug): every N command buffers, reads back all
+/* WINDFALL_VERIFY=N (debug): every N command buffers, reads back all
  * read-only client memory above the aperture (llama.cpp's mmap'd model) and
  * compares it with the client's bytes; nothing on the GPU should ever write
  * it. Reports the ranges that differ. Slow (~70 MB/s). Holds gpuLock. */
 static void verify_check(void) {
     static int every = -1;
     if (every < 0) {
-        const char *e = getenv("PECTIN_POLARIS_VERIFY");
+        const char *e = getenv("WINDFALL_VERIFY");
         every = e ? atoi(e) : 0;
     }
     if (every <= 0 || gPol.commitGen % (uint64_t)every) return;
@@ -3525,7 +3525,7 @@ static void verify_check(void) {
     uint64_t checked = 0, bad = 0;
     int reports = 0;
     for (int i = 0; i < kVerifyMax; ++i) {
-        PectinPolarisBuffer *b = gVerifyBufs[i];
+        WindfallBuffer *b = gVerifyBufs[i];
         if (!b || !b->_synced) continue;
         const uint64_t n = b->_hostBytes & ~7ull;
         for (uint64_t at = 0; at < n; at += kStageBytes) {
@@ -3540,12 +3540,12 @@ static void verify_check(void) {
                 while (k + 64 <= len && memcmp(tmp + k, b->_host + at + k, 64)) k += 64;
                 bad += k - j;
                 if (reports++ < 8) {
-                    fprintf(stderr, "[PectinPolaris] VERIFY commit %llu: VRAM 0x%llx-0x%llx differs (buffer +0x%llx)\n",
+                    fprintf(stderr, "[WindfallMetal] VERIFY commit %llu: VRAM 0x%llx-0x%llx differs (buffer +0x%llx)\n",
                             (unsigned long long)gPol.commitGen, (unsigned long long)(b->_offset + at + j),
                             (unsigned long long)(b->_offset + at + k), (unsigned long long)(at + j));
-                    fprintf(stderr, "[PectinPolaris]   vram:");
+                    fprintf(stderr, "[WindfallMetal]   vram:");
                     for (uint64_t x = j; x < j + 16; ++x) fprintf(stderr, " %02x", tmp[x]);
-                    fprintf(stderr, "\n[PectinPolaris]   host:");
+                    fprintf(stderr, "\n[WindfallMetal]   host:");
                     for (uint64_t x = j; x < j + 16; ++x) fprintf(stderr, " %02x", b->_host[at + x]);
                     fprintf(stderr, "\n");
                 }
@@ -3553,24 +3553,24 @@ static void verify_check(void) {
             }
         }
     }
-    fprintf(stderr, "[PectinPolaris] VERIFY commit %llu: %llu MiB checked, %llu bytes differ (%.1f s)\n",
+    fprintf(stderr, "[WindfallMetal] VERIFY commit %llu: %llu MiB checked, %llu bytes differ (%.1f s)\n",
             (unsigned long long)gPol.commitGen, (unsigned long long)(checked >> 20), (unsigned long long)bad,
             now_s() - t0);
 }
 
-/* PECTIN_POLARIS_NANCHECK=1: after each command buffer, scans the first MiB
+/* WINDFALL_NANCHECK=1: after each command buffer, scans the first MiB
  * each dispatch stored to for NaN/Inf floats and names the first few
  * dispatches that made any (kernel, grid, setBytes arguments). Slow; for
  * finding a kernel that goes wrong on real data. Holds gpuLock. */
 static int gNanCheck = -1, gNanReports;
-static void nan_check_op(const PolarisOp *op) {
-    if (gNanCheck < 0) gNanCheck = getenv("PECTIN_POLARIS_NANCHECK") != NULL;
+static void nan_check_op(const WfOp *op) {
+    if (gNanCheck < 0) gNanCheck = getenv("WINDFALL_NANCHECK") != NULL;
     if (!gNanCheck || op->kind != OpDispatch || gNanReports >= 6) return;
-    const struct PolarisDispatch *d = op->dispatch;
+    const struct WfDispatch *d = op->dispatch;
     static uint32_t *tmp;
     if (!tmp) tmp = malloc(1u << 20);
     for (uint32_t s = 0; s < kSlots && tmp; ++s) {
-        PectinPolarisBuffer *b = d->buf[s];
+        WindfallBuffer *b = d->buf[s];
         if (!b || !(d->variant->h.write_mask & (1u << s)) || d->off[s] >= b->_length) continue;
         uint64_t n = b->_length - d->off[s];
         if (n > (1u << 20)) n = 1u << 20;
@@ -3583,17 +3583,17 @@ static void nan_check_op(const PolarisOp *op) {
             if ((tmp[i] & 0x7f800000u) == 0x7f800000u && !bad++) first = i;
         if (!bad) continue;
         ++gNanReports;
-        fprintf(stderr, "[PectinPolaris] NaN/Inf: %s grid %ux%ux%u local %ux%ux%u, slot %u: %u of %llu words, first at %u\n",
+        fprintf(stderr, "[WindfallMetal] NaN/Inf: %s grid %ux%ux%u local %ux%ux%u, slot %u: %u of %llu words, first at %u\n",
                 d->pso->_name, d->groups[0], d->groups[1], d->groups[2], d->variant->h.local[0], d->variant->h.local[1],
                 d->variant->h.local[2], s, bad, (unsigned long long)(n / 4), first);
         for (uint32_t a = 0; a < kSlots; ++a) {
             if (!d->bytes[a]) continue;
-            fprintf(stderr, "[PectinPolaris]   setBytes slot %u (%u bytes):", a, d->len[a]);
+            fprintf(stderr, "[WindfallMetal]   setBytes slot %u (%u bytes):", a, d->len[a]);
             for (uint32_t w = 0; w < d->len[a] / 4 && w < 24; ++w) fprintf(stderr, " %x", ((const uint32_t *)d->bytes[a])[w]);
             fprintf(stderr, "\n");
         }
         print_slots(d);
-        fprintf(stderr, "[PectinPolaris]   bad word ranges:");
+        fprintf(stderr, "[WindfallMetal]   bad word ranges:");
         uint32_t ranges = 0;
         for (uint32_t i = 0; i < n / 4 && ranges < 40; ++i) {
             if ((tmp[i] & 0x7f800000u) != 0x7f800000u) continue;
@@ -3608,10 +3608,10 @@ static void nan_check_op(const PolarisOp *op) {
 }
 
 /* Whether finishing the operation reads anything back (a host copy the GPU wrote in this commit). */
-static int buf_needs_finish(PectinPolarisBuffer *b) {
+static int buf_needs_finish(WindfallBuffer *b) {
     return b && b->_host && b->_writtenGen == gPol.commitGen && b->_writtenEnd > b->_writtenStart;
 }
-static int op_needs_finish(const PolarisOp *op) {
+static int op_needs_finish(const WfOp *op) {
     if (op->kind == OpSync) return op->dst->_gpuEnd > op->dst->_gpuStart;
     if (op->kind == OpDispatch) {
         for (uint32_t s = 0; s < kSlots; ++s)
@@ -3624,27 +3624,27 @@ static int op_needs_finish(const PolarisOp *op) {
 }
 
 /* the command buffer's turn on its queue: wait for every one enqueued before it */
-static void queue_take_seq(PectinPolarisCommandBuffer *cb) {
-    PectinPolarisCommandQueue *q = cb->_queue;
+static void queue_take_seq(WindfallCommandBuffer *cb) {
+    WindfallCommandQueue *q = cb->_queue;
     pthread_mutex_lock(&q->_orderLock);
     if (!cb->_seq) cb->_seq = ++q->_lastSeq;
     pthread_mutex_unlock(&q->_orderLock);
 }
-static void queue_wait_turn(PectinPolarisCommandBuffer *cb) {
-    PectinPolarisCommandQueue *q = cb->_queue;
+static void queue_wait_turn(WindfallCommandBuffer *cb) {
+    WindfallCommandQueue *q = cb->_queue;
     pthread_mutex_lock(&q->_orderLock);
     while (q->_doneSeq + 1 != cb->_seq) pthread_cond_wait(&q->_orderCond, &q->_orderLock);
     pthread_mutex_unlock(&q->_orderLock);
 }
-static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
-    PectinPolarisCommandQueue *q = cb->_queue;
+static void queue_done_turn(WindfallCommandBuffer *cb) {
+    WindfallCommandQueue *q = cb->_queue;
     pthread_mutex_lock(&q->_orderLock);
     q->_doneSeq = cb->_seq;
     pthread_cond_broadcast(&q->_orderCond);
     pthread_mutex_unlock(&q->_orderLock);
 }
 
-@implementation PectinPolarisCommandBuffer
+@implementation WindfallCommandBuffer
 - (void)dealloc {
     if (_pending) gpu_wait(_fence); /* its buffers stay retained until the GPU is done */
     if (_seq && _status == MTLCommandBufferStatusEnqueued) {
@@ -3677,10 +3677,10 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     if (!strcmp(protocol_getName(p), "MTLCommandBuffer")) return YES;
     return [super conformsToProtocol:p];
 }
-- (void)addOp:(PolarisOp)op {
+- (void)addOp:(WfOp)op {
     if (_opCount == _opCap) {
         _opCap = _opCap ? _opCap * 2 : 16;
-        _ops = realloc(_ops, _opCap * sizeof(PolarisOp));
+        _ops = realloc(_ops, _opCap * sizeof(WfOp));
     }
     _ops[_opCount++] = op;
 }
@@ -3725,7 +3725,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 - (id)logs { return nil; }
 - (id)blitCommandEncoder {
     if (_status > MTLCommandBufferStatusEnqueued || _encoding) return nil; /* enqueue, then encode, is allowed */
-    PectinPolarisBlitEncoder *e = [[PectinPolarisBlitEncoder alloc] init];
+    WindfallBlitEncoder *e = [[WindfallBlitEncoder alloc] init];
     e->_cb = self;
     _encoding = YES;
     return [e autorelease];
@@ -3733,21 +3733,21 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 - (id)blitCommandEncoderWithDescriptor:(id)desc { (void)desc; return [self blitCommandEncoder]; }
 - (id)computeCommandEncoder {
     if (_status > MTLCommandBufferStatusEnqueued || _encoding) return nil; /* enqueue, then encode, is allowed */
-    PectinPolarisComputeEncoder *e = [[PectinPolarisComputeEncoder alloc] init];
+    WindfallComputeEncoder *e = [[WindfallComputeEncoder alloc] init];
     e->_cb = self;
     _encoding = YES;
     return [e autorelease];
 }
-/* Concurrent: with PECTIN_POLARIS_CONCURRENT=1, dispatches between memory
+/* Concurrent: with WINDFALL_CONCURRENT=1, dispatches between memory
  * barriers may overlap on the GPU. Off by default: two overlapping
  * kernel_rope_norm_f32 dispatches with disjoint data gave wrong results
  * (rounds 50-54; not caches, limits registers or the shader; cause unknown),
  * for about 5% on token generation. */
 - (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
-    PectinPolarisComputeEncoder *e = [self computeCommandEncoder];
+    WindfallComputeEncoder *e = [self computeCommandEncoder];
     static int allow = -1;
     if (allow < 0) {
-        const char *v = getenv("PECTIN_POLARIS_CONCURRENT");
+        const char *v = getenv("WINDFALL_CONCURRENT");
         allow = v && atoi(v) != 0;
     }
     if (e && t == MTLDispatchTypeConcurrent && allow) e->_concurrent = YES;
@@ -3799,11 +3799,11 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
     vram_barrier();
     const double t1 = now_s();
     const double gpu0 = gStats.gpu;
-    /* PECTIN_POLARIS_WATCH: each operation is its own submission, checked after it */
-    const int watchOps = gWatchCount > 0 && getenv("PECTIN_POLARIS_WATCH_OPS");
+    /* WINDFALL_WATCH: each operation is its own submission, checked after it */
+    const int watchOps = gWatchCount > 0 && getenv("WINDFALL_WATCH_OPS");
     static int profile = -1;
     if (profile < 0) {
-        profile = getenv("PECTIN_POLARIS_PROFILE") != NULL && !ts_mode();
+        profile = getenv("WINDFALL_PROFILE") != NULL && !ts_mode();
         if (profile || ts_mode()) atexit(print_prof);
     }
     for (uint32_t i = 0; i < _opCount && ok; ++i) {
@@ -3826,7 +3826,7 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
      * records the next command buffer while the GPU runs this one. */
     static int asyncOk = -1;
     if (asyncOk < 0)
-        asyncOk = gAsyncSlots && !getenv("PECTIN_POLARIS_VERIFY") && !getenv("PECTIN_POLARIS_NANCHECK") &&
+        asyncOk = gAsyncSlots && !getenv("WINDFALL_VERIFY") && !getenv("WINDFALL_NANCHECK") &&
                   !gWatchCount;
     BOOL deferred = NO;
     if (ok && asyncOk && !profile && !watchOps && !ts_mode() && !_completedHandlers.count) {
@@ -3882,10 +3882,10 @@ static void queue_done_turn(PectinPolarisCommandBuffer *cb) {
 }
 - (void)waitUntilScheduled { }
 - (void)waitUntilCompleted { [self settle]; }
-POLARIS_FORWARDING("MTLCommandBuffer")
+WF_FORWARDING("MTLCommandBuffer")
 @end
 
-@implementation PectinPolarisCommandQueue
+@implementation WindfallCommandQueue
 - (instancetype)init {
     if ((self = [super init])) {
         pthread_mutex_init(&_orderLock, NULL);
@@ -3911,46 +3911,46 @@ POLARIS_FORWARDING("MTLCommandBuffer")
     _label = [label copy];
 }
 - (id)commandBuffer {
-    PectinPolarisCommandBuffer *cb = [[PectinPolarisCommandBuffer alloc] init];
+    WindfallCommandBuffer *cb = [[WindfallCommandBuffer alloc] init];
     cb->_queue = [self retain];
     return [cb autorelease];
 }
 - (id)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 - (id)commandBufferWithDescriptor:(id)desc { (void)desc; return [self commandBuffer]; }
 - (void)insertDebugCaptureBoundary { }
-POLARIS_FORWARDING("MTLCommandQueue")
+WF_FORWARDING("MTLCommandQueue")
 @end
 
 /* ------------------------------------------------------------------------- */
 /* Device                                                                    */
 /* ------------------------------------------------------------------------- */
 /* -[MTLDevice architecture]: not an Apple GPU. */
-@interface PectinPolarisArchitecture : NSObject
+@interface WindfallArchitecture : NSObject
 @end
-@implementation PectinPolarisArchitecture
+@implementation WindfallArchitecture
 - (NSString *)name { return @"amd_gfx803"; }
-POLARIS_FORWARDING("MTLArchitecture")
+WF_FORWARDING("MTLArchitecture")
 @end
 
 /* -[MTLDevice compiler]: Metal's back-end compiler object. Pipelines don't go
  * through it here; whatever Metal asks it is answered with nothing. */
-@interface PectinPolarisCompiler : NSObject {
+@interface WindfallCompiler : NSObject {
 @public
     id _device; /* not retained: the device lives as long as the process */
 }
 @end
-@implementation PectinPolarisCompiler
+@implementation WindfallCompiler
 - (id)device { return _device; }
 - (uint64_t)compilerFlags { return 0; }
-POLARIS_FORWARDING("MTLCompiler")
+WF_FORWARDING("MTLCompiler")
 @end
 
 /* Apple's own programs (icon services, the Dock, Safari, ...) get no device: their frameworks take any device they
  * find, then need textures and render pipelines this compute-only device lacks, and icon services crashed with it
- * (boot 58). PECTIN_POLARIS_SYSTEM=1 lists it there anyway, =0 hides it everywhere. */
+ * (boot 58). WINDFALL_SYSTEM=1 lists it there anyway, =0 hides it everywhere. */
 extern int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
-static int polaris_for_this_process(void) {
-    const char *e = getenv("PECTIN_POLARIS_SYSTEM");
+static int wf_for_this_process(void) {
+    const char *e = getenv("WINDFALL_SYSTEM");
     if (e) return e[0] == '1';
     char path[1024];
     uint32_t n = sizeof path;
@@ -3961,14 +3961,14 @@ static int polaris_for_this_process(void) {
     return 1;
 }
 
-@interface PectinPolarisDevice : _MTLDevice {
-    id _polarisService;
+@interface WindfallDevice : _MTLDevice {
+    id _wfService;
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts;
 @end
 
-@implementation PectinPolarisDevice
+@implementation WindfallDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port { return [self initWithAcceleratorPort:port options:0]; }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts {
     /* Not before [super init]: -[_MTLDevice dealloc] expects its ivars set up. */
@@ -3976,7 +3976,7 @@ static int polaris_for_this_process(void) {
     if (!self) return nil;
     (void)opts;
     /* WindowServer draws through the renderer's Metal device (renderer/metal), never this one. */
-    if (!strcmp(getprogname(), "WindowServer") || !polaris_for_this_process() || !polaris_open(port)) {
+    if (!strcmp(getprogname(), "WindowServer") || !wf_for_this_process() || !wf_open(port)) {
         [self release];
         return nil;
     }
@@ -3991,10 +3991,10 @@ static int polaris_for_this_process(void) {
 /* MTLIOAccelService hands the device its service object after init. */
 - (void)_setAcceleratorService:(id)svc {
     [svc retain];
-    [_polarisService release];
-    _polarisService = svc;
+    [_wfService release];
+    _wfService = svc;
 }
-- (id)_acceleratorService { return _polarisService; }
+- (id)_acceleratorService { return _wfService; }
 - (void)_purgeDevice { }
 - (NSString *)name { return [NSString stringWithUTF8String:gPol.model]; }
 - (NSString *)vendorName { return @"AMD"; }
@@ -4045,17 +4045,17 @@ static int polaris_for_this_process(void) {
 - (NSUInteger)featureProfile { return 10001; /* not an Apple GPU (see graphics/metal/device.m) */ }
 - (void)initFeatureQueries { }
 - (id)architecture {
-    static PectinPolarisArchitecture *sArch;
+    static WindfallArchitecture *sArch;
     if (!sArch) {
-        PectinPolarisArchitecture *a = [[PectinPolarisArchitecture alloc] init];
+        WindfallArchitecture *a = [[WindfallArchitecture alloc] init];
         if (!__sync_bool_compare_and_swap(&sArch, nil, a)) [a release];
     }
     return sArch;
 }
 - (id)compiler {
-    static PectinPolarisCompiler *sCompiler;
+    static WindfallCompiler *sCompiler;
     if (!sCompiler) {
-        PectinPolarisCompiler *c = [[PectinPolarisCompiler alloc] init];
+        WindfallCompiler *c = [[WindfallCompiler alloc] init];
         c->_device = self;
         if (!__sync_bool_compare_and_swap(&sCompiler, nil, c)) [c release];
     }
@@ -4102,7 +4102,7 @@ static int polaris_for_this_process(void) {
     [p release];
 }
 - (id)newCommandQueue {
-    PectinPolarisCommandQueue *q = [[PectinPolarisCommandQueue alloc] init];
+    WindfallCommandQueue *q = [[WindfallCommandQueue alloc] init];
     q->_device = [self retain];
     return q;
 }
@@ -4120,7 +4120,7 @@ static int is_private(NSUInteger options) {
     const NSUInteger mode = (options >> MTLResourceStorageModeShift) & 0xf;
     if (!ptr || mode == MTLStorageModePrivate) return nil;
     const BOOL readOnly = !host_range_writable(ptr, length);
-    PectinPolarisBuffer *b = new_buffer(self, length, MTLResourceStorageModePrivate, readOnly || length > kDirectMaxBytes);
+    WindfallBuffer *b = new_buffer(self, length, MTLResourceStorageModePrivate, readOnly || length > kDirectMaxBytes);
     if (!b) return nil;
     b->_options = options;
     b->_host = ptr;
@@ -4141,7 +4141,7 @@ static int is_private(NSUInteger options) {
     return b;
 }
 - (id)newBufferWithBytes:(const void *)ptr length:(NSUInteger)length options:(MTLResourceOptions)options {
-    PectinPolarisBuffer *b = new_buffer(self, length, options, is_private(options) || length > kDirectMaxBytes);
+    WindfallBuffer *b = new_buffer(self, length, options, is_private(options) || length > kDirectMaxBytes);
     if (!b) return nil;
     if (b->_host) {
         memcpy(b->_host, ptr, length);
@@ -4172,7 +4172,7 @@ static int is_private(NSUInteger options) {
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
     if (!desc || ![desc size] || !gPol.ready) return nil;
-    PectinPolarisHeap *h = [[PectinPolarisHeap alloc] init];
+    WindfallHeap *h = [[WindfallHeap alloc] init];
     h->_device = [self retain];
     h->_size = ([desc size] + kAlign - 1) & ~(uint64_t)(kAlign - 1);
     h->_options = (NSUInteger)[desc storageMode] << MTLResourceStorageModeShift | (NSUInteger)[desc cpuCacheMode];
@@ -4188,7 +4188,7 @@ static int is_private(NSUInteger options) {
             h->_block->_chunkSynced = calloc(chunks, 1);
         }
         if (!h->_block || (h->_block->_host && (!h->_block->_chunkHash || !h->_block->_chunkSynced))) {
-            fprintf(stderr, "PectinPolaris: no memory for a heap of %llu bytes\n", (unsigned long long)h->_size);
+            fprintf(stderr, "WindfallMetal: no memory for a heap of %llu bytes\n", (unsigned long long)h->_size);
             [h release];
             return nil;
         }
@@ -4203,7 +4203,7 @@ static int is_private(NSUInteger options) {
     struct paco_texture_layout l;
     char err[200] = "no descriptor";
     if (!desc || !texture_layout(desc, 0, &l, err, sizeof err)) {
-        fprintf(stderr, "PectinPolaris: texture: %s\n", err);
+        fprintf(stderr, "WindfallMetal: texture: %s\n", err);
         return (MTLSizeAndAlign){0, 0};
     }
     return (MTLSizeAndAlign){(NSUInteger)((l.size + kAlign - 1) & ~(uint64_t)(kAlign - 1)), kAlign};
@@ -4211,7 +4211,7 @@ static int is_private(NSUInteger options) {
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc { return new_texture(self, nil, desc, NSUIntegerMax); }
 - (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)desc {
     if (!desc) return nil;
-    PectinPolarisSampler *s = [[PectinPolarisSampler alloc] init];
+    WindfallSampler *s = [[WindfallSampler alloc] init];
     s->_device = [self retain];
     s->_label = [[desc label] copy];
     s->_state = (struct paco_sampler){
@@ -4257,5 +4257,5 @@ static int is_private(NSUInteger options) {
 /* Metal enumerates this device in every process that lists devices: a
  * selector it lacks is answered with zeros and named on stderr rather than
  * raising. */
-POLARIS_FORWARDING("MTLDevice", "MTLDeviceSPI")
+WF_FORWARDING("MTLDevice", "MTLDeviceSPI")
 @end

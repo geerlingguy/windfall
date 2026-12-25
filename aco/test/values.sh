@@ -5,11 +5,11 @@
 # Usage: LLVM_CONFIG=llvm-config-21 aco/test/values.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="${WINDFALL_ACO_BUILD:-$HERE/../../build/pectin-aco}"
+ROOT="${WINDFALL_ACO_BUILD:-$HERE/../../build/windfall-aco}"
 BIN="$("${LLVM_CONFIG:-llvm-config}" --bindir)"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
 python3 "$HERE/values.py" write "$OUT/values.ll"
 "$BIN/llvm-as" "$OUT/values.ll" -o "$OUT/values.air"
-python3 "$HERE/values.py" check "$ROOT/pectin-aco" "$OUT/values.air"
+python3 "$HERE/values.py" check "$ROOT/windfall-aco" "$OUT/values.air"

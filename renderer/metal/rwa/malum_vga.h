@@ -3,8 +3,8 @@
  * memory after WindowServer has its reply, and the kernel shows the newest one (windfall_abi.h, VGA), so nothing here
  * waits for the copy. Part of malum_gpud.c. */
 #pragma once
-unsigned ac_pectin_vga_alloc(uint64_t bytes); /* ac_pectin_drm.c */
-int ac_pectin_vga_show(unsigned name, unsigned w, unsigned h, unsigned pitch, unsigned *held);
+unsigned ac_windfall_vga_alloc(uint64_t bytes); /* ac_windfall_drm.c */
+int ac_windfall_vga_show(unsigned name, unsigned w, unsigned h, unsigned pitch, unsigned *held);
 
 #define VGA_BUFFERS 3 /* one being read, one just given, one to write */
 static struct {
@@ -20,7 +20,7 @@ static int vga_setup(const struct tex *e) {
     if (vga.off) return 0;
     if (vga.t[0] && vga.w == e->w && vga.h == e->h) return 1;
     unsigned held;
-    if (ac_pectin_vga_show(0, 0, 0, 0, &held)) { /* also ends the reading of the last mode's buffers */
+    if (ac_windfall_vga_show(0, 0, 0, 0, &held)) { /* also ends the reading of the last mode's buffers */
         printf("VGA: the kernel takes no frames, so WindowServer gets copies\n");
         vga.off = 1;
         return 0;
@@ -34,7 +34,7 @@ static int vga_setup(const struct tex *e) {
     }
     vga.w = e->w, vga.h = e->h, vga.pitch = (e->w * 4 + 255) & ~255u, vga.held = 0, vga.newest = -1;
     const unsigned step = (unsigned)(((uint64_t)vga.pitch * e->h + (1u << 20) - 1) >> 20); /* MiB */
-    const unsigned at = ac_pectin_vga_alloc((uint64_t)step * VGA_BUFFERS << 20);
+    const unsigned at = ac_windfall_vga_alloc((uint64_t)step * VGA_BUFFERS << 20);
     struct rwa_texture_shape sh = {.pixel_format = 80, /* BGRA8Unorm, as the scanout buffers */
                                    .type = 2, .width = e->w, .height = e->h, .depth = 1, .array_length = 1,
                                    .mip_levels = 1, .sample_count = 1, .usage = 1 | 4};
@@ -62,7 +62,7 @@ static void vga_send(struct tex *e) {
     }
     rwa_submit(dev);
     inflight = 1;
-    if (ac_pectin_vga_show(vga.name[i], e->w, e->h, vga.pitch, &vga.held)) {
+    if (ac_windfall_vga_show(vga.name[i], e->w, e->h, vga.pitch, &vga.held)) {
         printf("VGA: the kernel refused a frame\n");
         vga.off = 1;
         return;

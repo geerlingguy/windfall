@@ -17,7 +17,7 @@
  *                       (Altra). 0: windfall-amdgpu gfx-init does it (Pi 5).
  *   WF_HOST_LATE_POST   1: the card may be posted after publish, so HANDOFF
  *                       reads CONFIG_MEMSIZE again.
- *   WF_HOST_LOG         klog prefix, e.g. "[pectin:pci] ".
+ *   WF_HOST_LOG         klog prefix, e.g. "[windfall:pci] ".
  *
  * In namespace windfall::host:
  *   uint64_t bus_addr(uint64_t phys)      CPU physical -> PCIe bus address

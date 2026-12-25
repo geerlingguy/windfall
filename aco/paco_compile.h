@@ -2,8 +2,8 @@
  * paco_compile: AIR kernel -> machine code for one GPU family (paco_compile.c).
  * Not thread-safe: callers compile one kernel at a time.
  */
-#ifndef PECTIN_PACO_COMPILE_H
-#define PECTIN_PACO_COMPILE_H
+#ifndef WINDFALL_PACO_COMPILE_H
+#define WINDFALL_PACO_COMPILE_H
 
 #include <stdbool.h>
 #include <stddef.h>

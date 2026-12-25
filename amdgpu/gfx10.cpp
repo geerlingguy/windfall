@@ -81,7 +81,7 @@ struct cs_section_def {
 #define mmGCVM_L2_CGTT_CLK_CTRL_NV 0x15db
 #define mmGCVM_L2_CGTT_CLK_CTRL_NV_BASE_IDX 0
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 namespace {
 
 static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64);
@@ -1226,7 +1226,7 @@ bool gfx10_wait_boot(const Bus &bus) { // amdgpu_discovery_read_binary_from_mem
     return wait_reg(Gpu(bus), REG(MP0, MP0_SMN_C2PMSG_33), 0x80000000, 0x80000000, 2000);
 }
 
-// One "name value..." line per fact, for radeonsi's ac_pectin_drm.c, which has no registers and no amdgpu to ask.
+// One "name value..." line per fact, for radeonsi's ac_windfall_drm.c, which has no registers and no amdgpu to ask.
 // Sources: gfx_v10_0.c (get_cu_info, setup_rb, get_tcc_info), amdgpu_discovery.c, nbio_v2_3.c, and the VBIOS.
 bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path) {
     Gpu g(bus);
@@ -1472,4 +1472,4 @@ int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios,
     return gfx_client_run_kernel(client, path, check);
 }
 
-} // namespace pectin::amdgpu
+} // namespace windfall::amdgpu

@@ -4,7 +4,7 @@
 # Usage: amdgpu/build.sh [macos|malum|linux] [OUT]
 #   macos  on a Mac with the Command Line Tools (the default there): everything, the desktop command too
 #   malum  for macOS from Linux, without Apple's SDK (ZIG=path/to/zig): no desktop command (Malum, the Altra)
-#   linux  for Linux (the default elsewhere): BARs through sysfs, amdgpu unbound (PECTIN_PCI=DDDD:BB:DD.F)
+#   linux  for Linux (the default elsewhere): BARs through sysfs, amdgpu unbound (WINDFALL_PCI=DDDD:BB:DD.F)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -24,7 +24,7 @@ macos)
 malum)
     cc="${ZIG:?set ZIG to zig} cc -target aarch64-macos.15.0"
     cxx="$ZIG c++ -target aarch64-macos.15.0"
-    flags="$flags -DPECTIN_MALUM"
+    flags="$flags -DWINDFALL_MALUM"
     libs="$here/IOKit.tbd"
     ;;
 linux)
@@ -53,8 +53,8 @@ fi
 # or every ATOM bitfield (the engine PLL's clock input among them) gets the big-endian layout.
 pminc="-DATOM_BIG_ENDIAN=0 -I$here/pm/shim -I$here/pm -I$amd/pm/powerplay/inc -I$amd/pm/powerplay/hwmgr -I$amd/pm/powerplay/smumgr"
 pminc="$pminc -I$amd/include -I$amd/include/asic_reg -I$linux/include"
-for src in "$amd"/pm/powerplay/hwmgr/*.c "$amd"/pm/powerplay/smumgr/*.c "$here"/pm/pectin_pm.c \
-    "$here"/pm/pectin_pm_dump.c "$here"/pm/stubs_other.c; do
+for src in "$amd"/pm/powerplay/hwmgr/*.c "$amd"/pm/powerplay/smumgr/*.c "$here"/pm/windfall_pm.c \
+    "$here"/pm/windfall_pm_dump.c "$here"/pm/stubs_other.c; do
     $cc -std=gnu11 -O2 -w $pminc -c "$src" -o "$obj/pm_$(basename "$src" .c).o"
 done
 # shellcheck disable=SC2086

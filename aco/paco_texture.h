@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Textures for PectinPolaris: linear layouts in VRAM and the descriptors that
+ * Textures for WindfallMetal: linear layouts in VRAM and the descriptors that
  * the image instructions of a compiled kernel read (paco_texture.c).
  * Metal's enum values are taken as numbers (MTLPixelFormat, MTLTextureType, ...).
  */
-#ifndef PECTIN_PACO_TEXTURE_H
-#define PECTIN_PACO_TEXTURE_H
+#ifndef WINDFALL_PACO_TEXTURE_H
+#define WINDFALL_PACO_TEXTURE_H
 
 #include <stdbool.h>
 #include <stddef.h>

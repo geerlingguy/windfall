@@ -48,7 +48,7 @@ METHOD(m_external, "__ZN12IOUserClient14externalMethodEjP25IOExternalMethodArgum
 METHOD(m_close, "__ZN12IOUserClient11clientCloseEv");
 METHOD(m_memory, "__ZN12IOUserClient19clientMemoryForTypeEjPjPP18IOMemoryDescriptor");
 
-using namespace pectin::kpi;
+using namespace windfall::kpi;
 extern "C" __attribute__((visibility("default"), used)) const VtableCheck windfall_vtable_checks[] = {
     {kpi_vtable_OSMetaClass, kVtableSlotsOSMetaClass, nullptr},
     {kpi_vtable_OSMetaClass, kSlotMetaClassAlloc, m_alloc},

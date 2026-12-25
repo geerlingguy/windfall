@@ -23,9 +23,9 @@ int main(int argc, char **argv)
    }
    const uint64_t want = strtoull(argv[1], NULL, 0), count = strtoull(argv[2], NULL, 0);
    io_connect_t conn;
-   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("PectinPolarisAccelerator"));
+   io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("WindfallAccelerator"));
    if (!svc || IOServiceOpen(svc, mach_task_self_, 0, &conn)) {
-      fprintf(stderr, "no PectinPolarisAccelerator\n");
+      fprintf(stderr, "no WindfallAccelerator\n");
       return 1;
    }
    uint64_t info[7] = {0}, host[2] = {0}, a = 0, s = 0;

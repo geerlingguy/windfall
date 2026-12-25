@@ -561,14 +561,14 @@ void card_wr(void *c, uint32_t r, uint32_t v) { static_cast<Card *>(c)->wr(r, v)
 
 } // namespace
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 int gfx_client_run_kernel(const Bus &, const char *, const char *) { return 1; } // gfx8.cpp's; nothing here compiles kernels
 }
 
 // The description for radeonsi names what the registers above say is fused off.
-bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
+bool check_card(const windfall::amdgpu::Bus &bus, const char *dir) {
     const std::string path = std::string(dir) + "/card";
-    if (!pectin::amdgpu::gfx10_write_card(bus, dir, {0x400, 0, 10000, 50000, 80000}, path.c_str())) return false;
+    if (!windfall::amdgpu::gfx10_write_card(bus, dir, {0x400, 0, 10000, 50000, 80000}, path.c_str())) return false;
     const std::string low = "\nvram_mib 12272\nlow_vram_mib " + std::to_string(std::min<uint64_t>(kHost >> 20, 4096)) + "\n";
     std::string text;
     char line[256];
@@ -583,11 +583,11 @@ bool check_card(const pectin::amdgpu::Bus &bus, const char *dir) {
 }
 
 // What the Pi's mirror does with the 1920x1080 picture: flips, the cursor, and the hot-plug pin.
-bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu::Gfx10Vbios &vbios) {
-    pectin::amdgpu::Gfx10Screen s;
-    const pectin::amdgpu::ScreenCalls &calls = pectin::amdgpu::kGfx10ScreenCalls;
+bool check_screen(Card &c, const windfall::amdgpu::Bus &bus, const windfall::amdgpu::Gfx10Vbios &vbios) {
+    windfall::amdgpu::Gfx10Screen s;
+    const windfall::amdgpu::ScreenCalls &calls = windfall::amdgpu::kGfx10ScreenCalls;
     const uint64_t home = kFbMc + (16u << 20), other = kFbMc + (5ull << 30);
-    if (pectin::amdgpu::gfx10_display_port(bus, vbios) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.pipe || s.hpd != 3 ||
+    if (windfall::amdgpu::gfx10_display_port(bus, vbios) || !windfall::amdgpu::gfx10_screen(bus, vbios, s) || s.pipe || s.hpd != 3 ||
         s.width != 1920 || s.height != 1080 || s.pitch != 1920 || s.home != home || s.shown != home ||
         s.modeWidth != 1920 || s.modeHeight != 1080 || s.hubPerPixel != uint32_t(50000.0 / 148500 * 65536)) // the hub's timer runs at 50 MHz
         return false;
@@ -595,7 +595,7 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
     inUse = uint32_t(home);
     if (calls.flip_pending(bus, s)) return false;
     calls.flip(bus, s, other);
-    if (!calls.flip_pending(bus, s) || !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.shown != other) return false;
+    if (!calls.flip_pending(bus, s) || !windfall::amdgpu::gfx10_screen(bus, vbios, s) || s.shown != other) return false;
     inUse = uint32_t(other);
     if (calls.flip_pending(bus, s)) return false;
     calls.flip(bus, s, home), inUse = uint32_t(home);
@@ -611,7 +611,7 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
     if (c.reg[REG(DMU, DSCL0_RECOUT_SIZE)] != (1080u << 16 | 1440) || c.reg[REG(DMU, DSCL0_RECOUT_START)] != 240 ||
         c.reg[REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH)] != 1024 || c.reg[REG(DMU, CURSOR0_0_CURSOR_POSITION)] != (512u << 16 | 100) ||
         c.reg[REG(DMU, CURSOR0_0_CURSOR_DST_OFFSET)] != uint32_t(uint64_t(720) * s.hubPerPixel >> 16) ||
-        !pectin::amdgpu::gfx10_screen(bus, vbios, s) || s.width != 1024 || s.height != 768 || s.modeWidth != 1920 ||
+        !windfall::amdgpu::gfx10_screen(bus, vbios, s) || s.width != 1024 || s.height != 768 || s.modeWidth != 1920 ||
         s.modeHeight != 1080 || !calls.frame(bus, s, 1920, 1080) || s.width != 1920 || s.pitch != 1920)
         return false;
     calls.cursor(bus, s, 0, 0, 0);
@@ -624,7 +624,7 @@ bool check_screen(Card &c, const pectin::amdgpu::Bus &bus, const pectin::amdgpu:
 }
 
 // The HDMI port as this card's VBIOS lists it, then the display firmware and its commands.
-bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pectin::amdgpu::Gfx10Vbios vbios) {
+bool check_display(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, windfall::amdgpu::Gfx10Vbios vbios) {
     std::vector<uint8_t> objects(37), pins(4 + 3 * 8);
     objects[0] = 37, objects[2] = 1, objects[3] = 4, objects[6] = 1;
     const uint16_t path[] = {0x310c, 24, 0x211e, 0, 0, 0, 0x400, 0};
@@ -636,8 +636,8 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     pins[0] = uint8_t(pins.size());
     pin(0, REG(DMU, DC_GPIO_HPD_A), 0, 1), pin(1, REG(DMU, DC_GPIO_HPD_A), 24, 4), pin(2, REG(DMU, DC_GPIO_DDC4_A), 8, 0x93);
     vbios.connectors = objects.data(), vbios.gpioPins = pins.data(), vbios.rom = objects.data(), vbios.romBytes = 37;
-    if (pectin::amdgpu::gfx10_display_edid(bus, vbios) || pectin::amdgpu::gfx10_display_link(bus, dir, vbios, false) ||
-        pectin::amdgpu::gfx10_display_link(bus, dir, vbios, true))
+    if (windfall::amdgpu::gfx10_display_edid(bus, vbios) || windfall::amdgpu::gfx10_display_link(bus, dir, vbios, false) ||
+        windfall::amdgpu::gfx10_display_link(bus, dir, vbios, true))
         return false;
     const std::vector<uint32_t> want{1, 60, 0x04020000, 0, 0x104,          // transmitter off on link A, HPD4, DIG0
                                      2, 16, 1485000, 0x00021e14, 0,        // 148.5 MHz from PHY PLL A, UNIPHY, DVI
@@ -658,7 +658,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
     for (uint32_t i = 0; i < 5; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
     first.insert(first.end(), want.begin() + 5, want.end());
-    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false) || c.display != first ||
+    if (windfall::amdgpu::gfx10_modeset(bus, dir, vbios, false) || c.display != first ||
         !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
              {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, OTG0_OTG_H_TOTAL), 2199}, {REG(DMU, OTG0_OTG_H_BLANK_START_END), 0x00c00840},
              {REG(DMU, OTG0_OTG_H_SYNC_A), 0x002c0000}, {REG(DMU, OTG0_OTG_V_TOTAL), 1124},
@@ -678,7 +678,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     c.display.clear();
     const std::vector<uint32_t> fast{1, 60, 0x04020000, 0, 0x104, 2, 16, 5940000, 0x00031e14, 0,
                                      0, 12, 0x04030f00, 59400, 2, 1, 60, 0x04030100, 59400, 0x104};
-    if (pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {3840, 2160, 0}) || c.display != fast ||
+    if (windfall::amdgpu::gfx10_modeset(bus, dir, vbios, false, {3840, 2160, 0}) || c.display != fast ||
         !is({{REG(DMU, OTG0_OTG_H_TOTAL), 4399}, {REG(DMU, OTG0_OTG_V_TOTAL), 2249},
              {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 3840}, {REG(DMU, DSCL0_LB_MEMORY_CTRL), 0x04043f00},
              {REG(DMU, DIG0_HDMI_CONTROL), 0x0001001f}, {REG(DMU, DENTIST_DISPCLK_CNTL), 0x17194c17 | 3u << 19}}) ||
@@ -687,12 +687,12 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     // macOS picks the modes: the one that is there already, one without scrambling, the first again; then a replug
     unsigned offered = 0, held = 0, asked = 0;
     std::vector<uint32_t> rates;
-    pectin::amdgpu::DisplayHost host;
+    windfall::amdgpu::DisplayHost host;
     host.modes = [&](const wf_display &d) {
         ++offered;
         return d.count == 6 && d.modes[0].clock == 594000 && d.modes[1].negative == 2 && d.edid[0] == 0 && d.edid[1] == 0xff;
     };
-    host.wanted = [&]() -> pectin::amdgpu::DisplayPick {
+    host.wanted = [&]() -> windfall::amdgpu::DisplayPick {
         ++asked;
         if (asked == 7) c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0, c.scdc[0x20] = 0;
         if (asked == 9) c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
@@ -702,7 +702,7 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     };
     host.hold = [&] { ++held; };
     host.shown = [&](uint32_t mhz) { rates.push_back(mhz); };
-    if (pectin::amdgpu::gfx10_display_watch(bus, dir, vbios, host, 14) || offered != 1 || held != 3 || c.scdc[0x20] != 3 ||
+    if (windfall::amdgpu::gfx10_display_watch(bus, dir, vbios, host, 14) || offered != 1 || held != 3 || c.scdc[0x20] != 3 ||
         rates.size() != 3 || rates[0] < 59900 || rates[0] >= 60000 || rates[1] != 60000 || rates[2] != 60000)
         return printf("SIM: display-watch offered %u times, set %u modes\n", offered, held), false;
     if (!is({{REG(DMU, HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION), 1024u << 16 | 1280}, {REG(DMU, HUBPREQ0_DCSURF_SURFACE_PITCH), 1280},
@@ -711,10 +711,10 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
              {REG(DMU, DSCL0_SCL_TAP_CONTROL), 0x1111}, {REG(DMU, OTG0_OTG_MASTER_UPDATE_LOCK), 0}}))
         return false;
     // A host whose desktop takes the size: the best mode without scrambling, a chosen one, 1080p, and none without a change
-    const auto follows = [&](bool own, const pectin::amdgpu::ModeRequest &r, uint32_t width, uint32_t clock) {
+    const auto follows = [&](bool own, const windfall::amdgpu::ModeRequest &r, uint32_t width, uint32_t clock) {
         wf_display d{};
         windfall::Mode m{};
-        const int failed = pectin::amdgpu::gfx10_modeset(bus, dir, vbios, own, r, &d);
+        const int failed = windfall::amdgpu::gfx10_modeset(bus, dir, vbios, own, r, &d);
         return !failed && d.count == (width ? 1 : 0) &&
                (!width || (d.modes[0].hdisplay == width && d.modes[0].clock == clock &&
                            windfall::detailed_timing(d.edid + 54, m) && m.hdisplay == width && m.clock == clock));
@@ -727,15 +727,15 @@ bool check_display(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pec
     c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0x12;
     // 1440p, whose vertical sync is negative, unscrambled again; then a mode the monitor doesn't list
     // Its blank of 462 us is too short for a change of the memory clock.
-    return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
+    return !windfall::amdgpu::gfx10_modeset(bus, dir, vbios, false, {2560, 1440, 60}) && c.scdc[0x20] == 0 &&
            c.memory == 1000 && c.displays == 1 && c.blank_allows() &&
            is({{REG(DMU, OTG0_OTG_H_SYNC_A_CNTL), 0}, {REG(DMU, OTG0_OTG_V_SYNC_A_CNTL), 1},
                {REG(DMU, DIG0_HDMI_CONTROL), 0x00010019}}) &&
-           pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1200, 0});
+           windfall::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1200, 0});
 }
 
 // The same connector as DisplayPort, with a monitor that needs training, and after it HDMI again on a passive adapter.
-bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir, pectin::amdgpu::Gfx10Vbios vbios) {
+bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, windfall::amdgpu::Gfx10Vbios vbios) {
     std::vector<uint8_t> objects(37), pins(4 + 2 * 8);
     objects[0] = 37, objects[2] = 1, objects[3] = 4, objects[6] = 1;
     const uint16_t path[] = {0x3113, 24, 0x211e, 0, 0, 0, 0x400, 0};
@@ -751,17 +751,17 @@ bool check_displayport(Card &c, const pectin::amdgpu::Bus &bus, const char *dir,
     const std::vector<uint32_t> want{1, 60, 0x04020000, 0, 0x104, 1, 60, 0x04000100, 54000, 0x104, 1, 60, 0x04000b00, 54000, 0x104,
                                      1, 60, 0x04090b00, 54000, 0x104, 1, 60, 0x04090b00, 54000, 0x104};
     // 4K at 60 Hz, which needs the fastest link; the monitor's HDMI limits don't count
-    if (pectin::amdgpu::gfx10_display_edid(bus, vbios) || pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {3840, 2160, 60}) ||
+    if (windfall::amdgpu::gfx10_display_edid(bus, vbios) || windfall::amdgpu::gfx10_modeset(bus, dir, vbios, false, {3840, 2160, 60}) ||
         !c.dp.receives() || c.display != want || c.scdc[0x20] || c.held[PPCLK_PHYCLK] != 540 ||
         c.reg[REG(DMU, DP_DTO0_PHASE)] != 594000000 || c.reg[REG(DMU, DP_DTO0_MODULO)] != 730000000 ||
         c.reg[REG(DMU, OTG0_PIXEL_RATE_CNTL)] != 0x10 || c.reg[REG(DMU, DIG0_DIG_BE_CNTL)] != 0x30000100 ||
-        c.reg[REG(DMU, DP0_DP_VID_STREAM_CNTL)] != 0x10001 || !pectin::amdgpu::gfx10_display_link(bus, dir, vbios, true))
+        c.reg[REG(DMU, DP0_DP_VID_STREAM_CNTL)] != 0x10001 || !windfall::amdgpu::gfx10_display_link(bus, dir, vbios, true))
         return false;
     c.dp.plugged = false, c.reg[REG(DMU, DC_GPIO_DDC4_Y)] = 0x101;
     c.display.clear();
     const std::vector<uint32_t> back{1, 60, 0x04000000, 0, 0x104, 2, 16, 1485000, 0x00021e14, 0,
                                      0, 12, 0x04020f00, 14850, 2, 1, 60, 0x04020100, 14850, 0x104};
-    return !pectin::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1080, 60}) && c.display == back && !c.dp.problems &&
+    return !windfall::amdgpu::gfx10_modeset(bus, dir, vbios, false, {1920, 1080, 60}) && c.display == back && !c.dp.problems &&
            c.reg[REG(DMU, OTG0_PIXEL_RATE_CNTL)] == 0 && (c.reg[REG(DMU, DIG0_DIG_BE_CNTL)] >> 16 & 7) == 2;
 }
 
@@ -825,7 +825,7 @@ bool check_shared_mode() {
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return fprintf(stderr, "usage: gfx10_sim DIR [pi]\n"), 2;
     make_firmware(argv[1]);
-    if (pectin::amdgpu::gfx10_firmware_check(argv[1])) return 1;
+    if (windfall::amdgpu::gfx10_firmware_check(argv[1])) return 1;
     // The VBIOS's power tables with one value each to look for: sizes as on a RX 6700 XT, the rest made up
     std::vector<uint8_t> sku(802 + sizeof(PPTable_t)), board(296);
     sku[0] = uint8_t(sku.size()), sku[1] = uint8_t(sku.size() >> 8), sku[5] = uint8_t(802), sku[6] = 802 >> 8;
@@ -841,21 +841,21 @@ int main(int argc, char **argv) {
     for (int f = 0; f < kFaults; ++f) {
         printf("\n===== Simulated card: %s =====\n", kFaultNames[f]);
         Card c{Fault(f)};
-        pectin::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar, 0x73df,
+        windfall::amdgpu::Bus bus{&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), kBar, 0x73df,
                                 0xc1};
         bus.hostBus = kHost, bus.hostBytes = kHostBytes;
-        pectin::amdgpu::Gfx10Vbios vbios{};
+        windfall::amdgpu::Gfx10Vbios vbios{};
         vbios.capability = 0x400, vbios.powerPlay = sku.data(), vbios.board = board.data();
-        const int r = pectin::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
-        if (!r && pectin::amdgpu::gfx10_clocks(bus, 2000, -1, f == NONE ? 5 : -1) != (f == NONE || f == REFUSE_FETCH ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
+        const int r = windfall::amdgpu::gfx10_ring_test(bus, argv[1], vbios, {false, 150, 0, 0});
+        if (!r && windfall::amdgpu::gfx10_clocks(bus, 2000, -1, f == NONE ? 5 : -1) != (f == NONE || f == REFUSE_FETCH ? 0 : 1)) c.bad("clocks is wrong about power management", 0);
         if ((f == NO_FAN || f == REFUSE_POWER) && c.features) c.bad("features stay on after a failure", c.features);
-        if (f == NONE && pectin::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
+        if (f == NONE && windfall::amdgpu::gfx10_power(bus, vbios, {}) == 0) c.bad("power management started twice", 0);
         if (f == REFUSE_FETCH && (!c.features || c.features >> FEATURE_DPM_DCEFCLK_BIT & 1))
             c.bad("a refused display clock takes the wrong features with it", c.features);
         if (f == NONE && !c.held[PPCLK_DCEFCLK]) c.bad("the fetch clock is not held", 0);
         if (f == NONE && c.userMemory != 500) c.bad("the memory clock is not free", c.userMemory);
-        if (f == NONE && (pectin::amdgpu::gfx10_clocks(bus, -1, INT_MAX, -1) || c.userMemory != 1000)) c.bad("the memory clock is not held at its highest", c.userMemory);
-        if (f == NONE && (pectin::amdgpu::gfx10_clocks(bus, -1, 0, -1) || c.userMemory != 500)) c.bad("the memory clock is not free again", c.userMemory);
+        if (f == NONE && (windfall::amdgpu::gfx10_clocks(bus, -1, INT_MAX, -1) || c.userMemory != 1000)) c.bad("the memory clock is not held at its highest", c.userMemory);
+        if (f == NONE && (windfall::amdgpu::gfx10_clocks(bus, -1, 0, -1) || c.userMemory != 500)) c.bad("the memory clock is not free again", c.userMemory);
         if (f == NONE) c.check_host();
         if (f == NONE && !check_display(c, bus, argv[1], vbios)) c.bad("the display controller got the wrong commands", c.display.size());
         if (f == NONE && !check_displayport(c, bus, argv[1], vbios)) c.bad("the DisplayPort monitor shows nothing", c.display.size());

@@ -3,7 +3,7 @@
  * Pi 5's external PCIe port, from user space.
  *
  * The kext posts the card at boot (pectin's drivers/pci/pcie1_devices.cpp) and lets
- * an administrator map its BARs through PectinPCIe1UserClient. This tool maps
+ * an administrator map its BARs through WindfallPCIUserClient. This tool maps
  * the register and VRAM BARs, runs the VBIOS display command tables through
  * the same AtomBIOS interpreter (kernel/atom_bios.cpp), programs the
  * graphics surface and draws a test pattern.
@@ -29,7 +29,7 @@
 #include "hda.hpp"
 #include "sound_mac.hpp"
 #include "gfx8.hpp"
-#include "pm/pectin_pm.h"
+#include "pm/windfall_pm.h"
 #include "video_server.hpp"
 #include "windfall_abi.h"
 #include "../video/client.hpp"
@@ -55,7 +55,7 @@
 #include <sys/stat.h>
 #endif
 #if defined(__APPLE__)
-#if defined(PECTIN_MALUM)
+#if defined(WINDFALL_MALUM)
 #include "malum_iokit.h"
 #else
 #include <CoreFoundation/CoreFoundation.h>
@@ -77,7 +77,7 @@ bool g_atom_trace = false;
 
 namespace {
 
-namespace atom = pectin::pci::atom;
+namespace atom = windfall::pci::atom;
 
 // ---------------------------------------------------------------------------
 // AtomBIOS master table indices and constants (atombios.h, ObjectID.h)
@@ -284,7 +284,7 @@ void card_wr(void *cookie, uint32_t reg, uint32_t value) { static_cast<Device *>
 }
 
 #ifdef __APPLE__
-#ifdef PECTIN_MALUM
+#ifdef WINDFALL_MALUM
 io_connect_t open_accelerator();
 // A kernel with WF_CAP_IDS (the Altra): WF_SEL_IDS gives the IDs and sizes, WF_MAP_REGS the register
 // BAR (root only), 2 the kext's copy of the option ROM and 0 the VRAM aperture.
@@ -325,12 +325,12 @@ uint64_t cf_number(CFDictionaryRef dict, const char *key) {
 
 void open_hardware(Device &dev) {
     io_iterator_t it = 0;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("PectinPCIe1Device"), &it) !=
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("WindfallPCIDevice"), &it) !=
         KERN_SUCCESS)
-        die("no PectinPCIe1Device services (is the GPU attached and the kernel current?)");
+        die("no WindfallPCIDevice services (is the GPU attached and the kernel current?)");
     io_service_t gpu = 0;
     while (io_service_t s = IOIteratorNext(it)) {
-        CFTypeRef rom = IORegistryEntryCreateCFProperty(s, CFSTR("PectinVBIOS"), kCFAllocatorDefault, 0);
+        CFTypeRef rom = IORegistryEntryCreateCFProperty(s, CFSTR("WindfallVBIOS"), kCFAllocatorDefault, 0);
         if (rom && CFGetTypeID(rom) == CFDataGetTypeID()) {
             const auto *bytes = CFDataGetBytePtr(static_cast<CFDataRef>(rom));
             dev.rom.assign(bytes, bytes + CFDataGetLength(static_cast<CFDataRef>(rom)));
@@ -342,7 +342,7 @@ void open_hardware(Device &dev) {
         if (gpu) break;
     }
     IOObjectRelease(it);
-    if (!gpu) die("no PCIe1 display controller with a PectinVBIOS property");
+    if (!gpu) die("no PCIe1 display controller with a WindfallVBIOS property");
     auto pci_id = [&](CFStringRef key) -> uint32_t {
         uint32_t v = 0;
         CFTypeRef d = IORegistryEntryCreateCFProperty(gpu, key, kCFAllocatorDefault, 0);
@@ -360,7 +360,7 @@ void open_hardware(Device &dev) {
 
     int regsBar = -1, vramBar = -1;
     uint64_t vramSize = 0;
-    CFTypeRef bars = IORegistryEntryCreateCFProperty(gpu, CFSTR("PectinBARs"), kCFAllocatorDefault, 0);
+    CFTypeRef bars = IORegistryEntryCreateCFProperty(gpu, CFSTR("WindfallBARs"), kCFAllocatorDefault, 0);
     if (bars && CFGetTypeID(bars) == CFArrayGetTypeID()) {
         for (CFIndex i = 0; i < CFArrayGetCount(static_cast<CFArrayRef>(bars)); ++i) {
             auto d = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(static_cast<CFArrayRef>(bars), i));
@@ -378,7 +378,7 @@ void open_hardware(Device &dev) {
     io_connect_t conn = 0;
     const kern_return_t kr = IOServiceOpen(gpu, mach_task_self(), 0, &conn);
     IOObjectRelease(gpu);
-    if (kr != KERN_SUCCESS) die("IOServiceOpen failed (0x%x); run with sudo and a kernel with PectinPCIe1UserClient", kr);
+    if (kr != KERN_SUCCESS) die("IOServiceOpen failed (0x%x); run with sudo and a kernel with WindfallPCIUserClient", kr);
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(conn, uint32_t(regsBar), mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
@@ -396,14 +396,14 @@ void open_hardware(Device &dev) {
 }
 #endif
 
-// PectinPolarisAccelerator (windfall/kernel/windfall_accel.hpp): any user can open it.
+// WindfallAccelerator (windfall/kernel/windfall_accel.hpp): any user can open it.
 io_connect_t open_accelerator() {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
-    if (!svc) die("no PectinPolarisAccelerator (needs a kernel with it, booted with the card posted)");
+    if (!svc) die("no WindfallAccelerator (needs a kernel with it, booted with the card posted)");
     io_connect_t conn = 0;
     const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
     IOObjectRelease(svc);
-    if (kr != KERN_SUCCESS) die("could not open PectinPolarisAccelerator (0x%x)", kr);
+    if (kr != KERN_SUCCESS) die("could not open WindfallAccelerator (0x%x)", kr);
     return conn;
 }
 io_connect_t g_accel = 0;
@@ -479,7 +479,7 @@ bool gpu_running() {
 }
 
 // The host window (HOST), or nothing. A GFX10 page table must map it before the kernel lets the card use it.
-void host_window(pectin::amdgpu::Bus &bus) {
+void host_window(windfall::amdgpu::Bus &bus) {
     const uint32_t caps = kernel_caps();
     if (caps & WF_CAP_HOSTALLOC) { // regions anywhere in RAM: all of it, as gfx8.cpp's AGP aperture has it
         bus.hostBus = uint64_t(1) << 36;
@@ -500,7 +500,7 @@ void host_window(pectin::amdgpu::Bus &bus) {
 }
 
 // Root: gives the GFX ring that gfx_init started to the kernel.
-void hand_off(const pectin::amdgpu::Handoff &h) {
+void hand_off(const windfall::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
     const uint64_t in[14] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
                              h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB};
@@ -520,11 +520,11 @@ volatile uint8_t *map_accel_vram(io_connect_t conn, uint64_t &bytes) {
 }
 
 // `video`: serves the card's encoder. Its VRAM comes from the kernel's allocator, as an app's does.
-int video_service(const pectin::amdgpu::Bus &bus, const char *fwDir) {
+int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
     g_accel = open_accelerator();
     VideoHost host;
     host.vram = bus.vram;
-    host.start = [&] { return pectin::amdgpu::gfx11_video(bus, fwDir); };
+    host.start = [&] { return windfall::amdgpu::gfx11_video(bus, fwDir); };
     host.allocate = [&](uint64_t bytes, uint64_t &offset) {
         const uint64_t in[2] = {bytes, 0};
         uint32_t n = 1;
@@ -591,11 +591,11 @@ int client_run_kernel(const char *path, const char *check) {
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(g_accel, WF_MAP_VRAM, mach_task_self(), &addr, &size, kIOMapAnywhere) != KERN_SUCCESS)
         die("could not map the VRAM aperture");
-    printf("Running as uid %u through PectinPolarisAccelerator: %llu MiB VRAM, aperture %llu MiB mapped, "
+    printf("Running as uid %u through WindfallAccelerator: %llu MiB VRAM, aperture %llu MiB mapped, "
            "last fence %llu\n", unsigned(getuid()), (unsigned long long)info[2], (unsigned long long)size >> 20,
            (unsigned long long)info[6]);
     if (info[4] + info[5] > size) die("the client area lies outside the aperture");
-    pectin::amdgpu::Bus bus{};
+    windfall::amdgpu::Bus bus{};
     bus.vram = reinterpret_cast<volatile uint8_t *>(addr);
     bus.vramSize = size;
     bus.submit = accel_submit;
@@ -605,7 +605,7 @@ int client_run_kernel(const char *path, const char *check) {
     bus.gfx10 = kernel_caps() & WF_CAP_GFX10;
     bus.gfx11 = kernel_caps() & WF_CAP_GFX11;
     bus.gfx12 = kernel_caps() & WF_CAP_GFX12;
-    return pectin::amdgpu::gfx_client_run_kernel(bus, path, check);
+    return windfall::amdgpu::gfx_client_run_kernel(bus, path, check);
 }
 
 // host-test: the GPU and host memory (HOSTALLOC) one small step at a time, a
@@ -767,9 +767,9 @@ int host_test(int steps) {
 // retrains it). Needs gfx-init (the kernel owns the ring); any user may do this.
 namespace dmadesk {
 // A Navi card's picture; null on Polaris, whose registers this file has itself.
-pectin::amdgpu::Gfx10Screen *g_navi = nullptr;
-const pectin::amdgpu::ScreenCalls *g_screen = nullptr;
-pectin::amdgpu::Bus g_naviBus{};
+windfall::amdgpu::Gfx10Screen *g_navi = nullptr;
+const windfall::amdgpu::ScreenCalls *g_screen = nullptr;
+windfall::amdgpu::Bus g_naviBus{};
 constexpr uint32_t kDmaData = 0x50, kNop = 0x10, kIbBytes = 64u << 10, kPiece = 1u << 20;
 constexpr uint32_t pk3(uint32_t op, uint32_t n) { return 3u << 30 | (n & 0x3fff) << 16 | op << 8; }
 struct State {
@@ -1111,7 +1111,7 @@ void show_cursor(const Device &dev, uint64_t mc, uint32_t w, uint32_t h, int32_t
     wr_crtcs(dev, mmCUR_UPDATE, 0);
 }
 
-// WindowServer's own scanout buffers in VRAM (include/rx_scanout.h, /private/tmp/pectin_ws_rx_scanout):
+// WindowServer's own scanout buffers in VRAM (include/rx_scanout.h, /private/tmp/windfall_ws_rx_scanout):
 // while WindowServer publishes frames, the display shows them directly (a flip per frame, no copy) and the Pi's
 // display is not mirrored. Each frame names the Pi display buffer its swap flips to; the display shows the newest
 // frame for the buffer the Pi shows now, so it changes when the Pi's display does (a picture QuartzCore commits
@@ -1204,8 +1204,8 @@ struct RxsFollower {
     // One poll: heartbeat, the frame for the Pi's current buffer flipped in, latched flips acknowledged. piAddr is
     // the Pi's scanout bus address and swap WindowServer's newest swap (WF_SEL_SCANOUT; 0: unknown). true while the display shows WindowServer's buffers (the caller
     // copies nothing then).
-    bool atSwap = false;                     // /private/tmp/pectin_rx_scanout_atswap: wait for the Pi's swap
-    bool atOnce = false;                     // /private/tmp/pectin_rx_scanout_atonce: ignore WindowServer's swaps
+    bool atSwap = false;                     // /private/tmp/windfall_rx_scanout_atswap: wait for the Pi's swap
+    bool atOnce = false;                     // /private/tmp/windfall_rx_scanout_atonce: ignore WindowServer's swaps
     uint64_t lastSwap = 0, due = 0;          // the newest swap seen, the frame it finished
     double since = 0;                        // when the oldest frame not shown yet appeared
     uint64_t swapped = 0, redrawn = 0;       // frames shown at their swap; pictures replaced before it
@@ -1214,10 +1214,10 @@ struct RxsFollower {
     bool step(const Device &dev, double now, uint32_t W, uint32_t H, uint32_t pitchPx, uint64_t piAddr, uint64_t swap) {
         if (now - flagAt >= 0.5) {
             flagAt = now;
-            const bool want = access("/private/tmp/pectin_rx_scanout_atswap", F_OK) == 0;
+            const bool want = access("/private/tmp/windfall_rx_scanout_atswap", F_OK) == 0;
             if (want != atSwap) printf("  WindowServer's frames shown %s\n", want ? "at the Pi's swaps" : "at once");
             atSwap = want;
-            atOnce = access("/private/tmp/pectin_rx_scanout_atonce", F_OK) == 0;
+            atOnce = access("/private/tmp/windfall_rx_scanout_atonce", F_OK) == 0;
         }
         open(now);
         if (ack) __atomic_store_n(&ack->beat, mach_absolute_time(), __ATOMIC_RELEASE);
@@ -1386,11 +1386,11 @@ struct PiCopy {
               uint64_t spare) {
         if (now - flagAt >= 0.5) {
             flagAt = now;
-            const bool want = access("/private/tmp/pectin_rx_scanout_nopi", F_OK) == 0;
+            const bool want = access("/private/tmp/windfall_rx_scanout_nopi", F_OK) == 0;
             if (want && !off) release();
             off = want;
             unsigned kib = 0; // to measure: another size per piece, 16 to 1024 KiB
-            if (FILE *f = fopen("/private/tmp/pectin_rx_scanout_pipiece", "r")) {
+            if (FILE *f = fopen("/private/tmp/windfall_rx_scanout_pipiece", "r")) {
                 if (fscanf(f, "%u", &kib) != 1) kib = 0;
                 fclose(f);
             }
@@ -1806,7 +1806,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
 #else
 int host_test(int) { die("needs macOS"); }
 #ifdef __linux__
-// Linux test backend (Astra): the card at PECTIN_PCI (DDDD:BB:DD.F) with no driver bound, BARs through sysfs.
+// Linux test backend (Astra): the card at WINDFALL_PCI (DDDD:BB:DD.F) with no driver bound, BARs through sysfs.
 void *map_sysfs(const std::string &path, uint64_t &size) {
     const int fd = ::open(path.c_str(), O_RDWR | O_SYNC);
     if (fd < 0) die("open %s: %s", path.c_str(), strerror(errno));
@@ -1819,8 +1819,8 @@ void *map_sysfs(const std::string &path, uint64_t &size) {
     return p;
 }
 void open_hardware(Device &dev) {
-    const char *pci = getenv("PECTIN_PCI");
-    if (!pci) die("set PECTIN_PCI to the card's address, e.g. 0004:01:00.0");
+    const char *pci = getenv("WINDFALL_PCI");
+    if (!pci) die("set WINDFALL_PCI to the card's address, e.g. 0004:01:00.0");
     const std::string base = std::string("/sys/bus/pci/devices/") + pci + "/";
     uint8_t cfg[64] = {};
     FILE *f = fopen((base + "config").c_str(), "rb");
@@ -1830,7 +1830,7 @@ void open_hardware(Device &dev) {
     dev.revision = cfg[8];
     dev.subsystemVendor = uint16_t(cfg[0x2c] | cfg[0x2d] << 8);
     dev.subsystemId = uint16_t(cfg[0x2e] | cfg[0x2f] << 8);
-    const char *romFile = getenv("PECTIN_ROM");
+    const char *romFile = getenv("WINDFALL_ROM");
     if (romFile) {
         f = fopen(romFile, "rb");
     } else {
@@ -1848,7 +1848,7 @@ void open_hardware(Device &dev) {
         FILE *en = fopen((base + "rom").c_str(), "w");
         if (en) fputs("0", en), fclose(en);
     }
-    if (dev.rom.size() < 512 || dev.rom[0] != 0x55 || dev.rom[1] != 0xaa) die("no option ROM (set PECTIN_ROM)");
+    if (dev.rom.size() < 512 || dev.rom[0] != 0x55 || dev.rom[1] != 0xaa) die("no option ROM (set WINDFALL_ROM)");
     dev.regs = static_cast<volatile uint32_t *>(map_sysfs(base + "resource5", dev.regsSize));
     dev.vram = static_cast<volatile uint8_t *>(map_sysfs(base + "resource0", dev.vramSize));
     printf("Mapped BAR5 registers (%llu KiB) and BAR0 VRAM aperture (%llu MiB), ROM %zu bytes\n",
@@ -1857,13 +1857,13 @@ void open_hardware(Device &dev) {
 #else
 void open_hardware(Device &) { die("hardware access needs macOS; use --rom FILE"); }
 #endif
-void hand_off(const pectin::amdgpu::Handoff &) { die("needs macOS"); }
-void host_window(pectin::amdgpu::Bus &) {}
+void hand_off(const windfall::amdgpu::Handoff &) { die("needs macOS"); }
+void host_window(windfall::amdgpu::Bus &) {}
 uint32_t kernel_caps() { return 0; }
 void offer_monitor(const wf_display &) {}
 bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
-int video_service(const pectin::amdgpu::Bus &, const char *) { die("needs macOS"); }
+int video_service(const windfall::amdgpu::Bus &, const char *) { die("needs macOS"); }
 int encode_file(const char *, uint32_t, uint32_t, double) { die("needs macOS"); }
 #endif
 
@@ -2575,7 +2575,7 @@ Scanout current_scanout(const Device &d) {
     return {W, H, pitch, reinterpret_cast<volatile uint32_t *>(d.vram + surface)};
 }
 
-#ifdef PECTIN_MALUM
+#ifdef WINDFALL_MALUM
 // The Astra: the kernel copies its screen into the surface CRTC 0 scans out, next to the VGA (the accelerator's MIRROR).
 int mirror(const Device &d, bool on) {
     uint64_t in[4] = {0, 0, 0, 0};
@@ -2599,21 +2599,21 @@ int mirror(const Device &d, bool on) {
     return 0;
 }
 // The Astra: macOS's display takes its modes from the monitor on the card, and picks one through the accelerator's DISPLAY.
-int display_watch(const pectin::amdgpu::Bus &bus, const char *fwDir, const pectin::amdgpu::Gfx10Vbios &vbios,
-                  decltype(pectin::amdgpu::gfx10_display_watch) *watch) {
+int display_watch(const windfall::amdgpu::Bus &bus, const char *fwDir, const windfall::amdgpu::Gfx10Vbios &vbios,
+                  decltype(windfall::amdgpu::gfx10_display_watch) *watch) {
     const io_connect_t conn = open_accelerator();
     const auto call = [conn](uint64_t what, uint64_t arg, const wf_display *d, uint64_t *out) {
         const uint64_t in[2] = {what, arg};
         uint32_t n = 2;
         return IOConnectCallMethod(conn, WF_SEL_DISPLAY, in, 2, d, d ? sizeof *d : 0, out, &n, nullptr, nullptr);
     };
-    pectin::amdgpu::DisplayHost host;
+    windfall::amdgpu::DisplayHost host;
     uint64_t out[2] = {};
     if (call(WF_DISPLAY_WANTED, 0, nullptr, out) != KERN_SUCCESS) die("this kernel has no display modes (DISPLAY)");
     host.modes = [&](const wf_display &d) { return call(WF_DISPLAY_MODES, 0, &d, out) == KERN_SUCCESS; };
     host.wanted = [&] {
         if (call(WF_DISPLAY_WANTED, 0, nullptr, out) != KERN_SUCCESS) die("the accelerator is gone");
-        return pectin::amdgpu::DisplayPick{uint32_t(out[0]), uint32_t(out[1] & 0xffff), uint32_t(out[1] >> 16 & 0xffff),
+        return windfall::amdgpu::DisplayPick{uint32_t(out[0]), uint32_t(out[1] & 0xffff), uint32_t(out[1] >> 16 & 0xffff),
                                            uint32_t(out[1] >> 32)};
     };
     host.hold = [&] { (void)call(WF_DISPLAY_HOLD, 0, nullptr, out); };
@@ -2697,52 +2697,52 @@ int play(const Device &d, const Video &v) {
 // management (smu7_hwmgr) is not set up.
 constexpr int kSetEngineClock = 10, kSetMemoryClock = 11, kGetMemoryClock = 47, kGetEngineClock = 48;
 
-void show_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, const char *when) {
+void show_clocks(atom::Context *ctx, const windfall::amdgpu::Bus &bus, const char *when) {
     Args e, m;
     const int re = atom::execute_table(ctx, kGetEngineClock, e.ps, 16);
     const int rm = atom::execute_table(ctx, kGetMemoryClock, m.ps, 16);
     printf("%s: VBIOS reports engine %s%u MHz, memory %s%u MHz\n", when, re ? "(failed) " : "",
            (e.ps[0] & 0xffffff) / 100, rm ? "(failed) " : "", (m.ps[0] & 0xffffff) / 100);
-    pectin::amdgpu::print_thermal(bus);
+    windfall::amdgpu::print_thermal(bus);
 }
 
 constexpr int kMaxTempForRaise = 80;
 constexpr int kMclkLevelMax = 100, kMclkLevelAuto = 101; // --mclk-level max, auto // C; Polaris throttles near 90 and shuts down near 104
 
-int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclkMHz, uint32_t mclkMHz, int fanPct,
+int set_clocks(atom::Context *ctx, const windfall::amdgpu::Bus &bus, uint32_t sclkMHz, uint32_t mclkMHz, int fanPct,
                int mclkLevel) {
     uint32_t ds = 0, dm = 0;
     atom::default_clocks(ctx, &ds, &dm);
     printf("VBIOS defaults (FirmwareInfo): engine %u MHz, memory %u MHz\n", ds / 100, dm / 100);
     show_clocks(ctx, bus, "Before");
     int r = 0;
-    if (fanPct >= 0) r |= pectin::amdgpu::set_fan_percent(bus, uint32_t(fanPct));
+    if (fanPct >= 0) r |= windfall::amdgpu::set_fan_percent(bus, uint32_t(fanPct));
     if (mclkLevel >= 0) {
         // With DPM running, restrict its memory levels instead: the display starves at the lowest under GPU load.
-        const int temp = pectin::amdgpu::gpu_temperature(bus);
-        bool ok = pectin::amdgpu::dpm_running(bus) && temp >= 0 && temp < kMaxTempForRaise;
+        const int temp = windfall::amdgpu::gpu_temperature(bus);
+        bool ok = windfall::amdgpu::dpm_running(bus) && temp >= 0 && temp < kMaxTempForRaise;
         if (ok && mclkLevel == kMclkLevelMax) { // the SMC refuses a level the card lacks: highest it takes
             int l = 7;
-            while (l >= 0 && !pectin::amdgpu::dpm_memory_levels(bus, 1u << l)) l--;
+            while (l >= 0 && !windfall::amdgpu::dpm_memory_levels(bus, 1u << l)) l--;
             ok = l >= 0;
         } else if (ok && mclkLevel == kMclkLevelAuto) { // every level the card has
             int l = 7;
-            while (l >= 0 && !pectin::amdgpu::dpm_memory_levels(bus, (2u << l) - 1)) l--;
+            while (l >= 0 && !windfall::amdgpu::dpm_memory_levels(bus, (2u << l) - 1)) l--;
             ok = l >= 0;
         } else {
-            ok = ok && mclkLevel < 8 && pectin::amdgpu::dpm_memory_levels(bus, 1u << mclkLevel);
+            ok = ok && mclkLevel < 8 && windfall::amdgpu::dpm_memory_levels(bus, 1u << mclkLevel);
         }
         usleep(100000);
         show_clocks(ctx, bus, "After");
         printf("\n===== Results =====\nRESULT: %s\n", ok ? "done" : "refused (DPM off, too hot, or the SMC said no)");
         return ok ? 0 : 1;
     }
-    if ((sclkMHz || mclkMHz) && pectin::amdgpu::dpm_running(bus)) {
+    if ((sclkMHz || mclkMHz) && windfall::amdgpu::dpm_running(bus)) {
         printf("Not changing clocks: power management is running and picks the clocks itself\n");
         printf("\n===== Results =====\nRESULT: refused, DPM is on\n");
         return 1;
     }
-    const int temp = pectin::amdgpu::gpu_temperature(bus);
+    const int temp = windfall::amdgpu::gpu_temperature(bus);
     if ((sclkMHz || mclkMHz) && (temp < 0 || temp >= kMaxTempForRaise)) {
         printf("Not changing clocks: GPU temperature %d C (need a valid reading below %d C)\n", temp, kMaxTempForRaise);
         printf("\n===== Results =====\nRESULT: refused, too hot or no temperature reading\n");
@@ -2765,7 +2765,7 @@ int set_clocks(atom::Context *ctx, const pectin::amdgpu::Bus &bus, uint32_t sclk
     return r ? 1 : 0;
 }
 
-// Bridges for pm/pectin_pm.c (Linux SMU7 powerplay): register access and the
+// Bridges for pm/windfall_pm.c (Linux SMU7 powerplay): register access and the
 // AtomBIOS interpreter, as amdgpu's CGS and atom.c give them to powerplay.
 int pm_atom_exec(void *a, int index, uint32_t *p, int n) {
     return atom::execute_table(static_cast<atom::Context *>(a), index, p, n);
@@ -2943,30 +2943,30 @@ uint32_t vram_width(const Device &dev) {
     return numchan * chansize;
 }
 
-pectin::amdgpu::Bus navi_bus(const Device &dev) {
+windfall::amdgpu::Bus navi_bus(const Device &dev) {
     return {const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
 }
 // ASIC_Init for the Navi cards: CONFIG_MEMSIZE and the PSP's boot status are in the same place on all of them.
 int post_navi(const Device &dev, atom::Context *ctx, uint32_t scratch7) {
-    const pectin::amdgpu::Bus bus = navi_bus(dev);
+    const windfall::amdgpu::Bus bus = navi_bus(dev);
     // Navi's own boot firmware sizes the memory, so only the VBIOS's scratch register tells whether ASIC_Init ran
     // (amdgpu_atomfirmware_scratch_regs_init, ATOM_ASIC_INIT_COMPLETE).
     const uint32_t posted = dev.rd(scratch7);
-    printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", pectin::amdgpu::gfx10_memsize(bus), posted);
+    printf("CONFIG_MEMSIZE before 0x%x, VBIOS scratch 7 0x%x\n", windfall::amdgpu::gfx10_memsize(bus), posted);
     if (posted == 0xffffffffu) die("the card does not answer");
     if (posted & 0x200) {
         printf("The card is already posted\n");
         return 0;
     }
-    if (!pectin::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
+    if (!windfall::amdgpu::gfx10_wait_boot(bus)) die("the card's own boot firmware did not finish");
     const int r = atom::asic_init(ctx);
     printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x, VBIOS scratch 7 0x%x\n",
-           r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), pectin::amdgpu::gfx10_memsize(bus),
+           r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), windfall::amdgpu::gfx10_memsize(bus),
            dev.rd(scratch7));
     return r;
 }
 
-int start_done(const pectin::amdgpu::Handoff &h, bool described) {
+int start_done(const windfall::amdgpu::Handoff &h, bool described) {
     hand_off(h);
     printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
            "  ./windfall-amdgpu client-run fill%llu.paco\n", (unsigned long long)h.gfx);
@@ -2974,7 +2974,7 @@ int start_done(const pectin::amdgpu::Handoff &h, bool described) {
 }
 
 // What the display code needs from the VBIOS: its connectors, their pins, and all of it for the display firmware.
-void display_tables(const Device &dev, atom::Context *ctx, pectin::amdgpu::Gfx10Vbios &vbios) {
+void display_tables(const Device &dev, atom::Context *ctx, windfall::amdgpu::Gfx10Vbios &vbios) {
     uint16_t table = 0, size = 0;
     uint8_t tf = 0, tc = 0;
     const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
@@ -2984,8 +2984,8 @@ void display_tables(const Device &dev, atom::Context *ctx, pectin::amdgpu::Gfx10
         vbios.gpioPins = dev.rom.data() + table;
     vbios.rom = dev.rom.data(), vbios.romBytes = uint32_t(dev.rom.size());
 }
-pectin::amdgpu::ModeRequest wanted_mode(const char *name) {
-    pectin::amdgpu::ModeRequest want;
+windfall::amdgpu::ModeRequest wanted_mode(const char *name) {
+    windfall::amdgpu::ModeRequest want;
     if (!strcmp(name, "1080p")) want = {1920, 1080, 60};
     else if (!strcmp(name, "720p")) want = {1280, 720, 60};
     else if (strcmp(name, "edid") && sscanf(name, "%ux%u@%u", &want.width, &want.height, &want.hz) < 2)
@@ -2995,7 +2995,7 @@ pectin::amdgpu::ModeRequest wanted_mode(const char *name) {
 
 // A host whose desktop takes the size of the card's monitor hears of the mode.
 template <class F> int set_navi_mode(F set) {
-#ifdef PECTIN_MALUM
+#ifdef WINDFALL_MALUM
     return set(nullptr);
 #else
     wf_display follow{};
@@ -3005,8 +3005,8 @@ template <class F> int set_navi_mode(F set) {
 #endif
 }
 // desktop --scanout
-int mirror_navi(const Device &dev, const pectin::amdgpu::Bus &bus, pectin::amdgpu::Gfx10Screen &screen,
-                const pectin::amdgpu::ScreenCalls &calls, const Video &video, bool scanout, bool fullFrames) {
+int mirror_navi(const Device &dev, const windfall::amdgpu::Bus &bus, windfall::amdgpu::Gfx10Screen &screen,
+                const windfall::amdgpu::ScreenCalls &calls, const Video &video, bool scanout, bool fullFrames) {
     if (!scanout) die("Navi cards mirror the desktop with --scanout only");
 #ifdef __APPLE__
     if (!dmadesk::open(screen.shown, screen.width, screen.height, screen.pitch)) return 1;
@@ -3023,12 +3023,12 @@ int mirror_navi(const Device &dev, const pectin::amdgpu::Bus &bus, pectin::amdgp
 int g_naviConnector = -1; // --connector
 // Navi 22: posting, the state of its blocks, and the graphics engine's first tests (gfx10.cpp).
 int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
+               const char *check, const char *card, const windfall::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
                int profile, bool ownMode, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
-    pectin::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
+    windfall::amdgpu::Bus bus{const_cast<Device *>(&dev), card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId,
                             dev.revision};
     const Rom rom{dev.rom};
-    pectin::amdgpu::Gfx10Vbios vbios{};
+    windfall::amdgpu::Gfx10Vbios vbios{};
     vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
@@ -3055,36 +3055,36 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         printf("Navi 22 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, "
                "%u KiB reserved; ASIC_Init %u.%u\n",
                frev, crev, rom.u32(at + 8u) / 100, rom.u32(at + 12u) / 100, vbios.capability, vbios.reservedKb, f, c);
-        return dev.offline ? 0 : pectin::amdgpu::gfx10_display_port(bus, vbios);
+        return dev.offline ? 0 : windfall::amdgpu::gfx10_display_port(bus, vbios);
     }
-    if (cmd == "gfx-status") return pectin::amdgpu::gfx10_status(bus);
+    if (cmd == "gfx-status") return windfall::amdgpu::gfx10_status(bus);
     if (cmd == "modeset") {
-        const pectin::amdgpu::ModeRequest want = wanted_mode(modeName);
-        return set_navi_mode([&](wf_display *follow) { return pectin::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want, follow); });
+        const windfall::amdgpu::ModeRequest want = wanted_mode(modeName);
+        return set_navi_mode([&](wf_display *follow) { return windfall::amdgpu::gfx10_modeset(bus, fwDir, vbios, ownMode, want, follow); });
     }
-#ifdef PECTIN_MALUM
+#ifdef WINDFALL_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
-    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx10_display_watch);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, windfall::amdgpu::gfx10_display_watch);
 #endif
     if (cmd == "desktop") {
-        pectin::amdgpu::Gfx10Screen screen;
-        return pectin::amdgpu::gfx10_screen(bus, vbios, screen) ? mirror_navi(dev, bus, screen, pectin::amdgpu::kGfx10ScreenCalls, video, scanout, fullFrames) : 1;
+        windfall::amdgpu::Gfx10Screen screen;
+        return windfall::amdgpu::gfx10_screen(bus, vbios, screen) ? mirror_navi(dev, bus, screen, windfall::amdgpu::kGfx10ScreenCalls, video, scanout, fullFrames) : 1;
     }
-    if (cmd == "display-status") return pectin::amdgpu::gfx10_display_status(bus);
-    if (cmd == "display-edid") return pectin::amdgpu::gfx10_display_edid(bus, vbios);
+    if (cmd == "display-status") return windfall::amdgpu::gfx10_display_status(bus);
+    if (cmd == "display-edid") return windfall::amdgpu::gfx10_display_edid(bus, vbios);
     if (cmd == "display-link-on" || cmd == "display-link-off")
-        return pectin::amdgpu::gfx10_display_link(bus, fwDir, vbios, cmd == "display-link-on");
-    if (cmd == "gfx-test") return pectin::amdgpu::gfx10_ring_test(bus, fwDir, vbios, power);
-    if (cmd == "clocks") return pectin::amdgpu::gfx10_clocks(bus, sclkMHz, mclkMHz, profile);
-    if (cmd == "power") return pectin::amdgpu::gfx10_power(bus, vbios, power);
-    if (cmd == "run-kernel") return pectin::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
+        return windfall::amdgpu::gfx10_display_link(bus, fwDir, vbios, cmd == "display-link-on");
+    if (cmd == "gfx-test") return windfall::amdgpu::gfx10_ring_test(bus, fwDir, vbios, power);
+    if (cmd == "clocks") return windfall::amdgpu::gfx10_clocks(bus, sclkMHz, mclkMHz, profile);
+    if (cmd == "power") return windfall::amdgpu::gfx10_power(bus, vbios, power);
+    if (cmd == "run-kernel") return windfall::amdgpu::gfx10_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
         if (const int r = post_navi(dev, ctx, scratch7)) return r; // nothing else does it on the Pi
         host_window(bus);
-        pectin::amdgpu::Handoff h{};
-        if (const int r = pectin::amdgpu::gfx10_init(bus, fwDir, vbios, power, h)) return r;
+        windfall::amdgpu::Handoff h{};
+        if (const int r = windfall::amdgpu::gfx10_init(bus, fwDir, vbios, power, h)) return r;
         // Without it only radeonsi is missing: Metal still works
-        return start_done(h, !card || pectin::amdgpu::gfx10_write_card(bus, fwDir, vbios, card));
+        return start_done(h, !card || windfall::amdgpu::gfx10_write_card(bus, fwDir, vbios, card));
     }
     if (cmd != "post")
         die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, desktop --scanout, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
@@ -3095,16 +3095,16 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 // `audio`: the background program behind the Core Audio plug-in. It waits for the card to run, and leaves for good (launchd
 // starts it again only after a failure) on a card whose display code has no sound.
 int play_sound() {
-#if defined(__APPLE__) && !defined(PECTIN_MALUM)
+#if defined(__APPLE__) && !defined(WINDFALL_MALUM)
     while (!gpu_running()) sleep(2); // before the first look at the card: gfx-init may be posting it
     static Device dev;
     open_hardware(dev);
-    const bool navi22 = pectin::amdgpu::is_navi22(dev.deviceId);
-    if (!navi22 && !pectin::amdgpu::is_navi32(dev.deviceId)) return printf("Sound: not on this card yet\n"), 0;
+    const bool navi22 = windfall::amdgpu::is_navi22(dev.deviceId);
+    if (!navi22 && !windfall::amdgpu::is_navi32(dev.deviceId)) return printf("Sound: not on this card yet\n"), 0;
     dev.soc15 = true;
     io_iterator_t it = 0;
     io_connect_t conn = 0;
-    IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("PectinPCIe1Device"), &it);
+    IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("WindfallPCIDevice"), &it);
     while (io_service_t s = IOIteratorNext(it)) {
         uint32_t code = 0;
         CFTypeRef d = IORegistryEntryCreateCFProperty(s, CFSTR("class-code"), kCFAllocatorDefault, 0);
@@ -3127,10 +3127,10 @@ int play_sound() {
     uint64_t ram[2] = {};
     uint32_t n = 2;
     if (IOConnectCallScalarMethod(accel, WF_SEL_HOSTALLOC, &bytes, 1, ram, &n) != KERN_SUCCESS) die("no memory for the sound (HOSTALLOC)");
-    static pectin::amdgpu::Bus bus = navi_bus(dev);
+    static windfall::amdgpu::Bus bus = navi_bus(dev);
     run_sound({map(conn, 0, "the HD Audio registers"), map(accel, uint32_t(WF_MAP_HOSTALLOC + ram[1]), "the sound's memory"), ram[0],
-               navi22 ? +[](void *, bool &dp) { return pectin::amdgpu::gfx10_sound_connected(bus, dp); }
-                      : +[](void *, bool &dp) { return pectin::amdgpu::gfx11_sound_connected(bus, dp); },
+               navi22 ? +[](void *, bool &dp) { return windfall::amdgpu::gfx10_sound_connected(bus, dp); }
+                      : +[](void *, bool &dp) { return windfall::amdgpu::gfx11_sound_connected(bus, dp); },
                nullptr});
 #else
     die("sound needs macOS on the Pi 5");
@@ -3138,11 +3138,11 @@ int play_sound() {
 }
 
 int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
-               const char *check, const char *card, const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
+               const char *check, const char *card, const windfall::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
                int profile, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
-    pectin::amdgpu::Bus bus = navi_bus(dev);
+    windfall::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
-    pectin::amdgpu::Gfx10Vbios vbios{};
+    windfall::amdgpu::Gfx10Vbios vbios{};
     vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
@@ -3164,46 +3164,46 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         printf("Navi 32 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, "
                "%u KiB reserved; ASIC_Init %u.%u\n",
                frev, crev, vbios.engineClock / 100, vbios.memoryClock / 100, vbios.capability, vbios.reservedKb, f, c);
-        return dev.offline ? 0 : pectin::amdgpu::gfx11_display_port(bus, vbios); // desk-auto.sh asks every few seconds
+        return dev.offline ? 0 : windfall::amdgpu::gfx11_display_port(bus, vbios); // desk-auto.sh asks every few seconds
     }
-    if (cmd == "gfx-status") return pectin::amdgpu::gfx11_status(bus);
-    if (cmd == "gfx-test") return pectin::amdgpu::gfx11_ring_test(bus, fwDir, vbios, power);
+    if (cmd == "gfx-status") return windfall::amdgpu::gfx11_status(bus);
+    if (cmd == "gfx-test") return windfall::amdgpu::gfx11_ring_test(bus, fwDir, vbios, power);
     if (cmd == "video") return video_service(bus, fwDir);
-    if (cmd == "clocks") return pectin::amdgpu::gfx11_clocks(bus, sclkMHz, mclkMHz, profile);
-    if (cmd == "run-kernel") return pectin::amdgpu::gfx11_run_kernel(bus, fwDir, vbios, path, check);
+    if (cmd == "clocks") return windfall::amdgpu::gfx11_clocks(bus, sclkMHz, mclkMHz, profile);
+    if (cmd == "run-kernel") return windfall::amdgpu::gfx11_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
         if (const int r = post_navi(dev, ctx, scratch7)) return r; // nothing else does it on the Pi
         host_window(bus);
-        pectin::amdgpu::Handoff h{};
-        if (const int r = pectin::amdgpu::gfx11_init(bus, fwDir, vbios, power, h)) return r;
-        return start_done(h, !card || pectin::amdgpu::gfx11_write_card(bus, fwDir, vbios, card));
+        windfall::amdgpu::Handoff h{};
+        if (const int r = windfall::amdgpu::gfx11_init(bus, fwDir, vbios, power, h)) return r;
+        return start_done(h, !card || windfall::amdgpu::gfx11_write_card(bus, fwDir, vbios, card));
     }
     if (cmd == "modeset") {
-        const pectin::amdgpu::ModeRequest want = wanted_mode(modeName);
-        return set_navi_mode([&](wf_display *follow) { return pectin::amdgpu::gfx11_modeset(bus, fwDir, vbios, want, follow); });
+        const windfall::amdgpu::ModeRequest want = wanted_mode(modeName);
+        return set_navi_mode([&](wf_display *follow) { return windfall::amdgpu::gfx11_modeset(bus, fwDir, vbios, want, follow); });
     }
     if (cmd == "desktop") {
-        pectin::amdgpu::Gfx10Screen screen;
-        return pectin::amdgpu::gfx11_screen(bus, vbios, screen) ? mirror_navi(dev, bus, screen, pectin::amdgpu::kGfx11ScreenCalls, video, scanout, fullFrames) : 1;
+        windfall::amdgpu::Gfx10Screen screen;
+        return windfall::amdgpu::gfx11_screen(bus, vbios, screen) ? mirror_navi(dev, bus, screen, windfall::amdgpu::kGfx11ScreenCalls, video, scanout, fullFrames) : 1;
     }
-#ifdef PECTIN_MALUM
+#ifdef WINDFALL_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
-    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx11_display_watch);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, windfall::amdgpu::gfx11_display_watch);
 #endif
-    if (cmd == "display-status") return pectin::amdgpu::gfx11_display_status(bus);
-    if (cmd == "display-edid") return pectin::amdgpu::gfx11_display_edid(bus, vbios);
-    if (cmd == "gfx-reset") return pectin::amdgpu::gfx11_reset(bus);
+    if (cmd == "display-status") return windfall::amdgpu::gfx11_display_status(bus);
+    if (cmd == "display-edid") return windfall::amdgpu::gfx11_display_edid(bus, vbios);
+    if (cmd == "gfx-reset") return windfall::amdgpu::gfx11_reset(bus);
     if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, modeset, desktop --scanout, mirror-off, display-status, display-edid, display-watch, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
 
 // Navi 48: posting, the state of its blocks, and the graphics engine's first tests (gfx12.cpp).
 int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir,
-               const pectin::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile, const char *path, const char *check,
+               const windfall::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz, int profile, const char *path, const char *check,
                const char *card, const char *modeName) {
-    pectin::amdgpu::Bus bus = navi_bus(dev);
+    windfall::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
-    pectin::amdgpu::Gfx10Vbios vbios{};
+    windfall::amdgpu::Gfx10Vbios vbios{};
     vbios.connector = g_naviConnector;
     uint16_t at = 0;
     uint8_t frev = 0, crev = 0;
@@ -3224,26 +3224,26 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
         atom::command_revision(ctx, 0, &f, &c);
         printf("Navi 48 VBIOS: firmware information %u.%u, capabilities 0x%x, %u KiB reserved, timer %u kHz; ASIC_Init %u.%u\n",
                frev, crev, vbios.capability, vbios.reservedKb, vbios.refClock * 10, f, c);
-        return dev.offline ? 0 : pectin::amdgpu::gfx12_status(bus);
+        return dev.offline ? 0 : windfall::amdgpu::gfx12_status(bus);
     }
-    if (cmd == "gfx-status") return pectin::amdgpu::gfx12_status(bus);
-    if (cmd == "gfx-test") return pectin::amdgpu::gfx12_ring_test(bus, fwDir, vbios, power);
-    if (cmd == "clocks") return pectin::amdgpu::gfx12_clocks(bus, sclkMHz, mclkMHz, profile);
-    if (cmd == "run-kernel") return pectin::amdgpu::gfx12_run_kernel(bus, fwDir, vbios, path, check);
+    if (cmd == "gfx-status") return windfall::amdgpu::gfx12_status(bus);
+    if (cmd == "gfx-test") return windfall::amdgpu::gfx12_ring_test(bus, fwDir, vbios, power);
+    if (cmd == "clocks") return windfall::amdgpu::gfx12_clocks(bus, sclkMHz, mclkMHz, profile);
+    if (cmd == "run-kernel") return windfall::amdgpu::gfx12_run_kernel(bus, fwDir, vbios, path, check);
     if (cmd == "gfx-init") {
         host_window(bus);
-        pectin::amdgpu::Handoff h{};
-        if (const int r = pectin::amdgpu::gfx12_init(bus, fwDir, vbios, power, h)) return r;
-        return start_done(h, !card || pectin::amdgpu::gfx12_write_card(bus, fwDir, vbios, card));
+        windfall::amdgpu::Handoff h{};
+        if (const int r = windfall::amdgpu::gfx12_init(bus, fwDir, vbios, power, h)) return r;
+        return start_done(h, !card || windfall::amdgpu::gfx12_write_card(bus, fwDir, vbios, card));
     }
-    if (cmd == "modeset") return pectin::amdgpu::gfx12_modeset(bus, fwDir, vbios, wanted_mode(modeName));
-#ifdef PECTIN_MALUM
+    if (cmd == "modeset") return windfall::amdgpu::gfx12_modeset(bus, fwDir, vbios, wanted_mode(modeName));
+#ifdef WINDFALL_MALUM
     if (cmd == "mirror-off") return mirror(dev, false);
-    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, pectin::amdgpu::gfx12_display_watch);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, windfall::amdgpu::gfx12_display_watch);
 #endif
-    if (cmd == "display-status") return pectin::amdgpu::gfx12_display_status(bus);
-    if (cmd == "display-edid") return pectin::amdgpu::gfx12_display_edid(bus, vbios);
-    if (cmd == "gfx-reset") return pectin::amdgpu::gfx12_reset(bus);
+    if (cmd == "display-status") return windfall::amdgpu::gfx12_display_status(bus);
+    if (cmd == "display-edid") return windfall::amdgpu::gfx12_display_edid(bus, vbios);
+    if (cmd == "gfx-reset") return windfall::amdgpu::gfx12_reset(bus);
     if (cmd != "post") die("'%s' does not support Navi 48 yet (only info, regs, post, modeset, mirror-off, display-status, display-edid, display-watch, clocks, gfx-status, gfx-test, run-kernel, gfx-init and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
 }
@@ -3339,9 +3339,9 @@ int main(int argc, char **argv) {
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode") != (video.path != nullptr)) usage();
     if (cmd == "fw-check")
-        return chip && !strcmp(chip, "navi48")   ? pectin::amdgpu::gfx12_firmware_check(fwDir)
-               : chip && !strcmp(chip, "navi32") ? pectin::amdgpu::gfx11_firmware_check(fwDir)
-                                                 : pectin::amdgpu::gfx10_firmware_check(fwDir);
+        return chip && !strcmp(chip, "navi48")   ? windfall::amdgpu::gfx12_firmware_check(fwDir)
+               : chip && !strcmp(chip, "navi32") ? windfall::amdgpu::gfx11_firmware_check(fwDir)
+                                                 : windfall::amdgpu::gfx10_firmware_check(fwDir);
     if (cmd == "client-run") return client_run_kernel(video.path, check);
     if (cmd == "encode") return encode_file(video.path, video.w, video.h, video.fps);
     if (cmd == "video")
@@ -3354,9 +3354,9 @@ int main(int argc, char **argv) {
     } else {
         open_hardware(dev);
     }
-    const bool navi22 = pectin::amdgpu::is_navi22(dev.deviceId);
-    const bool navi32 = pectin::amdgpu::is_navi32(dev.deviceId);
-    const bool navi48 = pectin::amdgpu::is_navi48(dev.deviceId);
+    const bool navi22 = windfall::amdgpu::is_navi22(dev.deviceId);
+    const bool navi32 = windfall::amdgpu::is_navi32(dev.deviceId);
+    const bool navi48 = windfall::amdgpu::is_navi48(dev.deviceId);
     dev.soc15 = navi22 || navi32 || navi48;
     if (cmd == "video" && !navi32) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that
     if (cmd == "regs") {
@@ -3431,13 +3431,13 @@ int main(int argc, char **argv) {
         atom::destroy(ctx);
         return 0;
     }
-    if (!chip && !pectin_polaris_chip(dev.deviceId, dev.revision))
+    if (!chip && !polaris_chip(dev.deviceId, dev.revision))
         die("PCI device 0x%04x is not a Polaris 10, 11 or 12 this tool knows; --chip polaris10|polaris11|polaris12 tries anyway",
             dev.deviceId);
-    if (!chip) chip = pectin::amdgpu::firmware_chip(dev.deviceId, dev.revision);
+    if (!chip) chip = windfall::amdgpu::firmware_chip(dev.deviceId, dev.revision);
     if (cmd == "gfx-init") {
-        pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
-        pectin_pm_host pm{};
+        windfall::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+        windfall_pm_host pm{};
         pm.cookie = &dev;
         pm.rd = card_rd;
         pm.wr = card_wr;
@@ -3457,8 +3457,8 @@ int main(int argc, char **argv) {
         pm.pp_feature = uint32_t(ppFeature);
         pm.mclk_high = mclkHigh;
         if (!noPm && !directLoad) bus.pm = &pm;
-        pectin::amdgpu::Handoff h{};
-        const int r = pectin::amdgpu::gfx_init(bus, fwDir, chip, directLoad, h);
+        windfall::amdgpu::Handoff h{};
+        const int r = windfall::amdgpu::gfx_init(bus, fwDir, chip, directLoad, h);
         atom::destroy(ctx);
         if (r) return r;
         hand_off(h);
@@ -3469,24 +3469,24 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (cmd == "clocks") {
-        const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+        const windfall::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
         const int r = set_clocks(ctx, bus, sclkMHz, mclkMHz, fanPct, mclkLevel);
         atom::destroy(ctx);
         return r;
     }
     if (cmd == "gfx-status" || cmd == "gfx-test" || cmd == "run-kernel") {
-        const pectin::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
+        const windfall::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
         int r = 0;
-        if (cmd == "gfx-status") pectin::amdgpu::gfx_status(bus);
-        else if (cmd == "gfx-test") r = pectin::amdgpu::gfx_ring_test(bus, fwDir, chip, directLoad);
-        else r = pectin::amdgpu::gfx_run_kernel(bus, fwDir, chip, directLoad, video.path, check);
+        if (cmd == "gfx-status") windfall::amdgpu::gfx_status(bus);
+        else if (cmd == "gfx-test") r = windfall::amdgpu::gfx_ring_test(bus, fwDir, chip, directLoad);
+        else r = windfall::amdgpu::gfx_run_kernel(bus, fwDir, chip, directLoad, video.path, check);
         atom::destroy(ctx);
         return r;
     }
     if (cmd == "desktop") {
-#if defined(__APPLE__) && !defined(PECTIN_MALUM)
+#if defined(__APPLE__) && !defined(WINDFALL_MALUM)
         const Scanout so = current_scanout(dev);
-        pectin_desktop::Target target{so.fb, so.W, so.H, so.pitch,
+        windfall_desktop::Target target{so.fb, so.W, so.H, so.pitch,
                                       [](void *c) { flush_hdp(*static_cast<const Device *>(c)); }, &dev};
         const uint64_t scanMc = uint64_t(dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH)) << 32 |
                                 dev.rd(mmGRPH_PRIMARY_SURFACE_ADDRESS);
@@ -3505,7 +3505,7 @@ int main(int argc, char **argv) {
         }
         target.seconds = video.seconds;
         target.capture_main = captureMain;
-        const int r = pectin_desktop::run(target, video.fps, left);
+        const int r = windfall_desktop::run(target, video.fps, left);
         atom::destroy(ctx);
         return r;
 #else
@@ -3551,7 +3551,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (cmd == "mirror" || cmd == "mirror-off") {
-#ifdef PECTIN_MALUM
+#ifdef WINDFALL_MALUM
         const int r = mirror(dev, cmd == "mirror");
         atom::destroy(ctx);
         return r;

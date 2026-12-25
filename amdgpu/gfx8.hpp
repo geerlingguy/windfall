@@ -4,11 +4,11 @@
 // VRAM aperture, so none of this needs bus mastering, a GART or interrupts.
 #include <cstdint>
 
-#include "pm/pectin_pm.h"
+#include "pm/windfall_pm.h"
 
-struct pectin_pm_host;
+struct windfall_pm_host;
 
-namespace pectin::amdgpu {
+namespace windfall::amdgpu {
 
 struct Bus {
     void *cookie;
@@ -18,7 +18,7 @@ struct Bus {
     uint64_t vramSize;      // bytes visible through the BAR
     uint16_t deviceId;      // PCI device and revision IDs: pick the SMC firmware variant
     uint8_t revision;
-    // Set for a client of the kernel's PectinPolarisAccelerator, which needs
+    // Set for a client of the kernel's WindfallAccelerator, which needs
     // no root: rd and wr are null, and work goes through the kernel's ring.
     uint32_t (*submit)(void *cookie, uint64_t ib, uint32_t dwords) = nullptr; // fence value, 0 on failure
     bool (*wait)(void *cookie, uint32_t fence) = nullptr;
@@ -29,21 +29,21 @@ struct Bus {
     bool gfx12 = false; // with gfx10: a client on Navi 48
     // gfx_init: when set, power management (Linux SMU7 powerplay, pm/) is
     // enabled right after the SMU loads the microcode, as amdgpu orders it.
-    const pectin_pm_host *pm = nullptr;
+    const windfall_pm_host *pm = nullptr;
     // gfx10_init: host memory the kernel lets the card reach (HOST), mapped for clients at its bus address
     uint64_t hostBus = 0, hostBytes = 0;
 };
 
 // Polaris 10/20/30 (RX 470/480/570/580/590): 4 shader engines, 256-bit memory.
 // Polaris 11 (RX 460/560): 2 shader engines. Polaris 12 (RX 540/550) and other IDs are not supported.
-inline bool is_polaris10(uint16_t deviceId, uint8_t rev) { return pectin_polaris_chip(deviceId, rev) == 10; }
-inline bool is_polaris11(uint16_t deviceId, uint8_t rev) { return pectin_polaris_chip(deviceId, rev) == 11; }
+inline bool is_polaris10(uint16_t deviceId, uint8_t rev) { return polaris_chip(deviceId, rev) == 10; }
+inline bool is_polaris11(uint16_t deviceId, uint8_t rev) { return polaris_chip(deviceId, rev) == 11; }
 inline const char *firmware_chip(uint16_t deviceId, uint8_t rev) {
-    const int c = pectin_polaris_chip(deviceId, rev);
+    const int c = polaris_chip(deviceId, rev);
     return c == 10 ? "polaris10" : c == 12 ? "polaris12" : "polaris11";
 }
 
-// What gfx_init hands to PectinPolarisAccelerator (its HANDOFF selector).
+// What gfx_init hands to WindfallAccelerator (its HANDOFF selector).
 struct Handoff {
     uint64_t ringOffset, ringDwords, wptr, fenceOffset, fence, fbMc, clientOffset, clientBytes;
     // Navi only (windfall_abi.h, HANDOFF): registers as dword offsets, and the memory size
@@ -67,7 +67,7 @@ int set_fan_percent(const Bus &bus, uint32_t pct);
 int gfx_ring_test(const Bus &bus, const char *fwDir, const char *chip, bool direct);
 
 // Brings the GFX ring up as gfx_ring_test does, then runs a kernel compiled by
-// pectin-aco (`path`, a PACO file) and checks its results. `check` names the
+// windfall-aco (`path`, a PACO file) and checks its results. `check` names the
 // kernel's checks; "fill-buffer" runs Pectin's pectin_fill_buffer kernel over
 // several byte ranges and compares every byte. Returns 0 when all pass.
 int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool direct, const char *path,
@@ -81,4 +81,4 @@ int gfx_init(const Bus &bus, const char *fwDir, const char *chip, bool direct, H
 // client (bus.submit set). Returns 0 when all pass.
 int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check);
 
-} // namespace pectin::amdgpu
+} // namespace windfall::amdgpu

@@ -16,7 +16,7 @@
 #define WF_HOST_LOG "[windfall] "
 
 namespace windfall {
-using namespace ::pectin;
+using namespace ::windfall;
 
 namespace host {
 // The inbound window that reaches all RAM has its bus addresses at 64 GiB.
@@ -26,7 +26,7 @@ struct RegisterGuard : KextLock {
     explicit RegisterGuard(const void *ctx)
         : KextLock(static_cast<const addon_host *>(ctx)->kext_lock ? *static_cast<const addon_host *>(ctx)->kext_lock : nullptr) {}
 };
-using DmaRegion = pectin::DeviceDmaRegion;
+using DmaRegion = windfall::DeviceDmaRegion;
 inline void clean_inv(void *p, size_t n) { cpu_cache_clean_inv(p, n); }
 
 using ScanoutView = addon_scanout;
