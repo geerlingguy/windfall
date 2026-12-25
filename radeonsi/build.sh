@@ -37,7 +37,7 @@ AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
 revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch"; echo clear-state-3 barrier-1
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch"; }) | sha256 | cut -d' ' -f1)
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
@@ -80,6 +80,10 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-linked-args.patch")
         # Multisampled textures that store every sample (Maps on RDNA3)
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-samples.patch")
+        # Integers that the data layout leaves to LLVM's defaults, and comparisons with NaN
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-compare.patch")
+        # The number of mip levels of a texture that the shader writes
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-levels.patch")
         # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \
@@ -98,8 +102,13 @@ if [ "$(cat "$DRM/.revision" 2>/dev/null)" != "$DRM_COMMIT" ]; then
     DRM_ARCHIVE="$INPUTS/libdrm-$DRM_COMMIT.tar.gz" # kept: GitLab refuses CI's machines now and then (429)
     if [ ! -f "$DRM_ARCHIVE" ]; then
         mkdir -p "$INPUTS"
-        curl -fsSL --retry 6 --retry-delay 10 -o "$DRM_ARCHIVE.tmp" \
-            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz"
+        curl -fsSL --retry 2 --retry-delay 5 -o "$DRM_ARCHIVE.tmp" \
+            "https://gitlab.freedesktop.org/mesa/libdrm/-/archive/$DRM_COMMIT/libdrm-$DRM_COMMIT.tar.gz" || {
+            rm -rf "$ROOT/libdrm.git" # the same archive, made here: the limit is on GitLab's archives, not on git
+            git init -q --bare "$ROOT/libdrm.git"
+            git -C "$ROOT/libdrm.git" fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/libdrm.git "$DRM_COMMIT"
+            git -C "$ROOT/libdrm.git" archive --format=tar.gz --prefix=libdrm/ "$DRM_COMMIT" > "$DRM_ARCHIVE.tmp"
+        }
         mv "$DRM_ARCHIVE.tmp" "$DRM_ARCHIVE"
     fi
     gzip -dc "$DRM_ARCHIVE" > "$ROOT/libdrm.tar"

@@ -1,0 +1,195 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -2053,6 +2053,7 @@
+ 
+ struct air_tex_name {
+    const char *op;        /* "sample", "gather", "read", "write", "get", "lod" */
++   bool unclamped;        /* of a "lod" */
+    const char *query;     /* for "get": width, height, depth, array_size, ... */
+    bool compare;          /* sample_compare / gather_compare */
+    bool depth;            /* a depth texture rather than a colour one */
+@@ -2109,8 +2110,11 @@
+          t->atomic = "exchange";
+       if (!t->atomic)
+          return false;
+-   } else if (eat(&s, "calculate_clamped_lod_") || eat(&s, "calculate_unclamped_lod_")) {
++   } else if (eat(&s, "calculate_clamped_lod_")) {
+       t->op = "lod";
++   } else if (eat(&s, "calculate_unclamped_lod_")) {
++      t->op = "lod";
++      t->unclamped = true;
+    } else if (eat(&s, "get_")) {
+       t->op = "get";
+       static const char *queries[] = {
+@@ -2853,6 +2857,37 @@
+     * offset is taken when it is zero, which is every call seen; another is refused.
+     */
+    bool read_with_sampler = false;
++   /* a level of detail query: (texture, sampler, coordinate, i32), with no layer and no aspect */
++   if (!strcmp(t.op, "lod")) {
++      nir_def *at = in->num_operands > arg ? air_get_ssa(c, in->operands[arg]) : NULL;
++      if (!at)
++         return in->num_operands > arg ? false : air_error(c, "intrinsic: air.%s without a coordinate", n->part[0]);
++      nir_def *level;
++      if (c->nir->info.stage != MESA_SHADER_FRAGMENT) {
++         /* undefined in Metal: no derivatives here. The base level, as an M3 Max answers with default clamps */
++         level = nir_imm_float(&c->b, 0);
++      } else {
++         nir_tex_instr *q = nir_tex_instr_create(c->nir, 1 + (tex.index != NULL) + (samp.index != NULL));
++         unsigned qn = 0;
++         q->op = nir_texop_lod;
++         q->sampler_dim = t.dim;
++         q->is_array = t.is_array;
++         q->dest_type = nir_type_float32;
++         q->coord_components = at->num_components;
++         q->texture_index = tex.binding;
++         q->sampler_index = samp.binding;
++         q->src[qn++] = (nir_tex_src){ .src_type = nir_tex_src_coord, .src = nir_src_for_ssa(at) };
++         if (tex.index)
++            q->src[qn++] = (nir_tex_src){ .src_type = nir_tex_src_texture_offset, .src = nir_src_for_ssa(tex.index) };
++         if (samp.index)
++            q->src[qn++] = (nir_tex_src){ .src_type = nir_tex_src_sampler_offset, .src = nir_src_for_ssa(samp.index) };
++         nir_def_init(&q->instr, &q->def, 2, 32);
++         nir_builder_instr_insert(&c->b, &q->instr);
++         level = nir_channel(&c->b, &q->def, t.unclamped);
++      }
++      air_set(c, &in->base, air_val_ssa(c, level));
++      return true;
++   }
+    if (!strcmp(t.op, "read") && in->num_operands > arg &&
+        in->operands[arg]->type->kind == AIR_TYPE_POINTER &&
+        in->operands[arg]->type->addrspace == 2) {
+@@ -2887,7 +2922,16 @@
+       if (!strcmp(t.query, "num_samples")) {
+          res = query_texture(c, &tex, &t, nir_texop_texture_samples, NULL, 1);
+       } else if (!strcmp(t.query, "num_mip_levels")) {
+-         res = query_texture(c, &tex, &t, nir_texop_query_levels, NULL, 1);
++         /* an image view has one level, and radeonsi can't count an image's: the texture's own view answers */
++         struct air_ptr whole = tex;
++         if (tex.is_image) {
++            struct air_resource *r = tex.index ? NULL : image_resource(c, tex.binding);
++            if (!r)
++               return air_error(c, "intrinsic: air.%s of a written texture picked at run time", n->part[0]);
++            r->levels_read = true;
++            whole.is_image = false;
++         }
++         res = query_texture(c, &whole, &t, nir_texop_query_levels, NULL, 1);
+       } else {
+          nir_def *lod = nir_imm_int(&c->b, 0);
+          struct air_level_place lp;
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -5688,6 +5688,41 @@
+    return 0;
+ }
+ 
++/* The view is made once and kept with the texture: a device has one context,
++ * so a view of this texture is a view for every pipeline that will sample it.
++ */
++static struct pipe_sampler_view *
++texture_view(struct rwa_device *device, struct rwa_texture *t, unsigned index, char *why, size_t why_size)
++{
++   struct pipe_context *pipe = device->pipe;
++   simple_mtx_lock(&view_lock);
++   if (!t->view) {
++      struct pipe_sampler_view tmpl = { 0 };
++      u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
++      if (t->one_level)
++         tmpl.u.tex.first_level = tmpl.u.tex.last_level = t->view_level;
++      if (t->view_slices) {
++         static const enum pipe_texture_target target[] = {
++            [RWA_TYPE_1D] = PIPE_TEXTURE_1D, [RWA_TYPE_1D_ARRAY] = PIPE_TEXTURE_1D_ARRAY,
++            [RWA_TYPE_2D] = PIPE_TEXTURE_2D, [RWA_TYPE_2D_ARRAY] = PIPE_TEXTURE_2D_ARRAY,
++            [RWA_TYPE_CUBE] = PIPE_TEXTURE_CUBE, [RWA_TYPE_CUBE_ARRAY] = PIPE_TEXTURE_CUBE_ARRAY };
++         tmpl.target = target[t->shape.type];
++         tmpl.u.tex.first_layer = t->view_slice;
++         tmpl.u.tex.last_layer = t->view_slice + t->view_slices - 1;
++      }
++      t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
++      if (!t->view) {
++         simple_mtx_unlock(&view_lock);
++         say(why, why_size, "%s would not make a sampler view of the %s bound at "
++                            "texture %u", rwa_device_name(device), t->format_name,
++             index);
++         return NULL;
++      }
++   }
++   simple_mtx_unlock(&view_lock);
++   return t->view;
++}
++
+ static int
+ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
+            const struct air_shader_info *info, void **own_sampler,
+@@ -5909,39 +5944,19 @@
+             num_views = MAX2(num_views, r->index + 1);
+             break;
+          }
+-         /* The view is made once and kept with the texture: a device has one context,
+-          * so a view of this texture is a view for every pipeline that will sample it.
+-          */
+-         simple_mtx_lock(&view_lock);
+-         if (!t->view) {
+-            struct pipe_sampler_view tmpl = { 0 };
+-            u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
+-            if (t->one_level)
+-               tmpl.u.tex.first_level = tmpl.u.tex.last_level = t->view_level;
+-            if (t->view_slices) {
+-               static const enum pipe_texture_target target[] = {
+-                  [RWA_TYPE_1D] = PIPE_TEXTURE_1D, [RWA_TYPE_1D_ARRAY] = PIPE_TEXTURE_1D_ARRAY,
+-                  [RWA_TYPE_2D] = PIPE_TEXTURE_2D, [RWA_TYPE_2D_ARRAY] = PIPE_TEXTURE_2D_ARRAY,
+-                  [RWA_TYPE_CUBE] = PIPE_TEXTURE_CUBE, [RWA_TYPE_CUBE_ARRAY] = PIPE_TEXTURE_CUBE_ARRAY };
+-               tmpl.target = target[t->shape.type];
+-               tmpl.u.tex.first_layer = t->view_slice;
+-               tmpl.u.tex.last_layer = t->view_slice + t->view_slices - 1;
+-            }
+-            t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
+-            if (!t->view) {
+-               simple_mtx_unlock(&view_lock);
+-               say(why, why_size, "%s would not make a sampler view of the %s bound at "
+-                                  "texture %u", rwa_device_name(device), t->format_name,
+-                   r->index);
+-               return -1;
+-            }
+-         }
+-         simple_mtx_unlock(&view_lock);
+-         views[r->index] = t->view;
++         views[r->index] = texture_view(device, t, r->index, why, why_size);
++         if (!views[r->index])
++            return -1;
+          num_views = MAX2(num_views, r->index + 1);
+          break;
+ 
+       case AIR_RESOURCE_IMAGE: {
++         if (r->levels_read) {
++            views[r->index] = t ? texture_view(device, t, r->index, why, why_size) : null_view(device);
++            if (t && !views[r->index])
++               return -1;
++            num_views = MAX2(num_views, r->index + 1);
++         }
+          unsigned level = 0;
+          if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
+                                    why_size) != 0)
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -8404,6 +8404,10 @@
+       case AIR_RESOURCE_IMAGE:
+          c.nir->info.num_images = MAX2(c.nir->info.num_images, r->index + 1);
+          BITSET_SET(c.nir->info.images_used, r->index);
++         if (r->levels_read) {
++            c.nir->info.num_textures = MAX2(c.nir->info.num_textures, r->index + 1);
++            BITSET_SET(c.nir->info.textures_used, r->index);
++         }
+          break;
+       default:
+          break;
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -101,6 +101,7 @@
+    unsigned index;   /* Metal's [[buffer(n)]], [[texture(n)]], [[sampler(n)]] */
+    unsigned size;    /* air.buffer_size when given, else 0 */
+    bool read, write;
++   bool levels_read; /* an image whose level count the shader asks: it is bound as a texture too, at the same slot */
+    unsigned param;   /* the entry point's parameter; ~0u for an inline sampler */
+    const char *name; /* air.arg_name */
+    const char *type_name;
