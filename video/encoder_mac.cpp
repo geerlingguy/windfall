@@ -1,45 +1,19 @@
 // SPDX-License-Identifier: MIT
-// WindfallVideo.dylib: the card's video encoder as a VideoToolbox encoder, for the program it is loaded into. It registers
+// Part of WindfallVideo.dylib: the card's video encoder as a VideoToolbox encoder, for the program it is loaded into. It registers
 // itself for H.264 and HEVC if `windfall-amdgpu video` runs, rated above macOS's own.
 // WINDFALL_VIDEO_LOG=1 in the environment: what the program asks for, on stderr.
-//
-// VideoToolbox has no public interface for encoders. What its objects look like was worked out by
-// https://github.com/mickys/nvenc (vt/nvencvt.c, docs/vt-encoder.md; MIT) and WebKit's CMBaseObjectSPI.h; the code is new.
-#include <CoreMedia/CoreMedia.h>
-#include <CoreVideo/CoreVideo.h>
-#include <IOKit/IOKitLib.h>
-#include <VideoToolbox/VideoToolbox.h>
-
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
-#include <cstddef>
-#include <cstdio>
-#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
 
-#include "client.hpp"
-#include "windfall_abi.h"
+#include "toolbox_mac.hpp"
 
 extern "C" {
-typedef const struct OpaqueCMBaseObject *CMBaseObjectRef;
-typedef struct OpaqueCMBaseClassID *CMBaseClassID;
 #pragma pack(push, 4)
-struct CMBaseClass {
-    CMBaseClassVersion version;
-    size_t derivedStorageSize;
-    Boolean (*equal)(CMBaseObjectRef, CMBaseObjectRef);
-    OSStatus (*invalidate)(CMBaseObjectRef);
-    void (*finalize)(CMBaseObjectRef);
-    CFStringRef (*copyDebugDescription)(CMBaseObjectRef);
-    OSStatus (*copyProperty)(CMBaseObjectRef, CFStringRef, CFAllocatorRef, void *);
-    OSStatus (*setProperty)(CMBaseObjectRef, CFStringRef, CFTypeRef);
-    OSStatus (*notificationBarrier)(CMBaseObjectRef);
-    const void *protocolTable;
-};
 struct EncoderClass {
     CMBaseClassVersion version;
     OSStatus (*startSession)(CMBaseObjectRef, void *session, CMVideoDimensions);
@@ -54,8 +28,6 @@ struct EncoderVTable {
     const CMBaseClass *base;
     const EncoderClass *encoder;
 };
-OSStatus CMDerivedObjectCreate(CFAllocatorRef, const void *vtable, CMBaseClassID, CMBaseObjectRef *);
-void *CMBaseObjectGetDerivedStorage(CMBaseObjectRef);
 CMBaseClassID VTVideoEncoderGetClassID(void);
 OSStatus VTRegisterVideoEncoderWithInfo(FourCharCode, CFDictionaryRef, void *create);
 OSStatus VTEncoderSessionEmitEncodedFrame(void *session, void *frame, OSStatus, VTEncodeInfoFlags, CMSampleBufferRef);
@@ -64,41 +36,9 @@ OSStatus VTEncoderSessionSetPixelBufferAttributes(void *session, CFDictionaryRef
 
 namespace {
 
-// The version has 4 bytes on Intel and 8 on arm64. The padding puts the tables' pointers on 8-byte boundaries (the linker insists).
-template <class T> struct alignas(8) Aligned {
-    uint32_t padding[sizeof(CMBaseClassVersion) == 4 ? 1 : 2];
-    T table;
-};
-static_assert(offsetof(Aligned<CMBaseClass>, table.derivedStorageSize) % 8 == 0 && offsetof(Aligned<EncoderClass>, table.startSession) % 8 == 0);
-
 using namespace windfall;
-
-// Not a global: add_encoders() runs before those are set.
-bool logging() {
-    static const bool on = getenv("WINDFALL_VIDEO_LOG") != nullptr;
-    return on;
-}
-#define LOG(...) (logging() ? (void)(fprintf(stderr, "windfall video: " __VA_ARGS__), fputc('\n', stderr)) : (void)0)
-
-// The VRAM aperture, mapped once for the process.
-struct Vram {
-    volatile uint8_t *at = nullptr;
-    uint64_t bytes = 0;
-    Vram() {
-        const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(WF_SERVICE_CLASS));
-        io_connect_t conn = 0;
-        if (!service || IOServiceOpen(service, mach_task_self(), 0, &conn) != KERN_SUCCESS) return;
-        IOObjectRelease(service);
-        mach_vm_address_t address = 0;
-        mach_vm_size_t size = 0;
-        if (IOConnectMapMemory64(conn, WF_MAP_VRAM, mach_task_self(), &address, &size, kIOMapAnywhere) != KERN_SUCCESS) return;
-        at = reinterpret_cast<volatile uint8_t *>(address), bytes = size;
-    }
-};
-const Vram &vram() {
-    static const Vram v;
-    return v;
-}
+using video::Aligned, video::logging, video::vram;
+static_assert(offsetof(Aligned<EncoderClass>, table.startSession) % 8 == 0);
 
 // CoreVideo's names for ITU-T H.273's numbers
 struct Color { int kind; uint32_t code; const CFStringRef *name; };
@@ -419,7 +359,7 @@ private:
     std::thread worker_;
 };
 
-Encoder *&self(CMBaseObjectRef o) { return *static_cast<Encoder **>(CMBaseObjectGetDerivedStorage(o)); }
+Encoder *&self(CMBaseObjectRef o) { return video::self<Encoder>(o); }
 
 CFDictionaryRef supported() {
     static const CFDictionaryRef all = [] {

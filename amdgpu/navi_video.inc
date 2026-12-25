@@ -2,9 +2,10 @@
 // Starts the video block (VCN 4.0) of a running card and gives it work, for gfx11.cpp.
 //
 // The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.): vcn_v4_0.c with DPG (the
-// block saves power by itself between frames; without it this card does not let the firmware start), vcn_v2_0.c (packets), amdgpu_vcn.c and amdgpu_vcn.h. Everything the block uses is in VRAM, and the CPU polls a fence:
-// no interrupts, doorbells or bus mastering.
+// block saves power by itself between frames; without it this card does not let the firmware start), vcn_v2_0.c (packets), amdgpu_vcn.c and amdgpu_vcn.h. What the block uses is in VRAM, but for decoded pictures (share()),
+// and the CPU polls a fence: no interrupts or doorbells.
 constexpr uint64_t kVideo = 184 * kMiB, kVideoBytes = 2 * kMiB; // not a client's: a killed process leaves the block running
+constexpr uint64_t kVideoShare = 32 * kMiB;                     // where the block finds shared RAM, in VMID 0's page table
 constexpr uint64_t kVideoRuns = kPspFence + 0x100;              // not 0 while it does; a new start of the card clears it
 struct Vcn4 final : VideoBlock {
     // Offsets in its own memory
@@ -20,6 +21,8 @@ struct Vcn4 final : VideoBlock {
     static constexpr uint64_t mem = kVideo;
     uint32_t encoder = 0, wptr = 0, fence = 0;
     bool powered = false, stuck = false;
+    std::vector<HostMemory> shared;
+    uint64_t arrival = 0; // the shared RAM's last page
 
     explicit Vcn4(const Bus &b) : bus(b), g(bus) {}
     Vcn4(const Vcn4 &) = delete;
@@ -74,6 +77,7 @@ struct Vcn4 final : VideoBlock {
         change(REG(VCN, UVD_POWER_STATUS), 0, UVD_POWER_STATUS__UVD_PG_MODE_MASK | UVD_POWER_STATUS__UVD_PG_EN_MASK);
         // Linux leaves this card's clock gating to the block itself (AMD_CG_SUPPORT_VCN_MGCG)
         const uint32_t cntl = FIELD(UVD_VCPU_CNTL, PRB_TIMEOUT_VAL, 0xff) | UVD_VCPU_CNTL__CLK_EN_MASK;
+        change(REG(MMHUB, MMVM_L2_PROTECTION_FAULT_CNTL), 0, MMVM_L2_PROTECTION_FAULT_CNTL__CLEAR_PROTECTION_FAULT_STATUS_ADDR_MASK); // so report() shows ours
         list.clear();
         LATER(UVD_VCPU_CNTL, cntl | UVD_VCPU_CNTL__BLK_RST_MASK);
         LATER(UVD_MASTINT_EN, 0);
@@ -131,7 +135,8 @@ struct Vcn4 final : VideoBlock {
             {"status", REG(VCN, UVD_STATUS)}, {"processor", REG(VCN, UVD_VCPU_CNTL)}, {"power", REG(VCN, UVD_POWER_STATUS)},
             {"tiles", REG(VCN, UVD_PGFSM_STATUS)}, {"memory", REG(VCN, UVD_LMI_STATUS)}, {"pause", REG(VCN, UVD_DPG_PAUSE)},
             {"code", REG(VCN, UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW)}, {"ring", REG(VCN, VCN_RB_ENABLE)}, {"read", REG(VCN, UVD_RB_RPTR)},
-            {"write", REG(VCN, UVD_RB_WPTR)}, {"hub fault", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_STATUS)}};
+            {"write", REG(VCN, UVD_RB_WPTR)}, {"hub fault", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_STATUS)},
+            {"at page", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_ADDR_LO32)}, {"and", REG(MMHUB, MMVM_L2_PROTECTION_FAULT_ADDR_HI32)}};
         printf(" ");
         for (const auto &r : all) printf(" %s 0x%x", r.name, g.rd(r.reg));
         unsigned context = 0; // what its processor wrote
@@ -164,8 +169,12 @@ struct Vcn4 final : VideoBlock {
         }
         const uint64_t at = g.mc(mem + kFence);
         p.insert(p.end(), {3, uint32_t(at), uint32_t(at >> 32), ++fence, 4, 1}); // FENCE, TRAP, END
+        // A fence in shared RAM comes after the pictures there, on the same way
+        volatile uint32_t *const arrived = shared.empty() ? nullptr : reinterpret_cast<volatile uint32_t *>(shared.back().cpu + shared.back().bytes - 4096);
+        if (arrived) p.insert(p.end() - 2, {3, uint32_t(arrival), uint32_t(arrival >> 32), fence});
         submit(p);
-        if (wait_for([&] { return g.fresh(mem + kFence) == fence; }, 2000)) return true;
+        if (wait_for([&] { return g.fresh(mem + kFence) == fence && (!arrived || (discard_cache(arrived, 4), *arrived == fence)); }, 2000))
+            return true;
         printf("The video block stopped at fence %u, not %u\n", g.fresh(mem + kFence), fence);
         report();
         stuck = true;
@@ -173,6 +182,36 @@ struct Vcn4 final : VideoBlock {
     }
     uint64_t address(uint64_t offset) const override { return g.mc(offset); }
     uint32_t interface() const override { return encoder; }
+
+    // amdgpu_vm.h: AMDGPU_PTE_VALID, SYSTEM, SNOOPED, READABLE, WRITEABLE; without RAM the fault page again (start_mmhub)
+    bool point(bool there) {
+        uint64_t entry = kGartTable + kVideoShare / 4096 * 8;
+        for (const HostMemory &m : shared)
+            for (uint64_t at = 0; at < m.bytes; at += 4096, entry += 8) {
+                const uint64_t pte = (there ? (m.bus + at) | 0x67 : g.pa(kFaultPage) | 0x71) | uint64_t(kMtypeUc) << 48;
+                g.vw(entry, uint32_t(pte)), g.vw(entry + 4, uint32_t(pte >> 32));
+            }
+        g.flush();
+        bool ok = false;
+        FLUSH_HUB(g, MMHUB, MM, ok);
+        if (!there) shared.clear();
+        return ok;
+    }
+    uint64_t share(const std::vector<HostMemory> &pieces) override {
+        if (!shared.empty() && shared == pieces) return kVideoShare;
+        uint64_t bytes = 0;
+        for (const HostMemory &m : pieces) {
+            if (!m.bus || !m.bytes || (m.bus | m.bytes) % 4096) return 0;
+            bytes += m.bytes;
+        }
+        if (stuck || !bytes || bytes > kGartBytes - kVideoShare) return 0;
+        const CardLock lock;
+        if (!shared.empty()) point(false);
+        shared = pieces;
+        if (point(true)) return arrival = kVideoShare + bytes - 4096, kVideoShare;
+        printf("The video block does not get RAM: the TLB flush timed out\n"), point(false);
+        return 0;
+    }
 
     void stop() { // vcn_v4_0_stop_dpg_mode
         if (!powered) return;
@@ -185,6 +224,7 @@ struct Vcn4 final : VideoBlock {
         change(power, UVD_POWER_STATUS__UVD_PG_MODE_MASK, 0);
         g.rd(power);
         smu_call(g, "power down the video block", PPSMC_MSG_PowerDownVcn, uint32_t(g_ip[VCN].inst) << 16);
+        if (!shared.empty()) point(false);
         g.vw(kVideoRuns, 0), g.flush();
     }
 };
