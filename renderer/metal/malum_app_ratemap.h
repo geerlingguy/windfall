@@ -29,6 +29,12 @@ typedef struct { float x, y; } MTLSamplePosition;
 }
 @end
 
+/* MTLRasterizationRateMapDescriptor and MTLRasterizationRateLayerDescriptor */
+@protocol MalumRateDescriptor
+- (id)layerAtIndex:(NSUInteger)i;
+- (const float *)horizontalSampleStorage;
+- (const float *)verticalSampleStorage;
+@end
 static id app_rate_map(MalumAppDevice *dev, id desc) {
     const MTLSize screen = [desc screenSize];
     const NSUInteger layers = app_u(desc, "layerCount", 0);
@@ -39,10 +45,10 @@ static id app_rate_map(MalumAppDevice *dev, id desc) {
     }
     struct rate_samples s[RATE_LAYERS][2] = {{{0}}};
     for (NSUInteger l = 0; l < layers; l++) {
-        id layer = [desc layerAtIndex:l];
+        id layer = [(id<MalumRateDescriptor>)desc layerAtIndex:l];
         const MTLSize n = ((MTLSize (*)(id, SEL))objc_msgSend)(layer, sel_registerName("sampleCount"));
-        s[l][0] = (struct rate_samples){[layer horizontalSampleStorage], (uint32_t)n.width};
-        s[l][1] = (struct rate_samples){[layer verticalSampleStorage], (uint32_t)n.height};
+        s[l][0] = (struct rate_samples){[(id<MalumRateDescriptor>)layer horizontalSampleStorage], (uint32_t)n.width};
+        s[l][1] = (struct rate_samples){[(id<MalumRateDescriptor>)layer verticalSampleStorage], (uint32_t)n.height};
         if (!s[l][0].quality) s[l][0].count = 0;
         if (!s[l][1].quality) s[l][1].count = 0;
     }
