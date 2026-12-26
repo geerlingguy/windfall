@@ -148,6 +148,8 @@ jobs:
         run: amdgpu/build.sh macos
       - name: windfall-aco
         run: aco/build.sh
+      - name: A surface's contents count as new after an unfinished write
+        run: clang -w -fno-objc-arc -framework Foundation -framework IOSurface -Irenderer/metal -o /tmp/seed renderer/test/test_surface_seed.m && /tmp/seed
       - name: The Pi 5 package, without the desktop renderer
         run: package/build.sh --no-desktop
       - uses: actions/upload-artifact@v4

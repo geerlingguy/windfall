@@ -58,6 +58,8 @@ extern uint32_t IOSurfaceGetID(void *surface);
 extern kern_return_t IOSurfaceLock(void *surface, uint32_t options, uint32_t *seed);
 extern kern_return_t IOSurfaceUnlock(void *surface, uint32_t options, uint32_t *seed);
 extern void *IOSurfaceGetBaseAddress(void *surface);
+extern uint32_t IOSurfaceGetSeed(void *surface);
+extern void *IOSurfaceCreate(id properties);
 extern size_t IOSurfaceGetWidth(void *surface);
 extern size_t IOSurfaceGetHeight(void *surface);
 extern size_t IOSurfaceGetBytesPerRow(void *surface);
@@ -1968,6 +1970,9 @@ static const char *malum_url_path(id url) {
  * function name when the specialized function is asked for. */
 typedef void (*MalumIMP)(void);
 extern void *class_getInstanceMethod(id cls, SEL sel);
+extern void *class_getInstanceVariable(id cls, const char *name);
+extern ptrdiff_t ivar_getOffset(void *ivar);
+#include "malum_surface_seed.h"
 extern MalumIMP method_setImplementation(void *m, MalumIMP imp);
 
 typedef struct {
@@ -3360,7 +3365,6 @@ static BOOL ravyn_try_extract_quad_rect(const uint8_t *p, NSUInteger len, NSUInt
 extern long read(int, void *, size_t);
 extern void *mmap(void *, size_t, int, int, int, long);
 extern int munmap(void *, size_t);
-extern uint32_t IOSurfaceGetSeed(void *surface);
 extern int *__error(void);
 extern int fcntl(int, int, ...);
 extern int poll(void *, unsigned, int);
@@ -3871,7 +3875,7 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
     const uint64_t check = __atomic_load_n(root->_parentBuf ? &gGpuCheckPass : &gGpuCheckCb, __ATOMIC_RELAXED);
     const uint32_t writes = __atomic_load_n(&root->_writes, __ATOMIC_ACQUIRE);
     if (t->_iosurface)
-        tok = (uint64_t)IOSurfaceGetSeed(t->_iosurface) | (1ull << 40);
+        tok = surface_seed(t->_iosurface);
     else if (t->_bytesLen <= (1u << 20) || root->_parentBuf) { /* a buffer changes without a call to the texture */
         if (t->_gpuTX == gGpuEpoch && t->_gpuCheck == check && t->_gpuWrites == writes) return 2;
         tok = malum_texel_check(t);
