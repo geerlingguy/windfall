@@ -904,6 +904,7 @@ declare float @air.pow.f32(float, float)
 declare float @air.fast_atan2.f32(float, float)
 declare float @air.fast_fmod.f32(float, float)
 declare float @air.sign.f32(float)
+declare half @air.sin.f16(half)
 declare float @air.fast_tanpi.f32(float)
 declare float @air.fast_sinpi.f32(float)
 declare float @air.round.f32(float)
@@ -978,6 +979,32 @@ define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
   %r13 = call float @air.sign.f32(float %r2)
   %o13 = getelementptr inbounds float, ptr addrspace(1) %o, i64 13
   store float %r13, ptr addrspace(1) %o13, align 4
+  %p4 = getelementptr inbounds <4 x float>, ptr addrspace(1) %a, i64 4
+  %e = load <4 x float>, ptr addrspace(1) %p4, align 16
+  %e0 = extractelement <4 x float> %e, i64 0
+  %e1 = extractelement <4 x float> %e, i64 1
+  %e2 = extractelement <4 x float> %e, i64 2
+  %e3 = extractelement <4 x float> %e, i64 3
+  %r14 = fadd float %e0, %x1
+  %o14 = getelementptr inbounds float, ptr addrspace(1) %o, i64 14
+  store float %r14, ptr addrspace(1) %o14, align 4
+  %r15 = fneg float %e0
+  %o15 = getelementptr inbounds float, ptr addrspace(1) %o, i64 15
+  store float %r15, ptr addrspace(1) %o15, align 4
+  %s0 = fptrunc float %e0 to half
+  %s1 = fptrunc float %y2 to half
+  %s2 = call half @air.sin.f16(half %s1)
+  %s3 = insertelement <2 x half> undef, half %s0, i64 0
+  %s4 = insertelement <2 x half> %s3, half %s2, i64 1
+  %r16 = bitcast <2 x half> %s4 to i32
+  %o16 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 16
+  store i32 %r16, ptr addrspace(1) %o16, align 4
+  %r17 = fdiv float %e1, %e1
+  %o17 = getelementptr inbounds float, ptr addrspace(1) %o, i64 17
+  store float %r17, ptr addrspace(1) %o17, align 4
+  %r18 = fdiv float %e2, %e3
+  %o18 = getelementptr inbounds float, ptr addrspace(1) %o, i64 18
+  store float %r18, ptr addrspace(1) %o18, align 4
   ret void
 }
 !air.kernel = !{!10}

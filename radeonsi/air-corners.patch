@@ -216,6 +216,23 @@
              p = g->operands[0];
           if (p->kind != AIR_VALUE_ARGUMENT || p->type->addrspace)
              return;
+--- a/air_private.h
++++ b/air_private.h
+@@ -439,6 +439,14 @@ air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
+    return x;
+ }
+ 
++/* a float or a half, or a vector of them */
++static inline bool
++air_is_real(const struct air_type *t)
++{
++   const unsigned kind = air_type_scalar(t)->kind;
++   return kind == AIR_TYPE_FLOAT || kind == AIR_TYPE_HALF;
++}
++
+ /* A bfloat is kept as its 16 bits, the high half of a float's, and counted with as a float */
+ static inline bool
+ air_is_bfloat(const struct air_type *t)
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
 @@ -831,6 +831,15 @@ air_get_ssa(struct air_ctx *c, const struct air_value *v)
@@ -295,7 +312,126 @@
        }
     }
  }
-@@ -6283,6 +6308,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+@@ -5443,31 +5468,100 @@ fp_keeps(unsigned flags)
+           (flags & AIR_FMF_NINF ? 0 : nir_fp_preserve_inf) | (flags & AIR_FMF_NSZ ? 0 : nir_fp_preserve_signed_zero);
+ }
+ 
+-/* Division as Metal's precise one: rounded once. A card divides by multiplying with a reciprocal (lower_fdiv), which
+- * can be a bit or two off, so the remainder corrects it; a half goes through a float, whose rounding then can't be told. */
++/* Division as Metal's precise one: rounded once, a result below 2^-126 is zero, and a NaN that comes of it has no sign.
++ * A card divides by multiplying with a reciprocal (lower_fdiv), which can be a bit or two off and is zero for the
++ * largest divisors, so the numbers between 1 and 2 are divided, and what is left over corrects the quotient. */
+ nir_def *
+ air_divide(nir_builder *b, nir_def *x, nir_def *y)
+ {
+-   if (x->bit_size == 64 || !b->shader->options->lower_fdiv)
++   if (x->bit_size == 64)
+       return nir_fdiv(b, x, y);
+    const uint32_t was = b->fp_math_ctrl;
+    b->fp_math_ctrl |= nir_fp_no_fast_math;
+    const bool half = x->bit_size == 16;
+-   if (half) {
++   if (half) { /* (whose rounding can't be told after a float's) */
+       x = nir_f2f32(b, x);
+       y = nir_f2f32(b, y);
+    }
+-   nir_def *q = nir_fdiv(b, x, y);
+-   nir_def *better = nir_ffma(b, nir_ffma(b, nir_fneg(b, q), y, x), nir_frcp(b, y), q);
+-   /* (a zero, an infinity or a NaN is right as it is, and has no remainder) */
+-   nir_def *finite = nir_flt(b, nir_fabs(b, better), nir_imm_float(b, INFINITY));
+-   q = nir_bcsel(b, nir_iand(b, finite, nir_fneu_imm(b, q, 0.0)), better, q);
++   nir_def *q;
++   if (b->shader->options->lower_fdiv) {
++      nir_def *ex = nir_iand_imm(b, nir_ushr_imm(b, x, 23), 255), *ey = nir_iand_imm(b, nir_ushr_imm(b, y, 23), 255);
++      nir_def *plain = nir_iand(b, nir_ult_imm(b, nir_iadd_imm(b, ex, -1), 254), nir_ult_imm(b, nir_iadd_imm(b, ey, -1), 254));
++      nir_def *mx = nir_ior_imm(b, nir_iand_imm(b, x, 0x7fffff), 0x3f800000);
++      nir_def *my = nir_ior_imm(b, nir_iand_imm(b, y, 0x7fffff), 0x3f800000);
++      nir_def *r = nir_frcp(b, my);
++      r = nir_ffma(b, nir_ffma(b, nir_fneg(b, r), my, nir_imm_float(b, 1)), r, r);
++      nir_def *m = nir_fmul(b, mx, r);
++      m = nir_ffma(b, nir_ffma(b, nir_fneg(b, m), my, mx), r, m);
++      nir_def *e = nir_iadd(b, nir_ushr_imm(b, m, 23), nir_isub(b, ex, ey));
++      m = nir_ior(b, nir_iand_imm(b, m, 0x7fffff), nir_ishl_imm(b, e, 23));
++      m = nir_bcsel(b, nir_ilt_imm(b, e, 1), nir_imm_int(b, 0), nir_bcsel(b, nir_ige_imm(b, e, 255), nir_imm_int(b, 0x7f800000), m));
++      m = nir_ior(b, m, nir_iand_imm(b, nir_ixor(b, x, y), 0x80000000));
++      /* zeros, infinities and NaNs: an ordinary number's size doesn't matter beside them */
++      nir_def *usual = nir_ult_imm(b, nir_iadd_imm(b, ey, -1), 254);
++      nir_def *one = nir_ior_imm(b, nir_iand_imm(b, y, 0x80000000), 0x3f800000);
++      q = nir_bcsel(b, plain, m, nir_fdiv(b, x, nir_bcsel(b, usual, one, y)));
++   } else {
++      q = nir_fdiv(b, x, y);
++   }
++   q = nir_bcsel(b, nir_fneu(b, q, q), nir_imm_int(b, 0x7fc00000), q);
+    if (half)
+       q = nir_f2f16_rtne(b, q);
+    b->fp_math_ctrl = was;
+    return q;
+ }
+ 
++/* Metal's arithmetic and conversions answer one NaN, 7fc00000 (7e00 for a half); a processor's keep an operand's bits or
++ * its own sign. Only where a number's bits can be seen does that matter: in memory and as an integer. What was only
++ * loaded, negated or picked keeps its bits, there too. */
++static nir_def *
++one_nan(nir_builder *b, nir_def *x, unsigned depth)
++{
++   nir_alu_instr *alu = nir_def_is_alu(x) ? nir_def_as_alu(x) : NULL;
++   if (!alu || (x->bit_size != 32 && x->bit_size != 16) || depth > 8)
++      return x;
++   switch (alu->op) {
++   case nir_op_vec2: case nir_op_vec3: case nir_op_vec4: case nir_op_vec8: case nir_op_vec16: case nir_op_mov: {
++      nir_def *v[NIR_MAX_VEC_COMPONENTS];
++      bool same = true;
++      for (unsigned i = 0; i < x->num_components; i++) {
++         nir_scalar from = nir_scalar_chase_movs(nir_get_scalar(x, i));
++         nir_def *one = one_nan(b, from.def, depth + 1);
++         same &= one == from.def;
++         v[i] = nir_channel(b, one, from.comp);
++      }
++      return same ? x : nir_vec(b, v, x->num_components);
++   }
++   case nir_op_bcsel: {
++      nir_def *yes = nir_ssa_for_alu_src(b, alu, 1), *no = nir_ssa_for_alu_src(b, alu, 2);
++      nir_def *y = one_nan(b, yes, depth + 1), *n = one_nan(b, no, depth + 1);
++      return y == yes && n == no ? x : nir_bcsel(b, nir_ssa_for_alu_src(b, alu, 0), y, n);
++   }
++   case nir_op_fneg:
++      if (x->bit_size == 32) /* (a half's negation is arithmetic) */
++         return x;
++      FALLTHROUGH;
++   case nir_op_fadd: case nir_op_fsub: case nir_op_fmul: case nir_op_ffma: case nir_op_fmad: case nir_op_fdiv:
++   case nir_op_frcp: case nir_op_fsqrt: case nir_op_frsq: case nir_op_f2f32: case nir_op_f2f16:
++   case nir_op_f2f16_rtne: case nir_op_f2f16_rtz: {
++      /* (a texel is a half already, though a driver may have to be asked for a float) */
++      nir_instr *from = nir_def_instr(alu->src[0].src.ssa);
++      if (x->bit_size == 16 && (from->type == nir_instr_type_tex ||
++                                (from->type == nir_instr_type_intrinsic &&
++                                 (nir_instr_as_intrinsic(from)->intrinsic == nir_intrinsic_image_load ||
++                                  nir_instr_as_intrinsic(from)->intrinsic == nir_intrinsic_image_deref_load))))
++         return x;
++      const uint32_t was = b->fp_math_ctrl;
++      b->fp_math_ctrl |= nir_fp_no_fast_math;
++      x = nir_bcsel(b, nir_fneu(b, x, x), nir_imm_intN_t(b, x->bit_size == 16 ? 0x7e00 : 0x7fc00000, x->bit_size), x);
++      b->fp_math_ctrl = was;
++      return x;
++   }
++   default:
++      return x;
++   }
++}
++
+ static nir_def *
+ divide(nir_builder *b, nir_def *x, nir_def *y, unsigned flags)
+ {
+@@ -5762,6 +5856,8 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
+     * nir_to_tgsi has no 16-bit arithmetic at all, with or without a bitcast.
+     */
+    case AIR_CAST_BITCAST: {
++      if (air_is_real(st) && !air_is_real(dt))
++         x = one_nan(&c->b, x, 0);
+       unsigned dn = air_nir_components(dt), sn = air_nir_components(st);
+       unsigned db = bits, sb = air_nir_bit_size(c, st);
+       if (dn == sn && db == sb)
+@@ -6283,6 +6379,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        }
        if (p->kind != AIR_VAL_PTR)
           return air_error(c, "instruction: a load from something that is not a pointer");
@@ -307,6 +443,15 @@
        /* a pointer read back from the local it was stored into (the store above) */
        if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_SCRATCH) {
           uint64_t slot;
+@@ -6432,6 +6533,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+          return store_through_choice(c, p, v, in->align);
+       if (p->kind != AIR_VAL_PTR)
+          return air_error(c, "instruction: a store to something that is not a pointer");
++      if (p->ptr.class != AIR_PTR_SCRATCH && air_is_real(in->operands[0]->type))
++         v = one_nan(&c->b, v, 0);
+       return air_store_ptr(c, p->ptr, v, in->align);
+    }
+    case AIR_OP_CALL: {
 --- a/nir_air.h
 +++ b/nir_air.h
 @@ -130,6 +130,7 @@ struct air_resource {
