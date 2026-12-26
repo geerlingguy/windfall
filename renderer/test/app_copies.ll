@@ -53,6 +53,8 @@
 ;     out.set_index(i, i);
 ;     if (i > 1) return;
 ;     out.set_index(4 + i, 1 + i); out.set_primitive(i, {9 + h.o}); if (i == 0) out.set_primitive_count(2); }
+;   struct Spread { float4 at [[position]]; uint layer [[render_target_array_index]], viewport [[viewport_array_index]]; };
+;   vertex Spread spread(In v [[stage_in]], uint i [[instance_id]]) { return {v.p, i % 3, i / 3}; }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -824,3 +826,22 @@ declare void @air.set_primitive_count_mesh(ptr addrspace(7), i32)
 !200 = !{i32 2, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"m"}
 !201 = !{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 !202 = !{!"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
+
+;;; spread
+define { <4 x float>, i32, i32 } @spread(<4 x float> %p, i32 %i) {
+  %l = urem i32 %i, 3
+  %v = udiv i32 %i, 3
+  %a = insertvalue { <4 x float>, i32, i32 } undef, <4 x float> %p, 0
+  %b = insertvalue { <4 x float>, i32, i32 } %a, i32 %l, 1
+  %c = insertvalue { <4 x float>, i32, i32 } %b, i32 %v, 2
+  ret { <4 x float>, i32, i32 } %c
+}
+!air.vertex = !{!10}
+!10 = !{ptr @spread, !11, !15}
+!11 = !{!12, !13, !14}
+!12 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
+!13 = !{!"air.render_target_array_index", !"air.arg_type_name", !"uint", !"air.arg_name", !"layer"}
+!14 = !{!"air.viewport_array_index", !"air.arg_type_name", !"uint", !"air.arg_name", !"viewport"}
+!15 = !{!16, !17}
+!16 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+!17 = !{i32 1, !"air.instance_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}

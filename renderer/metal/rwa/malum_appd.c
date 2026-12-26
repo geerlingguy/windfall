@@ -148,6 +148,7 @@ static struct ma_ctl *ctl;
 static uint8_t *data;
 static unsigned cb_no = 1;
 static int pending; /* draws the renderer has not finished */
+static struct ma_viewports further; /* viewports and scissors */
 static struct ma_pass pass;
 static unsigned cell_bytes; /* the most that a pipeline of this app keeps for a pixel */
 static char why[900];
@@ -508,6 +509,7 @@ static int render_code(struct obj *o, const struct ma_render_pipe *m, const uint
     s->color_blend_count = s->color_count;
     s->depth_format = m->depth;
     s->stencil_format = m->stencil;
+    if (m->depth && m->stencil && m->depth != m->stencil) s->depth_format = s->stencil_format = 260; /* join() */
     s->sample_count = m->samples;
     for (unsigned i = 0; i < s->color_count; i++) {
         const struct ma_blend *b = &m->color[i];
@@ -698,12 +700,56 @@ static int dispatch_tiles(const struct ma_tile *m) {
     pending = 1;
     return rwa_dispatch_tiles(p->cs, &r, b.tab, MA_BUFS + 1, m->tile, m->threads, why, sizeof why);
 }
+/* Depth and stencil in two textures: Mesa draws into one that has both, so a pass draws into a texture of its own, which gets
+ * what the two hold and gives it back at the pass's end */
+static struct { struct obj both; int on; uint32_t layers, from[2], level[2], slice[2]; } joint = {.both = {.kind = K_TEXTURE}};
+static int apart(const struct ma_pass *p) {
+    const struct obj *d = get(p->depth, K_TEXTURE), *s = get(p->stencil_tex, K_TEXTURE);
+    return d && s && d->root != s->root;
+}
+static struct obj *depth_of(const struct ma_pass *p) {
+    return !apart(p) ? get(p->depth, K_TEXTURE) : p == &pass && joint.on ? &joint.both : NULL;
+}
+static int join(void) {
+    struct obj *part[2] = {get(pass.depth, K_TEXTURE), get(pass.stencil_tex, K_TEXTURE)};
+    const uint32_t w = part[0]->shape.width >> pass.depth_level, h = part[0]->shape.height >> pass.depth_level;
+    struct rwa_texture_shape *was = &joint.both.shape, is = part[0]->shape;
+    const uint32_t layers = pass.layers > 1 ? pass.layers : 1, many = is.sample_count > 1;
+    is = (struct rwa_texture_shape){260, layers > 1 ? many ? 8 : 3 : many ? 4 : 2, w ? w : 1, h ? h : 1, 1, layers, 1, is.sample_count, 5};
+    if (!joint.both.tex || memcmp(was, &is, sizeof is)) {
+        if (joint.both.tex) rwa_texture_destroy(joint.both.tex);
+        joint.both.tex = rwa_texture_create(dev, &is, why, sizeof why);
+        if (!joint.both.tex) return -1;
+        *was = is;
+    }
+    joint.on = 1;
+    joint.layers = layers;
+    joint.from[0] = pass.depth, joint.level[0] = pass.depth_level, joint.slice[0] = pass.depth_slice + part[0]->slice;
+    joint.from[1] = pass.stencil_tex, joint.level[1] = pass.stencil_level, joint.slice[1] = pass.stencil_slice + part[1]->slice;
+    pass.depth_level = pass.depth_slice = 0;
+    for (int i = 0; i < 2; i++)
+        for (uint32_t l = 0; l < layers && !(i ? pass.clear_stencil : pass.clear_depth); l++)
+            if (rwa_texture_copy_aspect(part[i]->tex, joint.level[i], joint.slice[i] + l, joint.both.tex, 0, l, i, why, sizeof why)) return -1;
+    return 0;
+}
+/* the pass has ended */
+static int part(void) {
+    if (!joint.on) return 0;
+    joint.on = 0;
+    for (int i = 0; i < 2; i++) {
+        struct obj *t = get(joint.from[i], K_TEXTURE);
+        for (uint32_t l = 0; l < joint.layers && t && t->tex; l++)
+            if (rwa_texture_copy_aspect(joint.both.tex, 0, l, t->tex, joint.level[i], joint.slice[i] + l, i, why, sizeof why)) return -1;
+    }
+    pending = 1;
+    return 0;
+}
 /* whether the pass is as large as this target: it is as large as its smallest one */
 static int covers(const struct obj *t) {
     for (unsigned i = 0; i <= pass.colors; i++) {
         const uint32_t id = i < pass.colors ? pass.color[i].tex : pass.depth;
         const unsigned level = i < pass.colors ? pass.color[i].level : pass.depth_level;
-        const struct obj *o = get(id, K_TEXTURE);
+        const struct obj *o = i < pass.colors ? get(id, K_TEXTURE) : depth_of(&pass);
         if (id && (!o || o->shape.width >> level < t->shape.width || o->shape.height >> level < t->shape.height)) return 0;
     }
     return 1;
@@ -715,7 +761,7 @@ static struct rwa_buffer *cells(void) {
     if (pass_cells) return pass_cells;
     uint32_t w = 0, h = 0;
     for (unsigned i = 0; i <= pass.colors; i++) {
-        const struct obj *t = get(i < pass.colors ? pass.color[i].tex : pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
+        const struct obj *t = i < pass.colors ? get(pass.color[i].tex, K_TEXTURE) : depth_of(&pass);
         const unsigned level = i < pass.colors ? pass.color[i].level : pass.depth_level;
         if (!t) continue;
         const uint32_t tw = t->shape.width >> level, th = t->shape.height >> level;
@@ -744,7 +790,9 @@ static struct rwa_buffer *cells(void) {
     return pass_cells = b;
 }
 static int begin_pass(const struct ma_pass *m) {
+    if (part()) return -1;
     pass = *m;
+    further.viewports = further.scissors = 0;
     if (pass_cells) rwa_buffer_destroy(pass_cells), pass_cells = NULL;
     if (pass.colors > 8) pass.colors = 8;
     snprintf(named, sizeof named, "pass");
@@ -765,14 +813,15 @@ static int begin_pass(const struct ma_pass *m) {
         memcpy(value[i], pass.color[i].color, sizeof value[i]);
         if (pass.color[i].clear) mask |= 1u << i;
     }
-    if (lost(pass.depth)) return bad(NO_TEXTURE);
-    struct obj *d = get(pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
+    if (lost(pass.depth) || lost(pass.stencil_tex)) return bad(NO_TEXTURE);
+    if (apart(&pass) && join()) return -1;
+    struct obj *d = depth_of(&pass);
     if (d) depth = d->tex, pass.depth_slice += d->slice;
     if (!mask && !pass.clear_depth && !pass.clear_stencil) return 0;
     pending = 1;
     return rwa_clear_pass_levels(color, level, layer, pass.colors, mask, (const float(*)[4])value, depth,
                                  pass.depth_level, pass.depth_slice, pass.clear_depth ? &pass.depth_value : NULL,
-                                 pass.clear_stencil ? &pass.stencil : NULL, why, sizeof why);
+                                 pass.clear_stencil ? &pass.stencil : NULL, pass.layers, why, sizeof why);
 }
 /* a draw's description for the renderer, with everything it points at kept beside it */
 struct prep {
@@ -808,7 +857,8 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
         w->layer[i] = ps->color[i].slice;
     }
     if (lost(ps->depth)) return bad(NO_TEXTURE);
-    struct obj *z = get(ps->depth ? ps->depth : ps->stencil, K_TEXTURE), *ds = get(m->depth_state, K_DEPTH);
+    if (dry && apart(ps)) return 1;
+    struct obj *z = depth_of(ps), *ds = get(m->depth_state, K_DEPTH);
     if (m->indirect) {
         uint32_t a[5];
         size_t n = ib ? 20 : 16;
@@ -837,6 +887,9 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     dp->depth_layer = ps->depth_slice;
     dp->width = ps->width;
     dp->height = ps->height;
+    dp->layers = ps->layers;
+    dp->more_viewport_count = further.viewports, dp->more_viewports = further.viewport;
+    dp->more_scissor_count = further.scissors, dp->more_scissors = further.scissor;
     dp->depth_stencil = ds ? ds->ds : NULL;
     dp->stencil_reference[0] = m->stencil_ref[0];
     dp->stencil_reference[1] = m->stencil_ref[1];
@@ -874,7 +927,7 @@ static int draw(const struct ma_draw *m) {
     int r = prepare(m, &pass, p, 0, &w);
     if (r) return r < 0 ? -1 : 0;
     struct rwa_draw d = w.d;
-    struct obj *z = get(pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
+    struct obj *z = depth_of(&pass);
     pending = 1;
     static unsigned traced;
     if (getenv("MALUM_APP_DUMP") && traced++ < 400) {
@@ -1501,7 +1554,7 @@ static uint64_t signature(const struct ma_draw *m, const struct ma_pass *ps, con
         struct obj *t = get(ps->color[i].tex, K_TEXTURE);
         MIX(t ? t->shape.pixel_format : 0), MIX(t ? t->shape.sample_count : 0);
     }
-    struct obj *z = get(ps->depth ? ps->depth : ps->stencil, K_TEXTURE);
+    struct obj *z = depth_of(ps);
     MIX(z ? z->shape.pixel_format : 0);
     for (int st = 0; st < 2; st++) {
         const struct ma_stage *sg = st ? &m->f : &m->v;
@@ -1917,10 +1970,15 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size),
         [MA_REFLECT] = sizeof(struct ma_args), [MA_PATCHES] = sizeof(struct ma_patches),
         [MA_EXECUTE] = sizeof(struct ma_execute), [MA_MESH_PIPE] = sizeof(struct ma_mesh_pipe),
-        [MA_MESHES] = sizeof(struct ma_meshes)};
+        [MA_MESHES] = sizeof(struct ma_meshes), [MA_VIEWPORTS] = sizeof(struct ma_viewports)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
+    switch (c->type) { /* these end a pass */
+    case MA_BEGIN: case MA_END: case MA_DISPATCH: case MA_TEX_WRITE: case MA_TEX_READ: case MA_COPY_BB: case MA_COPY_BT:
+    case MA_COPY_TB: case MA_COPY_TT: case MA_FILL: case MA_MIPS: case MA_RAYS_BUILD: case MA_RAYS_COPY:
+        if (part()) return -1;
+    }
     switch (c->type) {
     case MA_ARENA: {
         const struct ma_arena *m = v;
@@ -2000,6 +2058,11 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_ENCODE: return encode(v);
     case MA_USE: return use(v);
     case MA_VISIBLE: return count(v);
+    case MA_VIEWPORTS:
+        further = *(const struct ma_viewports *)v;
+        if (further.viewports > 15) further.viewports = 15;
+        if (further.scissors > 15) further.scissors = 15;
+        return 0;
     case MA_RAYS: return make_rays(v);
     case MA_RAYS_BUILD: return build_rays(v, end);
     case MA_RAYS_COPY: return copy_rays(v);

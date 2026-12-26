@@ -1188,6 +1188,7 @@ APP_EXECUTE
 @interface MalumAppRender : MalumAppEncoder {
 @public
     struct ma_draw _d;
+    struct ma_viewports _more;
     struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[9]; /* the color attachments' and the depth's */
     MalumAppBuffer *_visible; /* for visibility results; the command buffer keeps it */
     int _counting;
@@ -1207,7 +1208,22 @@ APP_EXECUTE
     const double d[6] = {v.originX, v.originY, v.width, v.height, v.znear, v.zfar};
     for (int i = 0; i < 6; i++) _d.viewport[i] = (float)d[i];
 }
-- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (n) [self setViewport:v[0]]; }
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n {
+    if (!n) return;
+    [self setViewport:v[0]];
+    if (n == 1 && !_more.viewports) return;
+    _more.viewports = n > 16 ? 15 : (uint32_t)n - 1;
+    for (uint32_t i = 0; i < _more.viewports; i++) {
+        const MTLViewport *x = v + i + 1;
+        const double d[6] = {x->originX, x->originY, x->width, x->height, x->znear, x->zfar};
+        for (int k = 0; k < 6; k++) _more.viewport[i][k] = (float)d[k];
+    }
+    [self more];
+}
+- (void)more {
+    _more.h = (struct ma_cmd){MA_VIEWPORTS, sizeof _more};
+    [_cb put:&_more size:sizeof _more];
+}
 - (void)setScissorRect:(MTLScissorRect)r {
     _d.has_scissor = 1;
     _d.scissor[0] = (uint32_t)r.x;
@@ -1215,7 +1231,17 @@ APP_EXECUTE
     _d.scissor[2] = (uint32_t)r.width;
     _d.scissor[3] = (uint32_t)r.height;
 }
-- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (n) [self setScissorRect:r[0]]; }
+- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n {
+    if (!n) return;
+    [self setScissorRect:r[0]];
+    if (n == 1 && !_more.scissors) return;
+    _more.scissors = n > 16 ? 15 : (uint32_t)n - 1;
+    for (uint32_t i = 0; i < _more.scissors; i++) {
+        const NSUInteger x[4] = {r[i + 1].x, r[i + 1].y, r[i + 1].width, r[i + 1].height};
+        for (int k = 0; k < 4; k++) _more.scissor[i][k] = (uint32_t)x[k];
+    }
+    [self more];
+}
 - (void)setCullMode:(NSUInteger)m { _d.cull = (uint32_t)m; }
 - (void)setFrontFacingWinding:(NSUInteger)w { _d.winding = (uint32_t)w; }
 - (void)setTriangleFillMode:(NSUInteger)m { _d.fill = (uint32_t)m; }
@@ -1544,6 +1570,11 @@ APP_EXECUTE
     }
     if (st) {
         if (!zt) m.depth = st->_id;
+        else if (zt != st) {
+            m.stencil_tex = st->_id;
+            m.stencil_level = (uint32_t)app_u(s, "level", 0);
+            m.stencil_slice = (uint32_t)app_u(s, "slice", 0);
+        }
         m.clear_stencil = [s loadAction] == 2;
         m.stencil = (uint32_t)app_u(s, "clearStencil", 0);
         [self keep:st wrote:0];
@@ -1552,6 +1583,7 @@ APP_EXECUTE
         m.depth_level = (uint32_t)app_u(zt ? z : s, "level", 0);
         m.depth_slice = (uint32_t)app_u(zt ? z : s, "slice", 0);
     }
+    m.layers = (uint32_t)app_u(desc, "renderTargetArrayLength", 0);
     m.width = (uint32_t)app_u(desc, "renderTargetWidth", 0);
     m.height = (uint32_t)app_u(desc, "renderTargetHeight", 0);
     e->_t.tile[0] = (uint32_t)app_u(desc, "tileWidth", 0);
