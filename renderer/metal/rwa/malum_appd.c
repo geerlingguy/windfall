@@ -131,6 +131,7 @@ struct obj {
     struct rwa_render *rp;
     struct rwa_render_info ri;
     struct rwa_render_shape rs;
+    uint32_t tess;           /* MA_TESS */
     struct rwa_texture_decl *decl[2];
     unsigned decls[2];
     uint32_t uses[2], writes[2]; /* a pipeline's buffer indices, by stage */
@@ -342,9 +343,11 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
         if (streams >> i & 1) {
             b->vs[i].buffer = o->buf;
             b->vs[i].offset = s->buf[i].offset;
+            b->vs[i].stride = s->buf[i].stride;
         } else {
             b->buf[i] = b->tab[i].buffer = o->buf;
             b->tab[i].offset = s->buf[i].offset;
+            b->tab[i].stride = s->buf[i].stride;
         }
     }
     if (p->uses[stage] >> MA_BUFS & 1) {
@@ -484,6 +487,7 @@ static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
     double t = now_ms();
     if (take_code(o, &c, (const uint8_t *)(m + 1), end)) return -1;
     snprintf(named, sizeof named, "pipeline %s", o->name);
+    o->tess = m->tess;
     struct rwa_render_shape *s = &o->rs;
     s->color_count = m->colors > 8 ? 8 : m->colors;
     s->color_blend_count = s->color_count;
@@ -742,6 +746,15 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     memset(w, 0, sizeof *w);
     *dp = (struct rwa_draw){.primitive = m->prim, .vertex_start = m->start, .vertex_count = m->count,
                             .base_vertex = m->base_vertex, .instance_count = m->instances, .base_instance = m->base_instance};
+    struct obj *ib = get(m->index, K_BUFFER), *ind = get(m->indirect, K_BUFFER);
+    /* before bind(): the draw may write to the buffer that its indices are in */
+    if (m->index_type != ~0u) {
+        if (!ib || !ib->buf) return bad("an indexed draw without its indices");
+        if (!dry && (buf_out(ib) || (m->index_offset <= ib->size && buf_in(ib, m->index_offset)))) return -1; /* the CPU reads them too */
+        dp->index_buffer = ib->buf;
+        dp->index_type = m->index_type;
+        dp->index_buffer_offset = m->index_offset;
+    }
     if (bind(&m->v, p, 0, p->ri.vertex_stream_mask, &w->v, &dp->vertex, dry) || bind(&m->f, p, 1, 0, &w->f, &dp->fragment, dry))
         return -1;
     unsigned colors = ps->colors > 8 ? 8 : ps->colors;
@@ -754,14 +767,6 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     }
     if (lost(ps->depth)) return bad(NO_TEXTURE);
     struct obj *z = get(ps->depth ? ps->depth : ps->stencil, K_TEXTURE), *ds = get(m->depth_state, K_DEPTH);
-    struct obj *ib = get(m->index, K_BUFFER), *ind = get(m->indirect, K_BUFFER);
-    if (m->index_type != ~0u) {
-        if (!ib || !ib->buf) return bad("an indexed draw without its indices");
-        if (!dry && (buf_out(ib) || (m->index_offset <= ib->size && buf_in(ib, m->index_offset)))) return -1; /* the CPU reads them too */
-        dp->index_buffer = ib->buf;
-        dp->index_type = m->index_type;
-        dp->index_buffer_offset = m->index_offset;
-    }
     if (m->indirect) {
         uint32_t a[5];
         size_t n = ib ? 20 : 16;
@@ -897,8 +902,8 @@ static int read_factors(const struct ma_patches *m, float scale, const uint8_t *
         uint16_t half;
         memcpy(&half, p + 2 * i, 2);
         float v = _mesa_half_to_float(half);
-        if (i < edges && !(v > 0)) return 0;
         v *= scale;
+        if (i < edges && !(v > 0)) return 0;
         if (!(v > 1)) v = 1;
         if (v > (float)m->most) v = (float)m->most;
         if (!m->partition) v = (float)util_next_power_of_two((unsigned)ceilf(v));
@@ -1057,6 +1062,102 @@ static int tessellate(const struct ma_patches *m) {
         }
     if (!rc) rc = draw_patches(&d, p, per_patch, base, same ? drawn : 1);
     p_tess_destroy(t);
+    return rc;
+}
+/* ---- indirect command buffers ---- */
+static uint64_t offset_of(const struct ma_pointer *p) { return (uint64_t)p->offset[1] << 32 | p->offset[0]; }
+static void commanded(struct ma_bind *to, const struct ma_pointer *from, uint32_t n) {
+    memset(to, 0, MA_BUFS * sizeof *to);
+    for (uint32_t i = 0; i < n; i++) to[i] = (struct ma_bind){from[i].id, from[i].stride, offset_of(&from[i])};
+}
+static int one_command(const struct ma_execute *m, const struct ma_commands *h, const struct ma_command *c) {
+    const uint32_t pipe = h->inherit & MA_INHERIT_PIPELINE ? 0 : c->pipe;
+    const int own = !(h->inherit & MA_INHERIT_BUFFERS);
+    if (m->compute != (c->kind <= MA_THREADS)) return bad("a command of the other kind of encoder");
+    if (m->compute) {
+        static struct ma_dispatch d;
+        d = m->dispatch;
+        if (pipe) d.pipe = pipe;
+        d.indirect = 0;
+        const uint32_t *grid = c->dispatch.grid, *size = c->dispatch.size;
+        if (!size[0] || !size[1] || !size[2]) return 0;
+        for (int i = 0; i < 3; i++) {
+            d.groups[i] = c->kind == MA_THREADS ? (uint32_t)(((uint64_t)grid[i] + size[i] - 1) / size[i]) : grid[i];
+            d.threads[i] = c->kind == MA_THREADS ? grid[i] : 0;
+            d.size[i] = size[i];
+        }
+        for (int i = 0; i < 8; i++)
+            if (c->tgmem[i]) d.tgmem[i] = c->tgmem[i];
+        if (c->imageblock) d.imageblock = c->imageblock;
+        memcpy(d.region, c->region, sizeof d.region);
+        if (own) commanded(d.s.buf, c->buf, h->buffers[0]);
+        return dispatch(&d);
+    }
+    static struct ma_patches x;
+    x = m->patches;
+    struct ma_draw *d = &x.d;
+    d->h.len = sizeof *d;
+    if (pipe) d->pipe = pipe;
+    if (own) commanded(d->v.buf, c->buf, h->buffers[0]), commanded(d->f.buf, c->buf + h->buffers[0], h->buffers[1]);
+    d->instances = c->draw.instances;
+    d->base_instance = c->draw.base_instance;
+    d->indirect = 0;
+    d->index = c->indices.id;
+    d->index_offset = offset_of(&c->indices);
+    d->index_type = ~0u;
+    if (c->kind <= MA_INDEXED) {
+        d->prim = c->draw.prim;
+        d->start = c->draw.start;
+        d->count = c->draw.count;
+        d->base_vertex = (int32_t)c->draw.base_vertex;
+        if (c->kind == MA_INDEXED) d->index_type = c->draw.wide;
+        else d->index = 0, d->base_vertex = 0;
+        return draw(d);
+    }
+    const struct obj *p = get(d->pipe, K_RENDER);
+    const uint32_t tess = p ? p->tess : 0;
+    d->index_type = tess >> 5 & 1;
+    if (c->kind == MA_PATCH) d->index = 0;
+    x.points = c->draw.prim;
+    x.start = c->draw.start;
+    x.count = c->draw.count;
+    x.patch_index = c->patch_indices.id;
+    x.patch_offset = offset_of(&c->patch_indices);
+    x.factors = c->factors.id;
+    x.factor_offset = offset_of(&c->factors);
+    x.instance_stride = c->draw.base_vertex;
+    x.step = tess & 3;
+    x.partition = tess >> 2 & 3;
+    x.winding = tess >> 4 & 1;
+    x.most = tess >> 8;
+    memcpy(&x.scale, &c->draw.wide, 4); /* whether or not the pipeline has one */
+    return tessellate(&x);
+}
+static int execute(const struct ma_execute *m) {
+    struct obj *o = get(m->commands, K_BUFFER);
+    struct ma_commands h;
+    uint32_t range[2] = {m->start, m->count};
+    snprintf(named, sizeof named, "indirect commands");
+    if (settle_in_place() || !o || o->size < sizeof h || buf_out(o)) return bad("no indirect command buffer");
+    if (m->range) {
+        uint64_t n;
+        const uint8_t *r = readable(m->range, m->range_offset, &n);
+        if (n < sizeof range) return bad("an execution range past its buffer");
+        memcpy(range, r, sizeof range);
+    }
+    memcpy(&h, o->p, sizeof h);
+    if (h.buffers[0] > MA_BUFS || h.buffers[1] > MA_BUFS ||
+        h.stride < sizeof(struct ma_command) + (h.buffers[0] + h.buffers[1]) * sizeof(struct ma_pointer) || h.stride > 4096 ||
+        (uint64_t)h.count * h.stride > o->size - sizeof h)
+        return bad("a broken indirect command buffer");
+    int rc = 0;
+    static _Alignas(16) uint8_t one[4096];
+    for (uint32_t i = 0; i < range[1] && (uint64_t)range[0] + i < h.count; i++) {
+        memcpy(one, o->p + sizeof h + (size_t)(range[0] + i) * h.stride, h.stride);
+        const struct ma_command *c = (const void *)one;
+        if (c->kind > MA_INDEXED_PATCH) rc = bad("an indirect command of no kind");
+        else if (c->kind && one_command(m, &h, c)) rc = -1;
+    }
     return rc;
 }
 /* ---- compiling ahead ----
@@ -1605,7 +1706,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_SWIZZLE] = sizeof(struct ma_swizzle), [MA_TILE_PIPE] = sizeof(struct ma_tile_pipe),
         [MA_TILE] = sizeof(struct ma_tile), [MA_RAYS] = sizeof(struct ma_rays), [MA_RAYS_BUILD] = sizeof(struct ma_rays_build),
         [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size),
-        [MA_REFLECT] = sizeof(struct ma_args), [MA_PATCHES] = sizeof(struct ma_patches)};
+        [MA_REFLECT] = sizeof(struct ma_args), [MA_PATCHES] = sizeof(struct ma_patches),
+        [MA_EXECUTE] = sizeof(struct ma_execute)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1629,6 +1731,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         o->size = m->size;
         o->buf = copies ? rwa_buffer_copied(dev, o->p, o->size, why, sizeof why)
                         : rwa_buffer_from_memory(dev, o->p, o->size, why, sizeof why);
+        if (o->buf) rwa_buffer_name(o->buf, m->id);
         return o->buf ? 0 : -1;
     }
     case MA_TEXTURE: return make_texture(v);
@@ -1673,6 +1776,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_PASS: return count_end() ? -1 : begin_pass(v);
     case MA_DRAW: return draw(v);
     case MA_PATCHES: return tessellate(v);
+    case MA_EXECUTE: return execute(v);
     case MA_TEX_WRITE:
     case MA_TEX_READ: return tex_io(v, end);
     case MA_END: {

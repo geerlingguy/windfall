@@ -36,6 +36,13 @@
 ;   [[patch(quad, 2)]] vertex Shaded patch(Patch v [[stage_in]], float2 uv [[position_in_patch]], uint p [[patch_id]], uint i [[instance_id]]) {
 ;     return {float4(mix(v.cp[0].at, v.cp[1].at, uv) - float2(0, v.down), 0, 1), float4(v.c, i * 16 + p, 0, 1)}; }
 ;   fragment float4 band(Shaded in [[stage_in]], uint p [[primitive_id]]) { return float4(in.color.xy, p, 1) / float4(255, 255, 255, 1); }
+;   struct Commands { command_buffer c; compute_pipeline_state p; };
+;   kernel void encode(constant Commands &to [[buffer(0)]], device uint *data [[buffer(1)]], constant uint4 *k [[buffer(2)]],
+;                      uint i [[thread_position_in_grid]]) {
+;     compute_command c(to.c, i);
+;     if (i == 2) { c.reset(); return; }
+;     c.set_compute_pipeline_state(to.p); c.set_kernel_buffer(data + i * 64, 0); c.set_kernel_buffer(k + i, 1);
+;     c.concurrent_dispatch_threads(uint3(i * 10 + 5, 1, 1), uint3(4, 1, 1)); }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -684,3 +691,46 @@ define <4 x float> @band(<4 x float> %c, i32 %p) {
 !163 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
 !164 = !{i32 0, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
 !165 = !{i32 1, !"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
+;;; encode
+%struct.Commands = type { ptr addrspace(1), ptr addrspace(1) }
+define void @encode(ptr addrspace(2) %to, ptr addrspace(1) %data, ptr addrspace(2) %k, i32 %i) {
+  %cp = getelementptr inbounds %struct.Commands, ptr addrspace(2) %to, i32 0, i32 0
+  %pp = getelementptr inbounds %struct.Commands, ptr addrspace(2) %to, i32 0, i32 1
+  %c = load ptr addrspace(1), ptr addrspace(2) %cp, align 8
+  %p = load ptr addrspace(1), ptr addrspace(2) %pp, align 8
+  %none = icmp eq i32 %i, 2
+  br i1 %none, label %clear, label %set
+clear:
+  tail call void @air.reset_compute_command(ptr addrspace(1) %c, i32 %i)
+  br label %end
+set:
+  tail call void @air.set_pipeline_state_compute_command(ptr addrspace(1) %c, i32 %i, ptr addrspace(1) %p)
+  %i64 = mul i32 %i, 64
+  %d = getelementptr inbounds i32, ptr addrspace(1) %data, i32 %i64
+  tail call void @air.set_kernel_buffer_compute_command.p1i8(ptr addrspace(1) %c, i32 %i, ptr addrspace(1) %d, i32 0)
+  %ki = getelementptr inbounds <4 x i32>, ptr addrspace(2) %k, i32 %i
+  tail call void @air.set_kernel_buffer_compute_command.p2i8(ptr addrspace(1) %c, i32 %i, ptr addrspace(2) %ki, i32 1)
+  %i10 = mul i32 %i, 10
+  %w = add i32 %i10, 5
+  %grid = insertelement <3 x i32> <i32 undef, i32 1, i32 1>, i32 %w, i64 0
+  tail call void @air.concurrent_dispatch_threads_compute_command(ptr addrspace(1) %c, i32 %i, <3 x i32> %grid, <3 x i32> <i32 4, i32 1, i32 1>)
+  br label %end
+end:
+  ret void
+}
+declare void @air.reset_compute_command(ptr addrspace(1), i32)
+declare void @air.set_pipeline_state_compute_command(ptr addrspace(1), i32, ptr addrspace(1))
+declare void @air.set_kernel_buffer_compute_command.p1i8(ptr addrspace(1), i32, ptr addrspace(1), i32)
+declare void @air.set_kernel_buffer_compute_command.p2i8(ptr addrspace(1), i32, ptr addrspace(2), i32)
+declare void @air.concurrent_dispatch_threads_compute_command(ptr addrspace(1), i32, <3 x i32>, <3 x i32>)
+!air.kernel = !{!170}
+!170 = !{ptr @encode, !171, !172}
+!171 = !{}
+!172 = !{!173, !177, !178, !179}
+!173 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !174, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Commands", !"air.arg_name", !"to"}
+!174 = !{i32 0, i32 8, i32 0, !"command_buffer", !"c", !"air.indirect_argument", !175, i32 8, i32 8, i32 0, !"compute_pipeline_state", !"p", !"air.indirect_argument", !176}
+!175 = !{i32 0, !"air.command_buffer", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"command_buffer", !"air.arg_name", !"c"}
+!176 = !{i32 1, !"air.compute_pipeline_state", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"compute_pipeline_state", !"air.arg_name", !"p"}
+!177 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"data"}
+!178 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"k"}
+!179 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}

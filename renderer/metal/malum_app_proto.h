@@ -13,7 +13,7 @@
 #define MA_HELLO "org.malum.gpu.hello"
 #define MA_READY "org.malum.gpu.ready" /* its state is 1 while the daemon runs */
 #define MA_MAGIC 0x4d475041u
-#define MA_VERSION 2u
+#define MA_VERSION 3u
 #define MA_ROW 65536u      /* bytes per row of every surface we create */
 #define MA_CTL_ROWS 1031u  /* an unusual height, to tell our control surface from others before mapping it */
 #define MA_DATA 65536u     /* offset of the request and reply data */
@@ -60,7 +60,8 @@ enum {
     MA_RAYS_SIZE,  /* the bytes it needs, into a buffer */
     MA_REFLECT, /* a function's arguments: a struct ma_args without its index; the reply is struct ma_reflected */
     MA_PATCHES, /* draw patches */
-    MA_LAST = MA_PATCHES,
+    MA_EXECUTE, /* the commands of an indirect command buffer */
+    MA_LAST = MA_EXECUTE,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -99,7 +100,7 @@ struct ma_tile_pipe { struct ma_cmd h; uint32_t id, pad, format[8]; struct ma_co
 struct ma_blend { uint32_t format, on, rgb_op, a_op, src_rgb, dst_rgb, src_a, dst_a, mask; };
 struct ma_render_pipe {
     struct ma_cmd h;
-    uint32_t id, colors, depth, stencil, samples, pad;
+    uint32_t id, colors, depth, stencil, samples, tess; /* tess: MA_TESS */
     struct ma_blend color[8];
     struct { uint32_t format, offset, buffer; } attr[31];
     struct { uint32_t stride, step, rate; } layout[31];
@@ -131,14 +132,14 @@ struct ma_use { struct ma_cmd h; uint32_t id, write; };
 /* buffer 0 ends the count, as do a new pass and the command buffer's end; the result is 64 bits at offset */
 struct ma_visible { struct ma_cmd h; uint32_t buffer, pad; uint64_t offset; };
 
-struct ma_bind { uint32_t id, pad; uint64_t offset; };
+struct ma_bind { uint32_t id, stride; uint64_t offset; }; /* stride: one more than the attribute stride given with it, or 0 */
 struct ma_stage { struct ma_bind buf[MA_BUFS]; uint32_t tex[MA_TEXS]; uint32_t smp[MA_SMPS]; };
 struct ma_dispatch {
     struct ma_cmd h;
     uint32_t pipe, indirect; /* a buffer ID with the group counts */
     uint64_t indirect_offset;
     uint32_t groups[3], size[3], threads[3], tgmem[8], imageblock, pad;
-    uint32_t region[4]; /* the stage-in region: its origin's x and y, its width and height */
+    uint32_t region[6]; /* the stage-in region: its origin's x and y, its width and height, its origin's z, its depth */
     struct ma_stage s;
 };
 struct ma_tile {
@@ -200,6 +201,37 @@ struct ma_patches {
     uint32_t step, partition, winding, most;
     float scale;
     uint64_t patch_offset, factor_offset, instance_stride;
+};
+/* the same settings for draws of patches out of an indirect command buffer. step: MTLTessellationFactorStepFunction; partition;
+ * winding; wide: 32-bit control point indices; most: the largest factor */
+#define MA_TESS(step, partition, winding, wide, most) ((step) | (partition) << 2 | (winding) << 4 | (wide) << 5 | (most) << 8)
+
+/* An indirect command buffer is a buffer: this, then `count` commands of `stride` bytes. The app writes them, and so do its
+ * shaders (radeonsi/air-commands.patch, the same words in nir_air.h). Zeros are a command that does nothing. */
+struct ma_commands { uint32_t count, stride, buffers[2], inherit, pad[3]; }; /* buffers: the vertex or kernel ones, the fragment ones */
+enum { MA_INHERIT_BUFFERS = 1, MA_INHERIT_PIPELINE = 2 };
+struct ma_pointer { uint32_t id, offset[2], stride; }; /* a buffer; stride as in ma_bind */
+enum { MA_NOTHING, MA_THREADGROUPS, MA_THREADS, MA_PRIMITIVES, MA_INDEXED, MA_PATCH, MA_INDEXED_PATCH };
+struct ma_command {
+    uint32_t kind, pipe, barrier, imageblock; /* imageblock: its width, and its height in the high half */
+    union {
+        struct { uint32_t grid[3], size[3]; } dispatch;
+        /* a draw of patches has its control points per patch, a factor stride and a factor scale in place of prim, base_vertex
+         * and wide */
+        struct { uint32_t prim, start, count, instances, base_instance, base_vertex, wide; } draw;
+        uint32_t words[12];
+    };
+    struct ma_pointer indices, patch_indices, factors;
+    uint32_t tgmem[8], region[6], pad[2];
+    struct ma_pointer buf[];
+};
+/* the rest of what a command needs, and what it inherits, is as in a draw or dispatch of the encoder */
+struct ma_execute {
+    struct ma_cmd h;
+    uint32_t commands, compute, start, count;
+    uint32_t range, pad; /* a buffer ID with start and count, or 0 */
+    uint64_t range_offset;
+    union { struct ma_dispatch dispatch; struct ma_patches patches; };
 };
 /* A compressed format's blocks, from Metal's pixel format numbers; false for every other format. The sizes are those of the
  * Khronos Data Format Specification. */
