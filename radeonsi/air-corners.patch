@@ -1,0 +1,135 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -3965,6 +3965,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+       if (!tex.is_image)
+          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
+                              "written", n->part[0]);
++      dest_type = tex_dest_type(c, in->operands[arg - 1]->type, n);
+       if (value->bit_size == 64) {
+          value = nir_unpack_64_2x32(&c->b, nir_channel(&c->b, value, 0));
+          dest_type = nir_type_uint32;
+@@ -4414,6 +4415,80 @@ command_put(struct air_ctx *c, nir_def *buffer, nir_def *at, unsigned word, nir_
+                   .write_mask = BITFIELD_MASK(value->num_components));
+ }
+ 
++/* Words `at` and at + 1 of what a pointer, or a choice of pointers, points to. */
++static nir_def *
++two_words(struct air_ctx *c, const struct air_val *v, nir_def *at)
++{
++   static const struct air_type word = { .kind = AIR_TYPE_INT, .bits = 32 };
++   static const struct air_type words = { .kind = AIR_TYPE_VECTOR, .count = 2, .elem = &word };
++   if (v->kind == AIR_VAL_PTR_SELECT && v->num_elems == 2) {
++      nir_def *a = two_words(c, v->elems[0], at), *b = two_words(c, v->elems[1], at);
++      return a && b ? nir_bcsel(&c->b, v->def, a, b) : NULL;
++   }
++   if (v->kind != AIR_VAL_PTR)
++      return air_error(c, "intrinsic: a rasterization rate map that is not at a pointer"), NULL;
++   if (v->ptr.class == AIR_PTR_NONE)
++      return nir_imm_ivec2(&c->b, 0, 0);
++   return air_load_ptr(c, air_ptr_add(c, v->ptr, nir_ishl_imm(&c->b, at, 2)), &words, 4);
++}
++
++/*
++ * air.map_screen_to_physical_coordinates and its reverse(coord, map, layer): through the parameter data of a rasterization
++ * rate map, which malum_app_rates.h lays out as Apple's GPUs do. An axis's table has two words for every 32 pixels: the scale
++ * and the offset of the line there, to screen; the scale, and the offset in 1/256 over the place of a next line that starts
++ * within, to physical. Without a map (Metal makes none on a device that supports no rate maps) both are the same.
++ */
++static bool
++rate_map(struct air_ctx *c, const struct air_inst *in, bool physical)
++{
++   nir_builder *b = &c->b;
++   if (in->num_operands < 4)
++      return air_error(c, "intrinsic: a rate map with %u operands", in->num_operands);
++   nir_def *coord = air_get_ssa(c, in->operands[1]), *layer = air_get_ssa(c, in->operands[3]);
++   struct air_val *map = air_get(c, in->operands[2]);
++   if (!coord || !layer || !map)
++      return false;
++   const bool whole = !air_type_is_float(air_type_scalar(in->base.type));
++   nir_def *vertical = two_words(c, map, nir_imm_int(b, 5130)), *out[2];
++   if (!vertical)
++      return false;
++   nir_def *none = nir_ieq_imm(b, nir_channel(b, vertical, 0), 0);
++   const uint32_t was = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_no_fast_math;
++   for (unsigned k = 0; k < 2; k++) {
++      nir_def *x = nir_channel(b, coord, k), *f = whole ? nir_fadd_imm(b, nir_u2f32(b, x), 0.5) : x;
++      nir_def *table = k ? nir_imm_int(b, physical ? 5130 : 4104)
++                         : nir_iadd_imm(b, nir_imul_imm(b, layer, 1026), physical ? 2052 : 0);
++      nir_def *at = whole && !physical ? nir_ushr_imm(b, x, 5)
++                                       : nir_fmul_imm(b, physical ? nir_fadd_imm(b, f, 0.5) : f, 1.0 / 32);
++      if (!whole || physical) /* NaN and less than 0 are 0 */
++         at = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0), at),
++                        nir_bcsel(b, nir_fge_imm(b, at, 4294967296.0), nir_imm_int(b, -1), nir_f2u32(b, at)), nir_imm_int(b, 0));
++      nir_def *line = two_words(c, map, nir_iadd(b, table, nir_ishl_imm(b, at, 1)));
++      if (!line)
++         return false;
++      if (!physical) {
++         nir_def *back = nir_fsub(b, whole ? nir_imm_float(b, 0) : f, nir_channel(b, line, 1));
++         out[k] = nir_fmul(b, back, nir_channel(b, line, 0));
++         continue;
++      }
++      nir_def *next = two_words(c, map, nir_iadd_imm(b, nir_iadd(b, table, nir_ishl_imm(b, at, 1)), 2));
++      nir_def *place = nir_iand_imm(b, nir_channel(b, line, 1), 0xff);
++      nir_def *into = nir_fmul_imm(b, nir_fsub(b, f, nir_fmul_imm(b, nir_u2f32(b, at), 32)), 2);
++      nir_def *past = nir_iand(b, nir_ine_imm(b, place, 0xff), nir_fge(b, into, nir_u2f32(b, nir_iand_imm(b, place, 0x7f))));
++      line = nir_bcsel(b, past, next, line);
++      out[k] = nir_fadd(b, nir_fmul(b, f, nir_channel(b, line, 0)),
++                        nir_fmul_imm(b, nir_i2f32(b, nir_ishr_imm(b, nir_channel(b, line, 1), 8)), 1.0 / 256));
++      if (whole)
++         out[k] = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0), out[k]),
++                            nir_bcsel(b, nir_fge_imm(b, out[k], 4294967296.0), nir_imm_int(b, -1), nir_f2u32(b, out[k])),
++                            nir_imm_int(b, 0));
++   }
++   b->fp_math_ctrl = was;
++   air_set(c, &in->base, air_val_ssa(c, nir_bcsel(b, none, coord, nir_vec2(b, out[0], out[1]))));
++   return true;
++}
++
+ /* the buffers that a command keeps for each of three stages */
+ static nir_def *
+ command_counts(nir_builder *b, nir_def *buffer)
+@@ -4799,18 +4874,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+                                                         t->ptr.binding == AIR_NULL_BINDING)));
+       return true;
+    }
+-   /* air.map_screen_to_physical_coordinates / map_physical_to_screen_coordinates(coord, map, layer):
+-    * through a rasterization rate map (RealityKit's foveated passes). The device has none to give
+-    * (-supportsRasterizationRateMapWithLayerCount: answers no), so every pass is rasterised at one
+-    * rate and screen and physical coordinates are the same: the coordinate as it came. */
+    if (!strcmp(n.part[0], "map_screen_to_physical_coordinates") ||
+-       !strcmp(n.part[0], "map_physical_to_screen_coordinates")) {
+-      nir_def *coord = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
+-      if (!coord)
+-         return false;
+-      air_set(c, &in->base, air_val_ssa(c, coord));
+-      return true;
+-   }
++       !strcmp(n.part[0], "map_physical_to_screen_coordinates"))
++      return rate_map(c, in, n.part[0][4] == 's');
+    if (!strcmp(n.part[0], "get_read_sampler")) {
+       air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SAMPLER,
+                                                              .binding = AIR_NULL_BINDING }));
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -3286,6 +3286,8 @@ handle_type(struct air_ctx *c, const char *fn, bool *write)
+    const char *from = depth ? depth + 7 : dim + 9;
+    const char *of = strchr(from, '.');
+    const int n = of ? (int)(of - from) : (int)strlen(from);
++   if (of && !strncmp(of, ".i16.", 5)) /* the coordinate's */
++      of += 4;
+    const char *elem = "float";
+    if (of && strstr(of, "i32"))
+       elem = strstr(of, "s.") ? "int" : "uint";
+@@ -6283,6 +6285,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+       }
+       if (p->kind != AIR_VAL_PTR)
+          return air_error(c, "instruction: a load from something that is not a pointer");
++      /* a texture or a pointer out of an argument buffer that the function constants leave out */
++      if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_NONE && !p->fn) {
++         air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE }));
++         return true;
++      }
+       /* a pointer read back from the local it was stored into (the store above) */
+       if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_SCRATCH) {
+          uint64_t slot;

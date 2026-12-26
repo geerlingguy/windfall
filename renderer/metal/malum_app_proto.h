@@ -19,7 +19,9 @@
 #define MA_DATA 65536u     /* offset of the request and reply data */
 #define MA_DATA_SIZE ((MA_CTL_ROWS - 1u) * MA_ROW)
 #define MA_BUFS 31u
-#define MA_TEXS 128u
+#define MA_TEXS 32u /* in each draw; the others, of Metal's 128, come by MA_FAR_TEXTURE */
+#define MA_ALL_TEXS 128u
+#define MA_FARS 64u
 #define MA_SMPS 16u
 #define MA_NO_RENDERER 3u
 
@@ -64,7 +66,9 @@ enum {
     MA_MESH_PIPE, /* a mesh pipeline: the reply is a compute pipeline's, for the object and the mesh function */
     MA_MESHES,  /* draw with one */
     MA_VIEWPORTS, /* the viewports and scissors after the first, for the pass's next draws */
-    MA_LAST = MA_VIEWPORTS,
+    MA_RATES,   /* the pass's rasterization rate map, right after MA_PASS */
+    MA_FAR_TEXTURE, /* a texture past the first MA_TEXS */
+    MA_LAST = MA_FAR_TEXTURE,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -137,11 +141,18 @@ struct ma_node {
 struct ma_encode { struct ma_cmd h; uint32_t into, member, kind, id; uint64_t at, offset; }; /* at: in the argument buffer */
 struct ma_use { struct ma_cmd h; uint32_t id, write; };
 struct ma_viewports { struct ma_cmd h; uint32_t viewports, scissors; float viewport[15][6]; uint32_t scissor[15][4]; };
+/* A run of pixels on one axis of the screen, and the texels it covers. across + down runs follow the command: every draw is
+ * done once for each pair, with the viewports and scissors that take the screen there. */
+struct ma_run { uint32_t screen, physical, pixels, texels; };
+struct ma_rates { struct ma_cmd h; uint32_t across, down; };
+#define MA_RUNS 512u
 /* buffer 0 ends the count, as do a new pass and the command buffer's end; the result is 64 bits at offset */
 struct ma_visible { struct ma_cmd h; uint32_t buffer, pad; uint64_t offset; };
 
 struct ma_bind { uint32_t id, stride; uint64_t offset; }; /* stride: one more than the attribute stride given with it, or 0 */
-struct ma_stage { struct ma_bind buf[MA_BUFS]; uint32_t tex[MA_TEXS]; uint32_t smp[MA_SMPS]; };
+struct ma_stage { struct ma_bind buf[MA_BUFS]; uint32_t tex[MA_TEXS]; uint32_t smp[MA_SMPS]; uint32_t far, pad; };
+/* sets texture `index` of set `set`, 1 to MA_FARS, for the draws and dispatches after it whose stage has that set as `far` */
+struct ma_far_texture { struct ma_cmd h; uint32_t set, first, index, id; }; /* first: the set is emptied before */
 struct ma_dispatch {
     struct ma_cmd h;
     uint32_t pipe, indirect; /* a buffer ID with the group counts */
