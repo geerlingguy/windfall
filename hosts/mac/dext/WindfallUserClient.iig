@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: MIT
+#ifndef WindfallUserClient_h
+#define WindfallUserClient_h
+
+#include <DriverKit/IOUserClient.iig>
+
+class WindfallUserClient : public IOUserClient {
+public:
+    virtual bool init() final;
+    virtual void free() final;
+    virtual kern_return_t Start(IOService *provider) final;
+    virtual kern_return_t Stop(IOService *provider) final;
+    virtual kern_return_t ExternalMethod(uint64_t selector, IOUserClientMethodArguments *arguments,
+                                         const IOUserClientMethodDispatch *dispatch, OSObject *target,
+                                         void *reference) final;
+    virtual kern_return_t CopyClientMemoryForType(uint64_t type, uint64_t *options, IOMemoryDescriptor **memory) final;
+};
+
+#endif

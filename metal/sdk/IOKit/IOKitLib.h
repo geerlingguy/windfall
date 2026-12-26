@@ -13,6 +13,7 @@ typedef uint32_t IOOptionBits;
 #define kIOMainPortDefault ((mach_port_t)0)
 typedef struct __CFDictionary *CFMutableDictionaryRef;
 CFMutableDictionaryRef IOServiceMatching(const char *name);
+CFMutableDictionaryRef IOServiceNameMatching(const char *name);
 io_service_t IOServiceGetMatchingService(mach_port_t mainPort, CFMutableDictionaryRef matching);
 #define kIOMapAnywhere 0x00000001u
 kern_return_t IOServiceOpen(io_service_t service, task_port_t owner, uint32_t type, io_connect_t *connect);

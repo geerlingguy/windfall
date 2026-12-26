@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "windfall_service.h"
 
 #pragma clang diagnostic ignored "-Wmissing-field-initializers" /* the test tables below */
 
@@ -1168,8 +1169,7 @@ int main(int argc, char **argv) {
             }
             printf("Plug-in: %s\n", bundle.bundlePath.UTF8String);
             Class cls = NSClassFromString(@"WindfallDevice");
-            io_service_t svc =
-                IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("WindfallAccelerator"));
+            io_service_t svc = wf_find_accelerator();
             if (!cls || !svc) {
                 fprintf(stderr, "no %s\n", cls ? "WindfallAccelerator" : "WindfallDevice class in the bundle");
                 return 1;

@@ -1,0 +1,66 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Windfall on a stock Apple silicon Mac, with the card in a Thunderbolt or USB4 dock. Beside it: Windfall.app,
+# windfall-amdgpu, WindfallMetal.bundle and windfall-metal-test (hosts/mac/package.sh).
+#   ./windfall-mac install         the driver extension; needs SIP off (csrutil disable, in Recovery)
+#   ./windfall-mac start VBIOS     starts the card: once each time it is plugged in or the Mac restarts
+#   ./windfall-mac test            Windfall's Metal tests on it
+#   ./windfall-mac status
+#   ./windfall-mac uninstall       then turn SIP back on (csrutil enable, in Recovery)
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+APP=/Applications/Windfall.app
+FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amdgpu
+die() { echo "$*" >&2; exit 1; }
+sip_off() { csrutil status | grep -q 'status: disabled'; }
+
+fetch_firmware() { # AMD's, from linux-firmware; only what is missing
+    local sum name
+    mkdir -p "$HERE/firmware"
+    while read -r sum name; do
+        [ ! -f "$HERE/firmware/$name" ] || continue
+        curl -fsSL --retry 5 --retry-all-errors -o "$HERE/firmware/$name.new" "$FIRMWARE/$name" ||
+            die "cannot download the card's firmware ($name)"
+        [ "$(shasum -a 256 <"$HERE/firmware/$name.new" | cut -d' ' -f1)" = "$sum" ] || die "$name is not the expected firmware"
+        mv "$HERE/firmware/$name.new" "$HERE/firmware/$name"
+    done <"$HERE/firmware.sha256"
+}
+
+case "${1:-}" in
+install)
+    [ "$(uname -m)" = arm64 ] || die "Windfall needs an Apple silicon Mac"
+    [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ] || die "Windfall's Metal device needs macOS 26 or later"
+    sip_off || die "macOS loads this extension only with System Integrity Protection off.
+Shut down, hold the power button until the startup options appear, open Options > Utilities > Terminal, run
+'csrutil disable' and restart. Turn it back on the same way with 'csrutil enable' after './windfall-mac uninstall'."
+    [ ! -d /Applications/TinyGPU.app ] ||
+        echo "TinyGPU is installed: only one driver can have the card, so uninstall TinyGPU's extension first" >&2
+    fetch_firmware
+    xattr -dr com.apple.quarantine "$HERE" 2>/dev/null || true # a browser's download mark: ad hoc signatures fail it
+    rm -rf "$APP"
+    cp -R "$HERE/Windfall.app" "$APP"
+    "$APP/Contents/MacOS/Windfall" install
+    ;;
+start)
+    [ -f "${2:-}" ] || die "usage: $0 start VBIOS   (the card's VBIOS, saved on Linux from /sys/bus/pci/devices/ADDRESS/rom)"
+    fetch_firmware
+    sudo WINDFALL_ROM="$2" "$HERE/windfall-amdgpu" gfx-init --fw "$HERE/firmware" "${@:3}"
+    ;;
+test)
+    "$HERE/windfall-metal-test" "$HERE/WindfallMetal.bundle" "${@:2}"
+    ;;
+status)
+    csrutil status
+    systemextensionsctl list | grep -i windfall || echo "The extension is not installed"
+    if ! ioreg -rn WindfallAccelerator | grep -q .; then echo "No card has the driver (is the dock on and connected?)"
+    elif "$HERE/windfall-amdgpu" gfx-ready; then echo "The card is running"
+    else echo "The driver has the card; it is not started yet"; fi
+    ;;
+uninstall)
+    [ -d "$APP" ] || die "$APP is not there"
+    "$APP/Contents/MacOS/Windfall" uninstall
+    rm -rf "$APP"
+    ! sip_off || echo "Now turn System Integrity Protection back on: 'csrutil enable' in Recovery's Terminal, then restart."
+    ;;
+*) sed -n '3,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

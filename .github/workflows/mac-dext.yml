@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+# The driver extension for a stock Mac (hosts/mac), and the package around it. Apart from ci.yml: it needs a Mac with
+# Xcode, so it runs only when these files change.
+name: Mac extension
+on:
+  pull_request:
+    paths: ['hosts/mac/**', 'include/**', '.github/workflows/mac-dext.yml']
+  push:
+    branches: [master]
+    paths: ['hosts/mac/**', 'include/**', '.github/workflows/mac-dext.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S error hosts/mac/windfall-mac hosts/mac/*.sh
+      - name: The driver's logic against a made-up card
+        run: hosts/mac/test.sh
+  extension:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Windfall.app with the driver extension
+        run: hosts/mac/build.sh
+      - name: What it is signed for
+        run: codesign -d --entitlements - build/mac/Windfall.app/Contents/Library/SystemExtensions/*.dext
+      - name: Does macOS take it, up to the click that allows it?
+        run: |
+          sudo cp -R build/mac/Windfall.app /Applications/
+          /Applications/Windfall.app/Contents/MacOS/Windfall install >install.log 2>&1 &
+          for _ in $(seq 20); do sleep 1; if [ -s install.log ]; then break; fi; done
+          cat install.log
+          systemextensionsctl list
+          grep -q 'Allow Windfall' install.log && exit
+          log show --last 2m --style compact --predicate 'process == "sysextd" || eventMessage CONTAINS "org.windfall"' | tail -60
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windfall-extension
+          path: build/mac/Windfall.app
+  package:
+    needs: extension
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          brew install llvm lld meson ninja
+          python3 -m pip install --user --break-system-packages mako pyyaml packaging
+      - uses: actions/cache@v4
+        with:
+          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
+          key: mesa-26.3.2
+      - uses: actions/cache@v4
+        with:
+          path: build/linux-pm-v6.18
+          key: linux-pm-v6.18-${{ hashFiles('amdgpu/pm/linux-v6.18.sha256') }}
+          restore-keys: linux-pm-v6.18- # after a change to the list, fetch only the new files
+      - name: The package
+        run: hosts/mac/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windfall-mac
+          path: build/windfall-mac.tar.gz
