@@ -745,13 +745,52 @@ static int app_stencil_writes(const struct ma_stencil *s) { return s->write_mask
 - (BOOL)readsStencil { return _depth.stencil && (app_stencil_reads(&_depth.front) || app_stencil_reads(&_depth.back)); }
 - (BOOL)writesStencil { return _depth.stencil && (app_stencil_writes(&_depth.front) || app_stencil_writes(&_depth.back)); }
 @end
-static MalumAppPlain *app_plain(MalumAppDevice *d, const char *kind, id label) {
-    MalumAppPlain *p = [[MalumAppPlain alloc] init];
+static MalumAppPlain *app_plain_of(Class c, MalumAppDevice *d, const char *kind, id label) {
+    MalumAppPlain *p = [[c alloc] init];
     p->_device = d;
     p->_kind = kind;
     p->_label = [label copy];
     return p;
 }
+static MalumAppPlain *app_plain(MalumAppDevice *d, const char *kind, id label) {
+    return app_plain_of(objc_getClass("MalumAppPlain"), d, kind, label);
+}
+
+/* A sampler can be bound with other level clamps than its own: those are samplers too, the newest few of which it keeps */
+@interface MalumAppSampler : MalumAppPlain { @public struct ma_sampler _is; MalumAppSampler *_with[8]; unsigned _next; AppLock _lock; } @end
+static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *is, id label) {
+    MalumAppSampler *s = (MalumAppSampler *)app_plain_of(objc_getClass("MalumAppSampler"), d, "MTLSamplerState", label);
+    s->_is = *is;
+    s->_is.h = (struct ma_cmd){MA_SAMPLER, sizeof s->_is};
+    s->_is.id = s->_id = app_id();
+    app_setup(&s->_is, sizeof s->_is);
+    return s;
+}
+@implementation MalumAppSampler
+- (void)dealloc {
+    for (int i = 0; i < 8; i++) [_with[i] release];
+    [super dealloc];
+}
+- (id)min:(float)a max:(float)b {
+    MalumAppSampler *s = nil;
+    struct ma_sampler is = _is;
+    is.lod_min = a > 0 ? a : 0;
+    is.lod_max = b < 1000 ? b : 1000;
+    if (is.lod_min == _is.lod_min && is.lod_max == _is.lod_max) return self;
+    os_unfair_lock_lock(&_lock);
+    for (int i = 0; i < 8 && !s; i++)
+        if (_with[i] && _with[i]->_is.lod_min == is.lod_min && _with[i]->_is.lod_max == is.lod_max) s = _with[i];
+    if (!s) {
+        s = app_sampler(_device, &is, _label);
+        [_with[_next] release];
+        _with[_next] = s;
+        _next = (_next + 1) % 8;
+    }
+    [[s retain] autorelease];
+    os_unfair_lock_unlock(&_lock);
+    return s;
+}
+@end
 
 @interface MalumAppPipeline : MalumAppObject {
 @public
@@ -997,9 +1036,14 @@ static void app_execute(MalumAppCommands *cb, struct ma_execute *m, MalumAppIndi
     for (NSUInteger i = 0; i < r.length; i++) app_bind_texture(_cb, &_m.s, t[i], r.location + i);
 }
 - (void)setSamplerState:(id)s atIndex:(NSUInteger)i { app_bind_sampler(_cb, &_m.s, s, i); }
-- (void)setSamplerState:(id)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { (void)a; (void)b; app_bind_sampler(_cb, &_m.s, s, i); }
+- (void)setSamplerState:(id)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {
+    app_bind_sampler(_cb, &_m.s, [(MalumAppSampler *)s min:a max:b], i);
+}
 - (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) app_bind_sampler(_cb, &_m.s, s[i], r.location + i);
+}
+- (void)setSamplerStates:(const id *)s lodMinClamps:(const float *)a lodMaxClamps:(const float *)b withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:s[i] lodMinClamp:a[i] lodMaxClamp:b[i] atIndex:r.location + i];
 }
 - (void)setAccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, a, 0, APP_STATIC, i, 0); }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
@@ -1200,9 +1244,13 @@ APP_EXECUTE
 - (void)set##Name##Textures:(const id *)t withRange:(NSRange)r { \
     for (NSUInteger i = 0; i < r.length; i++) app_bind_texture(_cb, &s, t[i], r.location + i); } \
 - (void)set##Name##SamplerState:(id)s_ atIndex:(NSUInteger)i { app_bind_sampler(_cb, &s, s_, i); } \
-- (void)set##Name##SamplerState:(id)s_ lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { (void)a; (void)b; app_bind_sampler(_cb, &s, s_, i); } \
+- (void)set##Name##SamplerState:(id)s_ lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { \
+    app_bind_sampler(_cb, &s, [(MalumAppSampler *)s_ min:a max:b], i); } \
 - (void)set##Name##SamplerStates:(const id *)s_ withRange:(NSRange)r { \
-    for (NSUInteger i = 0; i < r.length; i++) app_bind_sampler(_cb, &s, s_[i], r.location + i); }
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_sampler(_cb, &s, s_[i], r.location + i); } \
+- (void)set##Name##SamplerStates:(const id *)s_ lodMinClamps:(const float *)a lodMaxClamps:(const float *)b withRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) \
+        [self set##Name##SamplerState:s_[i] lodMinClamp:a[i] lodMaxClamp:b[i] atIndex:r.location + i]; }
 APP_STAGE(Vertex, _d.v, 0)
 APP_STAGE(Fragment, _d.f, 0)
 APP_STAGE(Tile, _t.s, 1)
@@ -2241,16 +2289,13 @@ RAVYN_RESOLVE_FALLBACK
 - (id)newSharedEvent { MalumAppEvent *e = [self newEvent]; e->_shared = 1; return e; }
 - (id)newSharedEventWithHandle:(id)h { (void)h; return nil; }
 - (id)newSamplerStateWithDescriptor:(id)d {
-    MalumAppPlain *s = app_plain(self, "MTLSamplerState", app_o(d, "label"));
-    s->_id = app_id();
-    struct ma_sampler m = {{MA_SAMPLER, sizeof m}, s->_id, (uint32_t)app_u(d, "sAddressMode", 0), (uint32_t)app_u(d, "tAddressMode", 0),
+    struct ma_sampler m = {{0}, 0, (uint32_t)app_u(d, "sAddressMode", 0), (uint32_t)app_u(d, "tAddressMode", 0),
                            (uint32_t)app_u(d, "rAddressMode", 0), (uint32_t)app_u(d, "minFilter", 0), (uint32_t)app_u(d, "magFilter", 0),
                            (uint32_t)app_u(d, "mipFilter", 0), (uint32_t)app_u(d, "compareFunction", 0),
                            (uint32_t)app_u(d, "maxAnisotropy", 1), (uint32_t)app_b(d, "normalizedCoordinates"),
                            app_f(d, "lodMinClamp", 0), app_f(d, "lodMaxClamp", 1000), (uint32_t)app_u(d, "borderColor", 0)};
     if (m.lod_max > 1000) m.lod_max = 1000;
-    app_setup(&m, sizeof m);
-    return s;
+    return app_sampler(self, &m, app_o(d, "label"));
 }
 static struct ma_stencil app_stencil(id s) {
     if (!s) return (struct ma_stencil){7, 0, 0, 0, 0xff, 0xff};

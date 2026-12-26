@@ -1747,7 +1747,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         struct obj *o = put(m->id, K_SAMPLER);
         if (!o) return bad("a sampler ID in use");
         struct rwa_sampler_state s = {{m->s, m->t, m->r}, m->min, m->mag, m->mip, m->compare, m->aniso, m->normalized,
-                                      m->lod_min, m->lod_max, m->border};
+                                      m->lod_min < m->lod_max ? m->lod_min : m->lod_max, m->lod_max, m->border}; /* the upper clamp wins */
         o->smp = rwa_sampler_create(dev, &s, why, sizeof why);
         return o->smp ? 0 : -1;
     }
