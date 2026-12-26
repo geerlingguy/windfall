@@ -9,7 +9,7 @@
 #define ARENA_BYTES (4u << 20)
 #include "app_side.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, SLOTS, FAR, SLOT_IN, SLOT_OUT };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -688,6 +688,43 @@ static int handles(struct side *s, const uint8_t *air, uint32_t n) {
     return 0;
 }
 /* functions where only the exact answer is right: signs of zero, poles, NaN, denormals, ties and bfloat */
+/* more textures than a GPU has slots for: 64 to read and 64 to write, picked at run time, and single ones at 64 and 100 */
+static int slots(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    static const uint32_t pick[] = {0, 41, 63};
+    uint32_t *b = (void *)(s->mem + at[SMALL]);
+    len = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        struct ma_texture *t = add(MA_TEXTURE, sizeof *t); /* R32Uint */
+        *t = (struct ma_texture){t->h, i ? SLOT_OUT : SLOT_IN, 53, 2, 1, 1, 1, 1, 1, 1, 1 + 2 * i, 0, 0, 0};
+        struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n[i]);
+        k->id = i ? FAR : SLOTS;
+        code(&k->code, i ? "far" : "slots", n[i], NULL, 0);
+        memcpy(k + 1, air[i], n[i]);
+    }
+    if (post(s)) return 1;
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t far = i == 3;
+        len = 0;
+        struct ma_tex_io *w = add(MA_TEX_WRITE, sizeof *w + 8);
+        w->tex = SLOT_IN, w->stride = 4, w->size[0] = w->size[1] = w->size[2] = 1;
+        *(uint32_t *)(w + 1) = 7 + i;
+        b[0] = far ? 0 : pick[i];
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+        d->pipe = far ? FAR : SLOTS, d->s.buf[0].id = BUF0 + SMALL;
+        d->s.tex[far ? 64 : 64 + pick[i]] = SLOT_IN, d->s.tex[far ? 100 : pick[i]] = SLOT_OUT;
+        for (int k = 0; k < 3; k++) d->size[k] = d->groups[k] = 1;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        len = 0;
+        struct ma_tex_io *m = add(MA_TEX_READ, sizeof *m);
+        m->tex = SLOT_OUT, m->stride = 4, m->size[0] = m->size[1] = m->size[2] = 1;
+        if (post(s)) return 1;
+        const uint32_t got = *(uint32_t *)s->data;
+        if (got != (far ? 1007 + i : 3 * (7 + i))) return printf("%s, texture %u: %u\n", far ? "far" : "slots", b[0], got), 1;
+    }
+    return 0;
+}
 static int numbers(struct side *s, const uint8_t *air, uint32_t n) {
     static const uint32_t in[13] = {0xc0000000 /* -2 */, 0x40400000 /* 3 */, 0x3fc00000 /* 1.5 */, 0xbe99999a /* -0.3 */,
                                     0xb2000000 /* just below 0 */, 0x7fc00000 /* NaN */, 0x3f800000, 1 /* a denormal */,
@@ -1189,10 +1226,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less"};
-    static uint8_t air[32][65536];
-    uint32_t n[32];
-    for (int i = 0; i < 32; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less", "slots", "far"};
+    static uint8_t air[34][65536];
+    uint32_t n[34];
+    for (int i = 0; i < 34; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -1209,8 +1246,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || handles(&s[i], air[27], n[27]) || numbers(&s[i], air[28], n[28]) || table(&s[i], air + 29, n + 29) || spreads(&s[i], air, n)))
-            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports, texture IDs in a buffer, math at its edges or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || handles(&s[i], air[27], n[27]) || numbers(&s[i], air[28], n[28]) || table(&s[i], air + 29, n + 29) || slots(&s[i], air + 32, n + 32) || spreads(&s[i], air, n)))
+            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports, texture IDs in a buffer, math at its edges, more textures than slots or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

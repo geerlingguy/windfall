@@ -13,13 +13,13 @@
 #define MA_HELLO "org.malum.gpu.hello"
 #define MA_READY "org.malum.gpu.ready" /* its state is 1 while the daemon runs */
 #define MA_MAGIC 0x4d475041u
-#define MA_VERSION 3u
+#define MA_VERSION 4u
 #define MA_ROW 65536u      /* bytes per row of every surface we create */
 #define MA_CTL_ROWS 1031u  /* an unusual height, to tell our control surface from others before mapping it */
 #define MA_DATA 65536u     /* offset of the request and reply data */
 #define MA_DATA_SIZE ((MA_CTL_ROWS - 1u) * MA_ROW)
 #define MA_BUFS 31u
-#define MA_TEXS 32u
+#define MA_TEXS 128u
 #define MA_SMPS 16u
 #define MA_NO_RENDERER 3u
 
