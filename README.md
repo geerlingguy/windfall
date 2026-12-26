@@ -86,6 +86,10 @@ tracing hardware and uses none. Not supported: motion and curves, and any ray tr
 <sup>5</sup> H.264 and HEVC, in programs started with [`windfall video`](package/README.md#video-encoding-and-decoding). The PRO W7700 on
 the Raspberry Pi 5, the RX 9070 XT on the Ampere Altra.
 
+## Nvidia GPU Support
+
+In progress, and not usable in macOS yet. On the Ampere Altra under Linux, Windfall's own code starts an RTX 3060 12GB and runs a compute shader on it. Metal, the desktop and monitors don't work yet, and no other Nvidia card has been tried. See the [Nvidia README](nvidia/README.md) for the details.
+
 ## Install
 
 ### Raspberry Pi 5 (Pectin or Malum)
