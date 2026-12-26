@@ -1656,12 +1656,15 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
         }
         if (!b || !b->_user) continue;
         if (in) memcpy(b->_mem, b->_user, b->_len);
-        else
+        else {
+            if (b->_surface) IOSurfaceLock(b->_surface, 0, NULL); /* tells other programs that it changes */
             for (size_t at = 0; at < b->_len; at += 4096) { /* only what changed: the app may be writing elsewhere */
                 size_t n = b->_len - at < 4096 ? b->_len - at : 4096, k = 0;
                 while (k < n && b->_mem[at + k] == b->_user[at + k]) k++;
                 if (k < n) memcpy(b->_user + at + k, b->_mem + at + k, n - k);
             }
+            if (b->_surface) IOSurfaceUnlock(b->_surface, 0, NULL);
+        }
     }
 }
 - (void)runFrom:(size_t)from to:(size_t)to {
@@ -1688,8 +1691,7 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     /* An app may present its drawable itself once this is scheduled. Metal's window server then waits for the GPU;
      * ours reads the surface at once, so the pixels have to be there first */
     int late = 0;
-    for (unsigned i = 0; i < _nrefs && !late; i++)
-        late = _wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface;
+    for (unsigned i = 0; i < _order.n && !late; i++) late = _uses[i].wrote; /* its surfaces, listed at commit */
     if (!late) [self schedule];
     if (!ma_order_wait(&_order)) app_log("app: gave up waiting for another queue's work on a surface");
     size_t at = 0;

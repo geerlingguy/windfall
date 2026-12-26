@@ -39,14 +39,9 @@ struct app_handlers { id *b; int n, ran; };
 - (void)release { _released++; }
 - (id)copy { return self; }
 @end
-@interface Thing : Object { @public void *_surface; } @end
+@interface Thing : Object @end
 @implementation Thing
-- (BOOL)respondsToSelector:(SEL)s { return class_respondsToSelector(object_getClass(self), s); }
 - (void)present { note(gOrder.first ? "present(others still wait)" : "present"); }
-@end
-@interface MalumAppTexture : Thing @end
-@implementation MalumAppTexture
-- (int)iosurfacePlane { return 0; }
 @end
 /* signaled by an app that first waits for the command buffer to be scheduled */
 @interface Event : Thing @end
@@ -65,15 +60,14 @@ struct app_act { size_t at; int kind; Event *event; uint64_t value; };
     pthread_t _thread;
     double _start, _end;
     int _status, _npresent, _done, _freed;
-    unsigned _nrefs, _nacts;
+    unsigned _nacts;
     size_t _n;
     struct app_handlers _scheduled, _completed;
     AppLock _handlers;
     id _present[1], _error;
-    Thing *_refs[2];
-    uint8_t _wrote[2];
     struct app_act _acts[1];
     struct ma_order _order;
+    struct ma_order_use *_uses;
     Queue *_queue;
 }
 @end
@@ -88,18 +82,16 @@ static int failed;
 static void check(const char *name, int surface, int wrote, int kind, uint64_t value, const char *want) {
     MalumAppCommands *c = make("MalumAppCommands");
     Event *e = make("Event");
-    MalumAppTexture *t = make("MalumAppTexture");
-    t->_surface = surface ? t : NULL;
-    c->_refs[0] = make("Thing"), c->_wrote[0] = 1; /* a buffer, written */
-    c->_refs[1] = t, c->_wrote[1] = wrote, c->_nrefs = 2;
-    c->_status = 2, c->_npresent = 1, c->_present[0] = t, c->_n = 16;
+    struct ma_order_use use = {7, wrote};
+    c->_uses = &use;
+    c->_status = 2, c->_npresent = 1, c->_present[0] = make("Thing"), c->_n = 16;
     Handler *scheduled = make("Handler"), *completed = make("Handler");
     scheduled->_name = "scheduled", completed->_name = "completed";
     [c addScheduledHandler:scheduled];
     [c __waitUntilCompletedAsync:completed]; /* what Swift's `await completed()` calls */
     if (kind >= 0) c->_nacts = 1, c->_acts[0] = (struct app_act){8, kind, e, value};
     c->_queue = make("Queue");
-    ma_order_add(&c->_order, &c->_queue->_stalled, &(struct ma_order_use){7, wrote}, surface);
+    ma_order_add(&c->_order, &c->_queue->_stalled, c->_uses, surface);
     seen[0] = 0;
     [c execute];
     int ok = !strcmp(seen, want) && c->_status == 4 && c->_freed == 1 && !c->_queue->_stalled &&
