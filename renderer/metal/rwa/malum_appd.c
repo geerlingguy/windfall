@@ -357,7 +357,7 @@ static void tex_dirty(struct obj *t) {
 /* by a shader or a draw, which leave finer values than a format of codes has */
 static void tex_drawn(struct obj *t) {
     struct obj *r = get(t->root, K_TEXTURE);
-    if (r && malum_xr(t->blocks)) r->rough = t->blocks;
+    if (r && codes_coarse(t->blocks)) r->rough = t->blocks;
     tex_dirty(t);
 }
 static int tex_out_all(void) {
@@ -658,7 +658,7 @@ static int render_code(struct obj *o, const struct ma_render_pipe *m, const uint
         const struct ma_blend *b = &m->color[i];
         s->color_format[i] = kept_as(b->format);
         s->color_blend[i] = (struct rwa_color_blend){b->on, b->rgb_op, b->a_op, b->src_rgb, b->dst_rgb, b->src_a,
-                                                     b->dst_a, malum_xr_opaque(b->format) ? b->mask & ~1u : b->mask};
+                                                     b->dst_a, codes_opaque(b->format) ? b->mask & ~1u : b->mask};
     }
     for (unsigned i = 0; i < 31; i++) {
         s->vertex_attribute[i].format = m->attr[i].format;
@@ -967,7 +967,7 @@ static int begin_pass(const struct ma_pass *m) {
         tex_drawn(t);
         color[i] = t->tex;
         memcpy(value[i], pass.color[i].color, sizeof value[i]);
-        if (malum_xr_opaque(t->blocks)) value[i][3] = 1;
+        if (codes_opaque(t->blocks)) value[i][3] = 1;
         if (pass.color[i].clear) mask |= 1u << i;
     }
     if (lost(pass.depth) || lost(pass.stencil_tex)) return bad(NO_TEXTURE);
@@ -2138,7 +2138,8 @@ static int copy(const struct ma_copy *of) {
                                       m->src_level, m->src_origin, m->size, m->value, 0, why, sizeof why);
     case MA_COPY_TT:
         if (!st || !dt) return bad("a copy without its ends");
-        if (codes_plain(st->blocks) != codes_plain(dt->blocks)) return bad("a copy between a format of codes and another");
+        if (codes_plain(st->blocks) != codes_plain(dt->blocks) || (codes_plain(st->blocks) && malum_xr(st->blocks) != malum_xr(dt->blocks)))
+            return bad("a copy between a format of codes and another");
         return rwa_texture_copy(st->tex, m->src_slice + st->slice, m->src_level, m->src_origin, m->size, dt->tex,
                                 m->dst_slice + dt->slice, m->dst_level, m->dst_origin, why, sizeof why);
     case MA_MIPS:
@@ -2196,12 +2197,12 @@ static int make_texture(const struct ma_texture *m) {
                                           m->usage};
     const uint32_t plain = blocks_plain(m->format) ? blocks_plain(m->format) : codes_plain(m->format);
     if (plain) o->blocks = m->format, o->shape.pixel_format = plain;
-    if (malum_xr(m->format) && m->samples < 2) o->shape.usage |= 2; /* rounding writes it */
+    if (codes_coarse(m->format) && m->samples < 2) o->shape.usage |= 2; /* rounding writes it */
     struct codes_video video;
     if (codes_bytes(m->format, 1) && (m->mem ? !m->stride2 : codes_video(m->format, &video))) return bad("two planes without a surface");
     o->tex = rwa_texture_create(dev, &o->shape, why, sizeof why);
     if (!o->tex) return -1;
-    if (malum_xr_opaque(m->format) && rwa_texture_swizzle(o->tex, opaque(MA_PLAIN), why, sizeof why)) return -1;
+    if (codes_opaque(m->format) && rwa_texture_swizzle(o->tex, opaque(MA_PLAIN), why, sizeof why)) return -1;
     if (m->mem) {
         struct obj *b = get(m->mem, K_BUFFER);
         if (!b || m->offset > b->size || (uint64_t)m->stride * m->height > b->size - m->offset)
@@ -2235,11 +2236,12 @@ static int make_view(const struct ma_view *m) {
     o->slice = of->slice + m->slice;
     o->shape = of->shape;
     const uint32_t blocks = blocks_plain(m->format), codes = codes_plain(m->format);
-    if (!blocks_plain(of->blocks) != !blocks || codes_plain(of->blocks) != codes) return bad("a view of blocks or codes in another kind of format");
+    const int argb = (of->blocks & ~1u) == 84 && (m->format & ~1u) == 84;
+    if (!blocks_plain(of->blocks) != !blocks || (codes_plain(of->blocks) != codes && !argb)) return bad("a view of blocks or codes in another kind of format");
     o->blocks = blocks || codes ? m->format : 0;
     o->shape.pixel_format = blocks ? blocks : codes ? codes : m->format;
     o->tex = rwa_texture_view(of->tex, o->shape.pixel_format, why, sizeof why);
-    if (o->tex && malum_xr_opaque(m->format) && rwa_texture_swizzle(o->tex, opaque(MA_PLAIN), why, sizeof why)) return -1;
+    if (o->tex && codes_opaque(m->format) && rwa_texture_swizzle(o->tex, opaque(MA_PLAIN), why, sizeof why)) return -1;
     if (o->tex && (m->level || (m->levels == 1 && of->shape.mip_levels > 1))) {
         struct rwa_texture *whole = o->tex;
         o->tex = rwa_texture_view_level(whole, m->level, why, sizeof why);
@@ -2326,7 +2328,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         const struct ma_swizzle *m = v;
         struct obj *o = get(m->id, K_TEXTURE);
         if (!o || !o->tex) return bad("a swizzle of no texture");
-        return rwa_texture_swizzle(o->tex, malum_xr_opaque(o->blocks) ? opaque(m->swizzle) : m->swizzle, why, sizeof why);
+        return rwa_texture_swizzle(o->tex, codes_opaque(o->blocks) ? opaque(m->swizzle) : m->swizzle, why, sizeof why);
     }
     case MA_SAMPLER: {
         const struct ma_sampler *m = v;

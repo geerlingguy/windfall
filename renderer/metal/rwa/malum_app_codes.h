@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
- * Formats whose texels are codes that no graphics card's formats match: Metal's extended-range colors (550-555) and video's
- * two planes, one of luma and one of chroma. The renderer keeps such a texture as plain texels, decodes the codes that the app
+ * Formats whose texels are codes that no graphics card's formats match: Metal's extended-range colors (550-555), video's
+ * two planes, one of luma and one of chroma, 10 bits in 16 (576-579), RGB10A2's sRGB twin (586), bfloat and ARGB8. The renderer keeps such a texture as plain texels, decodes the codes that the app
  * wrote, and encodes what was drawn. The numbers were fitted to what an M3 Max reads and stores. Included by malum_appd.c.
  */
 #include "../malum_xr.h"
@@ -23,10 +23,22 @@ static int codes_video(uint32_t format, struct codes_video *v) {
     *v = (struct codes_video){k < 3, k < 2, raw ? format >= 543 : n >= 5, srgb, raw};
     return 1;
 }
+/* A format whose codes are coarser than the floats that stand in for them: its colors, 0 for any other */
+static uint32_t codes_coarse(uint32_t format) {
+    switch (format) {
+    case 26: case 576: case 577: return 1; /* R16Bfloat, R10Unorm_X6 and its sRGB twin */
+    case 66: case 578: case 579: return 2; /* RG16Bfloat, RG10Unorm_X12 */
+    case 116: case 586: return 3;          /* RGBA16Bfloat, RGB10A2Unorm_sRGB */
+    }
+    return malum_xr(format) ? 3 : 0;
+}
+static int codes_brain(uint32_t format) { return format == 26 || format == 66 || format == 116; }
+static int codes_opaque(uint32_t format) { return malum_xr_opaque(format) || codes_coarse(format) % 3; }
 /* The format that stands in for one of codes, or 0 for any other */
 static uint32_t codes_plain(uint32_t format) {
     struct codes_video v;
-    if (malum_xr(format)) return 125; /* RGBA32Float */
+    if (codes_coarse(format)) return 125; /* RGBA32Float */
+    if (format == 84 || format == 85) return format - 14; /* RGBA8Unorm and its sRGB twin, with alpha moved */
     if (!codes_video(format, &v)) return 0;
     return v.raw ? v.ten ? 90 /* RGB10A2Unorm */ : 70 /* RGBA8Unorm */ : v.srgb ? 125 /* RGBA32Float */ : 115;
 }
@@ -38,6 +50,9 @@ static uint32_t codes_plain_bytes(uint32_t format) {
 static uint32_t codes_bytes(uint32_t format, int plane) {
     struct codes_video v;
     if (malum_xr(format)) return !plane ? malum_xr_bpp(format) : format < 552;
+    if (plane) return codes_video(format, &v) ? (v.ten ? 2 : 1) << plane : 0;
+    if (format == 26 || format == 576 || format == 577) return 2;
+    if (codes_coarse(format) || format == 84 || format == 85) return format == 116 ? 8 : 4;
     return codes_video(format, &v) ? (v.ten ? 2 : 1) << plane : 0;
 }
 static uint32_t codes_across(uint32_t format, uint32_t w) {
@@ -49,42 +64,62 @@ static uint32_t codes_down(uint32_t format, uint32_t h) {
     return codes_video(format, &v) ? (h + (1 << v.ys) - 1) >> v.ys : h;
 }
 
-/* What an extended-range format rounds to: linear codes in steps of 1/510, sRGB ones of values that are first rounded to 1/8192.
- * A code turns over .003 before its middle, but for six values. */
+/* What a format of codes rounds to: linear codes in even steps, extended-range sRGB ones of values that are first rounded to
+ * 1/8192; there a code turns over .003 before its middle, but for six values. The other sRGB ones follow the plain curve,
+ * a code or so from Apple's: 1/8192 is coarser than their darkest codes. */
 static const struct rwa_rounding *codes_rounding(uint32_t format) {
-    static struct rwa_rounding all[6];
+    static struct rwa_rounding all[14];
     static const uint16_t odd[6][2] = {{23, 18}, {1945, 267}, {2850, 318}, {5788, 437}, {10160, 560}, {12496, 613}};
-    struct rwa_rounding *r = &all[format - 550];
-    if (r->value[1023] != 0) return r;
-    r->kind = format - 550;
-    r->srgb = format & 1;
-    r->alpha = format < 552 ? 255 : format < 554 ? 510 : 0;
+    const int xr = malum_xr(format);
+    const uint32_t kind = xr                 ? format - 550
+                          : format == 586    ? 10
+                          : codes_brain(format) ? 10 + codes_coarse(format)
+                                             : format - 570;
+    struct rwa_rounding *r = &all[kind];
+    if (r->steps != 0) return r;
+    r->kind = kind;
+    r->brain = codes_brain(format);
+    r->colors = codes_coarse(format);
+    r->srgb = !r->brain && (format & 1 || format == 586);
+    r->alpha = format == 116 ? 1 : format == 586 ? 3 : !xr ? 0 : format < 552 ? 255 : format < 554 ? 510 : 0;
+    r->zero = xr ? 384 : 0;
     for (int i = 0; i < 1024; i++) {
-        const double v = (i - 384) / 510.0, a = fabs(v), l = a <= 0.04045 ? a / 12.92 : pow((a + 0.055) / 1.055, 2.4);
-        r->value[i] = (float)(r->srgb ? copysign(rint(l * 8192) / 8192, v) : v);
+        const double v = xr ? (i - 384) / 510.0 : i / 1023.0, a = fabs(v), l = a <= 0.04045 ? a / 12.92 : pow((a + 0.055) / 1.055, 2.4);
+        r->value[i] = (float)(!r->srgb ? v : xr ? copysign(rint(l * 8192) / 8192, v) : l);
     }
     for (int i = 0; i < 512; i++) r->alpha_value[i] = r->alpha ? (float)((double)i / r->alpha) : 1;
-    for (int i = 0; i < RWA_ROUND_SQUARES; i++) {
+    for (int i = 0; xr && i < RWA_ROUND_SQUARES; i++) {
         const double l = i / 8192.0, e = l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055;
         r->codes[i] = (uint32_t)(e * 510 + 0.503);
     }
-    for (int i = 0; i < 6; i++) r->codes[odd[i][0]] = odd[i][1];
+    for (int i = 0; xr && i < 6; i++) r->codes[odd[i][0]] = odd[i][1];
+    r->steps = xr ? 510 : 1023;
     return r;
 }
 static float codes_through_half(float v) { return isnan(v) ? 0 : (float)(_Float16)v; }
 static uint32_t codes_color(const struct rwa_rounding *r, float v) {
     v = codes_through_half(v);
     int c;
-    if (r->srgb) {
+    if (r->srgb && r->zero == 0) {
+        v = v < 1 ? fmaxf(v, 0) : 1;
+        c = (int)rintf((v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f) * r->steps);
+    } else if (r->srgb) {
         const float l = fabsf(v) * 8192, most = RWA_ROUND_SQUARES - 1;
         const int n = (int)r->codes[(int)rintf(l < most ? l : most)];
-        c = v < 0 ? 384 - n : 384 + n;
-    } else c = v < -1 ? 0 : v > 2 ? 1023 : (int)rint((double)v * 510 + 384);
+        c = v < 0 ? (int)r->zero - n : (int)r->zero + n;
+    } else c = v < -1 ? 0 : v > 2 ? 1023 : (int)rint((double)v * r->steps + r->zero);
     return (uint32_t)(c < 0 ? 0 : c > 1023 ? 1023 : c);
 }
 static uint32_t codes_alpha(const struct rwa_rounding *r, float v) {
     v = codes_through_half(v);
     return (uint32_t)rint((double)(v < 0 ? 0 : v > 1 ? 1 : v) * r->alpha);
+}
+
+/* to the nearest bfloat, ties to even */
+static uint16_t codes_to_brain(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    return isnan(v) ? 0x7fc0 : (uint16_t)((bits + 0x7fff + (bits >> 16 & 1)) >> 16);
 }
 
 /* codes in memory; matrix: 0 BT.601, 1 BT.709, 2 BT.2020; full: luma from 0 */
@@ -147,11 +182,37 @@ static void codes_decode(const struct codes *c, uint32_t w, uint32_t h, void *to
         for (uint32_t y = 0; y < h; y++) codes_decode_row(c, &v, w, h, y, (uint8_t *)to + y * row);
         return;
     }
+    if (!codes_coarse(c->format)) { /* ARGB8 */
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                const uint32_t q = ((const uint32_t *)(const void *)(c->p[0] + y * c->row[0]))[x];
+                ((uint32_t *)to)[(size_t)y * w + x] = q >> 8 | q << 24;
+            }
+        return;
+    }
     const struct rwa_rounding *r = codes_rounding(c->format);
+    const uint32_t colors = codes_coarse(c->format), brain = r->brain;
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *in = c->p[0] + y * c->row[0];
         float *o = (float *)to + 4 * (size_t)y * w;
         for (uint32_t x = 0; x < w; x++, o += 4) {
+            if (c->format == 586) {
+                const uint32_t q = ((const uint32_t *)(const void *)in)[x];
+                for (int n = 0; n < 3; n++) o[n] = r->value[q >> 10 * n & 1023];
+                o[3] = r->alpha_value[q >> 30];
+                continue;
+            }
+            if (!malum_xr(c->format)) {
+                const uint32_t each = brain && colors == 3 ? 4 : colors;
+                const uint16_t *p = (const uint16_t *)(const void *)in + each * x;
+                for (uint32_t n = 0; n < 4; n++) {
+                    const uint32_t bits = n < each && brain ? (uint32_t)p[n] << 16 : 0;
+                    o[n] = n == 3 ? 1 : 0;
+                    if (n < each && brain) memcpy(&o[n], &bits, 4);
+                    else if (n < each) o[n] = r->value[p[n] >> 6];
+                }
+                continue;
+            }
             if (malum_xr_bpp(c->format) == 8) {
                 const uint16_t *p = (const uint16_t *)(const void *)in + 4 * x;
                 for (int n = 0; n < 3; n++) o[n] = r->value[p[2 - n] >> 6];
@@ -225,13 +286,29 @@ static void codes_encode(const struct codes *c, uint32_t w, uint32_t h, const vo
             }
         return;
     }
-    const struct rwa_rounding *r = codes_rounding(c->format);
+    const uint32_t colors = codes_coarse(c->format);
+    const struct rwa_rounding *r = colors ? codes_rounding(c->format) : NULL;
     for (uint32_t y = 0; y < h; y++)
         for (uint32_t x = 0; x < w; x++) {
             const float *p = (const void *)(now + y * row + x * texel);
             uint8_t *out = c->p[0] + y * c->row[0];
             if (old && !memcmp(p, old + y * row + x * texel, texel)) continue;
+            if (!colors) { /* ARGB8 */
+                const uint32_t q = *(const uint32_t *)(const void *)p;
+                ((uint32_t *)(void *)out)[x] = q << 8 | q >> 24;
+                continue;
+            }
+            if (!malum_xr(c->format) && c->format != 586) {
+                const uint32_t each = r->brain && colors == 3 ? 4 : colors;
+                for (uint32_t n = 0; n < each; n++)
+                    ((uint16_t *)(void *)out)[each * x + n] = (uint16_t)(r->brain ? codes_to_brain(p[n]) : codes_color(r, p[n]) << 6);
+                continue;
+            }
             const uint32_t red = codes_color(r, p[0]), green = codes_color(r, p[1]), blue = codes_color(r, p[2]);
+            if (c->format == 586) {
+                ((uint32_t *)(void *)out)[x] = red | green << 10 | blue << 20 | codes_alpha(r, p[3]) << 30;
+                continue;
+            }
             if (malum_xr_bpp(c->format) == 8) {
                 const uint32_t all[4] = {blue, green, red, 384 + codes_alpha(r, p[3])};
                 for (int n = 0; n < 4; n++) ((uint16_t *)(void *)out)[4 * x + n] = (uint16_t)(all[n] << 6);

@@ -561,7 +561,7 @@ index f3d7fce..496f028 100644
            t->elems[0]->ptr.class == AIR_PTR_TEXTURE && t->elems[1]->ptr.class == AIR_PTR_TEXTURE) {
           air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, t->def, nir_imm_bool(&c->b, t->elems[0]->ptr.binding == AIR_NULL_BINDING),
 diff --git a/air_metal.c b/air_metal.c
-index a5e50fb..873a3bf 100644
+index a5e50fb..9a19113 100644
 --- a/air_metal.c
 +++ b/air_metal.c
 @@ -41,6 +41,7 @@
@@ -591,7 +591,7 @@ index a5e50fb..873a3bf 100644
  
 +   /* rwa_texture_round's shader, and its tables by their kinds */
 +   void *round_cso;
-+   struct pipe_resource *round_res[8];
++   struct pipe_resource *round_res[16];
 +
 +   /* what has a name, by it, for shaders that follow pointers; and what buffer_names made last */
 +   struct rwa_named *named;
@@ -1111,7 +1111,7 @@ index a5e50fb..873a3bf 100644
                 (format_has_stencil(sf) && format_has_stencil(df) ? PIPE_MASK_S : 0);
     if (!blit.mask)
        blit.mask = PIPE_MASK_RGBA;
-@@ -7529,6 +7791,105 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+@@ -7529,6 +7791,118 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
     return rc;
  }
  
@@ -1136,24 +1136,37 @@ index a5e50fb..873a3bf 100644
 +   nir_def *texel = nir_image_load(b, 4, 32, zero, at, zero, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
 +                                   .access = ACCESS_COHERENT, .dest_type = nir_type_float32);
 +   nir_def *srgb = nir_ine_imm(b, round_word(b, offsetof(struct rwa_rounding, srgb), zero), 0);
++   nir_def *brain = nir_ine_imm(b, round_word(b, offsetof(struct rwa_rounding, brain), zero), 0);
 +   nir_def *steps = round_word(b, offsetof(struct rwa_rounding, alpha), zero), *out[4];
++   nir_def *unit = round_word(b, offsetof(struct rwa_rounding, steps), zero);
++   nir_def *middle = round_word(b, offsetof(struct rwa_rounding, zero), zero);
++   nir_def *colors = round_word(b, offsetof(struct rwa_rounding, colors), zero);
 +   for (unsigned i = 0; i < 4; i++) {
 +      nir_def *v = nir_channel(b, texel, i);
++      nir_def *odd = nir_iand_imm(b, nir_ushr_imm(b, v, 16), 1);
++      nir_def *big = nir_iand_imm(b, nir_iadd(b, nir_iadd_imm(b, v, 0x7fff), odd), 0xffff0000);
 +      nir_def *number = nir_ilt_imm(b, nir_iand_imm(b, v, 0x7fffffff), 0x7f800001);
++      big = nir_bcsel(b, number, big, nir_imm_int(b, 0x7fc00000));
 +      v = nir_bcsel(b, number, nir_f2f32(b, nir_f2f16_rtne(b, v)), nir_imm_float(b, 0));
 +      if (i == 3) {
 +         nir_def *code = nir_f2u32(b, nir_fround_even(b, nir_fmul(b, nir_fsat(b, v), nir_u2f32(b, steps))));
 +         out[i] = nir_bcsel(b, nir_ieq_imm(b, steps, 0), nir_imm_float(b, 1),
-+                            round_word(b, offsetof(struct rwa_rounding, alpha_value), code));
++                            nir_bcsel(b, brain, big, round_word(b, offsetof(struct rwa_rounding, alpha_value), code)));
 +         break;
 +      }
-+      nir_def *plain = nir_fround_even(b, nir_ffma(b, v, nir_imm_float(b, 510), nir_imm_float(b, 384)));
++      nir_def *none = nir_f2i32(b, middle), *plain = nir_fround_even(b, nir_ffma(b, v, unit, middle));
 +      plain = nir_f2i32(b, nir_fmin(b, nir_fmax(b, plain, nir_imm_float(b, 0)), nir_imm_float(b, 1023)));
 +      nir_def *square = nir_fmin(b, nir_fmul_imm(b, nir_fabs(b, v), 8192), nir_imm_float(b, RWA_ROUND_SQUARES - 1));
 +      nir_def *curve = round_word(b, offsetof(struct rwa_rounding, codes), nir_f2u32(b, nir_fround_even(b, square)));
-+      curve = nir_bcsel(b, nir_flt_imm(b, v, 0), nir_imax(b, nir_isub(b, nir_imm_int(b, 384), curve), zero),
-+                        nir_imin(b, nir_iadd_imm(b, curve, 384), nir_imm_int(b, 1023)));
-+      out[i] = round_word(b, offsetof(struct rwa_rounding, value), nir_bcsel(b, srgb, curve, plain));
++      curve = nir_bcsel(b, nir_flt_imm(b, v, 0), nir_imax(b, nir_isub(b, none, curve), zero),
++                        nir_imin(b, nir_iadd(b, curve, none), nir_imm_int(b, 1023)));
++      /* sRGB from 0 to 1, whose darkest codes are finer than the table */
++      nir_def *part = nir_fsat(b, v), *power = nir_fpow(b, part, nir_imm_float(b, 1 / 2.4f));
++      part = nir_bcsel(b, nir_fle_imm(b, part, 0.0031308f), nir_fmul_imm(b, part, 12.92f), nir_fadd_imm(b, nir_fmul_imm(b, power, 1.055f), -0.055f));
++      part = nir_f2i32(b, nir_fround_even(b, nir_fmul(b, part, unit)));
++      curve = nir_bcsel(b, nir_ieq_imm(b, none, 0), part, curve);
++      out[i] = nir_bcsel(b, brain, big, round_word(b, offsetof(struct rwa_rounding, value), nir_bcsel(b, srgb, curve, plain)));
++      out[i] = nir_bcsel(b, nir_ult(b, nir_imm_int(b, i), colors), out[i], nir_imm_float(b, 0));
 +   }
 +   nir_image_store(b, zero, at, zero, nir_vec(b, out, 4), zero, .image_dim = GLSL_SAMPLER_DIM_2D,
 +                   .access = ACCESS_COHERENT, .src_type = nir_type_float32);
@@ -1217,7 +1230,7 @@ index a5e50fb..873a3bf 100644
  int
  rwa_dispatch_tiles(struct rwa_compute *compute, const struct rwa_bindings *bindings,
                     const struct rwa_buffer_bind *table, unsigned table_count,
-@@ -8289,6 +8650,7 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
+@@ -8289,6 +8663,7 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
   */
  struct rwa_depth_stencil {
     struct rwa_device *device;
@@ -1225,7 +1238,7 @@ index a5e50fb..873a3bf 100644
     void *cso;
  };
  
-@@ -8460,6 +8822,7 @@ rwa_depth_stencil_create(struct rwa_device *device,
+@@ -8460,6 +8835,7 @@ rwa_depth_stencil_create(struct rwa_device *device,
        return NULL;
     }
     ds->device = device;
@@ -1233,7 +1246,7 @@ index a5e50fb..873a3bf 100644
     ds->cso = device->pipe->create_depth_stencil_alpha_state(device->pipe, &dsa);
     if (!ds->cso) {
        say(why, why_size, "%s would not make a depth/stencil state of %s%s",
-@@ -8507,10 +8870,8 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
+@@ -8507,10 +8883,8 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
   *
   * `delivers` is what the shader's register holds afterwards, and it is here because that
   * is what has to match the member's declared type: a _UINT format delivers an integer,
@@ -1246,7 +1259,7 @@ index a5e50fb..873a3bf 100644
   *
   * `bytes` is one element's size in memory, which no pipe_format query gives for a
   * three-component vertex format the way the fetch sees it (util_format_get_blocksize of
-@@ -8576,8 +8937,28 @@ static const struct rwa_vertex_format rwa_vertex_formats[] = {
+@@ -8576,8 +8950,28 @@ static const struct rwa_vertex_format rwa_vertex_formats[] = {
     { 51, "MTLVertexFormatUShortNormalized", PIPE_FORMAT_R16_UNORM, AIR_ATTRIB_FLOAT, 2 },
     { 52, "MTLVertexFormatShortNormalized", PIPE_FORMAT_R16_SNORM, AIR_ATTRIB_FLOAT, 2 },
     { 53, "MTLVertexFormatHalf", PIPE_FORMAT_R16_FLOAT, AIR_ATTRIB_FLOAT, 2 },
@@ -1275,7 +1288,7 @@ index a5e50fb..873a3bf 100644
  static const struct rwa_vertex_format *
  vertex_format(unsigned mtl)
  {
-@@ -8588,10 +8969,8 @@ vertex_format(unsigned mtl)
+@@ -8588,10 +8982,8 @@ vertex_format(unsigned mtl)
  }
  
  /* What a vertex format this library declines IS, so the refusal names it rather than
@@ -1288,7 +1301,7 @@ index a5e50fb..873a3bf 100644
   */
  static const char *
  vertex_format_refusal(unsigned f)
-@@ -8599,25 +8978,6 @@ vertex_format_refusal(unsigned f)
+@@ -8599,25 +8991,6 @@ vertex_format_refusal(unsigned f)
     switch (f) {
     case 0:
        return "MTLVertexFormatInvalid, which is what an unconfigured attribute holds";
@@ -1314,7 +1327,7 @@ index a5e50fb..873a3bf 100644
     case 43: case 44:
        return "a gap in Apple's own MTLVertexFormat enumeration";
     default:
-@@ -8685,6 +9045,7 @@ struct rwa_vertex_state {
+@@ -8685,6 +9058,7 @@ struct rwa_vertex_state {
     unsigned stride[RWA_MAX_VERTEX_BUFFERS];  /* per buffer index, for the draw's bounds */
     unsigned per_vertex;                      /* which of them step per vertex */
     unsigned dynamic;                         /* which have the stride that the draw gives */
@@ -1322,7 +1335,7 @@ index a5e50fb..873a3bf 100644
     unsigned bytes[RWA_MAX_VERTEX_BUFFERS];   /* the largest element end in each */
  };
  
-@@ -8706,6 +9067,23 @@ pack_vertex_slots(const struct rwa_vertex_state *v, struct pipe_vertex_element e
+@@ -8706,6 +9080,23 @@ pack_vertex_slots(const struct rwa_vertex_state *v, struct pipe_vertex_element e
     return n;
  }
  
@@ -1346,7 +1359,7 @@ index a5e50fb..873a3bf 100644
  static bool
  build_vertex_state(const struct air_shader_info *vinfo,
                     const struct rwa_render_shape *shape, const char *vname,
-@@ -8771,7 +9149,9 @@ build_vertex_state(const struct air_shader_info *vinfo,
+@@ -8771,7 +9162,9 @@ build_vertex_state(const struct air_shader_info *vinfo,
               d->format, vertex_format_refusal(d->format));
           return false;
        }
@@ -1357,7 +1370,7 @@ index a5e50fb..873a3bf 100644
           say(why, why_size, "vertex attribute %u of %s is %s, which wants %s components, "
                              "and %s delivers %s ones", a->index, vname,
               a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
-@@ -8785,10 +9165,10 @@ build_vertex_state(const struct air_shader_info *vinfo,
+@@ -8785,10 +9178,10 @@ build_vertex_state(const struct air_shader_info *vinfo,
         * maps but that hardware cannot fetch is a sentence here instead of an assertion
         * there.
         */
@@ -1370,7 +1383,7 @@ index a5e50fb..873a3bf 100644
           return false;
        }
        if (d->buffer_index >= RWA_MAX_VERTEX_BUFFERS) {
-@@ -8878,12 +9258,13 @@ build_vertex_state(const struct air_shader_info *vinfo,
+@@ -8878,12 +9271,13 @@ build_vertex_state(const struct air_shader_info *vinfo,
        }
  
        out->element[loc] = (struct pipe_vertex_element){
@@ -1385,7 +1398,7 @@ index a5e50fb..873a3bf 100644
        out->stream_mask |= 1u << d->buffer_index;
        out->stream_count = MAX2(out->stream_count, d->buffer_index + 1);
        out->stride[d->buffer_index] = stride;
-@@ -9151,6 +9532,9 @@ struct rwa_render {
+@@ -9151,6 +9545,9 @@ struct rwa_render {
     /* the raster states draws asked for beyond those two (cull, winding, fill, depth clamp and
      * bias: rwa_draw), made the first time each is asked for and kept, with the key they were
      * made from */
@@ -1395,7 +1408,7 @@ index a5e50fb..873a3bf 100644
     struct rwa_rast_entry {
        struct pipe_rasterizer_state key;
        void *cso;
-@@ -9869,7 +10253,7 @@ vertex_reads_attributes(nir_shader *vs)
+@@ -9869,7 +10266,7 @@ vertex_reads_attributes(nir_shader *vs)
   * nothing above it moved) and rwa_render_info from 108 to 116 (8 bytes at offset 108).
   */
  static_assert(sizeof(struct rwa_color_blend) == 32 &&
@@ -1404,7 +1417,7 @@ index a5e50fb..873a3bf 100644
                   offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
                   offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
                   offsetof(struct rwa_render_shape, color_blend) == 792 &&
-@@ -10355,6 +10739,108 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen
+@@ -10355,6 +10752,108 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen
   * reverses it, and tools/air/rastcheck.sh, which draws one triangle each way round with each
   * face culled, came back with every case the wrong way round.
   */
@@ -1513,7 +1526,7 @@ index a5e50fb..873a3bf 100644
  /* Metal's points are squares [[point_size]] pixels wide, 1 when the vertex stage writes none, and its lines are one
   * pixel wide. Every raster state needs these: with the point size left at 0, radeonsi drew none of Core Animation's
   * points (the notification's close X, 44 one-pixel points), and with the line width at 0 none of its lines (Safari's
-@@ -10372,6 +10858,8 @@ static void *
+@@ -10372,6 +10871,8 @@ static void *
  raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *why, size_t why_size)
  {
     struct pipe_context *pipe = render->device->pipe;
@@ -1522,7 +1535,7 @@ index a5e50fb..873a3bf 100644
     struct pipe_rasterizer_state key = {
        .half_pixel_center = 1, .bottom_edge_rule = 1,
        .clip_halfz = render->rast_halfz, .multisample = render->rast_multisample,
-@@ -10379,12 +10867,19 @@ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *w
+@@ -10379,12 +10880,19 @@ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *w
        .cull_face = draw->cull_mode == 1 ? PIPE_FACE_FRONT
                   : draw->cull_mode == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE,
        .front_ccw = draw->winding == 1,
@@ -1544,7 +1557,7 @@ index a5e50fb..873a3bf 100644
     if (draw->depth_bias != 0.0f || draw->depth_slope_scale != 0.0f) {
        /* Metal's bias is in the depth buffer's smallest steps, as Gallium's offset_units is
         * for a fixed-point depth buffer and twice it for a float one: freedreno and softpipe
-@@ -10801,6 +11296,9 @@ rwa_render_create(struct rwa_device *device,
+@@ -10801,6 +11309,9 @@ rwa_render_create(struct rwa_device *device,
            !build_vertex_state(&render->vinfo, shape, vn, device->screen, &render->vstate,
                                why, why_size))
           goto fail;
@@ -1554,7 +1567,7 @@ index a5e50fb..873a3bf 100644
        /* A descriptor configuring attributes this module does not read is ignored, as
         * Metal ignores it: the module's interface decides what is fetched, and an
         * attribute nothing reads has no fetch to configure.
-@@ -10842,12 +11340,19 @@ rwa_render_create(struct rwa_device *device,
+@@ -10842,12 +11353,19 @@ rwa_render_create(struct rwa_device *device,
        out.generated_vertex_stage = 1;
     }
  
@@ -1574,7 +1587,7 @@ index a5e50fb..873a3bf 100644
     if (samples <= 1) {
        NIR_PASS(_, fs, nir_shader_intrinsics_pass, single_sample_mask, nir_metadata_control_flow, NULL);
     } else if (runs_per_sample(fs)) {
-@@ -10913,6 +11418,25 @@ rwa_render_create(struct rwa_device *device,
+@@ -10913,6 +11431,25 @@ rwa_render_create(struct rwa_device *device,
     if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
                                 &out.color_write_masks, why, why_size))
        goto fail;
@@ -1600,7 +1613,7 @@ index a5e50fb..873a3bf 100644
     render->blend = device->pipe->create_blend_state(device->pipe, &blend);
     /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
      * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
-@@ -10954,17 +11478,21 @@ rwa_render_create(struct rwa_device *device,
+@@ -10954,17 +11491,21 @@ rwa_render_create(struct rwa_device *device,
      * util_framebuffer_get_num_samples) and emits with emit_msaa. So this bit is the
      * honest state for a multisample pass and not the thing that turns multisampling on.
      */
@@ -1625,7 +1638,7 @@ index a5e50fb..873a3bf 100644
           .multisample = samples > 1, .scissor = 1, RWA_POINT_STATE(render) });
     if (!render->blend || !render->dsa || !render->rast) {
        say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
-@@ -11206,6 +11734,8 @@ rwa_render_destroy(struct rwa_render *render)
+@@ -11206,6 +11747,8 @@ rwa_render_destroy(struct rwa_render *render)
     if (render->dsa) {
        pipe->bind_depth_stencil_alpha_state(pipe, NULL);
        pipe->delete_depth_stencil_alpha_state(pipe, render->dsa);
@@ -1634,7 +1647,7 @@ index a5e50fb..873a3bf 100644
     }
     if (render->rast) {
        pipe->bind_rasterizer_state(pipe, NULL);
-@@ -11729,8 +12259,25 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -11729,8 +12272,25 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
      * behaviour with no MTLDepthStencilState set: no test and no write.
      */
@@ -1662,7 +1675,7 @@ index a5e50fb..873a3bf 100644
     /* Metal keeps the reference value on the encoder and not in the state object, so it
      * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
      * width; Metal's is a uint32 and only those bits can match anything.
-@@ -11740,7 +12287,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -11740,7 +12300,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                       (uint8_t)(draw->stencil_reference[1] & 0xff) } });
     void *rast = draw->scissor && render->rast_scissor ? render->rast_scissor : render->rast;
     if (draw->cull_mode || draw->winding || draw->fill_mode || draw->depth_clamp ||
@@ -1672,7 +1685,7 @@ index a5e50fb..873a3bf 100644
        rast = raster_state_for(render, draw, why, why_size);
        if (!rast)
           return -1;
-@@ -11897,9 +12445,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -11897,9 +12458,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
              if (!(draw->clear_mask & (1u << i)))
                 continue;
@@ -1683,7 +1696,7 @@ index a5e50fb..873a3bf 100644
              pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &one, 0.0, 0);
           }
        }
-@@ -11942,9 +12488,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -11942,9 +12501,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        };
        if (index_size)
           info.index.resource = draw->index_buffer->res;
@@ -1698,7 +1711,7 @@ index a5e50fb..873a3bf 100644
        struct pipe_draw_start_count_bias sc = {
           .start = index_size ? index_start : draw->vertex_start,
 diff --git a/air_metal.h b/air_metal.h
-index 76631be..267eb63 100644
+index 76631be..a881208 100644
 --- a/air_metal.h
 +++ b/air_metal.h
 @@ -102,6 +102,7 @@ struct rwa_linked_function {
@@ -1742,17 +1755,20 @@ index 76631be..267eb63 100644
  };
  
  struct rwa_sampler *rwa_sampler_create(struct rwa_device *device,
-@@ -741,6 +746,19 @@ int rwa_buffer_aspect_copy(struct rwa_buffer *buffer, size_t offset, size_t byte
+@@ -741,6 +746,22 @@ int rwa_buffer_aspect_copy(struct rwa_buffer *buffer, size_t offset, size_t byte
  			   unsigned aspect, int to_texture, char *why, size_t why_size);
  int rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size);
  
 +/* Rounds an RGBA32Float texture's texels to the values of a format that no card has. `at` is a level and a slice. */
 +#define RWA_ROUND_SQUARES 13760 /* sRGB: codes from 0 up of linear values in steps of 1/8192 */
 +struct rwa_rounding {
-+	uint32_t srgb;         /* red, green and blue by `codes`, not in steps of 1/510 */
++	uint32_t srgb;         /* red, green and blue by `codes`, not in steps of 1/steps */
 +	uint32_t alpha;        /* alpha's steps from 0 to 1; 0: always 1 */
-+	uint32_t kind, pad;    /* below 8, another for each content: the card keeps its copy */
-+	float value[1024];     /* of a code; 384 is 0 */
++	uint32_t kind;         /* below 16, another for each content: the card keeps its copy */
++	uint32_t brain;        /* all four to bfloat instead, but alpha if that is 0 */
++	float steps, zero;     /* codes from 0 to 1, and the code of 0 */
++	uint32_t colors, pad;  /* of red, green and blue; the others are 0 */
++	float value[1024];     /* of a code */
 +	float alpha_value[512];
 +	uint32_t codes[RWA_ROUND_SQUARES];
 +};
@@ -1762,7 +1778,7 @@ index 76631be..267eb63 100644
  /* A render pass's load actions alone, for a pass that draws nothing (air_metal.c). */
  int rwa_clear_pass(struct rwa_texture *const *color, unsigned color_count, unsigned clear_mask,
  		   const float (*clear_colors)[4], struct rwa_texture *depth,
-@@ -1072,6 +1090,15 @@ struct rwa_render_shape {
+@@ -1072,6 +1093,15 @@ struct rwa_render_shape {
  	 */
  	struct rwa_color_blend color_blend[8];
  	unsigned color_blend_count;
@@ -1778,7 +1794,7 @@ index 76631be..267eb63 100644
  };
  
  /*
-@@ -1580,6 +1607,13 @@ struct rwa_draw {
+@@ -1580,6 +1610,13 @@ struct rwa_draw {
  	unsigned more_viewport_count, more_scissor_count;
  	const float (*more_viewports)[6];
  	const unsigned (*more_scissors)[4];

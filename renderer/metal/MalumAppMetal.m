@@ -99,7 +99,8 @@ static id app_error(const char *domain, NSInteger code, const char *msg) {
     return [objc_getClass("NSError") errorWithDomain:app_str(domain) code:code userInfo:info];
 }
 static uint32_t app_bpp(NSUInteger pf) {
-    if (pf == 250 || pf == 240 || pf == 241) return 2;
+    if (pf == 250 || pf == 240 || pf == 241 || pf == 26 || pf == 576 || pf == 577) return 2;
+    if (pf == 116) return 8; /* RGBA16Bfloat */
     return (uint32_t)ravyn_bpp(pf);
 }
 /* a format's blocks, 1x1 for one that isn't compressed; false for a format we don't know the size of */
@@ -110,7 +111,7 @@ static int app_block(NSUInteger pf, struct ma_block *b) {
     switch (pf) { /* ravyn_bpp says 4 for every format it doesn't know */
     case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65: case 70: case 71: case 72: case 73: case 74:
     case 80: case 81: case 90: case 91: case 92: case 93: case 94: case 252: case 255: case 262: case 550: case 551:
-    case 554: case 555:
+    case 554: case 555: case 66: case 84: case 85: case 578: case 579: case 586:
         return 1;
     }
     return 0;

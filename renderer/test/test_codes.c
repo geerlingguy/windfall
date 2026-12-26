@@ -4,7 +4,9 @@
 #include <stdint.h>
 #define RWA_ROUND_SQUARES 13760
 struct rwa_rounding { /* as in air_metal.h */
-    uint32_t srgb, alpha, kind, pad;
+    uint32_t srgb, alpha, kind, brain;
+    float steps, zero;
+    uint32_t colors, pad;
     float value[1024], alpha_value[512];
     uint32_t codes[RWA_ROUND_SQUARES];
 };
@@ -32,6 +34,21 @@ static void extended(uint32_t format) {
     CHECK(!memcmp(in, out, 1024 * (wide ? 8 : 4)));
     CHECK(!two || !memcmp(alpha, back, sizeof back));
 }
+/* every pattern of 16 bits there and back, two at a time */
+static void words(uint32_t format, uint32_t bytes, uint32_t kept) {
+    static uint16_t in[65536], out[65536];
+    static float plain[65536 * 4];
+    const uint32_t n = sizeof in / bytes;
+    for (uint32_t i = 0; i < 65536; i++) {
+        in[i] = (uint16_t)(i & kept);
+        if (codes_brain(format) && (i & 0x7fff) > 0x7f80) in[i] = 0x7fc0; /* one kind of what is no number */
+    }
+    const struct codes a = {format, 0, 0, {(void *)in, NULL}, {sizeof in, 0}}, b = {format, 0, 0, {(void *)out, NULL}, {sizeof out, 0}};
+    CHECK(codes_bytes(format, 0) == bytes && !codes_bytes(format, 1));
+    codes_decode(&a, n, 1, plain);
+    codes_encode(&b, n, 1, plain, NULL);
+    CHECK(!memcmp(in, out, sizeof in));
+}
 /* the largest difference between colors and what comes back from their codes */
 static float video(uint32_t format, uint32_t matrix, uint32_t full, uint32_t ten) {
     enum { W = 8, H = 4 };
@@ -57,6 +74,15 @@ int main(void) {
     CHECK(codes_color(plain, 9) == 1023 && codes_color(plain, -9) == 0 && codes_color(srgb, INFINITY) == 1023);
     CHECK(codes_color(srgb, 1) == 894 && codes_color(srgb, -1) == 0 && codes_color(srgb, .2140411f) == 639);
     CHECK(codes_alpha(srgb, 2) == 510 && codes_alpha(srgb, -1) == 0);
+
+    words(84, 4, 0xffff), words(85, 4, 0xffff);
+    words(26, 2, 0xffff), words(66, 4, 0xffff), words(116, 8, 0xffff);
+    words(576, 2, 0xffc0), words(577, 2, 0xffc0), words(578, 4, 0xffc0), words(579, 4, 0xffc0), words(586, 4, 0xffff);
+    const uint32_t argb = 0x33221180;
+    uint32_t rgba = 0;
+    codes_decode(&(struct codes){84, 0, 0, {(void *)(uintptr_t)&argb, NULL}, {4, 0}}, 1, 1, &rgba);
+    CHECK(rgba == 0x80332211);
+    CHECK(codes_to_brain(1.00390625f) == 0x3f80 && codes_to_brain(1.01171875f) == 0x3f82); /* ties to even */
 
     for (uint32_t matrix = 0; matrix < 3; matrix++)
         for (uint32_t full = 0; full < 2; full++) {
