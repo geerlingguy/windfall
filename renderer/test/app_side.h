@@ -75,6 +75,9 @@ static int stuck(struct side *s) {
     fflush(stdout);
     snprintf(line, sizeof line, "grep -m1 'model name' /proc/cpuinfo; for t in /proc/%d/task/*; do cut -d' ' -f1-3,14,15 $t/stat; cat $t/wchan; echo; done", (int)s->pid);
     if (system(line)) printf("(and its threads can't be read)\n");
+    fflush(stdout);
+    snprintf(line, sizeof line, "bash \"$SPIN_DEBUG\" %d", (int)s->pid);
+    if (getenv("SPIN_DEBUG") && system(line)) printf("(no debugger)\n");
     kill(s->pid, SIGSEGV);
     usleep(500000);
     return 2;
