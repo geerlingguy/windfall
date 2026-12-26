@@ -59,7 +59,15 @@ defs="$(ninja -C build -t commands src/gallium/drivers/llvmpipe/libllvmpipe.a | 
 inc="-I$wf/renderer/metal/rwa -I$wf/renderer/metal -I$wf/compiler -Imesa/src/compiler/air -I$("$LLVM_CONFIG" --includedir)"
 for d in include src src/gallium/{include,auxiliary,winsys/sw,winsys,drivers} src/compiler src/compiler/nir; do inc+=" -Imesa/$d"; done
 for d in src src/util src/compiler src/compiler/nir src/gallium/auxiliary; do inc+=" -Ibuild/$d"; done
-echo 'int malum_appd(int, char **); int main(int c, char **v) { return malum_appd(c, v); }' > main.c
+# LLVM 21's own register allocator breaks the ray query's code for some processors (AMD Zen 3 to 5): it never ends
+cat > main.c <<'C'
+int malum_appd(int, char **);
+void LLVMParseCommandLineOptions(int, const char *const *, const char *);
+int main(int c, char **v) {
+    LLVMParseCommandLineOptions(2, (const char *[]){v[0], "-regalloc=basic"}, 0);
+    return malum_appd(c, v);
+}
+C
 for f in main.c mesa/src/compiler/air/air_metal.c "$wf/renderer/metal/rwa/malum_appd.c" "$wf/compiler/air_stitch.c" "$here/test_app_streams.c" "$here/test_app_reflection.c"; do
     eval "clang $defs -DTARGET_ALTRA=1 -DGALLIUM_LLVMPIPE -DGALLIUM_SOFTPIPE $inc -O2 -g -std=gnu11 -w -c '$f' -o '$(basename "$f" .c).o'"
 done
@@ -105,6 +113,6 @@ if diff <(sed -n '/^== extra 1/,$p' "$here/app_reflection.txt" | grep -v '^==\|^
         <(./test_app_reflection vertex=refl_vertex.air fragment=refl_fragment.air kernel=refl_kernel.air); then
     echo "the arguments of functions, as Apple's Metal says them: PASS"
 else rc=1; fi
-for seed in "$@"; do ./test_app_copies ./gpud . "$seed" 150 > run.log 2>&1 || rc=1; grep '^seed' run.log || cat run.log; done
-for seed in "$@"; do ./test_app_rays ./gpud . "$seed" 4 > run.log 2>&1 || rc=1; grep '^seed' run.log || cat run.log; done
+for seed in "$@"; do ./test_app_copies ./gpud . "$seed" 150 > run.log 2>&1 && grep '^seed' run.log || { rc=1; cat run.log; }; done
+for seed in "$@"; do ./test_app_rays ./gpud . "$seed" 4 > run.log 2>&1 && grep '^seed' run.log || { rc=1; cat run.log; }; done
 exit $rc
