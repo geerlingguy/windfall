@@ -892,3 +892,68 @@ both:
 !13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"void", !"air.arg_name", !"h"}
 !14 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
 !15 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+
+;;; numbers
+declare float @air.pow.f32(float, float)
+declare float @air.fast_tanpi.f32(float)
+declare float @air.fast_sinpi.f32(float)
+declare float @air.round.f32(float)
+declare float @air.fract.f32(float)
+declare float @air.fast_fmin.f32(float, float)
+declare i1 @air.convert.u.i1.f.f32(float)
+declare bfloat @air.convert.f.bf16.u.i32(i32)
+declare i32 @air.pack.unorm.rgb10a2.v4f32(<4 x float>)
+define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
+  %v = load <4 x float>, ptr addrspace(1) %a, align 16
+  %p1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %a, i64 1
+  %w = load <4 x float>, ptr addrspace(1) %p1, align 16
+  %p2 = getelementptr inbounds <4 x float>, ptr addrspace(1) %a, i64 2
+  %c = load <4 x float>, ptr addrspace(1) %p2, align 16
+  %p3 = getelementptr inbounds i32, ptr addrspace(1) %a, i64 12
+  %n = load i32, ptr addrspace(1) %p3, align 4
+  %x0 = extractelement <4 x float> %v, i64 0
+  %x1 = extractelement <4 x float> %v, i64 1
+  %x2 = extractelement <4 x float> %v, i64 2
+  %x3 = extractelement <4 x float> %v, i64 3
+  %y0 = extractelement <4 x float> %w, i64 0
+  %y1 = extractelement <4 x float> %w, i64 1
+  %y2 = extractelement <4 x float> %w, i64 2
+  %y3 = extractelement <4 x float> %w, i64 3
+  %r0 = call float @air.pow.f32(float %x0, float %x1)
+  %r1 = call float @air.fast_tanpi.f32(float %x2)
+  %r2 = call float @air.fast_sinpi.f32(float %x1)
+  %r3 = call float @air.round.f32(float %x3)
+  %r4 = call float @air.fract.f32(float %y0)
+  %r5 = call float @air.fast_fmin.f32(float %y1, float %y2)
+  %b = call i1 @air.convert.u.i1.f.f32(float %y3)
+  %r6 = select i1 %b, float 1.0, float 0.0
+  %h = call bfloat @air.convert.f.bf16.u.i32(i32 %n)
+  %h2 = fadd bfloat %h, %h
+  %r7 = fpext bfloat %h2 to float
+  %q = call i32 @air.pack.unorm.rgb10a2.v4f32(<4 x float> %c)
+  %r8 = bitcast i32 %q to float
+  store float %r0, ptr addrspace(1) %o, align 4
+  %o1 = getelementptr inbounds float, ptr addrspace(1) %o, i64 1
+  store float %r1, ptr addrspace(1) %o1, align 4
+  %o2 = getelementptr inbounds float, ptr addrspace(1) %o, i64 2
+  store float %r2, ptr addrspace(1) %o2, align 4
+  %o3 = getelementptr inbounds float, ptr addrspace(1) %o, i64 3
+  store float %r3, ptr addrspace(1) %o3, align 4
+  %o4 = getelementptr inbounds float, ptr addrspace(1) %o, i64 4
+  store float %r4, ptr addrspace(1) %o4, align 4
+  %o5 = getelementptr inbounds float, ptr addrspace(1) %o, i64 5
+  store float %r5, ptr addrspace(1) %o5, align 4
+  %o6 = getelementptr inbounds float, ptr addrspace(1) %o, i64 6
+  store float %r6, ptr addrspace(1) %o6, align 4
+  %o7 = getelementptr inbounds float, ptr addrspace(1) %o, i64 7
+  store float %r7, ptr addrspace(1) %o7, align 4
+  %o8 = getelementptr inbounds float, ptr addrspace(1) %o, i64 8
+  store float %r8, ptr addrspace(1) %o8, align 4
+  ret void
+}
+!air.kernel = !{!10}
+!10 = !{ptr @numbers, !11, !12}
+!11 = !{}
+!12 = !{!13, !14}
+!13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"a"}
+!14 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"o"}
