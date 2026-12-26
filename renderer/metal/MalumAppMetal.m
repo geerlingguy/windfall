@@ -1112,7 +1112,16 @@ static void app_execute(MalumAppCommands *cb, struct ma_execute *m, MalumAppIndi
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { _m.imageblock = (uint32_t)(w | h << 16); }
-- (void)setStageInRegion:(MTLRegion)r { app_region(_m.region, r); }
+- (void)setStageInRegion:(MTLRegion)r {
+    app_region(_m.region, r);
+    _m.region_buffer = 0;
+}
+- (void)setStageInRegionWithIndirectBuffer:(MalumAppBuffer *)b indirectBufferOffset:(NSUInteger)o {
+    if (!b) return;
+    [_cb keep:b wrote:0];
+    _m.region_buffer = b->_id;
+    _m.region_offset = o;
+}
 - (void)send:(const NSUInteger *)groups size:(MTLSize)s {
     _m.h = (struct ma_cmd){MA_DISPATCH, sizeof _m};
     for (int i = 0; i < 3; i++) _m.groups[i] = groups ? (uint32_t)groups[i] : 0;

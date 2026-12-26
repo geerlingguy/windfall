@@ -13,7 +13,7 @@
 #define MA_HELLO "org.malum.gpu.hello"
 #define MA_READY "org.malum.gpu.ready" /* its state is 1 while the daemon runs */
 #define MA_MAGIC 0x4d475041u
-#define MA_VERSION 4u
+#define MA_VERSION 5u
 #define MA_ROW 65536u      /* bytes per row of every surface we create */
 #define MA_CTL_ROWS 1031u  /* an unusual height, to tell our control surface from others before mapping it */
 #define MA_DATA 65536u     /* offset of the request and reply data */
@@ -157,8 +157,10 @@ struct ma_dispatch {
     struct ma_cmd h;
     uint32_t pipe, indirect; /* a buffer ID with the group counts */
     uint64_t indirect_offset;
-    uint32_t groups[3], size[3], threads[3], tgmem[8], imageblock, pad;
+    uint32_t groups[3], size[3], threads[3], tgmem[8], imageblock;
+    uint32_t region_buffer;  /* a buffer ID with the stage-in region at region_offset, or 0 */
     uint32_t region[6]; /* the stage-in region: its origin's x and y, its width and height, its origin's z, its depth */
+    uint64_t region_offset;
     struct ma_stage s;
 };
 struct ma_tile {

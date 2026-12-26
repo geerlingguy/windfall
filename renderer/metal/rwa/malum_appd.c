@@ -107,7 +107,7 @@ struct obj {
     struct rwa_buffer *buf;
     struct rwa_texture *tex;
     struct rwa_texture_shape shape;
-    uint32_t astc;           /* the app's format, which the shape's stands in for (malum_app_astc.h), or 0 */
+    uint32_t blocks;         /* the app's format, which the shape's stands in for (malum_app_blocks.h), or 0 */
     uint32_t root;           /* the texture a view is of, else itself */
     uint32_t slice;          /* a view's first slice */
     uint8_t *texels;         /* linear: where the app sees them */
@@ -713,7 +713,17 @@ static int dispatch(const struct ma_dispatch *m) {
         if (m->tgmem[i]) rwa_threadgroup_memory_at(p->cs, i, m->tgmem[i]);
     rwa_imageblock_size(p->cs, m->imageblock & 0xffff, m->imageblock >> 16);
     rwa_grid_threads(p->cs, m->threads[0] ? m->threads : NULL);
-    rwa_stage_in_region(p->cs, m->region);
+    uint32_t region[6];
+    memcpy(region, m->region, sizeof region);
+    if (m->region_buffer) { /* a MTLStageInRegionIndirectArguments: the origin, then the size */
+        struct obj *o = get(m->region_buffer, K_BUFFER);
+        uint32_t v[6];
+        if (o && buf_out(o)) return -1;
+        if (!o || o->size < sizeof v || m->region_offset > o->size - sizeof v) return bad("a stage-in region past its buffer");
+        memcpy(v, o->p + m->region_offset, sizeof v);
+        region[0] = v[0], region[1] = v[1], region[2] = v[3], region[3] = v[4], region[4] = v[2], region[5] = v[5];
+    }
+    rwa_stage_in_region(p->cs, region);
     pending = 1; /* with draw waits off, the dispatch no longer waits either: settle() before reading its buffers */
     return rwa_dispatch_buffers(p->cs, &r, b.tab, MA_BUFS + 1, groups, m->size, why, sizeof why);
 }
@@ -1434,6 +1444,7 @@ static int one_command(const struct ma_execute *m, const struct ma_commands *h, 
             if (c->tgmem[i]) d.tgmem[i] = c->tgmem[i];
         if (c->imageblock) d.imageblock = c->imageblock;
         memcpy(d.region, c->region, sizeof d.region);
+        d.region_buffer = 0;
         if (own) commanded(d.s.buf, c->buf, h->buffers[0]);
         return dispatch(&d);
     }
@@ -1746,7 +1757,7 @@ static void warm_end(void) {
     n_jobs = 0;
     pthread_mutex_unlock(&jm);
 }
-#include "malum_app_astc.h"
+#include "malum_app_blocks.h"
 /* ---- acceleration structures: built here, on the CPU, in order with the work around them ---- */
 static unsigned rays_builds;
 /* room for a structure of this size, zeroed when it is new; what an old one held stays when it still fits */
@@ -1943,15 +1954,15 @@ static int copy(const struct ma_copy *m) {
         return 0;
     case MA_COPY_BT:
         if (!sb || !sb->buf || !dt) return bad("a copy without its ends");
-        if (dt->astc)
+        if (dt->blocks)
             return m->src_offset > sb->size ? bad("a copy past a buffer's end")
-                                            : astc_write(dt, m->dst_level, m->dst_slice + dt->slice, m->dst_origin, m->size,
+                                            : blocks_write(dt, m->dst_level, m->dst_slice + dt->slice, m->dst_origin, m->size,
                                                          sb->p + m->src_offset, m->row, m->image, sb->size - m->src_offset);
         return rwa_buffer_aspect_copy(sb->buf, m->src_offset, m->row, m->image, dt->tex, m->dst_slice + dt->slice,
                                       m->dst_level, m->dst_origin, m->size, m->value, 1, why, sizeof why);
     case MA_COPY_TB:
         if (!st || !db || !db->buf) return bad("a copy without its ends");
-        if (st->astc) return bad("ASTC blocks can't be read back");
+        if (st->blocks) return bad("these blocks can't be read back");
         return rwa_buffer_aspect_copy(db->buf, m->dst_offset, m->row, m->image, st->tex, m->src_slice + st->slice,
                                       m->src_level, m->src_origin, m->size, m->value, 0, why, sizeof why);
     case MA_COPY_TT:
@@ -1968,11 +1979,11 @@ static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
     if (!t) return bad("no such texture");
     if (!t->tex) return bad(NO_TEXTURE);
     struct ma_block b;
-    if (!ma_compressed(t->astc ? t->astc : t->shape.pixel_format, &b)) b.h = 1;
+    if (!ma_compressed(t->blocks ? t->blocks : t->shape.pixel_format, &b)) b.h = 1;
     const size_t rows = ((size_t)m->size[1] + b.h - 1) / b.h;
     if ((m->h.type == MA_TEX_READ ? settle() : settle_in_place()) || tex_in(t)) return -1;
     if (m->h.type == MA_TEX_READ) {
-        if (t->astc) return bad("ASTC blocks can't be read back");
+        if (t->blocks) return bad("these blocks can't be read back");
         static uint8_t *tmp;
         size_t n = (size_t)m->stride * rows * m->size[2];
         if (!n || n > MA_DATA_SIZE) return bad("a read that does not fit");
@@ -1984,8 +1995,8 @@ static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
     if ((size_t)(end - (const uint8_t *)(m + 1)) < (size_t)m->stride * rows) return bad("cut-off texels");
     tex_dirty(t);
     if (copies) pending = 1;
-    if (t->astc)
-        return astc_write(t, m->level, m->slice + t->slice, m->origin, m->size, (const uint8_t *)(m + 1), m->stride, 0,
+    if (t->blocks)
+        return blocks_write(t, m->level, m->slice + t->slice, m->origin, m->size, (const uint8_t *)(m + 1), m->stride, 0,
                           (uint64_t)(end - (const uint8_t *)(m + 1)));
     return rwa_texture_write(t->tex, m->level, m->slice + t->slice, m->origin, m->size, m + 1, m->stride, why, sizeof why);
 }
@@ -1996,7 +2007,7 @@ static int make_texture(const struct ma_texture *m) {
     o->root = m->id;
     o->shape = (struct rwa_texture_shape){m->format, m->type, m->w, m->height, m->depth, m->layers, m->levels, m->samples,
                                           m->usage};
-    if ((o->astc = astc_plain(m->format) ? m->format : 0)) o->shape.pixel_format = astc_plain(m->format);
+    if ((o->blocks = blocks_plain(m->format) ? m->format : 0)) o->shape.pixel_format = blocks_plain(m->format);
     o->tex = rwa_texture_create(dev, &o->shape, why, sizeof why);
     if (!o->tex) return -1;
     if (m->mem) {
@@ -2018,9 +2029,9 @@ static int make_view(const struct ma_view *m) {
     o->root = of->root;
     o->slice = of->slice + m->slice;
     o->shape = of->shape;
-    if (!of->astc != !astc_plain(m->format)) return bad("a view of ASTC blocks in another kind of format");
-    o->astc = of->astc ? m->format : 0;
-    o->shape.pixel_format = o->astc ? astc_plain(m->format) : m->format;
+    if (!of->blocks != !blocks_plain(m->format)) return bad("a view of blocks in another kind of format");
+    o->blocks = of->blocks ? m->format : 0;
+    o->shape.pixel_format = o->blocks ? blocks_plain(m->format) : m->format;
     o->tex = rwa_texture_view(of->tex, o->shape.pixel_format, why, sizeof why);
     if (o->tex && (m->level || (m->levels == 1 && of->shape.mip_levels > 1))) {
         struct rwa_texture *whole = o->tex;
