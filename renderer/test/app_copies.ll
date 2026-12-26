@@ -980,3 +980,54 @@ define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
 !12 = !{!13, !14}
 !13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"a"}
 !14 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"o"}
+;;; chosen
+declare i1 @air.is_null_visible_function_table(ptr addrspace(1))
+declare i32 @air.get_size_visible_function_table(ptr addrspace(1))
+declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32)
+define void @chosen(ptr addrspace(1) %t, ptr addrspace(1) %o, i32 %i) {
+  %none = call i1 @air.is_null_visible_function_table(ptr addrspace(1) %t)
+  %all = call i32 @air.get_size_visible_function_table(ptr addrspace(1) %t)
+  %size = select i1 %none, i32 77, i32 %all
+  %f = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %t, i32 %i)
+  %gone = icmp eq ptr %f, null
+  br i1 %gone, label %done, label %ask
+ask:
+  %said = call i32 %f(i32 %i)
+  br label %done
+done:
+  %x = phi i32 [ 1000, %0 ], [ %said, %ask ]
+  %y = add i32 %x, %size
+  %n = zext i32 %i to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %n
+  store i32 %y, ptr addrspace(1) %p, align 4
+  ret void
+}
+!air.kernel = !{!500}
+!500 = !{ptr @chosen, !501, !502}
+!501 = !{}
+!502 = !{!503, !504, !505}
+!503 = !{i32 0, !"air.visible_function_table", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"visible_function_table", !"air.arg_name", !"t"}
+!504 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!505 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+;;; twice
+define i32 @twice(i32 %i) {
+  %x = shl i32 %i, 1
+  ret i32 %x
+}
+!air.visible = !{!510}
+!510 = !{ptr @twice, !511, !512}
+!511 = !{!513}
+!512 = !{!514}
+!513 = !{!"air.visible_output", !"air.arg_type_name", !"uint"}
+!514 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+;;; less
+define i32 @less(i32 %i) {
+  %x = sub i32 %i, 5
+  ret i32 %x
+}
+!air.visible = !{!520}
+!520 = !{ptr @less, !521, !522}
+!521 = !{!523}
+!522 = !{!524}
+!523 = !{!"air.visible_output", !"air.arg_type_name", !"uint"}
+!524 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}

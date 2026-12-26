@@ -169,6 +169,7 @@ struct ma_rays_geometry {
     uint32_t boxes, opaque, count, format, stride; /* format: of the vertices, MTLAttributeFormat */
     uint32_t index_wide, data_stride, data_size;
     struct ma_bind vertices, indices, transform, data; /* vertices, or the boxes; the rest may be buffer 0 */
+    uint32_t table_offset, pad;                        /* of its intersection functions */
 };
 struct ma_rays_copy { struct ma_cmd h; uint32_t src, dst; };
 /* without the primitive structures that one of instances has copies of */

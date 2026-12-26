@@ -1731,7 +1731,7 @@ static int rays_primitives(struct obj *o, const struct ma_rays_build *m, const u
         const uint64_t needs = in[i].boxes ? count : in[i].indices.id ? 0 : 3ull * count;
         g[i] = (struct rays_geometry){.boxes = in[i].boxes != 0, .opaque = in[i].opaque != 0, .count = count, .format = in[i].format,
                                       .stride = in[i].stride ? in[i].stride : bytes, .wide = in[i].index_wide != 0,
-                                      .data_stride = in[i].data_stride ? in[i].data_stride : in[i].data_size, .data_size = in[i].data_size};
+                                      .data_stride = in[i].data_stride ? in[i].data_stride : in[i].data_size, .data_size = in[i].data_size, .table_offset = in[i].table_offset};
         primitives += count;
         if (count > 1u << 30 || !(g[i].vertices = rays_input(&in[i].vertices, needs, g[i].stride, bytes, &g[i].vertex_count)) ||
             (in[i].indices.id && !in[i].boxes && !(g[i].indices = rays_input(&in[i].indices, count, wide, wide, NULL))) ||

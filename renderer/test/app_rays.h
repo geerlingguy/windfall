@@ -13,6 +13,8 @@ enum { SOUP, BALLS, MESH, ONE, EMPTY, SHAPES }; /* the primitive structures */
 #define AT_HITS (2u << 20)
 #define AT_SETTINGS 4096u
 #define AT_SPHERES 65536u
+#define AT_TABLE 1024u /* intersection functions */
+#define TABLE_ENTRIES 6u
 #define AT_INSTANCES (4u << 20)
 #define AT_GEOMETRY (6u << 20)
 #define AT_TEXELS (30u << 20)
@@ -98,7 +100,7 @@ static void soup(uint8_t *mem) {
 }
 static void balls(uint8_t *mem) {
     struct ma_rays_geometry *g = (void *)(build(AS + BALLS, 1) + 1);
-    *g = (struct ma_rays_geometry){.boxes = 1, .count = 100, .stride = 32};
+    *g = (struct ma_rays_geometry){.boxes = 1, .count = 100, .stride = 32, .table_offset = 1};
     float *v = place(mem, 100 * 32, &g->vertices), *s = (void *)(mem + AT_SPHERES);
     for (uint32_t i = 0; i < 100; i++) {
         struct prim *p = more(BALLS);
@@ -159,7 +161,7 @@ static void instances(uint8_t *mem, uint32_t top, uint32_t type) {
         uint8_t *to = mem + AT_INSTANCES + i * (b->stride ? b->stride : 64);
         const struct instance *n = &inst[i];
         const uint32_t index = SHAPES - 1 - n->shape;
-        uint32_t w[6] = {n->options, n->mask, 0, index, n->user, 0};
+        uint32_t w[6] = {n->options, n->mask, 2 * (n->shape % 3), index, n->user, 0};
         if (type == 3) w[3] = n->user, w[4] = (uint32_t)RAYS_ID(n->shape), w[5] = (uint32_t)((uint64_t)RAYS_ID(n->shape) >> 32);
         memcpy(to, n->m, 48);
         memcpy(to + 48, w, bytes[type] - 48);

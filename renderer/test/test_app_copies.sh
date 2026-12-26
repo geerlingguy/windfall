@@ -14,7 +14,7 @@ mkdir -p "${1:?usage: $0 WORKDIR [SEED...]}"
 cd "$1"
 shift
 mesa=a2ca0acb9f3a830e9fb5d7063d753c3e8b71a8d1 air=14c2b4894156ecd74c9a6cb4854db53e2a293688 # as in altra-gpu/build.sh
-patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams,air-rays,air-reflection,air-features,air-antialiasing,air-imageblocks,air-tessellation,air-commands,air-mesh,air-layers,air-handles,air-numbers}.patch)
+patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams,air-rays,air-reflection,air-features,air-antialiasing,air-imageblocks,air-tessellation,air-commands,air-mesh,air-layers,air-handles,air-numbers,air-tables}.patch)
 sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build
@@ -73,7 +73,7 @@ link main.o air_metal.o malum_appd.o air_stitch.o -o gpud
 link test_app_streams.o -o test_app_streams
 link test_app_reflection.o air_metal.o -o test_app_reflection
 # the shaders: a module each, from the parts of app_copies.ll
-for n in add corner plain member answers detail texel stencil staged shade tint ordered cubic row tile alias product fetch gaps samples cells patch band encode herd leaf spread handles numbers; do
+for n in add corner plain member answers detail texel stencil staged shade tint ordered cubic row tile alias product fetch gaps samples cells patch band encode herd leaf spread handles numbers chosen twice less; do
     { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_copies.ll" | grep -v '^;;;'; } |
         if [ "$n" = answers ]; then sed 's/-i32:32:32//'; else cat; fi | # as LLVM's own tools write the layout
         "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"
@@ -90,6 +90,10 @@ for n in closest settings query scene sky ground; do
     awk -v "fn=@$n," 'NR == FNR { if ($0 ~ "= !\\{ptr " fn) node = $1; next }
         /^!air\.(kernel|vertex|fragment) = / { if (index($0, node ",") || index($0, node "}")) print $1 " = !{" node "}"; next } { print }' \
         "$here/app_rays.ll" "$here/app_rays.ll" | "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"
+done
+for n in even ball judged; do
+    { sed '/^;;;/,$d' "$here/app_tables.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_tables.ll" | grep -v '^;;;'; } |
+        "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"
 done
 clang -Wall -Wextra -O2 -I"$wf/renderer/metal" "$here/test_app_rays.c" -lm -o test_app_rays
 [ $# -gt 0 ] || set -- 1 2 3 4 5 6 7 8

@@ -32,7 +32,7 @@ static MTLAccelerationStructureSizes app_rays_sizes(id desc) {
         id g = [all objectAtIndexedSubscript:i];
         const uint64_t k = app_u(g, "triangleCount", 0) + app_u(g, "boundingBoxCount", 0);
         primitives += k;
-        data += k * ((app_u(g, "primitiveDataElementSize", 0) + 15) & ~15ul);
+        data += k * ((app_u(g, "primitiveDataElementSize", 0) + 15) & ~15ul) + 16; /* 16: for its function table offset */
     }
     if (!all) instances = app_u(desc, "instanceCount", app_u(desc, "maxInstanceCount", 0));
     const NSUInteger size = (NSUInteger)ma_rays_most(primitives, data, instances);
@@ -65,6 +65,7 @@ static MTLAccelerationStructureSizes app_rays_sizes(id desc) {
     to->data = [self from:g buffer:"primitiveDataBuffer" offset:"primitiveDataBufferOffset"];
     to->data_stride = (uint32_t)app_u(g, "primitiveDataStride", 0);
     to->data_size = (uint32_t)app_u(g, "primitiveDataElementSize", 0);
+    to->table_offset = (uint32_t)app_u(g, "intersectionFunctionTableOffset", 0);
     if (boxes) return 1;
     to->format = (uint32_t)app_u(g, "vertexFormat", 30);
     to->index_wide = app_u(g, "indexType", 0) == 1;

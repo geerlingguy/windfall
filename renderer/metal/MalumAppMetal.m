@@ -792,6 +792,8 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 }
 @end
 
+#include "malum_app_tables.h"
+
 @interface MalumAppPipeline : MalumAppObject {
 @public
     struct ma_pipe_info _info, _mesh; /* a mesh pipeline's: the object and the mesh function's */
@@ -800,9 +802,11 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
     int _render, _whole;      /* _whole: a tile pipeline with a thread for each pixel */
     uint32_t _step, _partition, _winding, _mostFactor, _wide; /* tessellation; _wide: control point indices of 32 bits */
     int _scaled;
+    id _linked; /* the functions linked into it, in the renderer's order */
 }
 @end
 @implementation MalumAppPipeline
+- (void)dealloc { [_linked release]; [super dealloc]; }
 - (const char *)protocols { return _render ? "MTLRenderPipelineState MTLAllocation" : "MTLComputePipelineState MTLAllocation"; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _most ? _most : _info.max_threads; }
 - (NSUInteger)threadExecutionWidth { return _info.width; }
@@ -818,6 +822,36 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 - (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return _mostGroups; }
 - (NSUInteger)allocatedSize { return 16384; }
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; }
+- (id)handleAt:(NSUInteger)i {
+    if (i >= [_linked count]) return nil;
+    MalumAppHandle *h = [[MalumAppHandle alloc] init];
+    h->_device = _device;
+    h->_place = i + 1;
+    h->_type = [[_linked objectAtIndex:i] functionType];
+    h->_name = [[[_linked objectAtIndex:i] name] copy];
+    return [h autorelease];
+}
+- (id)functionHandleWithName:(NSString *)name {
+    for (NSUInteger i = 0; name && i < [_linked count]; i++)
+        if (!strcmp([[[_linked objectAtIndex:i] name] UTF8String], [name UTF8String])) return [self handleAt:i];
+    return nil;
+}
+- (id)functionHandleWithFunction:(id)f {
+    for (NSUInteger i = 0; f && i < [_linked count]; i++)
+        if ([_linked objectAtIndex:i] == f) return [self handleAt:i];
+    return f ? [self functionHandleWithName:[f name]] : nil;
+}
+- (id)table:(const char *)kind of:(id)d {
+    const NSUInteger n = app_u(d, "functionCount", 0);
+    return app_buffer_of(objc_getClass(kind), _device, 8 * (n ? n : 1), 0);
+}
+- (id)newVisibleFunctionTableWithDescriptor:(id)d { return [self table:"MalumAppTable" of:d]; }
+- (id)newIntersectionFunctionTableWithDescriptor:(id)d { return [self table:"MalumAppIntersections" of:d]; }
+/* a render pipeline's stages share one list */
+- (id)functionHandleWithName:(NSString *)name stage:(NSUInteger)s { (void)s; return [self functionHandleWithName:name]; }
+- (id)functionHandleWithFunction:(id)f stage:(NSUInteger)s { (void)s; return [self functionHandleWithFunction:f]; }
+- (id)newVisibleFunctionTableWithDescriptor:(id)d stage:(NSUInteger)s { (void)s; return [self newVisibleFunctionTableWithDescriptor:d]; }
+- (id)newIntersectionFunctionTableWithDescriptor:(id)d stage:(NSUInteger)s { (void)s; return [self newIntersectionFunctionTableWithDescriptor:d]; }
 @end
 
 #define APP_STATIC (~0ul) /* MTLAttributeStrideStatic: no attribute stride */
@@ -983,6 +1017,11 @@ static void app_bind_buffer(MalumAppCommands *cb, struct ma_stage *s, MalumAppBu
     s->buf[i] = (struct ma_bind){b ? b->_id : 0, app_stride(t), off};
     [cb keep:b wrote:w];
 }
+/* a table of intersection functions, whose buffers count as used with it */
+static void app_bind_table(MalumAppEncoder *e, MalumAppCommands *cb, struct ma_stage *s, MalumAppIntersections *t, NSUInteger i) {
+    app_bind_buffer(cb, s, t, 0, APP_STATIC, i, 0);
+    for (int k = 0; t && k < APP_TABLE_BUFFERS; k++) [e useResource:t->_bound[k] usage:3];
+}
 static void app_bind_offset(struct ma_stage *s, NSUInteger off, NSUInteger t, NSUInteger i) {
     if (i >= MA_BUFS) return;
     s->buf[i].offset = off;
@@ -1052,6 +1091,14 @@ static void app_execute(MalumAppCommands *cb, struct ma_execute *m, MalumAppIndi
     for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:s[i] lodMinClamp:a[i] lodMaxClamp:b[i] atIndex:r.location + i];
 }
 - (void)setAccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, a, 0, APP_STATIC, i, 0); }
+- (void)setVisibleFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, t, 0, APP_STATIC, i, 0); }
+- (void)setVisibleFunctionTables:(const id *)t withBufferRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self setVisibleFunctionTable:t[i] atBufferIndex:r.location + i];
+}
+- (void)setIntersectionFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_table(self, _cb, &_m.s, t, i); }
+- (void)setIntersectionFunctionTables:(const id *)t withBufferRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_table(self, _cb, &_m.s, t[i], r.location + i);
+}
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { _m.imageblock = (uint32_t)(w | h << 16); }
 - (void)setStageInRegion:(MTLRegion)r { app_region(_m.region, r); }
@@ -1273,6 +1320,12 @@ APP_EXECUTE
     for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &s, b[i], o[i], APP_STATIC, r.location + i, w); } \
 - (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { app_bind_bytes(_cb, &s, p, n, APP_STATIC, i); } \
 - (void)set##Name##AccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &s, a, 0, APP_STATIC, i, 0); } \
+- (void)set##Name##VisibleFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &s, t, 0, APP_STATIC, i, 0); } \
+- (void)set##Name##VisibleFunctionTables:(const id *)t withBufferRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &s, t[i], 0, APP_STATIC, r.location + i, 0); } \
+- (void)set##Name##IntersectionFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_table(self, _cb, &s, t, i); } \
+- (void)set##Name##IntersectionFunctionTables:(const id *)t withBufferRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_table(self, _cb, &s, t[i], r.location + i); } \
 - (void)set##Name##Texture:(id)t atIndex:(NSUInteger)i { app_bind_texture(_cb, &s, t, i); } \
 - (void)set##Name##Textures:(const id *)t withRange:(NSRange)r { \
     for (NSUInteger i = 0; i < r.length; i++) app_bind_texture(_cb, &s, t[i], r.location + i); } \
@@ -1819,10 +1872,20 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
 #include "malum_app_window.h"
 #include "malum_app_reflect.h"
 #include "malum_app_vfx.h"
+/* what two MTLLinkedFunctions hold, a render pipeline's for its vertex and its fragment stage */
+static id app_linked(id linked, id linked2) {
+    static const char *const lists[] = {"functions", "privateFunctions", "binaryFunctions"};
+    id all = [objc_getClass("NSMutableArray") array], sets[2] = {linked, linked2};
+    for (int k = 0; k < 6; k++) {
+        id list = sets[k / 3] ? app_o(sets[k / 3], lists[k % 3]) : nil;
+        for (NSUInteger i = 0; i < [list count]; i++)
+            if (k % 3 < 2 || [app_air([list objectAtIndex:i]) length]) [all addObject:[list objectAtIndex:i]];
+    }
+    return all;
+}
 /* a pipeline request: head, the stages' code, then the linked functions' */
-static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, id linked2, size_t *len, char *err, size_t n) {
+static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
-    static const char *const lists[] = {"functions", "privateFunctions"};
     struct ma_code c;
     memset(&c, 0, sizeof c);
     for (int i = 0; i < 2; i++) {
@@ -1842,26 +1905,22 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
             memcpy(b + at, [bc[i] bytes], [bc[i] length]);
             at += [bc[i] length];
         }
-    id sets[2] = {linked, linked2};   /* a render pipeline's: the vertex stage's and the fragment stage's */
-    for (int k = 0; k < 4; k++) {
-        id list = sets[k / 2] ? app_o(sets[k / 2], lists[k % 2]) : nil;
-        for (NSUInteger i = 0; i < [list count]; i++) {
-            id f = [list objectAtIndex:i], code = app_air(f);
-            if (![code length]) {
-                snprintf(err, n, "linked function %s (%s) has no AIR", [[f name] UTF8String], object_getClassName(f));
-                free(b);
-                return NULL;
-            }
-            struct ma_linked l = {(uint32_t)[code length], 0, {0}};
-            snprintf(l.name, sizeof l.name, "%s", [[f name] UTF8String]);
-            size_t to = headlen + ((at - headlen + 7) & ~7ul), need = to + sizeof l + l.len + 8;
-            if (need > room) b = realloc(b, room = need * 2);
-            memset(b + at, 0, to - at);
-            memcpy(b + to, &l, sizeof l);
-            memcpy(b + to + sizeof l, [code bytes], l.len);
-            at = to + sizeof l + l.len;
-            c.linked++;
+    for (NSUInteger i = 0; i < [linked count]; i++) {
+        id f = [linked objectAtIndex:i], code = app_air(f);
+        if (![code length]) {
+            snprintf(err, n, "linked function %s (%s) has no AIR", [[f name] UTF8String], object_getClassName(f));
+            free(b);
+            return NULL;
         }
+        struct ma_linked l = {(uint32_t)[code length], 0, {0}};
+        snprintf(l.name, sizeof l.name, "%s", [[f name] UTF8String]);
+        size_t to = headlen + ((at - headlen + 7) & ~7ul), need = to + sizeof l + l.len + 8;
+        if (need > room) b = realloc(b, room = need * 2);
+        memset(b + at, 0, to - at);
+        memcpy(b + to, &l, sizeof l);
+        memcpy(b + to + sizeof l, [code bytes], l.len);
+        at = to + sizeof l + l.len;
+        c.linked++;
     }
     memcpy(b + codeAt, &c, sizeof c);
     ((struct ma_cmd *)b)->len = (uint32_t)at;
@@ -1880,7 +1939,8 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
     p->_most = most;
     p->_label = [label copy];
     *idp = p->_id = app_id();
-    uint8_t *b = app_code(head, headlen, codeAt, vs, fs, linked, linked2, &len, err, sizeof err);
+    p->_linked = [app_linked(linked, linked2) retain];
+    uint8_t *b = app_code(head, headlen, codeAt, vs, fs, p->_linked, &len, err, sizeof err);
     int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, info, sizeof info) : 1;
     free(b);
     p->_info = info[0];
@@ -1975,6 +2035,12 @@ RAVYN_RESOLVE_FALLBACK
     for (NSUInteger i = 0; i < r.length; i++) [self put:b[i] kind:0 offset:o[i] at:r.location + i];
 }
 - (void)setAccelerationStructure:(id)a atIndex:(NSUInteger)i { [self put:a kind:0 offset:0 at:i]; }
+- (void)setVisibleFunctionTable:(id)t atIndex:(NSUInteger)i { [self put:t kind:0 offset:0 at:i]; }
+- (void)setVisibleFunctionTables:(const id *)t withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self put:t[i] kind:0 offset:0 at:r.location + i];
+}
+- (void)setIntersectionFunctionTable:(id)t atIndex:(NSUInteger)i { [self put:t kind:0 offset:0 at:i]; }
+- (void)setIntersectionFunctionTables:(const id *)t withRange:(NSRange)r { [self setVisibleFunctionTables:t withRange:r]; }
 - (void)setTexture:(id)t atIndex:(NSUInteger)i { [self put:t kind:1 offset:0 at:i]; }
 - (void)setTextures:(const id *)t withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self put:t[i] kind:1 offset:0 at:r.location + i];
@@ -2186,8 +2252,8 @@ RAVYN_RESOLVE_FALLBACK
 - (BOOL)isFloat32FilteringSupported { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
 - (BOOL)supportsQueryTextureLOD { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
-- (BOOL)supportsFunctionPointersFromRender { return NO; }
+- (BOOL)supportsFunctionPointers { return YES; }
+- (BOOL)supportsFunctionPointersFromRender { return YES; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
 /* without intersection functions, motion and curves; the renderer refuses shaders that use them */
