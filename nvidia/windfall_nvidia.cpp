@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// windfall-nvidia: brings up an Nvidia GA10x card (RTX 3060 first) without a driver. Linux only so far.
+// windfall-nvidia: brings up an Nvidia GA10x card (RTX 3060 first) without a driver, on Linux, or on macOS (Malum) with Windfall's
+// kernel part.
 // Usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-nvidia COMMAND
 //   identify              the chip, its VRAM and whether firmware is loaded; only reads
 //   save-rom FILE         the VBIOS from the card's flash; only reads
@@ -8,7 +9,7 @@
 //                         starts the GSP firmware, prints what it says about the card, and stops it again
 //   compute FWDIR [--hold SECONDS] [--logs DIR]
 //                         the same, and in between runs a compute shader and checks its results
-// start and compute need WINDFALL_HUGE: a directory with a hugetlbfs of 2 MiB pages, about 90 MiB free (test-linux.sh makes one).
+// On macOS WINDFALL_PCI can be left out. On Linux start and compute need WINDFALL_HUGE: a directory with a hugetlbfs of 2 MiB pages, about 90 MiB free (test-linux.sh makes one).
 #include "compute.hpp"
 #include "gsp.hpp"
 
@@ -26,6 +27,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#elif defined(WINDFALL_MALUM)
+#include "malum_iokit.h"
+#include "kext_bus.hpp"
 #endif
 
 using namespace windfall::nvidia;
@@ -66,9 +70,11 @@ int check_files(const char *rom, const char *dir) {
     return 0;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(WINDFALL_MALUM)
 volatile sig_atomic_t interrupted;
+#endif
 
+#ifdef __linux__
 class SysfsBus final : public Bus {
 public:
     SysfsBus() {
@@ -232,19 +238,32 @@ private:
     size_t used_ = 0;
 };
 
-int print_identity(SysfsBus &bus) {
+using CardBus = SysfsBus;
+#elif defined(WINDFALL_MALUM)
+using CardBus = KextBus;
+#endif
+
+#if defined(__linux__) || defined(WINDFALL_MALUM)
+int print_identity(CardBus &bus) {
     const Identity id = identify(bus);
     printf("PCI ID %04x:%04x rev %02x, subsystem %04x:%04x, BAR0 0x%" PRIx64 ", BAR1 0x%" PRIx64 "\n", bus.info.id & 0xffff, bus.info.id >> 16,
            bus.info.revision, bus.info.subsystem & 0xffff, bus.info.subsystem >> 16, bus.info.bar0, bus.info.bar1);
     printf("chip 0x%x (%s), boot register 0x%08x\n", id.chipset, id.name ? id.name : "not a GA10x", id.boot0);
     if (!id.name) return 1;
+#ifdef __linux__ // kext_bus.hpp gets all of this from the registers
+    const auto config = [&](uint32_t at) { return bus.rd32(0x88000 + at); };
+    const auto bar = [&](uint32_t at) { return uint64_t(config(at + 4)) << 32 | (config(at) & ~15u); };
+    const bool same = config(0) == bus.info.id && (config(8) & 0xff) == bus.info.revision && config(0x2c) == bus.info.subsystem &&
+                      (config(0x10) & ~15u) == bus.info.bar0 && bar(0x14) == bus.info.bar1 && bar(0x1c) == bus.info.bar3;
+    printf("the PCI configuration in the registers %s\n", same ? "is the same" : "DIFFERS");
+#endif
     printf("the card's boot firmware %s, %" PRIu64 " MiB of VRAM\n", id.booted ? "has finished" : "has NOT finished", id.vram >> 20);
     if (id.wpr2High) printf("GSP firmware is loaded: VRAM 0x%" PRIx64 " to 0x%" PRIx64 " is protected\n", id.wpr2Low, id.wpr2High);
     else printf("no GSP firmware is loaded\n");
     return id.booted ? 0 : 1;
 }
 
-void compute(SysfsBus &bus, Gsp &gsp, const StaticInfo &info) {
+void compute(CardBus &bus, Gsp &gsp, const StaticInfo &info) {
     const auto timed = [&](const char *what, auto f) {
         const uint64_t begin = bus.now_us();
         f();
@@ -263,7 +282,7 @@ void compute(SysfsBus &bus, Gsp &gsp, const StaticInfo &info) {
 
 int start(const std::string &dir, double hold, const char *logs, bool withCompute) {
     const Firmware fw = read_firmware(dir);
-    SysfsBus bus;
+    CardBus bus;
     if (print_identity(bus)) return 1;
     auto rom = read_rom(bus);
     struct sigaction action {};
@@ -298,7 +317,7 @@ int start(const std::string &dir, double hold, const char *logs, bool withComput
             printf("%s\n", e.what());
         }
     }
-    printf(clean ? "stopped, the card is as it was\n" : "NOT stopped cleanly: reset the card before the next start\n");
+    printf(clean ? "stopped, the card is as it was\n" : "NOT stopped cleanly: reset the card (or restart the machine) before the next start\n");
     printf(good && clean ? "PASS\n" : "FAIL\n");
     return good && clean ? 0 : 1;
 }
@@ -314,13 +333,13 @@ int usage() {
 int main(int argc, char **argv) try {
     const std::string command = argc > 1 ? argv[1] : "";
     if (command == "check" && argc == 4) return check_files(argv[2], argv[3]);
-#ifdef __linux__
+#if defined(__linux__) || defined(WINDFALL_MALUM)
     if (command == "identify" && argc == 2) {
-        SysfsBus bus;
+        CardBus bus;
         return print_identity(bus);
     }
     if (command == "save-rom" && argc == 3) {
-        SysfsBus bus;
+        CardBus bus;
         const auto rom = read_rom(bus);
         write_file(argv[2], rom.data(), rom.size());
         printf("%zu bytes in %s\n", rom.size(), argv[2]);

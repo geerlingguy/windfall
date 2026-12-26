@@ -850,6 +850,9 @@ void model_name(char *out, uint16_t device, uint8_t revision) {
     for (const auto &n : kName)
         if (n[0] == revision && device == kDevice[n[1] >> 5]) suffix = kSuffix[n[1] & 0x1f];
     const char *prefix = "AMD Radeon ";
+#if WF_HOST_CAPS & WF_CAP_IDS
+    if (device == 0x2503 || device == 0x2504) prefix = "NVIDIA GeForce ", suffix = "RTX 3060"; // nvidia/README.md
+#endif
     while (*prefix) *out++ = *prefix++;
     while ((*out++ = *suffix++)) {}
 }
