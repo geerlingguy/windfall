@@ -26,7 +26,7 @@ typedef unsigned char Boolean;
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #endif
-typedef struct { NSUInteger location, length; } NSRange;
+typedef struct _NSRange { NSUInteger location, length; } NSRange;
 #define kCFStringEncodingUTF8 0x08000100u
 #define CFSTR(s) ((CFStringRef)__builtin___CFStringMakeConstantString("" s ""))
 #define NS_ENUM(type, name) type name; enum
