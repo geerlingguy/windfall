@@ -1944,11 +1944,11 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     _end = app_now();
     __atomic_store_n(&_status, _error ? 5 : 4, __ATOMIC_RELEASE);
     [self busy:-1];
-    _queue->_on[0] = NULL;
+    _queue->_on[0] = 0;
     dispatch_async(_queue->_tell, ^{
         _thread = _queue->_on[1] = pthread_self();
         app_tell(self, &_completed);
-        _queue->_on[1] = NULL;
+        _queue->_on[1] = 0;
         __atomic_store_n(&_done, 1, __ATOMIC_RELEASE);
         os_sync_wake_by_address_all(&_done, 4, 0);
     });
