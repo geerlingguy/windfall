@@ -130,6 +130,9 @@ struct obj {
     int tiles;               /* cs is a tile function */
     struct rwa_render *rp;
     struct rwa_render_info ri;
+    struct obj *run[2];      /* a mesh pipeline's object and mesh function */
+    int meshes;              /* ... or it is one of them */
+    int raster;
     struct rwa_render_shape rs;
     uint32_t tess;           /* MA_TESS */
     struct rwa_texture_decl *decl[2];
@@ -187,10 +190,10 @@ static int settle(void) {
 }
 /* before the CPU touches what the renderer may still use; with copies it touches only the app's side */
 static int settle_in_place(void) { return copies ? 0 : settle(); }
-static void drop(uint32_t id) {
-    struct obj *o = id < n_objs ? objs[id] : NULL;
+static void forget(struct obj *o) {
     if (!o) return;
-    settle_in_place();
+    forget(o->run[0]);
+    forget(o->run[1]);
     if (o->buf) rwa_buffer_destroy(o->buf);
     if (o->tex) rwa_texture_destroy(o->tex);
     if (o->smp) rwa_sampler_destroy(o->smp);
@@ -205,6 +208,12 @@ static void drop(uint32_t id) {
     free(o->own);
     free(o->held);
     free(o);
+}
+static void drop(uint32_t id) {
+    struct obj *o = id < n_objs ? objs[id] : NULL;
+    if (!o) return;
+    settle_in_place();
+    forget(o);
     objs[id] = NULL;
 }
 
@@ -327,7 +336,7 @@ struct bound {
 };
 /* streams: the buffer indices the vertex descriptor fetches from, which are not arguments */
 static struct rwa_buffer *cells(void);
-static struct rwa_buffer *patches; /* the vertex stage's AIR_PATCHES_BUFFER, during a draw of patches */
+static struct rwa_buffer *patches; /* AIR_PATCHES_BUFFER or AIR_MESH_BUFFER, during a draw of patches or meshes */
 static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsigned streams, struct bound *b,
                 struct rwa_bindings *out, int dry) {
     memset(b, 0, sizeof *b);
@@ -351,8 +360,9 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
         }
     }
     if (p->uses[stage] >> MA_BUFS & 1) {
-        b->buf[MA_BUFS] = b->tab[MA_BUFS].buffer = dry ? zeros() : stage || p->cs ? cells() : patches;
-        if (!b->buf[MA_BUFS]) return stage || p->cs ? -1 : bad("a draw with a function for patches");
+        const int pass_wide = stage || (p->cs && !p->meshes);
+        b->buf[MA_BUFS] = b->tab[MA_BUFS].buffer = dry ? zeros() : pass_wide ? cells() : patches;
+        if (!b->buf[MA_BUFS]) return pass_wide ? -1 : bad("a draw with a function for patches or meshes");
     }
     for (unsigned i = 0; i < p->decls[stage]; i++) {
         const struct rwa_texture_decl *d = &p->decl[stage][i];
@@ -446,13 +456,11 @@ static int answer(const void *p, size_t n) {
     ctl->out_len = (uint32_t)n;
     return 0;
 }
-/* the pipeline of a kernel, or with formats of a tile function; bytes: what follows the command */
-static int kernel_pipe(uint32_t id, struct ma_code c, const struct ma_stage_in *staged, const uint32_t *formats, const uint8_t *bytes,
-                       const uint8_t *end) {
+/* the pipeline of a kernel, with formats of a tile function, or an object or mesh function; bytes: its code */
+static int kernel_code(struct obj *o, struct ma_code c, const struct ma_stage_in *staged, const uint32_t *formats, const uint8_t *bytes,
+                       const uint8_t *end, struct ma_pipe_info *r) {
     c.vs[127] = c.fs[127] = 0;
     c.fs_len = 0;
-    struct obj *o = put(id, K_COMPUTE);
-    if (!o) return bad("a pipeline ID in use");
     double t = now_ms();
     if (take_code(o, &c, bytes, end)) return -1;
     snprintf(named, sizeof named, "kernel %s", o->name);
@@ -469,9 +477,18 @@ static int kernel_pipe(uint32_t id, struct ma_code c, const struct ma_stage_in *
     if (rwa_compute_cell_bytes(o->cs) > cell_bytes) cell_bytes = rwa_compute_cell_bytes(o->cs);
     o->uses[0] = rwa_compute_buffers(o->cs, 0), o->writes[0] = rwa_compute_buffers(o->cs, 1);
     printf("kernel %s: %.0f ms, %u buffers, %u textures\n", o->name, now_ms() - t, o->ci.buffers, o->decls[0]);
-    struct ma_pipe_info r = {o->ci.max_threads_per_group, o->ci.thread_execution_width, o->ci.static_shared_bytes,
-                             o->ci.argbuf_mask};
-    return answer(&r, sizeof r);
+    *r = (struct ma_pipe_info){o->ci.max_threads_per_group, o->ci.thread_execution_width, o->ci.static_shared_bytes,
+                               o->ci.argbuf_mask};
+    struct rwa_mesh_info mesh;
+    if (rwa_compute_mesh(o->cs, &mesh) != o->meshes) return bad("a function of another kind than its pipeline");
+    return 0;
+}
+static int kernel_pipe(uint32_t id, struct ma_code c, const struct ma_stage_in *staged, const uint32_t *formats, const uint8_t *bytes,
+                       const uint8_t *end) {
+    struct ma_pipe_info r;
+    struct obj *o = put(id, K_COMPUTE);
+    if (!o) return bad("a pipeline ID in use");
+    return kernel_code(o, c, staged, formats, bytes, end, &r) ? -1 : answer(&r, sizeof r);
 }
 static int compute_pipe(const struct ma_compute_pipe *m, const uint8_t *end) {
     return kernel_pipe(m->id, m->code, m->staged ? &m->in : NULL, NULL, (const uint8_t *)(m + 1), end);
@@ -479,13 +496,11 @@ static int compute_pipe(const struct ma_compute_pipe *m, const uint8_t *end) {
 static int tile_pipe(const struct ma_tile_pipe *m, const uint8_t *end) {
     return kernel_pipe(m->id, m->code, NULL, m->format, (const uint8_t *)(m + 1), end);
 }
-static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
+static int render_code(struct obj *o, const struct ma_render_pipe *m, const uint8_t *bytes, const uint8_t *end) {
     struct ma_code c = m->code;
     c.vs[127] = c.fs[127] = 0;
-    struct obj *o = put(m->id, K_RENDER);
-    if (!o) return bad("a pipeline ID in use");
     double t = now_ms();
-    if (take_code(o, &c, (const uint8_t *)(m + 1), end)) return -1;
+    if (take_code(o, &c, bytes, end)) return -1;
     snprintf(named, sizeof named, "pipeline %s", o->name);
     o->tess = m->tess;
     struct rwa_render_shape *s = &o->rs;
@@ -510,14 +525,41 @@ static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
     }
     const uint8_t *fs = c.fs_len ? o->code + c.vs_len : NULL;
     o->rp = rwa_render_create(dev, o->code, c.vs_len, entry(c.vs), fs, c.fs_len, fs ? entry(c.fs) : NULL, s, &o->ri, why, sizeof why);
-    if (!o->rp || declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
+    if (!o->rp) return -1;
+    if (rwa_render_draws_mesh(o->rp) != !!o->run[1]) return bad("a function of another kind than its pipeline");
+    if (!o->run[1] && declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
     if (fs && declare(o, 1, fs, c.fs_len, entry(c.fs))) return -1;
     for (int st = 0; st < 2; st++)
         o->uses[st] = rwa_render_buffers(o->rp, st, 0), o->writes[st] = rwa_render_buffers(o->rp, st, 1);
     if (rwa_render_cell_bytes(o->rp) > cell_bytes) cell_bytes = rwa_render_cell_bytes(o->rp);
     printf("pipeline %s: %.0f ms\n", o->name, now_ms() - t);
+    return 0;
+}
+static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
     struct ma_pipe_info r = {0};
-    return answer(&r, sizeof r);
+    struct obj *o = put(m->id, K_RENDER);
+    if (!o) return bad("a pipeline ID in use");
+    return render_code(o, m, (const uint8_t *)(m + 1), end) ? -1 : answer(&r, sizeof r);
+}
+static int mesh_pipe(const struct ma_mesh_pipe *m, const uint8_t *end) {
+    const uint8_t *at = (const uint8_t *)(m + 1);
+    struct ma_pipe_info r[2] = {{0}};
+    if (m->object_bytes > (size_t)(end - at)) return bad("cut-off code");
+    const uint8_t *rest = at + m->object_bytes;
+    struct obj *o = put(m->r.id, K_RENDER);
+    if (!o) return bad("a pipeline ID in use");
+    for (int i = m->object_bytes ? 0 : 1; i < 2; i++) {
+        struct obj *f = o->run[i] = calloc(1, sizeof *f);
+        if (!f) return bad("out of memory");
+        f->kind = K_COMPUTE;
+        f->meshes = 1;
+        struct rwa_mesh_info info;
+        if (i ? kernel_code(f, m->r.code, NULL, NULL, rest, end, &r[i]) : kernel_code(f, m->object, NULL, NULL, at, rest, &r[i])) return -1;
+        rwa_compute_mesh(f->cs, &info);
+        if (info.object == i) return bad("a function of another kind than its pipeline");
+    }
+    o->raster = m->raster;
+    return (m->raster && render_code(o, &m->r, rest, end)) ? -1 : answer(r, sizeof r);
 }
 
 /* ---- what an argument buffer leads to, and visibility results ---- */
@@ -825,7 +867,7 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
 static int warm_wait(const struct ma_draw *m);
 static int draw(const struct ma_draw *m) {
     struct obj *p = get(m->pipe, K_RENDER);
-    if (!p || !p->rp) return bad("a draw without its pipeline");
+    if (!p || !p->rp || p->run[1]) return bad("a draw without its pipeline");
     snprintf(named, sizeof named, "draw with %s", p->name);
     if (warm_wait(m)) return -1;
     static struct prep w;
@@ -1064,6 +1106,157 @@ static int tessellate(const struct ma_patches *m) {
     p_tess_destroy(t);
     return rc;
 }
+/* ---- meshes ----
+ * An object function and a mesh function run as kernels that leave their output in a buffer (AIR_MESH_BUFFER), laid out here; the
+ * processor reads what an object function launches in between. Then a vertex function made from the mesh function draws it. */
+#define MESH_BYTES (16u << 20) /* of output in one buffer */
+#define ALIGN16(n) (((n) + 15) & ~(size_t)15)
+struct row { /* threadgroups of one grid, dispatched together */
+    size_t at, records;
+    uint32_t first, count, grid[3], threads[3];
+    const uint8_t *payload;
+    size_t payload_bytes;
+};
+static struct row rows[1024];
+static unsigned n_rows;
+static size_t row_bytes;
+static uint64_t grid_of(const uint32_t n[3]) { return n[0] && n[1] && n[2] ? (uint64_t)n[0] * n[1] > 1u << 22 ? ~0ull : (uint64_t)n[0] * n[1] * n[2] : 0; }
+/* rows that take no more than one buffer; returns the row's bytes */
+static size_t row_size(const struct rwa_mesh_info *f, struct row *r, uint64_t left) {
+    r->records = 4 * 12 + ALIGN16(f->object ? 0 : r->payload_bytes > f->payload_bytes ? r->payload_bytes : f->payload_bytes);
+    const uint64_t most = r->records < MESH_BYTES ? (MESH_BYTES - r->records) / f->record_bytes : 1;
+    r->count = (uint32_t)(left < most ? left : most ? most : 1);
+    return r->records + (size_t)r->count * f->record_bytes;
+}
+static void lay_out(uint8_t *to, const struct rwa_mesh_info *f, const struct row *r) {
+    const uint32_t head[12] = {(uint32_t)r->records, 48, r->first, 0, r->grid[0], r->grid[1], r->grid[2], 0,
+                               r->threads[0], r->threads[1], r->threads[2], 0};
+    to += r->at;
+    memcpy(to, head, sizeof head);
+    memset(to + sizeof head, 0, r->records - sizeof head);
+    if (r->payload) memcpy(to + sizeof head, r->payload, r->payload_bytes);
+    for (uint32_t i = 0; i < r->count; i++) memset(to + r->records + (size_t)i * f->record_bytes, 0, f->clear_bytes);
+}
+static struct rwa_buffer *mesh_buffer(size_t bytes, uint8_t **to) {
+    struct rwa_buffer *b = rwa_buffer_create(dev, bytes, why, sizeof why);
+    *to = b ? rwa_buffer_map(b) : NULL;
+    if (b && !*to) {
+        rwa_buffer_destroy(b);
+        bad("a buffer for meshes that cannot be mapped");
+    }
+    return *to ? b : NULL;
+}
+static int run_rows(struct obj *f, const struct ma_stage *s, struct rwa_buffer *b, const struct row *r, unsigned n, const uint32_t size[3]) {
+    struct bound a;
+    struct rwa_bindings in;
+    patches = b;
+    int rc = bind(s, f, 0, 0, &a, &in, 0);
+    patches = NULL;
+    for (unsigned i = 0; i < n && !rc; i++) {
+        a.tab[MA_BUFS].offset = r[i].at;
+        pending = 1;
+        rc = rwa_dispatch_buffers(f->cs, &in, a.tab, MA_BUFS + 1, (const unsigned[3]){r[i].count, 1, 1}, size, why, sizeof why);
+    }
+    return rc;
+}
+/* runs the mesh function for the rows so far and draws what it made */
+static int draw_rows(const struct ma_meshes *m, struct obj *p, const struct rwa_mesh_info *f) {
+    uint8_t *to;
+    if (!n_rows) return 0;
+    struct rwa_buffer *b = mesh_buffer(row_bytes, &to);
+    if (!b) return -1;
+    for (unsigned i = 0; i < n_rows; i++) lay_out(to, f, &rows[i]);
+    int rc = run_rows(p->run[1], &m->d.v, b, rows, n_rows, m->mesh_size);
+    if (!rc && p->rp) {
+        static struct prep w;
+        struct ma_draw d = m->d;
+        d.prim = f->corners == 1 ? 0 : f->corners == 2 ? 1 : 3;
+        d.start = d.base_vertex = d.base_instance = d.index = d.indirect = 0;
+        d.count = f->corners, d.instances = 1, d.index_type = ~0u;
+        patches = b;
+        rc = prepare(&d, &pass, p, 0, &w);
+        patches = NULL;
+        for (unsigned i = 0; i < n_rows && !rc; i++) {
+            w.v.tab[MA_BUFS].offset = rows[i].at;
+            w.d.vertex_count = rows[i].count * f->primitives * f->corners;
+            pending = 1;
+            rc = rwa_render_draw(p->rp, &w.d, why, sizeof why);
+        }
+    }
+    rwa_buffer_destroy(b); /* the card keeps it until it has drawn */
+    n_rows = 0, row_bytes = 0;
+    return rc < 0 ? -1 : 0;
+}
+static int mesh_grid(const struct ma_meshes *m, struct obj *p, const struct rwa_mesh_info *f, const uint32_t groups[3], const uint32_t threads[3],
+                     const uint8_t *payload, size_t payload_bytes) {
+    const uint64_t n = grid_of(groups);
+    if (n > 1u << 22) return bad("a grid of meshes that is too large");
+    for (uint64_t at = 0; at < n;) {
+        struct row r = {.first = (uint32_t)at, .payload = payload, .payload_bytes = payload_bytes};
+        memcpy(r.grid, groups, sizeof r.grid);
+        memcpy(r.threads, threads, sizeof r.threads);
+        const size_t bytes = row_size(f, &r, n - at);
+        if ((n_rows == sizeof rows / sizeof *rows || (n_rows && row_bytes + bytes > MESH_BYTES)) && draw_rows(m, p, f)) return -1;
+        r.at = row_bytes;
+        rows[n_rows++] = r;
+        row_bytes += (bytes + 255) & ~(size_t)255;
+        at += r.count;
+    }
+    return 0;
+}
+static int meshes(const struct ma_meshes *m) {
+    struct obj *p = get(m->d.pipe, K_RENDER);
+    if (!p || !p->run[1] || (p->raster && !p->rp)) return bad("a draw of meshes without its pipeline");
+    struct obj *object = p->run[0];
+    snprintf(named, sizeof named, "draw of meshes with %s", p->run[1]->name);
+    uint32_t grid[3], threads[3];
+    const uint32_t *size = object ? m->object_size : m->mesh_size;
+    if (!grid_of(m->mesh_size) || !grid_of(size)) return bad("a threadgroup without threads");
+    memcpy(grid, m->grid, sizeof grid);
+    if (settle_in_place()) return -1;
+    if (m->d.indirect) {
+        uint64_t n;
+        const uint8_t *a = readable(m->d.indirect, m->d.indirect_offset, &n);
+        if (n < sizeof grid) return bad("indirect arguments past their buffer");
+        memcpy(grid, a, sizeof grid);
+    }
+    for (int i = 0; i < 3; i++) {
+        threads[i] = m->threads ? grid[i] : grid[i] * size[i];
+        if (m->threads) grid[i] = (uint32_t)(((uint64_t)grid[i] + size[i] - 1) / size[i]);
+    }
+    struct rwa_mesh_info f, o;
+    rwa_compute_mesh(p->run[1]->cs, &f);
+    n_rows = 0, row_bytes = 0;
+    if (!object) return mesh_grid(m, p, &f, grid, threads, NULL, 0) ? -1 : draw_rows(m, p, &f);
+
+    rwa_compute_mesh(object->cs, &o);
+    for (unsigned i = 0; i < 8; i++)
+        if (m->tgmem[i]) rwa_threadgroup_memory_at(object->cs, i, m->tgmem[i]);
+    const uint64_t n = grid_of(grid);
+    if (n > 1u << 22) return bad("a grid of objects that is too large");
+    int rc = 0;
+    for (uint64_t at = 0; at < n && !rc;) {
+        struct row r = {.first = (uint32_t)at};
+        uint8_t *to;
+        memcpy(r.grid, grid, sizeof grid);
+        memcpy(r.threads, threads, sizeof threads);
+        struct rwa_buffer *b = mesh_buffer(row_size(&o, &r, n - at), &to);
+        if (!b) return -1;
+        lay_out(to, &o, &r);
+        rc = run_rows(object, &m->object, b, &r, 1, m->object_size) || settle() ? -1 : 0;
+        for (uint32_t i = 0; i < r.count && !rc; i++) {
+            const uint8_t *record = to + r.records + (size_t)i * o.record_bytes;
+            uint32_t launch[3], all[3];
+            memcpy(launch, record, sizeof launch);
+            for (int k = 0; k < 3; k++) all[k] = launch[k] * m->mesh_size[k];
+            if (grid_of(launch)) rc = mesh_grid(m, p, &f, launch, all, record + 16, o.payload_bytes);
+        }
+        if (!rc) rc = draw_rows(m, p, &f); /* the payloads are in this buffer */
+        rwa_buffer_destroy(b);
+        at += r.count;
+    }
+    return rc;
+}
 /* ---- indirect command buffers ---- */
 static uint64_t offset_of(const struct ma_pointer *p) { return (uint64_t)p->offset[1] << 32 | p->offset[0]; }
 static void commanded(struct ma_bind *to, const struct ma_pointer *from, uint32_t n) {
@@ -1098,6 +1291,22 @@ static int one_command(const struct ma_execute *m, const struct ma_commands *h, 
     struct ma_draw *d = &x.d;
     d->h.len = sizeof *d;
     if (pipe) d->pipe = pipe;
+    if (c->kind >= MA_MESH_THREADGROUPS) {
+        static struct ma_meshes y;
+        y = (struct ma_meshes){.d = *d, .threads = c->kind == MA_MESH_THREADS, .object = m->object};
+        y.d.v = m->mesh;
+        y.d.indirect = 0;
+        memcpy(y.grid, c->mesh.grid, sizeof y.grid);
+        memcpy(y.object_size, c->mesh.object_size, sizeof y.object_size);
+        memcpy(y.mesh_size, c->mesh.mesh_size, sizeof y.mesh_size);
+        for (int i = 0; i < 8; i++) y.tgmem[i] = c->tgmem[i] ? c->tgmem[i] : m->tgmem[i];
+        if (own) {
+            commanded(y.d.v.buf, c->buf, h->buffers[0]);
+            commanded(y.d.f.buf, c->buf + h->buffers[0], h->buffers[1]);
+            commanded(y.object.buf, c->buf + h->buffers[0] + h->buffers[1], h->objects);
+        }
+        return meshes(&y);
+    }
     if (own) commanded(d->v.buf, c->buf, h->buffers[0]), commanded(d->f.buf, c->buf + h->buffers[0], h->buffers[1]);
     d->instances = c->draw.instances;
     d->base_instance = c->draw.base_instance;
@@ -1146,8 +1355,8 @@ static int execute(const struct ma_execute *m) {
         memcpy(range, r, sizeof range);
     }
     memcpy(&h, o->p, sizeof h);
-    if (h.buffers[0] > MA_BUFS || h.buffers[1] > MA_BUFS ||
-        h.stride < sizeof(struct ma_command) + (h.buffers[0] + h.buffers[1]) * sizeof(struct ma_pointer) || h.stride > 4096 ||
+    if (h.buffers[0] > MA_BUFS || h.buffers[1] > MA_BUFS || h.objects > MA_BUFS ||
+        h.stride < sizeof(struct ma_command) + (h.buffers[0] + h.buffers[1] + h.objects) * sizeof(struct ma_pointer) || h.stride > 4096 ||
         (uint64_t)h.count * h.stride > o->size - sizeof h)
         return bad("a broken indirect command buffer");
     int rc = 0;
@@ -1155,7 +1364,7 @@ static int execute(const struct ma_execute *m) {
     for (uint32_t i = 0; i < range[1] && (uint64_t)range[0] + i < h.count; i++) {
         memcpy(one, o->p + sizeof h + (size_t)(range[0] + i) * h.stride, h.stride);
         const struct ma_command *c = (const void *)one;
-        if (c->kind > MA_INDEXED_PATCH) rc = bad("an indirect command of no kind");
+        if (c->kind > MA_MESH_THREADS) rc = bad("an indirect command of no kind");
         else if (c->kind && one_command(m, &h, c)) rc = -1;
     }
     return rc;
@@ -1707,7 +1916,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_TILE] = sizeof(struct ma_tile), [MA_RAYS] = sizeof(struct ma_rays), [MA_RAYS_BUILD] = sizeof(struct ma_rays_build),
         [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size),
         [MA_REFLECT] = sizeof(struct ma_args), [MA_PATCHES] = sizeof(struct ma_patches),
-        [MA_EXECUTE] = sizeof(struct ma_execute)};
+        [MA_EXECUTE] = sizeof(struct ma_execute), [MA_MESH_PIPE] = sizeof(struct ma_mesh_pipe),
+        [MA_MESHES] = sizeof(struct ma_meshes)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1777,6 +1987,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_DRAW: return draw(v);
     case MA_PATCHES: return tessellate(v);
     case MA_EXECUTE: return execute(v);
+    case MA_MESH_PIPE: return mesh_pipe(v, end);
+    case MA_MESHES: return meshes(v);
     case MA_TEX_WRITE:
     case MA_TEX_READ: return tex_io(v, end);
     case MA_END: {

@@ -27,7 +27,7 @@
 }
 - (BOOL)sameAs:(MalumAppIndirect *)o { /* apart from how many commands */
     const uint32_t *a = (const uint32_t *)_mem, *b = (const uint32_t *)o->_mem;
-    return a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+    return a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[5] == b[5];
 }
 - (void)resetWithRange:(NSRange)r {
     NSRange b = [self bytesOf:r];
@@ -45,18 +45,21 @@
 - (id)indirectComputeCommandAtIndex:(NSUInteger)i { return [self command:"MalumAppComputeCommand" at:i]; }
 @end
 static id app_indirect(MalumAppDevice *dev, id d, NSUInteger count, NSUInteger options) {
-    const int compute = (app_u(d, "commandTypes", 0) & 96) != 0; /* concurrent dispatches */
-    NSUInteger n[2] = {app_u(d, compute ? "maxKernelBufferBindCount" : "maxVertexBufferBindCount", 0),
-                       compute ? 0 : app_u(d, "maxFragmentBufferBindCount", 0)};
-    for (int i = 0; i < 2; i++)
-        if (n[i] > MA_BUFS) n[i] = MA_BUFS;
-    if (app_b(d, "inheritBuffers")) n[0] = n[1] = 0;
-    const NSUInteger stride = sizeof(struct ma_command) + (n[0] + n[1]) * sizeof(struct ma_pointer);
+    const NSUInteger kinds = app_u(d, "commandTypes", 0);
+    const int compute = (kinds & 96) != 0, mesh = (kinds & 384) != 0; /* concurrent dispatches; draws of meshes */
+    const int own = !app_b(d, "inheritBuffers");
+    /* the vertex, kernel or mesh function's buffers, the fragment function's and the object function's */
+    NSUInteger n[3] = {app_u(d, compute ? "maxKernelBufferBindCount" : "maxVertexBufferBindCount", 0),
+                       compute ? 0 : app_u(d, "maxFragmentBufferBindCount", 0), mesh ? app_u(d, "maxObjectBufferBindCount", 0) : 0};
+    const NSUInteger meshes = mesh ? app_u(d, "maxMeshBufferBindCount", 0) : 0;
+    if (n[0] < meshes) n[0] = meshes;
+    for (int i = 0; i < 3; i++) n[i] = own ? n[i] < MA_BUFS ? n[i] : MA_BUFS : 0;
+    const NSUInteger stride = sizeof(struct ma_command) + (n[0] + n[1] + n[2]) * sizeof(struct ma_pointer);
     if (!count || count > (1ul << 30) / stride) return app_log("app: no indirect command buffer of %lu commands", count), nil;
     MalumAppIndirect *b = app_buffer_of(objc_getClass("MalumAppIndirect"), dev, sizeof(struct ma_commands) + count * stride, options);
     if (b)
         *(struct ma_commands *)b->_mem = (struct ma_commands){.count = (uint32_t)count, .stride = (uint32_t)stride,
-            .buffers = {(uint32_t)n[0], (uint32_t)n[1]}, .inherit = (app_b(d, "inheritBuffers") ? MA_INHERIT_BUFFERS : 0) |
+            .buffers = {(uint32_t)n[0], (uint32_t)n[1]}, .objects = (uint32_t)n[2], .inherit = (own ? 0 : MA_INHERIT_BUFFERS) |
                                                                     (app_b(d, "inheritPipelineState") ? MA_INHERIT_PIPELINE : 0)};
     return b;
 }
@@ -70,7 +73,8 @@ static struct ma_pointer app_pointer(MalumAppBuffer *b, NSUInteger o, uint32_t s
 - (void)reset { memset(_c, 0, [_in head]->stride); }
 - (void)bind:(id)b offset:(NSUInteger)o stride:(uint32_t)t at:(NSUInteger)i of:(int)stage {
     const struct ma_commands *h = [_in head];
-    if (i < h->buffers[stage]) _c->buf[i + (stage ? h->buffers[0] : 0)] = app_pointer(b, o, t);
+    const uint32_t n[3] = {h->buffers[0], h->buffers[1], h->objects}, at[3] = {0, n[0], n[0] + n[1]};
+    if (i < n[stage]) _c->buf[at[stage] + i] = app_pointer(b, o, t);
 }
 - (void)setBarrier { _c->barrier = 1; }
 - (void)clearBarrier { _c->barrier = 0; }
@@ -121,6 +125,24 @@ static struct ma_pointer app_pointer(MalumAppBuffer *b, NSUInteger o, uint32_t s
         tessellationFactorBuffer:f tessellationFactorBufferOffset:fo tessellationFactorBufferInstanceStride:fs];
     _c->kind = MA_INDEXED_PATCH;
     _c->indices = app_pointer(x, xo, 0);
+}
+- (void)setMeshBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self bind:b offset:o stride:0 at:i of:0]; }
+- (void)setObjectBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self bind:b offset:o stride:0 at:i of:2]; }
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _c->tgmem[i] = (uint32_t)n; }
+- (void)meshes:(uint32_t)kind of:(MTLSize)g object:(MTLSize)o mesh:(MTLSize)m {
+    const NSUInteger v[9] = {g.width, g.height, g.depth, o.width, o.height, o.depth, m.width, m.height, m.depth};
+    for (int i = 0; i < 3; i++) {
+        _c->mesh.grid[i] = (uint32_t)v[i];
+        _c->mesh.object_size[i] = (uint32_t)v[3 + i];
+        _c->mesh.mesh_size[i] = (uint32_t)v[6 + i];
+    }
+    _c->kind = kind;
+}
+- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    [self meshes:MA_MESH_THREADGROUPS of:g object:o mesh:m];
+}
+- (void)drawMeshThreads:(MTLSize)t threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    [self meshes:MA_MESH_THREADS of:t object:o mesh:m];
 }
 @end
 

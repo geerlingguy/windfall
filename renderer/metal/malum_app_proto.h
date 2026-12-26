@@ -61,7 +61,9 @@ enum {
     MA_REFLECT, /* a function's arguments: a struct ma_args without its index; the reply is struct ma_reflected */
     MA_PATCHES, /* draw patches */
     MA_EXECUTE, /* the commands of an indirect command buffer */
-    MA_LAST = MA_EXECUTE,
+    MA_MESH_PIPE, /* a mesh pipeline: the reply is a compute pipeline's, for the object and the mesh function */
+    MA_MESHES,  /* draw with one */
+    MA_LAST = MA_MESHES,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -106,6 +108,9 @@ struct ma_render_pipe {
     struct { uint32_t stride, step, rate; } layout[31];
     struct ma_code code;
 };
+/* A mesh pipeline: object_bytes of code follow, the object function's or none, padded to 8, and then what follows a
+ * struct ma_render_pipe, with the mesh function in the vertex function's place. raster: 0 for a pipeline that only runs. */
+struct ma_mesh_pipe { struct ma_cmd h; uint32_t raster, object_bytes; struct ma_code object; struct ma_render_pipe r; };
 /* replies to a pipeline */
 struct ma_pipe_info { uint32_t max_threads, width, tgmem, argbufs; };
 /* len bytes of code follow; the reply is Metal's reflection record */
@@ -202,20 +207,29 @@ struct ma_patches {
     float scale;
     uint64_t patch_offset, factor_offset, instance_stride;
 };
+/* A draw of meshes: v is the mesh function's stage, prim, start, count and the indices say nothing, and the indirect buffer
+ * holds the grid. The grid is of threadgroups or with `threads` of threads, the object function's if there is one. */
+struct ma_meshes {
+    struct ma_draw d;
+    uint32_t grid[3], threads, object_size[3], mesh_size[3], tgmem[8], pad[2]; /* tgmem: the object function's */
+    struct ma_stage object;
+};
 /* the same settings for draws of patches out of an indirect command buffer. step: MTLTessellationFactorStepFunction; partition;
  * winding; wide: 32-bit control point indices; most: the largest factor */
 #define MA_TESS(step, partition, winding, wide, most) ((step) | (partition) << 2 | (winding) << 4 | (wide) << 5 | (most) << 8)
 
 /* An indirect command buffer is a buffer: this, then `count` commands of `stride` bytes. The app writes them, and so do its
  * shaders (radeonsi/air-commands.patch, the same words in nir_air.h). Zeros are a command that does nothing. */
-struct ma_commands { uint32_t count, stride, buffers[2], inherit, pad[3]; }; /* buffers: the vertex or kernel ones, the fragment ones */
+struct ma_commands { uint32_t count, stride, buffers[2], inherit, objects, pad[2]; }; /* buffers: the vertex, mesh or kernel ones, the
+                                                                               * fragment ones; objects: the object ones */
 enum { MA_INHERIT_BUFFERS = 1, MA_INHERIT_PIPELINE = 2 };
 struct ma_pointer { uint32_t id, offset[2], stride; }; /* a buffer; stride as in ma_bind */
-enum { MA_NOTHING, MA_THREADGROUPS, MA_THREADS, MA_PRIMITIVES, MA_INDEXED, MA_PATCH, MA_INDEXED_PATCH };
+enum { MA_NOTHING, MA_THREADGROUPS, MA_THREADS, MA_PRIMITIVES, MA_INDEXED, MA_PATCH, MA_INDEXED_PATCH, MA_MESH_THREADGROUPS, MA_MESH_THREADS };
 struct ma_command {
     uint32_t kind, pipe, barrier, imageblock; /* imageblock: its width, and its height in the high half */
     union {
         struct { uint32_t grid[3], size[3]; } dispatch;
+        struct { uint32_t grid[3], object_size[3], mesh_size[3]; } mesh;
         /* a draw of patches has its control points per patch, a factor stride and a factor scale in place of prim, base_vertex
          * and wide */
         struct { uint32_t prim, start, count, instances, base_instance, base_vertex, wide; } draw;
@@ -232,6 +246,8 @@ struct ma_execute {
     uint32_t range, pad; /* a buffer ID with start and count, or 0 */
     uint64_t range_offset;
     union { struct ma_dispatch dispatch; struct ma_patches patches; };
+    struct ma_stage object, mesh; /* for commands that draw meshes */
+    uint32_t tgmem[8];
 };
 /* A compressed format's blocks, from Metal's pixel format numbers; false for every other format. The sizes are those of the
  * Khronos Data Format Specification. */

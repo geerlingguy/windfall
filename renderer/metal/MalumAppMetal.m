@@ -794,7 +794,8 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 
 @interface MalumAppPipeline : MalumAppObject {
 @public
-    struct ma_pipe_info _info;
+    struct ma_pipe_info _info, _mesh; /* a mesh pipeline's: the object and the mesh function's */
+    NSUInteger _mostObject, _mostMesh, _mostGroups;
     NSUInteger _most, _pixel; /* a tile pipeline's bytes of color attachments for each pixel */
     int _render, _whole;      /* _whole: a tile pipeline with a thread for each pixel */
     uint32_t _step, _partition, _winding, _mostFactor, _wide; /* tessellation; _wide: control point indices of 32 bits */
@@ -810,6 +811,11 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 - (NSUInteger)imageblockSampleLength { return _pixel; }
 - (BOOL)threadgroupSizeMatchesTileSize { return _whole != 0; }
 - (BOOL)supportIndirectCommandBuffers { return YES; }
+- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return _mostObject ? _mostObject : _info.max_threads; }
+- (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return _mostMesh ? _mostMesh : _mesh.max_threads; }
+- (NSUInteger)objectThreadExecutionWidth { return _info.width; }
+- (NSUInteger)meshThreadExecutionWidth { return _mesh.width; }
+- (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return _mostGroups; }
 - (NSUInteger)allocatedSize { return 16384; }
 - (uint64_t)gpuResourceID { return _id; }
 @end
@@ -1186,6 +1192,7 @@ APP_EXECUTE
     MalumAppBuffer *_visible; /* for visibility results; the command buffer keeps it */
     int _counting;
     struct ma_tile _t;
+    struct ma_meshes _m;
     MalumAppPipeline *_pipe; /* the command buffer keeps it, and the factors */
     MalumAppBuffer *_factors;
     NSUInteger _factorsAt, _factorsStride;
@@ -1254,6 +1261,35 @@ APP_EXECUTE
 APP_STAGE(Vertex, _d.v, 0)
 APP_STAGE(Fragment, _d.f, 0)
 APP_STAGE(Tile, _t.s, 1)
+APP_STAGE(Object, _m.object, 1)
+APP_STAGE(Mesh, _m.d.v, 1)
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
+- (void)meshes:(MTLSize)g threads:(uint32_t)t object:(MTLSize)o mesh:(MTLSize)s from:(MalumAppBuffer *)b at:(NSUInteger)at {
+    const uint32_t grid[] = APP_S(g), object[] = APP_S(o), mesh[] = APP_S(s);
+    struct ma_meshes m = _m;
+    m.d = _d;
+    m.d.v = _m.d.v;
+    m.d.h = (struct ma_cmd){MA_MESHES, sizeof m};
+    m.d.index = 0;
+    m.d.indirect = b ? b->_id : 0;
+    m.d.indirect_offset = at;
+    m.threads = t;
+    memcpy(m.grid, grid, sizeof grid);
+    memcpy(m.object_size, object, sizeof object);
+    memcpy(m.mesh_size, mesh, sizeof mesh);
+    [_cb keep:b wrote:0];
+    [_cb put:&m size:sizeof m];
+}
+- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    [self meshes:g threads:0 object:o mesh:m from:nil at:0];
+}
+- (void)drawMeshThreads:(MTLSize)t threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    [self meshes:t threads:1 object:o mesh:m from:nil at:0];
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id)b indirectBufferOffset:(NSUInteger)at threadsPerObjectThreadgroup:(MTLSize)o
+                     threadsPerMeshThreadgroup:(MTLSize)m {
+    if (b) [self meshes:(MTLSize){0, 0, 0} threads:0 object:o mesh:m from:b at:at];
+}
 - (NSUInteger)tileWidth { return _t.tile[0]; }
 - (NSUInteger)tileHeight { return _t.tile[1]; }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n offset:(NSUInteger)o atIndex:(NSUInteger)i {
@@ -1379,7 +1415,8 @@ APP_STAGE(Tile, _t.s, 1)
     [self drawIndexedPrimitives:p indexCount:0 indexType:t indexBuffer:ib indexBufferOffset:io instanceCount:0 baseVertex:0 baseInstance:0];
 }
 - (void)run:(MalumAppIndirect *)c range:(NSRange)r from:(MalumAppBuffer *)b at:(NSUInteger)o {
-    struct ma_execute m = {.patches = {.d = _d}};
+    struct ma_execute m = {.patches = {.d = _d}, .object = _m.object, .mesh = _m.d.v};
+    memcpy(m.tgmem, _m.tgmem, sizeof m.tgmem);
     app_execute(_cb, &m, c, r, b, o);
 }
 APP_EXECUTE
@@ -1800,6 +1837,7 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
 static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t codeAt, uint32_t *idp, id vs, id fs, id linked, id linked2,
                        id label, NSUInteger most, int render, NSError **error) {
     char err[700];
+    struct ma_pipe_info info[2] = {{0}};
     size_t len = 0;
     if (error) *error = nil;
     MalumAppPipeline *p = [[MalumAppPipeline alloc] init];
@@ -1809,8 +1847,10 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
     p->_label = [label copy];
     *idp = p->_id = app_id();
     uint8_t *b = app_code(head, headlen, codeAt, vs, fs, linked, linked2, &len, err, sizeof err);
-    int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, &p->_info, sizeof p->_info) : 1;
+    int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, info, sizeof info) : 1;
     free(b);
+    p->_info = info[0];
+    p->_mesh = info[1];
     if (!rc) return p;
     app_log("app: no pipeline: %s", err);
     if (error) *error = app_error("MTLLibraryErrorDomain", 3 /* MTLLibraryErrorCompileFailure */, err);
@@ -2350,23 +2390,28 @@ static struct ma_stencil app_stencil(id s) {
     if (r) *r = p ? app_compute_reflection(self, app_o(d, "computeFunction"), o) : nil;
     return p;
 }
-- (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)err {
-    struct ma_render_pipe m = {{MA_RENDER_PIPE, 0}};
-    id all = app_o(d, "colorAttachments"), vd = app_o(d, "vertexDescriptor"), at = app_o(vd, "attributes"), la = app_o(vd, "layouts");
+/* what a pipeline draws into */
+static void app_targets(struct ma_render_pipe *m, id d) {
+    id all = app_o(d, "colorAttachments");
     for (NSUInteger i = 0; i < 8 && all; i++) {
         id a = [all objectAtIndexedSubscript:i];
-        struct ma_blend *c = &m.color[i];
+        struct ma_blend *c = &m->color[i];
         *c = (struct ma_blend){(uint32_t)app_u(a, "pixelFormat", 0), (uint32_t)app_b(a, "isBlendingEnabled"),
                                (uint32_t)app_u(a, "rgbBlendOperation", 0), (uint32_t)app_u(a, "alphaBlendOperation", 0),
                                (uint32_t)app_u(a, "sourceRGBBlendFactor", 1), (uint32_t)app_u(a, "destinationRGBBlendFactor", 0),
                                (uint32_t)app_u(a, "sourceAlphaBlendFactor", 1), (uint32_t)app_u(a, "destinationAlphaBlendFactor", 0),
                                (uint32_t)app_u(a, "writeMask", 15) & 15};
-        if (c->format) m.colors = (uint32_t)i + 1;
+        if (c->format) m->colors = (uint32_t)i + 1;
     }
-    m.depth = (uint32_t)app_u(d, "depthAttachmentPixelFormat", 0);
-    m.stencil = (uint32_t)app_u(d, "stencilAttachmentPixelFormat", 0);
-    m.samples = (uint32_t)app_u(d, "rasterSampleCount", 1);
-    if (!m.samples) m.samples = 1;
+    m->depth = (uint32_t)app_u(d, "depthAttachmentPixelFormat", 0);
+    m->stencil = (uint32_t)app_u(d, "stencilAttachmentPixelFormat", 0);
+    m->samples = (uint32_t)app_u(d, "rasterSampleCount", 1);
+    if (!m->samples) m->samples = 1;
+}
+- (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)err {
+    struct ma_render_pipe m = {{MA_RENDER_PIPE, 0}};
+    id vd = app_o(d, "vertexDescriptor"), at = app_o(vd, "attributes"), la = app_o(vd, "layouts");
+    app_targets(&m, d);
     const uint32_t step = (uint32_t)app_u(d, "tessellationFactorStepFunction", 0), partition = (uint32_t)app_u(d, "tessellationPartitionMode", 0),
                    winding = (uint32_t)app_u(d, "tessellationOutputWindingOrder", 0), most = (uint32_t)app_u(d, "maxTessellationFactor", 16),
                    wide = app_u(d, "tessellationControlPointIndexType", 0) == 2;
@@ -2404,6 +2449,40 @@ static struct ma_stencil app_stencil(id s) {
     id p = [self newRenderPipelineStateWithDescriptor:d error:err], gl = p && r ? app_gl_reflection(self, d) : nil;
     if (r) *r = gl ? gl : p ? app_render_reflection(self, d, o) : nil;
     return p;
+}
+- (id)newRenderPipelineStateWithMeshDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
+    id object = app_o(d, "objectFunction"), code = object ? app_air(object) : nil;
+    const NSUInteger n = [code length], room = (n + 7) & ~7ul;
+    if (r) *r = nil;
+    if (err) *err = nil;
+    if (!app_o(d, "meshFunction") || (object && !n)) {
+        if (err) *err = app_error("MTLLibraryErrorDomain", 3, object && !n ? "the object function has no AIR" : "no mesh function");
+        return nil;
+    }
+    struct ma_mesh_pipe *m = calloc(1, sizeof *m + room);
+    m->h.type = MA_MESH_PIPE;
+    m->raster = app_b(d, "isRasterizationEnabled");
+    m->object_bytes = (uint32_t)room;
+    m->object.vs_len = (uint32_t)n;
+    if (n) {
+        snprintf(m->object.vs, sizeof m->object.vs, "%s", [[object name] UTF8String]);
+        memcpy(m + 1, [code bytes], n);
+    }
+    app_targets(&m->r, d);
+    MalumAppPipeline *p = app_pipeline(self, m, sizeof *m + room, offsetof(struct ma_mesh_pipe, r.code), &m->r.id, app_o(d, "meshFunction"),
+                                       app_o(d, "fragmentFunction"), app_o(d, "meshLinkedFunctions"), app_o(d, "fragmentLinkedFunctions"),
+                                       app_o(d, "label"), 0, 1, err);
+    free(m);
+    if (!p) return nil;
+    p->_mostObject = app_u(d, "maxTotalThreadsPerObjectThreadgroup", 0);
+    p->_mostMesh = app_u(d, "maxTotalThreadsPerMeshThreadgroup", 0);
+    p->_mostGroups = app_u(d, "maxTotalThreadgroupsPerMeshGrid", 0);
+    if (!p->_mostGroups) p->_mostGroups = 1024;
+    if (r) *r = app_render_reflection(self, d, o);
+    return p;
+}
+- (id)newRenderPipelineStateWithMeshDescriptor:(id)d error:(NSError **)err {
+    return [self newRenderPipelineStateWithMeshDescriptor:d options:0 reflection:NULL error:err];
 }
 - (id)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     struct ma_tile_pipe m = {{MA_TILE_PIPE, 0}};
@@ -2450,6 +2529,8 @@ APP_LATER3(- (void)newComputePipelineStateWithFunction:(id)f options:(NSUInteger
 APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d options:o reflection:&r error:&e])
 APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d options:o reflection:&r error:&e])
 APP_LATER3(- (void)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithTileDescriptor:d options:o reflection:&r error:&e])
+APP_LATER2(- (void)newRenderPipelineStateWithMeshDescriptor:(id)d completionHandler:(id)h, [self newRenderPipelineStateWithMeshDescriptor:d error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithMeshDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithMeshDescriptor:d options:o reflection:&r error:&e])
 @end
 
 /* names the only programs that get a device; "*" is all of them */

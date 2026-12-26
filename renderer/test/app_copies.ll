@@ -43,6 +43,16 @@
 ;     if (i == 2) { c.reset(); return; }
 ;     c.set_compute_pipeline_state(to.p); c.set_kernel_buffer(data + i * 64, 0); c.set_kernel_buffer(k + i, 1);
 ;     c.concurrent_dispatch_threads(uint3(i * 10 + 5, 1, 1), uint3(4, 1, 1)); }
+;   struct Herd { uint o; };
+;   [[object]] void herd(object_data Herd &h [[payload]], mesh_grid_properties g, constant uint *count [[buffer(0)]],
+;                        uint o [[threadgroup_position_in_grid]]) { h.o = o; g.set_threadgroups_per_grid(uint3(count[o], 1, 1)); }
+;   struct Leaf { uint id [[primitive_id]]; };
+;   [[mesh]] void leaf(mesh<Shaded, Leaf, 4, 2, topology::triangle> out, object_data const Herd &h [[payload]],
+;                      uint m [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+;     out.set_vertex(i, {float4(h.o * 0.5f - 1 + (i & 1) * 0.5f, 1 - m - (i >> 1), 0, 1), float4(100 + h.o, m, 0, 1)});
+;     out.set_index(i, i);
+;     if (i > 1) return;
+;     out.set_index(4 + i, 1 + i); out.set_primitive(i, {9 + h.o}); if (i == 0) out.set_primitive_count(2); }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -734,3 +744,83 @@ declare void @air.concurrent_dispatch_threads_compute_command(ptr addrspace(1), 
 !177 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"data"}
 !178 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"k"}
 !179 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+;;; herd
+%struct.Herd = type { i32 }
+define void @herd(ptr addrspace(6) %h, ptr addrspace(3) %g, ptr addrspace(2) %count, i32 %o) {
+  store i32 %o, ptr addrspace(6) %h, align 4
+  %cp = getelementptr inbounds i32, ptr addrspace(2) %count, i32 %o
+  %c = load i32, ptr addrspace(2) %cp, align 4
+  %grid = insertelement <3 x i32> <i32 undef, i32 1, i32 1>, i32 %c, i64 0
+  tail call void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3) %g, <3 x i32> %grid)
+  ret void
+}
+declare void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3), <3 x i32>)
+!air.object = !{!180}
+!180 = !{ptr @herd, !181, !182}
+!181 = !{}
+!182 = !{!183, !184, !185, !186}
+!183 = !{i32 0, !"air.payload", !"air.struct_type_info", !187, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Herd", !"air.arg_name", !"h"}
+!187 = !{i32 0, i32 4, i32 0, !"uint", !"o"}
+!184 = !{i32 1, !"air.mesh_grid_properties", !"air.arg_type_name", !"mesh_grid_properties", !"air.arg_name", !"g"}
+!185 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"count"}
+!186 = !{i32 3, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+;;; leaf
+%struct.Herd = type { i32 }
+define void @leaf(ptr addrspace(7) %out, ptr addrspace(6) %h, i32 %m, i32 %i) {
+  %o = load i32, ptr addrspace(6) %h, align 4
+  %right = and i32 %i, 1
+  %down = lshr i32 %i, 1
+  %column = add i32 %o, %right
+  %row = add i32 %m, %down
+  %cf = uitofp i32 %column to float
+  %rf = uitofp i32 %row to float
+  %half = fmul float %cf, 5.0e-01
+  %x = fadd float %half, -1.0
+  %y = fsub float 1.0, %rf
+  %p0 = insertelement <4 x float> <float undef, float undef, float 0.0, float 1.0>, float %x, i64 0
+  %p1 = insertelement <4 x float> %p0, float %y, i64 1
+  %o100 = add i32 %o, 100
+  %red = uitofp i32 %o100 to float
+  %green = uitofp i32 %m to float
+  %c0 = insertelement <4 x float> <float undef, float undef, float 0.0, float 1.0>, float %red, i64 0
+  %c1 = insertelement <4 x float> %c0, float %green, i64 1
+  tail call void @air.set_position_mesh(ptr addrspace(7) %out, i32 %i, <4 x float> %p1)
+  tail call void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7) %out, i32 0, i32 %i, <4 x float> %c1)
+  %i8 = trunc i32 %i to i8
+  tail call void @air.set_index_mesh(ptr addrspace(7) %out, i32 %i, i8 %i8)
+  %more = icmp ult i32 %i, 2
+  br i1 %more, label %primitive, label %end
+primitive:
+  %i4 = add i32 %i, 4
+  %i1 = add i8 %i8, 1
+  tail call void @air.set_index_mesh(ptr addrspace(7) %out, i32 %i4, i8 %i1)
+  %id = add i32 %o, 9
+  tail call void @air.set_primitive_id_mesh(ptr addrspace(7) %out, i32 %i, i32 %id)
+  %first = icmp eq i32 %i, 0
+  br i1 %first, label %count, label %end
+count:
+  tail call void @air.set_primitive_count_mesh(ptr addrspace(7) %out, i32 2)
+  br label %end
+end:
+  ret void
+}
+declare void @air.set_position_mesh(ptr addrspace(7), i32, <4 x float>)
+declare void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7), i32, i32, <4 x float>)
+declare void @air.set_index_mesh(ptr addrspace(7), i32, i8)
+declare void @air.set_primitive_id_mesh(ptr addrspace(7), i32, i32)
+declare void @air.set_primitive_count_mesh(ptr addrspace(7), i32)
+!air.mesh = !{!190}
+!190 = !{ptr @leaf, !191, !192}
+!191 = !{}
+!192 = !{!193, !199, !200, !201}
+!193 = !{i32 0, !"air.mesh", !194, !"air.arg_type_name", !"mesh<Shaded, Leaf, 4, 2, triangle>", !"air.arg_name", !"out"}
+!194 = !{!"air.mesh_type_info", !195, !198, i32 4, i32 2, !"air.triangle"}
+!195 = !{!196, !197}
+!196 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
+!197 = !{!"air.mesh_vertex_data", i32 0, !"generated(5colorDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!198 = !{!202}
+!199 = !{i32 1, !"air.payload", !"air.struct_type_info", !203, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Herd", !"air.arg_name", !"h"}
+!203 = !{i32 0, i32 4, i32 0, !"uint", !"o"}
+!200 = !{i32 2, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"m"}
+!201 = !{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!202 = !{!"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
