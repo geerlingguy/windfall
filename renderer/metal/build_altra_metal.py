@@ -76,6 +76,7 @@ exports:
       - _getenv
       - _getprogname
       - _mach_task_self_
+      - _vm_read_overwrite
       - _mach_port_deallocate
       - _os_log_type_enabled
       - __os_log_default
@@ -100,6 +101,9 @@ exports:
       - _fchmod
       - _sigaction
       - _dladdr
+      - _sysctlbyname
+      - _mprotect
+      - __dyld_register_func_for_add_image
       - ___stack_chk_fail
       - ___stack_chk_guard
       - __NSConcreteGlobalBlock
@@ -137,6 +141,8 @@ exports:
       - _objc_setAssociatedObject
       - _objc_getAssociatedObject
       - _class_getInstanceMethod
+      - _class_getInstanceVariable
+      - _ivar_getOffset
       - _method_setImplementation
       - _objc_alloc
       - _objc_alloc_init
@@ -241,6 +247,14 @@ exports:
       - _MTLDevice
       - _MTLObjectWithLabel
       - MTLTextureDescriptor
+      - MTLType
+      - MTLStructType
+      - MTLStructMember
+      - MTLArrayType
+      - MTLPointerType
+      - MTLTextureReferenceType
+      - MTLRenderPipelineReflection
+      - MTLComputePipelineReflection
 ...
 """,
 }
@@ -394,7 +408,7 @@ size_t strlen(const char *s);
     info = INFO_PLIST
     if ADDON:
         src = src.replace('#include "windfall_desktop.h"', (SRC_M.parent / "windfall_desktop.h").read_text())
-        for name in ("MalumAppMetal.m", "malum_app_gl.h", "malum_app_window.h"):  # inlined, so that their classes are renamed too
+        for name in ("MalumAppMetal.m", "malum_app_gl.h", "malum_app_rays.h", "malum_app_tables.h", "malum_app_ratemap.h", "malum_app_indirect.h", "malum_app_window.h", "malum_app_reflect.h", "malum_app_vm.h"):  # inlined, so that their classes are renamed too
             src = src.replace(f'#include "{name}"', (SRC_M.parent / name).read_text())
         for name in ("RavynV3DMTL", "RavynV3DMetal"):
             src = src.replace(name, name.replace("RavynV3D", "WindfallDesktop"))

@@ -1,4 +1,4 @@
-Metal rendering on the Mesa 26.3.2 V3D compiler
+Metal rendering on the Mesa 26.3.3 V3D compiler
 
 Keep render-target reads together, respecting the target's channel count,
 and preserve conditional copies. The compiler now

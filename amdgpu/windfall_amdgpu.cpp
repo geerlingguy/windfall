@@ -410,10 +410,10 @@ io_connect_t open_accelerator() {
 }
 io_connect_t g_accel = 0;
 uint32_t accel_submit(void *, uint64_t ib, uint32_t dwords) {
-    const uint64_t in[2] = {ib, dwords};
+    const uint64_t in[3] = {ib, dwords, WF_SUBMIT_URGENT}; // the desktop's copies; the kernel ignores it without root
     uint64_t fence = 0;
     uint32_t n = 1;
-    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, WF_SEL_SUBMIT, in, 2, &fence, &n);
+    const kern_return_t kr = IOConnectCallScalarMethod(g_accel, WF_SEL_SUBMIT, in, 3, &fence, &n);
     if (kr != KERN_SUCCESS) fprintf(stderr, "SUBMIT returned 0x%x\n", kr);
     return kr == KERN_SUCCESS ? uint32_t(fence) : 0;
 }
@@ -440,6 +440,26 @@ uint32_t kernel_caps() {
     const bool ok = IOConnectCallScalarMethod(conn, WF_SEL_INFO, nullptr, 0, info, &n) == KERN_SUCCESS && n >= 9;
     IOServiceClose(conn);
     return ok ? uint32_t(info[8]) : 0;
+}
+
+// Whether clients take turns on the card, and how long their work waited since the last call.
+int show_turns(const char *mode) {
+    if (!(kernel_caps() & WF_CAP_TURNS)) die("this kernel runs the clients' work in the order it comes");
+    const io_connect_t conn = open_accelerator();
+    const uint64_t in = !strcmp(mode, "on") ? WF_TURNS_ON : !strcmp(mode, "off") ? WF_TURNS_OFF : 0;
+    uint64_t v[10] = {};
+    uint32_t n = 10;
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_TURNS, &in, 1, v, &n);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS) die("TURNS failed (0x%x)%s", kr, geteuid() ? ": it needs sudo" : "");
+    printf("Clients %s; %llu submissions held\n", v[0] ? "take turns" : "run first come, first served", (unsigned long long)v[1]);
+    for (int i = 0; i < 2; ++i) {
+        const uint64_t *s = v + 2 + 4 * i;
+        printf("  %-8s %7llu submissions, waited %8.3f ms on average, %8.3f at most, %9.1f ms on the card\n",
+               i ? "others" : "desktop", (unsigned long long)s[0], s[0] ? double(s[1]) / double(s[0]) / 1e3 : 0, double(s[2]) / 1e3,
+               double(s[3]) / 1e3);
+    }
+    return 0;
 }
 
 // The size offer_monitor last gave the host. It keeps that size when the card goes to a mode too fast to offer.
@@ -504,9 +524,10 @@ void host_window(windfall::amdgpu::Bus &bus) {
 // Root: gives the GFX ring that gfx_init started to the kernel.
 void hand_off(const windfall::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
-    const uint64_t in[14] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
-                             h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB};
-    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
+    const uint64_t in[16] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
+                             h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB,
+                             h.queuesOffset, h.queues};
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.queues ? 16 : h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
 }
@@ -1983,6 +2004,7 @@ uint32_t kernel_caps() { return 0; }
 void offer_monitor(const wf_display &) {}
 bool gpu_running() { return false; }
 int client_run_kernel(const char *, const char *) { die("needs macOS"); }
+int show_turns(const char *) { die("needs macOS"); }
 int video_service(const windfall::amdgpu::Bus &, const char *) { die("needs macOS"); }
 int encode_file(const char *, uint32_t, uint32_t, double) { die("needs macOS"); }
 int decode_file(const char *) { die("needs macOS"); }
@@ -2970,6 +2992,8 @@ void usage() {
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
             "                                         (start the GPU with power management, give the ring to the kernel)\n"
             "       windfall-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
+            "       sudo windfall-amdgpu turns [on|off]   (how long the desktop's and other programs' work waited since the last call;\n"
+            "                                         on, the default: programs take turns, the desktop first; off: in the order it comes)\n"
             "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
             "       sudo windfall-amdgpu [--fw DIR] video   (Navi 32 and 48: share the video block; launchd runs it)\n"
             "       windfall-amdgpu encode FILE.nv12 --size WxH [--fps N]   (no sudo; raw frames to FILE.nv12.h264 and .hevc)\n"
@@ -3455,11 +3479,13 @@ int main(int argc, char **argv) {
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
         cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready" &&
         cmd != "display-status" && cmd != "display-edid" && cmd != "display-watch" && cmd != "display-link-on" && cmd != "display-link-off" &&
-        cmd != "power" && cmd != "audio" && cmd != "video" && cmd != "encode" && cmd != "decode")
+        cmd != "power" && cmd != "audio" && cmd != "video" && cmd != "encode" && cmd != "decode" && cmd != "turns")
         usage();
     if (cmd == "audio") return play_sound();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
+    if (cmd == "turns" && (!video.path || !strcmp(video.path, "on") || !strcmp(video.path, "off")))
+        return show_turns(video.path ? video.path : "");
     if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode" || cmd == "decode") !=
         (video.path != nullptr))
         usage();

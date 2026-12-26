@@ -28,6 +28,7 @@ The binary lands in `build/windfall-amdgpu`. Copy it to the Pi.
 | `sudo windfall-amdgpu run-kernel FILE.paco` | Brings the ring up as `gfx-test` does, then runs a Metal kernel compiled by `windfall-aco` and checks its results (`--check fill-buffer`). See [Metal kernels](#metal-kernels). |
 | `sudo windfall-amdgpu gfx-init` | Brings the GPU up like `gfx-test`, without the tests, then hands the GFX ring to the kernel's `WindfallAccelerator`. Run it again after `gfx-test` or `run-kernel`, which restart the ring behind the kernel's back. |
 | `windfall-amdgpu client-run FILE.paco` | No root needed. After `gfx-init`, runs the same checks as `run-kernel` through `WindfallAccelerator`: the tool maps only VRAM, writes indirect buffers into a 4 MiB client area and submits them to the kernel's ring. |
+| `sudo windfall-amdgpu turns [on\|off]` | How long the desktop's and other programs' work waited for the card since the last call. `off` runs it in the order it comes, to compare. See [GPU queues](../docs/gpu-queues.md). |
 
 Options: `--connector N`, `--mode edid|1080p|720p|1024x768`, `--hdmi` (HDMI encoder mode instead of DVI), `-v` (trace every command table).
 

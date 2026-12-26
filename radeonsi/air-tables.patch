@@ -1,0 +1,634 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -4713,7 +4713,7 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+          return air_error(c, "intrinsic: air.get_function_pointer_visible_function_table of "
+                              "something that is not a table");
+       const struct air_to_nir_options *o = c->options;
+-      if (!o || !o->num_linked)
++      if (!o || (!o->num_linked && !o->any_linked))
+          return air_error(c, "intrinsic: air.get_function_pointer_visible_function_table, and "
+                              "the pipeline links no functions");
+       nir_def *index = in->num_operands > 2 ? air_get_ssa(c, in->operands[2]) : NULL;
+@@ -4724,7 +4724,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+       nir_def *handle = air_load_ptr(c, at, &u32, 4);
+       if (!handle)
+          return false;
+-      struct air_val *chosen = NULL;
++      /* (an entry that the app never set is the null function) */
++      struct air_val *chosen = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
+       for (int k = (int)o->num_linked - 1; k >= 0; k--) {
+          struct air_function *ph = rzalloc(c->mem_ctx, struct air_function);
+          ph->is_declaration = true;
+@@ -4732,11 +4733,27 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+          ph->base.name = ralloc_asprintf(c->mem_ctx, "%s.MTL_VISIBLE_FN_REF", o->linked[k].name);
+          struct air_val *v = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE });
+          v->fn = ph;
+-         chosen = chosen ? air_val_ptr_select(c, nir_ieq_imm(&c->b, handle, k + 1), v, chosen) : v;
++         chosen = air_val_ptr_select(c, nir_ieq_imm(&c->b, handle, k + 1), v, chosen);
+       }
+       air_set(c, &in->base, chosen);
+       return true;
+    }
++   /* what is bound says how long a table is; nothing bound has no length */
++   bool table_is_null = !strcmp(n.part[0], "is_null_visible_function_table");
++   if (table_is_null || !strcmp(n.part[0], "get_size_visible_function_table")) {
++      struct air_val *table = in->num_operands > 1 ? air_get(c, in->operands[1]) : NULL;
++      if (!table)
++         return false;
++      nir_def *size;
++      if (table->kind == AIR_VAL_PTR && table->ptr.class == AIR_PTR_NONE)
++         size = nir_imm_int(&c->b, 0);
++      else if (table->kind == AIR_VAL_PTR && table->ptr.class == AIR_PTR_SSBO)
++         size = nir_ushr_imm(&c->b, nir_get_ssbo_size(&c->b, 32, nir_imm_int(&c->b, table->ptr.binding)), 3);
++      else
++         return air_error(c, "intrinsic: air.%s of something that is not a table", n.part[0]);
++      air_set(c, &in->base, air_val_ssa(c, table_is_null ? nir_ieq_imm(&c->b, size, 0) : size));
++      return true;
++   }
+    if (!strncmp(n.part[0], "get_null_texture", 16)) {
+       air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_TEXTURE,
+                                                              .binding = AIR_NULL_BINDING }));
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -7891,6 +7891,7 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
+       .num_constants = num_constants,
+       .linked = linked,
+       .num_linked = num_linked,
++      .any_linked = true,
+    };
+    struct air_shader_info info = { 0 };
+    const char *error;
+--- a/air_private.h
++++ b/air_private.h
+@@ -334,6 +334,7 @@ struct air_ctx {
+    /* the linked function being translated has static initializers of its own module, to be
+     * run at the top of its body (link_visible, translate_callee) */
+    bool link_init;
++   const struct air_module **linked_read; /* linked_module */
+ };
+ 
+ bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
+@@ -417,6 +418,10 @@ bool air_mesh_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+ struct air_val *air_val_ptr_select(struct air_ctx *c, nir_def *cond, struct air_val *a,
+                                    struct air_val *b);
+ /* and of a linked function taken out of a visible function table (its placeholder: fn_type NULL) */
++int air_md_key(const struct air_md *node, const char *key);
++const struct air_function *air_linked_intersection(struct air_ctx *c, unsigned k, const struct air_md **node);
++const struct air_md *air_intersection_argument(const struct air_md *node, unsigned i);
++struct air_val *air_table_buffer(struct air_ctx *c, struct air_ptr table, const struct air_md *arg, const struct air_type *type);
+ bool air_call_table_function(struct air_ctx *c, const struct air_inst *in,
+                              const struct air_function *placeholder);
+ 
+--- a/air_rays.c
++++ b/air_rays.c
+@@ -551,6 +551,13 @@ an_instance(nir_builder *b, unsigned binding, nir_def *instance)
+    return instance_at(b, binding, nir_imm_int(b, 0), instance);
+ }
+ 
++static nir_def *
++a_place(nir_builder *b, unsigned binding, nir_def *at)
++{
++   (void)b, (void)binding;
++   return at;
++}
++
+ /* a matrix's rows, of the instance a result is in; the identity where there is none */
+ static void
+ instance_rows(struct air_ctx *c, const struct air_val *as, nir_def *instance, bool to_world, nir_def *row[3])
+@@ -586,7 +593,7 @@ data_pointer(struct air_ctx *c, const struct air_val *as, nir_def *offset)
+ /* The arguments from the ray on, which air.intersect and air.reset_intersection_query share but for the function table and its
+  * payload, into the variables of a new search */
+ static bool
+-take_ray(struct air_ctx *c, const struct air_inst *in, unsigned at, bool instanced, bool table, struct air_val **as)
++take_ray(struct air_ctx *c, const struct air_inst *in, unsigned at, bool instanced, struct air_val **table, struct air_val **as)
+ {
+    nir_builder *b = &c->b;
+    const unsigned want = at + 5 + instanced + (table ? 3 : 0) + 9 + instanced + 1;
+@@ -608,11 +615,9 @@ take_ray(struct air_ctx *c, const struct air_inst *in, unsigned at, bool instanc
+       return false;
+    store(c, V_MASK, mask);
+    if (table) {
+-      const struct air_val *t = air_get(c, in->operands[at]);
+-      if (!t)
++      /* the table and the ray's payload */
++      if (!(table[0] = air_get(c, in->operands[at])) || !(table[1] = air_get(c, in->operands[at + 1])))
+          return false;
+-      if (t->kind != AIR_VAL_PTR || t->ptr.class != AIR_PTR_NONE)
+-         return air_error(c, "intrinsic: intersection functions, which are not supported yet");
+       at += 3;
+    }
+    static const uint8_t settings[5] = { V_WINDING, V_CULL, V_GEOMETRY_CULL, V_OPACITY_CULL, V_FORCED };
+@@ -643,18 +648,205 @@ take_ray(struct air_ctx *c, const struct air_inst *in, unsigned at, bool instanc
+    return true;
+ }
+ 
++/* -- intersection functions ----------------------------------------------------------------------- */
++
++/* a float4x3, in whatever structs and arrays its type wraps the four columns */
++static struct air_val *
++matrix_of(struct air_ctx *c, const struct air_type *t, nir_def *const row[3], unsigned *k)
++{
++   if (t->kind != AIR_TYPE_STRUCT && t->kind != AIR_TYPE_ARRAY)
++      return *k < 4 ? matrix_column(c, row, (*k)++) : NULL;
++   const unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
++   struct air_val *v = air_val_agg(c, n);
++   for (unsigned i = 0; i < n; i++) {
++      if (!(v->elems[i] = matrix_of(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, row, k)))
++         return NULL;
++   }
++   return v;
++}
++
++/* what an argument of an intersection function says of the candidate */
++static struct air_val *
++judge_argument(struct air_ctx *c, const struct air_val *as, struct air_val *const table[2], nir_def *const offset[2],
++               const struct air_md *arg, const struct air_type *type)
++{
++   nir_builder *b = &c->b;
++   static const struct { const char *name; unsigned v; } plain[] = {
++      { "air.world_space_origin", V_ORIGIN }, { "air.world_space_direction", V_DIR }, { "air.min_distance", V_TMIN },
++      { "air.max_distance", V_COMMITTED + R_T }, { "air.distance", V_CANDIDATE + R_T }, { "air.primitive_id", V_CANDIDATE + R_PRIM },
++      { "air.geometry_id", V_CANDIDATE + R_GEOMETRY }, { "air.instance_id", V_CANDIDATE + R_INSTANCE },
++      { "air.user_instance_id", V_CANDIDATE + R_USER }, { "air.barycentric_coord", V_CANDIDATE + R_BARY },
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(plain); i++) {
++      if (air_md_key(arg, plain[i].name) >= 0)
++         return air_val_ssa(c, load(c, plain[i].v));
++   }
++   if (air_md_key(arg, "air.front_facing") >= 0)
++      return air_val_ssa(c, nir_ine_imm(b, load(c, V_CANDIDATE + R_FRONT), 0));
++   if (air_md_key(arg, "air.opaque_primitive") >= 0)
++      return air_val_ssa(c, nir_ine_imm(b, load(c, V_CANDIDATE + R_OPAQUE), 0));
++   if (air_md_key(arg, "air.instance_intersection_function_table_offset") >= 0)
++      return air_val_ssa(c, offset[0]);
++   if (air_md_key(arg, "air.geometry_intersection_function_table_offset") >= 0)
++      return air_val_ssa(c, offset[1]);
++   if (air_md_key(arg, "air.payload") >= 0)
++      return table[1];
++   if (air_md_key(arg, "air.primitive_data") >= 0)
++      return data_pointer(c, as, load(c, V_CANDIDATE + R_DATA));
++   if (air_md_key(arg, "air.buffer") >= 0)
++      return air_table_buffer(c, table[0]->ptr, arg, type);
++   nir_def *row[3], *instance = load(c, V_CANDIDATE + R_INSTANCE);
++   for (unsigned k = 0; k < 2; k++) {
++      if (air_md_key(arg, k ? "air.direction" : "air.origin") >= 0) {
++         instance_rows(c, as, instance, false, row);
++         return air_val_ssa(c, transform(b, row, load(c, k ? V_DIR : V_ORIGIN), !k));
++      }
++      if (air_md_key(arg, k ? "air.object_to_world_transform" : "air.world_to_object_transform") >= 0) {
++         unsigned column = 0;
++         instance_rows(c, as, instance, k == 1, row);
++         struct air_val *v = matrix_of(c, type, row, &column);
++         if (v)
++            return v;
++      }
++   }
++   const char *tag = arg && arg->num_ops > 1 && arg->ops[1] && arg->ops[1]->kind == AIR_MD_STRING ? arg->ops[1]->str : "something unnamed";
++   air_error(c, "intrinsic: an intersection function that takes %s", tag);
++   return NULL;
++}
++
++static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++
++struct verdict { nir_variable *accept, *go_on, *distance; };
++
++/* linked function k judges the candidate */
++static bool
++judge(struct air_ctx *c, const struct air_val *as, struct air_val *const table[2], nir_def *const offset[2], unsigned k,
++      const struct air_function *f, const struct air_md *node, const struct verdict *to)
++{
++   nir_builder *b = &c->b;
++   struct air_inst *call = rzalloc(c->mem_ctx, struct air_inst);
++   struct air_function *ph = rzalloc(c->mem_ctx, struct air_function);
++   ph->is_declaration = true;
++   ph->base.kind = AIR_VALUE_FUNCTION;
++   ph->base.name = ralloc_asprintf(c->mem_ctx, "%s.MTL_VISIBLE_FN_REF", c->options->linked[k].name);
++   call->base = (struct air_value){ .kind = AIR_VALUE_INSTRUCTION, .type = f->fn_type->elem };
++   call->op = AIR_OP_CALL;
++   call->aux_type = f->fn_type;
++   call->num_operands = f->num_args + 1;
++   call->operands = rzalloc_array(c->mem_ctx, struct air_value *, call->num_operands);
++   call->operands[0] = &ph->base;
++   for (unsigned i = 0; i < f->num_args; i++) {
++      struct air_val *v = judge_argument(c, as, table, offset, air_intersection_argument(node, i), f->args[i].type);
++      if (!v)
++         return false;
++      struct air_value *x = call->operands[i + 1] = rzalloc(c->mem_ctx, struct air_value);
++      *x = (struct air_value){ .kind = AIR_VALUE_INSTRUCTION, .type = f->args[i].type };
++      air_set(c, x, v);
++   }
++   if (!air_call_table_function(c, call, ph))
++      return false;
++   const struct air_md *out = node->ops[1];
++   for (unsigned i = 0; i < out->num_ops; i++) {
++      const struct air_val *whole = air_get(c, &call->base), *v = !whole ? NULL : whole->kind == AIR_VAL_AGG ? whole->elems[i] : whole;
++      if (!v || v->kind != AIR_VAL_SSA)
++         return air_error(c, "intrinsic: an intersection function that returns something else than numbers");
++      nir_def *x = v->def;
++      if (air_md_key(out->ops[i], "air.distance") >= 0) {
++         nir_store_var(b, to->distance, x, 1);
++         continue;
++      }
++      x = nir_b2i32(b, x->bit_size == 1 ? x : nir_ine_imm(b, x, 0));
++      if (air_md_key(out->ops[i], "air.accept_intersection") >= 0)
++         nir_store_var(b, to->accept, x, 1);
++      else if (air_md_key(out->ops[i], "air.continue_search") >= 0)
++         nir_store_var(b, to->go_on, x, 1);
++   }
++   return true;
++}
++
++/* A search whose table of functions judges each candidate that isn't opaque. An entry with no function takes triangles and
++ * leaves out boxes, as a search without a table does. */
++static bool
++judged_trace(struct air_ctx *c, const struct air_val *as, bool instanced, struct air_val *const table[2])
++{
++   nir_builder *b = &c->b;
++   if (table[0]->kind != AIR_VAL_PTR || (table[0]->ptr.class != AIR_PTR_SSBO && table[0]->ptr.class != AIR_PTR_ARGBUF))
++      return air_error(c, "intrinsic: a ray with something that is not a table of intersection functions");
++   nir_function_impl *impl = b->impl;
++   const struct verdict v = {
++      nir_local_variable_create(impl, glsl_uint_type(), "accept"), nir_local_variable_create(impl, glsl_uint_type(), "go_on"),
++      nir_local_variable_create(impl, glsl_uint_type(), "distance"),
++   };
++   nir_store_var(b, rays_of(c)->query, nir_imm_int(b, 1), 1);
++   struct air_loop loop;
++   air_loop_head(c, &loop);
++   if (!trace(c, as, instanced))
++      return false;
++   nir_def *type = load(c, V_CANDIDATE + R_TYPE);
++   air_loop_test(c, &loop, nir_ine_imm(b, type, HIT_NONE));
++   nir_def *triangle = nir_ieq_imm(b, load(c, V_CANDIDATE + R_TYPE), HIT_TRIANGLE);
++   nir_store_var(b, v.accept, nir_b2i32(b, triangle), 1);
++   nir_store_var(b, v.go_on, nir_imm_int(b, 1), 1);
++   nir_store_var(b, v.distance, load(c, V_CANDIDATE + R_T), 1);
++
++   /* the entry: what the instance and the geometry add up to */
++   nir_def *instance = load(c, V_CANDIDATE + R_INSTANCE), *in = nir_ine_imm(b, instance, NO_INSTANCE), *zero = nir_imm_int(b, 0);
++   nir_def *offset[2] = { zero, zero }, *base = zero;
++   if (instanced) {
++      nir_def *w = structure_words(c, as, an_instance, nir_bcsel(b, in, instance, zero), offsetof(struct air_rays_instance, mask), 4);
++      offset[0] = structure_words(c, as, an_instance, nir_bcsel(b, in, instance, zero), offsetof(struct air_rays_instance, table_offset), 1);
++      offset[0] = nir_bcsel(b, in, offset[0], zero);
++      base = nir_bcsel(b, in, nir_channel(b, w, 3), zero);
++   }
++   nir_def *all = structure_words(c, as, a_place, base, offsetof(struct air_rays_header, tables), 1);
++   nir_def *at = nir_iadd(b, nir_iadd(b, base, all), nir_imul_imm(b, load(c, V_CANDIDATE + R_GEOMETRY), 16));
++   offset[1] = nir_bcsel(b, nir_ine_imm(b, all, 0), structure_words(c, as, a_place, at, 0, 1), zero);
++   nir_def *place = nir_imul_imm(b, nir_iadd(b, offset[0], offset[1]), 8);
++   nir_def *handle = air_load_ptr(c, air_ptr_add(c, table[0]->ptr, place), &u32, 4);
++   if (!handle)
++      return false;
++   for (unsigned k = 0; k < c->options->num_linked; k++) {
++      const struct air_md *node;
++      const struct air_function *f = air_linked_intersection(c, k, &node);
++      if (!f)
++         continue;
++      struct air_split sp;
++      air_split_begin(c, nir_ieq_imm(b, handle, k + 1), &sp);
++      if (!judge(c, as, table, offset, k, f, node, &v))
++         return false;
++      air_split_else(c, &sp);
++      air_split_end(c, &sp);
++   }
++
++   /* a box is hit where its function says */
++   nir_def *t = nir_load_var(b, v.distance), *taken = nir_ine_imm(b, nir_load_var(b, v.accept), 0);
++   triangle = nir_ieq_imm(b, load(c, V_CANDIDATE + R_TYPE), HIT_TRIANGLE);
++   t = nir_bcsel(b, triangle, load(c, V_CANDIDATE + R_T), t);
++   taken = nir_iand(b, taken, nir_iand(b, nir_fge(b, t, load(c, V_TMIN)), nir_flt(b, t, load(c, V_COMMITTED + R_T))));
++   nir_def *stop = nir_ior(b, nir_ieq_imm(b, nir_load_var(b, v.go_on), 0), nir_iand(b, taken, nir_ine_imm(b, load(c, V_ANY), 0)));
++   for (unsigned k = 0; k < NUM_RESULTS; k++)
++      store(c, V_COMMITTED + k, nir_bcsel(b, taken, k == R_T ? t : load(c, V_CANDIDATE + k), load(c, V_COMMITTED + k)));
++   store(c, V_STEP, nir_bcsel(b, stop, nir_imm_int(b, STEP_DONE), load(c, V_STEP)));
++   air_loop_end(c, &loop);
++   return true;
++}
++
+ /* air.intersect[.instancing][.triangle_data][.world_space_data] */
+ static bool
+ intersect_op(struct air_ctx *c, const struct air_inst *in, const char *tags)
+ {
+    nir_builder *b = &c->b;
+    const bool instanced = strstr(tags, ".instancing"), triangles = strstr(tags, ".triangle_data"), world = strstr(tags, ".world_space_data");
+-   struct air_val *as;
+-   if (!take_ray(c, in, 1, instanced, true, &as))
++   struct air_val *as, *table[2];
++   if (!take_ray(c, in, 1, instanced, table, &as))
+       return false;
+-   nir_store_var(b, rays_of(c)->query, nir_imm_int(b, 0), 1);
+-   if (!trace(c, as, instanced))
++   if (table[0]->kind == AIR_VAL_PTR && table[0]->ptr.class == AIR_PTR_NONE) {
++      nir_store_var(b, rays_of(c)->query, nir_imm_int(b, 0), 1);
++      if (!trace(c, as, instanced))
++         return false;
++   } else if (!judged_trace(c, as, instanced, table)) {
+       return false;
++   }
+ 
+    nir_def *type = load(c, V_COMMITTED + R_TYPE), *hit = nir_ine_imm(b, type, HIT_NONE);
+    struct air_val *out = air_val_agg(c, 5 + 2 * instanced + 2 * triangles + 8 * world);
+@@ -698,7 +890,6 @@ var_at(unsigned v)
+    return at;
+ }
+ 
+-static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
+ static const struct air_type device_pointer = { .kind = AIR_TYPE_POINTER, .addrspace = 1 };
+ 
+ static nir_def *
+@@ -756,7 +947,7 @@ query_op(struct air_ctx *c, const struct air_inst *in, const char *op, const cha
+ 
+    if (!strcmp(op, "reset")) {
+       struct air_val *as;
+-      if (!take_ray(c, in, 2, instanced, false, &as) || !air_store_local_pointer(c, q, as))
++      if (!take_ray(c, in, 2, instanced, NULL, &as) || !air_store_local_pointer(c, q, as))
+          return false;
+       for (unsigned v = 0; v < NUM_VARS; v++) {
+          if (!query_set(c, q, v, load(c, v)))
+--- a/air_rays.h
++++ b/air_rays.h
+@@ -29,7 +29,8 @@
+ struct air_rays_header {
+    uint32_t magic, nodes, prims, instances; /* offsets */
+    uint32_t count;                          /* instances, or primitives */
+-   uint32_t size_lo, size_hi, pad;          /* bytes in all */
++   uint32_t size_lo, size_hi;               /* bytes in all */
++   uint32_t tables;                         /* where each geometry's function table offset is, 16 bytes each; 0: all are 0 */
+    float lo[4], hi[4];                      /* the bounds of everything in it; lo above hi when there is nothing */
+ };
+ 
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -2786,7 +2786,7 @@ descriptor_kind_key(const struct air_md *desc)
+ }
+ 
+ /* An acceleration structure is a buffer to read (air_rays.h), and so, to the interface, is a table of intersection functions,
+- * though nothing can read one yet (air_rays.c) */
++ * a buffer of handles like a visible one's */
+ static bool
+ is_ray_resource(const struct air_md *node)
+ {
+@@ -3321,7 +3321,7 @@ raw_member(struct air_ctx *c, struct air_argbuf *ab, uint64_t at, bool sampler,
+ 
+ /* the bytes a GEP adds, where they are constant */
+ static bool
+-gep_bytes(struct air_ctx *c, const struct air_inst *in, uint64_t *out)
++gep_bytes(const struct air_module *m, const struct air_inst *in, uint64_t *out)
+ {
+    const struct air_type *t = in->aux_type;
+    for (unsigned i = 1; i < in->num_operands; i++) {
+@@ -3329,13 +3329,13 @@ gep_bytes(struct air_ctx *c, const struct air_inst *in, uint64_t *out)
+       if (!air_const_uint(in->operands[i], &k))
+          return false;
+       if (i == 1) {
+-         *out += k * air_type_alloc_size(c->m, t);
++         *out += k * air_type_alloc_size(m, t);
+       } else if (t->kind == AIR_TYPE_STRUCT && k < t->num_members) {
+-         *out += air_struct_member_offset(c->m, t, (unsigned)k);
++         *out += air_struct_member_offset(m, t, (unsigned)k);
+          t = t->members[k];
+       } else if (t->kind == AIR_TYPE_ARRAY) {
+          t = t->elem;
+-         *out += k * air_type_alloc_size(c->m, t);
++         *out += k * air_type_alloc_size(m, t);
+       } else {
+          return false;
+       }
+@@ -3358,24 +3358,39 @@ handle_places(struct hash_table_u64 *came, const struct air_value *v, uint64_t *
+    return n;
+ }
+ 
+-static bool
+-raw_argument_buffer(struct air_ctx *c, unsigned param, unsigned index, bool device)
++static const struct air_linked_function *find_linked(const struct air_ctx *c, const char *name, size_t len);
++
++/* the module of a linked function, read once; NULL for one that can't be: the call itself reports that */
++static const struct air_module *
++linked_module(struct air_ctx *c, const struct air_linked_function *l)
++{
++   const struct air_to_nir_options *o = c->options;
++   if (!c->linked_read)
++      c->linked_read = rzalloc_array(c->mem_ctx, const struct air_module *, o->num_linked);
++   const struct air_module **m = &c->linked_read[l - o->linked];
++   const char *why = NULL;
++   if (!*m)
++      *m = air_module_read(c->mem_ctx, l->bitcode, l->size, &why);
++   return *m;
++}
++
++/* what `f` does with the handles in the buffer that its argument `param` points to, `base` bytes in */
++static void
++find_handles(struct air_ctx *c, struct air_argbuf *ab, const struct air_module *m, const struct air_function *f, unsigned param,
++             uint64_t base, unsigned depth)
+ {
+-   const struct air_function *f = c->fn;
+-   struct air_argbuf ab = { .metal_index = index, .param = param, .has_values = true, .data_device = device, .raw = true,
+-                            .name = "handles" };
+    /* values by their pointer: where in the buffer a pointer points, plus one, and where a handle came from */
+    struct hash_table_u64 *points = _mesa_hash_table_u64_create(c->mem_ctx), *came = _mesa_hash_table_u64_create(c->mem_ctx);
+ #define AT(table, v) ((uintptr_t)_mesa_hash_table_u64_search(table, (uintptr_t)(v)))
+ #define PUT(table, v, at) _mesa_hash_table_u64_insert(table, (uintptr_t)(v), (void *)(uintptr_t)(at))
+-   PUT(points, &f->args[param], 1);
++   PUT(points, &f->args[param], base + 1);
+    for (unsigned b = 0; b < f->num_blocks; b++)
+       for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
+          const struct air_inst *in = f->blocks[b].insts[i];
+          uint64_t at = in->num_operands ? AT(points, in->operands[0]) : 0;
+          if (at && in->op == AIR_OP_CAST) {
+             PUT(points, &in->base, at);
+-         } else if (at && in->op == AIR_OP_GEP && gep_bytes(c, in, &at)) {
++         } else if (at && in->op == AIR_OP_GEP && gep_bytes(m, in, &at)) {
+             PUT(points, &in->base, at);
+          } else if (at && in->op == AIR_OP_LOAD && in->base.type->kind == AIR_TYPE_POINTER && at % 8 == 1) {
+             PUT(came, &in->base, at);
+@@ -3393,15 +3408,45 @@ raw_argument_buffer(struct air_ctx *c, unsigned param, unsigned index, bool devi
+                bool write = false;
+                const char *type = handle_type(c, fn, &write);
+                if (type)
+-                  raw_member(c, &ab, from[n], k == 2, in->operands[k]->type->addrspace, k == 2 ? "sampler" : type, write,
++                  raw_member(c, ab, from[n], k == 2, in->operands[k]->type->addrspace, k == 2 ? "sampler" : type, write,
+                              strchr(type, '.') == NULL && strstr(fn, ".v4"));
+             }
+          }
++         /* and the functions that are given the buffer: the module's, linked ones, and any linked one through a table */
++         for (unsigned k = 1; in->op == AIR_OP_CALL && depth && k < in->num_operands; k++) {
++            const uint64_t at = AT(points, in->operands[k]);
++            if (!at)
++               continue;
++            const bool table = in->operands[0]->kind != AIR_VALUE_FUNCTION;
++            for (unsigned g = 0; !table && g < m->num_functions; g++)
++               if (&m->functions[g]->base == in->operands[0] && !m->functions[g]->is_declaration && k <= m->functions[g]->num_args)
++                  find_handles(c, ab, m, m->functions[g], k - 1, at - 1, depth - 1);
++            const struct air_to_nir_options *o = c->options;
++            const char *suffix = fn ? strstr(fn, ".MTL_VISIBLE_FN_REF") : NULL;
++            const struct air_linked_function *named = suffix ? find_linked(c, fn, suffix - fn) : NULL;
++            for (unsigned l = 0; (table || named) && o && l < o->num_linked; l++) {
++               const struct air_module *lm = table || named == &o->linked[l] ? linked_module(c, &o->linked[l]) : NULL;
++               for (unsigned g = 0; lm && g < lm->num_functions; g++) {
++                  const struct air_function *h = lm->functions[g];
++                  if (!h->is_declaration && h->num_args == in->num_operands - 1 && h->base.name && o->linked[l].entry &&
++                      !strcmp(h->base.name, o->linked[l].entry) && h->args[k - 1].type->kind == AIR_TYPE_POINTER)
++                     find_handles(c, ab, lm, h, k - 1, at - 1, depth - 1);
++               }
++            }
++         }
+       }
+ #undef AT
+ #undef PUT
+    _mesa_hash_table_u64_destroy(points);
+    _mesa_hash_table_u64_destroy(came);
++}
++
++static bool
++raw_argument_buffer(struct air_ctx *c, unsigned param, unsigned index, bool device)
++{
++   struct air_argbuf ab = { .metal_index = index, .param = param, .has_values = true, .data_device = device, .raw = true,
++                            .name = "handles" };
++   find_handles(c, &ab, c->m, c->fn, param, 0, 3);
+    if (!ab.num_members)
+       return false;
+    for (unsigned k = 0; k < ab.num_members; k++) {
+@@ -3437,6 +3482,93 @@ raw_argument_buffer(struct air_ctx *c, unsigned param, unsigned index, bool devi
+    return true;
+ }
+ 
++int
++air_md_key(const struct air_md *node, const char *key)
++{
++   return md_key(node, key);
++}
++
++/* linked function k's module and its air.intersection record, if it is an intersection function: the function, a list of what it
++ * returns and one of what it takes */
++const struct air_function *
++air_linked_intersection(struct air_ctx *c, unsigned k, const struct air_md **node)
++{
++   const struct air_linked_function *l = &c->options->linked[k];
++   const struct air_module *m = linked_module(c, l);
++   const struct air_named_md *n = m ? named_md(m, "air.intersection") : NULL;
++   for (unsigned i = 0; n && i < n->num_ops; i++) {
++      *node = n->ops[i];
++      if ((*node)->num_ops < 3 || !(*node)->ops[0] || (*node)->ops[0]->kind != AIR_MD_VALUE || !(*node)->ops[1] || !(*node)->ops[2])
++         continue;
++      for (unsigned g = 0; g < m->num_functions; g++) {
++         const struct air_function *f = m->functions[g];
++         if (&f->base == (*node)->ops[0]->value && !f->is_declaration &&
++             (n->num_ops == 1 || !l->entry || (f->base.name && !strcmp(f->base.name, l->entry))))
++            return f;
++      }
++   }
++   return NULL;
++}
++
++/* what an intersection function's record says of its argument i, or NULL */
++const struct air_md *
++air_intersection_argument(const struct air_md *node, unsigned i)
++{
++   for (unsigned k = 0; k < node->ops[2]->num_ops; k++) {
++      uint64_t of;
++      if (md_int(node->ops[2]->ops[k], 0, &of) && of == i)
++         return node->ops[2]->ops[k];
++   }
++   return NULL;
++}
++
++/* The buffers that an app binds to a table of intersection functions, for the functions in it: the table is an argument buffer
++ * whose member n is buffer n. Its place among the members says too whether it is constant. */
++static uint64_t
++table_buffer_place(uint64_t n, unsigned addrspace)
++{
++   return 8 * n + (addrspace == 2 ? 256 : 0);
++}
++
++static bool
++table_buffers(struct air_ctx *c, unsigned param, unsigned index)
++{
++   struct air_argbuf ab = { .metal_index = index, .param = param, .has_values = true, .data_device = true, .name = "function table" };
++   for (unsigned k = 0; c->options && k < c->options->num_linked; k++) {
++      const struct air_md *node;
++      const struct air_function *f = air_linked_intersection(c, k, &node);
++      for (unsigned i = 0; f && i < f->num_args; i++) {
++         const struct air_md *arg = air_intersection_argument(node, i);
++         uint64_t n;
++         if (md_key(arg, "air.buffer") < 0 || !md_key_int(arg, "air.location_index", &n) || n >= 32)
++            continue;
++         const unsigned as = f->args[i].type->addrspace;
++         const uint64_t at = table_buffer_place(n, as);
++         const bool writes = md_key(arg, "air.write") >= 0 || md_key(arg, "air.read_write") >= 0;
++         unsigned m = 0;
++         while (m < ab.num_members && ab.members[m].offset != at)
++            m++;
++         if (m == ab.num_members) {
++            ab.members = reralloc(c->mem_ctx, ab.members, struct air_argbuf_member, ++ab.num_members);
++            ab.members[m] = (struct air_argbuf_member) {
++               .offset = at, .kind = as == 2 ? AIR_RESOURCE_CONSTANT_BUFFER : AIR_RESOURCE_DEVICE_BUFFER, .metal_id = (unsigned)n,
++               .index = ~0u, .addrspace = as, .read = true, .name = ab.name, .node = arg,
++            };
++         }
++         ab.members[m].write |= writes;
++      }
++   }
++   if (!ab.num_members)
++      return false;
++   ab.size = 256;
++   c->argbufs = reralloc(c->mem_ctx, c->argbufs, struct air_argbuf, c->num_argbufs + 1);
++   c->argbufs[c->num_argbufs++] = ab;
++   struct air_shader_info *info = c->info;
++   info->argbuf_sets = reralloc(c->mem_ctx, info->argbuf_sets, struct air_argbuf_set_layout, info->num_argbuf_sets + 1);
++   info->argbuf_sets[info->num_argbuf_sets++] = (struct air_argbuf_set_layout){ .set = index, .size = ab.size, .align = 8 };
++   return true;
++}
++
+ /* The flat per-kind index of every member of every argument buffer, and one
+  * air_resource each.
+  *
+@@ -3662,6 +3794,19 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
+    return air_val_ptr(c, p);
+ }
+ 
++/* the buffer that an argument of an intersection function is, from the table it was called through */
++struct air_val *
++air_table_buffer(struct air_ctx *c, struct air_ptr table, const struct air_md *arg, const struct air_type *type)
++{
++   uint64_t n = 0;
++   if (table.class != AIR_PTR_ARGBUF || !md_key_int(arg, "air.location_index", &n)) {
++      air_error(c, "intrinsic: an intersection function with a buffer, out of a table in an argument buffer");
++      return NULL;
++   }
++   table.offset = nir_imm_int(&c->b, (int)table_buffer_place(n, type->addrspace));
++   return argbuf_load(c, table, type, 8);
++}
++
+ /* -- numbers the pipeline decides --------------------------------------- */
+ 
+ /* Darwin 26's RenderBox names its colour attachments by EXPRESSION: `[[color(e)]]` where e is
+@@ -4595,6 +4740,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       uint64_t index = 0;
+       md_key_int(node, "air.location_index", &index);
+       add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, index, 0, true, false, param, node);
++      if (md_key(node, "air.intersection_function_table") >= 0 && table_buffers(c, param, (unsigned)index)) {
++         c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_ARGBUF, .binding = c->num_argbufs - 1 });
++         return true;
++      }
+       c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SSBO, .binding = index });
+       return true;
+    }
+@@ -9846,7 +9995,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+ 
+    AIR_T("opt loops");
+    /* a call of a linked function the pipeline does not link, which the constants left in */
+-   if (c.unlinked[0]) {
++   if (c.unlinked[0] && !(options && options->any_linked)) {
+       bool reached = false;
+       nir_foreach_function_impl(impl, c.nir) nir_foreach_block(block, impl) nir_foreach_instr(instr, block)
+          reached |= instr->type == nir_instr_type_intrinsic &&
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -446,6 +446,7 @@ struct air_to_nir_options {
+    /* the functions the pipeline links, which the shader may call */
+    const struct air_linked_function *linked;
+    unsigned num_linked;
++   bool any_linked;   /* only the interface is asked for: a function that is not linked is no error */
+ 
+    /* translate a mesh function into the vertex shader that draws its output */
+    bool mesh_vertex;

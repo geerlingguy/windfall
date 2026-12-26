@@ -1,4 +1,4 @@
-Build Mesa 26.3.2's AMD shader compiler (ACO), amd/common and addrlib without a driver or libdrm.
+Build Mesa 26.3.3's AMD shader compiler (ACO), amd/common and addrlib without a driver or libdrm.
 
 Adds -Damd-compiler=true. When neither RADV nor radeonsi is enabled, AC_NO_LIBDRM selects the
 libdrm-free stubs the Windows build already uses, but keeps Mesa's own drm-uapi structs so the

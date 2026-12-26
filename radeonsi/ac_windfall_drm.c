@@ -17,7 +17,8 @@
  *   --card wrote ($AC_WINDFALL_CARD), by amdgpu's rules. Its buffers are at their MC addresses too, through a page table
  *   that maps all of VRAM and the host window, and it needs no tiling tables.
  * - Everything runs on the one GFX ring the kernel owns: a submission's IBs go to SUBMIT in order, and fences and
- *   syncobjs are the kernel's sequence numbers.
+ *   syncobjs are the kernel's sequence numbers. With WF_CAP_TURNS other processes' work may go between two of them or
+ *   ahead (docs/gpu-queues.md), never this process's own.
  * - As root it programs the tiling tables amdgpu would have (GB_TILE_MODE*, GB_MACROTILE_MODE*), from the same
  *   recording, because addrlib lays surfaces out by them.
  */
@@ -1261,7 +1262,10 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list,
    (void)*(volatile uint32_t *)dev->aperture;
    __asm__ volatile("dsb sy" ::: "memory");
    host_sync_submit(dev, nchunks, chunks);
-   /* The one ring runs everything in order, so input dependencies are already met. */
+   static int urgent = -1; /* WF_SUBMIT_URGENT: malum_gpud sets it when it draws the screen; =0, to compare: an app's turn */
+   if (urgent < 0)
+      urgent = getenv("AC_WINDFALL_URGENT") && atoi(getenv("AC_WINDFALL_URGENT"));
+   /* This process's submissions run in order, so input dependencies are already met. */
    for (int i = 0; i < nchunks; i++) {
       if (chunks[i].chunk_id != AMDGPU_CHUNK_ID_IB)
          continue;
@@ -1271,11 +1275,11 @@ int ac_drm_cs_submit_raw2(ac_drm_device *dev, uint32_t ctx_id, uint32_t bo_list,
          free(signal);
          return -EINVAL;
       }
-      uint64_t in[2] = {ib->va_start, ib->ib_bytes / 4}, out = 0;
+      uint64_t in[3] = {ib->va_start, ib->ib_bytes / 4, urgent}, out = 0;
       uint32_t n = 1;
       int r;
-      /* a full ring (kIOReturnBusy) drains as the GPU works: wait for it, up to the hang timeout */
-      for (int tries = 0; (r = IOConnectCallScalarMethod(dev->conn, SEL_SUBMIT, in, 2, &out, &n)) == IO_BUSY &&
+      /* a full ring, or too many of this process's held (kIOReturnBusy), drains as the GPU works: wait for it, up to the hang timeout */
+      for (int tries = 0; (r = IOConnectCallScalarMethod(dev->conn, SEL_SUBMIT, in, 3, &out, &n)) == IO_BUSY &&
                           tries < 60000; tries++) {
          usleep(1000);
          n = 1;

@@ -1,0 +1,782 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -1475,7 +1475,7 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, mesa_scope scope)
+       air_const_uint(in->operands[1], &flags); /* left alone when not readable */
+ 
+    nir_variable_mode modes = 0;
+-   if (flags & 1)
++   if (flags & (1 | 16)) /* (16: an object function's payload) */
+       modes |= nir_var_mem_ssbo | nir_var_mem_global;
+    if (flags & 2)
+       modes |= nir_var_mem_shared;
+@@ -4294,6 +4294,14 @@ command_put(struct air_ctx *c, nir_def *buffer, nir_def *at, unsigned word, nir_
+                   .write_mask = BITFIELD_MASK(value->num_components));
+ }
+ 
++/* the buffers that a command keeps for each of three stages */
++static nir_def *
++command_counts(nir_builder *b, nir_def *buffer)
++{
++   nir_def *head = nir_load_ssbo(b, 4, 32, buffer, nir_imm_int(b, 8), .align_mul = 8);
++   return nir_vec3(b, nir_channel(b, head, 0), nir_channel(b, head, 1), nir_channel(b, head, 3));
++}
++
+ static bool
+ command_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+ {
+@@ -4315,7 +4323,7 @@ command_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+    *(tail ? tail : strstr(op, "_render_command")) = 0;
+ 
+    if (!strcmp(op, "reset") || !strcmp(op, "copy")) {
+-      /* the buffers after it are as many as the two command buffers have in common, in each of two stages */
++      /* the buffers after it are as many as the two command buffers have in common, in each of three stages */
+       const bool copy = op[0] == 'c';
+       nir_def *from = NULL, *from_at = NULL;
+       if (copy && !command_at(c, in, 3, &from, &from_at))
+@@ -4324,10 +4332,11 @@ command_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+          command_put(c, buffer, at, w, copy ? nir_load_ssbo(b, 4, 32, from, nir_iadd_imm(b, from_at, 4 * w), .align_mul = 4)
+                                             : nir_imm_zero(b, 4, 32));
+       /* (without control flow: a slot that a command does not have is a store past every buffer) */
+-      nir_def *into_counts = nir_load_ssbo(b, 2, 32, buffer, nir_imm_int(b, 8), .align_mul = 8);
+-      nir_def *from_counts = copy ? nir_load_ssbo(b, 2, 32, from, nir_imm_int(b, 8), .align_mul = 8) : into_counts;
+-      nir_def *base[2] = { zero, nir_channel(b, into_counts, 0) }, *from_base[2] = { zero, nir_channel(b, from_counts, 0) };
+-      for (unsigned s = 0; s < 2; s++) {
++      nir_def *into_counts = command_counts(b, buffer), *from_counts = copy ? command_counts(b, from) : into_counts;
++      nir_def *base[3] = { zero, nir_channel(b, into_counts, 0) }, *from_base[3] = { zero, nir_channel(b, from_counts, 0) };
++      base[2] = nir_iadd(b, base[1], nir_channel(b, into_counts, 1));
++      from_base[2] = nir_iadd(b, from_base[1], nir_channel(b, from_counts, 1));
++      for (unsigned s = 0; s < 3; s++) {
+          for (unsigned i = 0; i < 31; i++) {
+             nir_def *slot = nir_iadd_imm(b, nir_ishl_imm(b, nir_iadd_imm(b, base[s], i), 4), 4 * AIR_COMMAND_WORDS);
+             nir_def *there = nir_ugt_imm(b, nir_channel(b, into_counts, s), i);
+@@ -4375,21 +4384,23 @@ command_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+       PUT(AIR_CMD_BARRIER, nir_imm_int(b, op[0] == 's'));
+       return true;
+    }
+-   const bool fragment = !strcmp(op, "set_fragment_buffer");
+-   if ((fragment || !strcmp(op, "set_vertex_buffer") || !strcmp(op, "set_kernel_buffer")) &&
++   const bool fragment = !strcmp(op, "set_fragment_buffer"), object = !strcmp(op, "set_object_buffer");
++   if ((fragment || object || !strcmp(op, "set_mesh_buffer") || !strcmp(op, "set_vertex_buffer") || !strcmp(op, "set_kernel_buffer")) &&
+        (!strcmp(shape, "pn") || !strcmp(shape, "pnn"))) {
+       nir_def *stride = n == 3 ? nir_iadd_imm(b, nir_u2u32(b, num[1]), 1) : zero;
+       nir_def *slot = nir_u2u32(b, num[n - 1]);
+-      nir_def *counts = nir_load_ssbo(b, 2, 32, buffer, nir_imm_int(b, 8), .align_mul = 8);
+-      nir_def *there = nir_ult(b, slot, nir_channel(b, counts, fragment));
+-      if (fragment)
++      nir_def *counts = command_counts(b, buffer);
++      nir_def *there = nir_ult(b, slot, nir_channel(b, counts, object ? 2 : fragment));
++      if (fragment || object)
+          slot = nir_iadd(b, slot, nir_channel(b, counts, 0));
++      if (object)
++         slot = nir_iadd(b, slot, nir_channel(b, counts, 1));
+       nir_def *place = nir_iadd(b, at, nir_iadd_imm(b, nir_ishl_imm(b, slot, 4), 4 * AIR_COMMAND_WORDS));
+       nir_store_ssbo(b, nir_vec4(b, ptr[0][0], ptr[0][1], ptr[0][2], stride), buffer,
+                      nir_bcsel(b, there, place, nir_imm_int(b, (int)0xfffffff0)), .align_mul = 4, .write_mask = 0xf);
+       return true;
+    }
+-   if (!strcmp(op, "set_threadgroup_memory_length") && !strcmp(shape, "nn")) {
++   if ((!strcmp(op, "set_threadgroup_memory_length") || !strcmp(op, "set_object_threadgroup_memory_length")) && !strcmp(shape, "nn")) {
+       nir_def *slot = nir_u2u32(b, num[1]);
+       nir_def *place = nir_iadd(b, at, nir_iadd_imm(b, nir_ishl_imm(b, slot, 2), 4 * AIR_CMD_THREADGROUP_MEMORY));
+       nir_store_ssbo(b, nir_u2u32(b, num[0]), buffer, nir_bcsel(b, nir_ult_imm(b, slot, 8), place, nir_imm_int(b, (int)0xfffffff0)),
+@@ -4413,6 +4424,12 @@ command_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+       PUT(AIR_CMD_KIND, nir_imm_int(b, op[26] == 's' ? AIR_COMMAND_THREADS : AIR_COMMAND_THREADGROUPS));
+       return true;
+    }
++   if ((!strcmp(op, "draw_mesh_threadgroups") || !strcmp(op, "draw_mesh_threads")) && !strcmp(shape, "333")) {
++      for (unsigned i = 0; i < 3; i++)
++         PUT(AIR_CMD_PARAMS + 3 * i, num[i]);
++      PUT(AIR_CMD_KIND, nir_imm_int(b, op[16] == 's' ? AIR_COMMAND_MESH_THREADS : AIR_COMMAND_MESH_THREADGROUPS));
++      return true;
++   }
+    if (!strcmp(op, "draw_primitives") && !strcmp(shape, "nnnnn")) {
+       PUT(AIR_CMD_PRIMITIVE, nir_vec4(b, num[0], num[1], num[2], num[3]));
+       PUT(AIR_CMD_BASE_INSTANCE, num[4]);
+@@ -4475,6 +4492,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+       return air_call_in_module(c, in, name);
+    if (strstr(name, "_private_tensor") || !strncmp(name, "air.get_descriptor_size_tensor", 30))
+       return air_tensor_op(c, in, name);
++   if (!strncmp(name, "air.set_", 8) && (strstr(name, "_mesh.") || strstr(name, "_mesh_properties") ||
++                                         !strcmp(name + strlen(name) - 5, "_mesh")))
++      return air_mesh_op(c, in, name + 4);
+    if (strstr(name, "_compute_command") || strstr(name, "_render_command") || !strcmp(name, "air.get_size_command_buffer"))
+       return command_op(c, in, name + 4);
+    bool ray;
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -2760,6 +2760,18 @@ rwa_compute_buffers(const struct rwa_compute *compute, int written)
+    return buffers_of(&compute->info, written);
+ }
+ 
++int
++rwa_compute_mesh(const struct rwa_compute *compute, struct rwa_mesh_info *out)
++{
++   const struct air_mesh *m = &compute->info.mesh;
++   *out = (struct rwa_mesh_info){ .object = m->kind == AIR_MESH_OBJECT, .payload_bytes = m->payload_bytes,
++                                  .record_bytes = m->record_bytes, .clear_bytes = m->first_vertex,
++                                  .primitives = m->primitives, .corners = m->corners };
++   if (m->kind == AIR_MESH_OBJECT)
++      out->clear_bytes = AIR_MESH_RECORD_HEAD;
++   return m->kind != AIR_MESH_NONE;
++}
++
+ unsigned
+ rwa_compute_cell_bytes(const struct rwa_compute *compute)
+ {
+@@ -9236,7 +9248,7 @@ patch_position_instr(nir_builder *b, nir_intrinsic_instr *in, void *var)
+    return true;
+ }
+ 
+-/* A fragment function's [[primitive_id]] behind a post-tessellation vertex function: the patch, not the triangle */
++/* A fragment function's [[primitive_id]] behind a post-tessellation vertex function (the patch, not the triangle) or a mesh function */
+ static void
+ read_patch_position(void *mem_ctx, nir_shader *fs, struct air_shader_info *info)
+ {
+@@ -10099,6 +10111,12 @@ rwa_render_cell_bytes(const struct rwa_render *render)
+    return render->finfo.imageblock_pixel_bytes;
+ }
+ 
++int
++rwa_render_draws_mesh(const struct rwa_render *render)
++{
++   return !render->generated_vertex && render->vinfo.mesh.kind == AIR_MESH_FUNCTION;
++}
++
+ unsigned
+ rwa_render_patch_domain(const struct rwa_render *render)
+ {
+@@ -10404,7 +10422,7 @@ rwa_render_create(struct rwa_device *device,
+       }
+       const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = num_vfc,
+                                                 .linked = vlinked, .num_linked = num_vlinked,
+-                                                .stage_in = vsi };
++                                                .stage_in = vsi, .mesh_vertex = true };
+       double t_vs = cost_now_ms();
+       vs = air_to_nir_kept(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
+                            device->nir_options, &render->vinfo, &error);
+@@ -10496,7 +10514,7 @@ rwa_render_create(struct rwa_device *device,
+    }
+ 
+    double t_link = cost_now_ms();
+-   if (!render->generated_vertex && render->vinfo.tess_domain)
++   if (!render->generated_vertex && (render->vinfo.tess_domain || render->vinfo.mesh.kind))
+       read_patch_position(render->mem_ctx, fs, &render->finfo);
+    if (!render->generated_vertex &&
+        !link_varyings(vs, &render->vinfo, fs, &render->finfo, why, why_size))
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -697,6 +697,18 @@ void rwa_stage_in_region(struct rwa_compute *compute, const unsigned region[6]);
+ struct rwa_render;   /* (declared again below, with the render pipeline's calls) */
+ unsigned rwa_render_patch_domain(const struct rwa_render *render);
+ 
++/* Mesh pipelines. An object and a mesh function are made with rwa_compute_create and dispatched as rows of threadgroups with
++ * device buffer 31 bound, which the runtime lays out for them; the mesh function is also the render pipeline's vertex function,
++ * whose draw has that buffer too, and primitives * corners vertices for each threadgroup (AIR_MESH_BUFFER in nir_air.h). */
++struct rwa_mesh_info {
++   int object;                    /* else a mesh function */
++   unsigned payload_bytes, record_bytes;
++   unsigned clear_bytes;          /* of each record, zeros before the dispatch */
++   unsigned primitives, corners;  /* a mesh function: the most of a threadgroup, and 1 to 3 */
++};
++int rwa_compute_mesh(const struct rwa_compute *compute, struct rwa_mesh_info *out); /* 0: neither */
++int rwa_render_draws_mesh(const struct rwa_render *render);
++
+ /* Metal's blit encoder (air_metal.c): copies between textures and buffers, fills, mipmaps. */
+ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level,
+ 		     const unsigned src_origin[3], const unsigned size[3],
+--- a/air_private.h
++++ b/air_private.h
+@@ -162,6 +162,7 @@ struct air_argbuf {
+ };
+ 
+ struct air_rays;
++struct air_mesh_member;
+ 
+ struct air_ctx {
+    void *mem_ctx;
+@@ -223,6 +224,8 @@ struct air_ctx {
+    unsigned target_slot[8];    /* the image slot of each of them, one more than it; 0: none yet */
+    unsigned imageblock_base;   /* where the explicit imageblock starts in threadgroup memory */
+    nir_def *patch, *patch_head, *patch_uv; /* a post-tessellation vertex function's (load_patch) */
++   struct air_mesh_member *mesh_vertex, *mesh_primitive; /* a mesh function's outputs (read_mesh) */
++   unsigned mesh_vertices, mesh_primitives;
+    nir_def *cell;              /* a fragment function: its pixel's offset in the pass's explicit imageblock (AIR_CELLS_BUFFER) */
+ 
+    /* The values a callee being translated takes from its caller beyond its arguments
+@@ -408,6 +411,7 @@ struct air_val *air_load_local_pointer(struct air_ctx *c, struct air_ptr at, con
+ /* a call of a function defined in this module, folded in by nir_inline_functions */
+ bool air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name);
+ bool air_control_point_call(struct air_ctx *c, const struct air_inst *in);
++bool air_mesh_op(struct air_ctx *c, const struct air_inst *in, const char *name);
+ /* a pointer chosen at run time: a when cond, else b */
+ struct air_val *air_val_ptr_select(struct air_ctx *c, nir_def *cond, struct air_val *a,
+                                    struct air_val *b);
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -12,6 +12,7 @@
+ 
+ #include "air_private.h"
+ #include "nir_builtin_builder.h"
++#include "nir_control_flow.h"
+ 
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -1342,6 +1343,8 @@ static const struct stage_md stages[] = {
+    { MESA_SHADER_VERTEX, "air.vertex" },
+    { MESA_SHADER_FRAGMENT, "air.fragment" },
+    { MESA_SHADER_COMPUTE, "air.kernel" },
++   { MESA_SHADER_COMPUTE, "air.mesh" },
++   { MESA_SHADER_COMPUTE, "air.object" },
+    { MESA_SHADER_NONE, "air.visible" },
+ };
+ 
+@@ -1523,9 +1526,38 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+    { "air.viewport_array_index", AIR_SV_VIEWPORT_INDEX },
+ };
+ 
++/* -- mesh functions ------------------------------------------------------ */
++
++/* words of AIR_MESH_BUFFER's head */
++static nir_def *
++mesh_head(struct air_ctx *c, unsigned word, unsigned n)
++{
++   return nir_load_ssbo(&c->b, n, 32, nir_imm_int(&c->b, AIR_MESH_BUFFER), nir_imm_int(&c->b, 4 * word), .align_mul = 16,
++                        .align_offset = 4 * word % 16);
++}
++
++static nir_def *
++mesh_group_position(struct air_ctx *c)
++{
++   nir_builder *b = &c->b;
++   nir_def *at = nir_iadd(b, mesh_head(c, AIR_MESH_FIRST, 1), nir_channel(b, nir_load_workgroup_id(b), 0));
++   nir_def *groups = mesh_head(c, AIR_MESH_GROUPS, 2), *w = nir_channel(b, groups, 0), *h = nir_channel(b, groups, 1);
++   nir_def *row = nir_udiv(b, at, w);
++   return nir_vec3(b, nir_umod(b, at, w), nir_umod(b, row, h), nir_udiv(b, row, h));
++}
++
++static nir_def *
++mesh_thread_position(struct air_ctx *c)
++{
++   nir_builder *b = &c->b;
++   return nir_iadd(b, nir_imul(b, mesh_group_position(c), nir_load_workgroup_size(b)), nir_load_local_invocation_id(b));
++}
++
+ nir_def *
+ air_grid_threads(struct air_ctx *c)
+ {
++   if (c->info->mesh.kind)
++      return mesh_head(c, AIR_MESH_THREADS, 3);
+    return nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, 0),
+                                 .base = AIR_GRID_THREADS_INPUT, .range = 12);
+ }
+@@ -1533,6 +1565,10 @@ air_grid_threads(struct air_ctx *c)
+ nir_def *
+ air_group_threads(struct air_ctx *c)
+ {
++   if (c->info->mesh.kind) {
++      nir_def *size = nir_load_workgroup_size(&c->b);
++      return nir_umin(&c->b, size, nir_isub(&c->b, mesh_head(c, AIR_MESH_THREADS, 3), nir_imul(&c->b, mesh_group_position(c), size)));
++   }
+    return nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, 0),
+                                 .base = AIR_GROUP_THREADS_INPUT, .range = 12);
+ }
+@@ -1608,6 +1644,14 @@ tile_thread_index(struct air_ctx *c)
+ static nir_def *
+ load_sysval(struct air_ctx *c, enum air_sysval sv)
+ {
++   if (c->info->mesh.kind) {
++      switch (sv) {
++      case AIR_SV_THREAD_POS_GRID: return mesh_thread_position(c);
++      case AIR_SV_TG_POS_GRID: return mesh_group_position(c);
++      case AIR_SV_TGS_PER_GRID: return mesh_head(c, AIR_MESH_GROUPS, 3);
++      default: break;
++      }
++   }
+    if (c->options && c->options->tile) {
+       nir_def *at;
+       switch (sv) {
+@@ -1866,6 +1910,316 @@ add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
+    };
+ }
+ 
++static bool gated_off(struct air_ctx *c, const struct air_md *node);
++
++struct air_mesh_member {
++   const struct air_md *node;
++   const char *name;                 /* of a varying */
++   const struct glsl_type *type;
++   unsigned slot;
++   bool gated_off;
++};
++
++/* the type of a mesh function's member, 32 bits a component, by its name: the module has it nowhere else */
++static const struct glsl_type *
++mesh_type(const char *name)
++{
++   static const struct { const char *name; enum glsl_base_type type; } types[] = {
++      { "float", GLSL_TYPE_FLOAT }, { "half", GLSL_TYPE_FLOAT }, { "int", GLSL_TYPE_INT }, { "uint", GLSL_TYPE_INT },
++      { "short", GLSL_TYPE_INT }, { "ushort", GLSL_TYPE_INT }, { "char", GLSL_TYPE_INT }, { "uchar", GLSL_TYPE_INT },
++      { "bool", GLSL_TYPE_INT },
++   };
++   if (name && !strncmp(name, "packed_", 7))
++      name += 7;
++   for (unsigned i = 0; name && i < ARRAY_SIZE(types); i++) {
++      const size_t n = strlen(types[i].name);
++      if (strncmp(name, types[i].name, n))
++         continue;
++      if (!name[n])
++         return glsl_scalar_type(types[i].type);
++      if (name[n] >= '2' && name[n] <= '4' && !name[n + 1])
++         return glsl_vector_type(types[i].type, name[n] - '0');
++   }
++   return NULL;
++}
++
++/* the members of a mesh function's vertices or primitives; returns the slots they take */
++static unsigned
++read_mesh_members(struct air_ctx *c, const struct air_md *list, const char *key, struct air_mesh_member **out, unsigned *count)
++{
++   unsigned slots = 0;
++   *count = list && list->kind == AIR_MD_NODE ? list->num_ops : 0;
++   *out = rzalloc_array(c->mem_ctx, struct air_mesh_member, MAX2(*count, 1));
++   for (unsigned i = 0; i < *count; i++) {
++      struct air_mesh_member *m = &(*out)[i];
++      uint64_t slot = 0;
++      const int k = md_key(list->ops[i], key);
++      m->node = list->ops[i];
++      m->gated_off = gated_off(c, m->node);
++      if (k < 0)
++         continue;
++      const char *type = md_key_str(m->node, "air.arg_type_name");
++      md_int(m->node, k + 1, &slot);
++      m->slot = (unsigned)slot;
++      m->name = md_str(m->node, k + 2);
++      m->type = mesh_type(type);
++      if (!m->gated_off && (!m->type || !m->name || slot >= 32)) {
++         air_error(c, "interface: %s of a mesh function, of type %s", key, type ? type : "unknown");
++         return 0;
++      }
++      slots = MAX2(slots, m->slot + 1);
++   }
++   return slots;
++}
++
++/* what a mesh function makes (air.mesh_type_info) and where it goes */
++static bool
++read_mesh(struct air_ctx *c, const struct air_md *info)
++{
++   struct air_mesh *m = &c->info->mesh;
++   uint64_t vertices = 0, primitives = 0;
++   const char *shape = info ? md_str(info, 5) : NULL;
++   if (!shape || !md_int(info, 3, &vertices) || !md_int(info, 4, &primitives) || !vertices || vertices > 256 || !primitives ||
++       primitives > 512)
++      return air_error(c, "interface: a mesh this translator does not know");
++   m->vertices = (unsigned)vertices;
++   m->primitives = (unsigned)primitives;
++   m->corners = !strcmp(shape, "air.point") ? 1 : !strcmp(shape, "air.line") ? 2 : 3;
++   const unsigned vertex_slots = read_mesh_members(c, info->ops[1], "air.mesh_vertex_data", &c->mesh_vertex, &c->mesh_vertices);
++   const unsigned primitive_slots = read_mesh_members(c, info->ops[2], "air.mesh_primitive_data", &c->mesh_primitive,
++                                                      &c->mesh_primitives);
++   m->vertex_bytes = 16;
++   for (unsigned i = 0; i < c->mesh_vertices; i++) {
++      const struct air_md *node = c->mesh_vertex[i].node;
++      if (md_key(node, "air.point_size") >= 0) {
++         m->point_size = m->vertex_bytes;
++         m->vertex_bytes += 16;
++      } else if (md_key(node, "air.clip_distance") >= 0) {
++         m->clip = m->vertex_bytes;
++         m->vertex_bytes += 32;
++      }
++   }
++   m->members = m->vertex_bytes;
++   m->vertex_bytes += 16 * vertex_slots;
++   m->primitive_bytes = 16 * (1 + primitive_slots);
++   m->indices = AIR_MESH_RECORD_HEAD + m->primitives * m->primitive_bytes;
++   m->first_vertex = m->indices + ALIGN_POT(4 * m->primitives * m->corners, 16);
++   m->record_bytes = m->first_vertex + m->vertices * m->vertex_bytes;
++   return !c->error[0];
++}
++
++static struct air_val *
++mesh_record(struct air_ctx *c)
++{
++   nir_def *row = nir_channel(&c->b, nir_load_workgroup_id(&c->b), 0);
++   nir_def *at = nir_iadd(&c->b, mesh_head(c, AIR_MESH_RECORDS, 1), nir_imul_imm(&c->b, row, c->info->mesh.record_bytes));
++   return air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SSBO, .binding = AIR_MESH_BUFFER, .offset = at });
++}
++
++/* The function's metadata before its other inputs, which know from it how large a record is. */
++static void
++start_mesh(struct air_ctx *c, const struct air_md *entry)
++{
++   const struct air_md *inputs = entry->num_ops > 2 ? entry->ops[2] : NULL;
++   struct air_mesh *m = &c->info->mesh;
++   for (unsigned i = 0; inputs && i < inputs->num_ops; i++) {
++      const struct air_md *node = inputs->ops[i];
++      uint64_t bytes = 0;
++      if (md_key_int(node, "air.arg_type_size", &bytes) && md_key(node, "air.payload") >= 0)
++         m->payload_bytes = ALIGN_POT((unsigned)bytes, 16);
++      if (m->kind == AIR_MESH_FUNCTION && md_key(node, "air.mesh") >= 0 && !read_mesh(c, md_key_node(node, "air.mesh")))
++         return;
++   }
++   if (m->kind == AIR_MESH_OBJECT)
++      m->record_bytes = AIR_MESH_RECORD_HEAD + m->payload_bytes;
++   else if (!m->corners)
++      air_error(c, "interface: a mesh function without a mesh");
++   add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, AIR_MESH_BUFFER, 0, true, true, ~0u, NULL);
++}
++
++/* air.set_*_mesh and the launch of an object function. What is past the most that the mesh has is not stored. */
++bool
++air_mesh_op(struct air_ctx *c, const struct air_inst *in, const char *name)
++{
++   nir_builder *b = &c->b;
++   const struct air_mesh *m = &c->info->mesh;
++   struct air_val *mesh = in->num_operands > 2 ? air_get(c, in->operands[1]) : NULL;
++   nir_def *num[3] = { NULL };
++   const unsigned n = in->num_operands > 2 ? in->num_operands - 2 : 0;
++   for (unsigned i = 0; i < n && i < 3; i++)
++      if (!(num[i] = air_get_ssa(c, in->operands[2 + i])))
++         return false;
++   if (!m->kind || !mesh || mesh->kind != AIR_VAL_PTR || mesh->ptr.class != AIR_PTR_SSBO || n > 3)
++      return air_error(c, "intrinsic: air.%s", name);
++   nir_def *record = mesh->ptr.offset, *value = num[n - 1], *index = NULL, *there = nir_imm_true(b);
++   if (value->bit_size == 1)
++      value = nir_b2i32(b, value);
++   else if (value->bit_size < 32)
++      value = air_type_is_float(air_type_scalar(in->operands[1 + n]->type)) ? nir_f2f32(b, value) : nir_u2u32(b, value);
++   nir_def *at;
++#define IS(s) (!strncmp(name, s, strlen(s)))
++   const bool vertex = IS("set_position_mesh") || IS("set_vertex_data_mesh") || IS("set_point_size_mesh") || IS("set_clip_distance_mesh");
++   if (IS("set_threadgroups_per_grid_mesh_properties")) {
++      at = record;
++   } else if (IS("set_primitive_count_mesh")) {
++      value = nir_umin_imm(b, value, m->primitives);
++      at = record;
++   } else if (m->kind != AIR_MESH_FUNCTION || n < 2) {
++      return air_error(c, "intrinsic: air.%s", name);
++   } else if (IS("set_index_mesh") || IS("set_indices_mesh")) {
++      /* one by one: the last ones may be past the end */
++      for (unsigned i = 0; i < value->num_components; i++) {
++         index = nir_iadd_imm(b, nir_u2u32(b, num[0]), i);
++         at = nir_iadd(b, record, nir_iadd_imm(b, nir_ishl_imm(b, index, 2), m->indices));
++         there = nir_ult_imm(b, index, m->primitives * m->corners);
++         nir_store_ssbo(b, nir_channel(b, value, i), nir_imm_int(b, AIR_MESH_BUFFER),
++                        nir_bcsel(b, there, at, nir_imm_int(b, (int)0xfffffff0)), .align_mul = 4, .write_mask = 1);
++      }
++      return true;
++   } else if (vertex) {
++      index = nir_u2u32(b, num[IS("set_vertex_data_mesh") ? 1 : 0]);
++      nir_def *member = nir_imm_int(b, 0);
++      if (IS("set_vertex_data_mesh"))
++         member = nir_iadd_imm(b, nir_ishl_imm(b, nir_u2u32(b, num[0]), 4), m->members);
++      else if (IS("set_point_size_mesh"))
++         member = nir_imm_int(b, m->point_size);
++      else if (IS("set_clip_distance_mesh"))
++         member = nir_iadd_imm(b, nir_ishl_imm(b, nir_umin_imm(b, nir_u2u32(b, num[0]), 7), 2), m->clip);
++      if (IS("set_clip_distance_mesh"))
++         index = nir_u2u32(b, num[1]);
++      if ((IS("set_point_size_mesh") && !m->point_size) || (IS("set_clip_distance_mesh") && !m->clip))
++         return true;
++      there = nir_ult_imm(b, index, m->vertices);
++      at = nir_iadd(b, record, nir_iadd(b, member, nir_iadd_imm(b, nir_imul_imm(b, index, m->vertex_bytes), m->first_vertex)));
++   } else {
++      const bool data = IS("set_primitive_data_mesh");
++      index = nir_u2u32(b, num[data ? 1 : 0]);
++      nir_def *member;
++      if (data)
++         member = nir_iadd_imm(b, nir_ishl_imm(b, nir_u2u32(b, num[0]), 4), 16);
++      else if (IS("set_primitive_culled_mesh"))
++         member = nir_imm_int(b, 0);
++      else if (IS("set_primitive_id_mesh"))
++         member = nir_imm_int(b, 4);
++      else if (IS("set_render_target_array_index_mesh"))
++         member = nir_imm_int(b, 8);
++      else if (IS("set_viewport_array_index_mesh"))
++         member = nir_imm_int(b, 12);
++      else
++         return air_error(c, "intrinsic: air.%s", name);
++      there = nir_ult_imm(b, index, m->primitives);
++      at = nir_iadd(b, record, nir_iadd(b, member, nir_iadd_imm(b, nir_imul_imm(b, index, m->primitive_bytes), AIR_MESH_RECORD_HEAD)));
++   }
++#undef IS
++   nir_store_ssbo(b, value, nir_imm_int(b, AIR_MESH_BUFFER), nir_bcsel(b, there, at, nir_imm_int(b, (int)0xfffffff0)),
++                  .align_mul = 4, .write_mask = BITFIELD_MASK(value->num_components));
++   return true;
++}
++
++static void
++mesh_out(struct air_ctx *c, const char *name, unsigned location, const struct glsl_type *type, const struct air_md *node, nir_def *at)
++{
++   nir_builder *b = &c->b;
++   const unsigned n = glsl_type_is_array(type) ? glsl_get_length(type) : glsl_get_vector_elements(type);
++   nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out, type, name);
++   var->data.location = location;
++   var->data.driver_location = c->nir->num_outputs;
++   c->nir->num_outputs += DIV_ROUND_UP(n, 4);
++   if (location >= VARYING_SLOT_VAR0)
++      add_varying(c, name, location, n, node);
++   if (glsl_type_is_array(type)) {
++      var->data.compact = true;
++      for (unsigned i = 0; i < n; i++)
++         nir_store_array_var_imm(b, var, i, nir_load_ssbo(b, 1, 32, nir_imm_int(b, AIR_MESH_BUFFER), nir_iadd_imm(b, at, 4 * i),
++                                                          .align_mul = 4), 1);
++      return;
++   }
++   nir_store_var(b, var, nir_load_ssbo(b, n, 32, nir_imm_int(b, AIR_MESH_BUFFER), at, .align_mul = 4), BITFIELD_MASK(n));
++}
++
++/* The vertex shader of what a mesh function's threadgroups left: each has its most primitives here, one after another, and
++ * those it did not make are outside the picture. */
++static void
++draw_mesh(struct air_ctx *c)
++{
++   nir_builder *b = &c->b;
++   const struct air_mesh *m = &c->info->mesh;
++   nir_def *buf = nir_imm_int(b, AIR_MESH_BUFFER), *vertex = nir_load_vertex_id(b);
++   nir_def *place = nir_udiv_imm(b, vertex, m->corners), *corner = nir_umod_imm(b, vertex, m->corners);
++   nir_def *group = nir_udiv_imm(b, place, m->primitives), *primitive = nir_umod_imm(b, place, m->primitives);
++   nir_def *record = nir_iadd(b, mesh_head(c, AIR_MESH_RECORDS, 1), nir_imul_imm(b, group, m->record_bytes));
++   nir_def *count = nir_load_ssbo(b, 1, 32, buf, record, .align_mul = 4);
++   nir_def *own = nir_iadd(b, record, nir_iadd_imm(b, nir_imul_imm(b, primitive, m->primitive_bytes), AIR_MESH_RECORD_HEAD));
++   nir_def *culled = nir_load_ssbo(b, 1, 32, buf, own, .align_mul = 4);
++   nir_def *number = nir_iadd(b, nir_imul_imm(b, primitive, m->corners), corner);
++   nir_def *index = nir_load_ssbo(b, 1, 32, buf, nir_iadd(b, record, nir_iadd_imm(b, nir_ishl_imm(b, number, 2), m->indices)),
++                                  .align_mul = 4);
++   index = nir_umin_imm(b, index, m->vertices - 1);
++   nir_def *at = nir_iadd(b, record, nir_iadd_imm(b, nir_imul_imm(b, index, m->vertex_bytes), m->first_vertex));
++
++   nir_variable *pos = nir_variable_create(c->nir, nir_var_shader_out, glsl_vec4_type(), "position");
++   pos->data.location = VARYING_SLOT_POS;
++   pos->data.driver_location = c->nir->num_outputs++;
++   nir_def *drawn = nir_iand(b, nir_ult(b, primitive, count), nir_ieq_imm(b, culled, 0));
++   nir_store_var(b, pos, nir_bcsel(b, drawn, nir_load_ssbo(b, 4, 32, buf, at, .align_mul = 4), nir_imm_vec4(b, 0, 0, 0, -1)), 0xf);
++
++   unsigned slot = VARYING_SLOT_VAR0;
++   if (m->point_size)
++      mesh_out(c, "point_size", VARYING_SLOT_PSIZ, glsl_float_type(), NULL, nir_iadd_imm(b, at, m->point_size));
++   for (unsigned i = 0; i < c->mesh_vertices; i++) {
++      const struct air_mesh_member *v = &c->mesh_vertex[i];
++      if (v->gated_off)
++         continue;
++      if (md_key(v->node, "air.clip_distance") >= 0) {
++         uint64_t planes = 1;
++         md_key_int(v->node, "air.clip_distance_array_size", &planes);
++         planes = CLAMP(planes, 1, 8);
++         mesh_out(c, "clip_distance", VARYING_SLOT_CLIP_DIST0, glsl_array_type(glsl_float_type(), planes, 0), NULL,
++                  nir_iadd_imm(b, at, m->clip));
++         c->nir->info.clip_distance_array_size = c->info->clip_distances = (unsigned)planes;
++      } else if (v->name && slot < VARYING_SLOT_VAR0 + 32) {
++         mesh_out(c, v->name, slot++, v->type, v->node, nir_iadd_imm(b, at, m->members + 16 * v->slot));
++      }
++   }
++   bool numbered = false;
++   for (unsigned i = 0; i < c->mesh_primitives; i++) {
++      const struct air_mesh_member *p = &c->mesh_primitive[i];
++      if (p->gated_off)
++         continue;
++      if (md_key(p->node, "air.render_target_array_index") >= 0) {
++         mesh_out(c, "layer", VARYING_SLOT_LAYER, glsl_int_type(), NULL, nir_iadd_imm(b, own, 8));
++      } else if (md_key(p->node, "air.viewport_array_index") >= 0) {
++         mesh_out(c, "viewport", VARYING_SLOT_VIEWPORT, glsl_int_type(), NULL, nir_iadd_imm(b, own, 12));
++      } else if (md_key(p->node, "air.primitive_id") >= 0 && slot < VARYING_SLOT_VAR0 + 32) {
++         mesh_out(c, AIR_PATCH_VARYING, slot++, glsl_int_type(), p->node, nir_iadd_imm(b, own, 4));
++         numbered = true;
++      } else if (p->name && slot < VARYING_SLOT_VAR0 + 32) {
++         mesh_out(c, p->name, slot++, p->type, p->node, nir_iadd_imm(b, own, 16 * (1 + p->slot)));
++      }
++   }
++   if (!numbered && slot < VARYING_SLOT_VAR0 + 32) {
++      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out, glsl_int_type(), AIR_PATCH_VARYING);
++      var->data.location = slot;
++      var->data.driver_location = c->nir->num_outputs++;
++      nir_store_var(b, var, place, 1);
++      add_varying(c, AIR_PATCH_VARYING, slot, 1, NULL);
++   }
++}
++
++/* Threads past the edge of a grid of threads do not exist: the whole function is behind that question. */
++static void
++guard_mesh_threads(struct air_ctx *c)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(c->nir);
++   nir_cf_list body;
++   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
++   c->b = nir_builder_at(nir_before_impl(impl));
++   nir_push_if(&c->b, nir_ball(&c->b, nir_ult(&c->b, mesh_thread_position(c), mesh_head(c, AIR_MESH_THREADS, 3))));
++   nir_cf_reinsert(&body, c->b.cursor);
++   nir_pop_if(&c->b, NULL);
++   nir_progress(true, impl, nir_metadata_none);
++}
++
+ /* What a post-tessellation vertex function knows of its vertex, read from AIR_PATCHES_BUFFER where the function starts. Every
+  * such function also passes on its patch's position in the draw, the fragment function's [[primitive_id]]. */
+ static void
+@@ -4015,6 +4369,18 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       return true;
+    }
+ 
++   if (c->info->mesh.kind && (md_key(node, "air.mesh") >= 0 || md_key(node, "air.mesh_grid_properties") >= 0)) {
++      c->params[param] = mesh_record(c);
++      return true;
++   }
++   if (c->info->mesh.kind && md_key(node, "air.payload") >= 0) {
++      struct air_val *v = c->info->mesh.kind == AIR_MESH_OBJECT ? mesh_record(c) : NULL;
++      nir_def *at = v ? nir_iadd_imm(&c->b, v->ptr.offset, AIR_MESH_RECORD_HEAD) : mesh_head(c, AIR_MESH_PAYLOAD, 1);
++      c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SSBO, .binding = AIR_MESH_BUFFER, .offset = at,
++                                                          .pointee = t->elem });
++      return true;
++   }
++
+    /* A VISIBLE FUNCTION TABLE (CoreImage's ubershader): a buffer of the pipeline's function handles,
+     * eight bytes each, the low word one more than the function's place among the functions the
+     * pipeline links (nir_air.h, air_shader_info.function_tables) -- read where the shader takes a
+@@ -8917,6 +9283,11 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+       return NULL;
+    }
+    c.fn = fn;
++   c.info->mesh.kind = wrap ? AIR_MESH_NONE : named_md(c.m, "air.mesh") ? AIR_MESH_FUNCTION :
++                       named_md(c.m, "air.object") ? AIR_MESH_OBJECT : AIR_MESH_NONE;
++   const bool mesh_vertex = options && options->mesh_vertex && c.info->mesh.kind == AIR_MESH_FUNCTION;
++   if (mesh_vertex)
++      stage = MESA_SHADER_VERTEX;
+ 
+    c.nir = nir_shader_create(mem_ctx, stage, nir_options);
+    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
+@@ -8926,7 +9297,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+    main->is_entrypoint = true;
+    c.b = nir_builder_at(nir_before_impl(nir_function_impl_create(main)));
+    c.b.constant_fold_alu = true;      /* function constants fold, and what they decide is known */
+-   c.b.impl->structured = false;
++   c.b.impl->structured = mesh_vertex; /* (it has no branches) */
+    c.const_cursor = nir_before_impl(c.b.impl);
+ 
+    c.values = _mesa_pointer_hash_table_create(ctx);
+@@ -8990,8 +9361,11 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+       }
+    }
+ 
++   if (c.info->mesh.kind && !c.error[0])
++      start_mesh(&c, entry);
++
+    /* the inputs */
+-   const struct air_md *in_node = (!wrap && entry->num_ops > 2) ? entry->ops[2] : NULL;
++   const struct air_md *in_node = (!wrap && !mesh_vertex && entry->num_ops > 2) ? entry->ops[2] : NULL;
+    for (unsigned i = 0; i < (in_node ? in_node->num_ops : 0) && !c.error[0]; i++)
+       translate_input(&c, in_node->ops[i], &next_in_varying);
+ 
+@@ -9004,7 +9378,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+       allocate_argbuf_indices(&c);
+ 
+    /* the entry point's parameters, as the body will read them */
+-   for (unsigned i = 0; i < (wrap ? 0 : c.num_params) && !c.error[0]; i++) {
++   for (unsigned i = 0; i < (wrap || mesh_vertex ? 0 : c.num_params) && !c.error[0]; i++) {
+       if (c.params[i])
+          air_set(&c, &fn->args[i], c.params[i]);
+       else
+@@ -9065,13 +9439,15 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+          wrap_library_function(&c, rn && rn->num_ops ? rn->ops[0] : NULL,
+                                entry->num_ops > 2 ? entry->ops[2] : NULL);
+       }
++      else if (mesh_vertex)
++         draw_mesh(&c);
+       else
+          translate_body(&c);
+    }
+    if (!c.error[0] && c.info->names_buffers) {
+       for (unsigned i = 0; i < c.info->num_resources; i++)
+          if (c.info->resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER && c.info->resources[i].index == AIR_NAMES_BUFFER)
+-            air_error(&c, "interface: commands encoded by a function with an explicit imageblock or patches of its own");
++            air_error(&c, "interface: commands encoded by a function with an explicit imageblock, patches or a mesh of its own");
+       struct air_resource *r = add_resource(&c, AIR_RESOURCE_DEVICE_BUFFER, AIR_NAMES_BUFFER, 0, true, false, ~0u, NULL);
+       if (r)
+          r->names = true;
+@@ -9169,6 +9545,9 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+     * instruction": CoreRE3DGSFoundation's DecompressFreetime, a kernel that calls nothing) */
+    NIR_PASS(_, c.nir, nir_lower_returns);
+ 
++   if (c.info->mesh.kind && !mesh_vertex)
++      guard_mesh_threads(&c);
++
+    AIR_T("inline+ssa");
+    if (air_timing) {
+       unsigned n = 0;
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -219,7 +219,39 @@ enum air_tess_domain {
+    AIR_TESS_QUAD,
+ };
+ 
++/* Mesh and object functions are kernels here, and a vertex shader made from the mesh function's outputs draws what it left in
++ * AIR_MESH_BUFFER. The runtime binds that buffer for every dispatch of a grid and for its draw, and fills in the words of its
++ * head: a grid is dispatched as a row of threadgroups, which know their place from the head. */
++#define AIR_MESH_BUFFER 31u
++enum {
++   AIR_MESH_RECORDS,         /* the byte offset of the threadgroups' records, record_bytes apart */
++   AIR_MESH_PAYLOAD,         /* a mesh function: the byte offset of its payload */
++   AIR_MESH_FIRST,           /* the place in the grid of the row's first threadgroup */
++   AIR_MESH_GROUPS = 4,      /* the grid in threadgroups */
++   AIR_MESH_THREADS = 8,     /* ... and in threads */
++   AIR_MESH_HEAD_WORDS = 12,
++};
++enum air_mesh_kind {
++   AIR_MESH_NONE = 0,
++   AIR_MESH_FUNCTION,
++   AIR_MESH_OBJECT,
++};
++/* An object function's record: the mesh threadgroups it launches in three words, 0, and the payload. A mesh function's: the
++ * number of primitives and three zeros; the primitives, four words (culled, primitive ID, render target slice, viewport) and
++ * then four for each member; their indices, a word each; the vertices, a position, then the point size and the clip distances
++ * if there are any, then four words for each member. A record has to be zero up to its vertices before the dispatch. */
++#define AIR_MESH_RECORD_HEAD 16u
++struct air_mesh {
++   enum air_mesh_kind kind;
++   unsigned payload_bytes;
++   unsigned record_bytes;
++   unsigned vertices, primitives, corners; /* the most of a threadgroup; 1 to 3 */
++   unsigned primitive_bytes, indices, first_vertex, vertex_bytes; /* the middle two: byte offsets */
++   unsigned point_size, clip, members;     /* byte offsets in a vertex; 0: it has none */
++};
++
+ struct air_shader_info {
++   struct air_mesh mesh;
+    mesa_shader_stage stage;     /* MESA_SHADER_NONE for an air.visible function */
+    const char *entry_point;
+    unsigned num_resources;
+@@ -358,14 +390,15 @@ struct air_stage_in {
+ #define AIR_NAMES_BUFFER 31u
+ 
+ /* An indirect command buffer is a buffer, made by the runtime. It starts with eight words: the number of commands, the bytes of
+- * one, how many buffers each keeps for the kernel or vertex stage and for the fragment stage, and four for the runtime. A
++ * one, how many buffers each keeps for the kernel, vertex or mesh stage and for the fragment stage, one for the runtime, how
++ * many buffers each keeps for the object stage, and two more for the runtime. A
+  * command is AIR_COMMAND_WORDS words, then four for each of those buffers: a name (AIR_NAMES_BUFFER), an offset in two words,
+  * and one more than the attribute stride it was given, or 0. A command of zeros does nothing. */
+ #define AIR_COMMANDS_HEADER 32u
+ #define AIR_COMMAND_WORDS 44u
+ enum air_command {
+    AIR_COMMAND_NONE, AIR_COMMAND_THREADGROUPS, AIR_COMMAND_THREADS, AIR_COMMAND_DRAW, AIR_COMMAND_DRAW_INDEXED,
+-   AIR_COMMAND_PATCHES, AIR_COMMAND_INDEXED_PATCHES,
++   AIR_COMMAND_PATCHES, AIR_COMMAND_INDEXED_PATCHES, AIR_COMMAND_MESH_THREADGROUPS, AIR_COMMAND_MESH_THREADS,
+ };
+ /* the words of a command */
+ enum {
+@@ -373,7 +406,7 @@ enum {
+    AIR_CMD_PIPELINE,   /* the name of a pipeline state, which is what an argument buffer holds of one */
+    AIR_CMD_BARRIER,
+    AIR_CMD_IMAGEBLOCK, /* its width, and its height in the high half */
+-   AIR_CMD_PARAMS,     /* 12: a dispatch's grid and threadgroup; or below, where a draw's numbers are Metal's */
++   AIR_CMD_PARAMS,     /* 12: a dispatch's grid and threadgroup; a mesh draw's grid and its two threadgroups; or below, where a draw's numbers are Metal's */
+    AIR_CMD_PRIMITIVE = AIR_CMD_PARAMS, AIR_CMD_CONTROL_POINTS = AIR_CMD_PARAMS,
+    AIR_CMD_START, AIR_CMD_COUNT, AIR_CMD_INSTANCES, AIR_CMD_BASE_INSTANCE,
+    AIR_CMD_BASE_VERTEX, AIR_CMD_FACTOR_STRIDE = AIR_CMD_BASE_VERTEX,
+@@ -413,6 +446,9 @@ struct air_to_nir_options {
+    const struct air_linked_function *linked;
+    unsigned num_linked;
+ 
++   /* translate a mesh function into the vertex shader that draws its output */
++   bool mesh_vertex;
++
+    /* a render pipeline's sample count, what air.get_num_samples answers; 0 is one */
+    unsigned sample_count;
+ 

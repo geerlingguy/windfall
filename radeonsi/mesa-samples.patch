@@ -1,0 +1,73 @@
+--- a/src/gallium/drivers/radeonsi/gfx/si_shader.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_shader.c
+@@ -842,12 +842,8 @@ static void si_preprocess_nir(struct si_nir_shader_ctx *ctx)
+          ac_nir_lower_sample_mask_in_options lower_sample_mask_in_options = {0};
+ 
+          /* samplemask_log_ps_iter is always 3 with maximum sample shading */
+-         if (nir->info.fs.uses_sample_shading || key->ps.part.prolog.samplemask_log_ps_iter == 3) {
+-            lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_max;
+-         } else if (sample_shading) {
+-            lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_partial;
+-            lower_sample_mask_in_options.ps_iter_samples = 1 << key->ps.part.prolog.samplemask_log_ps_iter;
+-         } else if (msaa_disabled) {
++         /* Windfall: also with sample shading, Metal's sample mask is the whole pixel's coverage */
++         if (msaa_disabled) {
+             lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_1sample_no_vrs;
+          } else {
+             lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_unknown_states_no_sample_shading;
+@@ -896,10 +892,7 @@ static void si_preprocess_nir(struct si_nir_shader_ctx *ctx)
+          ac_nir_lower_sample_mask_in_options lower_sample_mask_in_options = {0};
+ 
+          /* Sample shading with the sample mask used always uses monolithic shader compilation. */
+-         if (nir->info.fs.uses_sample_shading)
+-            lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_max;
+-         else
+-            lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_unknown_states_no_sample_shading;
++         lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_unknown_states_no_sample_shading;
+ 
+          NIR_PASS(progress, nir, ac_nir_lower_sample_mask_in, &lower_sample_mask_in_options);
+ 
+--- a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
++++ b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+@@ -2325,20 +2325,7 @@ void si_ps_key_update_sample_shading(struct si_context *sctx)
+       return;
+ 
+    union si_shader_key *key = &sctx->shader.ps.key;
+-   unsigned ps_iter_samples = si_get_ps_iter_samples(sctx);
+-   assert(ps_iter_samples <= MAX2(1, sctx->framebuffer.nr_color_samples));
+-
+-   if (ps_iter_samples > 1 && sel->info.uses_sysval_sample_mask_in) {
+-      /* Set samplemask_log_ps_iter=3 if full sample shading is enabled even for 2x and 4x MSAA
+-       * to get the fast path that fully replaces sample_mask_in with sample_id.
+-       */
+-      if (ps_iter_samples == sctx->framebuffer.nr_color_samples)
+-         key->ps.part.prolog.samplemask_log_ps_iter = 3;
+-      else
+-         key->ps.part.prolog.samplemask_log_ps_iter = util_logbase2(ps_iter_samples);
+-   } else {
+-      key->ps.part.prolog.samplemask_log_ps_iter = 0;
+-   }
++   key->ps.part.prolog.samplemask_log_ps_iter = 0; /* Windfall: Metal's sample mask is the whole pixel's coverage */
+ }
+ 
+ void si_ps_key_update_framebuffer_rasterizer_sample_shading(struct si_context *sctx)
+--- a/src/gallium/drivers/radeonsi/si_state_msaa.c
++++ b/src/gallium/drivers/radeonsi/si_state_msaa.c
+@@ -72,13 +72,13 @@ static const uint32_t sample_locs_1x =
+    FILL_SREG(0, 0, 0, 0, 0, 0, 0, 0); /* S1, S2, S3 fields are not used by 1x */
+ static const uint64_t centroid_priority_1x = 0x0000000000000000ull;
+ 
+-/* 2x MSAA (the positions are sorted for EQAA) */
++/* 2x MSAA (Windfall: in Direct3D's and Metal's order, as 4x) */
+ static const uint32_t sample_locs_2x =
+-   FILL_SREG(-4, -4, 4, 4, 0, 0, 0, 0); /* S2 & S3 fields are not used by 2x MSAA */
++   FILL_SREG(4, 4, -4, -4, 0, 0, 0, 0); /* S2 & S3 fields are not used by 2x MSAA */
+ static const uint64_t centroid_priority_2x = 0x1010101010101010ull;
+ 
+-/* 4x MSAA (the positions are sorted for EQAA) */
+-static const uint32_t sample_locs_4x = FILL_SREG(-2, -6, 2, 6, -6, 2, 6, -2);
++/* 4x MSAA */
++static const uint32_t sample_locs_4x = FILL_SREG(-2, -6, 6, -2, -6, 2, 2, 6);
+ static const uint64_t centroid_priority_4x = 0x3210321032103210ull;
+ 
+ /* 8x MSAA (the positions are sorted for EQAA) */
