@@ -895,6 +895,9 @@ both:
 
 ;;; numbers
 declare float @air.pow.f32(float, float)
+declare float @air.fast_atan2.f32(float, float)
+declare float @air.fast_fmod.f32(float, float)
+declare float @air.sign.f32(float)
 declare float @air.fast_tanpi.f32(float)
 declare float @air.fast_sinpi.f32(float)
 declare float @air.round.f32(float)
@@ -959,6 +962,16 @@ define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
   store i32 %t, ptr addrspace(1) %o9, align 4
   %o10 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 10
   store i32 %sm, ptr addrspace(1) %o10, align 4
+  %c1 = extractelement <4 x float> %c, i64 1
+  %r11 = call float @air.fast_atan2.f32(float %y2, float %c1)
+  %o11 = getelementptr inbounds float, ptr addrspace(1) %o, i64 11
+  store float %r11, ptr addrspace(1) %o11, align 4
+  %r12 = call float @air.fast_fmod.f32(float %x0, float %c1)
+  %o12 = getelementptr inbounds float, ptr addrspace(1) %o, i64 12
+  store float %r12, ptr addrspace(1) %o12, align 4
+  %r13 = call float @air.sign.f32(float %r2)
+  %o13 = getelementptr inbounds float, ptr addrspace(1) %o, i64 13
+  store float %r13, ptr addrspace(1) %o13, align 4
   ret void
 }
 !air.kernel = !{!10}
