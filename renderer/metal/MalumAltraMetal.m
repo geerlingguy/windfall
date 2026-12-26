@@ -24,7 +24,7 @@ typedef uint64_t mach_vm_size_t;
 typedef struct { NSUInteger x, y, z; } MTLOrigin;
 typedef struct { NSUInteger width, height, depth; } MTLSize;
 typedef struct { MTLOrigin origin; MTLSize size; } MTLRegion;
-typedef struct { NSUInteger location, length; } NSRange;
+typedef struct _NSRange { NSUInteger location, length; } NSRange;
 typedef struct { NSUInteger size, align; } MTLSizeAndAlign;
 typedef struct MTLResourceID { uint64_t _impl; } MTLResourceID; /* named: a caller may check the type */
 typedef struct { NSUInteger accelerationStructureSize, buildScratchBufferSize, refitScratchBufferSize; } MTLAccelerationStructureSizes;
