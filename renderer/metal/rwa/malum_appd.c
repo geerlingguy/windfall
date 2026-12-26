@@ -138,7 +138,7 @@ struct obj {
     struct rwa_texture_decl *decl[2];
     unsigned decls[2];
     uint32_t uses[2], writes[2]; /* a pipeline's buffer indices, by stage */
-    int handles[2]; /* whether a stage takes textures from the IDs that the app wrote into a buffer */
+    int handles[2]; /* whether a stage reads argument buffers */
     char name[128];
     uint8_t *code;           /* kept: the library reads constants and linked code from it later */
 };
@@ -346,18 +346,31 @@ static uint32_t texture_id(const struct ma_stage *s, unsigned i) {
 /* streams: the buffer indices the vertex descriptor fetches from, which are not arguments */
 static struct rwa_buffer *cells(void);
 static struct rwa_buffer *patches; /* AIR_PATCHES_BUFFER or AIR_MESH_BUFFER, during a draw of patches or meshes */
-/* the textures and samplers whose IDs the app wrote into a buffer */
+/* what an app's gpuAddress or gpuResourceID names: an address has the ID in its high half */
+static struct obj *named_by(uint64_t v, int kind, uint64_t *offset) {
+    *offset = v >> 32 ? (uint32_t)v : 0;
+    if (v >> 32 && kind != K_BUFFER) return NULL;
+    return get(v >> 32 ? (uint32_t)(v >> 32) : (uint32_t)v, kind);
+}
+/* The members of argument buffers, from the bytes that the app wrote there; 0 leaves what MA_ENCODE set */
 static int find_handles(const struct ma_stage *s, const struct obj *p, int stage) {
-    struct rwa_handle h[64];
-    const unsigned n = p->rp ? rwa_render_handles(p->rp, stage, h, 64) : rwa_compute_handles(p->cs, h, 64);
+    static struct rwa_handle h[1024];
+    const unsigned n = p->rp ? rwa_render_handles(p->rp, stage, h, 1024) : rwa_compute_handles(p->cs, h, 1024);
     for (unsigned i = 0; i < n; i++) {
         struct obj *b = h[i].buffer < MA_BUFS ? get(s->buf[h[i].buffer].id, K_BUFFER) : NULL;
         const uint64_t base = b ? s->buf[h[i].buffer].offset : 0, at = base + h[i].offset;
-        uint64_t id;
-        if (!b || at + sizeof id > b->size) continue;
+        uint64_t v, offset;
+        if (!b || at + sizeof v > b->size) continue;
         if (buf_out(b)) return -1;
-        memcpy(&id, b->p + at, sizeof id);
-        struct obj *o = id < n_objs ? get((uint32_t)id, h[i].sampler ? K_SAMPLER : K_TEXTURE) : NULL;
+        memcpy(&v, b->p + at, sizeof v);
+        struct obj *o = named_by(v, h[i].data ? K_BUFFER : h[i].sampler ? K_SAMPLER : K_TEXTURE, &offset);
+        if (!v || (h[i].data && (!o || offset > o->size))) continue;
+        if (h[i].data) {
+            if (buf_in(o, 0)) return -1;
+            if (copies && h[i].write) o->dirty = 1;
+            if (rwa_argbuf_encode_buffer(b->buf, base, h[i].member, o->buf, offset, why, sizeof why)) return -1;
+            continue;
+        }
         if (h[i].sampler) {
             if (rwa_argbuf_encode_sampler(b->buf, base, h[i].member, o ? o->smp : plain_sampler(), why, sizeof why)) return -1;
             continue;

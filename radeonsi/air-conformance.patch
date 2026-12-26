@@ -1,0 +1,344 @@
+diff --git a/air_metal.c b/air_metal.c
+index a5e50fb..f8e2984 100644
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1228,6 +1228,35 @@ sw_fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return true;
+ }
+ 
++/* the weights of a primitive's vertices, from the two that AMD's rasterizer gives: of the second and the third. llvmpipe
++ * has neither and gets equal weights */
++static bool
++barycentric_weights(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const bool amd = *(const bool *)data;
++   const unsigned mode = nir_intrinsic_has_interp_mode(intr) ? nir_intrinsic_interp_mode(intr) : 0;
++   nir_def *ij;
++   b->cursor = nir_before_instr(&intr->instr);
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_barycentric_coord_pixel:
++      ij = amd ? nir_load_barycentric_pixel(b, 32, .interp_mode = mode) : NULL;
++      break;
++   case nir_intrinsic_load_barycentric_coord_centroid:
++      ij = amd ? nir_load_barycentric_centroid(b, 32, .interp_mode = mode) : NULL;
++      break;
++   case nir_intrinsic_load_barycentric_coord_sample:
++      ij = amd ? nir_load_barycentric_sample(b, 32, .interp_mode = mode) : NULL;
++      break;
++   default:
++      return false;
++   }
++   if (!ij)
++      ij = nir_imm_vec2(b, 1.0f / 3, 1.0f / 3);
++   nir_def *i = nir_channel(b, ij, 0), *j = nir_channel(b, ij, 1);
++   nir_def_replace(&intr->def, nir_vec3(b, nir_fsub(b, nir_fsub_imm(b, 1, i), j), i, j));
++   return true;
++}
++
+ /* llvmpipe takes constants only in a buffer, not at a pointer. */
+ static void
+ bind_constants(struct pipe_context *pipe, mesa_shader_stage stage, unsigned slot,
+@@ -1931,6 +1960,9 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+     * attribute 0 and fetched no position: the binner had two primitives a draw and the
+     * rasterizer not one sample (logs/uart_20261208-164151.log, V3D_DEBUG=cl, the attribute
+     * records). Its fragment IO it lowers itself as well, in v3d_program.c.) */
++   bool amd = strstr(screen->get_name(screen), "radeonsi") != NULL;
++   if (nir->info.stage == MESA_SHADER_FRAGMENT)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, barycentric_weights, nir_metadata_control_flow, &amd);
+    if (strncmp(screen->get_name(screen), "llvmpipe", 8) != 0 &&
+        strncmp(screen->get_name(screen), "V3D", 3) != 0)
+       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+@@ -2811,11 +2843,13 @@ handles_of(const struct air_shader_info *info, struct rwa_handle *out, unsigned
+    unsigned n = 0;
+    for (unsigned i = 0; i < info->num_resources; i++) {
+       const struct air_resource *r = &info->resources[i];
+-      if (!r->argbuf_place)
++      if (!r->argbuf_place || r->unused)
+          continue;
+       if (n < most)
+          out[n] = (struct rwa_handle){ .buffer = r->argbuf_set, .offset = r->argbuf_place - 1, .member = r->argbuf_id,
+-                                       .sampler = r->kind == AIR_RESOURCE_SAMPLER, .write = r->write };
++                                       .sampler = r->kind == AIR_RESOURCE_SAMPLER,
++                                       .data = r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER,
++                                       .write = r->write };
+       n++;
+    }
+    return MIN2(n, most);
+@@ -4506,6 +4540,7 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
+       .max_anisotropy = st->max_anisotropy > 1 ? st->max_anisotropy : 0,
+       .min_lod = st->lod_min,
+       .max_lod = st->lod_max,
++      .lod_bias = st->lod_bias,
+    };
+    if (st->border_color > 2) {
+       say(why, why_size, "border colour %u is not one of MTLSamplerBorderColor's three", st->border_color);
+@@ -4675,6 +4710,7 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
+       .lod_min = _mesa_half_to_float(a->lod_min),
+       .lod_max = _mesa_half_to_float(a->lod_max),
+       .border_color = a->border_color,
++      .lod_bias = _mesa_half_to_float(a->lod_bias),
+    };
+    /* Apple's compiler writes clamp_to_border as clamp_to_zero, with a colour */
+    for (unsigned k = 0; k < 3; k++)
+diff --git a/air_metal.h b/air_metal.h
+index 76631be..f795bb3 100644
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -151,11 +151,11 @@ struct rwa_render;
+ /* the buffer indices a pipeline's shader uses, or with `written` those it writes, one bit each */
+ unsigned rwa_compute_buffers(const struct rwa_compute *compute, int written);
+ unsigned rwa_render_buffers(const struct rwa_render *render, int fragment, int written);
+-/* The textures and samplers that a shader takes out of a buffer that doesn't say what is in it (`constant void *`): the app
+- * wrote their gpuResourceIDs there itself. Whoever knows the IDs encodes each as `member` before the draw. */
++/* The members of the argument buffers that a shader reads. An app may write gpuResourceIDs and gpuAddresses there itself:
++ * whoever knows them encodes each as `member` before the draw. */
+ struct rwa_handle {
+ 	unsigned buffer, offset, member;
+-	int sampler, write;
++	int sampler, data, write; /* data: a buffer, and neither: a texture */
+ };
+ unsigned rwa_compute_handles(const struct rwa_compute *compute, struct rwa_handle *out, unsigned most);
+ unsigned rwa_render_handles(const struct rwa_render *render, int fragment, struct rwa_handle *out, unsigned most);
+@@ -418,6 +418,7 @@ struct rwa_sampler_state {
+ 	unsigned normalized_coordinates;   /* 0: in pixels, as Metal's unnormalized sampler */
+ 	float lod_min, lod_max;
+ 	unsigned border_color;             /* MTLSamplerBorderColor: transparent black, opaque black, opaque white */
++	float lod_bias;                    /* a shader's own sampler's; Apple's GPUs ignore a descriptor's lodBias */
+ };
+ 
+ struct rwa_sampler *rwa_sampler_create(struct rwa_device *device,
+diff --git a/air_module.c b/air_module.c
+index 3ae8c5d..ff8cd98 100644
+--- a/air_module.c
++++ b/air_module.c
+@@ -145,6 +145,8 @@ enum {
+    FUNC_CODE_INST_UNOP = 56,
+    FUNC_CODE_INST_FREEZE = 58,
+    FUNC_CODE_INST_ATOMICRMW = 59,
++   FUNC_CODE_DEBUG_RECORD_VALUE = 61,
++   FUNC_CODE_DEBUG_RECORD_LABEL = 65,
+ };
+ 
+ /* metadata records */
+@@ -1132,8 +1134,6 @@ read_globalvar(struct reader *r, const struct air_bs_entry *e)
+       g->unnamed_addr = e->ops[10];
+    if (e->num_ops > 11)
+       g->externally_initialized = e->ops[11];
+-   if (e->num_ops > 9 && e->ops[9])
+-      return fail(r, "thread-local global");
+ 
+    struct air_global **globals = reralloc(m, m->globals, struct air_global *, m->num_globals + 1);
+    if (!globals)
+@@ -1835,6 +1835,7 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
+       in->operand_ids[0] = a;
+       break;
+    }
++   case FUNC_CODE_DEBUG_RECORD_VALUE ... FUNC_CODE_DEBUG_RECORD_LABEL:   /* LLVM 19's debug records */
+    case FUNC_CODE_DEBUG_LOC:
+    case FUNC_CODE_DEBUG_LOC_AGAIN:
+       return true; /* not instructions */
+diff --git a/air_private.h b/air_private.h
+index 77930cd..28b0d28 100644
+--- a/air_private.h
++++ b/air_private.h
+@@ -146,6 +146,7 @@ struct air_argbuf_member {
+ 
+ struct air_argbuf {
+    bool raw;               /* found by raw_argument_buffer */
++   bool table;             /* the buffers of a table of intersection functions (table_buffers) */
+    unsigned metal_index;   /* the SET's own Metal [[buffer(n)]] */
+    unsigned size;          /* air.buffer_size: eight bytes per member */
+    unsigned param;         /* the entry point's parameter the set arrives as */
+diff --git a/air_to_nir.c b/air_to_nir.c
+index 9db7f45..37beba1 100644
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -554,6 +554,7 @@ ret_leaves(const struct air_type *t, const struct air_type **out, unsigned n)
+ }
+ 
+ static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
++static bool translate_instruction(struct air_ctx *c, const struct air_inst *in);
+ 
+ /* the callee's side: each number of the returned value into its out-parameter (a member the
+  * callee never inserted is undef, and its parameter is left alone) */
+@@ -1044,6 +1045,17 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
+             p = air_ptr_add(c, p, nir_imm_int(&c->b, off));
+          return air_val_ptr(c, p);
+       }
++      /* the others are what the instruction would be */
++      if (k->expr_op == AIR_OP_CAST || k->expr_op == AIR_OP_BINOP || k->expr_op == AIR_OP_CMP ||
++          k->expr_op == AIR_OP_SELECT) {
++         struct air_inst *in = rzalloc(c->mem_ctx, struct air_inst);
++         in->base.type = k->base.type;
++         in->op = k->expr_op;
++         in->sub = k->expr_sub;
++         in->num_operands = k->num_operands;
++         in->operands = k->operands;
++         return translate_instruction(c, in) ? air_get(c, &in->base) : NULL;
++      }
+       return air_error(c, "instruction: constant expression %u", k->expr_op), NULL;
+    }
+    return air_error(c, "instruction: constant kind %u", k->ckind), NULL;
+@@ -1509,7 +1521,7 @@ enum air_sysval {
+    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX,
+    AIR_SV_PRIMITIVE_ID,
+    AIR_SV_SIMDS_PER_TG, AIR_SV_QUADS_PER_TG,
+-   AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_VIEWPORT_INDEX,
++   AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_VIEWPORT_INDEX, AIR_SV_LAYER,
+    AIR_SV_DISPATCH_THREADS_PER_TG, AIR_SV_DISPATCH_SIMDS_PER_TG, AIR_SV_DISPATCH_QUADS_PER_TG,
+    AIR_SV_PATCH_ID, AIR_SV_POSITION_IN_PATCH, AIR_SV_STAGE_IN_ORIGIN, AIR_SV_STAGE_IN_SIZE,
+ };
+@@ -1533,6 +1545,7 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+    { "air.thread_index_in_simdgroup", AIR_SV_SIMD_LANE },
+    { "air.simdgroup_index_in_threadgroup", AIR_SV_SIMD_INDEX },
+    { "air.threads_per_simdgroup", AIR_SV_SIMD_WIDTH },
++   { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },   /* before macOS 10.14 */
+    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+    { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
+    { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+@@ -1548,6 +1561,7 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+    { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
+    { "air.amplification_count", AIR_SV_AMPLIFICATION_COUNT },
+    { "air.viewport_array_index", AIR_SV_VIEWPORT_INDEX },
++   { "air.render_target_array_index", AIR_SV_LAYER },
+ };
+ 
+ /* -- mesh functions ------------------------------------------------------ */
+@@ -1756,13 +1770,25 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+    case AIR_SV_QUADS_PER_TG: return groups_of(c, air_group_threads(c), nir_imm_int(&c->b, 4));
+    case AIR_SV_DISPATCH_QUADS_PER_TG:
+       return groups_of(c, nir_load_workgroup_size(&c->b), nir_imm_int(&c->b, 4));
+-   /* Which of the amplified views this vertex is, and which viewport a fragment was
+-    * rasterised for: the device answers 1 to -supportsVertexAmplificationCount: and draws
++   /* Which of the amplified views this vertex is: the device answers 1 to -supportsVertexAmplificationCount: and draws
+     * through one viewport (metal_driver.m -setViewports:count: takes the first), so both are
+     * 0 -- RealityKit's shaders take them behind constants that turn stereo and layered
+     * rendering on, and read them all the same when those are off. */
++   /* what the stage before wrote, or 0 */
++   case AIR_SV_LAYER:
++   case AIR_SV_VIEWPORT_INDEX: {
++      const unsigned slot = sv == AIR_SV_LAYER ? VARYING_SLOT_LAYER : VARYING_SLOT_VIEWPORT;
++      nir_variable *var = nir_find_variable_with_location(c->nir, nir_var_shader_in, slot);
++      if (!var) {
++         var = nir_variable_create(c->nir, nir_var_shader_in, glsl_int_type(),
++                                   sv == AIR_SV_LAYER ? "gl_Layer" : "gl_ViewportIndex");
++         var->data.location = slot;
++         var->data.interpolation = INTERP_MODE_FLAT;
++         var->data.driver_location = c->nir->num_inputs++;
++      }
++      return nir_load_var(&c->b, var);
++   }
+    case AIR_SV_AMPLIFICATION_ID:
+-   case AIR_SV_VIEWPORT_INDEX:
+       return nir_imm_int(&c->b, 0);
+    case AIR_SV_AMPLIFICATION_COUNT:
+       return nir_imm_int(&c->b, 1);
+@@ -3544,7 +3570,7 @@ table_buffer_place(uint64_t n, unsigned addrspace)
+ static bool
+ table_buffers(struct air_ctx *c, unsigned param, unsigned index)
+ {
+-   struct air_argbuf ab = { .metal_index = index, .param = param, .has_values = true, .data_device = true, .name = "function table" };
++   struct air_argbuf ab = { .metal_index = index, .param = param, .has_values = true, .data_device = true, .table = true, .name = "function table" };
+    for (unsigned k = 0; c->options && k < c->options->num_linked; k++) {
+       const struct air_md *node;
+       const struct air_function *f = air_linked_intersection(c, k, &node);
+@@ -3663,7 +3689,7 @@ allocate_argbuf_indices(struct air_ctx *c)
+             return;   /* add_resource has said why */
+          r->argbuf_set = ab->metal_index;
+          r->argbuf_id = m->metal_id;
+-         r->argbuf_place = ab->raw ? (unsigned)m->offset + 1 : 0;
++         r->argbuf_place = ab->table ? 0 : (unsigned)m->offset + 1;
+          r->commands = md_key(m->node, "air.command_buffer") >= 0;
+       }
+    }
+@@ -4868,6 +4894,16 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       return true;
+    }
+ 
++   if (md_key(node, "air.barycentric_coord") >= 0 && c->nir->info.stage == MESA_SHADER_FRAGMENT) {
++      const unsigned mode = md_key(node, "air.no_perspective") >= 0 ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
++      nir_def *w = md_key(node, "air.sample") >= 0 ? nir_load_barycentric_coord_sample(&c->b, 32, .interp_mode = mode)
++                 : md_key(node, "air.centroid") >= 0 ? nir_load_barycentric_coord_centroid(&c->b, 32, .interp_mode = mode)
++                 : nir_load_barycentric_coord_pixel(&c->b, 32, .interp_mode = mode);
++      w = nir_trim_vector(&c->b, w, air_nir_components(t));
++      c->params[param] = air_val_ssa(c, air_f2fN(&c->b, w, air_nir_bit_size(c, t)));
++      return true;
++   }
++
+    /* interpolated inputs of a fragment shader, and vertex attributes */
+    if (md_key(node, "air.position") >= 0) {
+       if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+@@ -8964,18 +9000,14 @@ plan_globals(struct air_ctx *c)
+          pl->class = AIR_PTR_SAMPLER;
+          pl->binding = next;
+ 
+-         /* The state word. Darwin 26's compiler writes it as [2 x i64] -- the 64-bit word
+-          * of before, then a second one (0 in all 62 of QuartzCore's Darwin 26 modules that
+-          * declare one) -- where Darwin 16.5's wrote a plain i64. The first element is the word
+-          * air_decode_sampler_state knows; a second one that is not 0 is something this
+-          * reading does not cover, and is refused by name rather than dropped.
++         /* The state word. Darwin 26's compiler writes it as [2 x i64], where Darwin 16.5's wrote a
++          * plain i64: the second word is the level bias, a half (bias(1.0f) is 0x3c00).
+           */
+-         uint64_t word = 0;
++         uint64_t word = 0, second = 0;   /* the second: a half, the level bias */
+          const struct air_constant *ini = g->init ? air_value_as_constant(g->init) : NULL;
+          if (ini && ini->base.type->kind == AIR_TYPE_ARRAY &&
+              (ini->ckind == AIR_CONST_DATA || ini->ckind == AIR_CONST_AGGREGATE ||
+               ini->ckind == AIR_CONST_NULL)) {
+-            uint64_t second = 0;
+             if (ini->ckind == AIR_CONST_DATA && ini->num_elems >= 1) {
+                word = ini->data[0];
+                second = ini->num_elems > 1 ? ini->data[1] : 0;
+@@ -8986,10 +9018,9 @@ plan_globals(struct air_ctx *c)
+                   return;
+                }
+             }
+-            if (second != 0) {
+-               air_error(c, "interface: an inline sampler with a second state word %#llx "
+-                            "(Darwin 26's [2 x i64] form; only 0 is understood)",
+-                         (unsigned long long)second);
++            if (second > 0xffff) {
++               air_error(c, "interface: an inline sampler with a second state word %#llx, more than "
++                            "a level bias", (unsigned long long)second);
+                return;
+             }
+          } else if (g->init && !air_const_uint(g->init, &word)) {
+@@ -8999,7 +9030,7 @@ plan_globals(struct air_ctx *c)
+          struct air_shader_info *info = c->info;
+          info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
+                                     info->num_resources + 1);
+-         info->resources[info->num_resources++] = (struct air_resource) {
++         info->resources[info->num_resources] = (struct air_resource) {
+             .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
+             .param = ~0u, .name = name,
+             .inline_sampler = true, .sampler_state = word,
+@@ -9010,6 +9041,7 @@ plan_globals(struct air_ctx *c)
+             .raster_order_group = -1,
+             .argbuf_set = ~0u, .argbuf_id = ~0u,
+          };
++         info->resources[info->num_resources++].sampler.lod_bias = second;
+       } else if (g->addrspace == 3) {
+          /* a static threadgroup array */
+          unsigned align = MAX2(g->align, air_type_abi_align(c->m, g->value_type));
+diff --git a/nir_air.h b/nir_air.h
+index d8a74fa..62efeae 100644
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -90,6 +90,7 @@ struct air_sampler_state {
+    unsigned compare_func;       /* AIR's numbering, see above */
+    unsigned max_anisotropy;     /* 1..16 */
+    unsigned lod_min, lod_max;   /* the halves' bits */
++   unsigned lod_bias;           /* the same, from the second state word */
+    unsigned border_color;
+    unsigned reduction;
+ };
+@@ -123,7 +124,7 @@ struct air_resource {
+     * holds it (set) and its [[id(n)]] in it; ~0u for both when the resource is
+     * a direct argument, which Metal names by .index. */
+    unsigned argbuf_set, argbuf_id;
+-   unsigned argbuf_place;    /* a member of a buffer that doesn't say what is in it: its offset there, plus one */
++   unsigned argbuf_place;    /* ... and its offset there, plus one */
+ 
+    /* a tile function's color attachment (air_tile), one more than its number, and not a texture the API binds: its
+     * pixels are read and written at the pass's level and slice, in a format without sRGB -- the shader converts --

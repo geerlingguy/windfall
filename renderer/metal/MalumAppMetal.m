@@ -87,6 +87,10 @@ static float app_f(id o, const char *name, float otherwise) {
     SEL s = sel_registerName(name);
     return o && [o respondsToSelector:s] ? ((float (*)(id, SEL))objc_msgSend)(o, s) : otherwise;
 }
+static MTLSize app_size(id o, const char *name) {
+    SEL s = sel_registerName(name);
+    return o && [o respondsToSelector:s] ? ((MTLSize (*)(id, SEL))objc_msgSend)(o, s) : (MTLSize){0, 0, 0};
+}
 static id app_str(const char *s) { return [objc_getClass("NSString") stringWithUTF8String:s]; }
 static id app_error(const char *domain, NSInteger code, const char *msg) {
     id info = [objc_getClass("NSDictionary") dictionaryWithObject:app_str(msg) forKey:app_str("NSLocalizedDescription")];
@@ -501,7 +505,8 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 }
 - (void *)contents { return (_options >> 4 & 15) == 2 ? NULL : _user ? _user : _mem; }
 - (NSUInteger)length { return _len; }
-- (uint64_t)gpuAddress { return (uint64_t)(uintptr_t)_mem; }
+- (uint64_t)gpuAddress { return (uint64_t)_id << 32; } /* and the offset below */
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; } /* of what is a buffer to us: tables, commands */
 - (void)didModifyRange:(NSRange)r { (void)r; }
 - (void)addDebugMarker:(id)m range:(NSRange)r { (void)m; (void)r; }
 - (void)removeAllDebugMarkers { }
@@ -799,6 +804,12 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 #include "malum_app_tables.h"
 #include "malum_app_ratemap.h"
 
+@interface NSObject (MalumAppMakes)
+- (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)e;
+- (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)e;
+- (id)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)e;
+- (id)newRenderPipelineStateWithMeshDescriptor:(id)d error:(NSError **)e;
+@end
 @interface MalumAppPipeline : MalumAppObject {
 @public
     struct ma_pipe_info _info, _mesh; /* a mesh pipeline's: the object and the mesh function's */
@@ -806,20 +817,27 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
     NSUInteger _most, _pixel; /* a tile pipeline's bytes of color attachments for each pixel */
     int _render, _whole;      /* _whole: a tile pipeline with a thread for each pixel */
     uint32_t _step, _partition, _winding, _mostFactor, _wide; /* tessellation; _wide: control point indices of 32 bits */
-    int _scaled;
+    int _scaled, _commands;   /* _commands: its descriptor allowed indirect command buffers */
+    MTLSize _required, _requiredObject, _requiredMesh; /* threads of a threadgroup; 0: any */
+    NSUInteger _samples;
     id _linked; /* the functions linked into it, in the renderer's order */
+    id _from;   /* the descriptor, of a pipeline that functions may be added to */
 }
 @end
 @implementation MalumAppPipeline
-- (void)dealloc { [_linked release]; [super dealloc]; }
+- (void)dealloc { [_linked release]; [_from release]; [super dealloc]; }
 - (const char *)protocols { return _render ? "MTLRenderPipelineState MTLAllocation" : "MTLComputePipelineState MTLAllocation"; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _most ? _most : _info.max_threads; }
 - (NSUInteger)threadExecutionWidth { return _info.width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _info.tgmem; }
-- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { return _pixel * d.width * d.height; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { return _pixel * (_samples ? _samples : 1) * d.width * d.height; }
 - (NSUInteger)imageblockSampleLength { return _pixel; }
 - (BOOL)threadgroupSizeMatchesTileSize { return _whole != 0; }
-- (BOOL)supportIndirectCommandBuffers { return YES; }
+- (BOOL)supportIndirectCommandBuffers { return _commands != 0; }
+- (MTLSize)requiredThreadsPerThreadgroup { return _required; }
+- (MTLSize)requiredThreadsPerTileThreadgroup { return _required; }
+- (MTLSize)requiredThreadsPerObjectThreadgroup { return _requiredObject; }
+- (MTLSize)requiredThreadsPerMeshThreadgroup { return _requiredMesh; }
 - (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return _mostObject ? _mostObject : _info.max_threads; }
 - (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return _mostMesh ? _mostMesh : _mesh.max_threads; }
 - (NSUInteger)objectThreadExecutionWidth { return _info.width; }
@@ -852,6 +870,31 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 }
 - (id)newVisibleFunctionTableWithDescriptor:(id)d { return [self table:"MalumAppTable" of:d]; }
 - (id)newIntersectionFunctionTableWithDescriptor:(id)d { return [self table:"MalumAppIntersections" of:d]; }
+/* a copy of a pipeline's descriptor with more binary functions linked to one of its stages */
+static void app_link_more(id d, const char *get, const char *set, id more) {
+    if (![more count]) return;
+    id old = app_o(d, get), l = old ? [old copy] : [[objc_getClass("MTLLinkedFunctions") alloc] init], had = app_o(l, "binaryFunctions");
+    [l setBinaryFunctions:had ? [had arrayByAddingObjectsFromArray:more] : more];
+    ((void (*)(id, SEL, id))objc_msgSend)(d, sel_registerName(set), l);
+    [l release];
+}
+static id app_no_more(NSError **e) {
+    if (e) *e = app_error("MTLLibraryErrorDomain", 3, "the pipeline's descriptor did not allow adding functions");
+    return nil;
+}
+- (id)newComputePipelineStateWithAdditionalBinaryFunctions:(id)f error:(NSError **)e {
+    if (!_from) return app_no_more(e);
+    id d = [[_from copy] autorelease];
+    app_link_more(d, "linkedFunctions", "setLinkedFunctions:", f);
+    return [(id)_device newComputePipelineStateWithDescriptor:d error:e];
+}
+- (id)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)f error:(NSError **)e {
+    if (!_from) return app_no_more(e);
+    id d = [[_from copy] autorelease];
+    app_link_more(d, "vertexLinkedFunctions", "setVertexLinkedFunctions:", app_o(f, "vertexAdditionalBinaryFunctions"));
+    app_link_more(d, "fragmentLinkedFunctions", "setFragmentLinkedFunctions:", app_o(f, "fragmentAdditionalBinaryFunctions"));
+    return [(id)_device newRenderPipelineStateWithDescriptor:d error:e];
+}
 /* a render pipeline's stages share one list */
 - (id)functionHandleWithName:(NSString *)name stage:(NSUInteger)s { (void)s; return [self functionHandleWithName:name]; }
 - (id)functionHandleWithFunction:(id)f stage:(NSUInteger)s { (void)s; return [self functionHandleWithFunction:f]; }
@@ -1958,6 +2001,8 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
     *len = at;
     return b;
 }
+/* set while a descriptor's pipeline is only hashed, not made (app_key_of) */
+static __thread uint64_t *app_key;
 static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t codeAt, uint32_t *idp, id vs, id fs, id linked, id linked2,
                        id label, NSUInteger most, int render, NSError **error) {
     char err[700];
@@ -1972,6 +2017,15 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
     *idp = p->_id = app_id();
     p->_linked = [app_linked(linked, linked2) retain];
     uint8_t *b = app_code(head, headlen, codeAt, vs, fs, p->_linked, &len, err, sizeof err);
+    if (app_key && b) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        memset(b + ((uint8_t *)idp - (uint8_t *)head), 0, sizeof *idp);
+        for (size_t i = 0; i < len; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+        *app_key = h ? h : 1;
+        free(b);
+        [p release];
+        return nil;
+    }
     int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, info, ma_pipe_reply(((const struct ma_cmd *)head)->type)) : 1;
     free(b);
     p->_info = info[0];
@@ -1983,16 +2037,81 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
     return nil;
 }
 
-/* Nothing is kept: Metal's own archives assert that they know the GPU (RenderBox loads one when it starts) */
-@interface MalumAppArchive : MalumAppObject @end
+/* the hash of the request that makes a descriptor's pipeline; kind: compute, render, tile, mesh. 0 when it can't be made */
+static uint64_t app_key_of(id dev, id d, int kind, NSError **e) {
+    uint64_t k = 0;
+    app_key = &k;
+    if (kind == 0) [dev newComputePipelineStateWithDescriptor:d error:e];
+    else if (kind == 1) [dev newRenderPipelineStateWithDescriptor:d error:e];
+    else if (kind == 2) [dev newRenderPipelineStateWithTileDescriptor:d options:0 reflection:NULL error:e];
+    else [dev newRenderPipelineStateWithMeshDescriptor:d error:e];
+    app_key = NULL;
+    return k;
+}
+/* A binary archive holds no code, only which pipelines were added to it, each as a hash of the request that would make it: enough
+ * for MTLPipelineOptionFailOnBinaryArchiveMiss. (Metal's own archives assert that they know the GPU) */
+#define APP_ARCHIVE_MAGIC 0x6b6e696c6c616677ull
+@interface MalumAppArchive : MalumAppObject { @public id _keys; } @end
 @implementation MalumAppArchive
 - (const char *)protocols { return "MTLBinaryArchive"; }
-- (BOOL)addComputePipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; if (e) *e = nil; return YES; }
-- (BOOL)addRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; if (e) *e = nil; return YES; }
-- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { (void)d; if (e) *e = nil; return YES; }
+- (void)dealloc { [_keys release]; [super dealloc]; }
+- (BOOL)holds:(uint64_t)k {
+    const uint64_t *v = [_keys bytes];
+    for (NSUInteger i = 0; i < [_keys length] / 8; i++)
+        if (v[i] == k) return YES;
+    return NO;
+}
+/* k: of what was being added, 0 when it can't be */
+- (BOOL)add:(uint64_t)k error:(NSError **)e {
+    if (k) {
+        @synchronized (self) { if (![self holds:k]) [_keys appendBytes:&k length:8]; }
+        if (e) *e = nil;
+    }
+    return k != 0;
+}
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { return [self add:app_key_of(_device, d, 0, e) error:e]; }
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { return [self add:app_key_of(_device, d, 1, e) error:e]; }
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { return [self add:app_key_of(_device, d, 2, e) error:e]; }
+- (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(id)d error:(NSError **)e { return [self add:app_key_of(_device, d, 3, e) error:e]; }
 - (BOOL)addFunctionWithDescriptor:(id)d library:(id)l error:(NSError **)e { (void)d; (void)l; if (e) *e = nil; return YES; }
-- (BOOL)serializeToURL:(id)u error:(NSError **)e { (void)u; if (e) *e = nil; return YES; }
+- (BOOL)serializeToURL:(id)u error:(NSError **)e {
+    const uint64_t magic = APP_ARCHIVE_MAGIC;
+    id file = [objc_getClass("NSMutableData") dataWithBytes:&magic length:8];
+    if (e) *e = nil;
+    if (![_keys length]) {
+        if (e) *e = app_error("MTLBinaryArchiveDomain", 3, "nothing was added to the archive");
+        return NO;
+    }
+    [file appendData:_keys];
+    if ([file writeToURL:u atomically:YES]) return YES;
+    if (e) *e = app_error("MTLBinaryArchiveDomain", 1, "the archive can't be written there");
+    return NO;
+}
+/* what an archive or a Metal library in a file adds: nothing, for one that isn't ours. NO for another file, or none */
+- (BOOL)read:(id)u {
+    id file = [objc_getClass("NSData") dataWithContentsOfURL:u];
+    const NSUInteger n = [file length];
+    uint64_t magic = 0;
+    if (n < 8) return NO;
+    memcpy(&magic, [file bytes], 8);
+    if (magic == APP_ARCHIVE_MAGIC) {
+        [_keys appendBytes:(const uint8_t *)[file bytes] + 8 length:(n - 8) & ~7ul];
+        return YES;
+    }
+    const uint32_t kind = (uint32_t)magic;
+    return !memcmp(&magic, "MTLB", 4) || kind == 0xbebafecau || kind == 0xbfbafecau || kind == 0xfeedfacfu || kind == 0xcbfebabeu;
+}
 @end
+/* MTLPipelineOptionFailOnBinaryArchiveMiss: false when the descriptor lists archives, and none has the pipeline */
+static BOOL app_archived(MalumAppDevice *dev, id d, int kind, NSUInteger options, NSError **e) {
+    id all = options & 4 ? app_o(d, "binaryArchives") : nil;
+    if (![all count]) return YES;
+    const uint64_t k = app_key_of(dev, d, kind, e);
+    for (NSUInteger i = 0; k && i < [all count]; i++)
+        if ([[all objectAtIndex:i] holds:k]) return YES;
+    if (e) *e = app_error("MTLBinaryArchiveDomain", 4, "the pipeline is in none of the binary archives");
+    return NO;
+}
 
 /* what -[MTLFunction arguments] of a stitchable function asks the device's compiler */
 @interface MalumAppCompiler : NSObject { @public id _device; } @end
@@ -2040,6 +2159,7 @@ RAVYN_RESOLVE_FALLBACK
     uint8_t _none[256];
 }
 @end
+static id app_encoder(MalumAppDevice *dev, MalumAppStructType *type);
 @implementation MalumAppArguments
 - (const char *)protocols { return "MTLArgumentEncoder"; }
 - (void)dealloc { [_into release]; [_type release]; [super dealloc]; }
@@ -2054,12 +2174,23 @@ RAVYN_RESOLVE_FALLBACK
 - (void)setArgumentBuffer:(id)b startOffset:(NSUInteger)o arrayElement:(NSUInteger)i {
     [self setArgumentBuffer:b offset:o + i * _length];
 }
-/* A shared buffer's bytes change at once, whatever is still running, and so does this. The app keeps what it encodes
- * alive, as for Metal, and says what it uses (MA_USE) */
+/* the bytes of the member at an index, and its type; NULL when our reflection has none there */
+- (uint8_t *)member:(NSUInteger)i node:(struct ma_node *)n type:(id *)type {
+    NSUInteger at = 0;
+    if (!_into || !app_reflect_find(_type, i, n, type, &at) || _at + at + (n->size > 8 ? n->size : 8) > _into->_len) return NULL;
+    return (_into->_user ? (uint8_t *)_into->_user : _into->_mem) + _at + at;
+}
+/* As for Metal, an encoded member is the gpuAddress or gpuResourceID in the buffer's bytes: they change at once, whatever is
+ * still running. The app keeps what it encodes alive, and says what it uses (MA_USE) */
 - (void)put:(MalumAppObject *)o kind:(uint32_t)kind offset:(NSUInteger)off at:(NSUInteger)i {
+    struct ma_node n = {0};
+    id type = nil;
     if (!_into) return;
-    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o ? o->_id : 0, _at, o ? off : 0};
-    app_setup(&m, sizeof m);
+    uint8_t *to = [self member:i node:&n type:&type];
+    const uint64_t v = !o ? 0 : kind ? o->_id : [(MalumAppBuffer *)o gpuAddress] + off;
+    if (to) memcpy(to, &v, sizeof v);
+    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, to || !o ? 0 : o->_id, _at, o ? off : 0};
+    if (!to) app_setup(&m, sizeof m);
 }
 - (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self put:b kind:0 offset:o at:i]; }
 - (void)setBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
@@ -2087,9 +2218,10 @@ RAVYN_RESOLVE_FALLBACK
 /* a pipeline state is its ID: a shader only hands it on to a command */
 - (void)setPipeline:(MalumAppPipeline *)p atIndex:(NSUInteger)i {
     struct ma_node n = {0};
-    NSUInteger at = 0;
+    id type = nil;
     const uint64_t v = p ? p->_id : 0;
-    if (_into && app_reflect_find(_type, i, &n, &at) && _at + at + 8 <= _into->_len) memcpy(_into->_mem + _at + at, &v, 8);
+    uint8_t *to = [self member:i node:&n type:&type];
+    if (to) memcpy(to, &v, sizeof v);
     else app_log("app: no pipeline state at index %lu of an argument buffer", i);
 }
 - (void)setRenderPipelineState:(id)p atIndex:(NSUInteger)i { [self setPipeline:p atIndex:i]; }
@@ -2099,15 +2231,19 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (void)setComputePipelineStates:(const id *)p withRange:(NSRange)r { [self setRenderPipelineStates:p withRange:r]; }
 - (void *)constantDataAtIndex:(NSUInteger)i {
-    uint8_t *p = [_into contents];
     struct ma_node n = {0};
-    NSUInteger at = 0;
-    if (p && app_reflect_find(_type, i, &n, &at) && _at + at + n.size <= _into->_len) return p + _at + at;
+    id type = nil;
+    uint8_t *to = [_into contents] ? [self member:i node:&n type:&type] : NULL;
+    if (to) return to;
     app_log("app: no constant data at index %lu of an argument buffer", i);
     return _none;
 }
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)i {
-    app_log("app: an argument buffer inside another, at index %lu, is not supported", i);
+    struct ma_node n = {0};
+    id type = nil;
+    NSUInteger at = 0;
+    if (app_reflect_find(_type, i, &n, &type, &at) && n.type == APP_DATA_POINTER) return app_encoder(_device, [type elementStructType]);
+    app_log("app: no argument buffer inside another at index %lu", i);
     return nil;
 }
 @end
@@ -2452,9 +2588,12 @@ RAVYN_RESOLVE_FALLBACK
 - (id)newBinaryArchiveWithDescriptor:(id)d error:(NSError **)e {
     MalumAppArchive *a = [[MalumAppArchive alloc] init];
     a->_device = self;
-    a->_label = [app_o(d, "label") copy];
+    a->_keys = [[objc_getClass("NSMutableData") alloc] init];
     if (e) *e = nil;
-    return a;
+    if (!app_o(d, "url") || [a read:app_o(d, "url")]) return a;
+    if (e) *e = app_error("MTLBinaryArchiveDomain", 1, "the file is no binary archive");
+    [a release];
+    return nil;
 }
 - (id)newFence { return app_plain(self, "MTLFence", nil); }
 - (id)newEvent {
@@ -2518,10 +2657,17 @@ static struct ma_stencil app_stencil(id s) {
     return p;
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
-    return [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
-                  label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
+    MalumAppPipeline *p = [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
+                                 label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
+    if (!p) return nil;
+    p->_commands = app_b(d, "supportIndirectCommandBuffers");
+    p->_required = app_size(d, "requiredThreadsPerThreadgroup");
+    if (app_b(d, "supportAddingBinaryFunctions")) p->_from = [d copy];
+    return p;
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
+    if (r) *r = nil;
+    if (!app_archived(self, d, 0, o, err)) return nil;
     id p = [self newComputePipelineStateWithDescriptor:d error:err];
     if (r) *r = p ? app_compute_reflection(self, app_o(d, "computeFunction"), o) : nil;
     return p;
@@ -2543,6 +2689,17 @@ static void app_targets(struct ma_render_pipe *m, id d) {
     m->stencil = (uint32_t)app_u(d, "stencilAttachmentPixelFormat", 0);
     m->samples = (uint32_t)app_u(d, "rasterSampleCount", 1);
     if (!m->samples) m->samples = 1;
+}
+/* what a pipeline that draws answers of itself */
+static void app_drawing(MalumAppPipeline *p, id d, const struct ma_render_pipe *m) {
+    p->_commands = app_b(d, "supportIndirectCommandBuffers");
+    p->_samples = m->samples;
+    for (int i = 0; i < 8; i++) { /* each at a multiple of its components' size */
+        const uint32_t f = m->color[i].format;
+        const NSUInteger a = f < 20 || (f >= 30 && f < 40) || (f >= 70 && f < 90) ? 1
+                           : f < 53 || (f >= 60 && f < 70) || (f >= 110 && f < 123) ? 2 : 4;
+        if (f) p->_pixel = (p->_pixel + a - 1) / a * a + app_bpp(f);
+    }
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)err {
     struct ma_render_pipe m = {{MA_RENDER_PIPE, 0}};
@@ -2578,10 +2735,14 @@ static void app_targets(struct ma_render_pipe *m, id d) {
         p->_mostFactor = most;
         p->_wide = wide;
         p->_scaled = (int)app_b(d, "isTessellationFactorScaleEnabled");
+        app_drawing(p, d, &m);
+        if (app_b(d, "supportAddingVertexBinaryFunctions") || app_b(d, "supportAddingFragmentBinaryFunctions")) p->_from = [d copy];
     }
     return p;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
+    if (r) *r = nil;
+    if (!app_archived(self, d, 1, o, err)) return nil;
     id p = [self newRenderPipelineStateWithDescriptor:d error:err], gl = p && r ? app_gl_reflection(self, d) : nil;
     if (r) *r = gl ? gl : p ? app_render_reflection(self, d, o) : nil;
     return p;
@@ -2595,6 +2756,7 @@ static void app_targets(struct ma_render_pipe *m, id d) {
         if (err) *err = app_error("MTLLibraryErrorDomain", 3, object && !n ? "the object function has no AIR" : "no mesh function");
         return nil;
     }
+    if (!app_archived(self, d, 3, o, err)) return nil;
     struct ma_mesh_pipe *m = calloc(1, sizeof *m + room);
     m->h.type = MA_MESH_PIPE;
     m->raster = app_b(d, "isRasterizationEnabled");
@@ -2608,8 +2770,11 @@ static void app_targets(struct ma_render_pipe *m, id d) {
     MalumAppPipeline *p = app_pipeline(self, m, sizeof *m + room, offsetof(struct ma_mesh_pipe, r.code), &m->r.id, app_o(d, "meshFunction"),
                                        app_o(d, "fragmentFunction"), app_o(d, "meshLinkedFunctions"), app_o(d, "fragmentLinkedFunctions"),
                                        app_o(d, "label"), 0, 1, err);
+    if (p) app_drawing(p, d, &m->r);
     free(m);
     if (!p) return nil;
+    p->_requiredObject = app_size(d, "requiredThreadsPerObjectThreadgroup");
+    p->_requiredMesh = app_size(d, "requiredThreadsPerMeshThreadgroup");
     p->_mostObject = app_u(d, "maxTotalThreadsPerObjectThreadgroup", 0);
     p->_mostMesh = app_u(d, "maxTotalThreadsPerMeshThreadgroup", 0);
     p->_mostGroups = app_u(d, "maxTotalThreadgroupsPerMeshGrid", 0);
@@ -2628,6 +2793,7 @@ static void app_targets(struct ma_render_pipe *m, id d) {
         if (err) *err = app_error("MTLLibraryErrorDomain", 3, fn ? "tile functions over multisampled attachments are not supported" : "no function");
         return nil;
     }
+    if (!app_archived(self, d, 2, o, err)) return nil;
     NSUInteger pixel = 0;
     for (NSUInteger i = 0; i < 8 && all; i++) {
         m.format[i] = (uint32_t)app_u([all objectAtIndexedSubscript:i], "pixelFormat", 0);
@@ -2637,6 +2803,7 @@ static void app_targets(struct ma_render_pipe *m, id d) {
                                        nil, app_o(d, "label"), app_u(d, "maxTotalThreadsPerThreadgroup", 0), 1, err);
     if (p) {
         p->_pixel = pixel;
+        p->_required = app_size(d, "requiredThreadsPerThreadgroup");
         p->_whole = app_b(d, "threadgroupSizeMatchesTileSize");
         if (r) *r = app_render_reflection(self, d, o);
     }

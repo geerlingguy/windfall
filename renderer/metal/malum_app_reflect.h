@@ -88,27 +88,29 @@ RAVYN_RESOLVE_FALLBACK
 - (id)pointerType { return APP_INNER(APP_DATA_POINTER); }
 - (id)tensorReferenceType { return nil; }
 @end
-/* the member with that [[id(n)]] in an argument buffer, looked for in the structs and arrays inside it too, and where it is */
-static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_node *found, NSUInteger *at);
-static int app_reflect_find_in(id inner, const struct ma_node *n, NSUInteger id_, struct ma_node *found, NSUInteger *at) {
-    if (n->type == APP_DATA_STRUCT) return app_reflect_find(inner, id_, found, at);
+/* the member with that [[id(n)]] in an argument buffer, looked for in the structs and arrays inside it too, the object of
+ * its type, and where it is */
+static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_node *found, id *type, NSUInteger *at);
+static int app_reflect_find_in(id inner, const struct ma_node *n, NSUInteger id_, struct ma_node *found, id *type, NSUInteger *at) {
+    if (n->type == APP_DATA_STRUCT) return app_reflect_find(inner, id_, found, type, at);
     if (n->type == APP_DATA_ARRAY) {
         MalumAppArrayType *a = inner;
         NSUInteger ids = a->_of.index_stride, i = ids ? id_ / ids : a->_of.count, inside = 0;
-        if (i >= a->_of.count || !app_reflect_find_in(a->_inner, &a->_t, id_ - i * ids, found, &inside)) return 0;
+        if (i >= a->_of.count || !app_reflect_find_in(a->_inner, &a->_t, id_ - i * ids, found, type, &inside)) return 0;
         *at += i * (a->_of.stride ? a->_of.stride : 8) + inside;
         return 1;
     }
     if (id_) return 0;
     *found = *n;
+    *type = inner;
     return 1;
 }
-static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_node *found, NSUInteger *at) {
+static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_node *found, id *type, NSUInteger *at) {
     id members = [s members];
     for (NSUInteger i = 0; i < [members count]; i++) {
         MalumAppStructMember *m = [members objectAtIndex:i];
         NSUInteger inside = 0;
-        if (id_ < m->_t.index || !app_reflect_find_in(m->_inner, &m->_t, id_ - m->_t.index, found, &inside)) continue;
+        if (id_ < m->_t.index || !app_reflect_find_in(m->_inner, &m->_t, id_ - m->_t.index, found, type, &inside)) continue;
         *at += m->_t.offset + inside;
         return 1;
     }
@@ -290,17 +292,18 @@ RAVYN_RESOLVE_FALLBACK
 - (id)arguments { return _args; }
 - (id)performanceStatistics { return nil; }
 @end
-#define APP_WANTS_REFLECTION(options) ((options) & 3) /* MTLPipelineOptionBindingInfo and BufferTypeInfo */
+#define APP_WANTS_REFLECTION(options) ((options) != 0) /* as Metal has it, whatever the option */
 /* of a pipeline made from the descriptor `d`; nil when nothing can be said */
 static id app_render_reflection(MalumAppDevice *dev, id d, NSUInteger options) {
     if (!APP_WANTS_REFLECTION(options)) return nil;
     MalumAppRenderReflection *r = [[[MalumAppRenderReflection alloc] init] autorelease];
-    r->_args[0] = [app_bindings(dev, app_o(d, "vertexFunction"), app_o(d, "vertexDescriptor")) copy];
-    r->_args[1] = [app_bindings(dev, app_o(d, "fragmentFunction"), nil) copy];
-    r->_args[2] = [app_bindings(dev, app_o(d, "tileFunction"), nil) copy];
-    r->_args[3] = [app_bindings(dev, app_o(d, "objectFunction"), nil) copy];
-    r->_args[4] = [app_bindings(dev, app_o(d, "meshFunction"), nil) copy];
-    return r->_args[0] || r->_args[2] || r->_args[4] ? r : nil;
+    static const char *const stages[] = {"vertexFunction", "fragmentFunction", "tileFunction", "objectFunction", "meshFunction"};
+    for (int i = 0; i < 5; i++) {
+        id fn = app_o(d, stages[i]), list = app_bindings(dev, fn, i ? nil : app_o(d, "vertexDescriptor"));
+        if (fn && !list) return nil;
+        r->_args[i] = list ? [list copy] : [[objc_getClass("NSArray") alloc] init]; /* no stage: no bindings */
+    }
+    return r;
 }
 static id app_compute_reflection(MalumAppDevice *dev, id fn, NSUInteger options) {
     id args = APP_WANTS_REFLECTION(options) ? app_bindings(dev, fn, nil) : nil;

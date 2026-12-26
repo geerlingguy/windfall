@@ -1204,8 +1204,8 @@ static int orders(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     memcpy(a + 1, air[12], n[12]);
     if (post(s)) return 1;
     len = 0;
-    struct ma_encode *e = add(MA_ENCODE, sizeof *e);
-    e->into = BUF0 + SMALL, e->at = SET, e->id = BUF0 + SMALL, e->offset = SUMS;
+    const uint64_t address = (uint64_t)(BUF0 + SMALL) << 32 | SUMS; /* as the app writes a gpuAddress */
+    memcpy(s->mem + at[SMALL] + SET, &address, sizeof address);
     struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[1] + n[12]);
     r->id = ORDERED, r->colors = 1, r->samples = 1;
     r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
