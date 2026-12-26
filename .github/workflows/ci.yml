@@ -77,6 +77,8 @@ jobs:
         run: ci/hda_sim.sh
       - name: Navi 48 bring-up against a simulated card
         run: ci/gfx12_sim.sh
+      - name: Nvidia GA106 bring-up against a simulated card
+        run: nvidia/build.sh && ci/nvidia_sim.sh
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
