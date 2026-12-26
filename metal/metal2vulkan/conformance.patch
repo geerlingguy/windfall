@@ -1,0 +1,118 @@
+diff --git a/crates/metal2vulkan-conformance/src/bin/conformance.rs b/crates/metal2vulkan-conformance/src/bin/conformance.rs
+index ddc123b0a..6170b8193 100644
+--- a/crates/metal2vulkan-conformance/src/bin/conformance.rs
++++ b/crates/metal2vulkan-conformance/src/bin/conformance.rs
+@@ -5,6 +5,7 @@
+ //! conformance record [case ...]
+ //! conformance replay [--cpu] [--runs N | --alone] [--built DIR] [case ...]
+ //! conformance repeat [--cpu] [case ...]
++//! conformance check [case ...]
+ //! conformance cases
+ //! ```
+ //!
+@@ -131,6 +132,7 @@ fn command() -> Result<bool, String> {
+             }
+             Ok(true)
+         }
++        "check" => run::check_metal(&cases),
+         "record" => record(&cases),
+         metal2vulkan_conformance::validated::LEG_VERB => validated_leg(&cases),
+         "replay" if alone => run::alone(venues, &cases),
+diff --git a/crates/metal2vulkan-conformance/src/metal_side.rs b/crates/metal2vulkan-conformance/src/metal_side.rs
+index 8efa7ea2e..9ec468104 100644
+--- a/crates/metal2vulkan-conformance/src/metal_side.rs
++++ b/crates/metal2vulkan-conformance/src/metal_side.rs
+@@ -854,6 +854,18 @@ fn metal_pointer(held: &MTLPointerType, depth: u32) -> Answer<PointerFacts> {
+     })
+ }
+ 
++/// The Metal device whose name or class holds `M2V_METAL_DEVICE`, or the system's default one.
++fn chosen_device() -> Option<Retained<ProtocolObject<dyn MTLDevice>>> {
++    let Ok(wanted) = std::env::var("M2V_METAL_DEVICE") else {
++        return MTLCreateSystemDefaultDevice();
++    };
++    objc2_metal::MTLCopyAllDevices().iter().find(|device| {
++        let object: &objc2::runtime::AnyObject = (**device).as_ref();
++        device.name().to_string().contains(&wanted)
++            || (object.class().name().to_str()).is_ok_and(|class| class.contains(&wanted))
++    })
++}
++
+ /// The head of a non-empty array, as the pointer a range setter takes.
+ fn array_head<T>(elements: &[T]) -> Answer<std::ptr::NonNull<T>> {
+     elements
+@@ -865,8 +877,7 @@ fn array_head<T>(elements: &[T]) -> Answer<std::ptr::NonNull<T>> {
+ impl MetalSide {
+     /// The system default device and a queue on it.
+     pub fn new() -> Result<Self, String> {
+-        let device = MTLCreateSystemDefaultDevice()
+-            .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_owned())?;
++        let device = chosen_device().ok_or_else(|| "there is no such Metal device".to_owned())?;
+         let queue = device
+             .newCommandQueue()
+             .ok_or_else(|| "MTLDevice::newCommandQueue returned nil".to_owned())?;
+@@ -2727,8 +2738,16 @@ fn replace(
+ 
+ /// Run `xcrun tool args`, answering why it could not.
+ fn xcrun(tool: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+-    let output = std::process::Command::new("/usr/bin/xcrun")
+-        .arg(tool)
++    // M2V_TOOLS names a directory of stand-ins for the toolchain's programs, for a Mac without Xcode.
++    let mut command = match std::env::var_os("M2V_TOOLS") {
++        Some(tools) => std::process::Command::new(std::path::Path::new(&tools).join(tool)),
++        None => {
++            let mut command = std::process::Command::new("/usr/bin/xcrun");
++            command.arg(tool);
++            command
++        }
++    };
++    let output = command
+         .args(args)
+         .output()
+         .map_err(|error| format!("xcrun {tool}: {error}"))?;
+diff --git a/crates/metal2vulkan-conformance/src/run.rs b/crates/metal2vulkan-conformance/src/run.rs
+index 2106c3611..ef21b51ca 100644
+--- a/crates/metal2vulkan-conformance/src/run.rs
++++ b/crates/metal2vulkan-conformance/src/run.rs
+@@ -305,3 +305,41 @@ pub fn validated_leg(case: &dyn Case) -> Result<(), String> {
+     let _ = case.run(&mut side, &mut sites);
+     Ok(())
+ }
++
++/// Run each of `cases` on this Mac's own Metal device and compare it with its recording, one line a
++/// case: `checked CASE VERDICT` and, where the two differ, the difference. A case whose Metal leg is
++/// not safe, or whose answer is carried, is `skipped`.
++#[cfg(target_os = "macos")]
++pub fn check_metal(cases: &[Box<dyn Case>]) -> Result<bool, String> {
++    let mut compliant = true;
++    for case in cases {
++        let name = case.name();
++        eprintln!("checking {name}");
++        crate::gpu_fault::starts(name);
++        if !matches!(case.metal_source(), crate::case::MetalSource::Run) {
++            println!("checked {name} skipped");
++            continue;
++        }
++        let mut side = crate::metal_side::MetalSide::new()?;
++        match replay(case.as_ref(), &mut side) {
++            Ok(row) => {
++                compliant &= row.verdict.is_compliant();
++                println!("checked {name} {}", row.verdict.word());
++                if !matches!(row.verdict, Verdict::Exact) {
++                    println!("{}", row.verdict);
++                }
++            }
++            Err(why) => {
++                compliant = false;
++                println!("checked {name} error\n{why}");
++            }
++        }
++    }
++    Ok(compliant)
++}
++
++/// There is no Metal to check off macOS.
++#[cfg(not(target_os = "macos"))]
++pub fn check_metal(_cases: &[Box<dyn Case>]) -> Result<bool, String> {
++    Err("check runs on macOS, where Metal is".to_owned())
++}
