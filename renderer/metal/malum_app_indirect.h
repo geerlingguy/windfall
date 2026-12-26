@@ -19,7 +19,7 @@
 - (NSUInteger)size { return [self head]->count; }
 - (NSUInteger)length { return 0; } /* no app reads or writes the commands itself */
 - (void *)contents { return NULL; }
-- (uint64_t)gpuResourceID { return [self gpuAddress]; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){[self gpuAddress]}; }
 - (NSRange)bytesOf:(NSRange)r {
     const NSUInteger all = [self head]->count, stride = [self head]->stride;
     const NSUInteger from = r.location < all ? r.location : all, n = r.length < all - from ? r.length : all - from;

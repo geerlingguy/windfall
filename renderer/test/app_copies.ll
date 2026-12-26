@@ -949,6 +949,16 @@ define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
   store float %r7, ptr addrspace(1) %o7, align 4
   %o8 = getelementptr inbounds float, ptr addrspace(1) %o, i64 8
   store float %r8, ptr addrspace(1) %o8, align 4
+  %l = zext i32 %n to i33
+  %m = mul i33 %l, 129
+  %sh = lshr i33 %m, 1
+  %t = trunc i33 %sh to i32
+  %neg = ashr i33 %m, 30
+  %sm = trunc i33 %neg to i32
+  %o9 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 9
+  store i32 %t, ptr addrspace(1) %o9, align 4
+  %o10 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 10
+  store i32 %sm, ptr addrspace(1) %o10, align 4
   ret void
 }
 !air.kernel = !{!10}

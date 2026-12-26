@@ -304,12 +304,59 @@
     air_set(c, &in->base, air_val_ssa(c, r));
     return true;
  }
---- a/air_private.h
-+++ b/air_private.h
-@@ -428,4 +428,27 @@ air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
-    return bits == 16 && x->bit_size == 32 ? nir_f2f16_rtne(b, x) : nir_f2fN(b, x, bits);
+@@ -3693,6 +3797,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+       dest_type = nir_type_uint32;
+       dest_bits = 32;
+    }
++   /* A half is the float texel rounded to nearest, which radeonsi's 16-bit texels aren't. (Apple rounds a sample of a
++    * 32-bit float texture toward zero, but no read of one: the shader can't tell the format.) */
++   const bool halves = dest_type == nir_type_float16 && strcmp(t.op, "get");
++   if (halves) {
++      dest_type = nir_type_float32;
++      dest_bits = 32;
++   }
+ 
+    if (!strcmp(t.op, "get")) {
+       /* the queries: a size, a level count or a sample count */
+@@ -3923,7 +4034,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+                                     nir_imm_int(&c->b, t.is_ms ? 0 : extra),
+                                     .image_dim = t.dim, .image_array = t.is_array,
+                                     .dest_type = dest_type);
+-      set_tex_result(c, in, ulongs ? ulong_texel(c, res) : res);
++      set_tex_result(c, in, ulongs ? ulong_texel(c, res) : halves ? air_f2fN(&c->b, res, 16) : res);
+       return true;
+    }
+ 
+@@ -4156,7 +4267,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+    else if (want > nir_comps)
+       return air_error(c, "intrinsic: air.%s gives %u components, the shader wants %u",
+                        n->part[0], nir_comps, want);
+-   set_tex_result(c, in, ulongs ? ulong_texel(c, res) : res);
++   set_tex_result(c, in, ulongs ? ulong_texel(c, res) : halves ? air_f2fN(&c->b, res, 16) : res);
+    return true;
  }
  
+--- a/air_private.h
++++ b/air_private.h
+@@ -421,11 +421,40 @@ bool air_call_table_function(struct air_ctx *c, const struct air_inst *in,
+                              const struct air_function *placeholder);
+ 
+ /* x as a float of another width. Metal rounds to the nearest half, which the shader has to say: radeonsi rounds a plain
+- * f2f16 toward zero, and so do its textures, like Metal's. */
++ * f2f16 toward zero. */
+ static inline nir_def *
+ air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
+ {
+-   return bits == 16 && x->bit_size == 32 ? nir_f2f16_rtne(b, x) : nir_f2fN(b, x, bits);
++   if (bits != 16 || x->bit_size != 32)
++      return nir_f2fN(b, x, bits);
++   const uint32_t was = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_exact; /* or Mesa drops the rounding when the half becomes a float again */
++   x = nir_f2f16_rtne(b, x);
++   b->fp_math_ctrl = was;
++   return x;
++}
++
 +/* A bfloat is kept as its 16 bits, the high half of a float's, and counted with as a float */
 +static inline bool
 +air_is_bfloat(const struct air_type *t)
@@ -331,11 +378,55 @@
 +   nir_def *near = nir_ushr_imm(b, nir_iadd(b, nir_iadd_imm(b, x, 0x7fff), odd), 16);
 +   nir_def *nan = nir_ult_imm(b, nir_ior_imm(b, x, 0x80000000), 0xff800001);
 +   return nir_u2u16(b, nir_bcsel(b, nan, near, nir_ior_imm(b, nir_ushr_imm(b, x, 16), 0x40)));
-+}
-+
+ }
+ 
  #endif /* AIR_PRIVATE_H */
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
+@@ -394,21 +394,21 @@ air_narrow_bits(const struct air_type *t)
+    if (!t || t->kind != AIR_TYPE_INT)
+       return 0;
+    unsigned b = t->bits;
+-   return b > 1 && b < 32 && b != 8 && b != 16 ? b : 0;
++   return b > 1 && b < 64 && b != 8 && b != 16 && b != 32 ? b : 0;
+ }
+ 
+-/* a narrow integer's 32 bits back to its own width: the high bits cleared */
++/* a narrow integer's 32 or 64 bits back to its own width: the high bits cleared */
+ static nir_def *
+ narrow_mask(struct air_ctx *c, nir_def *x, unsigned bits)
+ {
+-   return nir_iand_imm(&c->b, x, (1u << bits) - 1);
++   return nir_iand_imm(&c->b, x, (1ull << bits) - 1);
+ }
+ 
+ /* ... and its sign extended through the 32, for what reads it as signed */
+ static nir_def *
+ narrow_sext(struct air_ctx *c, nir_def *x, unsigned bits)
+ {
+-   return nir_ishr_imm(&c->b, nir_ishl_imm(&c->b, x, 32 - bits), 32 - bits);
++   return nir_ishr_imm(&c->b, nir_ishl_imm(&c->b, x, x->bit_size - bits), x->bit_size - bits);
+ }
+ 
+ unsigned
+@@ -434,7 +434,7 @@ air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
+     * casts, the arithmetic and the comparisons that would see the difference mask it or
+     * extend its sign. In memory and in a vector it is still refused. */
+    if (air_narrow_bits(t))
+-      return 32;
++      return bits < 32 ? 32 : 64; /* (i33 is what LLVM counts a loop's sum in) */
+    if (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64) {
+       /* Zero is a different fact wearing the same symptom, and saying so in one
+        * message made 79 modules read as carrying a 0-bit integer when what they
+@@ -853,7 +853,7 @@ scalar_constant(struct air_ctx *c, const struct air_type *t, uint64_t bits)
+    if (t->kind == AIR_TYPE_INT && t->bits == 1)
+       return nir_imm_bool(&c->b, bits & 1);
+    if (air_narrow_bits(t))
+-      return nir_imm_int(&c->b, (uint32_t)(bits & ((1ull << t->bits) - 1)));
++      return nir_imm_intN_t(&c->b, bits & ((1ull << t->bits) - 1), air_nir_bit_size(c, t));
+    if (air_type_is_float(t)) {
+       switch (n) {
+       case 16: return nir_imm_intN_t(&c->b, bits, 16);
 @@ -5355,6 +5355,11 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
     if (!x || !y)
        return false;
@@ -399,3 +490,12 @@
        return true;
     }
     case AIR_OP_CAST:
+@@ -9378,7 +9397,7 @@ bicubic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
+    }
+    sum = nir_fmul_imm(b, sum, 1.0 / (131072.0 * 131072.0));
+    sum = nir_trim_vector(b, sum, tex->def.num_components);
+-   nir_def_replace(&tex->def, tex->def.bit_size == 16 ? nir_f2f16_rtz(b, sum) : sum);
++   nir_def_replace(&tex->def, sum);
+    return true;
+ }
+ 

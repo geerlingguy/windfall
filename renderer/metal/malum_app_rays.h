@@ -10,7 +10,7 @@
 @implementation MalumAppRays
 - (const char *)protocols { return "MTLAccelerationStructure MTLResource MTLAllocation"; }
 - (NSUInteger)size { return _bytes; }
-- (uint64_t)gpuResourceID { return _id; } /* what an indirect instance descriptor holds */
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; } /* what an indirect instance descriptor holds */
 @end
 
 static MalumAppRays *app_rays(MalumAppDevice *dev, NSUInteger size) {

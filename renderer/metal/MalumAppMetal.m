@@ -561,7 +561,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     struct ma_swizzle m = {{MA_SWIZZLE, sizeof m}, _id, sw};
     app_setup(&m, sizeof m);
 }
-- (uint64_t)gpuResourceID { return _id; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; }
 - (void *)iosurface { return _surface; }
 - (NSUInteger)iosurfacePlane { return _plane; }
 - (id)parentTexture { return _parent; }
@@ -736,7 +736,7 @@ static MTLAccelerationStructureSizes app_rays_sizes(id desc);
 @interface MalumAppPlain : MalumAppObject { @public const char *_kind; struct ma_depth _depth; } @end
 @implementation MalumAppPlain
 - (const char *)protocols { return _kind; }
-- (uint64_t)gpuResourceID { return _id; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; }
 /* what a depth and stencil state does; the OpenGL layer asks */
 static int app_stencil_reads(const struct ma_stencil *s) { return s->compare != 7 && s->compare != 0 && s->read_mask; }
 static int app_stencil_writes(const struct ma_stencil *s) { return s->write_mask && (s->fail || s->depth_fail || s->pass); }
@@ -817,7 +817,7 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 - (NSUInteger)meshThreadExecutionWidth { return _mesh.width; }
 - (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return _mostGroups; }
 - (NSUInteger)allocatedSize { return 16384; }
-- (uint64_t)gpuResourceID { return _id; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; }
 @end
 
 #define APP_STATIC (~0ul) /* MTLAttributeStrideStatic: no attribute stride */
