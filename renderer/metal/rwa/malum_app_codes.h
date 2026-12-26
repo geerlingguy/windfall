@@ -1,8 +1,8 @@
 /*
  * SPDX-License-Identifier: MIT
  * Formats whose texels are codes that no graphics card's formats match: Metal's extended-range colors (550-555), video's
- * two planes, one of luma and one of chroma, 10 bits in 16 (576-579), RGB10A2's sRGB twin (586), bfloat and ARGB8. The renderer keeps such a texture as plain texels, decodes the codes that the app
- * wrote, and encodes what was drawn. The numbers were fitted to what an M3 Max reads and stores. Included by malum_appd.c.
+ * two planes, one of luma and one of chroma, 10 bits in 16 (576-579), RGB10A2's sRGB twin (586), bfloat, ARGB8 and pairs of
+ * texels that share their chroma (240, 241). The renderer keeps such a texture as plain texels, decodes the codes that the app wrote, and encodes what was drawn. The numbers were fitted to what an M3 Max reads and stores. Included by malum_appd.c.
  */
 #include "../malum_xr.h"
 #include <string.h>
@@ -33,12 +33,16 @@ static uint32_t codes_coarse(uint32_t format) {
     return malum_xr(format) ? 3 : 0;
 }
 static int codes_brain(uint32_t format) { return format == 26 || format == 66 || format == 116; }
-static int codes_opaque(uint32_t format) { return malum_xr_opaque(format) || codes_coarse(format) % 3; }
+/* GBGR422 and BGRG422: two bytes a texel, its green and one of its pair's blue (the even texel's) and red. The stand-in's
+ * alpha, which shaders don't see, keeps that second byte, so copies move all that a texel has. */
+static int codes_paired(uint32_t format) { return format == 240 || format == 241; }
+static int codes_opaque(uint32_t format) { return malum_xr_opaque(format) || codes_coarse(format) % 3 || codes_paired(format); }
 /* The format that stands in for one of codes, or 0 for any other */
 static uint32_t codes_plain(uint32_t format) {
     struct codes_video v;
     if (codes_coarse(format)) return 125; /* RGBA32Float */
     if (format == 84 || format == 85) return format - 14; /* RGBA8Unorm and its sRGB twin, with alpha moved */
+    if (codes_paired(format)) return 70;
     if (!codes_video(format, &v)) return 0;
     return v.raw ? v.ten ? 90 /* RGB10A2Unorm */ : 70 /* RGBA8Unorm */ : v.srgb ? 125 /* RGBA32Float */ : 115;
 }
@@ -51,7 +55,7 @@ static uint32_t codes_bytes(uint32_t format, int plane) {
     struct codes_video v;
     if (malum_xr(format)) return !plane ? malum_xr_bpp(format) : format < 552;
     if (plane) return codes_video(format, &v) ? (v.ten ? 2 : 1) << plane : 0;
-    if (format == 26 || format == 576 || format == 577) return 2;
+    if (format == 26 || format == 576 || format == 577 || codes_paired(format)) return 2;
     if (codes_coarse(format) || format == 84 || format == 85) return format == 116 ? 8 : 4;
     return codes_video(format, &v) ? (v.ten ? 2 : 1) << plane : 0;
 }
@@ -134,6 +138,16 @@ static void codes_put(uint8_t *row, uint32_t i, int ten, int c) {
     else row[i] = (uint8_t)c;
 }
 
+/* the reds and blues of whole rows of RGBA8 whose alphas are the pairs' bytes: three parts the pair's own and one part its
+ * neighbor's on the texel's side */
+static void codes_pairs(uint8_t *row, uint32_t w) {
+    for (uint32_t x = 0; x < w; x++)
+        for (uint32_t n = 0; n < 2; n++) { /* blue, red */
+            const uint32_t own = (x & ~1u) + n, side = x & 1 ? own + 2 : own >= 2 ? own - 2 : own;
+            const uint32_t a = row[4 * (own < w ? own : w - 1) + 3], b = row[4 * (side < w ? side : own < w ? own : w - 1) + 3];
+            row[4 * x + (n ? 0 : 2)] = (uint8_t)((3 * a + b + 2) >> 2);
+        }
+}
 /* w texels of row y of h, as Apple's integers have it: chroma weighed 9, 3, 3, 1, then a sum in 1/4096 to steps of 1/2048 */
 static void codes_decode_row(const struct codes *c, const struct codes_video *v, uint32_t w, uint32_t h, uint32_t y, void *to) {
     static const int cr_cb[2][3][4] = {
@@ -180,6 +194,15 @@ static void codes_decode(const struct codes *c, uint32_t w, uint32_t h, void *to
     const size_t row = (size_t)w * codes_plain_bytes(c->format);
     if (codes_video(c->format, &v)) {
         for (uint32_t y = 0; y < h; y++) codes_decode_row(c, &v, w, h, y, (uint8_t *)to + y * row);
+        return;
+    }
+    if (codes_paired(c->format)) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *in = c->p[0] + y * c->row[0];
+            uint8_t *o = (uint8_t *)to + y * row;
+            for (uint32_t x = 0; x < w; x++) o[4 * x + 1] = in[2 * x + (c->format & 1)], o[4 * x + 3] = in[2 * x + !(c->format & 1)];
+            codes_pairs(o, w);
+        }
         return;
     }
     if (!codes_coarse(c->format)) { /* ARGB8 */
@@ -293,6 +316,11 @@ static void codes_encode(const struct codes *c, uint32_t w, uint32_t h, const vo
             const float *p = (const void *)(now + y * row + x * texel);
             uint8_t *out = c->p[0] + y * c->row[0];
             if (old && !memcmp(p, old + y * row + x * texel, texel)) continue;
+            if (codes_paired(c->format)) {
+                out[2 * x + (c->format & 1)] = now[y * row + 4 * x + 1];
+                out[2 * x + !(c->format & 1)] = now[y * row + 4 * x + 3];
+                continue;
+            }
             if (!colors) { /* ARGB8 */
                 const uint32_t q = *(const uint32_t *)(const void *)p;
                 ((uint32_t *)(void *)out)[x] = q << 8 | q >> 24;

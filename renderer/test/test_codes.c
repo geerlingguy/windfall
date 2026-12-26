@@ -78,6 +78,12 @@ int main(void) {
     words(84, 4, 0xffff), words(85, 4, 0xffff);
     words(26, 2, 0xffff), words(66, 4, 0xffff), words(116, 8, 0xffff);
     words(576, 2, 0xffc0), words(577, 2, 0xffc0), words(578, 4, 0xffc0), words(579, 4, 0xffc0), words(586, 4, 0xffff);
+    words(240, 2, 0xffff), words(241, 2, 0xffff);
+    const uint8_t pairs[8] = {10, 100, 20, 200, 30, 40, 50, 60}; /* green, blue, green, red */
+    uint8_t shown[16];
+    codes_decode(&(struct codes){240, 0, 0, {(void *)(uintptr_t)pairs, NULL}, {8, 0}}, 4, 1, shown);
+    CHECK(shown[0] == 200 && shown[1] == 10 && shown[2] == 100 && shown[4] == 165 && shown[6] == 85);
+    CHECK(shown[8] == 95 && shown[10] == 55 && shown[12] == 60 && shown[13] == 50 && shown[14] == 40);
     const uint32_t argb = 0x33221180;
     uint32_t rgba = 0;
     codes_decode(&(struct codes){84, 0, 0, {(void *)(uintptr_t)&argb, NULL}, {4, 0}}, 1, 1, &rgba);

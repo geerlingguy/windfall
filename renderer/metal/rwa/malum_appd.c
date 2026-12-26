@@ -2056,6 +2056,21 @@ static void to_edge(const struct obj *t, uint32_t level, const uint32_t origin[3
         if (origin[i] < side && size[i] > side - origin[i]) size[i] = side - origin[i];
     }
 }
+/* after a copy into part of a texture of pairs, whose chroma its neighbors take from too */
+static int pairs_again(struct obj *t, uint32_t level, uint32_t slice, const uint32_t origin[3], const uint32_t size[3]) {
+    const uint32_t w = t->shape.width >> level ? t->shape.width >> level : 1, row = 4 * w;
+    if (!codes_paired(t->blocks) || !size[0] || !size[1]) return 0;
+    uint8_t *texels = malloc((size_t)row * size[1]);
+    int rc = !texels ? bad("out of memory") : 0;
+    for (uint32_t z = 0; z < size[2] && !rc; z++) {
+        const unsigned at[3] = {0, origin[1], origin[2] + z}, n[3] = {w, size[1], 1};
+        rc = settle() || rwa_texture_read(t->tex, level, slice, at, n, texels, row, why, sizeof why) ? -1 : 0;
+        for (uint32_t y = 0; y < size[1] && !rc; y++) codes_pairs(texels + (size_t)y * row, w);
+        if (!rc) rc = rwa_texture_write(t->tex, level, slice, at, n, texels, row, why, sizeof why);
+    }
+    free(texels);
+    return rc;
+}
 /* a rectangle's codes, of one plane, into a texture or out of it; images `image` bytes apart, `room` bytes there */
 static int codes_io(struct obj *t, int out, uint32_t level, uint32_t slice, const uint32_t origin[3], const uint32_t size[3],
                     uint8_t *mem, uint64_t row, uint64_t image, uint64_t room) {
@@ -2066,7 +2081,7 @@ static int codes_io(struct obj *t, int out, uint32_t level, uint32_t slice, cons
     if (codes_video(t->blocks, &v)) return bad("a copy of a video format");
     if (h == 1) row = line;
     if (size[2] == 1) image = 0;
-    if (row < line || row > room || image > room || (size[2] - 1) * image + (h - 1) * row + line > room) return bad("cut-off texels");
+    if (!row || row > room || image > room || (size[2] - 1) * image + (h - 1) * row + line > room) return bad("cut-off texels");
     void *plain = malloc((size_t)w * h * texel);
     if (!plain) return bad("out of memory");
     int rc = out ? settle() : settle_in_place();
@@ -2087,6 +2102,7 @@ static int codes_io(struct obj *t, int out, uint32_t level, uint32_t slice, cons
         if (out && !rc) codes_encode(&c, w, h, plain, NULL);
     }
     free(plain);
+    if (!out && !rc && (origin[0] || w < t->shape.width >> level)) rc = pairs_again(t, level, slice, origin, size);
     return rc;
 }
 static int copy(const struct ma_copy *of) {
@@ -2138,10 +2154,13 @@ static int copy(const struct ma_copy *of) {
                                       m->src_level, m->src_origin, m->size, m->value, 0, why, sizeof why);
     case MA_COPY_TT:
         if (!st || !dt) return bad("a copy without its ends");
-        if (codes_plain(st->blocks) != codes_plain(dt->blocks) || (codes_plain(st->blocks) && malum_xr(st->blocks) != malum_xr(dt->blocks)))
+        if (codes_plain(st->blocks) != codes_plain(dt->blocks) || (codes_plain(st->blocks) && malum_xr(st->blocks) != malum_xr(dt->blocks)) ||
+            codes_paired(st->blocks) != codes_paired(dt->blocks))
             return bad("a copy between a format of codes and another");
-        return rwa_texture_copy(st->tex, m->src_slice + st->slice, m->src_level, m->src_origin, m->size, dt->tex,
-                                m->dst_slice + dt->slice, m->dst_level, m->dst_origin, why, sizeof why);
+        if (rwa_texture_copy(st->tex, m->src_slice + st->slice, m->src_level, m->src_origin, m->size, dt->tex,
+                             m->dst_slice + dt->slice, m->dst_level, m->dst_origin, why, sizeof why))
+            return -1;
+        return pairs_again(dt, m->dst_level, m->dst_slice + dt->slice, m->dst_origin, m->size);
     case MA_MIPS:
         return dt ? rwa_texture_generate_mipmaps(dt->tex, why, sizeof why) : bad("mipmaps of no texture");
     }
