@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: MIT
+# Temporary: records why test_app_rays never ends on GitHub's AMD machines.
+name: Spin debug
+on:
+  pull_request:
+    paths: ['.github/workflows/spin-debug.yml', 'renderer/test/spin_debug.sh']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm ninja-build libexpat1-dev zlib1g-dev libdrm-dev bison flex
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 21
+          pip install --user meson mako pyyaml packaging
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/app-copies/mesa-*.tar.gz
+            build/app-copies/air-*/
+          key: app-copies-mesa-a2ca0acb-air-14c2b489
+          restore-keys: app-copies-mesa-a2ca0acb
+      - run: |
+          LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh build/app-copies 1 || true
+          tar czf spin.tgz -C build/app-copies gpud test_app_rays $(cd build/app-copies; ls *.air)
+      - uses: actions/upload-artifact@v4
+        with: {name: spin, path: spin.tgz, retention-days: 1}
+  probe:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: {n: [1, 2, 3, 4, 5, 6]}
+    steps:
+      - id: cpu
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          if grep -q AuthenticAMD /proc/cpuinfo; then echo amd=1 >> "$GITHUB_OUTPUT"; fi
+      - if: steps.cpu.outputs.amd
+        uses: actions/checkout@v4
+      - if: steps.cpu.outputs.amd
+        uses: actions/download-artifact@v4
+        with: {name: spin}
+      - if: steps.cpu.outputs.amd
+        run: |
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 21 > /dev/null 2>&1
+          sudo apt-get install -y gdb > /dev/null
+          mkdir spin; tar xzf spin.tgz -C spin; cd spin
+          SPIN_DEBUG="$PWD/../renderer/test/spin_debug.sh" GALLIUM_OVERRIDE_CPU_CAPS=avx2 ./test_app_rays ./gpud . 1 4 2>&1
