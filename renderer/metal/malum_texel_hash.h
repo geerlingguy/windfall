@@ -28,3 +28,9 @@ static uint64_t malum_texel_hash(const void *p, size_t n) {
     }
     return r;
 }
+
+/* On how many cores to hash n bytes. One does 1 MiB in about 0.3 ms; waking 128 for a 512 KiB texture took 1.7 ms, not 0.15. */
+static inline size_t malum_texel_jobs(size_t n) {
+    const size_t jobs = n >> 19;
+    return n <= (1u << 20) ? 1 : jobs < 16 ? jobs : 16;
+}
