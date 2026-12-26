@@ -142,6 +142,7 @@ static uint8_t *data;
 static unsigned cb_no = 1;
 static int pending; /* draws the renderer has not finished */
 static struct ma_pass pass;
+static unsigned cell_bytes; /* the most that a pipeline of this app keeps for a pixel */
 static char why[900];
 static char named[200]; /* what the failing command was about */
 
@@ -314,13 +315,14 @@ static struct rwa_buffer *zeros(void) {
 }
 
 struct bound {
-    struct rwa_buffer *buf[MA_BUFS];
-    struct rwa_buffer_bind tab[MA_BUFS];
+    struct rwa_buffer *buf[MA_BUFS + 1]; /* the last: the pass's explicit imageblock (AIR_CELLS_BUFFER) */
+    struct rwa_buffer_bind tab[MA_BUFS + 1];
     struct rwa_texture *tex[MA_TEXS];
     struct rwa_sampler *smp[MA_SMPS];
     struct rwa_vertex_stream vs[MA_BUFS];
 };
 /* streams: the buffer indices the vertex descriptor fetches from, which are not arguments */
+static struct rwa_buffer *cells(void);
 static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsigned streams, struct bound *b,
                 struct rwa_bindings *out, int dry) {
     memset(b, 0, sizeof *b);
@@ -341,6 +343,10 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
             b->tab[i].offset = s->buf[i].offset;
         }
     }
+    if (p->uses[stage] >> MA_BUFS & 1) {
+        b->buf[MA_BUFS] = b->tab[MA_BUFS].buffer = dry ? zeros() : cells();
+        if (!b->buf[MA_BUFS]) return -1;
+    }
     for (unsigned i = 0; i < p->decls[stage]; i++) {
         const struct rwa_texture_decl *d = &p->decl[stage][i];
         if (d->index >= MA_TEXS) continue;
@@ -358,7 +364,7 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
         struct obj *o = get(s->smp[i], K_SAMPLER);
         b->smp[i] = o ? o->smp : plain_sampler();
     }
-    *out = (struct rwa_bindings){.buffers = b->buf, .buffer_count = MA_BUFS, .textures = b->tex, .texture_count = MA_TEXS,
+    *out = (struct rwa_bindings){.buffers = b->buf, .buffer_count = MA_BUFS + 1, .textures = b->tex, .texture_count = MA_TEXS,
                                  .samplers = b->smp, .sampler_count = MA_SMPS};
     return 0;
 }
@@ -453,6 +459,7 @@ static int kernel_pipe(uint32_t id, struct ma_code c, const struct ma_stage_in *
     int rc = !o->cs || declare(o, 0, o->code, c.vs_len, entry(c.vs)) ? -1 : 0;
     rwa_tile_register(o->code, c.vs_len, NULL); /* the memory may hold another stage later */
     if (rc) return rc;
+    if (rwa_compute_cell_bytes(o->cs) > cell_bytes) cell_bytes = rwa_compute_cell_bytes(o->cs);
     o->uses[0] = rwa_compute_buffers(o->cs, 0), o->writes[0] = rwa_compute_buffers(o->cs, 1);
     printf("kernel %s: %.0f ms, %u buffers, %u textures\n", o->name, now_ms() - t, o->ci.buffers, o->decls[0]);
     struct ma_pipe_info r = {o->ci.max_threads_per_group, o->ci.thread_execution_width, o->ci.static_shared_bytes,
@@ -499,6 +506,7 @@ static int render_pipe(const struct ma_render_pipe *m, const uint8_t *end) {
     if (fs && declare(o, 1, fs, c.fs_len, entry(c.fs))) return -1;
     for (int st = 0; st < 2; st++)
         o->uses[st] = rwa_render_buffers(o->rp, st, 0), o->writes[st] = rwa_render_buffers(o->rp, st, 1);
+    if (rwa_render_cell_bytes(o->rp) > cell_bytes) cell_bytes = rwa_render_cell_bytes(o->rp);
     printf("pipeline %s: %.0f ms\n", o->name, now_ms() - t);
     struct ma_pipe_info r = {0};
     return answer(&r, sizeof r);
@@ -617,7 +625,7 @@ static int dispatch(const struct ma_dispatch *m) {
     rwa_grid_threads(p->cs, m->threads[0] ? m->threads : NULL);
     rwa_stage_in_region(p->cs, m->region);
     pending = 1; /* with draw waits off, the dispatch no longer waits either: settle() before reading its buffers */
-    return rwa_dispatch_buffers(p->cs, &r, b.tab, MA_BUFS, groups, m->size, why, sizeof why);
+    return rwa_dispatch_buffers(p->cs, &r, b.tab, MA_BUFS + 1, groups, m->size, why, sizeof why);
 }
 /* a tile function over the current pass, whose color attachments it reads and writes */
 static int dispatch_tiles(const struct ma_tile *m) {
@@ -638,7 +646,7 @@ static int dispatch_tiles(const struct ma_tile *m) {
     for (unsigned i = 0; i < 8; i++)
         if (m->tgmem[i]) rwa_threadgroup_memory_at(p->cs, i, m->tgmem[i]);
     pending = 1;
-    return rwa_dispatch_tiles(p->cs, &r, b.tab, MA_BUFS, m->tile, m->threads, why, sizeof why);
+    return rwa_dispatch_tiles(p->cs, &r, b.tab, MA_BUFS + 1, m->tile, m->threads, why, sizeof why);
 }
 /* whether the pass is as large as this target: it is as large as its smallest one */
 static int covers(const struct obj *t) {
@@ -650,8 +658,44 @@ static int covers(const struct obj *t) {
     }
     return 1;
 }
+/* The pass's explicit imageblock, as AIR_CELLS_BUFFER has it, made when a draw or tile function first uses it. Each pass has
+ * a new one: the card may still be drawing the last. */
+static struct rwa_buffer *pass_cells;
+static struct rwa_buffer *cells(void) {
+    if (pass_cells) return pass_cells;
+    uint32_t w = 0, h = 0;
+    for (unsigned i = 0; i <= pass.colors; i++) {
+        const struct obj *t = get(i < pass.colors ? pass.color[i].tex : pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
+        const unsigned level = i < pass.colors ? pass.color[i].level : pass.depth_level;
+        if (!t) continue;
+        const uint32_t tw = t->shape.width >> level, th = t->shape.height >> level;
+        w = !w || tw < w ? tw : w;
+        h = !h || th < h ? th : h;
+    }
+    if (!w) w = pass.width;
+    if (!h) h = pass.height;
+    if (!w) w = 1;
+    if (!h) h = 1;
+    const uint32_t head[4] = {w, h, (cell_bytes + 15) & ~15u, 0};
+    const size_t size = sizeof head + (size_t)w * h * head[2];
+    struct rwa_buffer *b = rwa_buffer_create(dev, size, why, sizeof why);
+    void *p = b ? rwa_buffer_map(b) : NULL;
+    if (!p) {
+        if (b) rwa_buffer_destroy(b);
+        else return NULL;
+        bad("an imageblock that cannot be mapped");
+        return NULL;
+    }
+    memcpy(p, head, sizeof head);
+    if (rwa_buffer_fill(b, sizeof head, size - sizeof head, 0, why, sizeof why)) {
+        rwa_buffer_destroy(b);
+        return NULL;
+    }
+    return pass_cells = b;
+}
 static int begin_pass(const struct ma_pass *m) {
     pass = *m;
+    if (pass_cells) rwa_buffer_destroy(pass_cells), pass_cells = NULL;
     if (pass.colors > 8) pass.colors = 8;
     snprintf(named, sizeof named, "pass");
     struct rwa_texture *color[8] = {0}, *depth = NULL;
@@ -750,7 +794,7 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     dp->vertex_stream_count = p->ri.vertex_streams;
     dp->vertex_buffer_table = w->v.tab;
     dp->fragment_buffer_table = w->f.tab;
-    dp->vertex_buffer_table_count = dp->fragment_buffer_table_count = MA_BUFS;
+    dp->vertex_buffer_table_count = dp->fragment_buffer_table_count = MA_BUFS + 1;
     memcpy(w->vp, m->viewport, sizeof w->vp);
     if (m->viewport[2] != 0) {
         dp->viewport = w->vp;
@@ -875,9 +919,9 @@ static int warm_one(struct rwa_device *wd, struct job *j, char *err, size_t n) {
     struct bound v = j->w.v, f = j->w.f;
     struct bound *b[2] = {&v, &f};
     for (int st = 0; st < 2; st++)
-        for (unsigned i = 0; i < MA_BUFS; i++) {
+        for (unsigned i = 0; i <= MA_BUFS; i++) {
             if (b[st]->buf[i]) b[st]->buf[i] = b[st]->tab[i].buffer = zeros, b[st]->tab[i].offset = 0;
-            if (b[st]->vs[i].buffer) b[st]->vs[i].buffer = zeros, b[st]->vs[i].offset = 0;
+            if (i < MA_BUFS && b[st]->vs[i].buffer) b[st]->vs[i].buffer = zeros, b[st]->vs[i].offset = 0;
         }
     for (int st = 0; st < 2; st++)
         for (unsigned i = 0; i < MA_TEXS && ok; i++)

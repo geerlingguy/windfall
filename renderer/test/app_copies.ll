@@ -596,3 +596,32 @@ declare <2 x float> @air.get_sample_position.v2f32(i32, i32)
 !123 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
 !124 = !{i32 1, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"s"}
 !125 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+;;; cells
+%cell = type { i16, i32 }
+%cells = type { <4 x float>, %cell }
+define %cells @cells(%cell %in) {
+  %n = extractvalue %cell %in, 0
+  %w = extractvalue %cell %in, 1
+  %nf = uitofp i16 %n to float
+  %wf = uitofp i32 %w to float
+  %r = fdiv float %nf, 255.0
+  %g = fdiv float %wf, 255.0
+  %c0 = insertelement <4 x float> <float undef, float undef, float 0.0, float 1.0>, float %r, i64 0
+  %c1 = insertelement <4 x float> %c0, float %g, i64 1
+  %n1 = add i16 %n, 1
+  %w3 = mul i32 %w, 3
+  %w1 = add i32 %w3, 1
+  %o0 = insertvalue %cell undef, i16 %n1, 0
+  %o1 = insertvalue %cell %o0, i32 %w1, 1
+  %out0 = insertvalue %cells undef, <4 x float> %c1, 0
+  %out1 = insertvalue %cells %out0, %cell %o1, 1
+  ret %cells %out1
+}
+!air.fragment = !{!130}
+!130 = !{ptr @cells, !131, !132}
+!131 = !{!133, !134}
+!132 = !{!135}
+!133 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!134 = !{!"air.imageblock_data", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !136, !"air.arg_type_name", !"Cell", !"air.arg_name", !"out"}
+!135 = !{i32 0, !"air.imageblock_data", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !136, !"air.arg_type_name", !"Cell", !"air.arg_name", !"in"}
+!136 = !{i32 0, i32 2, i32 0, !"ushort", !"n", !"air.raster_order_group", i32 0, i32 4, i32 4, i32 0, !"uint", !"w", !"air.raster_order_group", i32 0}
