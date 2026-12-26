@@ -79,8 +79,8 @@ jobs:
         run: ci/gfx12_sim.sh
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - name: windfall-aco (AIR front end + Mesa ACO)
         run: LLVM_CONFIG=llvm-config-21 aco/build.sh
       - name: Texture layouts, descriptors and kernels
@@ -139,8 +139,8 @@ jobs:
           python3 -m pip install --user --break-system-packages mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/linux-pm-v6.18
@@ -171,8 +171,8 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz
@@ -192,8 +192,8 @@ jobs:
           pip install --user meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz
@@ -213,8 +213,8 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz

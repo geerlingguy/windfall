@@ -59,8 +59,8 @@ Jeff chose one copy of Malum's renderer for both hosts. `renderer/metal/` is mac
 
 - Change the renderer and plug-in in Windfall (PR against Windfall master). macos-on-ampere builds from here and no
   longer has `malum/malum-metal/`; its llvmpipe build (Mesa `a2ca0acb`) and launchd jobs stay in `malum/altra-gpu/`.
-- `renderer/build.sh [mac|zig] [--no-llvm]` builds `malum_gpud` and `rec_replay` on Windfall's own Mesa (26.3.2,
-  radeonsi + ACO, no llvmpipe) with DarwinTV's AIR front end plus `radeonsi/air.patch`. Two compat edits for 26.3.2
+- `renderer/build.sh [mac|zig] [--no-llvm]` builds `malum_gpud` and `rec_replay` on Windfall's own Mesa (26.3.3,
+  radeonsi + ACO, no llvmpipe) with DarwinTV's AIR front end plus `radeonsi/air.patch`. Two compat edits for 26.3.3
   live in `radeonsi/build.sh` (`nir_parameter_out` -> `is_return`; no software winsys).
 - `radeonsi/air-submit.patch` and `radeonsi/air-index.patch` are only for `WINDFALL_MIRROR` builds: the llvmpipe build doesn't need them.
 - Mesa fixes Windfall carries are listed in `radeonsi/README.md` ("Changes to Mesa we carry"). The barrier fix (exit freeze
