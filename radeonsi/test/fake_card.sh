@@ -122,7 +122,7 @@ run() {
     AC_WINDFALL_CARD="$tmp/$card" MESA_SHADER_CACHE_DISABLE=true env "$@" /dev/null > "$tmp/out" 2>&1 || true
     grep -vE 'no recorded reply|pixels wrong|^  ' "$tmp/out"
     grep -q '^FAKE CARD: PASS' "$tmp/out"
-    ! grep -E 'no 32-bit address|no room for a 32-bit|failed to (allocate|upload)' "$tmp/out"
+    ! grep -E 'no 32-bit address|no room for a 32-bit|failed to (allocate|upload)|room: FAIL' "$tmp/out"
 }
 card=card
 run "$1"
@@ -149,4 +149,10 @@ done
 # The Pi 5, with windfall-desktop's settings: a small heap, and host memory above 4 GiB
 for card in card card11; do
     run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=160 AC_WINDFALL_GTT_MB=16 "$1"
+    # ... when the Pi's RAM has no 16 MiB in one piece
+    run FAKE_CARD_HOST=pi5 FAKE_CARD_HOST_MB=4 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=160 AC_WINDFALL_GTT_MB=16 "$1"
+    [ "$(grep -c 'GTT: 4 MiB of host RAM' "$tmp/out")" = 4 ] || { echo "not four blocks of the Pi's RAM"; exit 1; }
+    # an app's renderer there (package/windfall)
+    run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=64 AC_WINDFALL_HIGH_MB=512 AC_WINDFALL_GTT_MB=16 "$1"
+    run FAKE_CARD_HOST=pi5 AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=256 AC_WINDFALL_HIGH_MB=2048 AC_WINDFALL_GTT_MB=16 "$1"
 done

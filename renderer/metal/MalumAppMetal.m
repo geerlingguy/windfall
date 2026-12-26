@@ -7,6 +7,7 @@
  * reflection of stitchable functions, and which limits CoreImage reads.
  */
 #include "malum_app_proto.h"
+#include "malum_app_rates.h"
 
 typedef struct mg_lock AppLock;
 extern uint32_t notify_register_check(const char *name, int *token);
@@ -164,13 +165,13 @@ static int app_connect(void) {
     c->pid = (uint32_t)getpid();
     __atomic_store_n(&c->magic, MA_MAGIC, __ATOMIC_RELEASE);
     if (notify_register_check(MA_HELLO, &token)) return app_log("app: no notifications"), -1;
-    for (int i = 0; i < 40 && c->claimed != 2; i++) {
+    for (int i = 0; i < 40 && c->claimed < 2; i++) {
         if (i % 4 == 0 && !c->claimed) {
             notify_set_state(token, sid);
             notify_post(MA_HELLO);
         }
         uint32_t seen = c->claimed;
-        if (seen != 2) os_sync_wait_on_address_with_timeout(&c->claimed, seen, 4, 1, 32, 250000000);
+        if (seen < 2) os_sync_wait_on_address_with_timeout(&c->claimed, seen, 4, 1, 32, 250000000);
     }
     if (c->claimed != 2) return app_log("app: no renderer (claimed %u)", c->claimed), -1;
     gApp.ctl = c;
@@ -240,7 +241,10 @@ static int app_run(const uint8_t *b, size_t len, char *err, size_t errlen, void 
         if (!part) gApp.setup_len = 0;
     }
     if (!rc && out && gApp.ctl->out_len >= outlen) memcpy(out, gApp.data, outlen);
-    else if (!rc && out) rc = 1;
+    else if (!rc && out) {
+        if (errlen) snprintf(err, errlen, "a reply of %u bytes instead of %zu: is the renderer from another build?", gApp.ctl->out_len, outlen);
+        rc = 1;
+    }
     os_unfair_lock_unlock(&gApp.lock);
     return rc;
 }
@@ -415,6 +419,8 @@ RAVYN_RESOLVE_FALLBACK
 @public
     NSUInteger _pf, _type, _w, _h, _d, _layers, _levels, _samples, _usage;
     NSUInteger _level0, _slice0;
+    uint32_t _swizzle; /* its own; 0: none */
+    uint32_t _busy;    /* committed command buffers that use it or its views, and have not finished */
     MalumAppTexture *_parent;
     MalumAppBuffer *_linear; /* the texels: of a buffer, or a copy of the surface */
     MalumAppBuffer *_buffer;
@@ -422,14 +428,16 @@ RAVYN_RESOLVE_FALLBACK
     void *_surface;
     NSUInteger _plane;
 }
+- (void)swizzleBy:(uint32_t)sw;
+- (MalumAppTexture *)root;
 @end
 
-static MalumAppBuffer *app_buffer(MalumAppDevice *dev, size_t len, NSUInteger options) {
+static id app_buffer_of(Class c, MalumAppDevice *dev, size_t len, NSUInteger options) {
     size_t at = 0;
     if (!len || len > 1ul << 30) return nil;
     struct app_arena *a = app_alloc(len, &at);
     if (!a) return app_log("app: no memory for a buffer of %lu bytes", len), nil;
-    MalumAppBuffer *b = [[MalumAppBuffer alloc] init];
+    MalumAppBuffer *b = [[c alloc] init];
     b->_device = dev;
     b->_arena = a;
     b->_at = at;
@@ -442,6 +450,9 @@ static MalumAppBuffer *app_buffer(MalumAppDevice *dev, size_t len, NSUInteger op
     struct ma_buffer m = {{MA_BUFFER, sizeof m}, b->_id, a->id, at, len};
     app_setup(&m, sizeof m);
     return b;
+}
+static MalumAppBuffer *app_buffer(MalumAppDevice *dev, size_t len, NSUInteger options) {
+    return app_buffer_of(objc_getClass("MalumAppBuffer"), dev, len, options);
 }
 
 static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size_t offset, size_t stride) {
@@ -463,8 +474,6 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     t->_linear = [linear retain];
     t->_offset = offset;
     t->_stride = stride;
-    uint32_t sw = (uint32_t)app_u(desc, "swizzle", 0x05040302u);
-    if (sw && sw != 0x05040302u) app_log("app: texture swizzle %08x is not supported", sw);
     t->_id = app_id();
     /* MTLTextureUsageUnknown allows everything; ANGLE asks for shader writes to multisampled textures, which no shader can do */
     NSUInteger usage = (t->_usage ? t->_usage : 7) & (t->_samples > 1 ? ~2ul : ~0ul);
@@ -473,6 +482,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
                            (uint32_t)t->_samples, (uint32_t)usage, linear ? linear->_id : 0,
                            (uint32_t)stride, offset};
     app_setup(&m, sizeof m);
+    [t swizzleBy:(uint32_t)app_u(desc, "swizzle", 0)];
     return t;
 }
 
@@ -535,9 +545,27 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 - (NSUInteger)compressionType { return 0; }
 - (NSUInteger)tailSizeInBytes { return 0; }
 - (NSUInteger)firstMipmapInTail { return _levels; }
-- (uint32_t)swizzle { return 0x05040302u; }
-- (uint32_t)swizzleKey { return 0x05040302u; }
-- (uint64_t)gpuResourceID { return _id; }
+- (MalumAppTexture *)root {
+    MalumAppTexture *t = self;
+    while (t->_parent) t = t->_parent;
+    return t;
+}
+- (BOOL)isComplete { return !__atomic_load_n(&[self root]->_busy, __ATOMIC_ACQUIRE); }
+- (BOOL)isWriteComplete { return [self isComplete]; }
+- (void)waitUntilComplete { /* the OpenGL layer waits for a texture, not for a command buffer */
+    uint32_t *busy = &[self root]->_busy, n;
+    while ((n = __atomic_load_n(busy, __ATOMIC_ACQUIRE))) os_sync_wait_on_address_with_timeout(busy, n, 4, 0, 32, 500000000);
+}
+- (uint32_t)swizzle { return _swizzle ? _swizzle : MA_PLAIN; }
+- (uint32_t)swizzleKey { return [self swizzle]; }
+/* sw: MTLTextureSwizzleChannels, red in the low byte; 0 is what a descriptor without one gives */
+- (void)swizzleBy:(uint32_t)sw {
+    if (!sw || sw == MA_PLAIN) return;
+    _swizzle = sw;
+    struct ma_swizzle m = {{MA_SWIZZLE, sizeof m}, _id, sw};
+    app_setup(&m, sizeof m);
+}
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; }
 - (void *)iosurface { return _surface; }
 - (NSUInteger)iosurfacePlane { return _plane; }
 - (id)parentTexture { return _parent; }
@@ -582,8 +610,9 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 }
 - (id)newTextureViewWithPixelFormat:(NSUInteger)pf textureType:(NSUInteger)tt levels:(NSRange)lv slices:(NSRange)sl
                             swizzle:(uint32_t)sw {
-    if (sw != 0x05040302u) app_log("app: texture swizzle %08x is not supported", sw);
-    return [self newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl];
+    MalumAppTexture *t = [self newTextureViewWithPixelFormat:pf textureType:tt levels:lv slices:sl];
+    [t swizzleBy:sw];
+    return t;
 }
 /* texels between the app's memory and the texture; write: from src, else to dst */
 - (void)texels:(const uint8_t *)src to:(uint8_t *)dst row:(NSUInteger)row image:(NSUInteger)image region:(MTLRegion)r
@@ -657,6 +686,11 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 }
 @end
 
+/* malum_app_rays.h */
+@class MalumAppRays;
+static MalumAppRays *app_rays(MalumAppDevice *dev, NSUInteger size);
+static MTLAccelerationStructureSizes app_rays_sizes(id desc);
+
 @implementation MalumAppHeap
 - (const char *)protocols { return "MTLHeap MTLAllocation"; }
 - (void)took:(MalumAppResource *)r {
@@ -692,40 +726,147 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     return t;
 }
 - (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)at { (void)at; return [self newTextureWithDescriptor:desc]; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)n {
+    if (_used + n > _size) return nil;
+    MalumAppRays *a = app_rays(_device, n);
+    [self took:(MalumAppResource *)a];
+    return a;
+}
+- (id)newAccelerationStructureWithSize:(NSUInteger)n offset:(NSUInteger)at { (void)at; return [self newAccelerationStructureWithSize:n]; }
+- (id)newAccelerationStructureWithDescriptor:(id)d { return [self newAccelerationStructureWithSize:app_rays_sizes(d).accelerationStructureSize]; }
+- (id)newAccelerationStructureWithDescriptor:(id)d offset:(NSUInteger)at { (void)at; return [self newAccelerationStructureWithDescriptor:d]; }
 @end
 
-@interface MalumAppPlain : MalumAppObject { @public const char *_kind; } @end
+@interface MalumAppPlain : MalumAppObject { @public const char *_kind; struct ma_depth _depth; } @end
 @implementation MalumAppPlain
 - (const char *)protocols { return _kind; }
-- (uint64_t)gpuResourceID { return _id; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; }
+/* what a depth and stencil state does; the OpenGL layer asks */
+static int app_stencil_reads(const struct ma_stencil *s) { return s->compare != 7 && s->compare != 0 && s->read_mask; }
+static int app_stencil_writes(const struct ma_stencil *s) { return s->write_mask && (s->fail || s->depth_fail || s->pass); }
+- (BOOL)readsDepth { return _depth.compare != 7 && _depth.compare != 0; }
+- (BOOL)writesDepth { return _depth.write && _depth.compare != 0; }
+- (BOOL)readsStencil { return _depth.stencil && (app_stencil_reads(&_depth.front) || app_stencil_reads(&_depth.back)); }
+- (BOOL)writesStencil { return _depth.stencil && (app_stencil_writes(&_depth.front) || app_stencil_writes(&_depth.back)); }
 @end
-static MalumAppPlain *app_plain(MalumAppDevice *d, const char *kind, id label) {
-    MalumAppPlain *p = [[MalumAppPlain alloc] init];
+static MalumAppPlain *app_plain_of(Class c, MalumAppDevice *d, const char *kind, id label) {
+    MalumAppPlain *p = [[c alloc] init];
     p->_device = d;
     p->_kind = kind;
     p->_label = [label copy];
     return p;
 }
+static MalumAppPlain *app_plain(MalumAppDevice *d, const char *kind, id label) {
+    return app_plain_of(objc_getClass("MalumAppPlain"), d, kind, label);
+}
+
+/* A sampler can be bound with other level clamps than its own: those are samplers too, the newest few of which it keeps */
+@interface MalumAppSampler : MalumAppPlain { @public struct ma_sampler _is; MalumAppSampler *_with[8]; unsigned _next; AppLock _lock; } @end
+static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *is, id label) {
+    MalumAppSampler *s = (MalumAppSampler *)app_plain_of(objc_getClass("MalumAppSampler"), d, "MTLSamplerState", label);
+    s->_is = *is;
+    s->_is.h = (struct ma_cmd){MA_SAMPLER, sizeof s->_is};
+    s->_is.id = s->_id = app_id();
+    app_setup(&s->_is, sizeof s->_is);
+    return s;
+}
+@implementation MalumAppSampler
+- (void)dealloc {
+    for (int i = 0; i < 8; i++) [_with[i] release];
+    [super dealloc];
+}
+- (id)min:(float)a max:(float)b {
+    MalumAppSampler *s = nil;
+    struct ma_sampler is = _is;
+    is.lod_min = a > 0 ? a : 0;
+    is.lod_max = b < 1000 ? b : 1000;
+    if (is.lod_min == _is.lod_min && is.lod_max == _is.lod_max) return self;
+    os_unfair_lock_lock(&_lock);
+    for (int i = 0; i < 8 && !s; i++)
+        if (_with[i] && _with[i]->_is.lod_min == is.lod_min && _with[i]->_is.lod_max == is.lod_max) s = _with[i];
+    if (!s) {
+        s = app_sampler(_device, &is, _label);
+        [_with[_next] release];
+        _with[_next] = s;
+        _next = (_next + 1) % 8;
+    }
+    [[s retain] autorelease];
+    os_unfair_lock_unlock(&_lock);
+    return s;
+}
+@end
+
+#include "malum_app_tables.h"
+#include "malum_app_ratemap.h"
 
 @interface MalumAppPipeline : MalumAppObject {
 @public
-    struct ma_pipe_info _info;
-    NSUInteger _most;
-    int _render;
+    struct ma_pipe_info _info, _mesh; /* a mesh pipeline's: the object and the mesh function's */
+    NSUInteger _mostObject, _mostMesh, _mostGroups;
+    NSUInteger _most, _pixel; /* a tile pipeline's bytes of color attachments for each pixel */
+    int _render, _whole;      /* _whole: a tile pipeline with a thread for each pixel */
+    uint32_t _step, _partition, _winding, _mostFactor, _wide; /* tessellation; _wide: control point indices of 32 bits */
+    int _scaled;
+    id _linked; /* the functions linked into it, in the renderer's order */
 }
 @end
 @implementation MalumAppPipeline
+- (void)dealloc { [_linked release]; [super dealloc]; }
 - (const char *)protocols { return _render ? "MTLRenderPipelineState MTLAllocation" : "MTLComputePipelineState MTLAllocation"; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _most ? _most : _info.max_threads; }
 - (NSUInteger)threadExecutionWidth { return _info.width; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _info.tgmem; }
-- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { (void)d; return 0; }
-- (NSUInteger)imageblockSampleLength { return 0; }
-- (BOOL)threadgroupSizeMatchesTileSize { return NO; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { return _pixel * d.width * d.height; }
+- (NSUInteger)imageblockSampleLength { return _pixel; }
+- (BOOL)threadgroupSizeMatchesTileSize { return _whole != 0; }
+- (BOOL)supportIndirectCommandBuffers { return YES; }
+- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return _mostObject ? _mostObject : _info.max_threads; }
+- (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return _mostMesh ? _mostMesh : _mesh.max_threads; }
+- (NSUInteger)objectThreadExecutionWidth { return _info.width; }
+- (NSUInteger)meshThreadExecutionWidth { return _mesh.width; }
+- (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return _mostGroups; }
 - (NSUInteger)allocatedSize { return 16384; }
-- (uint64_t)gpuResourceID { return _id; }
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){_id}; }
+- (id)handleAt:(NSUInteger)i {
+    if (i >= [_linked count]) return nil;
+    MalumAppHandle *h = [[MalumAppHandle alloc] init];
+    h->_device = _device;
+    h->_place = i + 1;
+    h->_type = [[_linked objectAtIndex:i] functionType];
+    h->_name = [[[_linked objectAtIndex:i] name] copy];
+    return [h autorelease];
+}
+- (id)functionHandleWithName:(NSString *)name {
+    for (NSUInteger i = 0; name && i < [_linked count]; i++)
+        if (!strcmp([[[_linked objectAtIndex:i] name] UTF8String], [name UTF8String])) return [self handleAt:i];
+    return nil;
+}
+- (id)functionHandleWithFunction:(id)f {
+    for (NSUInteger i = 0; f && i < [_linked count]; i++)
+        if ([_linked objectAtIndex:i] == f) return [self handleAt:i];
+    return f ? [self functionHandleWithName:[f name]] : nil;
+}
+- (id)table:(const char *)kind of:(id)d {
+    const NSUInteger n = app_u(d, "functionCount", 0);
+    return app_buffer_of(objc_getClass(kind), _device, 8 * (n ? n : 1), 0);
+}
+- (id)newVisibleFunctionTableWithDescriptor:(id)d { return [self table:"MalumAppTable" of:d]; }
+- (id)newIntersectionFunctionTableWithDescriptor:(id)d { return [self table:"MalumAppIntersections" of:d]; }
+/* a render pipeline's stages share one list */
+- (id)functionHandleWithName:(NSString *)name stage:(NSUInteger)s { (void)s; return [self functionHandleWithName:name]; }
+- (id)functionHandleWithFunction:(id)f stage:(NSUInteger)s { (void)s; return [self functionHandleWithFunction:f]; }
+- (id)newVisibleFunctionTableWithDescriptor:(id)d stage:(NSUInteger)s { (void)s; return [self newVisibleFunctionTableWithDescriptor:d]; }
+- (id)newIntersectionFunctionTableWithDescriptor:(id)d stage:(NSUInteger)s { (void)s; return [self newIntersectionFunctionTableWithDescriptor:d]; }
 @end
+
+#define APP_STATIC (~0ul) /* MTLAttributeStrideStatic: no attribute stride */
+/* an attribute stride as the renderer takes it: 0 is none */
+static uint32_t app_stride(NSUInteger t) { return (uint32_t)(t + 1); }
+static void app_region(uint32_t *to, MTLRegion r) {
+    const NSUInteger v[6] = {r.origin.x, r.origin.y, r.size.width, r.size.height, r.origin.z, r.size.depth};
+    for (int i = 0; i < 6; i++) to[i] = (uint32_t)v[i];
+}
+#include "malum_app_indirect.h"
 
 @interface MalumAppEvent : MalumAppObject {
 @public
@@ -798,8 +939,17 @@ static void app_invoke_listener(id blk, id ev, uint64_t v) {
 @end
 
 /* ---- command buffers ---- */
-@interface MalumAppQueue : MalumAppObject { @public id _work, _tell; NSUInteger _max; } @end
+static AppLock gOrderLock;
+#define MA_ORDER_LOCK() os_unfair_lock_lock(&gOrderLock)
+#define MA_ORDER_UNLOCK() os_unfair_lock_unlock(&gOrderLock)
+#define MA_ORDER_SLEEP(at, seen, ns) os_sync_wait_on_address_with_timeout(at, seen, 4, 0, 32, ns)
+#define MA_ORDER_WAKE(at) os_sync_wake_by_address_all(at, 4, 0)
+#define MA_ORDER_NOW() clock_gettime_nsec_np(8)
+#include "malum_app_order.h"
+
+@interface MalumAppQueue : MalumAppObject { @public id _work, _tell; NSUInteger _max; uint32_t _stalled; AppLock _commit; } @end
 struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /* kind: 0 wait, 1 signal */
+struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 16 */
 @interface MalumAppCommands : MalumAppObject {
 @public
     MalumAppQueue *_queue;
@@ -810,11 +960,16 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
     unsigned _nrefs, _refroom;
     struct app_act *_acts;
     unsigned _nacts;
+    uint32_t _fars; /* sets of textures past the first MA_TEXS */
     MalumAppBuffer *_small; /* setBytes: */
     size_t _smallUsed;
-    id _scheduled[16], _completed[16], _present[4];
-    int _nsched, _ncomp, _npresent;
+    struct app_handlers _scheduled, _completed;
+    AppLock _handlers;
+    id _present[4];
+    int _npresent;
     uint32_t _status, _done;
+    struct ma_order _order;
+    struct ma_order_use *_uses;
     id _error, _dict;
     void *_thread;
     double _start, _end;
@@ -824,6 +979,7 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
 - (void)put:(const void *)p size:(size_t)n;
 - (uint32_t)bytes:(const void *)p length:(size_t)n at:(uint64_t *)at;
 - (void)commit;
+- (unsigned)surfaces;
 @end
 
 @interface MalumAppEncoder : MalumAppObject { @public MalumAppCommands *_cb; } @end
@@ -862,18 +1018,34 @@ struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /
 - (NSUInteger)dispatchType { return 0; }
 @end
 
-static void app_bind_buffer(MalumAppCommands *cb, struct ma_stage *s, MalumAppBuffer *b, NSUInteger off, NSUInteger i, int w) {
+static void app_bind_buffer(MalumAppCommands *cb, struct ma_stage *s, MalumAppBuffer *b, NSUInteger off, NSUInteger t, NSUInteger i, int w) {
     if (i >= MA_BUFS) return;
-    s->buf[i] = (struct ma_bind){b ? b->_id : 0, 0, off};
+    s->buf[i] = (struct ma_bind){b ? b->_id : 0, app_stride(t), off};
     [cb keep:b wrote:w];
 }
-static void app_bind_bytes(MalumAppCommands *cb, struct ma_stage *s, const void *p, NSUInteger n, NSUInteger i) {
+/* a table of intersection functions, whose buffers count as used with it */
+static void app_bind_table(MalumAppEncoder *e, MalumAppCommands *cb, struct ma_stage *s, MalumAppIntersections *t, NSUInteger i) {
+    app_bind_buffer(cb, s, t, 0, APP_STATIC, i, 0);
+    for (int k = 0; t && k < APP_TABLE_BUFFERS; k++) [e useResource:t->_bound[k] usage:3];
+}
+static void app_bind_offset(struct ma_stage *s, NSUInteger off, NSUInteger t, NSUInteger i) {
     if (i >= MA_BUFS) return;
+    s->buf[i].offset = off;
+    s->buf[i].stride = app_stride(t);
+}
+static void app_bind_bytes(MalumAppCommands *cb, struct ma_stage *s, const void *p, NSUInteger n, NSUInteger t, NSUInteger i) {
+    if (i >= MA_BUFS) return;
+    s->buf[i].stride = app_stride(t);
     s->buf[i].id = [cb bytes:p length:n at:&s->buf[i].offset];
 }
 static void app_bind_texture(MalumAppCommands *cb, struct ma_stage *s, MalumAppTexture *t, NSUInteger i) {
-    if (i >= MA_TEXS) { if (t) app_log("app: texture index %lu is not supported", i); return; }
-    s->tex[i] = t ? t->_id : 0;
+    if (i >= MA_ALL_TEXS) { if (t) app_log("app: texture index %lu is not supported", i); return; }
+    if (i < MA_TEXS) s->tex[i] = t ? t->_id : 0;
+    else if (t || s->far) {
+        struct ma_far_texture m = {{MA_FAR_TEXTURE, sizeof m}, s->far, !s->far, (uint32_t)i, t ? t->_id : 0};
+        if (!s->far) m.set = s->far = cb->_fars++ % MA_FARS + 1;
+        [cb put:&m size:sizeof m];
+    }
     [cb keep:t wrote:t && (t->_usage & 2)];
 }
 static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppObject *o, NSUInteger i) {
@@ -882,30 +1054,65 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
     [cb keep:o wrote:0];
 }
 
+static void app_execute(MalumAppCommands *cb, struct ma_execute *m, MalumAppIndirect *c, NSRange r, MalumAppBuffer *b, NSUInteger o) {
+    if (!c) return;
+    m->h = (struct ma_cmd){MA_EXECUTE, sizeof *m};
+    m->commands = c->_id;
+    m->start = (uint32_t)r.location;
+    m->count = (uint32_t)r.length;
+    m->range = b ? b->_id : 0;
+    m->range_offset = o;
+    [cb keep:c wrote:0];
+    [cb keep:b wrote:0];
+    [cb put:m size:sizeof *m];
+}
+#define APP_EXECUTE \
+- (void)executeCommandsInBuffer:(id)c withRange:(NSRange)r { [self run:c range:r from:nil at:0]; } \
+- (void)executeCommandsInBuffer:(id)c indirectBuffer:(id)b indirectBufferOffset:(NSUInteger)o { \
+    if (b) [self run:c range:(NSRange){0, 0} from:b at:o]; }
+
 @interface MalumAppCompute : MalumAppEncoder { @public struct ma_dispatch _m; } @end
 @implementation MalumAppCompute
 - (const char *)protocols { return "MTLComputeCommandEncoder MTLCommandEncoder"; }
 - (void)setComputePipelineState:(MalumAppPipeline *)p { _m.pipe = p ? p->_id : 0; [_cb keep:p wrote:0]; }
-- (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, b, o, i, 1); }
-- (void)setBuffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)st atIndex:(NSUInteger)i { (void)st; [self setBuffer:b offset:o atIndex:i]; }
+- (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, b, o, APP_STATIC, i, 1); }
+- (void)setBuffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)t atIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, b, o, t, i, 1); }
+- (void)setBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)t atIndex:(NSUInteger)i { app_bind_offset(&_m.s, o, t, i); }
+- (void)setBuffers:(const id *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)t withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &_m.s, b[i], o[i], t[i], r.location + i, 1);
+}
 - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < MA_BUFS) _m.s.buf[i].offset = o; }
 - (void)setBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self setBuffer:b[i] offset:o[i] atIndex:r.location + i];
 }
-- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { app_bind_bytes(_cb, &_m.s, p, n, i); }
-- (void)setBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)st atIndex:(NSUInteger)i { (void)st; app_bind_bytes(_cb, &_m.s, p, n, i); }
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { app_bind_bytes(_cb, &_m.s, p, n, APP_STATIC, i); }
+- (void)setBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)t atIndex:(NSUInteger)i { app_bind_bytes(_cb, &_m.s, p, n, t, i); }
 - (void)setTexture:(id)t atIndex:(NSUInteger)i { app_bind_texture(_cb, &_m.s, t, i); }
 - (void)setTextures:(const id *)t withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) app_bind_texture(_cb, &_m.s, t[i], r.location + i);
 }
 - (void)setSamplerState:(id)s atIndex:(NSUInteger)i { app_bind_sampler(_cb, &_m.s, s, i); }
-- (void)setSamplerState:(id)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { (void)a; (void)b; app_bind_sampler(_cb, &_m.s, s, i); }
+- (void)setSamplerState:(id)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i {
+    app_bind_sampler(_cb, &_m.s, [(MalumAppSampler *)s min:a max:b], i);
+}
 - (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) app_bind_sampler(_cb, &_m.s, s[i], r.location + i);
 }
+- (void)setSamplerStates:(const id *)s lodMinClamps:(const float *)a lodMaxClamps:(const float *)b withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self setSamplerState:s[i] lodMinClamp:a[i] lodMaxClamp:b[i] atIndex:r.location + i];
+}
+- (void)setAccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, a, 0, APP_STATIC, i, 0); }
+- (void)setVisibleFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &_m.s, t, 0, APP_STATIC, i, 0); }
+- (void)setVisibleFunctionTables:(const id *)t withBufferRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self setVisibleFunctionTable:t[i] atBufferIndex:r.location + i];
+}
+- (void)setIntersectionFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_table(self, _cb, &_m.s, t, i); }
+- (void)setIntersectionFunctionTables:(const id *)t withBufferRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_table(self, _cb, &_m.s, t[i], r.location + i);
+}
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { _m.imageblock = (uint32_t)(w | h << 16); }
-- (void)setStageInRegion:(MTLRegion)r { (void)r; }
+- (void)setStageInRegion:(MTLRegion)r { app_region(_m.region, r); }
 - (void)send:(const NSUInteger *)groups size:(MTLSize)s {
     _m.h = (struct ma_cmd){MA_DISPATCH, sizeof _m};
     for (int i = 0; i < 3; i++) _m.groups[i] = groups ? (uint32_t)groups[i] : 0;
@@ -935,6 +1142,11 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
     _m.indirect_offset = o;
     [self send:NULL size:s];
 }
+- (void)run:(MalumAppIndirect *)c range:(NSRange)r from:(MalumAppBuffer *)b at:(NSUInteger)o {
+    struct ma_execute m = {.compute = 1, .dispatch = _m};
+    app_execute(_cb, &m, c, r, b, o);
+}
+APP_EXECUTE
 @end
 
 @interface MalumAppBlit : MalumAppEncoder @end
@@ -960,31 +1172,29 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img
             sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)o {
+     destinationOrigin:(MTLOrigin)o options:(NSUInteger)opt {
     struct ma_copy m = {.src_offset = so, .row = row, .image = img, .size = APP_S(sz), .dst_slice = (uint32_t)ds,
-                        .dst_level = (uint32_t)dl, .dst_origin = APP_O(o)};
+                        .dst_level = (uint32_t)dl, .dst_origin = APP_O(o), .value = opt & 3};
     [self send:&m kind:MA_COPY_BT from:s to:d];
 }
 - (void)copyFromBuffer:(id)s sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row sourceBytesPerImage:(NSUInteger)img
             sourceSize:(MTLSize)sz toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)o options:(NSUInteger)opt {
-    (void)opt;
+     destinationOrigin:(MTLOrigin)o {
     [self copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:sz toTexture:d
-        destinationSlice:ds destinationLevel:dl destinationOrigin:o];
-}
-- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
-               toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
-    destinationBytesPerImage:(NSUInteger)img {
-    struct ma_copy m = {.src_slice = (uint32_t)ss, .src_level = (uint32_t)sl, .src_origin = APP_O(o), .size = APP_S(sz),
-                        .dst_offset = dof, .row = row, .image = img};
-    [self send:&m kind:MA_COPY_TB from:s to:d];
+        destinationSlice:ds destinationLevel:dl destinationOrigin:o options:0];
 }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
                toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
     destinationBytesPerImage:(NSUInteger)img options:(NSUInteger)opt {
-    (void)opt;
+    struct ma_copy m = {.src_slice = (uint32_t)ss, .src_level = (uint32_t)sl, .src_origin = APP_O(o), .size = APP_S(sz),
+                        .dst_offset = dof, .row = row, .image = img, .value = opt & 3};
+    [self send:&m kind:MA_COPY_TB from:s to:d];
+}
+- (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
+               toBuffer:(id)d destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
+    destinationBytesPerImage:(NSUInteger)img {
     [self copyFromTexture:s sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:sz toBuffer:d destinationOffset:dof
-        destinationBytesPerRow:row destinationBytesPerImage:img];
+        destinationBytesPerRow:row destinationBytesPerImage:img options:0];
 }
 - (void)copyFromTexture:(id)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
               toTexture:(id)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)o {
@@ -1013,6 +1223,16 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
     struct ma_copy m = {{0}};
     [self send:&m kind:MA_MIPS from:nil to:t];
 }
+- (void)resetCommandsInBuffer:(MalumAppIndirect *)c withRange:(NSRange)r {
+    if (c) [self fillBuffer:c range:[c bytesOf:r] value:0];
+}
+- (void)copyIndirectCommandBuffer:(MalumAppIndirect *)s sourceRange:(NSRange)r destination:(MalumAppIndirect *)d destinationIndex:(NSUInteger)i {
+    if (!s || !d) return;
+    NSRange from = [s bytesOf:r], to = [d bytesOf:(NSRange){i, r.length}];
+    if (![s sameAs:d]) return app_log("app: no copy between indirect command buffers of different descriptors");
+    [self copyFromBuffer:s sourceOffset:from.location toBuffer:d destinationOffset:to.location size:from.length < to.length ? from.length : to.length];
+}
+- (void)optimizeIndirectCommandBuffer:(id)c withRange:(NSRange)r { (void)c; (void)r; }
 - (void)synchronizeResource:(id)r { (void)r; }
 - (void)synchronizeTexture:(id)t slice:(NSUInteger)s level:(NSUInteger)l { (void)t; (void)s; (void)l; }
 - (void)optimizeContentsForGPUAccess:(id)t { (void)t; }
@@ -1021,23 +1241,47 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 - (void)optimizeContentsForCPUAccess:(id)t slice:(NSUInteger)s level:(NSUInteger)l { (void)t; (void)s; (void)l; }
 @end
 
+#include "malum_app_rays.h"
+
 @interface MalumAppRender : MalumAppEncoder {
 @public
     struct ma_draw _d;
-    struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[8];
+    struct ma_viewports _more;
+    struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[9]; /* the color attachments' and the depth's */
     MalumAppBuffer *_visible; /* for visibility results; the command buffer keeps it */
     int _counting;
+    struct ma_tile _t;
+    struct ma_meshes _m;
+    MalumAppPipeline *_pipe; /* the command buffer keeps it, and the factors */
+    MalumAppBuffer *_factors;
+    NSUInteger _factorsAt, _factorsStride;
+    float _factorScale;
 }
 @end
 @implementation MalumAppRender
 - (const char *)protocols { return "MTLRenderCommandEncoder MTLCommandEncoder"; }
-- (void)setRenderPipelineState:(MalumAppPipeline *)p { _d.pipe = p ? p->_id : 0; [_cb keep:p wrote:0]; }
+- (void)setRenderPipelineState:(MalumAppPipeline *)p { _pipe = p; _d.pipe = _t.pipe = p ? p->_id : 0; [_cb keep:p wrote:0]; }
 - (void)setDepthStencilState:(MalumAppObject *)s { _d.depth_state = s ? s->_id : 0; [_cb keep:s wrote:0]; }
 - (void)setViewport:(MTLViewport)v {
     const double d[6] = {v.originX, v.originY, v.width, v.height, v.znear, v.zfar};
     for (int i = 0; i < 6; i++) _d.viewport[i] = (float)d[i];
 }
-- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (n) [self setViewport:v[0]]; }
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n {
+    if (!n) return;
+    [self setViewport:v[0]];
+    if (n == 1 && !_more.viewports) return;
+    _more.viewports = n > 16 ? 15 : (uint32_t)n - 1;
+    for (uint32_t i = 0; i < _more.viewports; i++) {
+        const MTLViewport *x = v + i + 1;
+        const double d[6] = {x->originX, x->originY, x->width, x->height, x->znear, x->zfar};
+        for (int k = 0; k < 6; k++) _more.viewport[i][k] = (float)d[k];
+    }
+    [self more];
+}
+- (void)more {
+    _more.h = (struct ma_cmd){MA_VIEWPORTS, sizeof _more};
+    [_cb put:&_more size:sizeof _more];
+}
 - (void)setScissorRect:(MTLScissorRect)r {
     _d.has_scissor = 1;
     _d.scissor[0] = (uint32_t)r.x;
@@ -1045,7 +1289,17 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
     _d.scissor[2] = (uint32_t)r.width;
     _d.scissor[3] = (uint32_t)r.height;
 }
-- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (n) [self setScissorRect:r[0]]; }
+- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n {
+    if (!n) return;
+    [self setScissorRect:r[0]];
+    if (n == 1 && !_more.scissors) return;
+    _more.scissors = n > 16 ? 15 : (uint32_t)n - 1;
+    for (uint32_t i = 0; i < _more.scissors; i++) {
+        const NSUInteger x[4] = {r[i + 1].x, r[i + 1].y, r[i + 1].width, r[i + 1].height};
+        for (int k = 0; k < 4; k++) _more.scissor[i][k] = (uint32_t)x[k];
+    }
+    [self more];
+}
 - (void)setCullMode:(NSUInteger)m { _d.cull = (uint32_t)m; }
 - (void)setFrontFacingWinding:(NSUInteger)w { _d.winding = (uint32_t)w; }
 - (void)setTriangleFillMode:(NSUInteger)m { _d.fill = (uint32_t)m; }
@@ -1065,22 +1319,80 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 - (void)setColorStoreAction:(NSUInteger)a atIndex:(NSUInteger)i { (void)a; (void)i; }
 - (void)setDepthStoreAction:(NSUInteger)a { (void)a; }
 - (void)setStencilStoreAction:(NSUInteger)a { (void)a; }
-#define APP_STAGE(Name, s) \
-- (void)set##Name##Buffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { app_bind_buffer(_cb, &_d.s, b, o, i, 0); } \
-- (void)set##Name##Buffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)t atIndex:(NSUInteger)i { (void)t; app_bind_buffer(_cb, &_d.s, b, o, i, 0); } \
-- (void)set##Name##BufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < MA_BUFS) _d.s.buf[i].offset = o; } \
+#define APP_STAGE(Name, s, w) \
+- (void)set##Name##Buffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { app_bind_buffer(_cb, &s, b, o, APP_STATIC, i, w); } \
+- (void)set##Name##Buffer:(id)b offset:(NSUInteger)o attributeStride:(NSUInteger)t atIndex:(NSUInteger)i { app_bind_buffer(_cb, &s, b, o, t, i, w); } \
+- (void)set##Name##BufferOffset:(NSUInteger)o attributeStride:(NSUInteger)t atIndex:(NSUInteger)i { app_bind_offset(&s, o, t, i); } \
+- (void)set##Name##Buffers:(const id *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)t withRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &s, b[i], o[i], t[i], r.location + i, w); } \
+- (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)t atIndex:(NSUInteger)i { app_bind_bytes(_cb, &s, p, n, t, i); } \
+- (void)set##Name##BufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { if (i < MA_BUFS) s.buf[i].offset = o; } \
 - (void)set##Name##Buffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r { \
-    for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &_d.s, b[i], o[i], r.location + i, 0); } \
-- (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { app_bind_bytes(_cb, &_d.s, p, n, i); } \
-- (void)set##Name##Texture:(id)t atIndex:(NSUInteger)i { app_bind_texture(_cb, &_d.s, t, i); } \
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &s, b[i], o[i], APP_STATIC, r.location + i, w); } \
+- (void)set##Name##Bytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { app_bind_bytes(_cb, &s, p, n, APP_STATIC, i); } \
+- (void)set##Name##AccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &s, a, 0, APP_STATIC, i, 0); } \
+- (void)set##Name##VisibleFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_buffer(_cb, &s, t, 0, APP_STATIC, i, 0); } \
+- (void)set##Name##VisibleFunctionTables:(const id *)t withBufferRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_buffer(_cb, &s, t[i], 0, APP_STATIC, r.location + i, 0); } \
+- (void)set##Name##IntersectionFunctionTable:(id)t atBufferIndex:(NSUInteger)i { app_bind_table(self, _cb, &s, t, i); } \
+- (void)set##Name##IntersectionFunctionTables:(const id *)t withBufferRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_table(self, _cb, &s, t[i], r.location + i); } \
+- (void)set##Name##Texture:(id)t atIndex:(NSUInteger)i { app_bind_texture(_cb, &s, t, i); } \
 - (void)set##Name##Textures:(const id *)t withRange:(NSRange)r { \
-    for (NSUInteger i = 0; i < r.length; i++) app_bind_texture(_cb, &_d.s, t[i], r.location + i); } \
-- (void)set##Name##SamplerState:(id)s_ atIndex:(NSUInteger)i { app_bind_sampler(_cb, &_d.s, s_, i); } \
-- (void)set##Name##SamplerState:(id)s_ lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { (void)a; (void)b; app_bind_sampler(_cb, &_d.s, s_, i); } \
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_texture(_cb, &s, t[i], r.location + i); } \
+- (void)set##Name##SamplerState:(id)s_ atIndex:(NSUInteger)i { app_bind_sampler(_cb, &s, s_, i); } \
+- (void)set##Name##SamplerState:(id)s_ lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { \
+    app_bind_sampler(_cb, &s, [(MalumAppSampler *)s_ min:a max:b], i); } \
 - (void)set##Name##SamplerStates:(const id *)s_ withRange:(NSRange)r { \
-    for (NSUInteger i = 0; i < r.length; i++) app_bind_sampler(_cb, &_d.s, s_[i], r.location + i); }
-APP_STAGE(Vertex, v)
-APP_STAGE(Fragment, f)
+    for (NSUInteger i = 0; i < r.length; i++) app_bind_sampler(_cb, &s, s_[i], r.location + i); } \
+- (void)set##Name##SamplerStates:(const id *)s_ lodMinClamps:(const float *)a lodMaxClamps:(const float *)b withRange:(NSRange)r { \
+    for (NSUInteger i = 0; i < r.length; i++) \
+        [self set##Name##SamplerState:s_[i] lodMinClamp:a[i] lodMaxClamp:b[i] atIndex:r.location + i]; }
+APP_STAGE(Vertex, _d.v, 0)
+APP_STAGE(Fragment, _d.f, 0)
+APP_STAGE(Tile, _t.s, 1)
+APP_STAGE(Object, _m.object, 1)
+APP_STAGE(Mesh, _m.d.v, 1)
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { if (i < 8) _m.tgmem[i] = (uint32_t)n; }
+- (void)meshes:(MTLSize)g threads:(uint32_t)t object:(MTLSize)o mesh:(MTLSize)s from:(MalumAppBuffer *)b at:(NSUInteger)at {
+    const uint32_t grid[] = APP_S(g), object[] = APP_S(o), mesh[] = APP_S(s);
+    struct ma_meshes m = _m;
+    m.d = _d;
+    m.d.v = _m.d.v;
+    m.d.h = (struct ma_cmd){MA_MESHES, sizeof m};
+    m.d.index = 0;
+    m.d.indirect = b ? b->_id : 0;
+    m.d.indirect_offset = at;
+    m.threads = t;
+    memcpy(m.grid, grid, sizeof grid);
+    memcpy(m.object_size, object, sizeof object);
+    memcpy(m.mesh_size, mesh, sizeof mesh);
+    [_cb keep:b wrote:0];
+    [_cb put:&m size:sizeof m];
+}
+- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    [self meshes:g threads:0 object:o mesh:m from:nil at:0];
+}
+- (void)drawMeshThreads:(MTLSize)t threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m {
+    [self meshes:t threads:1 object:o mesh:m from:nil at:0];
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id)b indirectBufferOffset:(NSUInteger)at threadsPerObjectThreadgroup:(MTLSize)o
+                     threadsPerMeshThreadgroup:(MTLSize)m {
+    if (b) [self meshes:(MTLSize){0, 0, 0} threads:0 object:o mesh:m from:b at:at];
+}
+- (NSUInteger)tileWidth { return _t.tile[0]; }
+- (NSUInteger)tileHeight { return _t.tile[1]; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)n offset:(NSUInteger)o atIndex:(NSUInteger)i {
+    (void)o; /* the lengths alone place the buffers here */
+    if (i < 8) _t.tgmem[i] = (uint32_t)n;
+}
+- (void)dispatchThreadsPerTile:(MTLSize)n {
+    if (!n.width || !n.height) return;
+    _t.h = (struct ma_cmd){MA_TILE, sizeof _t};
+    _t.threads[0] = (uint32_t)n.width;
+    _t.threads[1] = (uint32_t)n.height;
+    [_cb put:&_t size:sizeof _t];
+}
 - (void)send {
     _d.h = (struct ma_cmd){MA_DRAW, sizeof _d};
     [_cb put:&_d size:sizeof _d];
@@ -1125,6 +1437,58 @@ APP_STAGE(Fragment, f)
                 instanceCount:(NSUInteger)ic {
     [self drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:ic baseVertex:0 baseInstance:0];
 }
+- (void)setTessellationFactorBuffer:(MalumAppBuffer *)b offset:(NSUInteger)o instanceStride:(NSUInteger)n {
+    [_cb keep:b wrote:0];
+    _factors = b;
+    _factorsAt = o;
+    _factorsStride = n;
+}
+- (void)setTessellationFactorScale:(float)f { _factorScale = f; }
+- (void)patches:(NSUInteger)n from:(NSUInteger)s count:(NSUInteger)c list:(MalumAppBuffer *)b at:(NSUInteger)o
+         points:(MalumAppBuffer *)x at:(NSUInteger)xo type:(uint32_t)xt instances:(NSUInteger)i base:(NSUInteger)bi {
+    if (!_pipe || !_factors) {
+        _d.indirect = 0;
+        return;
+    }
+    [_cb keep:b wrote:0];
+    [_cb keep:x wrote:0];
+    _d.instances = (uint32_t)i;
+    _d.base_instance = (uint32_t)bi;
+    _d.index = x ? x->_id : 0;
+    _d.index_offset = xo;
+    _d.index_type = xt;
+    struct ma_patches m = {.d = _d, .points = (uint32_t)n, .start = (uint32_t)s, .count = (uint32_t)c, .patch_index = b ? b->_id : 0,
+                           .factors = _factors->_id, .step = _pipe->_step, .partition = _pipe->_partition, .winding = _pipe->_winding,
+                           .most = _pipe->_mostFactor, .scale = _pipe->_scaled ? _factorScale : 1, .patch_offset = o,
+                           .factor_offset = _factorsAt, .instance_stride = _factorsStride};
+    m.d.h = (struct ma_cmd){MA_PATCHES, sizeof m};
+    [_cb put:&m size:sizeof m];
+    _d.indirect = _d.index = 0;
+}
+- (void)drawPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
+      instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
+    [self patches:n from:s count:c list:b at:o points:nil at:0 type:~0u instances:i base:bi];
+}
+- (void)drawIndexedPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
+    controlPointIndexBuffer:(id)x controlPointIndexBufferOffset:(NSUInteger)xo instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
+    [self patches:n from:s count:c list:b at:o points:x at:xo type:_pipe ? _pipe->_wide : 0 instances:i base:bi];
+}
+- (void)drawPatches:(NSUInteger)n patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o indirectBuffer:(MalumAppBuffer *)a
+    indirectBufferOffset:(NSUInteger)ao {
+    if (!a) return;
+    [_cb keep:a wrote:0];
+    _d.indirect = a->_id;
+    _d.indirect_offset = ao;
+    [self patches:n from:0 count:0 list:b at:o points:nil at:0 type:~0u instances:0 base:0];
+}
+- (void)drawIndexedPatches:(NSUInteger)n patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o controlPointIndexBuffer:(id)x
+    controlPointIndexBufferOffset:(NSUInteger)xo indirectBuffer:(MalumAppBuffer *)a indirectBufferOffset:(NSUInteger)ao {
+    if (!a) return;
+    [_cb keep:a wrote:0];
+    _d.indirect = a->_id;
+    _d.indirect_offset = ao;
+    [self patches:n from:0 count:0 list:b at:o points:x at:xo type:_pipe ? _pipe->_wide : 0 instances:0 base:0];
+}
 - (void)drawPrimitives:(NSUInteger)p indirectBuffer:(MalumAppBuffer *)b indirectBufferOffset:(NSUInteger)o {
     if (!b) return;
     [_cb keep:b wrote:0];
@@ -1140,9 +1504,15 @@ APP_STAGE(Fragment, f)
     _d.indirect_offset = o;
     [self drawIndexedPrimitives:p indexCount:0 indexType:t indexBuffer:ib indexBufferOffset:io instanceCount:0 baseVertex:0 baseInstance:0];
 }
+- (void)run:(MalumAppIndirect *)c range:(NSRange)r from:(MalumAppBuffer *)b at:(NSUInteger)o {
+    struct ma_execute m = {.patches = {.d = _d}, .object = _m.object, .mesh = _m.d.v};
+    memcpy(m.tgmem, _m.tgmem, sizeof m.tgmem);
+    app_execute(_cb, &m, c, r, b, o);
+}
+APP_EXECUTE
 - (void)endEncoding {
     [self setVisibilityResultMode:0 offset:0];
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
         MalumAppTexture *s = _resolve[i].from, *d = _resolve[i].to;
         if (!s || !d) continue;
         NSUInteger w = s->_w >> _resolve[i].level, h = s->_h >> _resolve[i].level;
@@ -1159,12 +1529,15 @@ APP_STAGE(Fragment, f)
 - (void)dealloc {
     for (unsigned i = 0; i < _nrefs; i++) [_refs[i] release];
     for (unsigned i = 0; i < _nacts; i++) [_acts[i].event release];
-    for (int i = 0; i < _nsched; i++) [_scheduled[i] release];
-    for (int i = 0; i < _ncomp; i++) [_completed[i] release];
+    for (int i = 0; i < _scheduled.n; i++) [_scheduled.b[i] release];
+    for (int i = 0; i < _completed.n; i++) [_completed.b[i] release];
     for (int i = 0; i < _npresent; i++) [_present[i] release];
+    free(_scheduled.b);
+    free(_completed.b);
     free(_refs);
     free(_wrote);
     free(_acts);
+    free(_uses);
     free(_b);
     [_error release];
     [_dict release];
@@ -1221,8 +1594,20 @@ APP_STAGE(Fragment, f)
 - (id)computeCommandEncoder { return [self encoder:objc_getClass("MalumAppCompute")]; }
 - (id)computeCommandEncoderWithDispatchType:(NSUInteger)t { (void)t; return [self computeCommandEncoder]; }
 - (id)computeCommandEncoderWithDescriptor:(id)d { (void)d; return [self computeCommandEncoder]; }
+- (id)accelerationStructureCommandEncoder { return [self encoder:objc_getClass("MalumAppBuild")]; }
+- (id)accelerationStructureCommandEncoderWithDescriptor:(id)d { (void)d; return [self accelerationStructureCommandEncoder]; }
+- (void)resolve:(MalumAppTexture *)t to:(MalumAppTexture *)r with:(MalumAppRender *)e at:(int)i of:(id)a {
+    [self keep:r wrote:1];
+    e->_resolve[i].from = t;
+    e->_resolve[i].to = r;
+    e->_resolve[i].level = (uint32_t)app_u(a, "level", 0);
+    e->_resolve[i].slice = (uint32_t)app_u(a, "slice", 0) + (uint32_t)app_u(a, "depthPlane", 0);
+    e->_resolve[i].toLevel = (uint32_t)app_u(a, "resolveLevel", 0);
+    e->_resolve[i].toSlice = (uint32_t)app_u(a, "resolveSlice", 0);
+}
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
     MalumAppRender *e = [self encoder:objc_getClass("MalumAppRender")];
+    if (e) e->_factorScale = 1;
     struct ma_pass m = {{MA_PASS, sizeof m}};
     id all = app_o(desc, "colorAttachments");
     for (NSUInteger i = 0; i < 8 && all; i++) {
@@ -1235,15 +1620,7 @@ APP_STAGE(Fragment, f)
                                         (uint32_t)app_u(a, "depthPlane", 0), [a loadAction] == 2,
                                         {(float)c.red, (float)c.green, (float)c.blue, (float)c.alpha}};
         [self keep:t wrote:1];
-        if (r) {
-            [self keep:r wrote:1];
-            e->_resolve[i].from = t;
-            e->_resolve[i].to = r;
-            e->_resolve[i].level = m.color[i].level;
-            e->_resolve[i].slice = m.color[i].slice;
-            e->_resolve[i].toLevel = (uint32_t)app_u(a, "resolveLevel", 0);
-            e->_resolve[i].toSlice = (uint32_t)app_u(a, "resolveSlice", 0);
-        }
+        if (r) [self resolve:t to:r with:e at:(int)i of:a];
     }
     id z = app_o(desc, "depthAttachment"), s = app_o(desc, "stencilAttachment");
     MalumAppTexture *zt = app_o(z, "texture"), *st = app_o(s, "texture");
@@ -1253,17 +1630,44 @@ APP_STAGE(Fragment, f)
         m.clear_depth = [z loadAction] == 2;
         m.depth_value = (float)((double (*)(id, SEL))objc_msgSend)(z, cd);
         [self keep:zt wrote:0];
+        if (app_o(z, "resolveTexture")) [self resolve:zt to:app_o(z, "resolveTexture") with:e at:8 of:z]; /* sample 0's */
     }
     if (st) {
         if (!zt) m.depth = st->_id;
+        else if (zt != st) {
+            m.stencil_tex = st->_id;
+            m.stencil_level = (uint32_t)app_u(s, "level", 0);
+            m.stencil_slice = (uint32_t)app_u(s, "slice", 0);
+        }
         m.clear_stencil = [s loadAction] == 2;
         m.stencil = (uint32_t)app_u(s, "clearStencil", 0);
         [self keep:st wrote:0];
     }
+    if (zt || st) {
+        m.depth_level = (uint32_t)app_u(zt ? z : s, "level", 0);
+        m.depth_slice = (uint32_t)app_u(zt ? z : s, "slice", 0);
+    }
+    m.layers = (uint32_t)app_u(desc, "renderTargetArrayLength", 0);
+    m.width = (uint32_t)app_u(desc, "renderTargetWidth", 0);
+    m.height = (uint32_t)app_u(desc, "renderTargetHeight", 0);
+    e->_t.tile[0] = (uint32_t)app_u(desc, "tileWidth", 0);
+    e->_t.tile[1] = (uint32_t)app_u(desc, "tileHeight", 0);
+    if (!e->_t.tile[0] || !e->_t.tile[1]) e->_t.tile[0] = e->_t.tile[1] = 32; /* what Apple's GPUs take for small pixels */
     e->_d.index_type = ~0u;
     e->_visible = app_o(desc, "visibilityResultBuffer");
     [self keep:e->_visible wrote:1];
     [self put:&m size:sizeof m];
+    MalumAppRateMap *rates = app_o(desc, "rasterizationRateMap");
+    if (rates && rates->_map->layers) {
+        struct ma_run *run = malloc(2 * RATE_ENTRIES * sizeof *run + sizeof(struct ma_rates));
+        struct ma_rates *r = (struct ma_rates *)run;
+        if (!run) return e;
+        r->across = rate_runs(&rates->_map->across[0], (struct ma_run *)(r + 1));
+        r->down = rate_runs(&rates->_map->down, (struct ma_run *)(r + 1) + r->across);
+        r->h = (struct ma_cmd){MA_RATES, (uint32_t)(sizeof *r + (r->across + r->down) * sizeof *run)};
+        [self put:r size:r->h.len];
+        free(run);
+    }
     return e;
 }
 - (void)act:(int)kind event:(id)e value:(uint64_t)v {
@@ -1274,11 +1678,33 @@ APP_STAGE(Fragment, f)
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v { [self act:0 event:e value:v]; }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v { [self act:1 event:e value:v]; }
-- (void)addScheduledHandler:(id)b { if (b && _nsched < 16) _scheduled[_nsched++] = [b copy]; }
-- (void)addCompletedHandler:(id)b {
-    if (b && _ncomp < 16) _completed[_ncomp++] = [b copy];
-    else if (b) app_log("app: too many completion handlers");
+/* one that comes after the others ran, as from Swift's `await completed()`, runs at once */
+static void app_handler(MalumAppCommands *cb, struct app_handlers *l, id b) {
+    if (!b) return;
+    os_unfair_lock_lock(&cb->_handlers);
+    int ran = l->ran;
+    if (!ran) {
+        l->b = realloc(l->b, (size_t)(l->n + 1) * sizeof *l->b);
+        l->b[l->n++] = [b copy];
+    }
+    os_unfair_lock_unlock(&cb->_handlers);
+    if (ran) ravyn_invoke_block1(b, cb);
 }
+static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
+    for (int i = 0;; i++) {
+        os_unfair_lock_lock(&cb->_handlers);
+        id b = i < l->n ? l->b[i] : nil;
+        if (!b) l->n = 0, l->ran = 1;
+        os_unfair_lock_unlock(&cb->_handlers);
+        if (!b) return;
+        ravyn_invoke_block1(b, cb);
+        [b release]; /* at once: an app's handler may hold this command buffer */
+    }
+}
+- (void)addScheduledHandler:(id)b { app_handler(self, &_scheduled, b); }
+- (void)addCompletedHandler:(id)b { app_handler(self, &_completed, b); }
+- (void)__waitUntilScheduledAsync:(id)b { app_handler(self, &_scheduled, b); }
+- (void)__waitUntilCompletedAsync:(id)b { app_handler(self, &_completed, b); }
 - (void)presentDrawable:(id)d { if (d && _npresent < 4) _present[_npresent++] = [d retain]; }
 - (void)presentDrawable:(id)d atTime:(double)t { (void)t; [self presentDrawable:d]; }
 - (void)presentDrawable:(id)d afterMinimumDuration:(double)t { (void)t; [self presentDrawable:d]; }
@@ -1305,12 +1731,15 @@ APP_STAGE(Fragment, f)
         }
         if (!b || !b->_user) continue;
         if (in) memcpy(b->_mem, b->_user, b->_len);
-        else
+        else {
+            if (b->_surface) IOSurfaceLock(b->_surface, 0, NULL); /* tells other programs that it changes */
             for (size_t at = 0; at < b->_len; at += 4096) { /* only what changed: the app may be writing elsewhere */
                 size_t n = b->_len - at < 4096 ? b->_len - at : 4096, k = 0;
                 while (k < n && b->_mem[at + k] == b->_user[at + k]) k++;
                 if (k < n) memcpy(b->_user + at + k, b->_mem + at + k, n - k);
             }
+            if (b->_surface) IOSurfaceUnlock(b->_surface, 0, NULL);
+        }
     }
 }
 - (void)runFrom:(size_t)from to:(size_t)to {
@@ -1329,7 +1758,7 @@ APP_STAGE(Fragment, f)
 }
 - (void)schedule {
     __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
-    for (int i = 0; i < _nsched; i++) ravyn_invoke_block1(_scheduled[i], self);
+    app_tell(self, &_scheduled);
 }
 - (void)execute {
     _thread = pthread_self();
@@ -1337,39 +1766,75 @@ APP_STAGE(Fragment, f)
     /* An app may present its drawable itself once this is scheduled. Metal's window server then waits for the GPU;
      * ours reads the surface at once, so the pixels have to be there first */
     int late = 0;
-    for (unsigned i = 0; i < _nrefs && !late; i++)
-        late = _wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface;
+    for (unsigned i = 0; i < _order.n && !late; i++) late = _uses[i].wrote; /* its surfaces, listed at commit */
     if (!late) [self schedule];
+    if (!ma_order_wait(&_order)) app_log("app: gave up waiting for another queue's work on a surface");
     size_t at = 0;
     for (unsigned i = 0; i < _nacts; i++) {
         [self runFrom:at to:_acts[i].at];
         at = _acts[i].at;
         if (_acts[i].kind) [_acts[i].event setSignaledValue:_acts[i].value];
         else {
+            /* another queue's work may have to signal it, and must not wait for what this queue does after it */
+            int stall = ![_acts[i].event wait:_acts[i].value ms:20];
+            if (stall) ma_order_stall(&_queue->_stalled, 1);
             /* the app may signal it only once this is scheduled */
             if (late && ![_acts[i].event wait:_acts[i].value ms:500]) late = 0, [self schedule];
             if (![_acts[i].event wait:_acts[i].value ms:10000]) app_log("app: gave up waiting for an event");
+            if (stall) ma_order_stall(&_queue->_stalled, -1);
         }
     }
     [self runFrom:at to:_n];
+    ma_order_done(&_order); /* before the app hears of it, or presents */
     if (late) [self schedule];
     for (int i = 0; i < _npresent; i++) [_present[i] present];
     _end = app_now();
     __atomic_store_n(&_status, _error ? 5 : 4, __ATOMIC_RELEASE);
+    [self busy:-1];
     dispatch_async(_queue->_tell, ^{
         _thread = pthread_self();
-        for (int i = 0; i < _ncomp; i++) ravyn_invoke_block1(_completed[i], self);
+        app_tell(self, &_completed);
         __atomic_store_n(&_done, 1, __ATOMIC_RELEASE);
         os_sync_wake_by_address_all(&_done, 4, 0);
     });
 }
 - (void)enqueue { if (!_status) _status = 1; }
+- (void)busy:(int)by {
+    for (unsigned i = 0; i < _nrefs; i++) {
+        if (![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+        uint32_t *busy = &[(MalumAppTexture *)_refs[i] root]->_busy;
+        if (!__atomic_add_fetch(busy, (uint32_t)by, __ATOMIC_ACQ_REL)) os_sync_wake_by_address_all(busy, 4, 0);
+    }
+}
+/* the IOSurfaces it uses, into _uses */
+- (unsigned)surfaces {
+    unsigned n = 0, room = 0;
+    for (unsigned i = 0; i < _nrefs; i++) {
+        MalumAppObject *o = _refs[i];
+        void *s = NULL;
+        if ([o respondsToSelector:@selector(iosurfacePlane)]) {
+            MalumAppTexture *t = (MalumAppTexture *)o;
+            s = t->_surface ? t->_surface : t->_buffer ? t->_buffer->_surface : NULL;
+        } else if ([o respondsToSelector:@selector(gpuAddress)]) s = ((MalumAppBuffer *)o)->_surface;
+        if (!s) continue;
+        if (n == room) _uses = realloc(_uses, (room = room * 2 + 4) * sizeof *_uses);
+        _uses[n++] = (struct ma_order_use){IOSurfaceGetID(s), _wrote[i]};
+    }
+    return n;
+}
+- (void)commitAndHold { [self commit]; }
 - (void)commit {
     if (_status >= 2) return;
     _status = 2;
+    [self busy:1];
+    unsigned n = [self surfaces];
+    if (n) os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */
+    ma_order_add(&_order, &_queue->_stalled, _uses, n);
     dispatch_async(_queue->_work, ^{ [self execute]; });
+    if (n) os_unfair_lock_unlock(&_queue->_commit);
 }
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
 - (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from one of its own handlers */
@@ -1398,7 +1863,7 @@ APP_STAGE(Fragment, f)
 
 @implementation MalumAppQueue
 - (const char *)protocols { return "MTLCommandQueue"; }
-- (void)dealloc { [_work release]; [super dealloc]; }
+- (void)dealloc { [_work release]; [_tell release]; [super dealloc]; }
 - (id)commandBuffer {
     MalumAppCommands *c = [[MalumAppCommands alloc] init];
     c->_device = _device;
@@ -1425,15 +1890,29 @@ APP_STAGE(Fragment, f)
 @end
 
 /* ---- pipelines ---- */
+#include "malum_app_gl.h"
+#include "malum_app_window.h"
+#include "malum_app_reflect.h"
+#include "malum_app_vm.h"
+/* what two MTLLinkedFunctions hold, a render pipeline's for its vertex and its fragment stage */
+static id app_linked(id linked, id linked2) {
+    static const char *const lists[] = {"functions", "privateFunctions", "binaryFunctions"};
+    id all = [objc_getClass("NSMutableArray") array], sets[2] = {linked, linked2};
+    for (int k = 0; k < 6; k++) {
+        id list = sets[k / 3] ? app_o(sets[k / 3], lists[k % 3]) : nil;
+        for (NSUInteger i = 0; i < [list count]; i++)
+            if (k % 3 < 2 || [app_air([list objectAtIndex:i]) length]) [all addObject:[list objectAtIndex:i]];
+    }
+    return all;
+}
 /* a pipeline request: head, the stages' code, then the linked functions' */
-static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, id linked2, size_t *len, char *err, size_t n) {
+static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
-    static const char *const lists[] = {"functions", "privateFunctions"};
     struct ma_code c;
     memset(&c, 0, sizeof c);
     for (int i = 0; i < 2; i++) {
         if (!fn[i]) continue;
-        bc[i] = app_o(fn[i], "bitcodeData");
+        bc[i] = app_air(fn[i]);
         const char *name = [[fn[i] name] UTF8String];
         if (!bc[i] || ![bc[i] length]) return snprintf(err, n, "%s has no AIR", name ? name : "a function"), NULL;
         snprintf(i ? c.fs : c.vs, 128, "%s", name ? name : "");
@@ -1448,26 +1927,22 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
             memcpy(b + at, [bc[i] bytes], [bc[i] length]);
             at += [bc[i] length];
         }
-    id sets[2] = {linked, linked2};   /* a render pipeline's: the vertex stage's and the fragment stage's */
-    for (int k = 0; k < 4; k++) {
-        id list = sets[k / 2] ? app_o(sets[k / 2], lists[k % 2]) : nil;
-        for (NSUInteger i = 0; i < [list count]; i++) {
-            id f = [list objectAtIndex:i], code = app_o(f, "bitcodeData");
-            if (![code length]) {
-                snprintf(err, n, "linked function %s (%s) has no AIR", [[f name] UTF8String], object_getClassName(f));
-                free(b);
-                return NULL;
-            }
-            struct ma_linked l = {(uint32_t)[code length], 0, {0}};
-            snprintf(l.name, sizeof l.name, "%s", [[f name] UTF8String]);
-            size_t to = headlen + ((at - headlen + 7) & ~7ul), need = to + sizeof l + l.len + 8;
-            if (need > room) b = realloc(b, room = need * 2);
-            memset(b + at, 0, to - at);
-            memcpy(b + to, &l, sizeof l);
-            memcpy(b + to + sizeof l, [code bytes], l.len);
-            at = to + sizeof l + l.len;
-            c.linked++;
+    for (NSUInteger i = 0; i < [linked count]; i++) {
+        id f = [linked objectAtIndex:i], code = app_air(f);
+        if (![code length]) {
+            snprintf(err, n, "linked function %s (%s) has no AIR", [[f name] UTF8String], object_getClassName(f));
+            free(b);
+            return NULL;
         }
+        struct ma_linked l = {(uint32_t)[code length], 0, {0}};
+        snprintf(l.name, sizeof l.name, "%s", [[f name] UTF8String]);
+        size_t to = headlen + ((at - headlen + 7) & ~7ul), need = to + sizeof l + l.len + 8;
+        if (need > room) b = realloc(b, room = need * 2);
+        memset(b + at, 0, to - at);
+        memcpy(b + to, &l, sizeof l);
+        memcpy(b + to + sizeof l, [code bytes], l.len);
+        at = to + sizeof l + l.len;
+        c.linked++;
     }
     memcpy(b + codeAt, &c, sizeof c);
     ((struct ma_cmd *)b)->len = (uint32_t)at;
@@ -1477,6 +1952,7 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
 static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t codeAt, uint32_t *idp, id vs, id fs, id linked, id linked2,
                        id label, NSUInteger most, int render, NSError **error) {
     char err[700];
+    struct ma_pipe_info info[2] = {{0}};
     size_t len = 0;
     if (error) *error = nil;
     MalumAppPipeline *p = [[MalumAppPipeline alloc] init];
@@ -1485,9 +1961,12 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
     p->_most = most;
     p->_label = [label copy];
     *idp = p->_id = app_id();
-    uint8_t *b = app_code(head, headlen, codeAt, vs, fs, linked, linked2, &len, err, sizeof err);
-    int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, &p->_info, sizeof p->_info) : 1;
+    p->_linked = [app_linked(linked, linked2) retain];
+    uint8_t *b = app_code(head, headlen, codeAt, vs, fs, p->_linked, &len, err, sizeof err);
+    int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, info, ma_pipe_reply(((const struct ma_cmd *)head)->type)) : 1;
     free(b);
+    p->_info = info[0];
+    p->_mesh = info[1];
     if (!rc) return p;
     app_log("app: no pipeline: %s", err);
     if (error) *error = app_error("MTLLibraryErrorDomain", 3 /* MTLLibraryErrorCompileFailure */, err);
@@ -1545,7 +2024,8 @@ RAVYN_RESOLVE_FALLBACK
 /* ---- argument buffers ---- */
 @interface MalumAppArguments : MalumAppObject {
 @public
-    struct ma_args_info _info;
+    NSUInteger _length, _align;
+    MalumAppStructType *_type; /* what is in it; nil for a set that the function never reads */
     MalumAppBuffer *_into;
     NSUInteger _at;
     uint8_t _none[256];
@@ -1553,9 +2033,9 @@ RAVYN_RESOLVE_FALLBACK
 @end
 @implementation MalumAppArguments
 - (const char *)protocols { return "MTLArgumentEncoder"; }
-- (void)dealloc { [_into release]; [super dealloc]; }
-- (NSUInteger)encodedLength { return _info.length; }
-- (NSUInteger)alignment { return _info.alignment; }
+- (void)dealloc { [_into release]; [_type release]; [super dealloc]; }
+- (NSUInteger)encodedLength { return _length; }
+- (NSUInteger)alignment { return _align; }
 - (void)setArgumentBuffer:(id)b offset:(NSUInteger)o {
     [b retain];
     [_into release];
@@ -1563,19 +2043,26 @@ RAVYN_RESOLVE_FALLBACK
     _at = o;
 }
 - (void)setArgumentBuffer:(id)b startOffset:(NSUInteger)o arrayElement:(NSUInteger)i {
-    [self setArgumentBuffer:b offset:o + i * _info.length];
+    [self setArgumentBuffer:b offset:o + i * _length];
 }
 /* A shared buffer's bytes change at once, whatever is still running, and so does this. The app keeps what it encodes
  * alive, as for Metal, and says what it uses (MA_USE) */
 - (void)put:(MalumAppObject *)o kind:(uint32_t)kind offset:(NSUInteger)off at:(NSUInteger)i {
-    if (!_into || !o) return;
-    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o->_id, _at, off};
+    if (!_into) return;
+    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o ? o->_id : 0, _at, o ? off : 0};
     app_setup(&m, sizeof m);
 }
 - (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self put:b kind:0 offset:o at:i]; }
 - (void)setBuffers:(const id *)b offsets:(const NSUInteger *)o withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self put:b[i] kind:0 offset:o[i] at:r.location + i];
 }
+- (void)setAccelerationStructure:(id)a atIndex:(NSUInteger)i { [self put:a kind:0 offset:0 at:i]; }
+- (void)setVisibleFunctionTable:(id)t atIndex:(NSUInteger)i { [self put:t kind:0 offset:0 at:i]; }
+- (void)setVisibleFunctionTables:(const id *)t withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self put:t[i] kind:0 offset:0 at:r.location + i];
+}
+- (void)setIntersectionFunctionTable:(id)t atIndex:(NSUInteger)i { [self put:t kind:0 offset:0 at:i]; }
+- (void)setIntersectionFunctionTables:(const id *)t withRange:(NSRange)r { [self setVisibleFunctionTables:t withRange:r]; }
 - (void)setTexture:(id)t atIndex:(NSUInteger)i { [self put:t kind:1 offset:0 at:i]; }
 - (void)setTextures:(const id *)t withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self put:t[i] kind:1 offset:0 at:r.location + i];
@@ -1584,12 +2071,29 @@ RAVYN_RESOLVE_FALLBACK
 - (void)setSamplerStates:(const id *)s withRange:(NSRange)r {
     for (NSUInteger i = 0; i < r.length; i++) [self put:s[i] kind:2 offset:0 at:r.location + i];
 }
+- (void)setIndirectCommandBuffer:(id)c atIndex:(NSUInteger)i { [self put:c kind:0 offset:0 at:i]; }
+- (void)setIndirectCommandBuffers:(const id *)c withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self put:c[i] kind:0 offset:0 at:r.location + i];
+}
+/* a pipeline state is its ID: a shader only hands it on to a command */
+- (void)setPipeline:(MalumAppPipeline *)p atIndex:(NSUInteger)i {
+    struct ma_node n = {0};
+    NSUInteger at = 0;
+    const uint64_t v = p ? p->_id : 0;
+    if (_into && app_reflect_find(_type, i, &n, &at) && _at + at + 8 <= _into->_len) memcpy(_into->_mem + _at + at, &v, 8);
+    else app_log("app: no pipeline state at index %lu of an argument buffer", i);
+}
+- (void)setRenderPipelineState:(id)p atIndex:(NSUInteger)i { [self setPipeline:p atIndex:i]; }
+- (void)setComputePipelineState:(id)p atIndex:(NSUInteger)i { [self setPipeline:p atIndex:i]; }
+- (void)setRenderPipelineStates:(const id *)p withRange:(NSRange)r {
+    for (NSUInteger i = 0; i < r.length; i++) [self setPipeline:p[i] atIndex:r.location + i];
+}
+- (void)setComputePipelineStates:(const id *)p withRange:(NSRange)r { [self setRenderPipelineStates:p withRange:r]; }
 - (void *)constantDataAtIndex:(NSUInteger)i {
     uint8_t *p = [_into contents];
-    for (uint32_t k = 0; p && k < _info.count; k++) {
-        const struct ma_member *m = &_info.member[k];
-        if (m->id == i && m->kind == 3 && _at + m->offset + m->size <= _into->_len) return p + _at + m->offset;
-    }
+    struct ma_node n = {0};
+    NSUInteger at = 0;
+    if (p && app_reflect_find(_type, i, &n, &at) && _at + at + n.size <= _into->_len) return p + _at + at;
     app_log("app: no constant data at index %lu of an argument buffer", i);
     return _none;
 }
@@ -1598,28 +2102,84 @@ RAVYN_RESOLVE_FALLBACK
     return nil;
 }
 @end
-static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
-    char err[500] = "no AIR";
-    id bc = app_o(fn, "bitcodeData");
-    const char *name = [[fn name] UTF8String];
-    size_t n = [bc length];
-    int rc = 1;
+/* the encoder of a struct type of our reflection */
+static id app_encoder(MalumAppDevice *dev, MalumAppStructType *type) {
     MalumAppArguments *a = [[MalumAppArguments alloc] init];
     a->_device = dev;
-    if (n) {
-        struct ma_args *m = calloc(1, sizeof *m + n + 8);
-        m->h = (struct ma_cmd){MA_ARGS, (uint32_t)(sizeof *m + n)};
-        m->code_len = (uint32_t)n;
-        m->index = (uint32_t)index;
-        snprintf(m->name, sizeof m->name, "%s", name ? name : "");
-        memcpy(m + 1, [bc bytes], n);
-        rc = app_run((const uint8_t *)m, sizeof *m + n, err, sizeof err, &a->_info, sizeof a->_info);
-        free(m);
+    a->_type = [type retain];
+    a->_length = type ? type->_t.size : 8;
+    a->_align = type && type->_t.align ? type->_t.align : 8;
+    return a;
+}
+static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
+    id all = app_bindings(dev, fn, nil);
+    if (!all) return nil;
+    for (NSUInteger k = 0; k < [all count]; k++) {
+        MalumAppBinding *b = [all objectAtIndex:k];
+        if (!b->_t.kind && b->_t.index == index) return app_encoder(dev, [b bufferStructType]);
     }
-    if (!rc) return a;
-    app_log("app: no argument encoder for buffer %lu of %s: %s", index, name ? name : "?", err);
-    [a release];
-    return nil;
+    return app_encoder(dev, nil);
+}
+/* bytes and alignment of a value of an MTLDataType; 0 for what isn't one */
+static uint32_t app_data_size(NSUInteger type, uint32_t *align) {
+    static const struct { uint8_t first, bytes; } kinds[] = {{3, 4}, {16, 2}, {29, 4}, {33, 4}, {37, 2}, {41, 2},
+                                                             {45, 1}, {49, 1}, {53, 1}, {81, 8}, {85, 8}, {121, 2}};
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        NSUInteger n = type - kinds[i].first + 1; /* 1 to 4 of them */
+        if (type >= kinds[i].first && n <= 4) return *align = kinds[i].bytes * (n == 3 ? 4 : (uint32_t)n);
+    }
+    int half = type >= 20 && type <= 28;
+    if (!half && (type < 7 || type > 15)) return 0;
+    NSUInteger m = type - (half ? 20 : 7), rows = m % 3 + 2; /* a matrix: columns of vectors */
+    *align = (half ? 2 : 4) * (rows == 3 ? 4 : (uint32_t)rows);
+    return *align * (uint32_t)(m / 3 + 2);
+}
+/* An encoder for a list of MTLArgumentDescriptor: the members in the order of their indices, each at the next place that
+ * is aligned for it, resources eight bytes each. Metal's own version asks the device for private objects (VFX calls it) */
+static id app_described(MalumAppDevice *dev, id list) {
+    MalumAppStructType *type = [[MalumAppStructType alloc] init];
+    id members = [objc_getClass("NSMutableArray") array];
+    uint32_t at = 0, most = 8;
+    NSUInteger from = 0;
+    for (NSUInteger left = [list count]; left; left--) {
+        id d = nil;
+        for (NSUInteger i = 0; i < [list count]; i++) {
+            id x = [list objectAtIndex:i];
+            if (app_u(x, "index", 0) >= from && (!d || app_u(x, "index", 0) < app_u(d, "index", 0))) d = x;
+        }
+        if (!d) break; /* an index given twice */
+        MalumAppStructMember *m = [[MalumAppStructMember alloc] init];
+        uint32_t align = 8, size = 0, block = (uint32_t)app_u(d, "constantBlockAlignment", 0);
+        NSUInteger n = app_u(d, "arrayLength", 0);
+        m->_t = (struct ma_node){.type = (uint32_t)app_u(d, "dataType", 0), .index = (uint32_t)app_u(d, "index", 0)};
+        size = app_data_size(m->_t.type, &align);
+        if (!size) size = align = 8;
+        if (align > most) most = align; /* a block's own alignment doesn't count */
+        if (block > align) align = block;
+        at = (at + align - 1) & ~(align - 1);
+        m->_t.offset = at;
+        m->_t.size = size;
+        m->_name = [app_str("") copy];
+        if (n) {
+            MalumAppArrayType *a = [[MalumAppArrayType alloc] init];
+            a->_t = m->_t;
+            a->_of = m->_t;
+            a->_of.type = m->_t.type = APP_DATA_ARRAY;
+            a->_of.count = (uint32_t)n;
+            a->_of.stride = size;
+            a->_of.index_stride = 1;
+            m->_inner = a;
+        }
+        at += size * (uint32_t)(n ? n : 1);
+        from = app_u(d, "index", 0) + 1;
+        [members addObject:m];
+        [m release];
+    }
+    type->_t = (struct ma_node){.type = APP_DATA_STRUCT, .size = (at + most - 1) & ~(most - 1), .align = most};
+    type->_inner = [members copy];
+    id e = app_encoder(dev, type);
+    [type release];
+    return e;
 }
 /* Functions are Apple's objects. Their own method asks the device's compiler for reflection in a format we don't write,
  * and stops the app without it */
@@ -1633,7 +2193,14 @@ static id app_new_args(id self, SEL sel, NSUInteger i) {
 }
 static id app_new_args_reflect(id self, SEL sel, NSUInteger i, id *r) {
     if (!app_ours(self)) return gAppNewArgsReflect(self, sel, i, r);
-    if (r) *r = nil;
+    if (r) {
+        id all = app_bindings([self device], self, nil);
+        *r = nil;
+        for (NSUInteger k = 0; k < [all count] && !*r; k++) {
+            MalumAppBinding *b = [all objectAtIndex:k];
+            if (!b->_t.kind && b->_t.index == i) *r = [[b retain] autorelease];
+        }
+    }
     return app_arguments([self device], self, i);
 }
 static void app_hook_functions(void) {
@@ -1670,7 +2237,7 @@ RAVYN_RESOLVE_FALLBACK
 - (NSUInteger)featureProfile { return 10001; }
 - (NSString *)name { return app_str("Malum llvmpipe"); }
 - (NSString *)productName { return [self name]; }
-- (NSString *)vendorName { return app_str("Mesa"); }
+- (NSString *)vendorName { return app_str(app_opengl() ? "AMD" : "Mesa"); } /* the OpenGL layer aborts for a vendor it doesn't know */
 - (NSString *)familyName { return app_str("llvmpipe"); }
 - (uint64_t)registryID { return _reg; }
 - (id)deviceWrapper { return self; }
@@ -1699,7 +2266,9 @@ RAVYN_RESOLVE_FALLBACK
  * WebKit is the exception (app_webgl) */
 - (BOOL)supportsFamily:(NSInteger)f { return f == 3001 || (f == 2002 && app_webgl()); }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { (void)f; return NO; }
-- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || (n == 4 && app_webgl()); }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || n == 2 || n == 4; }
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)n { return n == 1; }
+- (id)newRasterizationRateMapWithDescriptor:(id)d { return app_rate_map(self, d); }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsCounterSampling:(NSUInteger)p { (void)p; return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
@@ -1707,13 +2276,14 @@ RAVYN_RESOLVE_FALLBACK
 - (BOOL)isFloat32FilteringSupported { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
 - (BOOL)supportsQueryTextureLOD { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
-- (BOOL)supportsFunctionPointersFromRender { return NO; }
+- (BOOL)supportsFunctionPointers { return YES; }
+- (BOOL)supportsFunctionPointersFromRender { return YES; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
-- (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportRayTracing { return NO; }
-- (BOOL)supportsRaytracingFromRender { return NO; }
+/* without intersection functions, motion and curves; the renderer refuses shaders that use them */
+- (BOOL)supportsRaytracing { return YES; }
+- (BOOL)supportRayTracing { return YES; }
+- (BOOL)supportsRaytracingFromRender { return YES; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
@@ -1723,8 +2293,8 @@ RAVYN_RESOLVE_FALLBACK
 - (BOOL)isBCTextureCompressionSupported { return NO; }
 - (BOOL)supportsBCTextureCompression { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
-- (BOOL)supportDynamicAttributeStride { return NO; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportDynamicAttributeStride { return YES; }
+- (BOOL)supportIndirectCommandBuffers { return YES; }
 - (BOOL)supportPriorityBand { return NO; }
 - (BOOL)supportsTextureSwizzle { return NO; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
@@ -1764,9 +2334,9 @@ RAVYN_RESOLVE_FALLBACK
 - (NSUInteger)maxVertexBuffers { return MA_BUFS; }
 - (NSUInteger)maxFragmentBuffers { return MA_BUFS; }
 - (NSUInteger)maxComputeBuffers { return MA_BUFS; }
-- (NSUInteger)maxVertexTextures { return MA_TEXS; }
-- (NSUInteger)maxFragmentTextures { return MA_TEXS; }
-- (NSUInteger)maxComputeTextures { return MA_TEXS; }
+- (NSUInteger)maxVertexTextures { return MA_ALL_TEXS; }
+- (NSUInteger)maxFragmentTextures { return MA_ALL_TEXS; }
+- (NSUInteger)maxComputeTextures { return MA_ALL_TEXS; }
 - (NSUInteger)maxVertexSamplers { return MA_SMPS; }
 - (NSUInteger)maxFragmentSamplers { return MA_SMPS; }
 - (NSUInteger)maxComputeSamplers { return MA_SMPS; }
@@ -1823,6 +2393,9 @@ RAVYN_RESOLVE_FALLBACK
         return app_log("app: no texture of format %lu over a surface", pf), nil;
     if (h > rows || w * app_bpp(pf) > stride)
         return app_log("app: %lux%lu of format %lu does not fit a surface of %zux%zu bytes", w, h, pf, stride, rows), nil;
+    if (stride * rows > IOSurfaceGetAllocSize(s)) /* compressed: its rows are rows of tiles */
+        return app_log("app: a surface of %zu bytes with %zu rows of %zu, format %#x: compressed?", IOSurfaceGetAllocSize(s), rows,
+                       stride, IOSurfaceGetPixelFormat(s)), nil;
     MalumAppBuffer *copy = app_buffer(self, stride * h, 0);
     if (!copy) return nil;
     MalumAppTexture *t = app_texture(self, d, copy, 0, stride);
@@ -1833,6 +2406,8 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l { (void)l; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l options:(NSUInteger)o { (void)l; (void)o; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
+/* a window's buffers for the OpenGL layer, or nil */
+- (id)newGLDrawable { return app_drawable(_port); }
 - (id)newSharedTextureWithDescriptor:(id)d { return app_texture(self, d, nil, 0, 0); }
 - (id)newSharedTextureWithHandle:(id)h { (void)h; return nil; }
 - (id)newHeapWithDescriptor:(id)d {
@@ -1842,6 +2417,14 @@ RAVYN_RESOLVE_FALLBACK
     h->_options = app_u(d, "resourceOptions", 0);
     return h;
 }
+/* no sparse textures: a caller that asks anyway gets no tile */
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)t pixelFormat:(NSUInteger)f sampleCount:(NSUInteger)n { (void)t; (void)f; (void)n; return (MTLSize){0, 0, 0}; }
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)t pixelFormat:(NSUInteger)f sampleCount:(NSUInteger)n sparsePageSize:(NSInteger)p { (void)t; (void)f; (void)n; (void)p; return (MTLSize){0, 0, 0}; }
+- (NSUInteger)sparseTileSizeInBytes { return 0; }
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(NSInteger)p { (void)p; return 0; }
+- (id)newIndirectCommandBufferWithDescriptor:(id)d maxCommandCount:(NSUInteger)n options:(NSUInteger)o {
+    return app_indirect(self, d, n, o);
+}
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)d {
     NSUInteger cubes = app_u(d, "textureType", 2) - 5 < 2 ? 6 : 1;
     NSUInteger n = app_texel_bytes(app_u(d, "pixelFormat", 70), app_u(d, "width", 1), app_u(d, "height", 1)) *
@@ -1850,6 +2433,13 @@ RAVYN_RESOLVE_FALLBACK
     return (MTLSizeAndAlign){(n + 255) & ~255ul, 256};
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(NSUInteger)o { (void)o; return (MTLSizeAndAlign){(n + 255) & ~255ul, 256}; }
+- (id)newAccelerationStructureWithSize:(NSUInteger)n { return app_rays(self, n); }
+- (id)newAccelerationStructureWithDescriptor:(id)d { return app_rays(self, app_rays_sizes(d).accelerationStructureSize); }
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(id)d { return app_rays_sizes(d); }
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)n { return (MTLSizeAndAlign){(n + 255) & ~255ul, 256}; }
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(id)d {
+    return [self heapAccelerationStructureSizeAndAlignWithSize:app_rays_sizes(d).accelerationStructureSize];
+}
 - (id)newBinaryArchiveWithDescriptor:(id)d error:(NSError **)e {
     MalumAppArchive *a = [[MalumAppArchive alloc] init];
     a->_device = self;
@@ -1866,16 +2456,13 @@ RAVYN_RESOLVE_FALLBACK
 - (id)newSharedEvent { MalumAppEvent *e = [self newEvent]; e->_shared = 1; return e; }
 - (id)newSharedEventWithHandle:(id)h { (void)h; return nil; }
 - (id)newSamplerStateWithDescriptor:(id)d {
-    MalumAppPlain *s = app_plain(self, "MTLSamplerState", app_o(d, "label"));
-    s->_id = app_id();
-    struct ma_sampler m = {{MA_SAMPLER, sizeof m}, s->_id, (uint32_t)app_u(d, "sAddressMode", 0), (uint32_t)app_u(d, "tAddressMode", 0),
+    struct ma_sampler m = {{0}, 0, (uint32_t)app_u(d, "sAddressMode", 0), (uint32_t)app_u(d, "tAddressMode", 0),
                            (uint32_t)app_u(d, "rAddressMode", 0), (uint32_t)app_u(d, "minFilter", 0), (uint32_t)app_u(d, "magFilter", 0),
                            (uint32_t)app_u(d, "mipFilter", 0), (uint32_t)app_u(d, "compareFunction", 0),
                            (uint32_t)app_u(d, "maxAnisotropy", 1), (uint32_t)app_b(d, "normalizedCoordinates"),
-                           app_f(d, "lodMinClamp", 0), app_f(d, "lodMaxClamp", 1000)};
+                           app_f(d, "lodMinClamp", 0), app_f(d, "lodMaxClamp", 1000), (uint32_t)app_u(d, "borderColor", 0)};
     if (m.lod_max > 1000) m.lod_max = 1000;
-    app_setup(&m, sizeof m);
-    return s;
+    return app_sampler(self, &m, app_o(d, "label"));
 }
 static struct ma_stencil app_stencil(id s) {
     if (!s) return (struct ma_stencil){7, 0, 0, 0, 0xff, 0xff};
@@ -1889,50 +2476,73 @@ static struct ma_stencil app_stencil(id s) {
     s->_id = app_id();
     struct ma_depth m = {{MA_DEPTH, sizeof m}, s->_id, (uint32_t)app_u(d, "depthCompareFunction", 7),
                          (uint32_t)app_b(d, "isDepthWriteEnabled"), f || b, app_stencil(f), app_stencil(b)};
+    s->_depth = m;
     app_setup(&m, sizeof m);
     return s;
 }
 
-- (id)kernel:(id)fn linked:(id)linked label:(id)label most:(NSUInteger)most error:(NSError **)err {
+- (id)kernel:(id)fn stageIn:(id)in linked:(id)linked label:(id)label most:(NSUInteger)most error:(NSError **)err {
     struct ma_compute_pipe m = {{MA_COMPUTE_PIPE, 0}};
+    id at = app_o(in, "attributes"), la = app_o(in, "layouts");
+    for (NSUInteger i = 0; i < 31 && at && la; i++) {
+        id a = [at objectAtIndexedSubscript:i], l = [la objectAtIndexedSubscript:i];
+        m.in.attr[i].format = (uint32_t)app_u(a, "format", 0);
+        m.in.attr[i].offset = (uint32_t)app_u(a, "offset", 0);
+        m.in.attr[i].buffer = (uint32_t)app_u(a, "bufferIndex", 0);
+        m.in.layout[i].stride = (uint32_t)app_u(l, "stride", 0);
+        m.in.layout[i].step = (uint32_t)app_u(l, "stepFunction", 1);
+        m.in.layout[i].rate = (uint32_t)app_u(l, "stepRate", 1);
+        if (m.in.attr[i].format) m.staged = 1;
+    }
+    m.in.index_buffer = (uint32_t)app_u(in, "indexBufferIndex", 0);
+    m.in.index_type = (uint32_t)app_u(in, "indexType", 0);
     if (!fn) {
         if (err) *err = app_error("MTLLibraryErrorDomain", 3, "no function");
         return nil;
     }
     return app_pipeline(self, &m, sizeof m, offsetof(struct ma_compute_pipe, code), &m.id, fn, nil, linked, nil, label, most, 0, err);
 }
-- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn linked:nil label:nil most:0 error:err]; }
+- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err]; }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    if (r) *r = nil;
-    return [self kernel:fn linked:nil label:nil most:0 error:err];
+    id p = [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
+    if (r) *r = p ? app_compute_reflection(self, fn, o) : nil;
+    return p;
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
-    return [self kernel:app_o(d, "computeFunction") linked:app_o(d, "linkedFunctions") label:app_o(d, "label")
-                   most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
+    return [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
+                  label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    if (r) *r = nil;
-    return [self newComputePipelineStateWithDescriptor:d error:err];
+    id p = [self newComputePipelineStateWithDescriptor:d error:err];
+    if (r) *r = p ? app_compute_reflection(self, app_o(d, "computeFunction"), o) : nil;
+    return p;
 }
-- (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)err {
-    struct ma_render_pipe m = {{MA_RENDER_PIPE, 0}};
-    id all = app_o(d, "colorAttachments"), vd = app_o(d, "vertexDescriptor"), at = app_o(vd, "attributes"), la = app_o(vd, "layouts");
+/* what a pipeline draws into */
+static void app_targets(struct ma_render_pipe *m, id d) {
+    id all = app_o(d, "colorAttachments");
     for (NSUInteger i = 0; i < 8 && all; i++) {
         id a = [all objectAtIndexedSubscript:i];
-        struct ma_blend *c = &m.color[i];
+        struct ma_blend *c = &m->color[i];
         *c = (struct ma_blend){(uint32_t)app_u(a, "pixelFormat", 0), (uint32_t)app_b(a, "isBlendingEnabled"),
                                (uint32_t)app_u(a, "rgbBlendOperation", 0), (uint32_t)app_u(a, "alphaBlendOperation", 0),
                                (uint32_t)app_u(a, "sourceRGBBlendFactor", 1), (uint32_t)app_u(a, "destinationRGBBlendFactor", 0),
                                (uint32_t)app_u(a, "sourceAlphaBlendFactor", 1), (uint32_t)app_u(a, "destinationAlphaBlendFactor", 0),
                                (uint32_t)app_u(a, "writeMask", 15) & 15};
-        if (c->format) m.colors = (uint32_t)i + 1;
+        if (c->format) m->colors = (uint32_t)i + 1;
     }
-    m.depth = (uint32_t)app_u(d, "depthAttachmentPixelFormat", 0);
-    m.stencil = (uint32_t)app_u(d, "stencilAttachmentPixelFormat", 0);
-    m.samples = (uint32_t)app_u(d, "rasterSampleCount", 1);
-    if (!m.samples) m.samples = 1;
+    m->depth = (uint32_t)app_u(d, "depthAttachmentPixelFormat", 0);
+    m->stencil = (uint32_t)app_u(d, "stencilAttachmentPixelFormat", 0);
+    m->samples = (uint32_t)app_u(d, "rasterSampleCount", 1);
+    if (!m->samples) m->samples = 1;
+}
+- (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)err {
+    struct ma_render_pipe m = {{MA_RENDER_PIPE, 0}};
+    id vd = app_o(d, "vertexDescriptor"), at = app_o(vd, "attributes"), la = app_o(vd, "layouts");
+    app_targets(&m, d);
+    const uint32_t step = (uint32_t)app_u(d, "tessellationFactorStepFunction", 0), partition = (uint32_t)app_u(d, "tessellationPartitionMode", 0),
+                   winding = (uint32_t)app_u(d, "tessellationOutputWindingOrder", 0), most = (uint32_t)app_u(d, "maxTessellationFactor", 16),
+                   wide = app_u(d, "tessellationControlPointIndexType", 0) == 2;
+    m.tess = MA_TESS(step, partition, winding, wide, most);
     for (NSUInteger i = 0; i < 31; i++) {
         id a = at ? [at objectAtIndexedSubscript:i] : nil, l = la ? [la objectAtIndexedSubscript:i] : nil;
         m.attr[i].format = (uint32_t)app_u(a, "format", 0);
@@ -1943,7 +2553,7 @@ static struct ma_stencil app_stencil(id s) {
         m.layout[i].rate = (uint32_t)app_u(l, "stepRate", 1);
     }
     id vl = app_o(d, "vertexLinkedFunctions"), fl = app_o(d, "fragmentLinkedFunctions");
-    id p = app_pipeline(self, &m, sizeof m, offsetof(struct ma_render_pipe, code), &m.id, app_o(d, "vertexFunction"),
+    MalumAppPipeline *p = app_pipeline(self, &m, sizeof m, offsetof(struct ma_render_pipe, code), &m.id, app_o(d, "vertexFunction"),
                         app_o(d, "fragmentFunction"), vl, fl, app_o(d, "label"), 0, 1, err);
     /* where a missing linked function could have come from */
     if (!p)
@@ -1952,13 +2562,79 @@ static struct ma_stencil app_stencil(id s) {
                 (int)[app_o(vl, "privateFunctions") count], (int)[app_o(fl, "privateFunctions") count],
                 (int)[app_o(d, "vertexPreloadedLibraries") count], (int)[app_o(d, "fragmentPreloadedLibraries") count],
                 object_getClassName(app_o(d, "vertexFunction")));
+    if (p) {
+        p->_step = step;
+        p->_partition = partition;
+        p->_winding = winding;
+        p->_mostFactor = most;
+        p->_wide = wide;
+        p->_scaled = (int)app_b(d, "isTessellationFactorScaleEnabled");
+    }
     return p;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    if (r) *r = nil;
-    return [self newRenderPipelineStateWithDescriptor:d error:err];
+    id p = [self newRenderPipelineStateWithDescriptor:d error:err], gl = p && r ? app_gl_reflection(self, d) : nil;
+    if (r) *r = gl ? gl : p ? app_render_reflection(self, d, o) : nil;
+    return p;
 }
+- (id)newRenderPipelineStateWithMeshDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
+    id object = app_o(d, "objectFunction"), code = object ? app_air(object) : nil;
+    const NSUInteger n = [code length], room = (n + 7) & ~7ul;
+    if (r) *r = nil;
+    if (err) *err = nil;
+    if (!app_o(d, "meshFunction") || (object && !n)) {
+        if (err) *err = app_error("MTLLibraryErrorDomain", 3, object && !n ? "the object function has no AIR" : "no mesh function");
+        return nil;
+    }
+    struct ma_mesh_pipe *m = calloc(1, sizeof *m + room);
+    m->h.type = MA_MESH_PIPE;
+    m->raster = app_b(d, "isRasterizationEnabled");
+    m->object_bytes = (uint32_t)room;
+    m->object.vs_len = (uint32_t)n;
+    if (n) {
+        snprintf(m->object.vs, sizeof m->object.vs, "%s", [[object name] UTF8String]);
+        memcpy(m + 1, [code bytes], n);
+    }
+    app_targets(&m->r, d);
+    MalumAppPipeline *p = app_pipeline(self, m, sizeof *m + room, offsetof(struct ma_mesh_pipe, r.code), &m->r.id, app_o(d, "meshFunction"),
+                                       app_o(d, "fragmentFunction"), app_o(d, "meshLinkedFunctions"), app_o(d, "fragmentLinkedFunctions"),
+                                       app_o(d, "label"), 0, 1, err);
+    free(m);
+    if (!p) return nil;
+    p->_mostObject = app_u(d, "maxTotalThreadsPerObjectThreadgroup", 0);
+    p->_mostMesh = app_u(d, "maxTotalThreadsPerMeshThreadgroup", 0);
+    p->_mostGroups = app_u(d, "maxTotalThreadgroupsPerMeshGrid", 0);
+    if (!p->_mostGroups) p->_mostGroups = 1024;
+    if (r) *r = app_render_reflection(self, d, o);
+    return p;
+}
+- (id)newRenderPipelineStateWithMeshDescriptor:(id)d error:(NSError **)err {
+    return [self newRenderPipelineStateWithMeshDescriptor:d options:0 reflection:NULL error:err];
+}
+- (id)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
+    struct ma_tile_pipe m = {{MA_TILE_PIPE, 0}};
+    id fn = app_o(d, "tileFunction"), all = app_o(d, "colorAttachments");
+    if (r) *r = nil;
+    if (!fn || app_u(d, "rasterSampleCount", 1) > 1) {
+        if (err) *err = app_error("MTLLibraryErrorDomain", 3, fn ? "tile functions over multisampled attachments are not supported" : "no function");
+        return nil;
+    }
+    NSUInteger pixel = 0;
+    for (NSUInteger i = 0; i < 8 && all; i++) {
+        m.format[i] = (uint32_t)app_u([all objectAtIndexedSubscript:i], "pixelFormat", 0);
+        if (m.format[i]) pixel += app_bpp(m.format[i]);
+    }
+    MalumAppPipeline *p = app_pipeline(self, &m, sizeof m, offsetof(struct ma_tile_pipe, code), &m.id, fn, nil, app_o(d, "linkedFunctions"),
+                                       nil, app_o(d, "label"), app_u(d, "maxTotalThreadsPerThreadgroup", 0), 1, err);
+    if (p) {
+        p->_pixel = pixel;
+        p->_whole = app_b(d, "threadgroupSizeMatchesTileSize");
+        if (r) *r = app_render_reflection(self, d, o);
+    }
+    return p;
+}
+- (id)newArgumentEncoderWithBufferBinding:(MalumAppBinding *)b { return app_encoder(self, [b bufferStructType]); }
+- (id)newArgumentEncoderWithArguments:(id)list { return app_described(self, list); }
 /* the same, answered later */
 - (void)later:(void (^)(void))b {
     if (!_work) _work = dispatch_queue_create("org.malum.gpu.compile", nil);
@@ -1972,19 +2648,30 @@ static void app_invoke3(id blk, id a1, id a2, id a3) {
 }
 /* the handler may be a block on the caller's stack, which capturing as an object does not copy */
 #define APP_LATER2(decl, make) decl { id hc = [h copy]; [self later:^{ NSError *e = nil; id p = make; ravyn_invoke_block2(hc, p, e); [p release]; [hc release]; }]; }
-#define APP_LATER3(decl, make) decl { (void)o; id hc = [h copy]; [self later:^{ NSError *e = nil; id p = make; app_invoke3(hc, p, nil, e); [p release]; [hc release]; }]; }
+#define APP_LATER3(decl, make) decl { id hc = [h copy]; [self later:^{ NSError *e = nil; id r = nil, p = make; app_invoke3(hc, p, r, e); [p release]; [hc release]; }]; }
 APP_LATER2(- (void)newComputePipelineStateWithFunction:(id)f completionHandler:(id)h, [self newComputePipelineStateWithFunction:f error:&e])
 APP_LATER2(- (void)newComputePipelineStateWithDescriptor:(id)d completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d error:&e])
 APP_LATER2(- (void)newRenderPipelineStateWithDescriptor:(id)d completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newComputePipelineStateWithFunction:(id)f options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithFunction:f error:&e])
-APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d error:&e])
+APP_LATER3(- (void)newComputePipelineStateWithFunction:(id)f options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithFunction:f options:o reflection:&r error:&e])
+APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d options:o reflection:&r error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d options:o reflection:&r error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithTileDescriptor:d options:o reflection:&r error:&e])
+APP_LATER2(- (void)newRenderPipelineStateWithMeshDescriptor:(id)d completionHandler:(id)h, [self newRenderPipelineStateWithMeshDescriptor:d error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithMeshDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithMeshDescriptor:d options:o reflection:&r error:&e])
 @end
 
-/* /Library/GPUBundles/malum-apps, when there is one, names the only programs that get a device; "*" is all of them */
+/* names the only programs that get a device; "*" is all of them */
+#ifdef WINDFALL_ADDON
+#include "addon_slot.h"
+#define APP_LIST ADDON_APPS_LIST
+#define APP_UNLISTED 0 /* without the list: the host has a device of its own */
+#else
+#define APP_LIST "/Library/GPUBundles/malum-apps"
+#define APP_UNLISTED 1
+#endif
 static int app_listed(const char *prog) {
-    int fd = open("/Library/GPUBundles/malum-apps", 0);
-    if (fd < 0) return 1;
+    int fd = open(APP_LIST, 0);
+    if (fd < 0) return APP_UNLISTED;
     char b[4096], line[128];
     long n = read(fd, b, sizeof b);
     close(fd);
@@ -2003,10 +2690,18 @@ static id malum_app_device(mach_port_t port) {
     const char *prog = getprogname();
     if (getenv("MALUM_NO_METAL_APP") || !prog || !app_listed(prog)) return nil;
     if (!app_daemon_runs()) return app_log("app: no GPU daemon"), nil;
+#ifdef WINDFALL_ADDON
+    /* without a renderer (no card, or no memory left on it) the app gets the host's device, so find out first */
+    os_unfair_lock_lock(&gApp.lock);
+    const int connected = app_connect();
+    os_unfair_lock_unlock(&gApp.lock);
+    if (connected < 0) return nil;
+#endif
     MalumAppDevice *d = [[MalumAppDevice alloc] init];
     if (!d) return nil;
     d->_port = port;
     IORegistryEntryGetRegistryEntryID(port, &d->_reg);
     app_hook_functions();
+    if (strcmp(prog, "WindowServer")) app_vm();
     return d;
 }

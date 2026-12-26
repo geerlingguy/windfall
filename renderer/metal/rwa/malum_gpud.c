@@ -32,6 +32,7 @@
 #include "util/ralloc.h"
 #include "malum_gpu_proto.h"
 #include "malum_xr.h"
+#include "malum_zones.h"
 #if TARGET_ALTRA
 /* MALUM_GPU_FIFO=PREFIX: other FIFOs and frame file, so that a second daemon can replay a recording beside
  * WindowServer's (windfall/radeonsi/test/rec_replay.c) */
@@ -1077,6 +1078,7 @@ static void *pipeline_worker(void *unused) {
     (void)unused;
     static unsigned warmed, refused; /* under pipeline_lock */
     static double start;
+    zone_for_this_thread();
     pthread_mutex_lock(&pipeline_lock);
     if (!start) start = now_ms();
     for (;;) {
@@ -2645,6 +2647,9 @@ int main(int argc, char **argv) {
     if (keeper < 0) return 1;
 #endif
 
+#if TARGET_ALTRA
+    if (!warm_of) setenv("AC_WINDFALL_URGENT", "1", 0); /* this one draws the screen: ahead of the apps' work */
+#endif
     char why[512] = "";
     dev = rwa_device_open(why, sizeof why);
     if (!dev) {

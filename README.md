@@ -58,7 +58,7 @@ Other cards may work but are not yet verified.
 |---|:---:|:---:|:---:|:---:|:---:|
 | **Displays** | | | | | |
 | HDMI | ✅ | ✅ | ✅ | ✅ <sup>1</sup> | ✅ |
-| DisplayPort | Untested | Untested | ✅ | ✅ | Untested |
+| DisplayPort | Untested | Untested | ✅ | ✅ | ✅ |
 | DVI | Untested | Untested | – | – | – |
 | Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | ✅ |
 | Same picture on several monitors <sup>2</sup> | Untested | ✅ | ❌ | ❌ | ❌ |
@@ -68,11 +68,11 @@ Other cards may work but are not yet verified.
 | Metal compute | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Metal textures | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Metal graphics in apps <sup>3</sup> | Untested | Untested | ✅ | ✅ | ✅ |
-| Metal ray tracing | – | – | ❌ | ❌ | ❌ |
-| Metal mesh shaders | – | – | ❌ | ❌ | ❌ |
+| Metal ray tracing in apps <sup>4</sup> | Untested | Untested | Untested | Untested | ✅ |
+| Metal mesh shaders in apps | – | – | Untested | ✅ | Untested |
 | **Video** | | | | | |
-| Hardware video encoder (VCE on Polaris, VCN on newer cards) <sup>2</sup> | ❌ | ❌ | ❌ | ✅ | ❌ |
-| Hardware video decoder (UVD on Polaris, VCN on newer cards) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Hardware video encoder (VCE on Polaris, VCN on newer cards) <sup>5</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
+| Hardware video decoder (UVD on Polaris, VCN on newer cards) <sup>5</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
 | **Power** | | | | | |
 | Clock, power and fan control | ✅ | ✅ | ✅ | ✅ | ✅ |
 
@@ -80,7 +80,11 @@ Other cards may work but are not yet verified.
 
 <sup>1</sup> The PRO W7700 has only DisplayPort connectors. An HDMI monitor needs a passive adapter.<br>
 <sup>2</sup> On the Raspberry Pi 5.<br>
-<sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics.
+<sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics, except in apps named with [`windfall apps`](package/README.md#apps-drawn-by-the-card) (tested with Maps on the PRO W7700).<br>
+<sup>4</sup> Intersectors and ray queries over triangles, bounding boxes and instances. The shader follows the ray itself, so it needs no ray
+tracing hardware and uses none. Not supported: motion and curves, and any ray tracing on Windfall's compute-only Metal device.<br>
+<sup>5</sup> H.264 and HEVC, in programs started with [`windfall video`](package/README.md#video-encoding-and-decoding). The PRO W7700 on
+the Raspberry Pi 5, the RX 9070 XT on the Ampere Altra.
 
 ## Install
 
@@ -119,7 +123,9 @@ Metal compute apps can now use the card. Check it with `/usr/local/windfall/wind
 | Show the desktop on the card's HDMI port | `sudo windfall mirror on` |
 | Let the card draw the desktop (needs a [recording](#card-recording); keep the mirror on) | `sudo windfall desktop card.rec pipelines.bin`, then restart |
 | The same on an RX 6700 XT or PRO W7700, which need no recording | `sudo windfall desktop on`, then restart |
-| Encode video on a PRO W7700 | `windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4` |
+| Let the card draw an app, such as Maps | `sudo windfall apps Maps`, then open it again |
+| Encode video on a PRO W7700 or RX 9070 XT | `windfall video ffmpeg -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4` |
+| The same, decoding on the card too | `windfall video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4` |
 | Go back to the Pi's GPU for the desktop | `sudo windfall desktop off`, then restart |
 | Remove everything | `sudo windfall uninstall`, then restart |
 
@@ -179,6 +185,7 @@ ci/pm_sim.sh [ROM]         # power management against a simulated register file 
 ci/gfx10_sim.sh            # Navi 22 bring-up against a simulated card
 ci/gfx11_sim.sh            # the same for Navi 32
 ci/gfx12_sim.sh            # the same for Navi 48
+ci/video_stream.sh         # what the video decoder reads from a stream's headers
 radeonsi/build.sh linux    # radeonsi for Linux, run against a stand-in for the Navi 22 card
 ```
 
@@ -200,3 +207,10 @@ from or downloads.
 
 Imported from pectin `53ba281` (Pi 5 tip `d3a6bc8`) and merged with macos-on-ampere `b8e63fc`
 (its copy of pectin `58abd00` plus the Altra's changes).
+
+## See also
+
+- **[Pectin](https://github.com/Cosmo/pectin)**: macOS on the Raspberry Pi 5, and where Windfall began
+- **[Project Malum](https://github.com/Cam396/ProjectMalum)**: macOS 27 on the Raspberry Pi 5, and Pectin's sister project
+- **[macOS on Ampere](https://github.com/geerlingguy/macos-on-ampere)**: macOS on the Ampere Altra, built on Project Malum
+- **[AMDRadeonRDNA4](https://github.com/RX4Darwin/AMDRadeonRDNA4)**: a macOS driver for RDNA4 cards on x86 Hackintoshes

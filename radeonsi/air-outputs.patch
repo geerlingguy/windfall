@@ -84,7 +84,7 @@
     if (strncmp(screen->get_name(screen), "llvmpipe", 8) != 0 &&
         strncmp(screen->get_name(screen), "V3D", 3) != 0)
        NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
-@@ -3347,7 +3410,20 @@
+@@ -3347,7 +3410,24 @@
            fmt->name);
        free(texture);
        return NULL;
@@ -94,6 +94,10 @@
 +    * its last owner left. Compressed ones can't be drawn into, and are always uploaded. */
 +   if (strstr(device->screen->get_name(device->screen), "radeonsi") && !util_format_is_compressed(templ.format)) {
 +      static const uint8_t zero[16];
++      if (templ.target == PIPE_BUFFER) { /* a texture buffer: clear_texture crashes on one */
++         device->pipe->clear_buffer(device->pipe, texture->res, 0, templ.width0, zero, 1);
++         return texture;
++      }
 +      for (unsigned l = 0; l <= templ.last_level; l++) {
 +         struct pipe_box box = {
 +            .width = u_minify(templ.width0, l), .height = u_minify(templ.height0, l),
@@ -105,7 +109,7 @@
     return texture;
  }
  
-@@ -8027,6 +8103,7 @@
+@@ -8027,6 +8107,7 @@
     /* SOFTPIPE ONLY: the attachments the fragment stage reads with a framebuffer fetch, copied
      * before each draw for it to read (sw_fbfetch_instr) */
     unsigned sw_fbfetch;
@@ -113,7 +117,7 @@
  
     /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
      * compute state there is no threadgroup size to recompile for
-@@ -9707,6 +9784,7 @@
+@@ -9707,6 +9788,7 @@
     double t_cso = cost_now_ms();
     if (device->software)
        render->sw_fbfetch = fbfetch_mask(fs);
@@ -121,7 +125,7 @@
     render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
     render->times_ms[3] = cost_now_ms() - t_cso;
     if (!render->fs_cso)
-@@ -10766,7 +10844,31 @@
+@@ -10766,7 +10848,31 @@
           pipe->begin_query(pipe, probe_q);
        if (probe_p)
           pipe->begin_query(pipe, probe_p);

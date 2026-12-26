@@ -1,0 +1,781 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -4220,6 +4220,229 @@ interpolate_op(struct air_ctx *c, const struct air_inst *in, const char *at)
+    return true;
+ }
+ 
++/* -- indirect command buffers (nir_air.h, AIR_COMMANDS_HEADER) ------------- */
++
++/* a pointer as a command keeps it: the name of its buffer and the offset in it, or a pipeline state's name */
++static bool
++command_pointer(struct air_ctx *c, const struct air_val *v, nir_def *out[3])
++{
++   nir_builder *b = &c->b;
++   nir_def *zero = nir_imm_int(b, 0);
++   if (v->kind == AIR_VAL_PTR_SELECT) {
++      nir_def *x[3], *y[3];
++      if (!command_pointer(c, v->elems[0], x) || !command_pointer(c, v->elems[1], y))
++         return false;
++      for (unsigned i = 0; i < 3; i++)
++         out[i] = nir_bcsel(b, v->def, x[i], y[i]);
++      return true;
++   }
++   if (v->kind != AIR_VAL_PTR)
++      return air_error(c, "intrinsic: a command with something that is not a pointer");
++   unsigned binding = v->ptr.binding;
++   switch (v->ptr.class) {
++   case AIR_PTR_NONE:
++      out[0] = out[1] = out[2] = zero;
++      return true;
++   case AIR_PTR_ARGBUF:
++      binding = c->argbufs[binding].metal_index;
++      break;
++   case AIR_PTR_SSBO:
++   case AIR_PTR_UBO:
++      break;
++   default:
++      return air_error(c, "intrinsic: a command with a pointer that is not into a buffer");
++   }
++   nir_def *offset = v->ptr.offset ? nir_u2u32(b, v->ptr.offset) : zero;
++   if (binding == AIR_PIPELINE_BINDING) {
++      out[0] = offset;
++      out[1] = out[2] = zero;
++      return true;
++   }
++   c->info->names_buffers = true;
++   nir_def *name = nir_load_ssbo(b, 3, 32, nir_imm_int(b, AIR_NAMES_BUFFER), nir_imm_int(b, 16 * binding), .align_mul = 16);
++   out[0] = nir_channel(b, name, 0);
++   out[1] = nir_iadd(b, nir_channel(b, name, 1), offset);
++   out[2] = nir_iadd(b, nir_channel(b, name, 2), nir_b2i32(b, nir_ult(b, out[1], offset)));
++   return true;
++}
++
++/* a command buffer's binding, and the byte offset of one of its commands */
++static bool
++command_at(struct air_ctx *c, const struct air_inst *in, unsigned operand, nir_def **buffer, nir_def **at)
++{
++   nir_builder *b = &c->b;
++   struct air_val *v = in->num_operands > operand ? air_get(c, in->operands[operand]) : NULL;
++   if (!v)
++      return false;
++   if (v->kind != AIR_VAL_PTR || v->ptr.class != AIR_PTR_SSBO || v->ptr.binding == AIR_PIPELINE_BINDING)
++      return air_error(c, "intrinsic: a command buffer that the shader chooses");
++   *buffer = nir_imm_int(b, v->ptr.binding);
++   if (!at)
++      return true;
++   nir_def *index = air_get_ssa(c, in->operands[operand + 1]);
++   if (!index)
++      return false;
++   nir_def *stride = nir_load_ssbo(b, 1, 32, *buffer, nir_imm_int(b, 4), .align_mul = 4);
++   *at = nir_iadd_imm(b, nir_imul(b, nir_u2u32(b, index), stride), AIR_COMMANDS_HEADER);
++   return true;
++}
++
++static void
++command_put(struct air_ctx *c, nir_def *buffer, nir_def *at, unsigned word, nir_def *value)
++{
++   nir_store_ssbo(&c->b, value, buffer, nir_iadd_imm(&c->b, at, 4 * word), .align_mul = 4,
++                  .write_mask = BITFIELD_MASK(value->num_components));
++}
++
++static bool
++command_op(struct air_ctx *c, const struct air_inst *in, const char *name)
++{
++   nir_builder *b = &c->b;
++   nir_def *buffer, *at, *zero = nir_imm_int(b, 0);
++
++   if (!strcmp(name, "get_size_command_buffer")) {
++      if (!command_at(c, in, 1, &buffer, NULL))
++         return false;
++      air_set(c, &in->base, air_val_ssa(c, nir_load_ssbo(b, 1, 32, buffer, zero, .align_mul = 4)));
++      return true;
++   }
++   if (!command_at(c, in, 1, &buffer, &at))
++      return false;
++
++   char op[64];
++   snprintf(op, sizeof(op), "%.*s", (int)strcspn(name, "."), name);
++   char *tail = strstr(op, "_compute_command");
++   *(tail ? tail : strstr(op, "_render_command")) = 0;
++
++   if (!strcmp(op, "reset") || !strcmp(op, "copy")) {
++      /* the buffers after it are as many as the two command buffers have in common, in each of two stages */
++      const bool copy = op[0] == 'c';
++      nir_def *from = NULL, *from_at = NULL;
++      if (copy && !command_at(c, in, 3, &from, &from_at))
++         return false;
++      for (unsigned w = 0; w < AIR_COMMAND_WORDS; w += 4)
++         command_put(c, buffer, at, w, copy ? nir_load_ssbo(b, 4, 32, from, nir_iadd_imm(b, from_at, 4 * w), .align_mul = 4)
++                                            : nir_imm_zero(b, 4, 32));
++      /* (without control flow: a slot that a command does not have is a store past every buffer) */
++      nir_def *into_counts = nir_load_ssbo(b, 2, 32, buffer, nir_imm_int(b, 8), .align_mul = 8);
++      nir_def *from_counts = copy ? nir_load_ssbo(b, 2, 32, from, nir_imm_int(b, 8), .align_mul = 8) : into_counts;
++      nir_def *base[2] = { zero, nir_channel(b, into_counts, 0) }, *from_base[2] = { zero, nir_channel(b, from_counts, 0) };
++      for (unsigned s = 0; s < 2; s++) {
++         for (unsigned i = 0; i < 31; i++) {
++            nir_def *slot = nir_iadd_imm(b, nir_ishl_imm(b, nir_iadd_imm(b, base[s], i), 4), 4 * AIR_COMMAND_WORDS);
++            nir_def *there = nir_ugt_imm(b, nir_channel(b, into_counts, s), i);
++            nir_def *value = nir_imm_zero(b, 4, 32);
++            if (copy) {
++               nir_def *old = nir_iadd_imm(b, nir_ishl_imm(b, nir_iadd_imm(b, from_base[s], i), 4), 4 * AIR_COMMAND_WORDS);
++               nir_def *had = nir_ugt_imm(b, nir_channel(b, from_counts, s), i);
++               value = nir_bcsel(b, had, nir_load_ssbo(b, 4, 32, from, nir_iadd(b, from_at, nir_bcsel(b, had, old, zero)),
++                                                       .align_mul = 4), value);
++            }
++            nir_def *place = nir_bcsel(b, there, nir_iadd(b, at, slot), nir_imm_int(b, (int)0xfffffff0));
++            nir_store_ssbo(b, value, buffer, place, .align_mul = 4, .write_mask = 0xf);
++         }
++      }
++      return true;
++   }
++
++   /* the rest take numbers, vectors and pointers, in the order of Metal's own functions */
++   nir_def *num[12] = { NULL }, *ptr[12][3];
++   const unsigned n = in->num_operands > 3 ? MIN2(in->num_operands - 3, 12) : 0;
++   for (unsigned i = 0; i < n; i++) {
++      struct air_val *v = air_get(c, in->operands[3 + i]);
++      if (!v)
++         return false;
++      if (in->operands[3 + i]->type->kind == AIR_TYPE_POINTER) {
++         if (!command_pointer(c, v, ptr[i]))
++            return false;
++      } else if (!(num[i] = air_get_ssa(c, in->operands[3 + i]))) {
++         return false;
++      }
++   }
++#define PUT(word, x) command_put(c, buffer, at, word, x)
++#define PUT_PTR(word, i) PUT(word, nir_vec3(b, ptr[i][0], ptr[i][1], ptr[i][2]))
++   const bool compute = strstr(name, "_compute_") != NULL;
++   /* what each operand is: a pointer, a number, or 3 of them */
++   char shape[13] = "";
++   for (unsigned i = 0; i < n; i++)
++      shape[i] = !num[i] ? 'p' : num[i]->num_components == 3 ? '3' : num[i]->num_components == 1 ? 'n' : '2';
++
++   if (!strcmp(op, "set_pipeline_state") && !strcmp(shape, "p")) {
++      PUT(AIR_CMD_PIPELINE, ptr[0][0]);
++      return true;
++   }
++   if (!strcmp(op, "set_barrier") || !strcmp(op, "clear_barrier")) {
++      PUT(AIR_CMD_BARRIER, nir_imm_int(b, op[0] == 's'));
++      return true;
++   }
++   const bool fragment = !strcmp(op, "set_fragment_buffer");
++   if ((fragment || !strcmp(op, "set_vertex_buffer") || !strcmp(op, "set_kernel_buffer")) &&
++       (!strcmp(shape, "pn") || !strcmp(shape, "pnn"))) {
++      nir_def *stride = n == 3 ? nir_iadd_imm(b, nir_u2u32(b, num[1]), 1) : zero;
++      nir_def *slot = nir_u2u32(b, num[n - 1]);
++      nir_def *counts = nir_load_ssbo(b, 2, 32, buffer, nir_imm_int(b, 8), .align_mul = 8);
++      nir_def *there = nir_ult(b, slot, nir_channel(b, counts, fragment));
++      if (fragment)
++         slot = nir_iadd(b, slot, nir_channel(b, counts, 0));
++      nir_def *place = nir_iadd(b, at, nir_iadd_imm(b, nir_ishl_imm(b, slot, 4), 4 * AIR_COMMAND_WORDS));
++      nir_store_ssbo(b, nir_vec4(b, ptr[0][0], ptr[0][1], ptr[0][2], stride), buffer,
++                     nir_bcsel(b, there, place, nir_imm_int(b, (int)0xfffffff0)), .align_mul = 4, .write_mask = 0xf);
++      return true;
++   }
++   if (!strcmp(op, "set_threadgroup_memory_length") && !strcmp(shape, "nn")) {
++      nir_def *slot = nir_u2u32(b, num[1]);
++      nir_def *place = nir_iadd(b, at, nir_iadd_imm(b, nir_ishl_imm(b, slot, 2), 4 * AIR_CMD_THREADGROUP_MEMORY));
++      nir_store_ssbo(b, nir_u2u32(b, num[0]), buffer, nir_bcsel(b, nir_ult_imm(b, slot, 8), place, nir_imm_int(b, (int)0xfffffff0)),
++                     .align_mul = 4, .write_mask = 1);
++      return true;
++   }
++   if (!strcmp(op, "set_imageblock_size") && !strcmp(shape, "2")) {
++      nir_def *size = nir_u2u32(b, num[0]);
++      PUT(AIR_CMD_IMAGEBLOCK, nir_ior(b, nir_channel(b, size, 0), nir_ishl_imm(b, nir_channel(b, size, 1), 16)));
++      return true;
++   }
++   if (!strcmp(op, "set_stage_in_region") && !strcmp(shape, "33")) {
++      PUT(AIR_CMD_REGION, nir_vec4(b, nir_channel(b, num[0], 0), nir_channel(b, num[0], 1), nir_channel(b, num[1], 0),
++                                   nir_channel(b, num[1], 1)));
++      PUT(AIR_CMD_REGION + 4, nir_vec2(b, nir_channel(b, num[0], 2), nir_channel(b, num[1], 2)));
++      return true;
++   }
++   if (!strncmp(op, "concurrent_dispatch_thread", 26) && !strcmp(shape, "33") && compute) {
++      PUT(AIR_CMD_PARAMS, num[0]);
++      PUT(AIR_CMD_PARAMS + 3, num[1]);
++      PUT(AIR_CMD_KIND, nir_imm_int(b, op[26] == 's' ? AIR_COMMAND_THREADS : AIR_COMMAND_THREADGROUPS));
++      return true;
++   }
++   if (!strcmp(op, "draw_primitives") && !strcmp(shape, "nnnnn")) {
++      PUT(AIR_CMD_PRIMITIVE, nir_vec4(b, num[0], num[1], num[2], num[3]));
++      PUT(AIR_CMD_BASE_INSTANCE, num[4]);
++      PUT(AIR_CMD_KIND, nir_imm_int(b, AIR_COMMAND_DRAW));
++      return true;
++   }
++   if (!strcmp(op, "draw_indexed_primitives") && !strcmp(shape, "nnpnnn")) {
++      PUT(AIR_CMD_PRIMITIVE, nir_vec4(b, num[0], zero, num[1], num[3]));
++      PUT(AIR_CMD_BASE_INSTANCE, nir_vec3(b, num[5], num[4], nir_imm_int(b, strstr(name, "i32") != NULL)));
++      PUT_PTR(AIR_CMD_INDICES, 2);
++      PUT(AIR_CMD_KIND, nir_imm_int(b, AIR_COMMAND_DRAW_INDEXED));
++      return true;
++   }
++   const bool indexed = !strcmp(op, "draw_indexed_patches");
++   if (!strcmp(shape, indexed ? "nnnppnnpnn" : "nnnpnnpnn") && (indexed || !strcmp(op, "draw_patches"))) {
++      const unsigned k = indexed ? 5 : 4;
++      PUT(AIR_CMD_CONTROL_POINTS, nir_vec4(b, num[0], num[1], num[2], num[k]));
++      PUT(AIR_CMD_BASE_INSTANCE, nir_vec3(b, num[k + 1], num[k + 3], num[k + 4]));
++      PUT_PTR(AIR_CMD_PATCH_INDICES, 3);
++      if (indexed)
++         PUT_PTR(AIR_CMD_INDICES, 4);
++      PUT_PTR(AIR_CMD_FACTORS, k + 2);
++      PUT(AIR_CMD_KIND, nir_imm_int(b, indexed ? AIR_COMMAND_INDEXED_PATCHES : AIR_COMMAND_PATCHES));
++      return true;
++   }
++#undef PUT
++#undef PUT_PTR
++   return air_error(c, "intrinsic: air.%s", name);
++}
++
+ bool
+ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name)
+ {
+@@ -4252,6 +4475,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+       return air_call_in_module(c, in, name);
+    if (strstr(name, "_private_tensor") || !strncmp(name, "air.get_descriptor_size_tensor", 30))
+       return air_tensor_op(c, in, name);
++   if (strstr(name, "_compute_command") || strstr(name, "_render_command") || !strcmp(name, "air.get_size_command_buffer"))
++      return command_op(c, in, name + 4);
+    bool ray;
+    if (!air_ray_op(c, in, name, &ray) || ray)
+       return ray && !c->error[0];
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -239,6 +239,7 @@ struct rwa_buffer {
+    struct pipe_transfer *xfer;
+    void *map;
+    size_t size;
++   uint32_t name;                /* rwa_buffer_name */
+ 
+    /* rwa_buffer_copied: `map` is the caller's memory, `res` a copy of it on the card, made at the
+     * first rwa_buffer_in, and `last` what both held when they were last the same, from `valid` on */
+@@ -382,8 +383,8 @@ struct rwa_compute {
+     * count the groups do not divide is run by the variant that guards its body on it, which
+     * reads the count from the constant buffer at grid_slot */
+    unsigned grid_threads[3];
+-   unsigned region[4];            /* rwa_stage_in_region: the origin's x and y, the size's less one */
+-   unsigned grid_words[8];        /* both, as the constant buffer that hands them over */
++   unsigned region[6];            /* rwa_stage_in_region */
++   unsigned grid_words[48];       /* both and the strides (AIR_STAGE_IN_REGION_INPUT from word 4 on), as the constant buffer that hands them over */
+    /* for a kernel that compares buffers (AIR_BUFFER_ID_INPUT), the next dispatch's buffer
+     * per index, as the first index bound to it, and the offset each is bound at, two words
+     * an index */
+@@ -1034,10 +1035,16 @@ lower_stage_in_region(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    if (intr->intrinsic != nir_intrinsic_load_kernel_input || nir_intrinsic_base(intr) != AIR_STAGE_IN_REGION_INPUT)
+       return false;
+    b->cursor = nir_before_instr(&intr->instr);
+-   nir_def_replace(&intr->def, *slot < 0 ? nir_imm_ivec4(b, 0, 0, -1, -1)
+-                                         : nir_load_ubo(b, 4, 32, nir_imm_int(b, *slot), nir_imm_int(b, 16),
+-                                                        .align_mul = 16, .align_offset = 0, .range_base = 16,
+-                                                        .range = 16));
++   const unsigned at = nir_src_as_uint(intr->src[0]), n = intr->def.num_components;
++   nir_def *v;
++   if (*slot >= 0)
++      v = nir_load_ubo(b, n, 32, nir_imm_int(b, *slot), nir_imm_int(b, 16 + at), .align_mul = 16, .align_offset = at % 16,
++                       .range_base = 16 + at, .range = 4 * n);
++   else if (at == AIR_STAGE_IN_SIZE)
++      v = nir_load_kernel_input(b, 3, 32, nir_imm_int(b, 0), .base = AIR_GRID_THREADS_INPUT, .range = 12);
++   else
++      v = at ? nir_imm_zero(b, n, 32) : nir_imm_ivec4(b, 0, 0, -1, -1);
++   nir_def_replace(&intr->def, v);
+    if (*slot >= 0)
+       b->shader->info.num_ubos = MAX2(b->shader->info.num_ubos, *slot + 1);
+    return true;
+@@ -1764,8 +1771,8 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+    /* (a compile that gave no lengths: compute_state_for folds the real ones first) */
+    fold_threadgroup_bases(nir, NULL, 0, (const unsigned[2]){ 1, 1 });
+-   fold_grid_threads(nir, -1);
+    fold_stage_in_region(nir, -1);
++   fold_grid_threads(nir, -1);
+    fold_buffer_ids(nir, NULL);
+    /* gallivm has no load_constant either: it reads an undefined value and the process ends */
+    if (!strncmp(screen->get_name(screen), "llvmpipe", 8))
+@@ -2741,7 +2748,7 @@ buffers_of(const struct air_shader_info *info, bool written)
+       if (r->level_from_buffer && r->level_buffer < 32 && !written)
+          mask |= 1u << r->level_buffer;
+       if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) && r->index < 32 &&
+-          (!written || r->write))
++          !r->names && (!written || r->write))
+          mask |= 1u << r->index;
+    }
+    return mask;
+@@ -2765,6 +2772,12 @@ rwa_buffer_map(struct rwa_buffer *buffer)
+    return buffer->map;
+ }
+ 
++void
++rwa_buffer_name(struct rwa_buffer *buffer, uint32_t name)
++{
++   buffer->name = name;
++}
++
+ size_t
+ rwa_buffer_size(struct rwa_buffer *buffer)
+ {
+@@ -5455,8 +5468,8 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
+    cs->info.workgroup_size_variable = false;
+    fold_threadgroup_bases(cs, compute->threadgroup_len, compute->info.imageblock_pixel_bytes,
+                           compute->imageblock[0] ? compute->imageblock : block);
++   fold_stage_in_region(cs, region_slot);   /* (which may ask for the threads) */
+    fold_grid_threads(cs, grid_slot);
+-   fold_stage_in_region(cs, region_slot);
+    fold_buffer_ids(cs, compute->buffer_ids);
+    if (guarded)
+       guard_grid(cs, (unsigned)grid_slot);
+@@ -5941,7 +5954,7 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+    for (unsigned i = 0; i < info->num_resources; i++) {
+       const struct air_resource *r = &info->resources[i];
+ 
+-      if (r->unused || r->target)
++      if (r->unused || r->target || r->names)
+          continue;      /* declared, never reached once translated: not required; an attachment: rwa_dispatch_tiles */
+ 
+       /*
+@@ -6075,6 +6088,35 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+    return 0;
+ }
+ 
++/* The buffer a shader finds the names of its buffers in (AIR_NAMES_BUFFER): the caller lets it go. A member of an argument
++ * buffer that has none, or whose buffer is gone, is named 0. */
++static struct pipe_resource *
++buffer_names(struct rwa_device *device, const struct air_shader_info *info, const struct rwa_buffer_bind *table,
++             unsigned table_count)
++{
++   uint32_t names[PIPE_MAX_SHADER_BUFFERS][4] = { 0 };
++   for (unsigned i = 0; table && i < MIN2(table_count, AIR_NAMES_BUFFER); i++)
++      if (table[i].buffer) {
++         const uint64_t offset = table[i].offset;
++         memcpy(names[i], (uint32_t[]){ table[i].buffer->name, (uint32_t)offset, (uint32_t)(offset >> 32) }, 12);
++      }
++   for (unsigned i = 0; i < info->num_resources; i++) {
++      const struct air_resource *r = &info->resources[i];
++      struct rwa_buffer *b = NULL;
++      size_t at = 0;
++      char gone[8];
++      if (r->argbuf_set == ~0u || r->index >= ARRAY_SIZE(names) ||
++          (r->kind != AIR_RESOURCE_CONSTANT_BUFFER && r->kind != AIR_RESOURCE_DEVICE_BUFFER) ||
++          argbuf_member(r, table, table_count, "", &b, &at, NULL, NULL, gone, sizeof(gone)) || !b)
++         continue;
++      memcpy(names[r->index], (uint32_t[]){ b->name, (uint32_t)at, (uint32_t)((uint64_t)at >> 32) }, 12);
++   }
++   struct pipe_resource *res = pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM, sizeof(names));
++   if (res)
++      device->pipe->buffer_subdata(device->pipe, res, PIPE_MAP_WRITE, 0, sizeof(names), names);
++   return res;
++}
++
+ /* What bind_stage bound, so unbind_stage can take it all back once the fence is in. The
+  * buffers are not here on purpose: they are left bound and rebound by the next draw or
+  * dispatch, because Gallium holds a reference on a bound resource -- it is the sampler
+@@ -6263,6 +6305,17 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
+ 
+       if (r->unused)
+          continue;      /* (check_bindings did not require it) */
++      if (r->names) {
++         struct pipe_resource *names = buffer_names(device, info, table, table_count);
++         if (!names) {
++            say(why, why_size, "%s encodes commands, and there is no memory for the names of its buffers", name);
++            return -1;
++         }
++         sb[r->index] = (struct pipe_shader_buffer){ .buffer = names, .buffer_size = names->width0 };
++         num_ssbo = MAX2(num_ssbo, r->index + 1);
++         copies[num_copies++] = names;
++         continue;
++      }
+ 
+       /* A member of an argument buffer comes from the encoder's record; everything
+        * below binds it exactly as a direct argument, at the index the frontend gave it.
+@@ -6981,8 +7034,8 @@ rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3])
+ void
+ rwa_stage_in_region(struct rwa_compute *compute, const unsigned region[4])
+ {
+-   for (unsigned i = 0; i < 4; i++)
+-      compute->region[i] = (region ? region[i] : 0) - (i >= 2);
++   for (unsigned i = 0; i < 6; i++)
++      compute->region[i] = region ? region[i] : 0;
+ }
+ 
+ void
+@@ -7086,9 +7139,9 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+     * every one the kernel binds -- which ir3 has sixteen of. */
+    int grid_slot = -1, region_slot = -1;
+    bool partial = false;
+-   /* (a pipeline that was never given a region has zeros, not ~0) */
+    const unsigned *rg = compute->region;
+-   const bool region = (rg[0] || rg[1] || rg[2] || rg[3]) && (rg[0] || rg[1] || rg[2] != ~0u || rg[3] != ~0u);
++   const bool given = rg[0] || rg[1] || rg[2] || rg[3] || rg[4] || rg[5];
++   const bool region = given || compute->info.dynamic_strides;
+    for (unsigned i = 0; i < 3; i++)
+       if (compute->grid_threads[i] && compute->grid_threads[i] != groups[i] * group_size[i])
+          partial = true;
+@@ -7158,9 +7211,16 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+    if (partial || region) {
+       /* (kept with the pipeline: a driver may read a user buffer when it emits the
+        * dispatch rather than when it is set) */
+-      memcpy(compute->grid_words, compute->grid_threads, sizeof(compute->grid_threads));
+-      compute->grid_words[3] = 0;
+-      memcpy(compute->grid_words + 4, compute->region, sizeof(compute->region));
++      unsigned *w = compute->grid_words;
++      memset(w, 0, sizeof(compute->grid_words));
++      memcpy(w, compute->grid_threads, sizeof(compute->grid_threads));
++      memcpy(w + 4, (unsigned[]){ rg[0], rg[1], rg[2] - 1, rg[3] - 1 }, 16);
++      memcpy(w + 4 + AIR_STAGE_IN_ORIGIN / 4, (unsigned[]){ rg[0], rg[1], rg[4] }, 12);
++      memcpy(w + 4 + AIR_STAGE_IN_SIZE / 4, (unsigned[]){ rg[2], rg[3], rg[5] }, 12);
++      for (unsigned i = 0; i < 3 && !given; i++)
++         w[4 + AIR_STAGE_IN_SIZE / 4 + i] = compute->grid_threads[i] ? compute->grid_threads[i] : groups[i] * group_size[i];
++      for (unsigned i = 0; i < 32 && table && i < table_count; i++)
++         w[4 + AIR_STAGE_IN_STRIDES / 4 + i] = table[i].stride ? table[i].stride - 1 : 0;
+       struct pipe_constant_buffer cb = {
+          .user_buffer = compute->grid_words, .buffer_size = sizeof(compute->grid_words),
+       };
+@@ -8312,6 +8372,7 @@ struct rwa_vertex_state {
+    unsigned stream_count;                    /* the highest of them plus one */
+    unsigned stride[RWA_MAX_VERTEX_BUFFERS];  /* per buffer index, for the draw's bounds */
+    unsigned per_vertex;                      /* which of them step per vertex */
++   unsigned dynamic;                         /* which have the stride that the draw gives */
+    unsigned bytes[RWA_MAX_VERTEX_BUFFERS];   /* the largest element end in each */
+ };
+ 
+@@ -8453,6 +8514,11 @@ build_vertex_state(const struct air_shader_info *vinfo,
+              d->buffer_index, vname, sf);
+          return false;
+       }
++      const bool dynamic = stride == AIR_STRIDE_DYNAMIC && l->step_function;
++      if (dynamic) {
++         stride = 4095;
++         out->dynamic |= 1u << d->buffer_index;
++      }
+       if (stride > 4095) {
+          /* The offset's twelve bits are in this tree's own register header; the stride's
+           * width is not -- fd6_context.cc writes VFD_FETCH_STRIDE as a whole word with
+@@ -11064,6 +11130,24 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * existed, and passes nothing here.
+     */
+    const struct rwa_vertex_state *vst = &render->vstate;
++   struct rwa_vertex_state strided;   /* with the strides this draw gives */
++   if (vst->dynamic) {
++      strided = *vst;
++      vst = &strided;
++      for (unsigned i = 0; i < strided.count; i++) {
++         struct pipe_vertex_element *e = &strided.element[i];
++         const unsigned k = e->vertex_buffer_index;
++         if (k >= 32 || !(strided.dynamic >> k & 1))
++            continue;
++         const unsigned given = draw->vertex_streams && k < draw->vertex_stream_count ? draw->vertex_streams[k].stride : 0;
++         if (!given || given > 4096) {
++            say(why, why_size, "vertex stream %u takes its stride from the draw, which gives %s", k,
++                given ? "more than 4095 bytes" : "none");
++            return -1;
++         }
++         e->src_stride = strided.stride[k] = given - 1;
++      }
++   }
+    int64_t low_vertex = (int64_t)min_index + (index_size ? draw->base_vertex : 0);
+    int64_t high_vertex = (int64_t)max_index + (index_size ? draw->base_vertex : 0);
+    for (unsigned k = 0; vst->count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
+@@ -11364,7 +11448,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
+     * other order worked; it worked by permission and not by contract.
+     */
+-   pipe->bind_vertex_elements_state(pipe, render->velem);
++   void *velem = vst == &strided ? pipe->create_vertex_elements_state(pipe, vst->count, vst->element) : render->velem;
++   pipe->bind_vertex_elements_state(pipe, velem);
+    pipe->set_vertex_buffers(pipe, nvb, vbs);
+    for (unsigned k = 0; k < nvb; k++)
+       pipe_resource_reference(&vbs[k].buffer.resource, NULL);
+@@ -11565,6 +11650,10 @@ unbind:
+    /* llvmpipe keeps its own reference, and a change of framebuffer ends its scene: one scene per pass, not per draw. */
+    if (strncmp(device->screen->get_name(device->screen), "llvmpipe", 8) != 0)
+       pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
++   if (velem != render->velem) {
++      pipe->bind_vertex_elements_state(pipe, render->velem);
++      pipe->delete_vertex_elements_state(pipe, velem);
++   }
+    return rc;
+ }
+ 
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -157,6 +157,8 @@ unsigned rwa_render_cell_bytes(const struct rwa_render *render);
+ 
+ void *rwa_buffer_map(struct rwa_buffer *buffer);
+ size_t rwa_buffer_size(struct rwa_buffer *buffer);
++/* the buffer's name to shaders that encode commands (nir_air.h, AIR_NAMES_BUFFER): not 0 */
++void rwa_buffer_name(struct rwa_buffer *buffer, uint32_t name);
+ void rwa_buffer_destroy(struct rwa_buffer *buffer);
+ 
+ /*
+@@ -638,6 +640,7 @@ int rwa_visibility_end(struct rwa_device *device, struct rwa_visibility *visibil
+ struct rwa_buffer_bind {
+ 	struct rwa_buffer *buffer;   /* NULL: nothing bound at this index */
+ 	size_t offset;               /* Metal's own `offset:` */
++	unsigned stride;             /* one more than its attributeStride:, or 0 */
+ };
+ 
+ /*
+@@ -685,9 +688,9 @@ void rwa_imageblock_size(struct rwa_compute *compute, unsigned width, unsigned h
+  * kernel runs behind `thread_position_in_grid < threads`, and [[threads_per_grid]] is the
+  * count given and not the groups times their size. */
+ void rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3]);
+-/* The stage-in region of the dispatches that follow (Metal's -setStageInRegion:): its origin's x and y and its size's
+- * width and height. NULL for none. */
+-void rwa_stage_in_region(struct rwa_compute *compute, const unsigned region[4]);
++/* The stage-in region of the dispatches that follow (Metal's -setStageInRegion:): its origin's x and y, its size's width and
++ * height, then its origin's z and its size's depth. NULL or zeros for none. */
++void rwa_stage_in_region(struct rwa_compute *compute, const unsigned region[6]);
+ 
+ /* The patches of a render pipeline's post-tessellation vertex function: 0 none, 1 triangles, 2 quads. The runtime draws their
+  * triangles with device buffer 31 bound (AIR_PATCHES_BUFFER in nir_air.h). */
+@@ -1397,6 +1400,7 @@ void rwa_render_times(const struct rwa_render *render, double ms[RWA_RENDER_TIME
+ struct rwa_vertex_stream {
+ 	struct rwa_buffer *buffer;   /* NULL: nothing bound at this index */
+ 	size_t offset;               /* bytes, Metal's own `offset:` argument */
++	unsigned stride;             /* one more than its attributeStride:, for a layout of AIR_STRIDE_DYNAMIC; or 0 */
+ };
+ 
+ struct rwa_draw {
+--- a/air_private.h
++++ b/air_private.h
+@@ -43,6 +43,9 @@ enum air_ptr_class {
+ /* the binding of Darwin 26's null texture (air.get_null_texture_*) and read sampler (air.get_read_sampler) */
+ #define AIR_NULL_BINDING        0xfffffffeu
+ 
++/* the binding of a pipeline state out of an argument buffer, a pointer whose offset is its name */
++#define AIR_PIPELINE_BINDING    0xfffffffdu
++
+ struct air_ptr {
+    enum air_ptr_class class;
+    unsigned binding;
+@@ -136,6 +139,7 @@ struct air_argbuf_member {
+     * through the set's own buffer (air_argbuf.data_index).
+     */
+    bool value;
++   bool pipeline;                /* ... and it is a pipeline state's name */
+    uint64_t size;
+    unsigned ids;                 /* a value: how many ids it takes, an array's length */
+ };
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -1484,7 +1484,7 @@ enum air_sysval {
+    AIR_SV_SIMDS_PER_TG, AIR_SV_QUADS_PER_TG,
+    AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_VIEWPORT_INDEX,
+    AIR_SV_DISPATCH_THREADS_PER_TG, AIR_SV_DISPATCH_SIMDS_PER_TG, AIR_SV_DISPATCH_QUADS_PER_TG,
+-   AIR_SV_PATCH_ID, AIR_SV_POSITION_IN_PATCH,
++   AIR_SV_PATCH_ID, AIR_SV_POSITION_IN_PATCH, AIR_SV_STAGE_IN_ORIGIN, AIR_SV_STAGE_IN_SIZE,
+ };
+ 
+ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+@@ -1515,6 +1515,8 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+    { "air.dispatch_simdgroups_per_threadgroup", AIR_SV_DISPATCH_SIMDS_PER_TG },
+    { "air.dispatch_quadgroups_per_threadgroup", AIR_SV_DISPATCH_QUADS_PER_TG },
+    { "air.patch_id", AIR_SV_PATCH_ID },
++   { "air.stage_in_grid_origin", AIR_SV_STAGE_IN_ORIGIN },
++   { "air.stage_in_grid_size", AIR_SV_STAGE_IN_SIZE },
+    { "air.position_in_patch", AIR_SV_POSITION_IN_PATCH },
+    { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
+    { "air.amplification_count", AIR_SV_AMPLIFICATION_COUNT },
+@@ -1658,6 +1660,10 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+     * groups are partial: the runtime's to give (AIR_GRID_THREADS_INPUT) */
+    case AIR_SV_THREADS_PER_GRID:
+       return air_grid_threads(c);
++   case AIR_SV_STAGE_IN_ORIGIN:
++   case AIR_SV_STAGE_IN_SIZE:
++      return nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, sv == AIR_SV_STAGE_IN_SIZE ? AIR_STAGE_IN_SIZE : AIR_STAGE_IN_ORIGIN),
++                                   .base = AIR_STAGE_IN_REGION_INPUT, .range = AIR_STAGE_IN_STRIDES);
+    /* the size the dispatch gave, whatever this group holds */
+    case AIR_SV_DISPATCH_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
+    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
+@@ -2050,6 +2056,11 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+       return air_error(c, "interface: [[stage_in]] attribute %u in MTLAttributeFormat %u", (unsigned)loc,
+                        format);
+    unsigned bytes = comps * bits / 8;
++   const bool dynamic = stride == AIR_STRIDE_DYNAMIC;
++   if (dynamic && cp_patch)
++      return air_error(c, "interface: a patch's attribute %u with a stride that the draw gives", (unsigned)loc);
++   if (dynamic)
++      stride = 4;
+    if ((bits < 32 || offset % 4 || stride % 4) && (offset % 4 || stride % 4))
+       return air_error(c, "interface: [[stage_in]] attribute %u at byte %u of a stride of %u, not on a "
+                           "word, in a format of %u-bit components", (unsigned)loc, offset, stride, bits);
+@@ -2097,7 +2108,13 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+    }
+    }
+    /* the words the element's bytes are in, loaded and taken apart */
+-   nir_def *addr = nir_iadd_imm(&c->b, nir_imul_imm(&c->b, elem, stride), offset);
++   nir_def *step_bytes = nir_imm_int(&c->b, (int)stride);
++   if (dynamic) {
++      c->info->dynamic_strides = true;
++      step_bytes = nir_load_kernel_input(&c->b, 1, 32, nir_imm_int(&c->b, (int)(AIR_STAGE_IN_STRIDES + 4 * buffer)),
++                                         .base = AIR_STAGE_IN_REGION_INPUT, .range = AIR_STAGE_IN_STRIDES + 4 * 32);
++   }
++   nir_def *addr = nir_iadd_imm(&c->b, nir_imul(&c->b, elem, step_bytes), offset);
+    unsigned words = DIV_ROUND_UP(bytes, 4);
+    nir_def *raw = nir_load_ssbo(&c->b, words, 32, nir_imm_int(&c->b, buffer), addr, .align_mul = 4);
+    nir_def *v[4];
+@@ -2573,7 +2590,9 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
+                              "argument buffer", mname, ab->name ? ab->name : "unnamed");
+ 
+       const bool is_ray = is_ray_resource(desc);
+-      bool is_buffer = md_key(desc, "air.buffer") >= 0 || is_ray;
++      const bool is_commands = md_key(desc, "air.command_buffer") >= 0;
++      const bool is_pipeline = md_key(desc, "air.compute_pipeline_state") >= 0 || md_key(desc, "air.render_pipeline_state") >= 0;
++      bool is_buffer = md_key(desc, "air.buffer") >= 0 || is_ray || is_commands || is_pipeline;
+       bool is_texture = md_key(desc, "air.texture") >= 0;
+       bool is_sampler = md_key(desc, "air.sampler") >= 0;
+       if (is_buffer + is_texture + is_sampler != 1) {
+@@ -2648,11 +2667,27 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
+                           (unsigned)msize, (unsigned)off, (unsigned)tysize,
+                           (unsigned)tyoff);
+ 
++      /* A pipeline state is the eight bytes that the runtime wrote for it */
++      if (is_pipeline) {
++         for (unsigned e = 0; e < elements; e++) {
++            unsigned k = ab->num_members;
++            ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, k + 1);
++            ab->members[k] = (struct air_argbuf_member) {
++               .offset = base + off + e * msize, .metal_id = id_base + (unsigned)mid + e, .index = ~0u,
++               .addrspace = 1, .value = true, .pipeline = true, .size = msize, .read = true, .name = mname,
++               .type_name = mtype, .node = desc, .ids = 1,
++            };
++            ab->num_members = k + 1;
++         }
++         ab->has_values = true;
++         continue;
++      }
++
+       enum air_resource_kind rk;
+       unsigned addrspace;
+-      bool read = md_key(desc, "air.read") >= 0 || md_key(desc, "air.read_write") >= 0 ||
++      bool read = is_commands || md_key(desc, "air.read") >= 0 || md_key(desc, "air.read_write") >= 0 ||
+                   md_key(desc, "air.sample") >= 0;
+-      bool write = !is_ray && (md_key(desc, "air.write") >= 0 || md_key(desc, "air.read_write") >= 0);
++      bool write = is_commands || (!is_ray && (md_key(desc, "air.write") >= 0 || md_key(desc, "air.read_write") >= 0));
+ 
+       if (is_buffer) {
+          /* The member IS the pointer, and its address space is the only thing
+@@ -2662,7 +2697,7 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
+           * address space 0" -- which is the better of the two ways to be
+           * wrong.
+           */
+-         if (is_ray && mt->kind == AIR_TYPE_STRUCT && mt->num_members == 1)
++         if ((is_ray || is_commands) && mt->kind == AIR_TYPE_STRUCT && mt->num_members == 1)
+             mt = mt->members[0]; /* in a wrapper, as a texture is */
+          if (mt->kind != AIR_TYPE_POINTER || (mt->addrspace != 1 && mt->addrspace != 2))
+             return air_error(c, "interface: the buffer member %s of the argument buffer "
+@@ -2999,7 +3034,7 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
+          nir_def *at = nir_u2u32(&c->b, ptr.offset);
+          for (unsigned i = ab->num_members; i-- > 0;) {
+             const struct air_argbuf_member *m = &ab->members[i];
+-            if (m->value || m->addrspace != type->addrspace || n == 32)
++            if ((m->value && !m->pipeline) || m->addrspace != type->addrspace || n == 32)
+                continue;
+             struct air_ptr mp = ptr;
+             mp.offset = nir_imm_int(&c->b, (int)m->offset);
+@@ -3027,6 +3062,12 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
+                    "declares no member there", (unsigned)off, abname);
+       return NULL;
+    }
++   if (m->pipeline) {
++      static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++      nir_def *name = air_load_ptr(c, ptr, &u32, 8);
++      return name ? air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SSBO, .binding = AIR_PIPELINE_BINDING, .offset = name })
++                  : NULL;
++   }
+    if (m->value) {
+       air_error(c, "instruction: a pointer loaded from the value member %s of the argument "
+                    "buffer %s", m->name ? m->name : "unnamed", abname);
+@@ -9027,6 +9068,14 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+       else
+          translate_body(&c);
+    }
++   if (!c.error[0] && c.info->names_buffers) {
++      for (unsigned i = 0; i < c.info->num_resources; i++)
++         if (c.info->resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER && c.info->resources[i].index == AIR_NAMES_BUFFER)
++            air_error(&c, "interface: commands encoded by a function with an explicit imageblock or patches of its own");
++      struct air_resource *r = add_resource(&c, AIR_RESOURCE_DEVICE_BUFFER, AIR_NAMES_BUFFER, 0, true, false, ~0u, NULL);
++      if (r)
++         r->names = true;
++   }
+ 
+    if (c.error[0]) {
+       if (error)
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -128,6 +128,8 @@ struct air_resource {
+    unsigned target;
+    bool target_raw;
+ 
++   bool names; /* AIR_NAMES_BUFFER, which the runtime makes */
++
+    /* nothing in the shader, once specialized, reads it: a runtime need not bind it */
+    bool unused;
+ 
+@@ -192,6 +194,14 @@ struct air_varying {
+ /* A compute dispatch's stage-in region (-setStageInRegion:), a uvec4 replaced the same way: the origin's x and y, then
+  * the size's less one, which is ~0 for a size of 0 and clamps nothing. */
+ #define AIR_STAGE_IN_REGION_INPUT 0x7b90
++/* ... and past it, by byte: Metal's [[stage_in_grid_origin]] and [[stage_in_grid_size]], three words each -- without a region
++ * zeros and the threads of the grid -- then for each buffer the stride that the dispatch gives a layout which has none of its
++ * own (AIR_STRIDE_DYNAMIC). */
++#define AIR_STAGE_IN_ORIGIN 16u
++#define AIR_STAGE_IN_SIZE 32u
++#define AIR_STAGE_IN_STRIDES 48u
++/* MTLBufferLayoutStrideDynamic, in a stage-in or vertex layout */
++#define AIR_STRIDE_DYNAMIC 0xffffffffu
+ /* Whether two buffer arguments are one buffer (MPS compares its source and destination to
+  * work in place): two words per Metal buffer index at this .base, the first equal for two
+  * indices bound to the same buffer and the second the byte offset it is bound at, which a
+@@ -267,6 +277,12 @@ struct air_shader_info {
+     * AIR_THREADGROUP_BASE_INPUT, word 0 included), and variable_shared_mem covers it. 0: none. */
+    unsigned imageblock_pixel_bytes;
+ 
++   /* the kernel's stage-in needs strides from its dispatch (AIR_STAGE_IN_STRIDES) */
++   bool dynamic_strides;
++
++   /* the shader encodes commands with buffers: it reads AIR_NAMES_BUFFER */
++   bool names_buffers;
++
+    /* the shader compares two buffer arguments (AIR_BUFFER_ID_INPUT) */
+    bool compares_buffers;
+ 
+@@ -336,6 +352,39 @@ struct air_stage_in {
+ #define AIR_PATCHES_BUFFER 31u
+ #define AIR_PATCH_VARYING "air.malum_patch"
+ 
++/* A device buffer that tells a shader which buffers it has, for the commands it encodes: for each Metal buffer index and each
++ * buffer of an argument buffer four words, the name the runtime gave the buffer (0: none), the offset it is bound at in two,
++ * and 0. */
++#define AIR_NAMES_BUFFER 31u
++
++/* An indirect command buffer is a buffer, made by the runtime. It starts with eight words: the number of commands, the bytes of
++ * one, how many buffers each keeps for the kernel or vertex stage and for the fragment stage, and four for the runtime. A
++ * command is AIR_COMMAND_WORDS words, then four for each of those buffers: a name (AIR_NAMES_BUFFER), an offset in two words,
++ * and one more than the attribute stride it was given, or 0. A command of zeros does nothing. */
++#define AIR_COMMANDS_HEADER 32u
++#define AIR_COMMAND_WORDS 44u
++enum air_command {
++   AIR_COMMAND_NONE, AIR_COMMAND_THREADGROUPS, AIR_COMMAND_THREADS, AIR_COMMAND_DRAW, AIR_COMMAND_DRAW_INDEXED,
++   AIR_COMMAND_PATCHES, AIR_COMMAND_INDEXED_PATCHES,
++};
++/* the words of a command */
++enum {
++   AIR_CMD_KIND,       /* enum air_command */
++   AIR_CMD_PIPELINE,   /* the name of a pipeline state, which is what an argument buffer holds of one */
++   AIR_CMD_BARRIER,
++   AIR_CMD_IMAGEBLOCK, /* its width, and its height in the high half */
++   AIR_CMD_PARAMS,     /* 12: a dispatch's grid and threadgroup; or below, where a draw's numbers are Metal's */
++   AIR_CMD_PRIMITIVE = AIR_CMD_PARAMS, AIR_CMD_CONTROL_POINTS = AIR_CMD_PARAMS,
++   AIR_CMD_START, AIR_CMD_COUNT, AIR_CMD_INSTANCES, AIR_CMD_BASE_INSTANCE,
++   AIR_CMD_BASE_VERTEX, AIR_CMD_FACTOR_STRIDE = AIR_CMD_BASE_VERTEX,
++   AIR_CMD_INDEX_TYPE, AIR_CMD_FACTOR_SCALE = AIR_CMD_INDEX_TYPE,
++   AIR_CMD_INDICES = 16,       /* a buffer: name, offset, 0 -- a draw's indices, or the control points' */
++   AIR_CMD_PATCH_INDICES = 20, /* ... */
++   AIR_CMD_FACTORS = 24,       /* ... */
++   AIR_CMD_THREADGROUP_MEMORY = 28, /* 8 lengths */
++   AIR_CMD_REGION = 36,        /* the stage-in region: its origin's x and y, its width and height, its origin's z, its depth */
++};
++
+ struct air_tile {
+    uint8_t bytes[8];    /* a pixel of each color attachment; 0: there is none */
+    uint8_t srgb;        /* a bit per attachment with an sRGB format */

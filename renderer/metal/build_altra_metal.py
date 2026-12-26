@@ -76,6 +76,8 @@ exports:
       - _getenv
       - _getprogname
       - _mach_task_self_
+      - _vm_read_overwrite
+      - _mach_port_deallocate
       - _os_log_type_enabled
       - __os_log_default
       - __os_log_impl
@@ -99,6 +101,9 @@ exports:
       - _fchmod
       - _sigaction
       - _dladdr
+      - _sysctlbyname
+      - _mprotect
+      - __dyld_register_func_for_add_image
       - ___stack_chk_fail
       - ___stack_chk_guard
       - __NSConcreteGlobalBlock
@@ -106,6 +111,8 @@ exports:
       - _bzero
       - _realloc
       - _kill
+      - _dlopen
+      - _dlsym
       - _pthread_self
       - _notify_register_check
       - _notify_set_state
@@ -131,7 +138,11 @@ exports:
       - _objc_msgSend
       - _objc_msgSendSuper2
       - _objc_getClass
+      - _objc_setAssociatedObject
+      - _objc_getAssociatedObject
       - _class_getInstanceMethod
+      - _class_getInstanceVariable
+      - _ivar_getOffset
       - _method_setImplementation
       - _objc_alloc
       - _objc_alloc_init
@@ -206,6 +217,7 @@ exports:
     symbols:
       - _IOSurfaceCreate
       - _IOSurfaceGetID
+      - _IOSurfaceLookupFromMachPort
       - _IOSurfaceGetSeed
       - _IOSurfaceLock
       - _IOSurfaceUnlock
@@ -235,6 +247,14 @@ exports:
       - _MTLDevice
       - _MTLObjectWithLabel
       - MTLTextureDescriptor
+      - MTLType
+      - MTLStructType
+      - MTLStructMember
+      - MTLArrayType
+      - MTLPointerType
+      - MTLTextureReferenceType
+      - MTLRenderPipelineReflection
+      - MTLComputePipelineReflection
 ...
 """,
 }
@@ -388,8 +408,11 @@ size_t strlen(const char *s);
     info = INFO_PLIST
     if ADDON:
         src = src.replace('#include "windfall_desktop.h"', (SRC_M.parent / "windfall_desktop.h").read_text())
+        for name in ("MalumAppMetal.m", "malum_app_gl.h", "malum_app_rays.h", "malum_app_tables.h", "malum_app_ratemap.h", "malum_app_indirect.h", "malum_app_window.h", "malum_app_reflect.h", "malum_app_vm.h"):  # inlined, so that their classes are renamed too
+            src = src.replace(f'#include "{name}"', (SRC_M.parent / name).read_text())
         for name in ("RavynV3DMTL", "RavynV3DMetal"):
             src = src.replace(name, name.replace("RavynV3D", "WindfallDesktop"))
+        src = src.replace("MalumApp", "WindfallApp")
         info = info.replace("com.ravynos.RavynV3DMetal", "org.windfall.AddonDesktop").replace(
             "RavynV3DMetal", NAME).replace("RavynV3DMTLDevice", "WindfallDesktopMTLDevice")
     patched_m = WORK / f"{NAME}_m27.m"
@@ -401,7 +424,7 @@ size_t strlen(const char *s);
 
     subprocess.run([
         "clang", "-target", "arm64-apple-macos15.0", "-x", "objective-c",
-        "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-isystem", res_inc,
+        "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-I", str(SRC_M.parents[2] / "include"), "-isystem", res_inc,
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-fobjc-runtime=macosx-15.0", "-fno-objc-arc",
         *(["-DTARGET_ALTRA=1", "-DWINDFALL_ADDON=1", "-fvisibility=hidden", *plain_calls()] if ADDON else []),

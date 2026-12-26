@@ -1251,18 +1251,24 @@ int main(int argc, char **argv) {
         for (NSUInteger i = 0; i < span; ++i) dp[i] = 0;
         __block BOOL handled = NO;
         id<MTLCommandBuffer> cb = [q commandBuffer];
+        __block int awaited = 0; /* what Swift's `await completed()` calls, before the commit and after it */
+        void (^await)(id) = ^(id c) { awaited += [c status] == MTLCommandBufferStatusCompleted; };
+        SEL async = sel_registerName("__waitUntilCompletedAsync:");
+        ((void (*)(id, SEL, id))objc_msgSend)(cb, async, await);
         [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { handled = c.status == MTLCommandBufferStatusCompleted; }];
         id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
         [e copyFromBuffer:priv sourceOffset:0 toBuffer:dst destinationOffset:0 size:span];
         [e fillBuffer:dst range:NSMakeRange(10, 10) value:0xee];
         [e endEncoding];
         [cb commit];
+        ((void (*)(id, SEL, id))objc_msgSend)(cb, async, await);
         [cb waitUntilCompleted];
         memcpy(want, sp, span);
         memset(want + 10, 0xee, 10);
         check(cb.status == MTLCommandBufferStatusCompleted && !memcmp(dp, want, span),
               @"copy from a private buffer, then a fill, in one command buffer");
         check(handled, @"completed handler ran with status completed");
+        check(awaited == 2, @"waiting for completion without a thread, from before and after the commit");
 
         printf("Compute, through MTLLibrary, MTLComputePipelineState and MTLComputeCommandEncoder:\n");
         @autoreleasepool {

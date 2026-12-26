@@ -30,6 +30,8 @@ jobs:
         run: shellcheck -S error $(git ls-files '*.sh' package/windfall renderer/desktop/windfall-desktop | grep -v pi-round.sh)
       - name: Kernel module (every host configuration)
         run: ci/kernel/build.sh
+      - name: Clients taking turns on a simulated ring
+        run: ci/kernel/turns_test.sh
       - name: Pi 5 package tools (stand-in kernel image, emulated module)
         run: |
           pip install --user unicorn==2.1.4
@@ -39,11 +41,15 @@ jobs:
           python3 ci/package/test_module.py build/windfall-image build/pi5-module/windfall-kernel.so
           ci/package/test_install.sh build/windfall-image build/pi5-module/windfall-kernel.so
       - name: Desktop plug-in for the add-on slot
-        run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
+        run: PATH="/usr/lib/llvm-21/bin:$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: An app's frame is finished before it is presented
         run: sudo apt-get install -y gobjc && renderer/test/test_app_present.sh
+      - name: Order between an app's queues over a surface
+        run: cc -O2 -Wall -Wextra -Wno-missing-field-initializers -Irenderer/metal renderer/test/test_app_order.c -o /tmp/app-order -lpthread && /tmp/app-order
       - name: An app's texels, compressed formats too
         run: renderer/test/test_app_texels.sh
+      - name: What VFX and CoreVideo hear about virtual machines
+        run: renderer/test/test_app_vm.sh
       - name: Video pixel conversion
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats
@@ -63,6 +69,8 @@ jobs:
         run: ci/pm_sim.sh
       - name: Navi 22 bring-up against a simulated card
         run: ci/gfx10_sim.sh
+      - name: Reading video streams
+        run: ci/video_stream.sh
       - name: Navi 32 bring-up against a simulated card
         run: ci/gfx11_sim.sh
       - name: Sound against a simulated HD Audio controller
@@ -71,8 +79,8 @@ jobs:
         run: ci/gfx12_sim.sh
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - name: windfall-aco (AIR front end + Mesa ACO)
         run: LLVM_CONFIG=llvm-config-21 aco/build.sh
       - name: Texture layouts, descriptors and kernels
@@ -81,10 +89,15 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/linked.sh
       - name: Compare-exchange
         run: LLVM_CONFIG=llvm-config-21 aco/test/atomics.sh
+      - name: Conversions and math functions
+        run: LLVM_CONFIG=llvm-config-21 aco/test/values.sh
       - uses: actions/cache@v4
         with:
-          path: build/app-copies/mesa-*.tar.gz
-          key: app-copies-mesa-a2ca0acb
+          path: |
+            build/app-copies/mesa-*.tar.gz
+            build/app-copies/air-*/
+          key: app-copies-mesa-a2ca0acb-air-14c2b489
+          restore-keys: app-copies-mesa-a2ca0acb
       - name: An app's memory copied to the renderer and back
         run: LLVM_CONFIG=llvm-config-21 renderer/test/test_app_copies.sh build/app-copies
       - name: Compile the built-in kernels
@@ -126,8 +139,8 @@ jobs:
           python3 -m pip install --user --break-system-packages mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/linux-pm-v6.18
@@ -137,6 +150,8 @@ jobs:
         run: amdgpu/build.sh macos
       - name: windfall-aco
         run: aco/build.sh
+      - name: A surface's contents count as new after an unfinished write
+        run: clang -w -fno-objc-arc -framework Foundation -framework IOSurface -Irenderer/metal -o /tmp/seed renderer/test/test_surface_seed.m && /tmp/seed
       - name: The Pi 5 package, without the desktop renderer
         run: package/build.sh --no-desktop
       - uses: actions/upload-artifact@v4
@@ -156,8 +171,8 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz
@@ -177,8 +192,8 @@ jobs:
           pip install --user meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz
@@ -198,8 +213,8 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz

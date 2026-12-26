@@ -1,0 +1,13 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -9503,7 +9503,9 @@
+ #define RWA_POINT_STATE(render)                                                                                     \
+    .point_size_per_vertex = (render)->vs_point_size, .point_size = 1.0f, .point_quad_rasterization = 1,             \
+    .line_width = 1.0f,                                                                                              \
+-   .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT
++   .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT,                                                               \
++   /* Metal takes a flat input from the first vertex: Apple's OpenGL layer reorders its indices to suit that */       \
++   .flatshade_first = 1
+ 
+ static void *
+ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *why, size_t why_size)

@@ -1,0 +1,430 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1099,33 +1099,6 @@ guard_grid(nir_shader *nir, unsigned slot)
+    nir->info.num_ubos = MAX2(nir->info.num_ubos, slot + 1);
+ }
+ 
+-/* A post-tessellation vertex function's subdivision (nir_air.h, AIR_TESS_LEVEL_INPUT): every
+- * patch an N x N grid. 8 unless RWA_TESS_LEVEL says otherwise (1 to 64, Metal's own range of
+- * factors): the factors a kernel wrote are not read, so this is the one level every patch of a
+- * draw gets -- 128 triangles of a quad patch at 8. */
+-static unsigned
+-tess_level(void)
+-{
+-   static int level = -1;
+-   if (level < 0) {
+-      const char *e = getenv("RWA_TESS_LEVEL");
+-      int v = e ? atoi(e) : 8;
+-      level = v >= 1 && v <= 64 ? v : 8;
+-   }
+-   return (unsigned)level;
+-}
+-
+-static bool
+-fold_tess_level_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+-{
+-   if (intr->intrinsic != nir_intrinsic_load_kernel_input ||
+-       nir_intrinsic_base(intr) != AIR_TESS_LEVEL_INPUT)
+-      return false;
+-   b->cursor = nir_before_instr(&intr->instr);
+-   nir_def_replace(&intr->def, nir_imm_int(b, (int)tess_level()));
+-   return true;
+-}
+-
+ /* softpipe's buffers are dwords: nir_to_tgsi stores a byte or a half of a buffer as a whole
+  * word, which zeroed the three bytes after the last of a memcpy's tail (tools/air/memcpycheck.sh;
+  * a 30-byte struct of the camera's noise reduction is copied that way). So a narrow buffer access
+@@ -1794,8 +1767,6 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+    fold_grid_threads(nir, -1);
+    fold_stage_in_region(nir, -1);
+    fold_buffer_ids(nir, NULL);
+-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_tess_level_instr,
+-            nir_metadata_control_flow, NULL);
+    /* gallivm has no load_constant either: it reads an undefined value and the process ends */
+    if (!strncmp(screen->get_name(screen), "llvmpipe", 8))
+       NIR_PASS(_, nir, constant_data_to_ubo);
+@@ -9189,6 +9160,40 @@ link_renumber(nir_shader *nir, nir_variable_mode mode)
+    return n;
+ }
+ 
++static bool
++patch_position_instr(nir_builder *b, nir_intrinsic_instr *in, void *var)
++{
++   if (in->intrinsic != nir_intrinsic_load_primitive_id)
++      return false;
++   b->cursor = nir_before_instr(&in->instr);
++   nir_def_replace(&in->def, nir_load_var(b, var));
++   return true;
++}
++
++/* A fragment function's [[primitive_id]] behind a post-tessellation vertex function: the patch, not the triangle */
++static void
++read_patch_position(void *mem_ctx, nir_shader *fs, struct air_shader_info *info)
++{
++   bool reads = false;
++   nir_foreach_function_impl(impl, fs)
++      nir_foreach_block(block, impl)
++         nir_foreach_instr(instr, block)
++            reads |= instr->type == nir_instr_type_intrinsic &&
++                     nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_primitive_id;
++   if (!reads)
++      return;
++   unsigned slot = VARYING_SLOT_VAR0;
++   nir_foreach_shader_in_variable(v, fs)
++      slot = MAX2(slot, v->data.location + 1);
++   nir_variable *var = nir_variable_create(fs, nir_var_shader_in, glsl_uint_type(), AIR_PATCH_VARYING);
++   var->data.location = slot;
++   var->data.driver_location = fs->num_inputs++;
++   var->data.interpolation = INTERP_MODE_FLAT;
++   info->varyings = reralloc(mem_ctx, info->varyings, struct air_varying, info->num_varyings + 1);
++   info->varyings[info->num_varyings++] = (struct air_varying){ .name = AIR_PATCH_VARYING, .slot = slot, .components = 1, .flat = true };
++   nir_shader_intrinsics_pass(fs, patch_position_instr, nir_metadata_control_flow, var);
++}
++
+ static bool
+ link_varyings(nir_shader *vs, const struct air_shader_info *vinfo, nir_shader *fs,
+               const struct air_shader_info *finfo, char *why, size_t why_size)
+@@ -10029,11 +10034,9 @@ rwa_render_cell_bytes(const struct rwa_render *render)
+ }
+ 
+ unsigned
+-rwa_render_patch_vertices(const struct rwa_render *render)
++rwa_render_patch_domain(const struct rwa_render *render)
+ {
+-   if (!render || render->generated_vertex)
+-      return 0;
+-   return air_tess_vertices(render->vinfo.tess_domain, tess_level());
++   return render->generated_vertex ? AIR_TESS_NONE : render->vinfo.tess_domain;
+ }
+ 
+ unsigned
+@@ -10427,6 +10430,8 @@ rwa_render_create(struct rwa_device *device,
+    }
+ 
+    double t_link = cost_now_ms();
++   if (!render->generated_vertex && render->vinfo.tess_domain)
++      read_patch_position(render->mem_ctx, fs, &render->finfo);
+    if (!render->generated_vertex &&
+        !link_varyings(vs, &render->vinfo, fs, &render->finfo, why, why_size))
+       goto fail;
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -689,12 +689,10 @@ void rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3]);
+  * width and height. NULL for none. */
+ void rwa_stage_in_region(struct rwa_compute *compute, const unsigned region[4]);
+ 
+-/* A render pipeline whose vertex function is a post-tessellation one: the vertices each patch is
+- * drawn with -- a drawPatches is a draw of that many vertices, triangles, an instance a patch,
+- * the first patch the base instance -- or 0 for an ordinary pipeline. The patch is a grid
+- * (AIR_TESS_LEVEL_INPUT in nir_air.h): no tessellator, and the factors are not read. */
++/* The patches of a render pipeline's post-tessellation vertex function: 0 none, 1 triangles, 2 quads. The runtime draws their
++ * triangles with device buffer 31 bound (AIR_PATCHES_BUFFER in nir_air.h). */
+ struct rwa_render;   /* (declared again below, with the render pipeline's calls) */
+-unsigned rwa_render_patch_vertices(const struct rwa_render *render);
++unsigned rwa_render_patch_domain(const struct rwa_render *render);
+ 
+ /* Metal's blit encoder (air_metal.c): copies between textures and buffers, fills, mipmaps. */
+ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level,
+--- a/air_private.h
++++ b/air_private.h
+@@ -218,6 +218,7 @@ struct air_ctx {
+    bool imageblock_aliased;    /* the explicit imageblock is the tile's color attachments (air_tile_copies) */
+    unsigned target_slot[8];    /* the image slot of each of them, one more than it; 0: none yet */
+    unsigned imageblock_base;   /* where the explicit imageblock starts in threadgroup memory */
++   nir_def *patch, *patch_head, *patch_uv; /* a post-tessellation vertex function's (load_patch) */
+    nir_def *cell;              /* a fragment function: its pixel's offset in the pass's explicit imageblock (AIR_CELLS_BUFFER) */
+ 
+    /* The values a callee being translated takes from its caller beyond its arguments
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -1535,53 +1535,15 @@ air_group_threads(struct air_ctx *c)
+                                 .base = AIR_GROUP_THREADS_INPUT, .range = 12);
+ }
+ 
+-/* [[position_in_patch]] of the vertex this invocation is, on the grid a patch is drawn as.
+- *
+- * A quad: vertex v is corner v % 6 of cell v / 6, the cells row by row, the two triangles of a
+- * cell (0,0) (1,0) (1,1) and (0,0) (1,1) (0,1) -- the corner's x and y are bits of 0x16 and
+- * 0x34 -- and the point is (cell + corner) / N, a float2 in [0, 1]^2 as Metal's quad domain is.
+- *
+- * A triangle: triangle t of N^2, row r = floor(sqrt(t)) holding 2r + 1 of them, the even ones
+- * pointing up and the odd ones down; grid point (i, j) (row i, 0 <= j <= i) is the barycentric
+- * (1 - i/N, (i - j)/N, j/N), a float3 that sums to one as Metal's triangle domain does.
+- */
++/* [[position_in_patch]]: a float2, or a triangle's barycentric float3 */
+ static nir_def *
+ position_in_patch(struct air_ctx *c)
+ {
+    nir_builder *b = &c->b;
+-   if (c->info->tess_domain == AIR_TESS_NONE)
+-      return NULL;
+-   nir_def *n = nir_load_kernel_input(b, 1, 32, nir_imm_int(b, 0),
+-                                      .base = AIR_TESS_LEVEL_INPUT, .range = 4);
+-   nir_def *nf = nir_u2f32(b, n);
+-   nir_def *v = nir_load_vertex_id(b);
+-   if (c->info->tess_domain == AIR_TESS_QUAD) {
+-      nir_def *cell = nir_udiv_imm(b, v, 6), *corner = nir_umod_imm(b, v, 6);
+-      nir_def *dx = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, 0x16), corner), 1);
+-      nir_def *dy = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, 0x34), corner), 1);
+-      nir_def *x = nir_iadd(b, nir_umod(b, cell, n), dx);
+-      nir_def *y = nir_iadd(b, nir_udiv(b, cell, n), dy);
+-      return nir_vec2(b, nir_fdiv(b, nir_u2f32(b, x), nf), nir_fdiv(b, nir_u2f32(b, y), nf));
+-   }
+-   nir_def *t = nir_udiv_imm(b, v, 3), *k3 = nir_umod_imm(b, v, 3);
+-   /* floor(sqrt(t)), corrected by one either way: a float's root of an integer this small is
+-    * within one of it */
+-   nir_def *r = nir_f2u32(b, nir_fsqrt(b, nir_u2f32(b, t)));
+-   r = nir_bcsel(b, nir_ult(b, t, nir_imul(b, r, r)), nir_iadd_imm(b, r, -1), r);
+-   nir_def *r1 = nir_iadd_imm(b, r, 1);
+-   r = nir_bcsel(b, nir_uge(b, t, nir_imul(b, r1, r1)), r1, r);
+-   nir_def *k = nir_isub(b, t, nir_imul(b, r, r));
+-   nir_def *half = nir_ushr_imm(b, k, 1);
+-   nir_def *up = nir_ieq_imm(b, nir_iand_imm(b, k, 1), 0);
+-   /* up: (r, h) (r+1, h) (r+1, h+1); down: (r, h) (r+1, h+1) (r, h+1) */
+-   nir_def *k0 = nir_ieq_imm(b, k3, 0), *k1 = nir_ieq_imm(b, k3, 1);
+-   nir_def *i = nir_bcsel(b, k0, r, nir_bcsel(b, k1, nir_iadd_imm(b, r, 1),
+-                                              nir_bcsel(b, up, nir_iadd_imm(b, r, 1), r)));
+-   nir_def *j = nir_bcsel(b, k0, half, nir_bcsel(b, k1, nir_bcsel(b, up, half,
+-                                                                   nir_iadd_imm(b, half, 1)),
+-                                               nir_iadd_imm(b, half, 1)));
+-   nir_def *fi = nir_fdiv(b, nir_u2f32(b, i), nf), *fj = nir_fdiv(b, nir_u2f32(b, j), nf);
+-   return nir_vec3(b, nir_fsub(b, nir_imm_float(b, 1.0), fi), nir_fsub(b, fi, fj), fj);
++   if (!c->patch || c->info->tess_domain == AIR_TESS_QUAD)
++      return c->patch_uv;
++   nir_def *u = nir_channel(b, c->patch_uv, 0), *v = nir_channel(b, c->patch_uv, 1);
++   return nir_vec3(b, u, v, nir_fsub(b, nir_fsub(b, nir_imm_float(b, 1.0), u), v));
+ }
+ 
+ /* the groups of `lanes` that a threadgroup of this size has, the last one perhaps partial */
+@@ -1660,9 +1622,12 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+    case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
+    /* Metal's instance id counts from the base instance, GL's does not */
+    case AIR_SV_INSTANCE_ID:
++      if (c->patch)
++         return nir_channel(&c->b, c->patch, 1);
+       return nir_iadd(&c->b, nir_load_instance_id(&c->b), nir_load_base_instance(&c->b));
+    case AIR_SV_BASE_VERTEX: return nir_load_first_vertex(&c->b);
+-   case AIR_SV_BASE_INSTANCE: return nir_load_base_instance(&c->b);
++   case AIR_SV_BASE_INSTANCE:
++      return c->patch ? nir_channel(&c->b, c->patch_head, 2) : nir_load_base_instance(&c->b);
+    case AIR_SV_FRONT_FACING: return nir_load_front_face(&c->b, 1);
+    case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
+    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
+@@ -1727,12 +1692,8 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
+       return nir_imm_int(&c->b, 0);
+    case AIR_SV_AMPLIFICATION_COUNT:
+       return nir_imm_int(&c->b, 1);
+-   /* A patch is an instance (nir_air.h, AIR_TESS_LEVEL_INPUT), counted from the draw's first
+-    * patch as an instance from its base instance */
+    case AIR_SV_PATCH_ID:
+-      if (c->info->tess_domain == AIR_TESS_NONE)
+-         return NULL;
+-      return nir_iadd(&c->b, nir_load_instance_id(&c->b), nir_load_base_instance(&c->b));
++      return c->patch ? nir_channel(&c->b, c->patch, 0) : NULL;
+    case AIR_SV_POSITION_IN_PATCH:
+       return position_in_patch(c);
+    }
+@@ -1899,6 +1860,32 @@ add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
+    };
+ }
+ 
++/* What a post-tessellation vertex function knows of its vertex, read from AIR_PATCHES_BUFFER where the function starts. Every
++ * such function also passes on its patch's position in the draw, the fragment function's [[primitive_id]]. */
++static void
++load_patch(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
++{
++   nir_builder *b = &c->b;
++   nir_def *buf = nir_imm_int(b, AIR_PATCHES_BUFFER);
++   c->patch_head = nir_load_ssbo(b, 4, 32, buf, nir_imm_int(b, 0), .align_mul = 16);
++   nir_def *at = nir_iadd(b, nir_channel(b, c->patch_head, 0), nir_imul_imm(b, nir_load_vertex_id(b), 12));
++   nir_def *point = nir_load_ssbo(b, 3, 32, buf, at, .align_mul = 4);
++   c->patch_uv = nir_trim_vector(b, point, 2);
++   nir_def *record = nir_iadd(b, nir_channel(b, point, 2), nir_load_instance_id(b));
++   c->patch = nir_load_ssbo(b, 4, 32, buf, nir_iadd_imm(b, nir_imul_imm(b, record, 16), 16), .align_mul = 16);
++   add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, AIR_PATCHES_BUFFER, 0, true, false, ~0u, node);
++   if (*next_varying >= 32)
++      return;
++   const unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
++   nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out, glsl_uint_type(), AIR_PATCH_VARYING);
++   var->data.location = slot;
++   var->data.driver_location = c->nir->num_outputs++;
++   var->data.interpolation = INTERP_MODE_FLAT;
++   c->nir->info.outputs_written |= BITFIELD64_BIT(slot);
++   nir_store_var(b, var, nir_channel(b, c->patch, 3), 1);
++   add_varying(c, AIR_PATCH_VARYING, slot, 1, node);
++}
++
+ /* Metal's `[[stage_in]]` / `[[attribute(n)]]`: a vertex attribute, read out of
+  * a vertex buffer by the fetch hardware rather than computed by the shader.
+  *
+@@ -2024,9 +2011,8 @@ stage_in_format(unsigned format, unsigned *comps, unsigned *bits, char *kind)
+  * the attribute's buffer, which becomes a buffer the kernel reads like any other; the format turns them
+  * into the attribute's type, its missing components (0, 0, 0, 1) as Metal fills them.
+  */
+-/* (and a post-tessellation vertex function's control points: cp_elem is then the control point's
+- * number in the draw and cp_patch the patch's, which a per-control-point and a per-patch step take
+- * in place of the thread's position) */
++/* (and a post-tessellation vertex function's: cp_patch is then its patch and cp_elem the control point's number, NULL for the
++ * patch's own attributes) */
+ static bool
+ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uint64_t loc,
+                const struct air_type *t, nir_def *cp_elem, nir_def *cp_patch, nir_def **out)
+@@ -2053,8 +2039,8 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+       format = fl ? (b == 16 ? (n == 1 ? 53 : 24 + n) : 27 + n) : st->kind == AIR_TYPE_INT ? 35 + n : 31 + n;
+       offset = 0;
+       buffer = 30 - (unsigned)loc;
+-      stride = n * b / 8;
+-      step = cp_elem ? 4 : 5;
++      stride = align(n * (fl && b == 16 ? 16 : 32) / 8, 4);
++      step = cp_elem ? 4 : cp_patch ? 3 : 5;
+       rate = 1;
+    }
+    unsigned comps = 0, bits = 0;
+@@ -2070,11 +2056,13 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+ 
+    /* the element */
+    nir_def *elem;
+-   if (cp_elem) {
+-      if (step != 0 && step != 3 && step != 4)
+-         return air_error(c, "interface: a control point's attribute %u stepped by MTLVertexStepFunction "
++   if (cp_patch) {
++      if (step != 0 && step != 2 && step != 3 && (step != 4 || !cp_elem))
++         return air_error(c, "interface: a patch's attribute %u stepped by MTLVertexStepFunction "
+                              "%u, which a patch has no meaning for", (unsigned)loc, step);
+-      elem = step == 4 ? cp_elem : step == 3 ? cp_patch : nir_imm_int(&c->b, 0);
++      nir_def *base = nir_channel(&c->b, c->patch_head, 2);
++      nir_def *instance = nir_iadd(&c->b, base, nir_udiv_imm(&c->b, nir_isub(&c->b, nir_channel(&c->b, c->patch, 1), base), rate));
++      elem = step == 4 ? cp_elem : step == 3 ? cp_patch : step == 2 ? instance : nir_imm_int(&c->b, 0);
+    } else {
+    /* clamped to the region's last element, from its origin on */
+    nir_def *region = nir_load_kernel_input(&c->b, 4, 32, nir_imm_int(&c->b, 0),
+@@ -2108,8 +2096,6 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+          return false;
+    }
+    }
+-   (void)rate;   /* (the rate divides a per-instance step, which neither stage here has got) */
+-
+    /* the words the element's bytes are in, loaded and taken apart */
+    nir_def *addr = nir_iadd_imm(&c->b, nir_imul_imm(&c->b, elem, stride), offset);
+    unsigned words = DIV_ROUND_UP(bytes, 4);
+@@ -2122,7 +2108,7 @@ stage_in_value(struct air_ctx *c, const struct air_md *node, unsigned param, uin
+                                                             nir_imm_int(&c->b, bits));
+       switch (kind) {
+       case 'f': v[k] = x; break;
+-      case 'h': v[k] = nir_channel(&c->b, nir_unpack_half_2x16(&c->b, x), 0); break;
++      case 'h': v[k] = nir_f2f32(&c->b, nir_u2u16(&c->b, x)); break;
+       case 'u': v[k] = x; break;
+       case 'i': v[k] = bits == 32 ? x : nir_ibitfield_extract(&c->b, w, nir_imm_int(&c->b, bit % 32),
+                                                                 nir_imm_int(&c->b, bits)); break;
+@@ -2187,8 +2173,8 @@ module_reads_ptr_from_local(const struct air_module *m)
+ }
+ 
+ /* A call of the control-point function (above): control point k of this patch, its attributes read
+- * as a [[stage_in]] is -- the k-th of the draw's control points counted from the patch's first, the
+- * patch an instance (AIR_SV_PATCH_ID) -- and handed back as the struct the function returns. */
++ * as a [[stage_in]] is -- the k-th of the draw's control points counted from the patch's first, or
++ * the one its index list names -- and handed back as the struct the function returns. */
+ bool
+ air_control_point_call(struct air_ctx *c, const struct air_inst *in)
+ {
+@@ -2200,9 +2186,15 @@ air_control_point_call(struct air_ctx *c, const struct air_inst *in)
+    nir_def *k = air_get_ssa(c, in->operands[1]);
+    if (!k)
+       return false;
+-   nir_def *patch = nir_iadd(&c->b, nir_load_instance_id(&c->b), nir_load_base_instance(&c->b));
+-   nir_def *elem = nir_iadd(&c->b, nir_imul_imm(&c->b, patch, MAX2(c->info->tess_control_points, 1)),
+-                            nir_u2u32(&c->b, k));
++   if (!c->patch)
++      return air_error(c, "interface: control points outside a post-tessellation vertex function");
++   nir_builder *b = &c->b;
++   nir_def *patch = nir_channel(b, c->patch, 0), *list = nir_channel(b, c->patch, 2);
++   k = nir_u2u32(b, k);
++   nir_def *listed = nir_load_ssbo(b, 1, 32, nir_imm_int(b, AIR_PATCHES_BUFFER),
++                                   nir_iadd(b, list, nir_imul_imm(b, k, 4)), .align_mul = 4);
++   nir_def *elem = nir_bcsel(b, nir_ieq_imm(b, list, 0),
++                             nir_iadd(b, nir_imul(b, patch, nir_channel(b, c->patch_head, 1)), k), listed);
+    struct air_val *v = rt->kind == AIR_TYPE_STRUCT ? air_val_agg(c, n) : NULL;
+    for (unsigned i = 0; i < n; i++) {
+       uint64_t loc = 0;
+@@ -4304,6 +4296,16 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       return true;
+    }
+ 
++   if (md_key(node, "air.patch_input") >= 0 && c->patch) {
++      uint64_t loc = 0;
++      nir_def *val;
++      md_key_int(node, "air.location_index", &loc);
++      if (!stage_in_value(c, node, param, loc, t, NULL, nir_channel(&c->b, c->patch, 0), &val))
++         return false;
++      c->params[param] = air_val_ssa(c, val);
++      return true;
++   }
++
+    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||
+        md_key(node, "air.stage_in") >= 0) {
+       /* A vertex attribute and an interpolated varying are two different things
+@@ -8942,6 +8944,8 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+          uint64_t cp = 0;
+          md_key_int(pn, "air.patch_control_point", &cp);
+          c.info->tess_control_points = (unsigned)cp;
++         if (!c.error[0])
++            load_patch(&c, pn, &next_out_varying);
+       }
+    }
+ 
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -192,12 +192,6 @@ struct air_varying {
+ /* A compute dispatch's stage-in region (-setStageInRegion:), a uvec4 replaced the same way: the origin's x and y, then
+  * the size's less one, which is ~0 for a size of 0 and clamps nothing. */
+ #define AIR_STAGE_IN_REGION_INPUT 0x7b90
+-/* A post-tessellation vertex function's subdivision: the patch is drawn as an N x N grid of
+- * quads (N^2 triangles for a triangle patch), N a kernel input at this .base that a runtime
+- * folds in when it compiles, and [[position_in_patch]] is the grid point the vertex index
+- * names. No tessellator: the factors do not shape the grid (Documentation/metal-glass.md). */
+-#define AIR_TESS_LEVEL_INPUT 0x7c00
+-
+ /* Whether two buffer arguments are one buffer (MPS compares its source and destination to
+  * work in place): two words per Metal buffer index at this .base, the first equal for two
+  * indices bound to the same buffer and the second the byte offset it is bound at, which a
+@@ -261,8 +255,8 @@ struct air_shader_info {
+    uint32_t threadgroup_buffers;
+ 
+    /* A post-tessellation vertex function (air.patch on the entry point): its patch's shape
+-    * and control points. A runtime draws each patch as an instance of
+-    * air_tess_vertices(domain, N) vertices, triangles, and [[patch_id]] is the instance. */
++    * and control points (0: as many as the draw says). A runtime draws its triangles with
++    * AIR_PATCHES_BUFFER bound. */
+    enum air_tess_domain tess_domain;
+    unsigned tess_control_points;
+ 
+@@ -297,14 +291,6 @@ struct air_shader_info {
+    const char **notes;
+ };
+ 
+-/* the vertices a patch is drawn with at a subdivision of n: two triangles a cell of an n x n
+- * grid for a quad, n^2 triangles for a triangle */
+-static inline unsigned
+-air_tess_vertices(enum air_tess_domain domain, unsigned n)
+-{
+-   return domain == AIR_TESS_QUAD ? 6 * n * n : domain == AIR_TESS_TRIANGLE ? 3 * n * n : 0;
+-}
+-
+ /* -- the translator --------------------------------------------------------- */
+ 
+ struct air_constant_value {
+@@ -342,6 +328,14 @@ struct air_stage_in {
+  * pixel, 0), then the pixels by rows. */
+ #define AIR_CELLS_BUFFER 31u
+ 
++/* The device buffer of a post-tessellation vertex function, which the runtime makes for each draw. Words: the byte offset of the
++ * points, the control points of a patch, the base instance, 0; from byte 16 on four for each patch of each instance: its
++ * [[patch_id]], its [[instance_id]], the byte offset of its control points' indices (0: they count up from patch * points) and
++ * its position in the draw; then the points: u, v and a patch's number. A vertex ID is a point, and the instance is added to
++ * its patch's number. */
++#define AIR_PATCHES_BUFFER 31u
++#define AIR_PATCH_VARYING "air.malum_patch"
++
+ struct air_tile {
+    uint8_t bytes[8];    /* a pixel of each color attachment; 0: there is none */
+    uint8_t srgb;        /* a bit per attachment with an sRGB format */

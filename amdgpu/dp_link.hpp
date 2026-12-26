@@ -65,7 +65,7 @@ struct DpSink {
     uint8_t rate = 0, lanes = 0;     // the fastest link: `rate` in steps of 0.27 Gbit/s a lane
     uint8_t pattern = 2;             // the training pattern for the second phase
     bool spread = false;
-    uint32_t settleUs = 400;         // between two looks at the second phase
+    uint32_t clockUs = 100, settleUs = 400; // before a look at the link in the first phase, and in the second
     bool adapter = false;            // an active one, to HDMI, DVI or VGA
     bool monitor = true;             // there is one behind the adapter
     bool hdmi = false;               // the adapter can send HDMI, not only DVI
@@ -87,7 +87,10 @@ inline bool dp_read_sink(const DpChannel &c, DpSink &s) {
     if (s.revision < 0x10 || !s.rate || (s.lanes != 1 && s.lanes != 2 && s.lanes != 4)) return false;
     s.spread = d[3] & 1;
     s.pattern = d[3] & 0x80 ? 4 : d[2] & 0x40 ? 3 : 2;
-    if (d[14] & 0x7f) s.settleUs = std::min(d[14] & 0x7f, 4) * 4000u;
+    if (const uint8_t n = d[14] & 0x7f; n && s.revision >= 0x12) {
+        s.settleUs = n < 5 ? n * 4000u : n == 5 ? 32000 : n == 6 ? 64000 : 400;
+        s.clockUs = std::min<uint32_t>(n, 16) * 4000;
+    }
     if (!(d[5] & 1)) return true;
     s.adapter = true;
     uint8_t port[4] = {}, count = 0;
@@ -145,7 +148,7 @@ inline bool dp_train_once(const DpChannel &c, const DpSink &s, const DpPhy &phy,
     if (!phy.drive(set) || !tell(0x21)) return false; // not scrambled
     bool locked = false;
     for (unsigned round = 0, same = 0; round < 10; ++round) {
-        c.wait(100);
+        c.wait(s.clockUs);
         if (!dp_read(c, 0x202, status, sizeof status)) return false;
         if ((locked = dp_lanes_have(status, lanes, 1))) break;
         const uint8_t next = asked();
@@ -170,24 +173,29 @@ inline bool dp_train_once(const DpChannel &c, const DpSink &s, const DpPhy &phy,
 }
 
 // Trains the slowest link that carries `khz`, on as many lanes as there are; if that fails, the next faster or narrower.
+// Up to four times, as Linux does, with the monitor asleep and the link off for a while in between: another RX 9070 XT
+// driver needed a second attempt in each of its first tests with a 4K monitor (RX4Darwin/AMDRadeonRDNA4, docs/todo-dptest.md).
 inline bool dp_train(const DpChannel &c, const DpSink &s, const DpPhy &phy, uint32_t khz, DpLink &out) {
     if (khz > dp_capacity(s.rate, s.lanes))
         return printf("The monitor's link does not carry %.2f MHz\n", khz / 1000.0), false;
-    if (!dp_write(c, 0x600, uint8_t(1))) printf("The monitor does not wake up\n"); // SET_POWER: D0
-    c.wait(1000);
-    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    for (unsigned attempt = 0; attempt < 4; ++attempt)
         for (const uint8_t rate : kDpRates)
             for (uint8_t lanes = s.lanes; lanes && rate <= s.rate; lanes /= 2) {
                 if (khz > dp_capacity(rate, lanes)) continue;
                 printf("  DisplayPort link: %u lanes at %.2f Gbit/s\n", lanes, rate * 0.27);
+                if (!dp_write(c, 0x600, uint8_t(1))) printf("The monitor does not wake up\n"); // SET_POWER: D0
+                c.wait(1000);
                 bool answered;
                 bool ok = dp_train_once(c, s, phy, rate, lanes);
                 phy.send(0); // idle, before the monitor leaves the training
                 ok = dp_write(c, 0x102, uint8_t(0)) && ok;
                 if (ok) c.wait(5000), ok = dp_link_ok(c, answered);
                 if (ok) return out = {rate, lanes}, true;
+                dp_write(c, 0x600, uint8_t(2)); // D3
                 phy.off();
+                c.wait(100000 + attempt * 50000);
             }
+    dp_write(c, 0x600, uint8_t(1)); // awake, so that it can be asked again
     return printf("The DisplayPort link does NOT train\n"), false;
 }
 

@@ -1,4 +1,4 @@
-Fold aligned integer byte reductions after loop unrolling in Mesa 26.3.2.
+Fold aligned integer byte reductions after loop unrolling in Mesa 26.3.3.
 
 --- a/src/broadcom/compiler/nir_to_vir.c
 +++ b/src/broadcom/compiler/nir_to_vir.c

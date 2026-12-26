@@ -1,0 +1,709 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -4643,6 +4643,21 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+       if (t->kind != AIR_VAL_PTR || t->ptr.class != AIR_PTR_TEXTURE)
+          return air_error(c, "intrinsic: air.is_null_texture of something that is not "
+                              "a resolved texture");
++      /* out of a buffer of handles: the app wrote it, or a zero */
++      for (unsigned i = 0; i < c->num_argbufs; i++)
++         for (unsigned k = 0; c->argbufs[i].raw && k < c->argbufs[i].num_members; k++) {
++            const struct air_argbuf_member *m = &c->argbufs[i].members[k];
++            if (m->index != t->ptr.binding || m->kind == AIR_RESOURCE_SAMPLER)
++               continue;
++            static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++            static const struct air_type pair = { .kind = AIR_TYPE_VECTOR, .count = 2, .elem = &u32 };
++            struct air_ptr p = { .class = AIR_PTR_ARGBUF, .binding = i, .offset = nir_imm_int(&c->b, (int)m->offset) };
++            nir_def *v = air_load_ptr(c, p, &pair, 8);
++            if (!v)
++               return false;
++            air_set(c, &in->base, air_val_ssa(c, nir_ball(&c->b, nir_ieq_imm(&c->b, v, 0))));
++            return true;
++         }
+       air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b,
+                                                         t->ptr.binding == AIR_NULL_BINDING)));
+       return true;
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -2754,6 +2754,28 @@ buffers_of(const struct air_shader_info *info, bool written)
+    return mask;
+ }
+ 
++static unsigned
++handles_of(const struct air_shader_info *info, struct rwa_handle *out, unsigned most)
++{
++   unsigned n = 0;
++   for (unsigned i = 0; i < info->num_resources; i++) {
++      const struct air_resource *r = &info->resources[i];
++      if (!r->argbuf_place)
++         continue;
++      if (n < most)
++         out[n] = (struct rwa_handle){ .buffer = r->argbuf_set, .offset = r->argbuf_place - 1, .member = r->argbuf_id,
++                                       .sampler = r->kind == AIR_RESOURCE_SAMPLER, .write = r->write };
++      n++;
++   }
++   return MIN2(n, most);
++}
++
++unsigned
++rwa_compute_handles(const struct rwa_compute *compute, struct rwa_handle *out, unsigned most)
++{
++   return handles_of(&compute->info, out, most);
++}
++
+ unsigned
+ rwa_compute_buffers(const struct rwa_compute *compute, int written)
+ {
+@@ -10155,6 +10177,14 @@ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *w
+    return cso;
+ }
+ 
++unsigned
++rwa_render_handles(const struct rwa_render *render, int fragment, struct rwa_handle *out, unsigned most)
++{
++   if (!fragment && render->generated_vertex)
++      return 0;
++   return handles_of(fragment ? &render->finfo : &render->vinfo, out, most);
++}
++
+ unsigned
+ rwa_render_buffers(const struct rwa_render *render, int fragment, int written)
+ {
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -151,6 +151,14 @@ struct rwa_render;
+ /* the buffer indices a pipeline's shader uses, or with `written` those it writes, one bit each */
+ unsigned rwa_compute_buffers(const struct rwa_compute *compute, int written);
+ unsigned rwa_render_buffers(const struct rwa_render *render, int fragment, int written);
++/* The textures and samplers that a shader takes out of a buffer that doesn't say what is in it (`constant void *`): the app
++ * wrote their gpuResourceIDs there itself. Whoever knows the IDs encodes each as `member` before the draw. */
++struct rwa_handle {
++	unsigned buffer, offset, member;
++	int sampler, write;
++};
++unsigned rwa_compute_handles(const struct rwa_compute *compute, struct rwa_handle *out, unsigned most);
++unsigned rwa_render_handles(const struct rwa_render *render, int fragment, struct rwa_handle *out, unsigned most);
+ /* the bytes it keeps for a pixel in its pass's explicit imageblock, which is its device buffer AIR_CELLS_BUFFER (nir_air.h) */
+ unsigned rwa_compute_cell_bytes(const struct rwa_compute *compute);
+ unsigned rwa_render_cell_bytes(const struct rwa_render *render);
+--- a/air_module.c
++++ b/air_module.c
+@@ -2219,6 +2219,327 @@ strtab_name(struct reader *r, uint64_t off, uint64_t size)
+    return ralloc_strndup(r->m, (const char *)r->strtab + off, size);
+ }
+ 
++/* ---- structs that hold pointers, taken apart ----
++ * A pointer is no number for the translator, so neither a phi nor a call can carry a struct with one in it. A phi of such a
++ * struct becomes a phi of each member, and a call of a one-block function that returns such a struct becomes its body. */
++static bool
++holds_pointer(const struct air_type *t)
++{
++   if (t->kind == AIR_TYPE_POINTER)
++      return true;
++   if (t->kind == AIR_TYPE_ARRAY)
++      return t->count && holds_pointer(t->elem);
++   for (unsigned i = 0; t->kind == AIR_TYPE_STRUCT && i < t->num_members; i++)
++      if (holds_pointer(t->members[i]))
++         return true;
++   return false;
++}
++
++static void
++replace_value(struct air_function *f, const struct air_value *from, struct air_value *to)
++{
++   for (unsigned b = 0; b < f->num_blocks; b++)
++      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++         struct air_inst *in = f->blocks[b].insts[i];
++         for (unsigned k = 0; k < in->num_operands; k++)
++            if (in->operands[k] == from)
++               in->operands[k] = to;
++      }
++}
++
++/* room for n instructions at `at` of the block */
++static struct air_inst **
++open_block(struct air_module *m, struct air_block *b, unsigned at, unsigned n)
++{
++   struct air_inst **insts = ralloc_array(m, struct air_inst *, b->num_insts + n);
++   memcpy(insts, b->insts, at * sizeof(*insts));
++   memcpy(insts + at + n, b->insts + at, (b->num_insts - at) * sizeof(*insts));
++   b->insts = insts;
++   b->num_insts = b->cap_insts = b->num_insts + n;
++   return insts + at;
++}
++
++static struct air_inst *
++make_inst(struct air_module *m, struct air_function *f, struct air_block *b, enum air_opcode op, const struct air_type *type,
++         unsigned num_operands)
++{
++   struct air_inst *in = rzalloc(m, struct air_inst);
++   in->base = (struct air_value){ .kind = AIR_VALUE_INSTRUCTION, .type = type, .id = f->num_values++ };
++   in->op = op;
++   in->parent = b;
++   in->num_operands = num_operands;
++   in->operands = rzalloc_array(m, struct air_value *, num_operands);
++   return in;
++}
++
++/* the members, through structs in structs: `path` has the indices, 8 at most */
++struct leaf { const struct air_type *type; unsigned depth; uint32_t path[8]; };
++static unsigned
++leaves_of(const struct air_type *t, struct leaf *out, unsigned n, struct leaf at)
++{
++   if (t->kind == AIR_TYPE_STRUCT && at.depth < 8) {
++      at.depth++;
++      for (unsigned i = 0; i < t->num_members; i++) {
++         at.path[at.depth - 1] = i;
++         n = leaves_of(t->members[i], out, n, at);
++      }
++      return n;
++   }
++   if (n < 32) {
++      at.type = t;
++      out[n] = at;
++   }
++   return n + 1;
++}
++
++static void
++split_phi(struct air_module *m, struct air_function *f, struct air_block *b, unsigned at)
++{
++   struct air_inst *phi = b->insts[at];
++   struct leaf leaf[32];
++   const unsigned n = leaves_of(phi->base.type, leaf, 0, (struct leaf){ 0 });
++   if (!n || n > 32)
++      return;
++   for (unsigned k = 0; k < phi->num_operands; k++)
++      if (!phi->targets[k] || !phi->targets[k]->num_insts)
++         return;
++   struct air_inst *part[32];
++   for (unsigned l = 0; l < n; l++) {
++      part[l] = make_inst(m, f, b, AIR_OP_PHI, leaf[l].type, phi->num_operands);
++      part[l]->num_targets = phi->num_targets;
++      part[l]->targets = phi->targets;
++   }
++   for (unsigned k = 0; k < phi->num_operands; k++) {
++      struct air_block *from = phi->targets[k];
++      struct air_inst **to = open_block(m, from, from->num_insts - 1, n);
++      for (unsigned l = 0; l < n; l++) {
++         struct air_inst *x = to[l] = make_inst(m, f, from, AIR_OP_EXTRACTVAL, leaf[l].type, 1);
++         x->operands[0] = phi->operands[k];
++         x->num_indices = leaf[l].depth;
++         x->indices = ralloc_memdup(m, leaf[l].path, sizeof(leaf[l].path));
++         part[l]->operands[k] = &x->base;
++      }
++   }
++   /* (a block that is its own predecessor has grown, at its end) */
++   struct air_inst **to = open_block(m, b, at, n - 1);
++   memcpy(to, part, n * sizeof(*part));
++   unsigned after = at + n;
++   while (after < b->num_insts && b->insts[after]->op == AIR_OP_PHI)
++      after++;
++   struct air_constant *none = rzalloc(m, struct air_constant);
++   none->base = (struct air_value){ .kind = AIR_VALUE_CONSTANT, .type = phi->base.type };
++   none->ckind = AIR_CONST_POISON;
++   struct air_value *whole = &none->base;
++   to = open_block(m, b, after, n);
++   for (unsigned l = 0; l < n; l++) {
++      struct air_inst *x = to[l] = make_inst(m, f, b, AIR_OP_INSERTVAL, phi->base.type, 2);
++      x->operands[0] = whole;
++      x->operands[1] = &part[l]->base;
++      x->num_indices = leaf[l].depth;
++      x->indices = ralloc_memdup(m, leaf[l].path, sizeof(leaf[l].path));
++      whole = &x->base;
++   }
++   replace_value(f, &phi->base, whole);
++}
++
++static bool
++inline_call(struct air_module *m, struct air_function *f, struct air_block *b, unsigned at)
++{
++   struct air_inst *call = b->insts[at];
++   const struct air_function *g = NULL;
++   for (unsigned i = 0; i < m->num_functions; i++)
++      if (&m->functions[i]->base == call->operands[0])
++         g = m->functions[i];
++   if (!g || g == f || g->num_blocks != 1 || call->num_operands != g->num_args + 1)
++      return false;
++   const struct air_block *body = &g->blocks[0];
++   const unsigned n = body->num_insts - 1;
++   const struct air_inst *ret = body->insts[n];
++   if (ret->op != AIR_OP_RET || ret->num_operands != 1)
++      return false;
++   for (unsigned i = 0; i < n; i++)
++      if (body->insts[i]->op == AIR_OP_CALL || body->insts[i]->op == AIR_OP_ALLOCA || body->insts[i]->op == AIR_OP_PHI)
++         return false;
++   struct air_inst **copy = ralloc_array(m, struct air_inst *, n + 1);
++   struct air_value *result = ret->operands[0];
++#define MAPPED(v) do { \
++      if ((v)->kind == AIR_VALUE_ARGUMENT) \
++         (v) = call->operands[1 + ((v) - g->args)]; \
++      else if ((v)->kind == AIR_VALUE_INSTRUCTION) \
++         for (unsigned j = 0; j < n; j++) \
++            if (&body->insts[j]->base == (v)) { \
++               (v) = &copy[j]->base; \
++               break; \
++            } \
++   } while (0)
++   for (unsigned i = 0; i < n; i++) {
++      copy[i] = make_inst(m, f, b, body->insts[i]->op, body->insts[i]->base.type, body->insts[i]->num_operands);
++      const struct air_value base = copy[i]->base;
++      struct air_value **operands = copy[i]->operands;
++      *copy[i] = *body->insts[i];
++      copy[i]->base = base;
++      copy[i]->parent = b;
++      copy[i]->operands = operands;
++      for (unsigned k = 0; k < copy[i]->num_operands; k++) {
++         operands[k] = body->insts[i]->operands[k];
++         MAPPED(operands[k]);
++      }
++   }
++   MAPPED(result);
++#undef MAPPED
++   replace_value(f, &call->base, result);
++   b->num_insts--;
++   memmove(b->insts + at, b->insts + at + 1, (b->num_insts - at) * sizeof(*b->insts));
++   memcpy(open_block(m, b, at, n), copy, n * sizeof(*copy));
++   return true;
++}
++
++/* what an insertvalue chain put at a place, or NULL */
++static struct air_value *
++inserted(const struct air_value *v, const uint32_t *idx, unsigned n)
++{
++   for (const struct air_inst *in; (in = air_value_as_inst(v)) && in->op == AIR_OP_INSERTVAL;) {
++      const unsigned k = MIN2(in->num_indices, n);
++      if (memcmp(in->indices, idx, k * sizeof(*idx))) {
++         v = in->operands[0];
++         continue;
++      }
++      if (in->num_indices > n)
++         return NULL;
++      if (!(n -= k))
++         return in->operands[1];
++      idx += k;
++      v = in->operands[1];
++   }
++   return NULL;
++}
++
++/* a pointer whose bits are v, or NULL */
++static struct air_value *
++pointer_of(const struct air_value *v, unsigned addrspace)
++{
++   const struct air_inst *in = air_value_as_inst(v);
++   const struct air_constant *k = v->kind == AIR_VALUE_CONSTANT ? (const struct air_constant *)v : NULL;
++   struct air_value *p = NULL;
++   if (in && in->op == AIR_OP_CAST && in->sub == AIR_CAST_PTRTOINT)
++      p = in->operands[0];
++   else if (k && k->ckind == AIR_CONST_EXPR && k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_PTRTOINT)
++      p = k->operands[0];
++   return p && p->type->addrspace == addrspace ? p : NULL;
++}
++
++/* A texture or sampler from an array of them, loaded as a number that phis and selects join with others: makes
++ * the numbers around an inttoptr pointers, if none is used as anything else.
++ */
++static void
++words_to_pointers(struct air_function *f, struct air_inst *cast)
++{
++   const struct air_type *type = cast->base.type;
++   struct air_inst *web[32];
++   unsigned n = 0;
++   bool loads = false;
++#define JOIN(x) do { \
++      struct air_inst *y = (struct air_inst *)(x); \
++      unsigned j = 0; \
++      while (j < n && web[j] != y) \
++         j++; \
++      if (j == ARRAY_SIZE(web)) \
++         return; \
++      if (j == n) \
++         web[n++] = y; \
++   } while (0)
++   if (!air_value_as_inst(cast->operands[0]) || cast->operands[0]->type->bits != 64)
++      return;
++   JOIN(air_value_as_inst(cast->operands[0]));
++   for (unsigned w = 0; w < n; w++) {
++      const struct air_inst *in = web[w];
++      if (in->op == AIR_OP_LOAD) {
++         const struct air_value *p = in->operands[0];
++         for (const struct air_inst *g; (g = air_value_as_inst(p)) && g->op == AIR_OP_GEP;)
++            p = g->operands[0];
++         if (p->kind != AIR_VALUE_ARGUMENT || p->type->addrspace)
++            return;
++         loads = true;
++      } else if (in->op != AIR_OP_PHI && in->op != AIR_OP_SELECT) {
++         return;
++      }
++      for (unsigned k = in->op == AIR_OP_SELECT; in->op != AIR_OP_LOAD && k < in->num_operands; k++)
++         if (!pointer_of(in->operands[k], type->addrspace)) {
++            if (!air_value_as_inst(in->operands[k]))
++               return;
++            JOIN(air_value_as_inst(in->operands[k]));
++         }
++      for (unsigned b = 0; b < f->num_blocks; b++)
++         for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++            const struct air_inst *user = f->blocks[b].insts[i];
++            for (unsigned k = 0; k < user->num_operands; k++) {
++               if (user->operands[k] != &in->base)
++                  continue;
++               if (user->op == AIR_OP_PHI || (user->op == AIR_OP_SELECT && k))
++                  JOIN(user);
++               else if (user->op != AIR_OP_CAST || user->sub != AIR_CAST_INTTOPTR ||
++                        user->base.type->addrspace != type->addrspace)
++                  return;
++            }
++         }
++   }
++#undef JOIN
++   if (!loads)
++      return;
++   for (unsigned w = 0; w < n; w++) {
++      struct air_inst *in = web[w];
++      in->base.type = type;
++      for (unsigned k = in->op == AIR_OP_SELECT; in->op != AIR_OP_LOAD && k < in->num_operands; k++) {
++         struct air_value *p = pointer_of(in->operands[k], type->addrspace);
++         if (p)
++            in->operands[k] = p;
++      }
++   }
++   for (unsigned b = 0; b < f->num_blocks; b++)
++      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++         struct air_inst *user = f->blocks[b].insts[i];
++         if (user->op == AIR_OP_CAST && user->sub == AIR_CAST_INTTOPTR && user->operands[0]->type->kind == AIR_TYPE_POINTER)
++            user->sub = AIR_CAST_BITCAST;
++      }
++}
++
++static void
++take_apart(struct air_module *m)
++{
++   for (unsigned fi = 0; fi < m->num_functions; fi++) {
++      struct air_function *f = m->functions[fi];
++      bool changed = false;
++      for (unsigned b = 0; b < f->num_blocks; b++)
++         for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++            const struct air_inst *in = f->blocks[b].insts[i];
++            if (in->op == AIR_OP_CALL && in->base.type->kind == AIR_TYPE_STRUCT && holds_pointer(in->base.type) &&
++                inline_call(m, f, &f->blocks[b], i)) {
++               changed = true;
++               i--;
++            }
++         }
++      for (unsigned b = 0; b < f->num_blocks; b++)
++         for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++            const struct air_inst *in = f->blocks[b].insts[i];
++            if (in->op == AIR_OP_PHI && in->base.type->kind == AIR_TYPE_STRUCT && holds_pointer(in->base.type))
++               split_phi(m, f, &f->blocks[b], i);
++         }
++      for (unsigned b = 0; b < f->num_blocks; b++)
++         for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++            struct air_inst *in = f->blocks[b].insts[i];
++            if (in->op == AIR_OP_CAST && in->sub == AIR_CAST_INTTOPTR && in->base.type->kind == AIR_TYPE_POINTER)
++               words_to_pointers(f, in);
++         }
++      for (unsigned b = 0; changed && b < f->num_blocks; b++)
++         for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++            const struct air_inst *in = f->blocks[b].insts[i];
++            struct air_value *v = in->op == AIR_OP_EXTRACTVAL ? inserted(in->operands[0], in->indices, in->num_indices) : NULL;
++            if (v)
++               replace_value(f, &in->base, v);
++         }
++   }
++}
++
+ struct air_module *
+ air_module_read(void *mem_ctx, const void *data, size_t size, const char **error)
+ {
+@@ -2307,6 +2628,7 @@ out:
+       ralloc_free(m);
+       return NULL;
+    }
++   take_apart(m);
+    if (error)
+       *error = NULL;
+    return m;
+--- a/air_private.h
++++ b/air_private.h
+@@ -145,6 +145,7 @@ struct air_argbuf_member {
+ };
+ 
+ struct air_argbuf {
++   bool raw;               /* found by raw_argument_buffer */
+    unsigned metal_index;   /* the SET's own Metal [[buffer(n)]] */
+    unsigned size;          /* air.buffer_size: eight bytes per member */
+    unsigned param;         /* the entry point's parameter the set arrives as */
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -828,6 +828,13 @@ air_get_ssa(struct air_ctx *c, const struct air_value *v)
+    struct air_val *val = air_get(c, v);
+    if (!val)
+       return NULL;
++   /* a pointer cast to an integer, for the distance from another one: every buffer has a made-up address */
++   if (val->kind == AIR_VAL_PTR && v->type->kind == AIR_TYPE_INT && v->type->bits >= 32 &&
++       (val->ptr.class == AIR_PTR_SSBO || val->ptr.class == AIR_PTR_UBO)) {
++      const uint64_t base = (val->ptr.class == AIR_PTR_UBO ? 2ull : 1ull) << 36 | (uint64_t)val->ptr.binding << 28;
++      nir_def *at = val->ptr.offset ? nir_u2u64(&c->b, val->ptr.offset) : nir_imm_int64(&c->b, 0);
++      return nir_u2uN(&c->b, nir_iadd_imm(&c->b, at, base), air_nir_bit_size(c, v->type));
++   }
+    if (val->kind != AIR_VAL_SSA) {
+       air_error(c, "instruction: %s where a number belongs",
+                 val->kind == AIR_VAL_PTR ? "a pointer" :
+@@ -970,6 +977,14 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
+       if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_BITCAST &&
+           k->base.type->kind == AIR_TYPE_POINTER)
+          return air_get(c, k->operands[0]);
++      /* a place in threadgroup memory by its number */
++      if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_INTTOPTR && k->base.type->kind == AIR_TYPE_POINTER &&
++          k->base.type->addrspace == 3) {
++         uint64_t at = 0;
++         if (air_const_uint(k->operands[0], &at))
++            return air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SHARED, .offset = nir_imm_int(&c->b, (int)at),
++                                                    .pointee = k->base.type->elem });
++      }
+       /* ... and a constant getelementptr, which the GL-on-Metal vertex shaders
+        * use to name the first element of a module array
+        * (`getelementptr inbounds ([2 x <4 x float>], ptr @g, i64 0, i64 0)`).
+@@ -3247,6 +3262,181 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
+    return true;
+ }
+ 
++/* ---- a buffer of handles that says nothing of them: `constant void *` ----
++ * Metal 3 lets an app write a texture's or a sampler's gpuResourceID into any buffer. What each handle is shows in the
++ * functions that take it, so such a buffer becomes an argument buffer with a member for every place, known while
++ * translating, that a texture or a sampler comes from. */
++static struct air_md *
++md_new_string(struct air_ctx *c, const char *text)
++{
++   struct air_md *md = rzalloc(c->mem_ctx, struct air_md);
++   md->kind = AIR_MD_STRING;
++   md->str = text;
++   md->len = (unsigned)strlen(text);
++   return md;
++}
++
++/* texture2d<float, read> for air.read_texture_2d.v4f32; and whether it writes */
++static const char *
++handle_type(struct air_ctx *c, const char *fn, bool *write)
++{
++   const char *dim = strstr(fn, "_texture_"), *depth = strstr(fn, "_depth_");
++   if (!dim && !depth)
++      return NULL;
++   const char *from = depth ? depth + 7 : dim + 9;
++   const char *of = strchr(from, '.');
++   const int n = of ? (int)(of - from) : (int)strlen(from);
++   const char *elem = "float";
++   if (of && strstr(of, "i32"))
++      elem = strstr(of, "s.") ? "int" : "uint";
++   else if (of && strstr(of, "i16"))
++      elem = strstr(of, "s.") ? "short" : "ushort";
++   else if (of && strstr(of, "f16"))
++      elem = "half";
++   *write = !strncmp(fn, "air.write", 9) || !strncmp(fn, "air.atomic", 10) || !strncmp(fn, "air.fence", 9);
++   return ralloc_asprintf(c->mem_ctx, "%s%.*s<%s, ", depth ? "depth" : "texture", n, from, elem);
++}
++
++static void
++raw_member(struct air_ctx *c, struct air_argbuf *ab, uint64_t at, bool sampler, unsigned addrspace, const char *type,
++           bool write, bool says)
++{
++   unsigned k = 0;
++   while (k < ab->num_members && ab->members[k].offset != at)
++      k++;
++   if (k == ab->num_members) {
++      ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ++ab->num_members);
++      ab->members[k] = (struct air_argbuf_member) {
++         .offset = at, .kind = sampler ? AIR_RESOURCE_SAMPLER : AIR_RESOURCE_TEXTURE, .metal_id = (unsigned)(at / 8),
++         .index = ~0u, .addrspace = addrspace, .read = true, .name = ab->name, .type_name = type,
++      };
++   }
++   struct air_argbuf_member *m = &ab->members[k];
++   if (says)
++      m->type_name = type;
++   m->write |= write;
++   if (m->write && m->kind == AIR_RESOURCE_TEXTURE)
++      m->kind = AIR_RESOURCE_IMAGE;
++}
++
++/* the bytes a GEP adds, where they are constant */
++static bool
++gep_bytes(struct air_ctx *c, const struct air_inst *in, uint64_t *out)
++{
++   const struct air_type *t = in->aux_type;
++   for (unsigned i = 1; i < in->num_operands; i++) {
++      uint64_t k;
++      if (!air_const_uint(in->operands[i], &k))
++         return false;
++      if (i == 1) {
++         *out += k * air_type_alloc_size(c->m, t);
++      } else if (t->kind == AIR_TYPE_STRUCT && k < t->num_members) {
++         *out += air_struct_member_offset(c->m, t, (unsigned)k);
++         t = t->members[k];
++      } else if (t->kind == AIR_TYPE_ARRAY) {
++         t = t->elem;
++         *out += k * air_type_alloc_size(c->m, t);
++      } else {
++         return false;
++      }
++   }
++   return true;
++}
++
++/* the loads that a handle comes from, through phis and selects: `came` has the place of each, plus one */
++static unsigned
++handle_places(struct hash_table_u64 *came, const struct air_value *v, uint64_t *out, unsigned n, unsigned depth)
++{
++   const uint64_t at = (uintptr_t)_mesa_hash_table_u64_search(came, (uintptr_t)v);
++   const struct air_inst *in = air_value_as_inst(v);
++   if (at && n < 16)
++      out[n++] = at - 1;
++   if (at || !in || !depth || (in->op != AIR_OP_PHI && in->op != AIR_OP_SELECT && in->op != AIR_OP_CAST))
++      return n;
++   for (unsigned i = in->op == AIR_OP_SELECT; i < in->num_operands; i++)
++      n = handle_places(came, in->operands[i], out, n, depth - 1);
++   return n;
++}
++
++static bool
++raw_argument_buffer(struct air_ctx *c, unsigned param, unsigned index, bool device)
++{
++   const struct air_function *f = c->fn;
++   struct air_argbuf ab = { .metal_index = index, .param = param, .has_values = true, .data_device = device, .raw = true,
++                            .name = "handles" };
++   /* values by their pointer: where in the buffer a pointer points, plus one, and where a handle came from */
++   struct hash_table_u64 *points = _mesa_hash_table_u64_create(c->mem_ctx), *came = _mesa_hash_table_u64_create(c->mem_ctx);
++#define AT(table, v) ((uintptr_t)_mesa_hash_table_u64_search(table, (uintptr_t)(v)))
++#define PUT(table, v, at) _mesa_hash_table_u64_insert(table, (uintptr_t)(v), (void *)(uintptr_t)(at))
++   PUT(points, &f->args[param], 1);
++   for (unsigned b = 0; b < f->num_blocks; b++)
++      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++         const struct air_inst *in = f->blocks[b].insts[i];
++         uint64_t at = in->num_operands ? AT(points, in->operands[0]) : 0;
++         if (at && in->op == AIR_OP_CAST) {
++            PUT(points, &in->base, at);
++         } else if (at && in->op == AIR_OP_GEP && gep_bytes(c, in, &at)) {
++            PUT(points, &in->base, at);
++         } else if (at && in->op == AIR_OP_LOAD && in->base.type->kind == AIR_TYPE_POINTER && at % 8 == 1) {
++            PUT(came, &in->base, at);
++         }
++      }
++   /* (in a second round: a loop's phi comes before the load) */
++   for (unsigned b = 0; b < f->num_blocks; b++)
++      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++         const struct air_inst *in = f->blocks[b].insts[i];
++         const char *fn = in->op == AIR_OP_CALL ? in->operands[0]->name : NULL;
++         for (unsigned k = 1; fn && k < in->num_operands; k++) {
++            uint64_t from[16];
++            for (unsigned n = in->operands[k]->type->kind == AIR_TYPE_POINTER ? handle_places(came, in->operands[k], from, 0, 6) : 0;
++                 n-- > 0;) {
++               bool write = false;
++               const char *type = handle_type(c, fn, &write);
++               if (type)
++                  raw_member(c, &ab, from[n], k == 2, in->operands[k]->type->addrspace, k == 2 ? "sampler" : type, write,
++                             strchr(type, '.') == NULL && strstr(fn, ".v4"));
++            }
++         }
++      }
++#undef AT
++#undef PUT
++   _mesa_hash_table_u64_destroy(points);
++   _mesa_hash_table_u64_destroy(came);
++   if (!ab.num_members)
++      return false;
++   for (unsigned k = 0; k < ab.num_members; k++) {
++      struct air_argbuf_member *m = &ab.members[k];
++      const bool sampler = m->kind == AIR_RESOURCE_SAMPLER;
++      if (!sampler)
++         m->type_name = ralloc_asprintf(c->mem_ctx, "%s%s>", m->type_name, m->write ? "read_write" : "sample");
++      struct air_constant *id = rzalloc(c->mem_ctx, struct air_constant);
++      static const struct air_type i32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++      id->base = (struct air_value){ .kind = AIR_VALUE_CONSTANT, .type = &i32 };
++      id->ckind = AIR_CONST_INT;
++      id->u = m->metal_id;
++      struct air_md *number = rzalloc(c->mem_ctx, struct air_md), *node = rzalloc(c->mem_ctx, struct air_md);
++      number->kind = AIR_MD_VALUE;
++      number->value = &id->base;
++      node->kind = AIR_MD_NODE;
++      node->ops = ralloc_array(c->mem_ctx, struct air_md *, 8);
++      node->ops[node->num_ops++] = md_new_string(c, sampler ? "air.sampler" : "air.texture");
++      node->ops[node->num_ops++] = md_new_string(c, "air.location_index");
++      node->ops[node->num_ops++] = number;
++      if (!sampler)
++         node->ops[node->num_ops++] = md_new_string(c, m->write ? "air.read_write" : "air.sample");
++      node->ops[node->num_ops++] = md_new_string(c, "air.arg_type_name");
++      node->ops[node->num_ops++] = md_new_string(c, m->type_name);
++      m->node = node;
++      ab.size = MAX2(ab.size, (unsigned)m->offset + 8);
++   }
++   c->argbufs = reralloc(c->mem_ctx, c->argbufs, struct air_argbuf, c->num_argbufs + 1);
++   c->argbufs[c->num_argbufs++] = ab;
++   struct air_shader_info *info = c->info;
++   info->argbuf_sets = reralloc(c->mem_ctx, info->argbuf_sets, struct air_argbuf_set_layout, info->num_argbuf_sets + 1);
++   info->argbuf_sets[info->num_argbuf_sets++] = (struct air_argbuf_set_layout){ .set = index, .size = ab.size, .align = 8 };
++   return true;
++}
++
+ /* The flat per-kind index of every member of every argument buffer, and one
+  * air_resource each.
+  *
+@@ -3317,6 +3507,7 @@ allocate_argbuf_indices(struct air_ctx *c)
+             return;   /* add_resource has said why */
+          r->argbuf_set = ab->metal_index;
+          r->argbuf_id = m->metal_id;
++         r->argbuf_place = ab->raw ? (unsigned)m->offset + 1 : 0;
+       }
+    }
+ }
+@@ -4365,6 +4556,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
+       }
+       add_resource(c, rk, index, size, read, write, param, node);
++      if (as != 3 && raw_argument_buffer(c, param, (unsigned)index, as == 1)) {
++         p.class = AIR_PTR_ARGBUF;
++         p.binding = c->num_argbufs - 1;
++      }
+       c->params[param] = air_val_ptr(c, p);
+       return true;
+    }
+@@ -5990,6 +6185,14 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+          air_set(c, &in->base, air_val_ptr(c, h));
+          return true;
+       }
++      /* and so is that of a buffer bound at program scope */
++      if (in->base.type->kind == AIR_TYPE_POINTER && in->operands[0]->kind == AIR_VALUE_GLOBAL &&
++          (p->ptr.class == AIR_PTR_SSBO || p->ptr.class == AIR_PTR_UBO)) {
++         struct air_ptr h = p->ptr;
++         h.pointee = in->base.type->elem;
++         air_set(c, &in->base, air_val_ptr(c, h));
++         return true;
++      }
+       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
+       if (!res)
+          return false;
+@@ -8383,8 +8586,15 @@ plan_globals(struct air_ctx *c)
+          } else if (md_key(gb, "air.sampler") >= 0) {
+             add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, ~0u, gb);
+             pl->class = AIR_PTR_SAMPLER;
++         } else if (md_key(gb, "air.buffer") >= 0 && g->value_type->kind == AIR_TYPE_POINTER) {
++            const bool device = g->value_type->addrspace == 1;
++            uint64_t size = 0;
++            md_key_int(gb, "air.buffer_size", &size);
++            add_resource(c, device ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER, index, size,
++                         md_key(gb, "air.write") < 0, md_key(gb, "air.read") < 0, ~0u, gb);
++            pl->class = device ? AIR_PTR_SSBO : AIR_PTR_UBO;
+          } else {
+-            air_error(c, "interface: a global binding (%s) that is not a texture or a sampler",
++            air_error(c, "interface: a global binding (%s) that is not a buffer, a texture or a sampler",
+                       name);
+             return;
+          }
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -121,6 +121,7 @@ struct air_resource {
+     * holds it (set) and its [[id(n)]] in it; ~0u for both when the resource is
+     * a direct argument, which Metal names by .index. */
+    unsigned argbuf_set, argbuf_id;
++   unsigned argbuf_place;    /* a member of a buffer that doesn't say what is in it: its offset there, plus one */
+ 
+    /* a tile function's color attachment (air_tile), one more than its number, and not a texture the API binds: its
+     * pixels are read and written at the pass's level and slice, in a format without sRGB -- the shader converts --

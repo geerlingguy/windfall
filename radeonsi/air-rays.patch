@@ -1,0 +1,1137 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -3914,6 +3914,9 @@
+       return air_call_in_module(c, in, name);
+    if (strstr(name, "_private_tensor") || !strncmp(name, "air.get_descriptor_size_tensor", 30))
+       return air_tensor_op(c, in, name);
++   bool ray;
++   if (!air_ray_op(c, in, name, &ray) || ray)
++      return ray && !c->error[0];
+ 
+    struct air_name n;
+    if (!split_name(name, &n))
+--- a/air_private.h
++++ b/air_private.h
+@@ -156,6 +156,8 @@
+    bool data_device;
+ };
+ 
++struct air_rays;
++
+ struct air_ctx {
+    void *mem_ctx;
+    const struct air_module *m;
+@@ -307,6 +309,8 @@
+    unsigned scratch_size;
+    unsigned shared_size;
+ 
++   struct air_rays *rays;   /* the ray tracing functions (air_rays.c), NULL for a shader without */
++
+    /* module-scope variables, by their air_global */
+    struct hash_table *globals;
+ 
+@@ -325,6 +329,7 @@
+ /* value bookkeeping */
+ struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
+ struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
++struct air_val *air_val_agg(struct air_ctx *c, unsigned n);
+ struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
+ 
+ /* a two-way split inside one AIR block (air_to_nir.c): the impl is unstructured */
+@@ -387,6 +392,8 @@
+ bool air_matmul_op(struct air_ctx *c, const struct air_inst *in, const char *name);
+ bool air_tensor_known_size(struct air_ctx *c, const struct air_value *v, uint64_t *out);
+ struct air_val *air_tensor_step(struct air_ctx *c, struct air_val *p, nir_def *bytes);
++/* ray tracing (air_rays.c); *done is false for a call that is something else */
++bool air_ray_op(struct air_ctx *c, const struct air_inst *in, const char *name, bool *done);
+ /* a pointer kept in private memory (air_to_nir.c) */
+ bool air_store_local_pointer(struct air_ctx *c, struct air_ptr at, struct air_val *v);
+ struct air_val *air_load_local_pointer(struct air_ctx *c, struct air_ptr at, const struct air_type *type);
+--- a/air_rays.c
++++ b/air_rays.c
+@@ -0,0 +1,915 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * RAY TRACING: air.intersect.*, air.*_intersection_query.* and what else a shader asks of an acceleration structure, whose
++ * layout is air_rays.h's.
++ *
++ * The search through a structure is one NIR function for each buffer that holds one, called where the shader intersects or asks
++ * a query for its next candidate, and folded in with the module's own functions. What goes in and out of it, and all that it
++ * has to remember between two calls, is program-scope variables (enum var); a query keeps them in its object in private
++ * memory from one call to the next.
++ *
++ * A search looks at one node at a time and goes to the nearer child that the ray meets. `trail` has a bit for each node on the
++ * way down, set where the other child is still to be looked at, below a 1 that marks its top. So no stack is needed: going back
++ * up means following the nodes' parents. The triangle test is Woop, Benthin and Wald's ("Watertight Ray/Triangle Intersection"),
++ * with an edge's points taken as inside: a ray can't slip between two triangles that share one.
++ *
++ * Which side is a triangle's front is as on an M3 Max (metal2vulkan's primitive_as_intersect cases): with the default winding,
++ * the one its normal, (v1 - v0) x (v2 - v0), points out of.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "air_private.h"
++#include "air_rays.h"
++#include "util/ralloc.h"
++
++/* Metal's numbers */
++enum { HIT_NONE, HIT_TRIANGLE, HIT_BOX };
++enum { CULL_NONE, CULL_FRONT, CULL_BACK };
++enum { OPACITY_NONE, OPACITY_OPAQUE, OPACITY_NON_OPAQUE };
++enum { GEOMETRY_TRIANGLE = 1, GEOMETRY_BOX = 2 };
++
++/* what a query's object holds, in this order */
++enum var {
++   /* the ray and how it is to be intersected */
++   V_ORIGIN, V_DIR, V_TMIN, V_MASK, V_WINDING, V_CULL, V_GEOMETRY_CULL, V_OPACITY_CULL, V_FORCED, V_ANY,
++   /* the search */
++   V_STEP, V_NODE, V_TRAIL, V_PRIM, V_PRIM_END, V_INSTANCE, V_TOP_NODE, V_TOP_TRAIL,
++   /* the candidate, then the committed intersection in the same order */
++   V_CANDIDATE,
++   R_TYPE = 0, R_T, R_PRIM, R_GEOMETRY, R_INSTANCE, R_USER, R_BARY, R_FRONT, R_DATA, R_OPAQUE, NUM_RESULTS,
++   V_COMMITTED = V_CANDIDATE + NUM_RESULTS,
++   NUM_VARS = V_COMMITTED + NUM_RESULTS,
++};
++static const uint8_t result_size[NUM_RESULTS] = { [R_TYPE] = 1, 1, 1, 1, 1, 1, [R_BARY] = 2, 1, 1, 1 };
++
++static unsigned
++var_size(unsigned v)
++{
++   if (v <= V_DIR)
++      return 3;
++   return v < V_CANDIDATE ? 1 : result_size[(v - V_CANDIDATE) % NUM_RESULTS];
++}
++
++/* what the search does next */
++enum { STEP_VISIT, STEP_FAR, STEP_LEAF, STEP_UP, STEP_DONE };
++
++#define NO_INSTANCE 0xffffffffu
++
++struct air_rays {
++   nir_variable *var[NUM_VARS], *query;   /* query: stop at each candidate the shader has to judge */
++   struct { unsigned binding; bool instanced; nir_function *fn; } fns[64];
++   unsigned num_fns;
++};
++
++static struct air_rays *
++rays_of(struct air_ctx *c)
++{
++   if (c->rays)
++      return c->rays;
++   struct air_rays *r = c->rays = rzalloc(c->mem_ctx, struct air_rays);
++   for (unsigned v = 0; v < NUM_VARS; v++)
++      r->var[v] = nir_variable_create(c->nir, nir_var_shader_temp, glsl_vector_type(GLSL_TYPE_UINT, var_size(v)), "ray");
++   r->query = nir_variable_create(c->nir, nir_var_shader_temp, glsl_uint_type(), "ray_query");
++   return r;
++}
++
++/* -- the search ----------------------------------------------------------------------------------- */
++
++struct search {
++   nir_builder *b;
++   const struct air_rays *r;
++   unsigned binding;
++   nir_def *at;            /* where the structure starts in the buffer: 0 */
++   bool instanced;
++   /* of the space the ray is in now: the world's, or an instance's object's */
++   nir_variable *origin, *dir, *inverse, *shear, *axis, *base, *prims, *options, *user;
++   nir_variable *fresh;    /* the search went to another space, which is still to be entered */
++};
++
++static nir_def *
++get(const struct search *s, unsigned v)
++{
++   return nir_load_var(s->b, s->r->var[v]);
++}
++
++static void
++set(const struct search *s, unsigned v, nir_def *x)
++{
++   nir_store_var(s->b, s->r->var[v], x, BITFIELD_MASK(x->num_components));
++}
++
++static void
++set_imm(const struct search *s, unsigned v, uint32_t x)
++{
++   set(s, v, nir_imm_int(s->b, x));
++}
++
++static nir_def *
++load_words(nir_builder *b, unsigned binding, nir_def *at, unsigned plus, unsigned n)
++{
++   return nir_load_ssbo(b, n, 32, nir_imm_int(b, binding), nir_iadd_imm(b, at, plus),
++                        .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER, .align_mul = 16, .align_offset = plus % 16);
++}
++
++/* three rows of a matrix, times (v, w) */
++static nir_def *
++transform(nir_builder *b, nir_def *const row[3], nir_def *v, bool point)
++{
++   nir_def *out[3];
++   for (unsigned i = 0; i < 3; i++) {
++      nir_def *x = nir_fmul(b, nir_channel(b, row[i], 0), nir_channel(b, v, 0));
++      x = nir_fadd(b, x, nir_fmul(b, nir_channel(b, row[i], 1), nir_channel(b, v, 1)));
++      x = nir_fadd(b, x, nir_fmul(b, nir_channel(b, row[i], 2), nir_channel(b, v, 2)));
++      out[i] = point ? nir_fadd(b, x, nir_channel(b, row[i], 3)) : x;
++   }
++   return nir_vec(b, out, 3);
++}
++
++/* where an instance is */
++static nir_def *
++instance_at(nir_builder *b, unsigned binding, nir_def *start, nir_def *instance)
++{
++   nir_def *all = load_words(b, binding, start, offsetof(struct air_rays_header, instances), 1);
++   return nir_iadd(b, nir_iadd(b, start, all), nir_imul_imm(b, instance, sizeof(struct air_rays_instance)));
++}
++
++static nir_def *
++pick(nir_builder *b, nir_def *v, nir_def *axis)
++{
++   return nir_bcsel(b, nir_ieq_imm(b, axis, 0), nir_channel(b, v, 0),
++                    nir_bcsel(b, nir_ieq_imm(b, axis, 1), nir_channel(b, v, 1), nir_channel(b, v, 2)));
++}
++
++/* the ray in the space the search is in, with what the box and triangle tests want of it */
++static void
++enter_space(const struct search *s)
++{
++   nir_builder *b = s->b;
++   nir_def *o = get(s, V_ORIGIN), *d = get(s, V_DIR), *base = s->at;
++   nir_store_var(b, s->fresh, nir_imm_int(b, 0), 1);
++   nir_store_var(b, s->origin, o, 7);
++   nir_store_var(b, s->dir, d, 7);
++   nir_store_var(b, s->base, base, 1);
++   nir_store_var(b, s->options, nir_imm_int(b, 0), 1);
++   nir_store_var(b, s->user, nir_imm_int(b, 0), 1);
++   if (s->instanced) {
++      nir_def *i = get(s, V_INSTANCE);
++      nir_push_if(b, nir_ine_imm(b, i, NO_INSTANCE));
++      {
++         nir_def *in = instance_at(b, s->binding, s->at, i), *row[3];
++         for (unsigned k = 0; k < 3; k++)
++            row[k] = load_words(b, s->binding, in, offsetof(struct air_rays_instance, to_object) + 16 * k, 4);
++         nir_store_var(b, s->origin, transform(b, row, o, true), 7);
++         nir_store_var(b, s->dir, transform(b, row, d, false), 7);
++         nir_def *w = load_words(b, s->binding, in, offsetof(struct air_rays_instance, mask), 4);
++         nir_store_var(b, s->options, nir_channel(b, w, 1), 1);
++         nir_store_var(b, s->user, nir_channel(b, w, 2), 1);
++         nir_store_var(b, s->base, nir_iadd(b, s->at, nir_channel(b, w, 3)), 1);
++      }
++      nir_pop_if(b, NULL);
++   }
++   base = nir_load_var(b, s->base);
++   nir_store_var(b, s->prims, load_words(b, s->binding, base, offsetof(struct air_rays_header, prims), 1), 1);
++
++   /* a direction's zero is a tiny number to the boxes, so that no 0 * infinity comes up */
++   d = nir_load_var(b, s->dir);
++   nir_def *tiny = nir_imm_float(b, 0x1p-80f), *size = nir_fabs(b, d);
++   nir_def *safe = nir_bcsel(b, nir_flt(b, size, tiny), nir_ior(b, tiny, nir_iand_imm(b, d, 0x80000000u)), d);
++   nir_store_var(b, s->inverse, nir_frcp(b, safe), 7);
++
++   /* the triangles': the direction's largest axis, and the shear that makes it the only one */
++   nir_def *x = nir_channel(b, size, 0), *y = nir_channel(b, size, 1), *z = nir_channel(b, size, 2);
++   nir_def *axis = nir_bcsel(b, nir_iand(b, nir_fge(b, x, y), nir_fge(b, x, z)), nir_imm_int(b, 0),
++                             nir_bcsel(b, nir_fge(b, y, z), nir_imm_int(b, 1), nir_imm_int(b, 2)));
++   nir_def *ax = nir_bcsel(b, nir_ieq_imm(b, axis, 2), nir_imm_int(b, 0), nir_iadd_imm(b, axis, 1));
++   nir_def *ay = nir_bcsel(b, nir_ieq_imm(b, ax, 2), nir_imm_int(b, 0), nir_iadd_imm(b, ax, 1));
++   nir_def *along = pick(b, d, axis), *back = nir_flt_imm(b, along, 0);
++   /* (the two others swapped, to keep the triangles' winding) */
++   nir_store_var(b, s->axis, nir_vec3(b, nir_bcsel(b, back, ay, ax), nir_bcsel(b, back, ax, ay), axis), 7);
++   nir_def *a = nir_load_var(b, s->axis), *one = nir_frcp(b, along);
++   nir_store_var(b, s->shear, nir_vec3(b, nir_fmul(b, pick(b, d, nir_channel(b, a, 0)), one),
++                                       nir_fmul(b, pick(b, d, nir_channel(b, a, 1)), one), one), 7);
++}
++
++/* where the ray enters a box, and whether it does so before `limit` */
++static nir_def *
++box_test(const struct search *s, nir_def *lo, nir_def *hi, nir_def *limit, nir_def **enters)
++{
++   nir_builder *b = s->b;
++   nir_def *o = nir_load_var(b, s->origin), *inv = nir_load_var(b, s->inverse);
++   nir_def *a = nir_fmul(b, nir_fsub(b, nir_trim_vector(b, lo, 3), o), inv);
++   nir_def *z = nir_fmul(b, nir_fsub(b, nir_trim_vector(b, hi, 3), o), inv);
++   nir_def *n = nir_fmin(b, a, z), *f = nir_fmax(b, a, z);
++   nir_def *in = nir_fmax(b, nir_fmax(b, nir_channel(b, n, 0), nir_channel(b, n, 1)), nir_fmax(b, nir_channel(b, n, 2), get(s, V_TMIN)));
++   nir_def *out = nir_fmin(b, nir_fmin(b, nir_channel(b, f, 0), nir_channel(b, f, 1)), nir_channel(b, f, 2));
++   /* the most the rounding above can take from it (Ize, "Robust BVH Ray Traversal") */
++   out = nir_fmul_imm(b, out, 1.0000006);
++   *enters = in;
++   return nir_iand(b, nir_fge(b, out, in), nir_fge(b, limit, in));
++}
++
++/* up to the last node whose other child waits, out of an instance if there is none in it */
++static void
++step_up(const struct search *s)
++{
++   nir_builder *b = s->b;
++   nir_push_loop(b);
++   {
++      nir_def *trail = get(s, V_TRAIL);
++      nir_push_if(b, nir_ieq_imm(b, trail, 1));
++      {
++         if (s->instanced) {
++            nir_push_if(b, nir_ine_imm(b, get(s, V_INSTANCE), NO_INSTANCE));
++            set_imm(s, V_INSTANCE, NO_INSTANCE);
++            set(s, V_NODE, get(s, V_TOP_NODE));
++            set(s, V_TRAIL, get(s, V_TOP_TRAIL));
++            nir_store_var(b, s->fresh, nir_imm_int(b, 1), 1);
++            nir_push_else(b, NULL);
++         }
++         set_imm(s, V_STEP, STEP_DONE);
++         nir_jump(b, nir_jump_break);
++         if (s->instanced)
++            nir_pop_if(b, NULL);
++      }
++      nir_push_else(b, NULL);
++      {
++         nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, trail, 1), 0));
++         {
++            set(s, V_TRAIL, nir_iadd_imm(b, trail, -1));
++            set_imm(s, V_STEP, STEP_FAR);
++            nir_jump(b, nir_jump_break);
++         }
++         nir_pop_if(b, NULL);
++         set(s, V_TRAIL, nir_ushr_imm(b, trail, 1));
++         nir_def *node = nir_imul_imm(b, get(s, V_NODE), sizeof(struct air_rays_node));
++         /* (s->base is of the space last entered, which the search may just have left) */
++         nir_def *base = s->at;
++         if (s->instanced)
++            base = nir_bcsel(b, nir_ine_imm(b, get(s, V_INSTANCE), NO_INSTANCE), nir_load_var(b, s->base), s->at);
++         set(s, V_NODE, load_words(b, s->binding, nir_iadd(b, base, node),
++                                   sizeof(struct air_rays_header) + offsetof(struct air_rays_node, parent), 1));
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_loop(b, NULL);
++}
++
++static void
++step_node(const struct search *s)
++{
++   nir_builder *b = s->b;
++   nir_def *at = nir_iadd(b, nir_load_var(b, s->base), nir_imul_imm(b, get(s, V_NODE), sizeof(struct air_rays_node)));
++   nir_def *w[4], *enters[2], *hit[2], *limit = get(s, V_COMMITTED + R_T);
++   for (unsigned i = 0; i < 4; i++)
++      w[i] = load_words(b, s->binding, at, sizeof(struct air_rays_header) + 16 * i, 4);
++   nir_def *child[2] = { nir_channel(b, w[0], 3), nir_channel(b, w[1], 3) };
++   for (unsigned i = 0; i < 2; i++)
++      hit[i] = nir_iand(b, box_test(s, w[2 * i], w[2 * i + 1], limit, &enters[i]), nir_ine_imm(b, child[i], AIR_RAYS_NO_CHILD));
++
++   /* which one is nearer depends on the ray alone, so it is the same when the search comes back for the other */
++   nir_def *second = nir_flt(b, enters[1], enters[0]), *far = nir_ieq_imm(b, get(s, V_STEP), STEP_FAR);
++   nir_def *both = nir_iand(b, nir_iand(b, hit[0], hit[1]), nir_inot(b, far));
++   nir_def *take1 = nir_bcsel(b, nir_ior(b, both, far), nir_ixor(b, second, far), hit[1]);
++   nir_def *any = nir_bcsel(b, far, nir_bcsel(b, take1, hit[1], hit[0]), nir_ior(b, hit[0], hit[1]));
++   nir_def *next = nir_bcsel(b, take1, child[1], child[0]);
++   nir_push_if(b, any);
++   {
++      /* its level's bit is there already when the search comes back */
++      nir_def *trail = get(s, V_TRAIL);
++      set(s, V_TRAIL, nir_bcsel(b, far, trail, nir_ior(b, nir_ishl_imm(b, trail, 1), nir_b2i32(b, both))));
++      nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, next, AIR_RAYS_IS_LEAF), 0));
++      {
++         nir_def *leaf = nir_iand_imm(b, next, ~AIR_RAYS_IS_LEAF);
++         if (s->instanced)
++            nir_push_if(b, nir_ieq_imm(b, get(s, V_INSTANCE), NO_INSTANCE));
++         if (s->instanced) {
++            nir_def *in = instance_at(b, s->binding, s->at, leaf);
++            nir_def *mask = load_words(b, s->binding, in, offsetof(struct air_rays_instance, mask), 1);
++            set_imm(s, V_STEP, STEP_UP);
++            nir_push_if(b, nir_ine_imm(b, nir_iand(b, mask, get(s, V_MASK)), 0));
++            {
++               set(s, V_INSTANCE, leaf);
++               set(s, V_TOP_NODE, get(s, V_NODE));
++               set(s, V_TOP_TRAIL, get(s, V_TRAIL));
++               set_imm(s, V_NODE, 0);
++               set_imm(s, V_TRAIL, 1);
++               set_imm(s, V_STEP, STEP_VISIT);
++               nir_store_var(b, s->fresh, nir_imm_int(b, 1), 1);
++            }
++            nir_pop_if(b, NULL);
++            nir_push_else(b, NULL);
++         }
++         nir_def *first = nir_ushr_imm(b, leaf, AIR_RAYS_COUNT_BITS);
++         set(s, V_PRIM, first);
++         set(s, V_PRIM_END, nir_iadd(b, first, nir_iand_imm(b, leaf, BITFIELD_MASK(AIR_RAYS_COUNT_BITS))));
++         set_imm(s, V_STEP, STEP_LEAF);
++         if (s->instanced)
++            nir_pop_if(b, NULL);
++      }
++      nir_push_else(b, NULL);
++      {
++         set(s, V_NODE, next);
++         set_imm(s, V_STEP, STEP_VISIT);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_push_else(b, NULL);
++   {
++      set_imm(s, V_STEP, STEP_UP);
++      /* on the way down this node has no bit of its own yet: go on from its parent. The root's is the 1 */
++      nir_def *up = nir_iand(b, nir_inot(b, far), nir_ine_imm(b, get(s, V_TRAIL), 1));
++      set(s, V_NODE, nir_bcsel(b, up, nir_channel(b, w[2], 3), get(s, V_NODE)));
++   }
++   nir_pop_if(b, NULL);
++}
++
++/* one primitive of a leaf; what the shader has to judge breaks out of the search's loop */
++static void
++step_primitive(const struct search *s)
++{
++   nir_builder *b = s->b;
++   nir_def *i = get(s, V_PRIM), *next = nir_iadd_imm(b, i, 1);
++   nir_def *at = nir_iadd(b, nir_iadd(b, nir_load_var(b, s->base), nir_load_var(b, s->prims)),
++                          nir_imul_imm(b, i, sizeof(struct air_rays_prim)));
++   nir_def *w[3], *o = nir_load_var(b, s->origin), *limit = get(s, V_COMMITTED + R_T);
++   for (unsigned k = 0; k < 3; k++)
++      w[k] = load_words(b, s->binding, at, 16 * k, 4);
++   set(s, V_PRIM, next);
++   set(s, V_STEP, nir_bcsel(b, nir_uge(b, next, get(s, V_PRIM_END)), nir_imm_int(b, STEP_UP), nir_imm_int(b, STEP_LEAF)));
++
++   nir_def *geometry = nir_channel(b, w[1], 3), *options = nir_load_var(b, s->options);
++   nir_def *box = nir_ine_imm(b, nir_iand_imm(b, geometry, AIR_RAYS_BOX), 0);
++   nir_def *forced = get(s, V_FORCED);
++   nir_def *opaque = nir_ieq_imm(b, nir_iand_imm(b, geometry, AIR_RAYS_NON_OPAQUE), 0);
++   opaque = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, options, AIR_RAYS_OPAQUE), 0), nir_imm_true(b),
++                      nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, options, AIR_RAYS_NOT_OPAQUE), 0), nir_imm_false(b), opaque));
++   opaque = nir_bcsel(b, nir_ieq_imm(b, forced, OPACITY_OPAQUE), nir_imm_true(b),
++                      nir_bcsel(b, nir_ieq_imm(b, forced, OPACITY_NON_OPAQUE), nir_imm_false(b), opaque));
++   nir_def *kept = nir_ine(b, get(s, V_OPACITY_CULL), nir_bcsel(b, opaque, nir_imm_int(b, OPACITY_OPAQUE), nir_imm_int(b, OPACITY_NON_OPAQUE)));
++   kept = nir_iand(b, kept, nir_ieq_imm(b, nir_iand(b, get(s, V_GEOMETRY_CULL),
++                                                   nir_bcsel(b, box, nir_imm_int(b, GEOMETRY_BOX), nir_imm_int(b, GEOMETRY_TRIANGLE))), 0));
++
++   /* the triangle, sheared so that the ray goes along one axis from the origin; what two triangles compute of an edge they
++    * share is the same number with the other sign only while no product is fused */
++   const unsigned was = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_exact | nir_fp_preserve_sz_inf_nan;
++   nir_def *axis = nir_load_var(b, s->axis), *shear = nir_load_var(b, s->shear), *x[3], *y[3], *z[3];
++   for (unsigned k = 0; k < 3; k++) {
++      nir_def *v = nir_fsub(b, nir_trim_vector(b, w[k], 3), o);
++      nir_def *along = pick(b, v, nir_channel(b, axis, 2));
++      x[k] = nir_fsub(b, pick(b, v, nir_channel(b, axis, 0)), nir_fmul(b, nir_channel(b, shear, 0), along));
++      y[k] = nir_fsub(b, pick(b, v, nir_channel(b, axis, 1)), nir_fmul(b, nir_channel(b, shear, 1), along));
++      z[k] = nir_fmul(b, nir_channel(b, shear, 2), along);
++   }
++   nir_def *e[3];
++   for (unsigned k = 0; k < 3; k++) {
++      unsigned p = (k + 1) % 3, q = (k + 2) % 3;
++      e[k] = nir_fsub(b, nir_fmul(b, x[q], y[p]), nir_fmul(b, y[q], x[p]));
++   }
++   nir_def *least = nir_fmin(b, nir_fmin(b, e[0], e[1]), e[2]), *most = nir_fmax(b, nir_fmax(b, e[0], e[1]), e[2]);
++   nir_def *det = nir_fadd(b, nir_fadd(b, e[0], e[1]), e[2]);
++   nir_def *inside = nir_iand(b, nir_ior(b, nir_fge_imm(b, least, 0), nir_fge(b, nir_imm_float(b, 0), most)), nir_fneu_imm(b, det, 0));
++   nir_def *over = nir_frcp(b, det);
++   nir_def *t = nir_fadd(b, nir_fadd(b, nir_fmul(b, e[0], z[0]), nir_fmul(b, e[1], z[1])), nir_fmul(b, e[2], z[2]));
++   t = nir_fmul(b, t, over);
++   nir_def *bary = nir_vec2(b, nir_fmul(b, e[1], over), nir_fmul(b, e[2], over));
++   inside = nir_iand(b, inside, nir_iand(b, nir_fge(b, t, get(s, V_TMIN)), nir_flt(b, t, limit)));
++   b->fp_math_ctrl = was;
++
++   nir_def *ccw = nir_ior(b, nir_ine_imm(b, get(s, V_WINDING), 0), nir_ine_imm(b, nir_iand_imm(b, options, AIR_RAYS_CCW), 0));
++   nir_def *front = nir_ixor(b, nir_flt(b, nir_imm_float(b, 0), det), ccw);
++   nir_def *culled = nir_ieq(b, get(s, V_CULL), nir_bcsel(b, front, nir_imm_int(b, CULL_FRONT), nir_imm_int(b, CULL_BACK)));
++   culled = nir_iand(b, culled, nir_ieq_imm(b, nir_iand_imm(b, options, AIR_RAYS_NO_CULL), 0));
++   inside = nir_iand(b, inside, nir_inot(b, culled));
++
++   /* only a query hears of boxes: a shader without intersection functions can't tell where they are hit */
++   nir_def *query = nir_ine_imm(b, nir_load_var(b, s->r->query), 0), *enters;
++   nir_def *in_box = nir_iand(b, box_test(s, w[0], w[1], limit, &enters), query);
++
++   nir_push_if(b, nir_iand(b, kept, nir_bcsel(b, box, in_box, inside)));
++   {
++      nir_def *result[NUM_RESULTS] = {
++         [R_TYPE] = nir_bcsel(b, box, nir_imm_int(b, HIT_BOX), nir_imm_int(b, HIT_TRIANGLE)),
++         [R_T] = nir_bcsel(b, box, enters, t),
++         [R_PRIM] = nir_channel(b, w[0], 3),
++         [R_GEOMETRY] = nir_iand_imm(b, geometry, AIR_RAYS_GEOMETRY),
++         [R_INSTANCE] = get(s, V_INSTANCE),
++         [R_USER] = nir_load_var(b, s->user),
++         [R_BARY] = bary,
++         [R_FRONT] = nir_b2i32(b, nir_iand(b, front, nir_inot(b, box))),
++         [R_DATA] = nir_channel(b, w[2], 3),
++         [R_OPAQUE] = nir_b2i32(b, opaque),
++      };
++      result[R_DATA] = nir_bcsel(b, nir_ieq_imm(b, result[R_DATA], 0), result[R_DATA],
++                                 nir_iadd(b, result[R_DATA], nir_load_var(b, s->base)));
++      nir_push_if(b, nir_iand(b, query, nir_ior(b, box, nir_inot(b, opaque))));
++      {
++         for (unsigned k = 0; k < NUM_RESULTS; k++)
++            set(s, V_CANDIDATE + k, result[k]);
++         nir_jump(b, nir_jump_break);
++      }
++      nir_pop_if(b, NULL);
++      for (unsigned k = 0; k < NUM_RESULTS; k++)
++         set(s, V_COMMITTED + k, result[k]);
++      nir_push_if(b, nir_ine_imm(b, get(s, V_ANY), 0));
++      set_imm(s, V_STEP, STEP_DONE);
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++}
++
++static nir_function *
++search_function(struct air_ctx *c, unsigned binding, bool instanced)
++{
++   struct air_rays *r = rays_of(c);
++   for (unsigned i = 0; i < r->num_fns; i++) {
++      if (r->fns[i].binding == binding && r->fns[i].instanced == instanced)
++         return r->fns[i].fn;
++   }
++   if (r->num_fns == ARRAY_SIZE(r->fns)) {
++      air_error(c, "intrinsic: rays through more than %u acceleration structures", r->num_fns);
++      return NULL;
++   }
++   nir_function *fn = nir_function_create(c->nir, "trace_ray");
++   nir_function_impl *impl = nir_function_impl_create(fn);
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   struct search s = { .b = &b, .r = r, .binding = binding, .instanced = instanced, .at = nir_imm_int(&b, 0) };
++   const struct glsl_type *three = glsl_vector_type(GLSL_TYPE_UINT, 3), *one = glsl_uint_type();
++   s.origin = nir_local_variable_create(impl, three, "origin");
++   s.dir = nir_local_variable_create(impl, three, "direction");
++   s.inverse = nir_local_variable_create(impl, three, "inverse");
++   s.shear = nir_local_variable_create(impl, three, "shear");
++   s.axis = nir_local_variable_create(impl, three, "axis");
++   s.base = nir_local_variable_create(impl, one, "base");
++   s.prims = nir_local_variable_create(impl, one, "prims");
++   s.options = nir_local_variable_create(impl, one, "options");
++   s.user = nir_local_variable_create(impl, one, "user");
++   s.fresh = nir_local_variable_create(impl, one, "fresh");
++
++   /* one that was never built, or is none at all, has nothing in it */
++   nir_def *magic = load_words(&b, binding, s.at, 0, 1);
++   nir_push_if(&b, nir_ine_imm(&b, magic, instanced ? AIR_RAYS_INSTANCE : AIR_RAYS_PRIMITIVE));
++   set_imm(&s, V_STEP, STEP_DONE);
++   nir_pop_if(&b, NULL);
++   set_imm(&s, V_CANDIDATE + R_TYPE, HIT_NONE);
++   enter_space(&s);
++   nir_push_loop(&b);
++   {
++      nir_push_if(&b, nir_ieq_imm(&b, get(&s, V_STEP), STEP_UP));
++      step_up(&s);
++      nir_pop_if(&b, NULL);
++      nir_push_if(&b, nir_ieq_imm(&b, get(&s, V_STEP), STEP_DONE));
++      nir_jump(&b, nir_jump_break);
++      nir_pop_if(&b, NULL);
++      if (instanced) {
++         nir_push_if(&b, nir_ine_imm(&b, nir_load_var(&b, s.fresh), 0));
++         enter_space(&s);
++         nir_pop_if(&b, NULL);
++      }
++      nir_push_if(&b, nir_ieq_imm(&b, get(&s, V_STEP), STEP_LEAF));
++      step_primitive(&s);
++      nir_push_else(&b, NULL);
++      step_node(&s);
++      nir_pop_if(&b, NULL);
++   }
++   nir_pop_loop(&b, NULL);
++
++   r->fns[r->num_fns].binding = binding;
++   r->fns[r->num_fns].instanced = instanced;
++   r->fns[r->num_fns++].fn = fn;
++   return fn;
++}
++
++/* -- calls ---------------------------------------------------------------------------------------- */
++
++static nir_def *
++load(struct air_ctx *c, unsigned v)
++{
++   return nir_load_var(&c->b, rays_of(c)->var[v]);
++}
++
++static void
++store(struct air_ctx *c, unsigned v, nir_def *x)
++{
++   nir_store_var(&c->b, rays_of(c)->var[v], x, BITFIELD_MASK(x->num_components));
++}
++
++/* A structure can be one of several, chosen at run time: the search through each behind the choice */
++static bool
++trace(struct air_ctx *c, const struct air_val *as, bool instanced)
++{
++   nir_builder *b = &c->b;
++   if (as->kind == AIR_VAL_PTR_SELECT) {
++      struct air_split sp;
++      air_split_begin(c, as->def, &sp);
++      if (!trace(c, as->elems[0], instanced))
++         return false;
++      air_split_else(c, &sp);
++      if (!trace(c, as->elems[1], instanced))
++         return false;
++      air_split_end(c, &sp);
++      return true;
++   }
++   if (as->kind != AIR_VAL_PTR || (as->ptr.class != AIR_PTR_SSBO && as->ptr.class != AIR_PTR_NONE))
++      return air_error(c, "intrinsic: a ray through something that is not an acceleration structure");
++   if (as->ptr.class == AIR_PTR_NONE) {
++      store(c, V_STEP, nir_imm_int(b, STEP_DONE));
++      store(c, V_CANDIDATE + R_TYPE, nir_imm_int(b, HIT_NONE));
++      return true;
++   }
++   if (as->ptr.offset && (!nir_src_is_const(nir_src_for_ssa(as->ptr.offset)) || nir_src_as_uint(nir_src_for_ssa(as->ptr.offset))))
++      return air_error(c, "intrinsic: a ray through an acceleration structure inside a buffer");
++   nir_function *fn = search_function(c, as->ptr.binding, instanced);
++   if (!fn)
++      return false;
++   nir_builder_instr_insert(b, &nir_call_instr_create(c->nir, fn)->instr);
++   return true;
++}
++
++/* words of a structure, at an offset from its start */
++static nir_def *
++structure_words(struct air_ctx *c, const struct air_val *as, nir_def *(*at)(nir_builder *, unsigned, nir_def *), nir_def *arg,
++                unsigned plus, unsigned n)
++{
++   nir_builder *b = &c->b;
++   if (as->kind == AIR_VAL_PTR_SELECT)
++      return nir_bcsel(b, as->def, structure_words(c, as->elems[0], at, arg, plus, n), structure_words(c, as->elems[1], at, arg, plus, n));
++   if (as->kind != AIR_VAL_PTR || as->ptr.class != AIR_PTR_SSBO)
++      return nir_imm_zero(b, n, 32);
++   nir_def *start = as->ptr.offset ? as->ptr.offset : nir_imm_int(b, 0);
++   return load_words(b, as->ptr.binding, at ? at(b, as->ptr.binding, arg) : start, plus, n);
++}
++
++static nir_def *
++an_instance(nir_builder *b, unsigned binding, nir_def *instance)
++{
++   return instance_at(b, binding, nir_imm_int(b, 0), instance);
++}
++
++/* a matrix's rows, of the instance a result is in; the identity where there is none */
++static void
++instance_rows(struct air_ctx *c, const struct air_val *as, nir_def *instance, bool to_world, nir_def *row[3])
++{
++   nir_builder *b = &c->b;
++   nir_def *some = nir_ine_imm(b, instance, NO_INSTANCE), *i = nir_bcsel(b, some, instance, nir_imm_int(b, 0));
++   for (unsigned k = 0; k < 3; k++) {
++      unsigned at = (to_world ? offsetof(struct air_rays_instance, to_world) : offsetof(struct air_rays_instance, to_object)) + 16 * k;
++      nir_def *none = nir_imm_vec4(b, k == 0, k == 1, k == 2, 0);
++      row[k] = nir_bcsel(b, some, structure_words(c, as, an_instance, i, at, 4), none);
++   }
++}
++
++static struct air_val *
++matrix_column(struct air_ctx *c, nir_def *const row[3], unsigned k)
++{
++   nir_builder *b = &c->b;
++   return air_val_ssa(c, nir_vec3(b, nir_channel(b, row[0], k), nir_channel(b, row[1], k), nir_channel(b, row[2], k)));
++}
++
++/* the primitive's own data, in the structure it was hit in */
++static struct air_val *
++data_pointer(struct air_ctx *c, const struct air_val *as, nir_def *offset)
++{
++   if (as->kind == AIR_VAL_PTR_SELECT)
++      return air_val_ptr_select(c, as->def, data_pointer(c, as->elems[0], offset), data_pointer(c, as->elems[1], offset));
++   struct air_ptr p = as->ptr;
++   if (p.class == AIR_PTR_SSBO)
++      p.offset = offset;
++   return air_val_ptr(c, p);
++}
++
++/* The arguments from the ray on, which air.intersect and air.reset_intersection_query share but for the function table and its
++ * payload, into the variables of a new search */
++static bool
++take_ray(struct air_ctx *c, const struct air_inst *in, unsigned at, bool instanced, bool table, struct air_val **as)
++{
++   nir_builder *b = &c->b;
++   const unsigned want = at + 5 + instanced + (table ? 3 : 0) + 9 + instanced + 1;
++   if (in->num_operands != want)
++      return air_error(c, "intrinsic: %s with %u arguments, not %u", in->operands[0]->name, in->num_operands - 1, want - 1);
++   nir_def *x[4];
++   for (unsigned i = 0; i < 4; i++) {
++      if (!(x[i] = air_get_ssa(c, in->operands[at + i])))
++         return false;
++   }
++   store(c, V_ORIGIN, nir_trim_vector(b, x[0], 3));
++   store(c, V_DIR, nir_trim_vector(b, x[1], 3));
++   store(c, V_TMIN, x[2]);
++   if (!(*as = air_get(c, in->operands[at + 4])))
++      return false;
++   at += 5;
++   nir_def *mask = instanced ? air_get_ssa(c, in->operands[at++]) : nir_imm_int(b, ~0);
++   if (!mask)
++      return false;
++   store(c, V_MASK, mask);
++   if (table) {
++      const struct air_val *t = air_get(c, in->operands[at]);
++      if (!t)
++         return false;
++      if (t->kind != AIR_VAL_PTR || t->ptr.class != AIR_PTR_NONE)
++         return air_error(c, "intrinsic: intersection functions, which are not supported yet");
++      at += 3;
++   }
++   static const uint8_t settings[5] = { V_WINDING, V_CULL, V_GEOMETRY_CULL, V_OPACITY_CULL, V_FORCED };
++   for (unsigned i = 0; i < 5; i++) {
++      nir_def *v = air_get_ssa(c, in->operands[at + i]);
++      if (!v)
++         return false;
++      store(c, settings[i], v);
++   }
++   nir_def *any = air_get_ssa(c, in->operands[want - 1]);
++   if (!any)
++      return false;
++   store(c, V_ANY, nir_b2i32(b, any));
++
++   for (unsigned k = 0; k < NUM_RESULTS; k++) {
++      nir_def *none = nir_imm_zero(b, result_size[k], 32);
++      store(c, V_CANDIDATE + k, k == R_INSTANCE ? nir_imm_int(b, NO_INSTANCE) : none);
++      store(c, V_COMMITTED + k, k == R_T ? x[3] : k == R_INSTANCE ? nir_imm_int(b, NO_INSTANCE) : none);
++   }
++   store(c, V_STEP, nir_imm_int(b, STEP_VISIT));
++   store(c, V_NODE, nir_imm_int(b, 0));
++   store(c, V_TRAIL, nir_imm_int(b, 1));
++   store(c, V_INSTANCE, nir_imm_int(b, NO_INSTANCE));
++   for (unsigned v = V_PRIM; v <= V_TOP_TRAIL; v++) {
++      if (v != V_INSTANCE)
++         store(c, v, nir_imm_int(b, 0));
++   }
++   return true;
++}
++
++/* air.intersect[.instancing][.triangle_data][.world_space_data] */
++static bool
++intersect_op(struct air_ctx *c, const struct air_inst *in, const char *tags)
++{
++   nir_builder *b = &c->b;
++   const bool instanced = strstr(tags, ".instancing"), triangles = strstr(tags, ".triangle_data"), world = strstr(tags, ".world_space_data");
++   struct air_val *as;
++   if (!take_ray(c, in, 1, instanced, true, &as))
++      return false;
++   nir_store_var(b, rays_of(c)->query, nir_imm_int(b, 0), 1);
++   if (!trace(c, as, instanced))
++      return false;
++
++   nir_def *type = load(c, V_COMMITTED + R_TYPE), *hit = nir_ine_imm(b, type, HIT_NONE);
++   struct air_val *out = air_val_agg(c, 5 + 2 * instanced + 2 * triangles + 8 * world);
++   unsigned n = 0;
++   out->elems[n++] = air_val_ssa(c, type);
++   out->elems[n++] = air_val_ssa(c, nir_bcsel(b, hit, load(c, V_COMMITTED + R_T), nir_imm_int(b, 0)));
++   out->elems[n++] = air_val_ssa(c, load(c, V_COMMITTED + R_PRIM));
++   out->elems[n++] = air_val_ssa(c, load(c, V_COMMITTED + R_GEOMETRY));
++   out->elems[n++] = data_pointer(c, as, load(c, V_COMMITTED + R_DATA));
++   nir_def *instance = load(c, V_COMMITTED + R_INSTANCE);
++   if (instanced) {
++      out->elems[n++] = air_val_ssa(c, nir_bcsel(b, hit, instance, nir_imm_int(b, 0)));
++      out->elems[n++] = air_val_ssa(c, load(c, V_COMMITTED + R_USER));
++   }
++   if (triangles) {
++      out->elems[n++] = air_val_ssa(c, load(c, V_COMMITTED + R_BARY));
++      out->elems[n++] = air_val_ssa(c, nir_ine_imm(b, load(c, V_COMMITTED + R_FRONT), 0));
++   }
++   for (unsigned m = 0; world && m < 2; m++) {
++      nir_def *row[3];
++      instance_rows(c, as, instance, m == 1, row);
++      for (unsigned k = 0; k < 4; k++)
++         out->elems[n++] = matrix_column(c, row, k);
++   }
++   if (in->base.type->kind != AIR_TYPE_STRUCT || in->base.type->num_members != n)
++      return air_error(c, "intrinsic: %s with %u results, not %u", in->operands[0]->name,
++                       in->base.type->kind == AIR_TYPE_STRUCT ? in->base.type->num_members : 1, n);
++   air_set(c, &in->base, out);
++   return true;
++}
++
++/* -- queries -------------------------------------------------------------------------------------- */
++
++/* A query's object: the structure, a pointer, then the variables as they were after the last call */
++static unsigned
++var_at(unsigned v)
++{
++   unsigned at = 8;
++   for (unsigned i = 0; i < v; i++)
++      at += 4 * var_size(i);
++   return at;
++}
++
++static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++static const struct air_type device_pointer = { .kind = AIR_TYPE_POINTER, .addrspace = 1 };
++
++static nir_def *
++query_get(struct air_ctx *c, struct air_ptr q, unsigned v)
++{
++   nir_def *x[3];
++   for (unsigned i = 0; i < var_size(v); i++) {
++      if (!(x[i] = air_load_ptr(c, air_ptr_add(c, q, nir_imm_int(&c->b, var_at(v) + 4 * i)), &u32, 4)))
++         return NULL;
++   }
++   return nir_vec(&c->b, x, var_size(v));
++}
++
++static bool
++query_set(struct air_ctx *c, struct air_ptr q, unsigned v, nir_def *x)
++{
++   for (unsigned i = 0; i < x->num_components; i++) {
++      if (!air_store_ptr(c, air_ptr_add(c, q, nir_imm_int(&c->b, var_at(v) + 4 * i)), nir_channel(&c->b, x, i), 4))
++         return false;
++   }
++   return true;
++}
++
++/* the ray in the space of the object a result is in */
++static nir_def *
++object_ray(struct air_ctx *c, struct air_ptr q, const struct air_val *as, nir_def *instance, bool origin)
++{
++   nir_def *row[3], *v = query_get(c, q, origin ? V_ORIGIN : V_DIR);
++   instance_rows(c, as, instance, false, row);
++   return v ? transform(&c->b, row, v, origin) : NULL;
++}
++
++static bool
++query_op(struct air_ctx *c, const struct air_inst *in, const char *op, const char *tags)
++{
++   nir_builder *b = &c->b;
++   const bool instanced = strstr(tags, ".instancing");
++   const char *whole = in->operands[0]->name;
++
++   if (!strcmp(op, "allocate")) {
++      c->scratch_size = ALIGN_POT(c->scratch_size, 16);
++      air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SCRATCH, .offset = nir_imm_int(b, c->scratch_size) }));
++      c->scratch_size += ALIGN_POT(var_at(NUM_VARS), 16);
++      return true;
++   }
++   if (!strcmp(op, "deallocate"))
++      return true;
++
++   struct air_val *qv = in->num_operands > 1 ? air_get(c, in->operands[1]) : NULL;
++   if (!qv)
++      return c->error[0] ? false : air_error(c, "intrinsic: %s of no query", whole);
++   if (qv->kind != AIR_VAL_PTR || qv->ptr.class != AIR_PTR_SCRATCH)
++      return air_error(c, "intrinsic: %s of a query that is not a known one", whole);
++   struct air_ptr q = qv->ptr;
++
++   if (!strcmp(op, "reset")) {
++      struct air_val *as;
++      if (!take_ray(c, in, 2, instanced, false, &as) || !air_store_local_pointer(c, q, as))
++         return false;
++      for (unsigned v = 0; v < NUM_VARS; v++) {
++         if (!query_set(c, q, v, load(c, v)))
++            return false;
++      }
++      return true;
++   }
++   if (!strcmp(op, "abort"))
++      return query_set(c, q, V_STEP, nir_imm_int(b, STEP_DONE));
++
++   if (!strcmp(op, "commit_triangle_intersection") || !strcmp(op, "commit_bounding_box_intersection")) {
++      const bool box = !strcmp(op, "commit_bounding_box_intersection");
++      nir_def *t = NULL;
++      if (box && (in->num_operands != 3 || !(t = air_get_ssa(c, in->operands[2]))))
++         return c->error[0] ? false : air_error(c, "intrinsic: %s without a distance", whole);
++      for (unsigned k = 0; k < NUM_RESULTS; k++) {
++         nir_def *x = box && k == R_T ? t : query_get(c, q, V_CANDIDATE + k);
++         if (!x || !query_set(c, q, V_COMMITTED + k, x))
++            return false;
++      }
++      /* the first one will do */
++      nir_def *any = query_get(c, q, V_ANY), *step = query_get(c, q, V_STEP);
++      return any && step && query_set(c, q, V_STEP, nir_bcsel(b, nir_ine_imm(b, any, 0), nir_imm_int(b, STEP_DONE), step));
++   }
++
++   if (!strcmp(op, "get_world_space_ray_origin") || !strcmp(op, "get_world_space_ray_direction") || !strcmp(op, "get_ray_min_distance")) {
++      nir_def *x = query_get(c, q, !strcmp(op, "get_ray_min_distance") ? V_TMIN : strstr(op, "origin") ? V_ORIGIN : V_DIR);
++      if (x)
++         air_set(c, &in->base, air_val_ssa(c, x));
++      return x != NULL;
++   }
++
++   struct air_val *as = NULL;
++   const bool next = !strcmp(op, "next"), transforms = strstr(op, "transform"), ray = strstr(op, "_ray_");
++   const bool data = strstr(op, "primitive_data");
++   if ((next || transforms || ray || data) && !(as = air_load_local_pointer(c, q, &device_pointer)))
++      return false;
++   if (next) {
++      for (unsigned v = 0; v < NUM_VARS; v++) {
++         nir_def *x = query_get(c, q, v);
++         if (!x)
++            return false;
++         store(c, v, x);
++      }
++      nir_store_var(b, rays_of(c)->query, nir_imm_int(b, 1), 1);
++      if (!trace(c, as, instanced))
++         return false;
++      for (unsigned v = V_STEP; v < NUM_VARS; v++) {
++         if (!query_set(c, q, v, load(c, v)))
++            return false;
++      }
++      air_set(c, &in->base, air_val_ssa(c, nir_ine_imm(b, load(c, V_CANDIDATE + R_TYPE), HIT_NONE)));
++      return true;
++   }
++
++   /* what is left asks for something of the candidate or of the committed intersection */
++   const char *of = strstr(op, "candidate_"), *what = of ? of + 10 : NULL;
++   unsigned from = V_CANDIDATE;
++   if (!of && (of = strstr(op, "committed_"))) {
++      from = V_COMMITTED;
++      what = of + 10;
++   }
++   static const struct { const char *name; unsigned result; } asked[] = {
++      { "intersection_type", R_TYPE }, { "triangle_distance", R_T }, { "distance", R_T }, { "primitive_id", R_PRIM },
++      { "geometry_id", R_GEOMETRY }, { "instance_id", R_INSTANCE }, { "user_instance_id", R_USER },
++      { "triangle_barycentric_coord", R_BARY },
++   };
++   nir_def *x = NULL, *instance = what ? query_get(c, q, from + R_INSTANCE) : NULL;
++   if (!instance)
++      return c->error[0] ? false : air_error(c, "intrinsic: %s (unknown)", whole);
++   for (unsigned i = 0; i < ARRAY_SIZE(asked); i++) {
++      if (!strcmp(what, asked[i].name))
++         x = query_get(c, q, from + asked[i].result);
++   }
++   if (!strcmp(what, "triangle_front_facing")) {
++      nir_def *front = query_get(c, q, from + R_FRONT);
++      x = front ? nir_ine_imm(b, front, 0) : NULL;
++   } else if (!strcmp(what, "non_opaque_bounding_box")) {
++      nir_def *type = query_get(c, q, from + R_TYPE), *opaque = query_get(c, q, from + R_OPAQUE);
++      x = type && opaque ? nir_iand(b, nir_ieq_imm(b, type, HIT_BOX), nir_ieq_imm(b, opaque, 0)) : NULL;
++   } else if (!strcmp(what, "ray_origin") || !strcmp(what, "ray_direction")) {
++      x = object_ray(c, q, as, instance, !strcmp(what, "ray_origin"));
++   } else if (!strcmp(what, "primitive_data")) {
++      nir_def *at = query_get(c, q, from + R_DATA);
++      if (!at)
++         return false;
++      air_set(c, &in->base, data_pointer(c, as, at));
++      return true;
++   } else if (transforms) {
++      nir_def *row[3];
++      instance_rows(c, as, instance, !strcmp(what, "object_to_world_transform"), row);
++      struct air_val *out = air_val_agg(c, 4);
++      for (unsigned k = 0; k < 4; k++)
++         out->elems[k] = matrix_column(c, row, k);
++      air_set(c, &in->base, out);
++      return true;
++   }
++   if (!x)
++      return c->error[0] ? false : air_error(c, "intrinsic: %s (unknown)", whole);
++   air_set(c, &in->base, air_val_ssa(c, x));
++   return true;
++}
++
++bool
++air_ray_op(struct air_ctx *c, const struct air_inst *in, const char *name, bool *done)
++{
++   const char *tags;
++   *done = true;
++   if (!strncmp(name, "air.intersect", 13) && (name[13] == '.' || !name[13])) {
++      static const char *const known[] = { ".instancing", ".triangle_data", ".world_space_data" };
++      for (tags = name + 13; *tags;) {
++         size_t len = 0;
++         for (unsigned i = 0; i < ARRAY_SIZE(known) && !len; i++) {
++            if (!strncmp(tags, known[i], strlen(known[i])))
++               len = strlen(known[i]);
++         }
++         if (!len)
++            return air_error(c, "intrinsic: %s, with something this does not know (%s)", name, tags);
++         tags += len;
++      }
++      return intersect_op(c, in, name + 13);
++   }
++   if (!strcmp(name, "air.get_null_intersection_function_table")) {
++      air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE }));
++      return true;
++   }
++   if (!strncmp(name, "air.is_null_", 12) && strstr(name, "acceleration_structure") && in->num_operands > 1) {
++      struct air_val *as = air_get(c, in->operands[1]);
++      if (!as)
++         return false;
++      nir_def *magic = structure_words(c, as, NULL, NULL, 0, 1);
++      air_set(c, &in->base, air_val_ssa(c, nir_ieq_imm(&c->b, magic, 0)));
++      return true;
++   }
++   if (!strncmp(name, "air.get_instance_count_instance_acceleration_structure", 54) && in->num_operands > 1) {
++      struct air_val *as = air_get(c, in->operands[1]);
++      if (!as)
++         return false;
++      air_set(c, &in->base, air_val_ssa(c, structure_words(c, as, NULL, NULL, offsetof(struct air_rays_header, count), 1)));
++      return true;
++   }
++   const char *end = strstr(name, "_intersection_query");
++   if (end) {
++      char op[80];
++      snprintf(op, sizeof(op), "%.*s", (int)(end - name - 4), name + 4);
++      for (tags = end + 19; *tags;) {
++         size_t len = !strncmp(tags, ".instancing", 11) ? 11 : !strncmp(tags, ".triangle_data", 14) ? 14 : 0;
++         if (!len)
++            return air_error(c, "intrinsic: %s, with something this does not know (%s)", name, tags);
++         tags += len;
++      }
++      return query_op(c, in, op, end + 19);
++   }
++   *done = false;
++   return true;
++}
+--- a/air_rays.h
++++ b/air_rays.h
+@@ -0,0 +1,77 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * ACCELERATION STRUCTURES IN MEMORY, between who builds them (malum_rays.h) and the shaders that trace rays through them
++ * (air_rays.c). One is a buffer that needs no other: an instance acceleration structure has a copy of every primitive one it
++ * uses, because a shader here reaches memory only through the buffers bound to it. Offsets are in bytes; those of a primitive
++ * structure count from its own header, wherever that lies.
++ *
++ *    primitive: header, nodes, primitives, primitive data
++ *    instance:  header, nodes, instances, then the primitive structures
++ *
++ * The hierarchy is a binary one. A node has the boxes of its two children, so visiting one reads one node, and the node it is
++ * the child of, so a ray needs no stack: 32 bits say at which levels the other child still waits. The root is node 0, always a
++ * node and never a leaf.
++ */
++#ifndef AIR_RAYS_H
++#define AIR_RAYS_H
++
++#include <stdint.h>
++
++#define AIR_RAYS_PRIMITIVE 0x50534157u /* the header's magic, by kind; memory that was never built has neither */
++#define AIR_RAYS_INSTANCE 0x49534157u
++
++#define AIR_RAYS_LEVELS 31 /* nodes on the way from the root to a leaf, at most */
++#define AIR_RAYS_LEAF 4    /* primitives in a leaf, at most */
++
++struct air_rays_header {
++   uint32_t magic, nodes, prims, instances; /* offsets */
++   uint32_t count;                          /* instances, or primitives */
++   uint32_t size_lo, size_hi, pad;          /* bytes in all */
++   float lo[4], hi[4];                      /* the bounds of everything in it; lo above hi when there is nothing */
++};
++
++/* A child is a node's number, or with the top bit a leaf: an instance's number, or a run of primitives */
++#define AIR_RAYS_IS_LEAF 0x80000000u
++#define AIR_RAYS_NO_CHILD 0xffffffffu
++#define AIR_RAYS_COUNT_BITS 3 /* below the first primitive's number */
++struct air_rays_node {
++   float lo0[3];
++   uint32_t child0;
++   float hi0[3];
++   uint32_t child1;
++   float lo1[3];
++   uint32_t parent;
++   float hi1[3];
++   uint32_t pad;
++};
++
++#define AIR_RAYS_NON_OPAQUE 0x80000000u /* in geometry */
++#define AIR_RAYS_BOX 0x40000000u        /* v0 and v1 are its corners */
++#define AIR_RAYS_GEOMETRY 0x00ffffffu
++struct air_rays_prim {
++   float v0[3];
++   uint32_t id;
++   float v1[3];
++   uint32_t geometry;
++   float v2[3];
++   uint32_t data; /* its primitive data's offset, 0 for none */
++};
++
++/* MTLAccelerationStructureInstanceOptions */
++#define AIR_RAYS_NO_CULL 1u
++#define AIR_RAYS_CCW 2u
++#define AIR_RAYS_OPAQUE 4u
++#define AIR_RAYS_NOT_OPAQUE 8u
++struct air_rays_instance {
++   float to_object[3][4], to_world[3][4]; /* rows */
++   uint32_t mask, options, user_id, blas; /* the offset of its primitive structure's header */
++   uint32_t table_offset, pad[3];
++};
++
++_Static_assert(sizeof(struct air_rays_header) == 64 && sizeof(struct air_rays_node) == 64 && sizeof(struct air_rays_prim) == 48 &&
++               sizeof(struct air_rays_instance) == 128, "what the shaders read");
++
++#endif
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -369,7 +369,7 @@
+           nir_src_as_uint(nir_src_for_ssa(b->offset));
+ }
+ 
+-static struct air_val *
++struct air_val *
+ air_val_agg(struct air_ctx *c, unsigned n)
+ {
+    struct air_val *v = rzalloc(c->mem_ctx, struct air_val);
+@@ -2407,6 +2407,15 @@
+    return NULL;
+ }
+ 
++/* An acceleration structure is a buffer to read (air_rays.h), and so, to the interface, is a table of intersection functions,
++ * though nothing can read one yet (air_rays.c) */
++static bool
++is_ray_resource(const struct air_md *node)
++{
++   return md_key(node, "air.primitive_acceleration_structure") >= 0 || md_key(node, "air.instance_acceleration_structure") >= 0 ||
++          md_key(node, "air.intersection_function_table") >= 0;
++}
++
+ /* `air.struct_type_info` of an argument buffer, into a member table.
+  *
+  * The shape, read off Apple's own output: five fixed fields -- byte offset,
+@@ -2557,7 +2566,8 @@
+          return air_error(c, "interface: member %s of the argument buffer %s is itself an "
+                              "argument buffer", mname, ab->name ? ab->name : "unnamed");
+ 
+-      bool is_buffer = md_key(desc, "air.buffer") >= 0;
++      const bool is_ray = is_ray_resource(desc);
++      bool is_buffer = md_key(desc, "air.buffer") >= 0 || is_ray;
+       bool is_texture = md_key(desc, "air.texture") >= 0;
+       bool is_sampler = md_key(desc, "air.sampler") >= 0;
+       if (is_buffer + is_texture + is_sampler != 1) {
+@@ -2628,7 +2638,7 @@
+       unsigned addrspace;
+       bool read = md_key(desc, "air.read") >= 0 || md_key(desc, "air.read_write") >= 0 ||
+                   md_key(desc, "air.sample") >= 0;
+-      bool write = md_key(desc, "air.write") >= 0 || md_key(desc, "air.read_write") >= 0;
++      bool write = !is_ray && (md_key(desc, "air.write") >= 0 || md_key(desc, "air.read_write") >= 0);
+ 
+       if (is_buffer) {
+          /* The member IS the pointer, and its address space is the only thing
+@@ -2638,6 +2648,8 @@
+           * address space 0" -- which is the better of the two ways to be
+           * wrong.
+           */
++         if (is_ray && mt->kind == AIR_TYPE_STRUCT && mt->num_members == 1)
++            mt = mt->members[0]; /* in a wrapper, as a texture is */
+          if (mt->kind != AIR_TYPE_POINTER || (mt->addrspace != 1 && mt->addrspace != 2))
+             return air_error(c, "interface: the buffer member %s of the argument buffer "
+                                 "%s is not a device or constant pointer in the module's "
+@@ -3838,6 +3850,14 @@
+       return true;
+    }
+ 
++   if (is_ray_resource(node)) {
++      uint64_t index = 0;
++      md_key_int(node, "air.location_index", &index);
++      add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, index, 0, true, false, param, node);
++      c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SSBO, .binding = index });
++      return true;
++   }
++
+    if (md_key(node, "air.indirect_buffer") >= 0)
+       return translate_argument_buffer(c, node, param);
+ 
+@@ -8853,7 +8873,7 @@
+     * a pointer parameter leaves behind, then delete everything but the entry
+     * point, which every consumer of this NIR assumes.
+     */
+-   if (_mesa_hash_table_num_entries(c.fns)) {
++   if (_mesa_hash_table_num_entries(c.fns) || c.rays) {
+       /* A callee that returns from inside a loop or an if comes out of nir_lower_goto_ifs with
+        * a return jump there, which nir_inline_function_impl asserts on: RenderBox's uber_fragment,
+        * primitive_color_fragment and five more of its library (glass16's MercuryPoster, SwiftUI) */
+--- a/meson.build
++++ b/meson.build
+@@ -14,6 +14,8 @@
+   'air_module.h',
+   'air_print.c',
+   'air_private.h',
++  'air_rays.c',
++  'air_rays.h',
+   'air_tensor.c',
+   'air_to_nir.c',
+   'air_intrinsics.c',

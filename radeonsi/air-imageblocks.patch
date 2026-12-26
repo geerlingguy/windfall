@@ -1,0 +1,354 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1698,6 +1698,35 @@ single_sample_mask(nir_builder *b, nir_intrinsic_instr *in, void *data)
+    return true;
+ }
+ 
++/* Whether a fragment function has the pass's explicit imageblock */
++static bool
++writes_cells(const struct air_shader_info *info)
++{
++   for (unsigned i = 0; i < info->num_resources; i++)
++      if (info->resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER && info->resources[i].index == AIR_CELLS_BUFFER)
++         return true;
++   return false;
++}
++
++/* Whether it can drop a fragment itself, or move its depth */
++static bool
++drops_fragments(nir_shader *fs)
++{
++   nir_foreach_shader_out_variable(v, fs)
++      if (v->data.location == FRAG_RESULT_DEPTH || v->data.location == FRAG_RESULT_STENCIL ||
++          v->data.location == FRAG_RESULT_SAMPLE_MASK)
++         return true;
++   nir_foreach_function_impl(impl, fs) nir_foreach_block(block, impl) nir_foreach_instr(instr, block) {
++      if (instr->type != nir_instr_type_intrinsic)
++         continue;
++      const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++      if (op == nir_intrinsic_demote || op == nir_intrinsic_demote_if || op == nir_intrinsic_terminate ||
++          op == nir_intrinsic_terminate_if)
++         return true;
++   }
++   return false;
++}
++
+ /* Whether Metal runs a fragment function of a multisampled pass once for each covered sample: with [[sample_id]], a
+  * varying read at the sample, a framebuffer fetch, or a write to memory. */
+ static bool
+@@ -2753,6 +2782,12 @@ rwa_compute_buffers(const struct rwa_compute *compute, int written)
+    return buffers_of(&compute->info, written);
+ }
+ 
++unsigned
++rwa_compute_cell_bytes(const struct rwa_compute *compute)
++{
++   return compute->info.imageblock_pixel_bytes;
++}
++
+ void *
+ rwa_buffer_map(struct rwa_buffer *buffer)
+ {
+@@ -9987,6 +10022,12 @@ rwa_render_buffers(const struct rwa_render *render, int fragment, int written)
+    return buffers_of(fragment ? &render->finfo : &render->vinfo, written);
+ }
+ 
++unsigned
++rwa_render_cell_bytes(const struct rwa_render *render)
++{
++   return render->finfo.imageblock_pixel_bytes;
++}
++
+ unsigned
+ rwa_render_patch_vertices(const struct rwa_render *render)
+ {
+@@ -10233,6 +10274,8 @@ rwa_render_create(struct rwa_device *device,
+              ? _mesa_shader_stage_to_string(render->finfo.stage) : "non-fragment");
+       goto fail;
+    }
++   if (writes_cells(&render->finfo) && !drops_fragments(fs))
++      fs->info.fs.early_fragment_tests = true; /* a hidden fragment leaves the pass's imageblock alone */
+    if (device->screen->caps.fragment_shader_interlock)
+       air_order_fragments(fs, &render->finfo);
+    slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -151,6 +151,9 @@ struct rwa_render;
+ /* the buffer indices a pipeline's shader uses, or with `written` those it writes, one bit each */
+ unsigned rwa_compute_buffers(const struct rwa_compute *compute, int written);
+ unsigned rwa_render_buffers(const struct rwa_render *render, int fragment, int written);
++/* the bytes it keeps for a pixel in its pass's explicit imageblock, which is its device buffer AIR_CELLS_BUFFER (nir_air.h) */
++unsigned rwa_compute_cell_bytes(const struct rwa_compute *compute);
++unsigned rwa_render_cell_bytes(const struct rwa_render *render);
+ 
+ void *rwa_buffer_map(struct rwa_buffer *buffer);
+ size_t rwa_buffer_size(struct rwa_buffer *buffer);
+--- a/air_private.h
++++ b/air_private.h
+@@ -218,6 +218,7 @@ struct air_ctx {
+    bool imageblock_aliased;    /* the explicit imageblock is the tile's color attachments (air_tile_copies) */
+    unsigned target_slot[8];    /* the image slot of each of them, one more than it; 0: none yet */
+    unsigned imageblock_base;   /* where the explicit imageblock starts in threadgroup memory */
++   nir_def *cell;              /* a fragment function: its pixel's offset in the pass's explicit imageblock (AIR_CELLS_BUFFER) */
+ 
+    /* The values a callee being translated takes from its caller beyond its arguments
+     * (import_def): defs of the caller's impl -- an offset, a texture index, a number inside a
+@@ -305,6 +306,7 @@ struct air_ctx {
+       nir_variable *var;
+       bool gated_off;         /* its function-constant predicate is false: stored nowhere */
+       unsigned clip_array;    /* clip distances: a float[N] (compact), stored an element each */
++      const struct air_md *cell; /* members of the explicit imageblock, not an output */
+    } *outputs;
+ 
+    unsigned scratch_size;
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -3782,6 +3782,131 @@ gated_off(struct air_ctx *c, const struct air_md *node)
+           eval_global(c, NULL, gate->ops[0]->value, &e, 0) && e.n == 1 && !e.lane[0];
+ }
+ 
++/* -- a fragment function's explicit imageblock ([[imageblock_data]]) ------- */
++
++/* The offset of its pixel in the pass's imageblock, computed once where the function starts. */
++static nir_def *
++cell_offset(struct air_ctx *c, const struct air_md *node)
++{
++   nir_builder *b = &c->b;
++   if (c->cell)
++      return c->cell;
++   nir_variable *var = nir_variable_create(c->nir, nir_var_system_value, glsl_vec4_type(), "cell position");
++   var->data.location = SYSTEM_VALUE_FRAG_COORD;
++   var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
++   c->nir->info.fs.origin_upper_left = true;
++   c->nir->info.fs.pixel_center_integer = false;
++   BITSET_SET(c->nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
++   c->nir->info.inputs_read |= VARYING_BIT_POS;
++   nir_def *pos = nir_f2u32(b, nir_trim_vector(b, nir_load_var(b, var), 2));
++   nir_def *head = nir_load_ssbo(b, 3, 32, nir_imm_int(b, AIR_CELLS_BUFFER), nir_imm_int(b, 0), .align_mul = 16);
++   nir_def *pixel = nir_iadd(b, nir_imul(b, nir_channel(b, pos, 1), nir_channel(b, head, 0)), nir_channel(b, pos, 0));
++   c->cell = nir_iadd_imm(b, nir_imul(b, pixel, nir_channel(b, head, 2)), 16);
++   add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, AIR_CELLS_BUFFER, 0, true, true, ~0u, node);
++   c->info->raster_order_groups |= 1; /* the pixels of overlapping primitives take their turns */
++   return c->cell;
++}
++
++/* The byte offset of member i in a pixel: where the imageblock's own layout (the master) has the member of that name, if the
++ * function sees only a part of it. */
++static bool
++cell_member(struct air_ctx *c, const struct air_md *node, unsigned i, unsigned *offset)
++{
++   const struct air_md *info = md_key_node(node, "air.struct_type_info"), *master = md_key_node(node, "air.imageblock_master");
++   const char *name = NULL;
++   uint64_t at = 0;
++   for (unsigned pass = 0; pass < 2; pass++) {
++      const struct air_md *of = pass ? master : info;
++      bool found = false;
++      for (unsigned k = 0, n = 0; of && k + 4 < of->num_ops && !found; n++) {
++         const char *own = md_str(of, k + 4);
++         found = pass ? own && name && !strcmp(own, name) : n == i;
++         if (found) {
++            name = own;
++            if (!md_int(of, k, &at))
++               return false;
++         }
++         for (k += 5; k + 1 < of->num_ops && md_str(of, k) && !strncmp(md_str(of, k), "air.", 4);)
++            k += 2;
++      }
++      if (!found)
++         return false;
++      if (!master)
++         break;
++   }
++   *offset = (unsigned)at;
++   return true;
++}
++
++static struct air_ptr
++cell_ptr(struct air_ctx *c, unsigned offset)
++{
++   return (struct air_ptr){ .class = AIR_PTR_SSBO, .binding = AIR_CELLS_BUFFER, .offset = nir_iadd_imm(&c->b, c->cell, offset) };
++}
++
++static bool
++cell_node(struct air_ctx *c, const struct air_md *node, const struct air_type *t)
++{
++   if (c->nir->info.stage != MESA_SHADER_FRAGMENT || t->kind != AIR_TYPE_STRUCT ||
++       !md_key_node(node, "air.struct_type_info"))
++      return air_error(c, "interface: air.imageblock_data in this form");
++   if (md_key(node, "air.alias_implicit_imageblock") >= 0)
++      return air_error(c, "interface: air.imageblock_data that aliases the color attachments, in a fragment function");
++   uint64_t bytes = 0;
++   if (md_key_int(node, "air.imageblock_data_size", &bytes))
++      c->info->imageblock_pixel_bytes = MAX2(c->info->imageblock_pixel_bytes, (unsigned)bytes);
++   return true;
++}
++
++static bool
++cell_load(struct air_ctx *c, const struct air_md *node, unsigned param, const struct air_type *t)
++{
++   if (!cell_node(c, node, t))
++      return false;
++   cell_offset(c, node);
++   struct air_val *v = c->params[param] = air_val_agg(c, t->num_members);
++   for (unsigned i = 0; i < t->num_members; i++) {
++      const struct air_type *m = t->members[i];
++      unsigned at;
++      if (!cell_member(c, node, i, &at)) { /* padding */
++         if (m->kind != AIR_TYPE_ARRAY)
++            return air_error(c, "interface: member %u of an imageblock, which its layout does not have", i);
++         continue;
++      }
++      if (m->kind == AIR_TYPE_ARRAY || m->kind == AIR_TYPE_STRUCT)
++         return air_error(c, "interface: an array or struct in an imageblock that a fragment function reads");
++      nir_def *d = air_load_ptr(c, cell_ptr(c, at), m, MIN2(MAX2(air_nir_bit_size(c, m) / 8, 1), 4));
++      if (!d)
++         return false;
++      v->elems[i] = air_val_ssa(c, d);
++   }
++   return true;
++}
++
++/* A fragment that isn't covered, by its own sample mask too, leaves the pixel alone. */
++static bool
++cell_store(struct air_ctx *c, const struct air_md *node, const struct air_val *v, nir_def *mask)
++{
++   nir_builder *b = &c->b;
++   if (!v || v->kind != AIR_VAL_AGG)
++      return true;
++   nir_def *cell = c->cell;
++   if (mask) { /* past the buffer's end, as the control flow has no structure yet to put a branch in */
++      nir_def *covered = nir_ine_imm(b, nir_iand(b, nir_u2u32(b, mask), load_sysval(c, AIR_SV_SAMPLE_MASK_IN)), 0);
++      c->cell = nir_bcsel(b, covered, cell, nir_imm_int(b, 0xffffff00));
++   }
++   bool ok = true;
++   for (unsigned i = 0; i < v->num_elems && ok; i++) {
++      unsigned at;
++      if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA || !cell_member(c, node, i, &at))
++         continue;
++      nir_def *d = v->elems[i]->def;
++      ok = air_store_ptr(c, cell_ptr(c, at), d, MIN2(MAX2(d->bit_size / 8, 1), 4));
++   }
++   c->cell = cell;
++   return ok;
++}
++
+ static bool
+ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
+ {
+@@ -3922,6 +4047,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       return true;
+    }
+ 
++   if (md_key(node, "air.imageblock_data") >= 0)
++      return cell_load(c, node, param, t);
++
+    /* A compute kernel's explicit imageblock (QuartzCore's compute_simd_blur_*, the camera's
+     * CMImaging kernels): `%"struct.metal::_imageblock_base" { ptr addrspace(4) }`, which the body
+     * never reads -- it reaches the block through air.imageblock_data -- so the parameter is a
+@@ -3940,6 +4068,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+       c->imageblock_aliased = md_key(node, "air.alias_implicit_imageblock") >= 0;
+       if (c->imageblock_aliased && !tile)
+          return air_error(c, "interface: input air.imageblock of a render pass, in a kernel outside one");
++      if (tile && !implicit && !c->imageblock_aliased)
++         add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, AIR_CELLS_BUFFER, 0, true, true, ~0u, node);
+       c->info->imageblock_pixel_bytes = (unsigned)bytes;
+       struct air_constant z = { .base = { .kind = AIR_VALUE_CONSTANT, .type = t },
+                                 .ckind = AIR_CONST_NULL };
+@@ -4261,6 +4391,14 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
+       return true;
+    }
+ 
++   if (md_key(node, "air.imageblock_data") >= 0) {
++      if (!cell_node(c, node, t))
++         return false;
++      cell_offset(c, node);
++      c->outputs[field].cell = node;
++      return true;
++   }
++
+    int rt = md_key(node, "air.render_target");
+    if (rt >= 0) {
+       uint64_t n = 0, dual = 0;
+@@ -5851,6 +5989,16 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
+       for (unsigned i = 0; i < v->num_elems; i++) {
+          if (c->outputs[i].gated_off)
+             continue;
++         if (c->outputs[i].cell) {
++            nir_def *mask = NULL;
++            for (unsigned k = 0; k < v->num_elems; k++)
++               if (c->outputs[k].var && c->outputs[k].location == FRAG_RESULT_SAMPLE_MASK &&
++                   v->elems[k] && v->elems[k]->kind == AIR_VAL_SSA)
++                  mask = v->elems[k]->def;
++            if (!cell_store(c, c->outputs[i].cell, v->elems[i], mask))
++               return false;
++            continue;
++         }
+          if (!c->outputs[i].var)
+             return air_error(c, "interface: field %u of the result has no output", i);
+          if (c->outputs[i].location == VARYING_SLOT_CLIP_DIST0 && v->elems[i]) {
+@@ -8444,7 +8592,8 @@ air_ms(void)
+ /* An explicit imageblock that aliases the implicit one ([[alias_implicit_imageblock]]): the kernel reaches the tile's
+  * pixels through pointers, so they are threadgroup memory, which the threads fill from the color attachments before
+  * the kernel's own code and write back after it. A pixel is the attachments' texels one after the other, each at a
+- * multiple of its size, as they are in memory (the layout an M3 Max shows). */
++ * multiple of its size, as they are in memory (the layout an M3 Max shows).
++ * An explicit imageblock of its own comes from the pass's (AIR_CELLS_BUFFER) and goes back there the same way. */
+ static void
+ tile_copy(struct air_ctx *c, bool in)
+ {
+@@ -8466,7 +8615,23 @@ tile_copy(struct air_ctx *c, bool in)
+                           nir_iadd(b, nir_imul(b, nir_channel(b, tg, 1), size[1]), nir_udiv(b, pixel, size[0])),
+                           nir_undef(b, 1, 32), nir_undef(b, 1, 32));
+    nir_def *base = nir_iadd_imm(b, nir_imul_imm(b, pixel, c->info->imageblock_pixel_bytes), c->imageblock_base);
+-   for (unsigned i = 0, to = 0; i < 8; i++) {
++   if (!c->imageblock_aliased) {
++      nir_def *cells = nir_imm_int(b, AIR_CELLS_BUFFER);
++      nir_def *head = nir_load_ssbo(b, 3, 32, cells, nir_imm_int(b, 0), .align_mul = 16);
++      nir_def *x = nir_channel(b, at, 0), *y = nir_channel(b, at, 1), *width = nir_channel(b, head, 0);
++      nir_push_if(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, nir_channel(b, head, 1))));
++      nir_def *from = nir_iadd_imm(b, nir_imul(b, nir_iadd(b, nir_imul(b, y, width), x), nir_channel(b, head, 2)), 16);
++      const unsigned step = c->info->imageblock_pixel_bytes % 4 ? c->info->imageblock_pixel_bytes % 2 ? 1 : 2 : 4;
++      for (unsigned k = 0; k < c->info->imageblock_pixel_bytes; k += step) {
++         nir_def *own = nir_iadd_imm(b, base, k), *cell = nir_iadd_imm(b, from, k);
++         if (in)
++            nir_store_shared(b, nir_load_ssbo(b, 1, step * 8, cells, cell, .align_mul = step), own, .align_mul = step);
++         else
++            nir_store_ssbo(b, nir_load_shared(b, 1, step * 8, own, .align_mul = step), cells, cell, .align_mul = step);
++      }
++      nir_pop_if(b, NULL);
++   }
++   for (unsigned i = 0, to = 0; i < 8 && c->imageblock_aliased; i++) {
+       const unsigned bytes = tile->bytes[i];
+       if (!bytes)
+          continue;
+@@ -8812,7 +8977,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+     * the code once the lengths are known (each length rounded up to 16 bytes, as Metal
+     * requires of them). Gallium's variable_shared_mem is then the sum of all of them. */
+    /* the explicit imageblock, at the 16-aligned end of the kernel's own threadgroup memory */
+-   if (!c.error[0] && c.info->imageblock_pixel_bytes) {
++   if (!c.error[0] && c.info->imageblock_pixel_bytes && c.nir->info.stage == MESA_SHADER_COMPUTE) {
+       c.shared_size = ALIGN_POT(c.shared_size, 16);
+       c.imageblock_base = c.shared_size;
+    }
+@@ -8957,7 +9122,7 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+       nir_foreach_function_impl(impl, c.nir) nir_foreach_block(block, impl) nir_foreach_instr(instr, block) n++;
+       fprintf(stderr, "AIR_TIME instructions before the opt loops: %u\n", n);
+    }
+-   if (c.imageblock_aliased)
++   if (c.imageblock_aliased || (options && options->tile && c.info->imageblock_pixel_bytes))
+       tile_copies(&c);
+    /* (and where nothing was inlined: the static initializer's stores are in the entry point) */
+    NIR_PASS(_, c.nir, nir_lower_global_vars_to_local);
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -338,6 +338,10 @@ struct air_stage_in {
+ /* A tile function: a kernel dispatched inside a render pass, a threadgroup per tile, whose implicit imageblock is the
+  * pass's color attachments. The tile's size is the imageblock's (AIR_IMAGEBLOCK_SIZE_WORD), and group (x, y) is the
+  * tile x across and y down. */
++/* The explicit imageblock of a render pass: a device buffer past Metal's last index. Four words (width, height, bytes a
++ * pixel, 0), then the pixels by rows. */
++#define AIR_CELLS_BUFFER 31u
++
+ struct air_tile {
+    uint8_t bytes[8];    /* a pixel of each color attachment; 0: there is none */
+    uint8_t srgb;        /* a bit per attachment with an sRGB format */

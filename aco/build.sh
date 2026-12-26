@@ -4,7 +4,7 @@
 # (the same compiler as a library, for the Metal bundle), on a Mac or Linux.
 #
 # The AIR front end (compiler/air2nir.c, from pectin) turns AIR into NIR, and
-# Mesa's ACO compiler turns that into GCN 3 code. Mesa is the pinned 26.3.2
+# Mesa's ACO compiler turns that into GCN 3 code. Mesa is the pinned 26.3.3
 # archive with mesa/patches, unpacked and built in build/windfall-aco.
 # LLVM: LLVM_CONFIG (default Homebrew's on a Mac, llvm-config elsewhere); 21
 # or newer. Linux also needs meson, ninja, python3-mako and libexpat.
@@ -17,7 +17,7 @@ PROJECT="$(cd "$HERE/.." && pwd)"
 ROOT="${WINDFALL_ACO_BUILD:-$PROJECT/build/windfall-aco}"
 INPUTS="${WINDFALL_INPUTS:-$ROOT/inputs}"
 DEPS="$PROJECT/mesa"
-ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.2.tar.xz}"
+ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.3.tar.xz}"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 MESA="$ROOT/mesa"
 BUILD="$ROOT/mesa-build"
@@ -26,11 +26,11 @@ mkdir -p "$ROOT" "$OBJ"
 
 if [ ! -f "$ARCHIVE" ]; then
     mkdir -p "$(dirname "$ARCHIVE")"
-    curl -fsSL --retry 3 -o "$ARCHIVE.tmp" https://archive.mesa3d.org/mesa-26.3.2.tar.xz
+    curl -fsSL --retry 3 -o "$ARCHIVE.tmp" https://archive.mesa3d.org/mesa-26.3.3.tar.xz
     mv "$ARCHIVE.tmp" "$ARCHIVE"
 fi
 hash=$(sha256 "$ARCHIVE" | cut -d' ' -f1)
-test "$hash" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d || { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
+test "$hash" = 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 || { echo "Unexpected Mesa 26.3.3 archive" >&2; exit 1; }
 # linux-u64.patch only matters on Linux hosts (it is guarded by __linux__).
 patches=("$DEPS"/patches/{render,register-pressure,byte-dot,amd-compiler,linux-u64,lds-reads}.patch)
 revision=$(cat "${patches[@]}" | sha256 | cut -d' ' -f1)

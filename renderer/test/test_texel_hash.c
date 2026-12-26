@@ -29,12 +29,17 @@ int main(void) {
         }
         for (size_t i = 0; i < 400; i++) p[i] = (uint8_t)rand();
     }
+    /* small ones stay on one core, the rest get at least 512 KiB each, on 16 at most */
+    for (size_t n = 1; n <= (64u << 20); n += 4093) {
+        const size_t jobs = malum_texel_jobs(n);
+        fails += jobs < 1 || jobs > 16 || (n <= (1u << 20) && jobs != 1) || (jobs > 1 && n / jobs < (512u << 10));
+    }
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
     volatile uint64_t sum = 0;
     for (int i = 0; i < 50; i++) p[i] ^= 1, sum += malum_texel_hash(p, N);
     clock_gettime(CLOCK_MONOTONIC, &b);
     printf("1920x1080 in %.2f ms\n", ((b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6) / 50);
-    printf("%s: %d missed changes\n", fails ? "FAIL" : "PASS", fails);
+    printf("%s: %d faults\n", fails ? "FAIL" : "PASS", fails);
     return fails != 0;
 }

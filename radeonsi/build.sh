@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Build Mesa's radeonsi for macOS over Windfall's kernel interface (ac_windfall_drm.c), and si_probe, its check.
 #
-# Mesa is the 26.3.2 archive aco/build.sh uses (shared download), unpacked on its own with radeonsi/mesa-26.patch
+# Mesa is the 26.3.3 archive aco/build.sh uses (shared download), unpacked on its own with radeonsi/mesa-26.patch
 # only, and built with ACO and no LLVM. libdrm and libelf are headers only: ac_windfall_drm.c stands in for libdrm,
 # mac_stubs.c for libelf.
 #
@@ -18,7 +18,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
 ROOT="${WINDFALL_RADEONSI_BUILD:-$PROJECT/build/radeonsi}"
 INPUTS="${WINDFALL_INPUTS:-$PROJECT/build/windfall-aco/inputs}"
-ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.2.tar.xz}"
+ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.3.tar.xz}"
 mode="${1:-$( [ "$(uname)" = Darwin ] && echo mac || echo zig )}"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 mkdir -p "$ROOT"
@@ -27,23 +27,31 @@ export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
 
 if [ ! -f "$ARCHIVE" ]; then
     mkdir -p "$(dirname "$ARCHIVE")"
-    curl -fsSL --retry 3 -o "$ARCHIVE.tmp" https://archive.mesa3d.org/mesa-26.3.2.tar.xz
+    curl -fsSL --retry 3 -o "$ARCHIVE.tmp" https://archive.mesa3d.org/mesa-26.3.3.tar.xz
     mv "$ARCHIVE.tmp" "$ARCHIVE"
 fi
-test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d ||
-    { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
+test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 ||
+    { echo "Unexpected Mesa 26.3.3 archive" >&2; exit 1; }
 MESA="$ROOT/mesa"
 AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
-revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch"; echo clear-state-3 barrier-1
-             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch"; }) | sha256 | cut -d' ' -f1)
+revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch" "$HERE/mesa-ib.patch" "$HERE/mesa-raster-order.patch" "$HERE/mesa-samples.patch" "$HERE/mesa-handles.patch"; echo clear-state-3 barrier-1 loop-entries-1 blit-depth-1
+             [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-aspects.patch" "$HERE/air-provoking.patch" "$HERE/air-clip.patch" "$HERE/air-functions.patch" "$HERE/air-constants.patch" "$HERE/air-raster-order.patch" "$HERE/air-bicubic.patch" "$HERE/air-texture-buffers.patch" "$HERE/air-tiles.patch" "$HERE/air-thread-order.patch" "$HERE/air-tensors.patch" "$HERE/air-streams.patch" "$HERE/air-rays.patch" "$HERE/air-reflection.patch" "$HERE/air-features.patch" "$HERE/air-antialiasing.patch" "$HERE/air-imageblocks.patch" "$HERE/air-tessellation.patch" "$HERE/air-commands.patch" "$HERE/air-mesh.patch" "$HERE/air-layers.patch" "$HERE/air-handles.patch" "$HERE/air-numbers.patch" "$HERE/air-tables.patch" "$HERE/air-corners.patch" "$HERE/air-slots.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
     tar -xf "$ARCHIVE" -C "$tmp" --strip-components 1
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-26.patch")
     # A second render target for shaders that read the framebuffer (RenderBox collects text there)
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-fbfetch.patch")
+    # No crash when there is no memory for the next command buffer: Maps on the Pi 5 ran into it
+    (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-ib.patch")
+    # Overlapping fragments that wait for each other (Metal's raster order groups), on GFX10 and later
+    (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-raster-order.patch")
+    # Antialiasing as Metal has it: the order of the samples, and a sample mask of the whole pixel's coverage
+    (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-samples.patch")
+    # Images by handle: their descriptors given back, and a bounds check for them
+    (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-handles.patch")
     # radeonsi writes the context defaults itself instead of trusting CLEAR_STATE, whose table gfx-init doesn't load:
     # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_WINDFALL_CLEAR_STATE=1 trusts CLEAR_STATE again.
     # GFX10 keeps it: gfx-init loads its table, and radeonsi has no other source for some registers there.
@@ -58,11 +66,15 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         "$tmp/src/util/u_thread.h"
     perl -0pi -e '$i = 0; s/barrier->waiters = 0;/++$i == 1 ? "barrier->waiters = 0;\n   barrier->leaving = 0;" : "barrier->waiters = 0;\n      barrier->leaving = barrier->count;"/ge; $i == 2 or die "u_thread.c: $i waiters resets\n"; s/mtx_unlock\(&barrier->mutex\);(\s*)return true;/const bool last = --barrier->leaving == 0;\n   mtx_unlock(&barrier->mutex);$1return last;/ or die "u_thread.c: return true not found\n"' \
         "$tmp/src/util/u_thread.c"
+    # radeonsi fills a depth texture by drawing into it, and that draw kept depths within 0 to 1: a 32-bit float texel
+    # of 1000 read back as 1. Only its own copies and clears draw in window space.
+    perl -0pi -e 's/(if \(window_space_position\) \{\s*\*zmin = )0(;\s*\*zmax = )1;/$1-INFINITY$2INFINITY;/ or die "si_state_viewport.c: window space not found\n"' \
+        "$tmp/src/gallium/drivers/radeonsi/si_state_viewport.c"
     if [ -n "${WINDFALL_AIR:-}" ]; then
         # HakiOS's AIR front end as DarwinTV ships it (MIT), with Malum's changes (air.patch), built as src/compiler/air
         mkdir -p "$tmp/src/compiler/air"
         for f in $AIR_FILES; do
-            curl -fsSL --retry 3 -o "$tmp/src/compiler/air/$f" \
+            curl -fsSL --retry 6 --retry-delay 10 -o "$tmp/src/compiler/air/$f" \
                 "https://raw.githubusercontent.com/elkir0/darwintv/$AIR_COMMIT/tools/gpu/air/$f"
         done
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air.patch")
@@ -84,7 +96,68 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-compare.patch")
         # The number of mip levels of a texture that the shader writes
         (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-levels.patch")
-        # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
+        # Texels of depth and stencil textures between the app and the card
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-depth.patch")
+        # Texture swizzles, views of the stencil half, and buffers without an address space in their metadata, as in the OpenGL layer's shaders
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-swizzle.patch")
+        # One wait for all the buffers that come back from the card, and a compiled kernel for each threadgroup size
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-copies.patch")
+        # Results that differed from Apple's: rounding, atomics, stage-in, 16-bit colors, border colors, sample masks
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-results.patch")
+        # Copies of only the depth or only the stencil
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-aspects.patch")
+        # Flat inputs come from a primitive's first vertex
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-provoking.patch")
+        # Clip distances clip in every draw, not only in those with culling or another raster setting
+        (cd "$tmp/src/compiler/air" && patch -s -p1 < "$HERE/air-clip.patch")
+        # Quad group functions, votes and the integer and math functions that the front end refused
+        # git apply, because the Mac's patch puts hunks with an offset in the wrong place here
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-functions.patch")
+        # Constant tables on llvmpipe, the renderer without a card
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-constants.patch")
+        # Raster order groups
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-raster-order.patch")
+        # Bicubic filtering in a shader's own sampler
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-bicubic.patch")
+        # Texture buffers
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-texture-buffers.patch")
+        # Tile functions: kernels over the color attachments of a render pass
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-tiles.patch")
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-thread-order.patch")
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-tensors.patch")
+        # A draw's references to its vertex buffers given back
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-streams.patch")
+        # Ray tracing in software: intersectors and ray queries over the renderer's own acceleration structures
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-rays.patch")
+        # What a function's arguments are, for Metal's reflection
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-reflection.patch")
+        # Block reads, SIMD group copies, level of detail queries in kernels, integer framebuffer fetch, 32 textures
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-features.patch")
+        # Shaders that run per sample, interpolation functions, passes without attachments, slices of depth attachments
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-antialiasing.patch")
+        # Imageblocks of a render pass that fragment functions and tile functions share
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-imageblocks.patch")
+        # tessellation: a post-tessellation vertex function reads its points from a buffer
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-tessellation.patch")
+        # indirect command buffers: shaders write commands that the renderer runs later
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-commands.patch")
+        # Mesh shaders: object and mesh functions run as kernels, then a vertex shader draws what they wrote
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-mesh.patch")
+        # Layered passes, several viewports, vertex buffers at any of Metal's 31 indexes, copies of a texture's depth or stencil
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-layers.patch")
+        # Textures by the IDs an app writes into a buffer, structs that hold pointers, buffers bound at program scope
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-handles.patch")
+        # Metal's math where only one answer is right: bfloat, pow, poles, signs of zero, NaN, packing
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-numbers.patch")
+        # Tables of visible functions, their length and empty entries; tables of functions that judge what a ray hits
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-tables.patch")
+        # Writes with 16-bit coordinates, pointers out of an argument buffer that isn't there, rasterization rate maps
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-corners.patch")
+        # A loop entered at several places picks its next block again in each round, so the choice is a variable
+        perl -0pi -e 's/bool need_var = !\(is_domminated/bool need_var = level->irreducible || !(is_domminated/ or die "nir_lower_goto_ifs.c: need_var not found\n"' "$tmp/src/compiler/nir/nir_lower_goto_ifs.c"
+        # Metal's 128 textures a function: together in the card's slots, or by handle
+        (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-slots.patch")
+        # Mesa 26.3.3 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \
             "$tmp/src/compiler/meson.build"
@@ -280,8 +353,13 @@ for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malu
     "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" -DTARGET_ALTRA=1 -DGALLIUM_RADEONSI -DWINDFALL_MIRROR=1 "${RINC[@]}" -O2 -g \
         -std=gnu11 -w -fno-math-errno -fno-trapping-math -c "$f" -o "$ROOT/obj/$(basename "$f" .c).o"
 done
+# Mesa's tessellator, which libgallium has only with LLVM
+for f in tessellator p_tessellator; do
+    "$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "${DEFS[@]}" "${RINC[@]}" -O2 -g -std=gnu++17 -w -fno-exceptions -fno-rtti \
+        -c "$MESA/src/gallium/auxiliary/tessellator/$f.cpp" -o "$ROOT/obj/$f.o"
+done
 case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
-"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,ac_windfall_drm,vram_fixup,mac_stubs}.o \
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,ac_windfall_drm,vram_fixup,mac_stubs,tessellator,p_tessellator}.o \
     "$ROOT/obj/$(basename "$STITCH" .c).o" "${LIBS[@]}" ${LLVM_LINK[@]+"${LLVM_LINK[@]}"} "${TBDS[@]}" -o "$ROOT/malum_gpud"
 # rec_replay: plays a MALUM_GPU_RECORD recording into a renderer (MALUM_GPU_FIFO), to test it without WindowServer
 "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -O2 -std=gnu11 -Wall -c "$HERE/test/rec_replay.c" -o "$ROOT/obj/rec_replay.o"

@@ -528,10 +528,17 @@ static uint32_t gpu_submit(const uint32_t *ib, uint32_t dwords) {
     if (gHostLists) dwords = host_list(ib, dwords, &ibMc);
     else vram_write_any(ibOffset, ib, 4ull * dwords);
     vram_barrier();
-    const uint64_t in[2] = {ibMc, dwords};
+    /* A compute queue of the card's, beside the desktop's ring, where the kernel has some (docs/gpu-queues.md). All
+     * packets here are ones it runs. WINDFALL_COMPUTE_QUEUE=0: the ring (A/B) */
+    static int queue = -1;
+    if (queue < 0) {
+        const char *e = getenv("WINDFALL_COMPUTE_QUEUE");
+        queue = (gPol.caps & WF_CAP_QUEUES) && (!e || atoi(e));
+    }
+    const uint64_t in[3] = {ibMc, dwords, queue ? WF_SUBMIT_COMPUTE : 0};
     uint64_t fence = 0;
     uint32_t n = 1;
-    kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_SUBMIT, in, 2, &fence, &n);
+    kern_return_t kr = IOConnectCallScalarMethod(gPol.conn, WF_SEL_SUBMIT, in, 3, &fence, &n);
     if (kr != KERN_SUCCESS || !fence) {
         wf_log("SUBMIT failed: 0x%x", kr);
         return 0;
@@ -3881,6 +3888,19 @@ static void queue_done_turn(WindfallCommandBuffer *cb) {
 }
 - (void)waitUntilScheduled { }
 - (void)waitUntilCompleted { [self settle]; }
+/* Swift's `await scheduled()` and `await completed()`, mostly called after commit, which has run the handlers */
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)block {
+    if (_status > MTLCommandBufferStatusEnqueued) call_block1(block, self);
+    else [self addScheduledHandler:block];
+}
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {
+    if (_status <= MTLCommandBufferStatusEnqueued) {
+        [self addCompletedHandler:block];
+        return;
+    }
+    [self settle];
+    call_block1(block, self);
+}
 WF_FORWARDING("MTLCommandBuffer")
 @end
 
@@ -4226,6 +4246,18 @@ static int is_private(NSUInteger options) {
         .lod_max = [desc lodMaxClamp],
     };
     return s;
+}
+/* Metal's validation ends a program that builds a mesh pipeline if a count of 1 isn't supported */
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
+/* Not supported. Callers that check for a method before they call it (Rust's objc2) end the program without these. */
+- (id)newIndirectCommandBufferWithDescriptor:(id)desc maxCommandCount:(NSUInteger)count options:(NSUInteger)options {
+    (void)desc, (void)count, (void)options;
+    return nil;
+}
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type pixelFormat:(NSUInteger)format sampleCount:(NSUInteger)samples
+                          sparsePageSize:(NSInteger)page {
+    (void)type, (void)format, (void)samples, (void)page;
+    return MTLSizeMake(0, 0, 0);
 }
 /* offset and bytesPerRow of a texture on a buffer: 64 texels, and 256 bytes */
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format { return paco_linear_pitch_align((uint32_t)format); }
