@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gsp.hpp"
 #include "gsp_abi.hpp"
+#include "rm_abi.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -683,7 +684,14 @@ void Gsp::handle(const Message &m) {
         break;
     }
     case abi::kMmuFault: say("firmware: a page fault on the card"); break;
-    case abi::kRcTriggered: say("firmware: a channel failed"); break;
+    case abi::kRcTriggered: {
+        const auto f = get<rm::ChannelFault>(m.data, 0, "channel error");
+        char text[160];
+        snprintf(text, sizeof text, "channel %u failed: error %u, fault type 0x%x at 0x%x%08x", f.channel, f.type, f.faultType, f.addressHigh, f.addressLow);
+        channelError_ = text;
+        say("firmware: %s", text);
+        break;
+    }
     default: say("firmware message 0x%x, %zu bytes, result 0x%x", m.function, m.data.size(), m.result);
     }
 }
@@ -701,6 +709,11 @@ Gsp::Message Gsp::wait_for(uint32_t function, uint32_t us) {
     if (!found) fail("no answer 0x%x from the firmware after %u s", function, us / 1000000);
     if (m.result) fail("the firmware answers 0x%x with error 0x%x", function, m.result);
     return m;
+}
+
+std::vector<uint8_t> Gsp::request(uint32_t function, const std::vector<uint8_t> &payload) {
+    send(function, payload.data(), payload.size(), true);
+    return wait_for(function, 10000000).data;
 }
 
 void Gsp::poll(uint32_t us) {
