@@ -55,6 +55,8 @@
 ;     out.set_index(4 + i, 1 + i); out.set_primitive(i, {9 + h.o}); if (i == 0) out.set_primitive_count(2); }
 ;   struct Spread { float4 at [[position]]; uint layer [[render_target_array_index]], viewport [[viewport_array_index]]; };
 ;   vertex Spread spread(In v [[stage_in]], uint i [[instance_id]]) { return {v.p, i % 3, i / 3}; }
+; handles has no source that Metal's compiler would turn into this: b[i] = texel (0, 0) of the texture whose ID is at h[1] for an even
+;   i or h[3] for an odd one, plus 1000 or 2000, through a struct of the texture and the number that a function returns
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -845,3 +847,48 @@ define { <4 x float>, i32, i32 } @spread(<4 x float> %p, i32 %i) {
 !15 = !{!16, !17}
 !16 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
 !17 = !{i32 1, !"air.instance_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+
+;;; handles
+define internal fastcc { ptr addrspace(1), i32 } @pair(ptr addrspace(1) %t, i32 %n) {
+  %a = insertvalue { ptr addrspace(1), i32 } undef, ptr addrspace(1) %t, 0
+  %m = mul i32 %n, 1000
+  %b = insertvalue { ptr addrspace(1), i32 } %a, i32 %m, 1
+  ret { ptr addrspace(1), i32 } %b
+}
+declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare ptr addrspace(2) @air.get_read_sampler()
+define void @handles(ptr addrspace(2) %h, ptr addrspace(1) %b, i32 %i) {
+  %k = and i32 %i, 1
+  %odd = icmp ne i32 %k, 0
+  br i1 %odd, label %second, label %first
+first:
+  %p1 = getelementptr inbounds i8, ptr addrspace(2) %h, i64 8
+  %t1 = load ptr addrspace(1), ptr addrspace(2) %p1, align 8
+  %s1 = call fastcc { ptr addrspace(1), i32 } @pair(ptr addrspace(1) %t1, i32 1)
+  br label %both
+second:
+  %p2 = getelementptr inbounds i8, ptr addrspace(2) %h, i64 24
+  %t2 = load ptr addrspace(1), ptr addrspace(2) %p2, align 8
+  %s2 = call fastcc { ptr addrspace(1), i32 } @pair(ptr addrspace(1) %t2, i32 2)
+  br label %both
+both:
+  %s = phi { ptr addrspace(1), i32 } [ %s1, %first ], [ %s2, %second ]
+  %t = extractvalue { ptr addrspace(1), i32 } %s, 0
+  %n = extractvalue { ptr addrspace(1), i32 } %s, 1
+  %q = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %t, ptr addrspace(2) %q, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %x = extractvalue { <4 x i32>, i8 } %r, 0
+  %y = extractelement <4 x i32> %x, i64 0
+  %z = add i32 %y, %n
+  %w = zext i32 %i to i64
+  %o = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %w
+  store i32 %z, ptr addrspace(1) %o, align 4
+  ret void
+}
+!air.kernel = !{!10}
+!10 = !{ptr @handles, !11, !12}
+!11 = !{}
+!12 = !{!13, !14, !15}
+!13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"void", !"air.arg_name", !"h"}
+!14 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!15 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}

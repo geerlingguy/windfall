@@ -138,6 +138,7 @@ struct obj {
     struct rwa_texture_decl *decl[2];
     unsigned decls[2];
     uint32_t uses[2], writes[2]; /* a pipeline's buffer indices, by stage */
+    int handles[2]; /* whether a stage takes textures from the IDs that the app wrote into a buffer */
     char name[128];
     uint8_t *code;           /* kept: the library reads constants and linked code from it later */
 };
@@ -338,9 +339,32 @@ struct bound {
 /* streams: the buffer indices the vertex descriptor fetches from, which are not arguments */
 static struct rwa_buffer *cells(void);
 static struct rwa_buffer *patches; /* AIR_PATCHES_BUFFER or AIR_MESH_BUFFER, during a draw of patches or meshes */
+/* the textures and samplers whose IDs the app wrote into a buffer */
+static int find_handles(const struct ma_stage *s, const struct obj *p, int stage) {
+    struct rwa_handle h[64];
+    const unsigned n = p->rp ? rwa_render_handles(p->rp, stage, h, 64) : rwa_compute_handles(p->cs, h, 64);
+    for (unsigned i = 0; i < n; i++) {
+        struct obj *b = h[i].buffer < MA_BUFS ? get(s->buf[h[i].buffer].id, K_BUFFER) : NULL;
+        const uint64_t base = b ? s->buf[h[i].buffer].offset : 0, at = base + h[i].offset;
+        uint64_t id;
+        if (!b || at + sizeof id > b->size) continue;
+        if (buf_out(b)) return -1;
+        memcpy(&id, b->p + at, sizeof id);
+        struct obj *o = id < n_objs ? get((uint32_t)id, h[i].sampler ? K_SAMPLER : K_TEXTURE) : NULL;
+        if (h[i].sampler) {
+            if (rwa_argbuf_encode_sampler(b->buf, base, h[i].member, o ? o->smp : plain_sampler(), why, sizeof why)) return -1;
+            continue;
+        }
+        if (o && tex_in(o)) return -1;
+        if (o && h[i].write) tex_dirty(o);
+        if (rwa_argbuf_encode_texture(b->buf, base, h[i].member, o ? o->tex : NULL, why, sizeof why)) return -1;
+    }
+    return 0;
+}
 static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsigned streams, struct bound *b,
                 struct rwa_bindings *out, int dry) {
     memset(b, 0, sizeof *b);
+    if (p->handles[stage] && !dry && find_handles(s, p, stage)) return -1;
     for (unsigned i = 0; i < MA_BUFS; i++) {
         struct obj *o = get(s->buf[i].id, K_BUFFER);
         if (!o && !(streams >> i & 1) && p->uses[stage] >> i & 1) b->buf[i] = zeros(); /* RenderBox leaves some empty */
@@ -477,6 +501,7 @@ static int kernel_code(struct obj *o, struct ma_code c, const struct ma_stage_in
     if (rc) return rc;
     if (rwa_compute_cell_bytes(o->cs) > cell_bytes) cell_bytes = rwa_compute_cell_bytes(o->cs);
     o->uses[0] = rwa_compute_buffers(o->cs, 0), o->writes[0] = rwa_compute_buffers(o->cs, 1);
+    o->handles[0] = rwa_compute_handles(o->cs, &(struct rwa_handle){0}, 1);
     printf("kernel %s: %.0f ms, %u buffers, %u textures\n", o->name, now_ms() - t, o->ci.buffers, o->decls[0]);
     *r = (struct ma_pipe_info){o->ci.max_threads_per_group, o->ci.thread_execution_width, o->ci.static_shared_bytes,
                                o->ci.argbuf_mask};
@@ -531,8 +556,10 @@ static int render_code(struct obj *o, const struct ma_render_pipe *m, const uint
     if (rwa_render_draws_mesh(o->rp) != !!o->run[1]) return bad("a function of another kind than its pipeline");
     if (!o->run[1] && declare(o, 0, o->code, c.vs_len, entry(c.vs))) return -1;
     if (fs && declare(o, 1, fs, c.fs_len, entry(c.fs))) return -1;
-    for (int st = 0; st < 2; st++)
+    for (int st = 0; st < 2; st++) {
         o->uses[st] = rwa_render_buffers(o->rp, st, 0), o->writes[st] = rwa_render_buffers(o->rp, st, 1);
+        o->handles[st] = rwa_render_handles(o->rp, st, &(struct rwa_handle){0}, 1);
+    }
     if (rwa_render_cell_bytes(o->rp) > cell_bytes) cell_bytes = rwa_render_cell_bytes(o->rp);
     printf("pipeline %s: %.0f ms\n", o->name, now_ms() - t);
     return 0;

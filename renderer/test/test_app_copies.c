@@ -9,7 +9,7 @@
 #define ARENA_BYTES (4u << 20)
 #include "app_side.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -654,6 +654,39 @@ static int layers(struct side *s) {
     }
     return 0;
 }
+/* textures whose IDs the app wrote into a buffer that says nothing of them, exchanged for the second round */
+static int handles(struct side *s, const uint8_t *air, uint32_t n) {
+    enum { IDS = 256, OUT = 1024 };
+    len = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        struct ma_texture *t = add(MA_TEXTURE, sizeof *t); /* R32Uint */
+        *t = (struct ma_texture){t->h, HANDLE_A + i, 53, 2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0};
+        struct ma_tex_io *w = add(MA_TEX_WRITE, sizeof *w + 4);
+        w->tex = HANDLE_A + i, w->stride = 4, w->size[0] = w->size[1] = w->size[2] = 1;
+        *(uint32_t *)(w + 1) = 5 + i;
+    }
+    struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+    k->id = HANDLES;
+    code(&k->code, "handles", n, NULL, 0);
+    memcpy(k + 1, air, n);
+    if (post(s)) return 1;
+    for (uint32_t r = 0; r < 2; r++) {
+        const uint64_t ids[4] = {0, HANDLE_A + r, 0, HANDLE_B - r};
+        memcpy(s->mem + at[SMALL] + IDS, ids, sizeof ids);
+        len = 0;
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+        d->pipe = HANDLES;
+        d->s.buf[0] = (struct ma_bind){BUF0 + SMALL, 0, IDS}, d->s.buf[1] = (struct ma_bind){BUF0 + SMALL, 0, OUT};
+        for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
+        d->size[0] = 2;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        const uint32_t *b = (const void *)(s->mem + at[SMALL] + OUT);
+        if (b[0] != 1005 + r || b[1] != 2006 - r) return printf("textures by their IDs: %u and %u in round %u\n", b[0], b[1], r), 1;
+    }
+    return 0;
+}
 /* a pass over three layers, two viewports, depth and stencil in a texture each, and vertices from the buffer at index 30:
  * five instances cover the left halves of all layers and the right halves of the first two. Last, because llvmpipe misses a
  * shader's write to a buffer that is still bound as constants, as this one leaves it */
@@ -1102,10 +1135,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread"};
-    static uint8_t air[27][65536];
-    uint32_t n[27];
-    for (int i = 0; i < 27; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles"};
+    static uint8_t air[28][65536];
+    uint32_t n[28];
+    for (int i = 0; i < 28; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -1122,8 +1155,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || spreads(&s[i], air, n)))
-            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || handles(&s[i], air[27], n[27]) || spreads(&s[i], air, n)))
+            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports, texture IDs in a buffer or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];
