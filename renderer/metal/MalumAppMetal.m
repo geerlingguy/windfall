@@ -240,7 +240,10 @@ static int app_run(const uint8_t *b, size_t len, char *err, size_t errlen, void 
         if (!part) gApp.setup_len = 0;
     }
     if (!rc && out && gApp.ctl->out_len >= outlen) memcpy(out, gApp.data, outlen);
-    else if (!rc && out) rc = 1;
+    else if (!rc && out) {
+        if (errlen) snprintf(err, errlen, "a reply of %u bytes instead of %zu: is the renderer from another build?", gApp.ctl->out_len, outlen);
+        rc = 1;
+    }
     os_unfair_lock_unlock(&gApp.lock);
     return rc;
 }
@@ -1941,7 +1944,7 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
     *idp = p->_id = app_id();
     p->_linked = [app_linked(linked, linked2) retain];
     uint8_t *b = app_code(head, headlen, codeAt, vs, fs, p->_linked, &len, err, sizeof err);
-    int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, info, sizeof info) : 1;
+    int rc = b ? app_run(b, (len + 7) & ~7ul, err, sizeof err, info, ma_pipe_reply(((const struct ma_cmd *)head)->type)) : 1;
     free(b);
     p->_info = info[0];
     p->_mesh = info[1];

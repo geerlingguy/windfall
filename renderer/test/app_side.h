@@ -79,7 +79,16 @@ static int post(struct side *s) {
         int st;
         if (waitpid(s->pid, &st, WNOHANG) == s->pid) return printf("the renderer died (status %x)\n", st), 2;
     }
-    return s->ctl->status ? printf("refused: %s\n", s->ctl->err), 1 : 0;
+    if (s->ctl->status) return printf("refused: %s\n", s->ctl->err), 1;
+    uint32_t reply = 0; /* the plug-in takes a pipeline of another reply for one that was refused */
+    for (uint32_t at = 0; at < len;) {
+        const struct ma_cmd *c = (const void *)(req + at);
+        const uint32_t t = c->type;
+        if (t == MA_COMPUTE_PIPE || t == MA_TILE_PIPE || t == MA_RENDER_PIPE || t == MA_MESH_PIPE) reply = ma_pipe_reply(t);
+        at += (c->len + 7) & ~7u;
+    }
+    if (reply && s->ctl->out_len != reply) return printf("a reply of %u bytes, not %u\n", s->ctl->out_len, reply), 1;
+    return 0;
 }
 static uint32_t rnd(uint32_t n) { return (uint32_t)(((uint64_t)rand() * n) / ((uint64_t)RAND_MAX + 1)); }
 

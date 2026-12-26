@@ -112,8 +112,9 @@ struct ma_render_pipe {
 /* A mesh pipeline: object_bytes of code follow, the object function's or none, padded to 8, and then what follows a
  * struct ma_render_pipe, with the mesh function in the vertex function's place. raster: 0 for a pipeline that only runs. */
 struct ma_mesh_pipe { struct ma_cmd h; uint32_t raster, object_bytes; struct ma_code object; struct ma_render_pipe r; };
-/* replies to a pipeline */
+/* replies to a pipeline: one, or a mesh pipeline's two, the object and the mesh function's */
 struct ma_pipe_info { uint32_t max_threads, width, tgmem, argbufs; };
+static inline uint32_t ma_pipe_reply(uint32_t type) { return (type == MA_MESH_PIPE ? 2 : 1) * (uint32_t)sizeof(struct ma_pipe_info); }
 /* len bytes of code follow; the reply is Metal's reflection record */
 struct ma_stitch { struct ma_cmd h; uint32_t code_len, pad; char name[128]; };
 
