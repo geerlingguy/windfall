@@ -1,6 +1,67 @@
 --- a/air_intrinsics.c
 +++ b/air_intrinsics.c
-@@ -3965,6 +3965,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -430,6 +430,17 @@ whole_to_float(nir_builder *b, nir_def *x, bool is_signed)
+    return is_signed ? nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_fneg(b, f), f) : f;
+ }
+ 
++/* a zero and a NaN without a sign, any other number as it is */
++static nir_def *
++positive_zero(nir_builder *b, nir_def *x)
++{
++   const uint32_t was = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_preserve_sz_inf_nan;
++   nir_def *ax = nir_fabs(b, x), *r = nir_bcsel(b, nir_fgt_imm(b, ax, 0.0), x, ax);
++   b->fp_math_ctrl = was;
++   return r;
++}
++
+ /* sinpi, cospi or tanpi, by the nearest quarter turn, so that zeros and poles are where they belong */
+ static nir_def *
+ of_pi(nir_builder *b, nir_def *x, char k)
+@@ -509,7 +520,11 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+                              "can store through", op);
+       uint32_t was_exact = c->b.fp_math_ctrl;
+       c->b.fp_math_ctrl = 0;
++      const unsigned bits = x->bit_size;
++      x = nir_f2f32(&c->b, x);
+       nir_def *s = nir_fsin(&c->b, x), *co = nir_fcos(&c->b, x);
++      if (bits == 16)
++         s = air_f2fN(&c->b, positive_zero(&c->b, s), 16), co = air_f2fN(&c->b, positive_zero(&c->b, co), 16);
+       c->b.fp_math_ctrl = was_exact;
+       if (!air_store_ptr(c, p->ptr, co, 0))
+          return false;
+@@ -548,6 +563,16 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+          a[i] = air_bfloat_to_float(&c->b, a[i]);
+    }
+ 
++   /* these of a half are computed as floats and rounded once */
++   static const char *const as_float[] = { "sin", "cos", "tan", "sinpi", "cospi", "tanpi", "asin", "acos", "atan", "atan2",
++                                           "sinh", "cosh", "tanh", "exp", "exp2", "exp10", "log", "log2", "log10" };
++   const char *const plain = strncmp(op, "fast_", 5) ? op : op + 5;
++   bool half = false;
++   for (unsigned i = 0; i < ARRAY_SIZE(as_float) && a[0] && a[0]->bit_size == 16; i++)
++      half |= !strcmp(plain, as_float[i]);
++   for (unsigned i = 0; half && i < argc && i < 4; i++)
++      a[i] = nir_f2f32(&c->b, a[i]);
++
+    bool is_float = air_type_is_float(air_type_scalar(in->base.type));
+    /* the sign of an integer operation is the last-but-one part: air.min.s.i32 */
+    bool is_signed = n->num >= 3 ? is_signed_part(n->part[1]) : true;
+@@ -1201,6 +1226,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       *handled = false;
+    }
+ 
++   if (half && r) {
++      /* sin, cos, tan and asin of a half have no negative zero, and no negative NaN */
++      const char *k = plain[0] == 'a' ? plain + 1 : plain;
++      if ((!strncmp(k, "sin", 3) && k[3] != 'h') || !strcmp(plain, "cos") || !strcmp(plain, "tan"))
++         r = positive_zero(&c->b, r);
++      r = air_f2fN(&c->b, r, 16);
++   }
+    c->b.fp_math_ctrl = was_exact;
+    if (!*handled)
+       return true;
+@@ -3965,6 +3997,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
        if (!tex.is_image)
           return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                               "written", n->part[0]);
@@ -8,7 +69,7 @@
        if (value->bit_size == 64) {
           value = nir_unpack_64_2x32(&c->b, nir_channel(&c->b, value, 0));
           dest_type = nir_type_uint32;
-@@ -4414,6 +4415,80 @@ command_put(struct air_ctx *c, nir_def *buffer, nir_def *at, unsigned word, nir_
+@@ -4414,6 +4447,80 @@ command_put(struct air_ctx *c, nir_def *buffer, nir_def *at, unsigned word, nir_
                    .write_mask = BITFIELD_MASK(value->num_components));
  }
  
@@ -89,7 +150,7 @@
  /* the buffers that a command keeps for each of three stages */
  static nir_def *
  command_counts(nir_builder *b, nir_def *buffer)
-@@ -4799,18 +4874,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+@@ -4799,18 +4906,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
                                                          t->ptr.binding == AIR_NULL_BINDING)));
        return true;
     }
