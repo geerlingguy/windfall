@@ -19,6 +19,9 @@
 ;   struct Raw { uint c; };
 ;   kernel void alias(imageblock<Raw, imageblock_layout_explicit> t [[alias_implicit_imageblock]], ushort2 p [[thread_position_in_threadgroup]]) {
 ;     t.data(p)->c += p.x + 256 * p.y; }
+; gaps has none: on int texels, b[0 to 2] a signed minimum's and maximum's old values and the value after, b[3 to 6] a 2 x 2 block read at
+; the right edge of the texture in slot 20, b[7] the bits of 0xffff and 0x0f0f interleaved, b[8 to 13] a SIMD group's copy of a 3 x 2 tile of
+; b[20 on], 4 elements a row, from its second column on, b[14] whether that copy's event is null, b[15] whether the null event is
 ; product has none either: C += A * B by matmul2d<{11, 13, dynamic k, transposed B}, execution_simdgroups<2>> on tensors, with A 5 x 11
 ; at b[0], B 13 x 5 at b[64] and C 13 x 11 at b[132]; then A * B in a cooperative tensor, each element stored by its coordinates at b[280]
 ;   fragment float4 detail(float4 p [[position]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
@@ -484,3 +487,80 @@ define <4 x float> @fetch(<4 x float> %p) {
 !92 = !{!"air.position", !"air.arg_type_name", !"float4"}
 !93 = !{!94}
 !94 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+;;; gaps
+@place = internal addrspace(3) global [6 x i32] undef, align 4
+define void @gaps(ptr addrspace(1) %b, ptr addrspace(1) %t, ptr addrspace(1) %u) {
+  %block = alloca [4 x <4 x i32>], align 16
+  %events = alloca ptr, align 8
+  %min = tail call <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.s.v4i32(ptr addrspace(1) %t, <2 x i32> <i32 1, i32 1>, <2 x i32> zeroinitializer, <4 x i32> <i32 -3, i32 0, i32 0, i32 0>, i32 0, i32 3)
+  %max = tail call <4 x i32> @air.atomic_fetch_max_explicit_texture_2d.s.v4i32(ptr addrspace(1) %t, <2 x i32> <i32 1, i32 1>, <2 x i32> zeroinitializer, <4 x i32> <i32 2, i32 0, i32 0, i32 0>, i32 0, i32 3)
+  %now = tail call <4 x i32> @air.atomic_load_explicit_texture_2d.s.v4i32(ptr addrspace(1) %t, <2 x i32> <i32 1, i32 1>, <2 x i32> zeroinitializer, i32 0, i32 3)
+  %min0 = extractelement <4 x i32> %min, i32 0
+  %max0 = extractelement <4 x i32> %max, i32 0
+  %now0 = extractelement <4 x i32> %now, i32 0
+  store i32 %min0, ptr addrspace(1) %b, align 4
+  %b1 = getelementptr i32, ptr addrspace(1) %b, i64 1
+  store i32 %max0, ptr addrspace(1) %b1, align 4
+  %b2 = getelementptr i32, ptr addrspace(1) %b, i64 2
+  store i32 %now0, ptr addrspace(1) %b2, align 4
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  call void @air.block_read_texture_2d.s.v4i32(ptr addrspace(1) %u, ptr addrspace(2) %s, <2 x i32> <i32 3, i32 1>, <2 x i32> zeroinitializer, i32 0, i32 1, ptr %block, ptr null, <2 x i32> <i32 2, i32 2>)
+  br label %texels
+texels:
+  %k = phi i64 [ 0, %0 ], [ %kn, %texels ]
+  %tp = getelementptr <4 x i32>, ptr %block, i64 %k
+  %tv = load i32, ptr %tp, align 16
+  %to = add i64 %k, 3
+  %op = getelementptr i32, ptr addrspace(1) %b, i64 %to
+  store i32 %tv, ptr addrspace(1) %op, align 4
+  %kn = add i64 %k, 1
+  %kd = icmp eq i64 %kn, 4
+  br i1 %kd, label %copy, label %texels
+copy:
+  %bits = tail call i32 @llvm.agx2.shfl(i16 -1, i16 3855)
+  %b7 = getelementptr i32, ptr addrspace(1) %b, i64 7
+  store i32 %bits, ptr addrspace(1) %b7, align 4
+  %src = getelementptr i32, ptr addrspace(1) %b, i64 20
+  %event = call ptr @air.simdgroup_async_copy_2d.p3i8.p1i8(i64 4, i64 4, ptr addrspace(3) @place, i64 3, i64 1, <2 x i64> <i64 3, i64 2>, ptr addrspace(1) %src, i64 4, i64 1, <2 x i64> <i64 3, i64 2>, <2 x i64> <i64 1, i64 0>, i32 0)
+  store ptr %event, ptr %events, align 8
+  %isnull = call i1 @air.is_null_simdgroup_event(ptr %event)
+  call void @air.wait_simdgroup_events(i32 1, ptr %events)
+  %nothing = call ptr @air.get_null_simdgroup_event()
+  %wasnull = call i1 @air.is_null_simdgroup_event(ptr %nothing)
+  %n14 = zext i1 %isnull to i32
+  %n15 = zext i1 %wasnull to i32
+  %b14 = getelementptr i32, ptr addrspace(1) %b, i64 14
+  store i32 %n14, ptr addrspace(1) %b14, align 4
+  %b15 = getelementptr i32, ptr addrspace(1) %b, i64 15
+  store i32 %n15, ptr addrspace(1) %b15, align 4
+  br label %back
+back:
+  %j = phi i64 [ 0, %copy ], [ %jn, %back ]
+  %pp = getelementptr i32, ptr addrspace(3) @place, i64 %j
+  %pv = load i32, ptr addrspace(3) %pp, align 4
+  %jo = add i64 %j, 8
+  %jp = getelementptr i32, ptr addrspace(1) %b, i64 %jo
+  store i32 %pv, ptr addrspace(1) %jp, align 4
+  %jn = add i64 %j, 1
+  %jd = icmp eq i64 %jn, 6
+  br i1 %jd, label %done, label %back
+done:
+  ret void
+}
+declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, <4 x i32>, i32, i32)
+declare <4 x i32> @air.atomic_fetch_max_explicit_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, <4 x i32>, i32, i32)
+declare <4 x i32> @air.atomic_load_explicit_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, i32, i32)
+declare ptr addrspace(2) @air.get_read_sampler()
+declare void @air.block_read_texture_2d.s.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32, ptr, ptr, <2 x i32>)
+declare i32 @llvm.agx2.shfl(i16, i16)
+declare ptr @air.simdgroup_async_copy_2d.p3i8.p1i8(i64, i64, ptr addrspace(3), i64, i64, <2 x i64>, ptr addrspace(1), i64, i64, <2 x i64>, <2 x i64>, i32)
+declare void @air.wait_simdgroup_events(i32, ptr)
+declare ptr @air.get_null_simdgroup_event()
+declare i1 @air.is_null_simdgroup_event(ptr)
+!air.kernel = !{!110}
+!110 = !{ptr @gaps, !111, !112}
+!111 = !{}
+!112 = !{!113, !114, !115}
+!113 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!114 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<int, read_write>", !"air.arg_name", !"t"}
+!115 = !{i32 2, !"air.texture", !"air.location_index", i32 20, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<int, read>", !"air.arg_name", !"u"}

@@ -1,6 +1,6 @@
 --- a/src/amd/common/nir/ac_nir_lower_ps_early.c
 +++ b/src/amd/common/nir/ac_nir_lower_ps_early.c
-@@ -277,7 +277,7 @@
+@@ -277,7 +277,7 @@ lower_load_barycentric_at_offset(nir_builder *b, nir_def *offset, enum glsl_inte
  }
  
  static nir_def *
@@ -9,7 +9,7 @@
  {
     nir_def *zero = nir_imm_zero(b, 1, 32);
     nir_def *undef = nir_undef(b, 1, 32);
-@@ -322,7 +322,7 @@
+@@ -322,7 +322,7 @@ fbfetch_color_buffer0(nir_builder *b, lower_ps_early_state *s)
        sample_id = zero;
     }
  
@@ -18,60 +18,63 @@
                                    zero,
                                    .image_dim = dim,
                                    .image_array = s->options->fbfetch_layered,
-@@ -457,7 +457,9 @@
+@@ -457,7 +457,10 @@ lower_ps_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
     }
     case nir_intrinsic_load_output:
        if (nir_intrinsic_io_semantics(intrin).fb_fetch_output) {
 -         nir_def_replace(&intrin->def, fbfetch_color_buffer0(b, s));
-+         /* Windfall: color buffer 1 too, for Metal's programmable blending; radeonsi binds no others */
-+         const unsigned index = nir_intrinsic_io_semantics(intrin).location == FRAG_RESULT_DATA1;
++         /* Windfall: any color buffer, for Metal's programmable blending */
++         const unsigned location = nir_intrinsic_io_semantics(intrin).location;
++         const unsigned index = location >= FRAG_RESULT_DATA0 ? location - FRAG_RESULT_DATA0 : 0;
 +         nir_def_replace(&intrin->def, fbfetch_color_buffer(b, s, index));
           return true;
        }
        break;
 --- a/src/compiler/nir/nir_intrinsics.py
 +++ b/src/compiler/nir/nir_intrinsics.py
-@@ -2442,8 +2442,8 @@
+@@ -2442,8 +2442,8 @@ intrinsic("set_next_call_pc_amd", src_comp=[1, 1], bit_sizes=[64])
  
  # Return the FMASK descriptor of color buffer 0.
  system_value("fbfetch_image_fmask_desc_amd", 8)
 -# Return the image descriptor of color buffer 0.
 -system_value("fbfetch_image_desc_amd", 8)
-+# Return the image descriptor of color buffer BASE (0 or 1).
++# Return the image descriptor of color buffer BASE.
 +system_value("fbfetch_image_desc_amd", 8, indices=[BASE])
  
  system_value("ray_tracing_stack_base_lvp", 1)
  
 --- a/src/gallium/drivers/radeonsi/gfx/si_blit.c
 +++ b/src/gallium/drivers/radeonsi/gfx/si_blit.c
-@@ -862,6 +862,10 @@
+@@ -862,6 +862,12 @@ void gfx6_decompress_textures(struct si_context *sctx, unsigned shader_mask)
           struct pipe_surface *cb0 = &sctx->framebuffer.state.cbufs[0];
           si_decompress_color_texture(sctx, (struct si_texture *)cb0->texture,
                                       cb0->first_layer, cb0->last_layer, false);
-+         struct pipe_surface *cb1 = &sctx->framebuffer.state.cbufs[1];
-+         if (sctx->framebuffer.state.nr_cbufs > 1 && cb1->texture)
-+            si_decompress_color_texture(sctx, (struct si_texture *)cb1->texture,
-+                                        cb1->first_layer, cb1->last_layer, false);
++         for (unsigned i = 1; i < sctx->framebuffer.state.nr_cbufs; i++) {
++            struct pipe_surface *cb = &sctx->framebuffer.state.cbufs[i];
++            if (cb->texture)
++               si_decompress_color_texture(sctx, (struct si_texture *)cb->texture,
++                                           cb->first_layer, cb->last_layer, false);
++         }
        }
  
        si_check_render_feedback(sctx);
 --- a/src/gallium/drivers/radeonsi/gfx/si_nir_lower_abi.c
 +++ b/src/gallium/drivers/radeonsi/gfx/si_nir_lower_abi.c
-@@ -683,7 +683,10 @@
+@@ -683,7 +683,10 @@ static bool lower_intrinsic(nir_builder *b, nir_instr *instr, struct lower_abi_s
        break;
     case nir_intrinsic_load_fbfetch_image_desc_amd:
        STATIC_ASSERT(SI_PS_IMAGE_COLORBUF0 % 2 == 0);
 -      replacement = si_nir_load_internal_binding(sel->screen, b, args, SI_PS_IMAGE_COLORBUF0, 8);
 +      STATIC_ASSERT(SI_PS_IMAGE_COLORBUF1 % 2 == 0);
 +      replacement = si_nir_load_internal_binding(sel->screen, b, args,
-+                                                 nir_intrinsic_base(intrin) ? SI_PS_IMAGE_COLORBUF1
++                                                 nir_intrinsic_base(intrin) ? SI_PS_IMAGE_COLORBUF1 + (nir_intrinsic_base(intrin) - 1) * 2
 +                                                                            : SI_PS_IMAGE_COLORBUF0, 8);
        break;
     case nir_intrinsic_load_polygon_stipple_buffer_amd:
        replacement = si_nir_load_internal_binding(sel->screen, b, args, SI_PS_CONST_POLY_STIPPLE, 4);
 --- a/src/gallium/drivers/radeonsi/si_descriptors.c
 +++ b/src/gallium/drivers/radeonsi/si_descriptors.c
-@@ -838,8 +838,47 @@
+@@ -838,6 +838,45 @@ void si_force_disable_ps_colorbuf0_slot(struct si_context *sctx)
     }
  }
  
@@ -85,11 +88,12 @@
 +   }
 +}
 +
-+/* Windfall: color buffer 1 as a second image, or no image */
-+static void si_set_ps_colorbuf1_slot(struct si_context *sctx, const struct pipe_surface *surf)
++/* Windfall: color buffers 1 to 7 as images too, or no image */
++static void si_set_ps_colorbuf_slot(struct si_context *sctx, unsigned index, const struct pipe_surface *surf)
 +{
 +   struct si_buffer_resources *buffers = &sctx->internal_bindings;
-+   uint32_t *desc = sctx->descriptors[SI_DESCS_INTERNAL].list + SI_PS_IMAGE_COLORBUF1 * 4;
++   const unsigned slot = SI_PS_IMAGE_COLORBUF1 + (index - 1) * 2;
++   uint32_t *desc = sctx->descriptors[SI_DESCS_INTERNAL].list + slot * 4;
 +
 +   memset(desc, 0, 8 * 4);
 +   if (surf) {
@@ -103,49 +107,49 @@
 +      view.u.tex.level = surf->level;
 +      uint32_t fmask[8]; /* only color buffer 0 has a slot for it */
 +      si_set_shader_image_desc(sctx, &view, true, desc, fmask);
-+      pipe_resource_reference(&buffers->buffers[SI_PS_IMAGE_COLORBUF1], surf->texture);
++      pipe_resource_reference(&buffers->buffers[slot], surf->texture);
 +      radeon_add_to_buffer_list(sctx, &sctx->gfx_cs, &tex->buffer,
 +                                RADEON_USAGE_READ | RADEON_PRIO_SHADER_RW_IMAGE);
-+      buffers->enabled_mask |= 1llu << SI_PS_IMAGE_COLORBUF1;
++      buffers->enabled_mask |= 1llu << slot;
 +   } else {
-+      pipe_resource_reference(&buffers->buffers[SI_PS_IMAGE_COLORBUF1], NULL);
-+      buffers->enabled_mask &= ~(1llu << SI_PS_IMAGE_COLORBUF1);
++      pipe_resource_reference(&buffers->buffers[slot], NULL);
++      buffers->enabled_mask &= ~(1llu << slot);
 +   }
 +}
 +
  void si_update_ps_colorbuf0_slot(struct si_context *sctx)
  {
-+   const struct pipe_surface *surf1 = NULL;
     struct si_buffer_resources *buffers = &sctx->internal_bindings;
-    struct si_descriptors *descs = &sctx->descriptors[SI_DESCS_INTERNAL];
-    unsigned slot = SI_PS_IMAGE_COLORBUF0;
-@@ -865,6 +904,18 @@
-    /* Return if FBFETCH transitions from disabled to disabled. */
+@@ -866,6 +905,21 @@ void si_update_ps_colorbuf0_slot(struct si_context *sctx)
     if (!sctx->ps_uses_fbfetch && !surf)
        return;
-+
-+   if (surf && sctx->framebuffer.state.nr_cbufs > 1 && sctx->framebuffer.state.cbufs[1].texture) {
-+      surf1 = &sctx->framebuffer.state.cbufs[1];
-+      struct si_texture *tex1 = (struct si_texture *)surf1->texture;
-+      if (tex1->surface.meta_offset || (tex1->buffer.b.b.nr_samples <= 1 && tex1->cmask_buffer)) {
-+         si_force_disable_ps_colorbuf0_slot(sctx);
-+         sctx->suppress_update_ps_colorbuf0_slot = true;
-+         si_prepare_fbfetch_texture(sctx, tex1);
-+         sctx->suppress_update_ps_colorbuf0_slot = false;
-+      }
-+   }
-+   si_set_ps_colorbuf1_slot(sctx, surf1);
  
++   for (unsigned i = 1; i < 8; i++) {
++      const struct pipe_surface *more = NULL;
++      if (surf && i < sctx->framebuffer.state.nr_cbufs && sctx->framebuffer.state.cbufs[i].texture) {
++         more = &sctx->framebuffer.state.cbufs[i];
++         struct si_texture *other = (struct si_texture *)more->texture;
++         if (other->surface.meta_offset || (other->buffer.b.b.nr_samples <= 1 && other->cmask_buffer)) {
++            si_force_disable_ps_colorbuf0_slot(sctx);
++            sctx->suppress_update_ps_colorbuf0_slot = true;
++            si_prepare_fbfetch_texture(sctx, other);
++            sctx->suppress_update_ps_colorbuf0_slot = false;
++         }
++      }
++      si_set_ps_colorbuf_slot(sctx, i, more);
++   }
++
     if (surf) {
        bool disable_dcc = tex->surface.meta_offset != 0;
+       bool disable_cmask = tex->buffer.b.b.nr_samples <= 1 && tex->cmask_buffer;
 --- a/src/gallium/drivers/radeonsi/si_state.h
 +++ b/src/gallium/drivers/radeonsi/si_state.h
-@@ -286,6 +286,8 @@
+@@ -286,6 +286,8 @@ enum
     SI_PS_IMAGE_COLORBUF0_HI,
     SI_PS_IMAGE_COLORBUF0_FMASK,        /* gfx6-10 */
     SI_PS_IMAGE_COLORBUF0_FMASK_HI,     /* gfx6-10 */
 +   SI_PS_IMAGE_COLORBUF1,              /* Windfall: Metal's programmable blending */
-+   SI_PS_IMAGE_COLORBUF1_HI,
++   SI_PS_IMAGE_COLORBUF7_HI = SI_PS_IMAGE_COLORBUF1 + 7 * 2 - 1,
  
     /* Internal constant buffers. */
     SI_HS_CONST_DEFAULT_TESS_LEVELS,

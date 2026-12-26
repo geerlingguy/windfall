@@ -1,0 +1,775 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -38,7 +38,7 @@
+  */
+ struct air_name {
+    unsigned num;
+-   char part[AIR_MAX_PARTS][48];
++   char part[AIR_MAX_PARTS][64];
+ };
+ 
+ /* A multiply-add as the driver has one. The Adreno's ir3 has only the unfused fmad
+@@ -2169,10 +2169,81 @@ memcpy_runtime(struct air_ctx *c, struct air_ptr dst, const struct air_ptr *src,
+ static bool
+ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+ {
+-   if (!strcmp(name, "llvm.assume"))
++   if (!strcmp(name, "llvm.assume") || !strcmp(name, "llvm.asm.empty"))
+       return true;      /* a promise to the optimiser, nothing to compute */
++   if (!strcmp(name, "llvm.agx2.shfl") && in->num_operands > 2) {
++      /* the bits of two halves, interleaved, the first one's lowest */
++      nir_def *half[2] = { air_get_ssa(c, in->operands[1]), air_get_ssa(c, in->operands[2]) };
++      if (!half[0] || !half[1])
++         return false;
++      for (unsigned i = 0; i < 2; i++) {
++         nir_def *x = nir_u2u32(&c->b, half[i]);
++         static const uint32_t keep[] = { 0x00ff00ff, 0x0f0f0f0f, 0x33333333, 0x55555555 };
++         for (unsigned k = 0; k < 4; k++)
++            x = nir_iand_imm(&c->b, nir_ior(&c->b, x, nir_ishl_imm(&c->b, x, 8 >> k)), keep[k]);
++         half[i] = x;
++      }
++      air_set(c, &in->base, air_val_ssa(c, nir_ior(&c->b, half[0], nir_ishl_imm(&c->b, half[1], 1))));
++      return true;
++   }
++   if (!strcmp(name, "llvm.agx3.edgecheck") && in->num_operands > 3) {
++      /* a bit for each of four elements from the first operand on: not below the second, and below the third */
++      nir_def *base = air_get_ssa(c, in->operands[1]), *low = air_get_ssa(c, in->operands[2]);
++      nir_def *count = air_get_ssa(c, in->operands[3]), *mask = nir_imm_int(&c->b, 0);
++      if (!base || !low || !count)
++         return false;
++      for (unsigned i = 0; i < 4; i++) {
++         nir_def *at = nir_iadd_imm(&c->b, base, i);
++         nir_def *on = nir_iand(&c->b, nir_ige(&c->b, at, low), nir_ult(&c->b, at, count));
++         mask = nir_ior(&c->b, mask, nir_ishl_imm(&c->b, nir_b2i32(&c->b, on), i));
++      }
++      air_set(c, &in->base, air_val_ssa(c, nir_u2u16(&c->b, mask)));
++      return true;
++   }
+    /* Apple's own hint, in a spin loop, that the lane may give way to others (MPSCore's
+     * single_pass_scan waiting on its neighbour's partial sum): nothing to compute either */
++   if (!strncmp(name, "llvm.agx3.load.with.emask.global.v4i32", 38) ||
++       !strncmp(name, "llvm.agx3.store.with.emask.global.v4i32", 39)) {
++      /* (pointer, [value], a bit for each element, all of them, the element's size): an element whose bit is off is
++       * zero when loaded and left alone when stored */
++      const bool store = name[10] == 's';
++      uint64_t all, size;
++      if (in->num_operands < 5u + store || !air_const_uint(in->operands[3 + store], &all) ||
++          !air_const_uint(in->operands[4 + store], &size) || all != 15 || size != 4)
++         return air_error(c, "intrinsic: %s in another form", name);
++      static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++      struct air_val *at = air_get(c, in->operands[1]);
++      nir_def *value = store ? air_get_ssa(c, in->operands[2]) : NULL, *mask = air_get_ssa(c, in->operands[2 + store]);
++      if (!at || !mask || (store && !value))
++         return false;
++      if (at->kind != AIR_VAL_PTR)
++         return air_error(c, "intrinsic: %s of something that is not a pointer", name);
++      nir_def *got[4];
++      for (unsigned i = 0; i < 4; i++) {
++         struct air_ptr p = air_ptr_add(c, at->ptr, nir_imm_int(&c->b, 4 * i));
++         struct air_split sp;
++         struct air_val *kept = NULL;
++         air_split_begin(c, nir_test_mask(&c->b, nir_u2u32(&c->b, mask), 1u << i), &sp);
++         if (store) {
++            if (!air_store_ptr(c, p, nir_channel(&c->b, value, i), 4))
++               return false;
++         } else {
++            nir_def *v = air_load_ptr(c, p, &u32, 4);
++            if (!v)
++               return false;
++            kept = air_split_keep(c, air_val_ssa(c, v), NULL);
++         }
++         air_split_else(c, &sp);
++         if (!store)
++            kept = air_split_keep(c, air_val_ssa(c, nir_imm_int(&c->b, 0)), kept);
++         air_split_end(c, &sp);
++         if (!store)
++            got[i] = air_split_load(c, kept)->def;
++      }
++      if (!store)
++         air_set(c, &in->base, air_val_ssa(c, nir_vec(&c->b, got, 4)));
++      return true;
++   }
+    if (!strncmp(name, "llvm.agx", 8) && strstr(name, ".yield"))
+       return true;
+    if (!strncmp(name, "llvm.bswap.", 11)) {
+@@ -2534,6 +2605,12 @@ parse_tex_name(const char *name, struct air_tex_name *t)
+             t->atomic = ops[i];
+       if (!t->atomic && eat(&s, "exchange_explicit_"))
+          t->atomic = "exchange";
++      if (!t->atomic && eat(&s, "compare_exchange_weak_explicit_"))
++         t->atomic = "compare";
++      if (!t->atomic && eat(&s, "load_explicit_"))
++         t->atomic = "load";
++      if (!t->atomic && eat(&s, "store_explicit_"))
++         t->atomic = "store";
+       if (!t->atomic)
+          return false;
+    } else if (eat(&s, "calculate_clamped_lod_")) {
+@@ -2651,6 +2728,11 @@ tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
+    struct air_val *v = air_get(c, in->operands[operand]);
+    if (!v)
+       return false;
++   /* one that the function constants leave out reads zero, as the null texture does */
++   if (v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_NONE && !v->fn) {
++      *out = (struct air_ptr){ .class = want, .binding = AIR_NULL_BINDING };
++      return true;
++   }
+    if (v->kind != AIR_VAL_PTR || v->ptr.class != want)
+       return air_error(c, "intrinsic: argument %u is not a %s", operand - 1,
+                        want == AIR_PTR_TEXTURE ? "texture" : "sampler");
+@@ -3189,7 +3271,9 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+ {
+    if (!c->info->imageblock_pixel_bytes)
+       return true;   /* (a block left out: nothing to write, as imageblock_data says) */
+-   if (in->num_operands < 8)
++   /* (an array has its slice between the place and the level) */
++   const bool array = strstr(n->part[0], "_array") != NULL;
++   if (in->num_operands < 8u + array)
+       return air_error(c, "intrinsic: air.%s with %u operands", n->part[0], in->num_operands);
+    /* the member's type, from the name's last part: [vN]{f,i}{16,32} */
+    const char *vt = n->part[n->num - 1];
+@@ -3227,14 +3311,15 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+                        n->part[0]);
+    nir_def *origin = air_get_ssa(c, in->operands[4]), *size = air_get_ssa(c, in->operands[5]);
+    nir_def *dst = air_get_ssa(c, in->operands[6]);
+-   if (!origin || !size || !dst)
++   nir_def *layer = array ? air_get_ssa(c, in->operands[7]) : NULL;
++   if (!origin || !size || !dst || (array && !layer))
+       return false;
+    /* a size left undefined is the whole block: the group's x by y (CMImaging's write) */
+    const struct air_constant *sk = air_value_as_constant(in->operands[5]);
+    if (sk && (sk->ckind == AIR_CONST_UNDEF || sk->ckind == AIR_CONST_POISON))
+       size = nir_vec2(&c->b, imageblock_size(c, 0), imageblock_size(c, 1));
+    struct air_level_place lp;
+-   if (!level_place(c, in->operands[7], &lp))
++   if (!level_place(c, in->operands[7 + array], &lp))
+       return air_error(c, "intrinsic: air.%s to a mip level the shader computes", n->part[0]);
+    struct air_resource *r = image_resource(c, tex.binding);
+    if (!r || !image_at_level(c, r, &lp, n->part[0], &tex.binding))
+@@ -3270,11 +3355,13 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+       return false;
+    nir_def *to = nir_vec2(&c->b, nir_iadd(&c->b, nir_channel(&c->b, dst, 0), x),
+                           nir_iadd(&c->b, nir_channel(&c->b, dst, 1), y));
++   if (array)
++      to = nir_vec3(&c->b, nir_channel(&c->b, to, 0), nir_channel(&c->b, to, 1), nir_u2u32(&c->b, layer));
+    nir_image_store(&c->b, tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
+                                     : nir_imm_int(&c->b, tex.binding),
+                    nir_pad_vector(&c->b, to, 4), nir_imm_int(&c->b, 0),
+                    nir_pad_vector_imm_int(&c->b, v, 0, 4), nir_imm_int(&c->b, 0),
+-                   .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
++                   .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = array,
+                    .src_type = (kind == 'f' ? nir_type_float : nir_type_uint) | v->bit_size);
+    nir_store_reg(&c->b, nir_iadd_imm(&c->b, x, 1), rx);
+    air_loop_end(c, &lx);
+@@ -3283,6 +3370,209 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
+    return true;
+ }
+ 
++/* Metal's null texture: every read and sample of it is zero, a query is zero, a write goes nowhere */
++static bool
++null_texture_result(struct air_ctx *c, const struct air_inst *in, const struct air_tex_name *t, const struct air_name *n)
++{
++   if (!strcmp(t->op, "write"))
++      return true;
++   nir_alu_type zt = tex_dest_type(c, in->base.type, n);
++   unsigned zbits = nir_alu_type_get_type_size(zt);
++   if (!strcmp(t->op, "get")) {
++      air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(&c->b, 0, zbits)));
++      return true;
++   }
++   /* as many components as the result has: a depth texture's sample and compare are one
++    * (RealityKit's sampleShadowMap of a null depth2d stored a vec4 where a float belongs) */
++   const struct air_type *rt = in->base.type;
++   const struct air_type *vt = rt->kind == AIR_TYPE_STRUCT && rt->num_members ? rt->members[0] : rt;
++   set_tex_result(c, in, nir_imm_zero(&c->b, MAX2(air_nir_components(vt), 1), zbits));
++   return true;
++}
++
++/* air.block_read_texture_2d(tex, sampler, coord, [layer], offset, level, access, texels*, residency*, size): size.x by
++ * size.y texels, row by row. Past the edge they are zero, or the edge's with a sampler that clamps to it, and the level
++ * is brought into the texture's, and the bytes that say whether a texel is there stay 0 (an M3 Max's answers). */
++static bool
++block_read_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
++{
++   const char *shape = n->part[0] + strlen("block_read_");
++   const bool depth = !strncmp(shape, "depth_", 6), array = !strcmp(shape, "texture_2d_array");
++   if (strcmp(shape, "texture_2d") && !array && strcmp(shape, "depth_2d"))
++      return air_error(c, "intrinsic: air.%s", n->part[0]);
++   struct air_ptr tex, samp;
++   const unsigned at = 4 + array;   /* the offset */
++   if (in->num_operands < at + 6)
++      return air_error(c, "intrinsic: air.%s with %u operands", n->part[0], in->num_operands);
++   if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex) || !tex_handle(c, in, 2, AIR_PTR_SAMPLER, &samp))
++      return false;
++   nir_def *coord = air_get_ssa(c, in->operands[3]), *layer = array ? air_get_ssa(c, in->operands[4]) : NULL;
++   nir_def *offset = air_get_ssa(c, in->operands[at]), *level = air_get_ssa(c, in->operands[at + 1]);
++   nir_def *size = air_get_ssa(c, in->operands[at + 5]);
++   struct air_val *texels = air_get(c, in->operands[at + 3]), *resident = air_get(c, in->operands[at + 4]);
++   if (!coord || !offset || !level || !size || !texels || !resident || (array && !layer))
++      return false;
++   if (!nir_src_is_const(nir_src_for_ssa(size)) || texels->kind != AIR_VAL_PTR || resident->kind != AIR_VAL_PTR)
++      return air_error(c, "intrinsic: air.%s of a size or to a place that is not known", n->part[0]);
++   const unsigned w = nir_src_comp_as_uint(nir_src_for_ssa(size), 0), h = nir_src_comp_as_uint(nir_src_for_ssa(size), 1);
++   if (!w || !h || w * h > 16)
++      return air_error(c, "intrinsic: air.%s of %u by %u texels", n->part[0], w, h);
++
++   /* the texel's type, from the name's last part: [vN]{f,i}{16,32} */
++   const char *vt = n->part[n->num - 1];
++   unsigned count = 1, bits = 0;
++   char kind = 0;
++   if (sscanf(vt, "v%u%c%u", &count, &kind, &bits) != 3) {
++      count = 1;
++      if (sscanf(vt, "%c%u", &kind, &bits) != 2)
++         kind = 0;
++   }
++   if ((kind != 'f' && kind != 'i') || (bits != 16 && bits != 32) || count > 4)
++      return air_error(c, "intrinsic: air.%s of %s texels", n->part[0], vt);
++   nir_alu_type type = (kind == 'f' ? nir_type_float : n->num > 2 && !strcmp(n->part[1], "s") ? nir_type_int : nir_type_uint) | bits;
++
++   struct air_tex_name t = { .op = "read", .dim = GLSL_SAMPLER_DIM_2D, .is_array = array, .depth = depth };
++   const bool null = tex.binding == AIR_NULL_BINDING;
++   /* a sampler without mip filtering reads the first level, whichever is asked for */
++   for (unsigned i = 0; i < c->info->num_resources; i++) {
++      const struct air_resource *r = &c->info->resources[i];
++      if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && r->index == samp.binding && !r->sampler.mip_filter)
++         level = nir_imm_int(&c->b, 0);
++   }
++   nir_def *extent = NULL;
++   if (!null) {
++      nir_def *last = nir_iadd_imm(&c->b, tex.is_image ? nir_imm_int(&c->b, 1)
++                                          : query_texture(c, &tex, &t, nir_texop_query_levels, NULL, 1), -1);
++      level = nir_imax_imm(&c->b, nir_imin(&c->b, nir_i2i32(&c->b, level), last), 0);
++      extent = nir_trim_vector(&c->b, query_texture(c, &tex, &t, nir_texop_txs, level, 0), 2);
++      coord = nir_iadd(&c->b, nir_i2i32(&c->b, coord), nir_i2i32(&c->b, offset));
++   }
++   for (unsigned k = 0; k < w * h; k++) {
++      nir_def *v = nir_imm_zero(&c->b, 4, bits);
++      if (!null) {
++         nir_def *xy = nir_iadd(&c->b, coord, nir_imm_ivec2(&c->b, k % w, k / w)), *inside = NULL;
++         nir_def *in_texture = nir_iclamp(&c->b, xy, nir_imm_ivec2(&c->b, 0, 0), nir_iadd_imm(&c->b, extent, -1));
++         if (samp.binding == AIR_NULL_BINDING)
++            inside = nir_ball_iequal(&c->b, xy, in_texture);
++         xy = in_texture;
++         if (array)
++            xy = nir_vec3(&c->b, nir_channel(&c->b, xy, 0), nir_channel(&c->b, xy, 1), nir_u2u32(&c->b, layer));
++         if (tex.is_image) {
++            v = nir_image_load(&c->b, 4, bits, tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
++                                                         : nir_imm_int(&c->b, tex.binding),
++                               nir_pad_vector(&c->b, xy, 4), nir_imm_int(&c->b, 0), nir_imm_int(&c->b, 0),
++                               .image_dim = t.dim, .image_array = array, .dest_type = type);
++         } else {
++            nir_tex_instr *q = nir_tex_instr_create(c->nir, 2 + (tex.index != NULL));
++            q->op = nir_texop_txf;
++            q->sampler_dim = t.dim;
++            q->is_array = array;
++            q->dest_type = type;
++            q->coord_components = 2 + array;
++            q->texture_index = tex.binding;
++            q->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, xy);
++            q->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
++            if (tex.index)
++               q->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex.index);
++            nir_def_init(&q->instr, &q->def, 4, bits);
++            nir_builder_instr_insert(&c->b, &q->instr);
++            v = &q->def;
++         }
++         if (inside)
++            v = nir_bcsel(&c->b, inside, v, nir_imm_zero(&c->b, 4, bits));
++      }
++      const unsigned stride = bits / 8 * (count == 3 ? 4 : count);
++      if (!air_store_ptr(c, air_ptr_add(c, texels->ptr, nir_imm_int(&c->b, k * stride)), nir_trim_vector(&c->b, v, count), stride))
++         return false;
++      if (resident->ptr.class != AIR_PTR_NONE &&
++          !air_store_ptr(c, air_ptr_add(c, resident->ptr, nir_imm_int(&c->b, k)), nir_imm_intN_t(&c->b, 0, 8), 1))
++         return false;
++   }
++   return true;
++}
++
++/* air.simdgroup_async_copy_2d(size, [align], dst, dst elements a row, dst stride, dst tile, src, src elements a row, src
++ * stride, src tile, offset, mode): element (x, y) of the tile comes from (x, y) + offset, or is zero when that is outside
++ * the source's tile, compared unsigned. A SIMD group copies the tile once: its lanes share the elements. The 1D form is
++ * (size, [align], dst, src, count). The copy is done before the call returns, so an event is only null or not. */
++static bool
++async_copy_op(struct air_ctx *c, const struct air_inst *in, bool is_2d)
++{
++   const unsigned aligned = is_2d ? in->num_operands == 13 : in->num_operands == 6, d = 2 + aligned;
++   uint64_t size, mode = 0;
++   if (in->num_operands != (is_2d ? 12u : 5u) + aligned || !air_const_uint(in->operands[1], &size))
++      return air_error(c, "intrinsic: air.simdgroup_async_copy with %u operands", in->num_operands - 1);
++   if (is_2d && (!air_const_uint(in->operands[d + 9], &mode) || mode))
++      return air_error(c, "intrinsic: air.simdgroup_async_copy_2d with a clamp mode other than zero");
++   if (size != 1 && size != 2 && size != 4 && size != 8 && size != 16)
++      return air_error(c, "intrinsic: air.simdgroup_async_copy of %u-byte elements", (unsigned)size);
++   struct air_val *dst = air_get(c, in->operands[d]), *src = air_get(c, in->operands[d + (is_2d ? 4 : 1)]);
++   if (!dst || !src)
++      return false;
++   if (dst->kind != AIR_VAL_PTR || src->kind != AIR_VAL_PTR)
++      return air_error(c, "intrinsic: air.simdgroup_async_copy through something that is not a pointer");
++   nir_def *arg[10] = { NULL };
++   for (unsigned i = 0; i < (is_2d ? 9 : 3); i++) {
++      if (i == 0 || i == (is_2d ? 4 : 1))
++         continue;
++      if (!(arg[i] = air_get_ssa(c, in->operands[d + i])))
++         return false;
++      arg[i] = nir_u2u32(&c->b, arg[i]);
++   }
++   nir_def *w = is_2d ? nir_channel(&c->b, arg[3], 0) : arg[2], *h = is_2d ? nir_channel(&c->b, arg[3], 1) : nir_imm_int(&c->b, 1);
++   nir_def *all = nir_imul(&c->b, w, h);
++
++   static const struct air_type u8 = { .kind = AIR_TYPE_INT, .bits = 8 }, u16 = { .kind = AIR_TYPE_INT, .bits = 16 };
++   static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++   const struct air_type *part = size == 1 ? &u8 : size == 2 ? &u16 : &u32;
++   const unsigned step = MIN2(size, 4);
++
++   nir_def *on = nir_ballot(&c->b, 4, 32, nir_imm_true(&c->b));
++   nir_def *lanes = nir_ballot_bit_count_reduce(&c->b, on), *lane = nir_ballot_bit_count_exclusive(&c->b, on);
++   nir_builder at = nir_builder_at(nir_before_impl(c->b.impl));
++   nir_def *reg = nir_decl_reg(&at, 1, 32, 0), *keep = nir_decl_reg(&at, 1, 32, 0);
++   nir_store_reg(&c->b, lane, reg);
++   struct air_loop lp;
++   air_loop_head(c, &lp);
++   air_loop_test(c, &lp, nir_ult(&c->b, nir_load_reg(&c->b, reg), all));
++   nir_def *i = nir_load_reg(&c->b, reg), *to = i, *from = i, *inside = NULL;
++   if (is_2d) {
++      nir_def *x = nir_umod(&c->b, i, w), *y = nir_udiv(&c->b, i, w);
++      nir_def *sx = nir_iadd(&c->b, x, nir_channel(&c->b, arg[8], 0)), *sy = nir_iadd(&c->b, y, nir_channel(&c->b, arg[8], 1));
++      to = nir_iadd(&c->b, nir_imul(&c->b, y, arg[1]), nir_imul(&c->b, x, arg[2]));
++      from = nir_iadd(&c->b, nir_imul(&c->b, sy, arg[5]), nir_imul(&c->b, sx, arg[6]));
++      inside = nir_iand(&c->b, nir_ult(&c->b, sx, nir_channel(&c->b, arg[7], 0)), nir_ult(&c->b, sy, nir_channel(&c->b, arg[7], 1)));
++   }
++   for (unsigned k = 0; k < size; k += step) {
++      nir_store_reg(&c->b, nir_imm_int(&c->b, 0), keep);
++      struct air_split sp;
++      if (inside)
++         air_split_begin(c, inside, &sp);
++      nir_def *v = air_load_ptr(c, air_ptr_add(c, src->ptr, nir_iadd_imm(&c->b, nir_imul_imm(&c->b, from, size), k)), part, step);
++      if (!v)
++         return false;
++      nir_store_reg(&c->b, nir_u2u32(&c->b, v), keep);
++      if (inside) {
++         air_split_else(c, &sp);
++         air_split_end(c, &sp);
++      }
++      if (!air_store_ptr(c, air_ptr_add(c, dst->ptr, nir_iadd_imm(&c->b, nir_imul_imm(&c->b, to, size), k)),
++                         nir_u2uN(&c->b, nir_load_reg(&c->b, keep), step * 8), step))
++         return false;
++   }
++   nir_store_reg(&c->b, nir_iadd(&c->b, nir_load_reg(&c->b, reg), lanes), reg);
++   air_loop_end(c, &lp);
++   air_set(c, &in->base, air_val_ssa(c, nir_imm_int64(&c->b, 1)));
++   return true;
++}
++
++/* what a texture's atomic hands back: the texel as a read gives it, (r, 0, 0, 1) */
++static nir_def *
++texel_of_atomic(nir_builder *b, nir_def *red)
++{
++   return nir_vec4(b, red, nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 1));
++}
++
+ static bool
+ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+ {
+@@ -3317,24 +3607,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+    struct air_ptr tex;
+    if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
+       return false;
+-   if (tex.binding == AIR_NULL_BINDING) {
+-      /* Metal's null texture: every read and sample of it is zero, a query is zero, a
+-       * write goes nowhere */
+-      if (!strcmp(t.op, "write"))
+-         return true;
+-      nir_alu_type zt = tex_dest_type(c, in->base.type, n);
+-      unsigned zbits = nir_alu_type_get_type_size(zt);
+-      if (!strcmp(t.op, "get")) {
+-         air_set(c, &in->base, air_val_ssa(c, nir_imm_intN_t(&c->b, 0, zbits)));
+-         return true;
+-      }
+-      /* as many components as the result has: a depth texture's sample and compare are one
+-       * (RealityKit's sampleShadowMap of a null depth2d stored a vec4 where a float belongs) */
+-      const struct air_type *rt = in->base.type;
+-      const struct air_type *vt = rt->kind == AIR_TYPE_STRUCT && rt->num_members ? rt->members[0] : rt;
+-      set_tex_result(c, in, nir_imm_zero(&c->b, MAX2(air_nir_components(vt), 1), zbits));
+-      return true;
+-   }
++   if (tex.binding == AIR_NULL_BINDING)
++      return null_texture_result(c, in, &t, n);
+ 
+    unsigned arg = 2;   /* operands[0] is the callee, [1] the texture */
+    struct air_ptr samp = { 0 };
+@@ -3343,6 +3617,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+    if (have_sampler) {
+       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
+          return false;
++      if (samp.binding == AIR_NULL_BINDING)
++         return null_texture_result(c, in, &t, n);
+       arg++;
+    }
+    /* Darwin 26's AIR passes a read a sampler as well, the one air.get_read_sampler()
+@@ -3362,7 +3638,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+          return in->num_operands > arg ? false : air_error(c, "intrinsic: air.%s without a coordinate", n->part[0]);
+       nir_def *level;
+       if (c->nir->info.stage != MESA_SHADER_FRAGMENT) {
+-         /* undefined in Metal: no derivatives here. The base level, as an M3 Max answers with default clamps */
++         /* undefined in Metal, and no derivatives here. An M3 Max answers 0, clamped as the sampler says */
++         at = nir_imm_zero(&c->b, at->num_components, 32);
++      }
++      if (c->nir->info.stage != MESA_SHADER_FRAGMENT && t.unclamped) {
+          level = nir_imm_float(&c->b, 0);
+       } else {
+          nir_tex_instr *q = nir_tex_instr_create(c->nir, 1 + (tex.index != NULL) + (samp.index != NULL));
+@@ -3479,13 +3758,18 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+        * order, scope) -> <4 x i32> with what the texel held in .x: Metal's texture atomics,
+        * on the R32 integer formats it allows them on. The vector after the coordinate is zero
+        * in every call seen and is refused otherwise; the order and scope are relaxed and the
+-       * texture's, which is what an image atomic is. */
++       * texture's, which is what an image atomic is. A store has its value before the coordinate,
++       * a load has none, and a compare and exchange has a pointer to the expected value before it. */
++      const bool load = !strcmp(t.atomic, "load"), store = !strcmp(t.atomic, "store"), swap = !strcmp(t.atomic, "compare");
++      nir_def *stored = store && in->num_operands > arg ? air_get_ssa(c, in->operands[arg++]) : NULL;
++      if (store && !stored)
++         return false;
+       nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
+       if (!coord)
+          return false;
+-      nir_def *extra = in->num_operands > arg + 1 ? air_get_ssa(c, in->operands[arg]) : NULL;
+-      if (extra && extra->num_components == coord->num_components &&
+-          in->operands[arg + 1]->type->kind == AIR_TYPE_VECTOR) {
++      nir_def *extra = in->num_operands > arg + 1 && in->operands[arg]->type->kind == AIR_TYPE_VECTOR
++                          ? air_get_ssa(c, in->operands[arg]) : NULL;
++      if (extra && extra->num_components > 1 && extra->num_components == coord->num_components - t.is_array) {
+          if (!nir_src_is_const(nir_src_for_ssa(extra)) ||
+              nir_src_comp_as_uint(nir_src_for_ssa(extra), 0) ||
+              nir_src_comp_as_uint(nir_src_for_ssa(extra), extra->num_components - 1))
+@@ -3493,13 +3777,19 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+                              n->part[0]);
+          arg++;
+       }
+-      nir_def *value = air_get_ssa(c, in->operands[arg++]);
++      struct air_val *expected = swap ? air_get(c, in->operands[arg++]) : NULL;
++      if (swap && !expected)
++         return false;
++      if (swap && expected->kind != AIR_VAL_PTR)
++         return air_error(c, "intrinsic: air.%s with an expected value that is not at a pointer", n->part[0]);
++      nir_def *value = store ? stored : load ? nir_imm_int(&c->b, 0) : air_get_ssa(c, in->operands[arg++]);
+       if (!value)
+          return false;
+       if (!tex.is_image)
+          return air_error(c, "intrinsic: air.%s on a texture the interface says is not "
+                              "written", n->part[0]);
+-      bool sgn = n->num > 2 && !strcmp(n->part[2], "s");
++      /* (after the coordinate's type, where the name has one: ..._2d.i16.s.v4i32) */
++      bool sgn = (n->num > 1 && !strcmp(n->part[1], "s")) || (n->num > 2 && !strcmp(n->part[2], "s"));
+       nir_atomic_op op = !strcmp(t.atomic, "add") || !strcmp(t.atomic, "sub") ? nir_atomic_op_iadd
+                        : !strcmp(t.atomic, "and") ? nir_atomic_op_iand
+                        : !strcmp(t.atomic, "or") ? nir_atomic_op_ior
+@@ -3510,6 +3800,34 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+       nir_def *v = nir_u2u32(&c->b, nir_channel(&c->b, value, 0));
+       if (!strcmp(t.atomic, "sub"))
+          v = nir_ineg(&c->b, v);
++      if (load || store || swap) {
++         nir_def *image = tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding) : nir_imm_int(&c->b, tex.binding);
++         nir_def *at = nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4), *zero = nir_imm_int(&c->b, 0);
++         const nir_alu_type type = sgn ? nir_type_int32 : nir_type_uint32;
++         if (store) {
++            nir_image_store(&c->b, image, at, zero, nir_pad_vector(&c->b, v, 4), zero, .image_dim = t.dim,
++                            .image_array = t.is_array, .src_type = type, .access = ACCESS_COHERENT);
++            return true;
++         }
++         if (load) {
++            nir_def *texel = nir_image_load(&c->b, 4, 32, image, at, zero, zero, .image_dim = t.dim,
++                                            .image_array = t.is_array, .dest_type = type, .access = ACCESS_COHERENT);
++            air_set(c, &in->base, air_val_ssa(c, texel));
++            return true;
++         }
++         static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
++         nir_def *old = air_load_ptr(c, expected->ptr, &u32, 4);
++         if (!old)
++            return false;
++         nir_def *found = nir_image_atomic_swap(&c->b, 32, image, at, zero, old, v, .image_dim = t.dim,
++                                                .image_array = t.is_array,
++                                                .format = sgn ? PIPE_FORMAT_R32_SINT : PIPE_FORMAT_R32_UINT,
++                                                .atomic_op = nir_atomic_op_cmpxchg);
++         if (!air_store_ptr(c, expected->ptr, found, 4))
++            return false;
++         air_set(c, &in->base, air_val_ssa(c, nir_ieq(&c->b, found, old)));
++         return true;
++      }
+       nir_def *was = nir_image_atomic(&c->b, 32,
+                                       tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
+                                                 : nir_imm_int(&c->b, tex.binding),
+@@ -3520,7 +3838,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+                                       .atomic_op = op);
+       const struct air_type *rt = in->base.type;
+       unsigned rc = rt && rt->kind == AIR_TYPE_VECTOR ? (unsigned)rt->count : 1;
+-      nir_def *r = rc > 1 ? nir_pad_vector_imm_int(&c->b, was, 0, rc) : was;
++      nir_def *r = rc == 4 ? texel_of_atomic(&c->b, was) : rc > 1 ? nir_pad_vector_imm_int(&c->b, was, 0, rc) : was;
+       air_set(c, &in->base, air_val_ssa(c, r));
+       return true;
+    }
+@@ -4045,6 +4363,10 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+       struct air_val *t = in->num_operands > 1 ? air_get(c, in->operands[1]) : NULL;
+       if (!t)
+          return t ? false : air_error(c, "intrinsic: air.is_null_texture of nothing");
++      if (t->kind == AIR_VAL_PTR && t->ptr.class == AIR_PTR_NONE && !t->fn) {
++         air_set(c, &in->base, air_val_ssa(c, nir_imm_true(&c->b)));
++         return true;
++      }
+       if (t->kind == AIR_VAL_PTR_SELECT && t->elems[0]->kind == AIR_VAL_PTR && t->elems[1]->kind == AIR_VAL_PTR &&
+           t->elems[0]->ptr.class == AIR_PTR_TEXTURE && t->elems[1]->ptr.class == AIR_PTR_TEXTURE) {
+          air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, t->def, nir_imm_bool(&c->b, t->elems[0]->ptr.binding == AIR_NULL_BINDING),
+@@ -4090,6 +4412,26 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+       air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, size, air_nir_bit_size(c, in->base.type))));
+       return true;
+    }
++   if (!strncmp(n.part[0], "block_read_", 11))
++      return block_read_op(c, in, &n);
++   if (!strcmp(n.part[0], "simdgroup_async_copy_1d") || !strcmp(n.part[0], "simdgroup_async_copy_2d"))
++      return async_copy_op(c, in, n.part[0][21] == '2');
++   if (!strcmp(n.part[0], "get_null_simdgroup_event")) {
++      air_set(c, &in->base, air_val_ssa(c, nir_imm_int64(&c->b, 0)));
++      return true;
++   }
++   if (!strcmp(n.part[0], "is_null_simdgroup_event") && in->num_operands > 1) {
++      nir_def *event = air_get_ssa(c, in->operands[1]);
++      if (!event)
++         return false;
++      air_set(c, &in->base, air_val_ssa(c, nir_ieq_imm(&c->b, event, 0)));
++      return true;
++   }
++   if (!strcmp(n.part[0], "wait_simdgroup_events")) {
++      nir_barrier(&c->b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared | nir_var_mem_ssbo);
++      return true;
++   }
+    if (!strncmp(n.part[0], "write_imageblock_slice_to_texture_", 34))
+       return imageblock_slice_write(c, in, &n);
+ 
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -102,7 +102,9 @@ static simple_mtx_t view_lock = SIMPLE_MTX_INITIALIZER;
+  * (docs/air.md section 5). No kernel of the corpus binds a tenth texture, let alone a
+  * seventeenth.
+  */
+-#define RWA_MAX_TEXTURES 16
++#define RWA_MAX_TEXTURES 32
++/* how many of them a shader can write: radeonsi has 16 images */
++static unsigned image_slots = RWA_MAX_TEXTURES;
+ 
+ struct stage_cache_entry {
+    blake3_hash key;
+@@ -1178,7 +1180,7 @@ fold_buffer_ids(nir_shader *nir, const unsigned *ids)
+  * before the draw is what one draw sees of the draws before it, which is all CoreAnimation asks:
+  * the mask is written by other draws than the one that reads it.
+  */
+-#define RWA_FBFETCH_UNIT 16
++#define RWA_FBFETCH_UNIT 24
+ 
+ static bool
+ sw_fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+@@ -1361,6 +1363,39 @@ si_binding_deref(nir_builder *b, nir_variable_mode mode, const struct glsl_type
+    return nir_build_deref_array(b, nir_build_deref_var(b, v), nir_u2u32(b, index));
+ }
+ 
++/* A level of detail query outside a fragment function has no derivatives: the sampler's lowest level, bounded by the
++ * texture's last, then as the mip filter takes it: a nearest one rounds halves down. As an M3 Max answers. */
++static bool
++si_lod_query(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   if (tex->op != nir_texop_lod)
++      return false;
++   b->cursor = nir_before_instr(&tex->instr);
++   nir_def *of[2];
++   for (unsigned i = 0; i < 2; i++) {
++      nir_instr *copy = nir_instr_clone(b->shader, &tex->instr);
++      nir_tex_instr *q = nir_instr_as_tex(copy);
++      q->op = i ? nir_texop_query_levels : nir_texop_sampler_descriptor_amd;
++      q->dest_type = i ? nir_type_int32 : nir_type_uint32;
++      q->coord_components = 0;
++      nir_def_init(&q->instr, &q->def, i ? 1 : 4, 32);
++      nir_builder_instr_insert(b, copy);
++      nir_steal_tex_src(q, nir_tex_src_coord);
++      if (i)
++         nir_steal_tex_src(q, nir_tex_src_sampler_deref);
++      of[i] = &q->def;
++   }
++   const bool gfx12 = *(const bool *)data;
++   nir_def *low = nir_fmul_imm(b, nir_u2f32(b, nir_ubitfield_extract_imm(b, nir_channel(b, of[0], 1), 0, gfx12 ? 13 : 12)), 1.0 / 256);
++   nir_def *mip = nir_ubitfield_extract_imm(b, nir_channel(b, of[0], 2), 26, 2); /* 0 none, 1 nearest, 2 linear */
++   low = nir_fmin(b, low, nir_i2f32(b, nir_iadd_imm(b, of[1], -1)));
++   nir_def *nearest = nir_fmax(b, nir_fceil(b, nir_fadd_imm(b, low, -0.5)), nir_imm_float(b, 0));
++   nir_def *linear = nir_fmul_imm(b, nir_ffloor(b, nir_fmul_imm(b, low, 64)), 1.0 / 64);
++   nir_def *level = nir_bcsel(b, nir_ieq_imm(b, mip, 2), linear, nir_bcsel(b, nir_ieq_imm(b, mip, 1), nearest, nir_imm_float(b, 0)));
++   nir_def_replace(&tex->def, nir_vec2(b, level, nir_imm_float(b, 0)));
++   return true;
++}
++
+ /* radeonsi reads textures, samplers and images through variable derefs, as Mesa's GL
+  * frontend gives them; the translator names them by binding index. One uniform per index. */
+ static bool
+@@ -1800,6 +1835,10 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+    if (strstr(screen->get_name(screen), "radeonsi")) {
+       NIR_PASS(_, nir, nir_shader_instructions_pass, si_index_to_deref, nir_metadata_control_flow, NULL);
+       NIR_PASS(_, nir, nir_lower_robust_access, si_oob_image, NULL);
++      if (nir->info.stage != MESA_SHADER_FRAGMENT) {
++         bool gfx12 = strstr(screen->get_name(screen), "navi4") || strstr(screen->get_name(screen), "gfx12");
++         NIR_PASS(_, nir, nir_shader_tex_pass, si_lod_query, nir_metadata_control_flow, &gfx12);
++      }
+       /* radeonsi uploads the descriptors of images 0 to num_images - 1, and its finalize_nir counts
+        * num_images from the variables: a kernel that writes only image 2 would get none uploaded */
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+@@ -2316,6 +2355,8 @@ rwa_device_open(char *why, size_t why_size)
+       device->ubo_offset_align = device->ssbo_offset_align = 4;
+    device->ubo_base = !strncmp(device->screen->get_name(device->screen), "V3D", 3) ||
+                       strstr(device->screen->get_name(device->screen), "radeonsi") ? 1 : 0;
++   if (strstr(device->screen->get_name(device->screen), "radeonsi"))
++      image_slots = 16;
+ 
+    return device;
+ 
+@@ -5084,7 +5125,7 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
+              * The shape (dim, array) is a different matter and is taken from either,
+              * because an image intrinsic's image_dim does say which texture it is.
+              */
+-            if (is_tex && !slots[binding].type_known) {
++            if (is_tex && !nir_tex_instr_is_query(nir_instr_as_tex(instr)) && !slots[binding].type_known) {
+                slots[binding].type_known = true;
+                slots[binding].type = nir_alu_type_get_base_type(type);
+             }
+@@ -5911,9 +5952,9 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+       case AIR_RESOURCE_TEXTURE:
+       case AIR_RESOURCE_IMAGE: {
+          bool stored = r->kind == AIR_RESOURCE_IMAGE;
+-         if (r->index >= RWA_MAX_TEXTURES) {
++         if (r->index >= (stored ? image_slots : RWA_MAX_TEXTURES)) {
+             say(why, why_size, "%s binds a texture at index %u, past the %u slots this "
+-                               "library fills", name, r->index, RWA_MAX_TEXTURES);
++                               "library fills", name, r->index, stored ? image_slots : RWA_MAX_TEXTURES);
+             return -1;
+          }
+          /* (another level of an image is the texture bound at that image's slot) */
+--- a/air_module.c
++++ b/air_module.c
+@@ -109,6 +109,8 @@ enum {
+    CST_CODE_CE_GEP_WITH_INRANGE_INDEX = 24,
+    CST_CODE_CE_UNOP = 25,
+    CST_CODE_POISON = 26,
++   CST_CODE_INLINEASM = 30,
++   CST_CODE_CE_GEP = 32,
+ };
+ 
+ /* function records */
+@@ -705,17 +707,19 @@ read_constants_block(struct reader *r)
+          break;
+       case CST_CODE_CE_GEP_OLD:
+       case CST_CODE_CE_INBOUNDS_GEP:
+-      case CST_CODE_CE_GEP_WITH_INRANGE_INDEX: {
++      case CST_CODE_CE_GEP_WITH_INRANGE_INDEX:
++      case CST_CODE_CE_GEP: {
++         const bool flagged = e.id == CST_CODE_CE_GEP_WITH_INRANGE_INDEX || e.id == CST_CODE_CE_GEP;
+          unsigned i = 0;
+          /* (the type and flags come first: without them, num_ops - i below wraps) */
+-         if (e.id == CST_CODE_CE_GEP_WITH_INRANGE_INDEX && e.num_ops < 2)
++         if (flagged && e.num_ops < 2)
+             return fail(r, "CE_GEP_WITH_INRANGE_INDEX too short");
+          if (!(c = new_constant(r, cur, AIR_CONST_EXPR)))
+             return false;
+          c->expr_op = AIR_OP_GEP;
+-         if (e.id == CST_CODE_CE_GEP_WITH_INRANGE_INDEX || (e.num_ops & 1))
++         if (flagged || (e.num_ops & 1))
+             c->src_type = type_by_id(r, e.ops[i++]);
+-         if (e.id == CST_CODE_CE_GEP_WITH_INRANGE_INDEX)
++         if (flagged)
+             c->inbounds = e.ops[i++] & 1;
+          else
+             c->inbounds = e.id == CST_CODE_CE_INBOUNDS_GEP;
+@@ -784,6 +788,14 @@ read_constants_block(struct reader *r)
+          c->pending[0] = e.ops[1];
+          c->pending[1] = e.ops[2];
+          break;
++      case CST_CODE_INLINEASM:
++         /* (function type, flags, length of the text, the text, ...): MSL takes only an empty one */
++         if (e.num_ops < 3 || e.ops[2])
++            return fail(r, "inline assembly that is not empty");
++         if (!(c = new_constant(r, cur, AIR_CONST_UNDEF)))
++            return false;
++         c->base.name = "llvm.asm.empty";
++         break;
+       default:
+          return fail(r, "unknown constant record %u", e.id);
+       }
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -4088,7 +4088,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+        * a case not yet seen rather than a gap with modules behind it.
+        */
+       unsigned bits = air_nir_bit_size(c, t);
+-      if (!air_type_is_float(air_type_scalar(t)) || (bits != 16 && bits != 32)) {
++      const bool is_float = air_type_is_float(air_type_scalar(t));
++      if (is_float ? bits != 16 && bits != 32 : bits > 32) {
+          const char *tn = md_key_str(node, "air.arg_type_name");
+          return air_error(c, "interface: an air.render_target input of type %s",
+                           tn ? tn : "?");
+@@ -4107,12 +4108,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+          .fb_fetch_output_coherent = true,
+       };
+       nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
+-                                         .dest_type = nir_type_float32,
++                                         .dest_type = is_float ? nir_type_float32 : nir_type_uint32,
+                                          .io_semantics = sem);
+       unsigned want = air_nir_components(t);
+       if (want < 4)
+          fetched = nir_trim_vector(&c->b, fetched, want);
+-      if (bits == 16)
++      if (!is_float)
++         fetched = nir_u2uN(&c->b, fetched, bits);
++      else if (bits == 16)
+          fetched = air_f2fN(&c->b, fetched, 16);
+ 
+       /* nir_shader_gather_info does not run on this path -- ir3 calls it only for a
+@@ -5548,6 +5551,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+          }
+          return true;
+       }
++      if (callee->kind == AIR_VALUE_CONSTANT && callee->name)
++         return air_translate_call(c, in, callee->name);
+       if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
+          return air_error(c, "instruction: a call through a pointer");
+       return air_translate_call(c, in, callee->name);
+@@ -5563,6 +5568,19 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+    }
+ }
+ 
++/* `next`, or when that is past the sixteen images a stage has, the lowest slot without a texture or an image */
++static unsigned
++free_image_slot(struct air_ctx *c, unsigned next)
++{
++   uint32_t taken = 0;
++   for (unsigned i = 0; i < c->info->num_resources; i++) {
++      const struct air_resource *r = &c->info->resources[i];
++      if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) && r->index < 16)
++         taken |= 1u << r->index;
++   }
++   return next >= 16 && taken != 0xffff ? ffs(~taken) - 1 : next;
++}
++
+ /* Another slot for the image at slot `of` (nir_air.h, air_resource.alias), the next one past
+  * every texture and image the shader declares; NULL and an error when there is none left. */
+ struct air_resource *
+@@ -5577,6 +5595,7 @@ air_image_alias(struct air_ctx *c, unsigned of)
+       if (r->kind == AIR_RESOURCE_IMAGE && r->index == of && !r->alias)
+          src = r;
+    }
++   next = free_image_slot(c, next);
+    if (!src || next >= 16) {
+       air_error(c, "intrinsic: a write of image %u at another mip level, with %s", of,
+                 src ? "no texture slot left for a second view of it" : "no image there");
+@@ -5605,6 +5624,7 @@ air_target_slot(struct air_ctx *c, unsigned target, bool raw)
+       if (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE)
+          next = MAX2(next, r->index + 1);
+    }
++   next = free_image_slot(c, next);
+    if (next >= 16) {
+       air_error(c, "interface: no texture slot left for color attachment %u", target);
+       return ~0u;
