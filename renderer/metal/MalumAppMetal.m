@@ -755,6 +755,8 @@ static MalumAppPlain *app_plain(MalumAppDevice *d, const char *kind, id label) {
     struct ma_pipe_info _info;
     NSUInteger _most, _pixel; /* a tile pipeline's bytes of color attachments for each pixel */
     int _render, _whole;      /* _whole: a tile pipeline with a thread for each pixel */
+    uint32_t _step, _partition, _winding, _mostFactor, _wide; /* tessellation; _wide: control point indices of 32 bits */
+    int _scaled;
 }
 @end
 @implementation MalumAppPipeline
@@ -1091,11 +1093,15 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
     MalumAppBuffer *_visible; /* for visibility results; the command buffer keeps it */
     int _counting;
     struct ma_tile _t;
+    MalumAppPipeline *_pipe; /* the command buffer keeps it, and the factors */
+    MalumAppBuffer *_factors;
+    NSUInteger _factorsAt, _factorsStride;
+    float _factorScale;
 }
 @end
 @implementation MalumAppRender
 - (const char *)protocols { return "MTLRenderCommandEncoder MTLCommandEncoder"; }
-- (void)setRenderPipelineState:(MalumAppPipeline *)p { _d.pipe = _t.pipe = p ? p->_id : 0; [_cb keep:p wrote:0]; }
+- (void)setRenderPipelineState:(MalumAppPipeline *)p { _pipe = p; _d.pipe = _t.pipe = p ? p->_id : 0; [_cb keep:p wrote:0]; }
 - (void)setDepthStencilState:(MalumAppObject *)s { _d.depth_state = s ? s->_id : 0; [_cb keep:s wrote:0]; }
 - (void)setViewport:(MTLViewport)v {
     const double d[6] = {v.originX, v.originY, v.width, v.height, v.znear, v.zfar};
@@ -1204,18 +1210,57 @@ APP_STAGE(Tile, _t.s, 1)
                 instanceCount:(NSUInteger)ic {
     [self drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:b indexBufferOffset:o instanceCount:ic baseVertex:0 baseInstance:0];
 }
-/* no tessellation: a pipeline with it is refused, and a caller that goes on anyway draws nothing */
-- (void)setTessellationFactorBuffer:(id)b offset:(NSUInteger)o instanceStride:(NSUInteger)n { (void)b; (void)o; (void)n; }
-- (void)setTessellationFactorScale:(float)f { (void)f; }
+- (void)setTessellationFactorBuffer:(MalumAppBuffer *)b offset:(NSUInteger)o instanceStride:(NSUInteger)n {
+    [_cb keep:b wrote:0];
+    _factors = b;
+    _factorsAt = o;
+    _factorsStride = n;
+}
+- (void)setTessellationFactorScale:(float)f { _factorScale = f; }
+- (void)patches:(NSUInteger)n from:(NSUInteger)s count:(NSUInteger)c list:(MalumAppBuffer *)b at:(NSUInteger)o
+         points:(MalumAppBuffer *)x at:(NSUInteger)xo type:(uint32_t)xt instances:(NSUInteger)i base:(NSUInteger)bi {
+    if (!_pipe || !_factors) {
+        _d.indirect = 0;
+        return;
+    }
+    [_cb keep:b wrote:0];
+    [_cb keep:x wrote:0];
+    _d.instances = (uint32_t)i;
+    _d.base_instance = (uint32_t)bi;
+    _d.index = x ? x->_id : 0;
+    _d.index_offset = xo;
+    _d.index_type = xt;
+    struct ma_patches m = {.d = _d, .points = (uint32_t)n, .start = (uint32_t)s, .count = (uint32_t)c, .patch_index = b ? b->_id : 0,
+                           .factors = _factors->_id, .step = _pipe->_step, .partition = _pipe->_partition, .winding = _pipe->_winding,
+                           .most = _pipe->_mostFactor, .scale = _pipe->_scaled ? _factorScale : 1, .patch_offset = o,
+                           .factor_offset = _factorsAt, .instance_stride = _factorsStride};
+    m.d.h = (struct ma_cmd){MA_PATCHES, sizeof m};
+    [_cb put:&m size:sizeof m];
+    _d.indirect = _d.index = 0;
+}
 - (void)drawPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
       instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
-    (void)n; (void)s; (void)c; (void)b; (void)o; (void)i; (void)bi;
-    app_log("app: no tessellation: a draw of patches left out");
+    [self patches:n from:s count:c list:b at:o points:nil at:0 type:~0u instances:i base:bi];
 }
 - (void)drawIndexedPatches:(NSUInteger)n patchStart:(NSUInteger)s patchCount:(NSUInteger)c patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o
     controlPointIndexBuffer:(id)x controlPointIndexBufferOffset:(NSUInteger)xo instanceCount:(NSUInteger)i baseInstance:(NSUInteger)bi {
-    (void)n; (void)s; (void)c; (void)b; (void)o; (void)x; (void)xo; (void)i; (void)bi;
-    app_log("app: no tessellation: a draw of patches left out");
+    [self patches:n from:s count:c list:b at:o points:x at:xo type:_pipe ? _pipe->_wide : 0 instances:i base:bi];
+}
+- (void)drawPatches:(NSUInteger)n patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o indirectBuffer:(MalumAppBuffer *)a
+    indirectBufferOffset:(NSUInteger)ao {
+    if (!a) return;
+    [_cb keep:a wrote:0];
+    _d.indirect = a->_id;
+    _d.indirect_offset = ao;
+    [self patches:n from:0 count:0 list:b at:o points:nil at:0 type:~0u instances:0 base:0];
+}
+- (void)drawIndexedPatches:(NSUInteger)n patchIndexBuffer:(id)b patchIndexBufferOffset:(NSUInteger)o controlPointIndexBuffer:(id)x
+    controlPointIndexBufferOffset:(NSUInteger)xo indirectBuffer:(MalumAppBuffer *)a indirectBufferOffset:(NSUInteger)ao {
+    if (!a) return;
+    [_cb keep:a wrote:0];
+    _d.indirect = a->_id;
+    _d.indirect_offset = ao;
+    [self patches:n from:0 count:0 list:b at:o points:x at:xo type:_pipe ? _pipe->_wide : 0 instances:0 base:0];
 }
 - (void)drawPrimitives:(NSUInteger)p indirectBuffer:(MalumAppBuffer *)b indirectBufferOffset:(NSUInteger)o {
     if (!b) return;
@@ -1329,6 +1374,7 @@ APP_STAGE(Tile, _t.s, 1)
 }
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
     MalumAppRender *e = [self encoder:objc_getClass("MalumAppRender")];
+    if (e) e->_factorScale = 1;
     struct ma_pass m = {{MA_PASS, sizeof m}};
     id all = app_o(desc, "colorAttachments");
     for (NSUInteger i = 0; i < 8 && all; i++) {
@@ -2211,7 +2257,7 @@ static struct ma_stencil app_stencil(id s) {
         m.layout[i].rate = (uint32_t)app_u(l, "stepRate", 1);
     }
     id vl = app_o(d, "vertexLinkedFunctions"), fl = app_o(d, "fragmentLinkedFunctions");
-    id p = app_pipeline(self, &m, sizeof m, offsetof(struct ma_render_pipe, code), &m.id, app_o(d, "vertexFunction"),
+    MalumAppPipeline *p = app_pipeline(self, &m, sizeof m, offsetof(struct ma_render_pipe, code), &m.id, app_o(d, "vertexFunction"),
                         app_o(d, "fragmentFunction"), vl, fl, app_o(d, "label"), 0, 1, err);
     /* where a missing linked function could have come from */
     if (!p)
@@ -2220,6 +2266,14 @@ static struct ma_stencil app_stencil(id s) {
                 (int)[app_o(vl, "privateFunctions") count], (int)[app_o(fl, "privateFunctions") count],
                 (int)[app_o(d, "vertexPreloadedLibraries") count], (int)[app_o(d, "fragmentPreloadedLibraries") count],
                 object_getClassName(app_o(d, "vertexFunction")));
+    if (p) {
+        p->_step = (uint32_t)app_u(d, "tessellationFactorStepFunction", 0);
+        p->_partition = (uint32_t)app_u(d, "tessellationPartitionMode", 0);
+        p->_winding = (uint32_t)app_u(d, "tessellationOutputWindingOrder", 0);
+        p->_mostFactor = (uint32_t)app_u(d, "maxTessellationFactor", 16);
+        p->_wide = app_u(d, "tessellationControlPointIndexType", 0) == 2;
+        p->_scaled = (int)app_b(d, "isTessellationFactorScaleEnabled");
+    }
     return p;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {

@@ -59,7 +59,8 @@ enum {
     MA_RAYS_COPY,
     MA_RAYS_SIZE,  /* the bytes it needs, into a buffer */
     MA_REFLECT, /* a function's arguments: a struct ma_args without its index; the reply is struct ma_reflected */
-    MA_LAST = MA_REFLECT,
+    MA_PATCHES, /* draw patches */
+    MA_LAST = MA_PATCHES,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -190,6 +191,16 @@ struct ma_draw {
     float blend[4]; /* at the end: a plug-in from before it sends a shorter message */
 };
 #define MA_DRAW_LEAST offsetof(struct ma_draw, blend)
+/* A draw of patches. In d the index buffer holds the control points' indices, the indirect buffer patch counts; prim, start and
+ * count say nothing. The settings are the pipeline's, in Metal's numbers. */
+struct ma_patches {
+    struct ma_draw d;
+    uint32_t points, start, count; /* control points of a patch, patches */
+    uint32_t patch_index, factors; /* buffers: patch numbers or 0, half-float factors */
+    uint32_t step, partition, winding, most;
+    float scale;
+    uint64_t patch_offset, factor_offset, instance_stride;
+};
 /* A compressed format's blocks, from Metal's pixel format numbers; false for every other format. The sizes are those of the
  * Khronos Data Format Specification. */
 struct ma_block { uint32_t w, h, bytes; };

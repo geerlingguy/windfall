@@ -31,6 +31,11 @@
 ;     b[i] = t.sample(s, float2(b[i], b[i + 4])).x; }
 ;   kernel void row(texture_buffer<uint> t [[texture(0)]], texture_buffer<uint, access::write> u [[texture(1)]],
 ;                   uint i [[thread_position_in_grid]]) { u.write(t.read(i) + t.get_width(), i); }
+;   struct Corner { float2 at [[attribute(0)]]; };
+;   struct Patch { patch_control_point<Corner> cp; float c [[attribute(1)]], down [[attribute(2)]]; };
+;   [[patch(quad, 2)]] vertex Shaded patch(Patch v [[stage_in]], float2 uv [[position_in_patch]], uint p [[patch_id]], uint i [[instance_id]]) {
+;     return {float4(mix(v.cp[0].at, v.cp[1].at, uv) - float2(0, v.down), 0, 1), float4(v.c, i * 16 + p, 0, 1)}; }
+;   fragment float4 band(Shaded in [[stage_in]], uint p [[primitive_id]]) { return float4(in.color.xy, p, 1) / float4(255, 255, 255, 1); }
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v29-apple-macosx27.2.0"
 
@@ -625,3 +630,57 @@ define %cells @cells(%cell %in) {
 !134 = !{!"air.imageblock_data", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !136, !"air.arg_type_name", !"Cell", !"air.arg_name", !"out"}
 !135 = !{i32 0, !"air.imageblock_data", !"air.imageblock_data_size", i32 8, !"air.struct_type_info", !136, !"air.arg_type_name", !"Cell", !"air.arg_name", !"in"}
 !136 = !{i32 0, i32 2, i32 0, !"ushort", !"n", !"air.raster_order_group", i32 0, i32 4, i32 4, i32 0, !"uint", !"w", !"air.raster_order_group", i32 0}
+;;; patch
+%patched = type <{ <4 x float>, <4 x float> }>
+define %patched @patch(ptr %cp, float %c, float %down, <2 x float> %uv, i32 %p, i32 %i) {
+  %a = tail call { <2 x float> } @_Z6Corner.MTL_CONTROL_POINT_FN(i32 0, ptr %cp)
+  %b = tail call { <2 x float> } @_Z6Corner.MTL_CONTROL_POINT_FN(i32 1, ptr %cp)
+  %from = extractvalue { <2 x float> } %a, 0
+  %to = extractvalue { <2 x float> } %b, 0
+  %d = fsub <2 x float> %to, %from
+  %m = fmul <2 x float> %d, %uv
+  %at = fadd <2 x float> %from, %m
+  %x = extractelement <2 x float> %at, i64 0
+  %y0 = extractelement <2 x float> %at, i64 1
+  %y = fsub float %y0, %down
+  %p0 = insertelement <4 x float> <float undef, float undef, float 0.0, float 1.0>, float %x, i64 0
+  %p1 = insertelement <4 x float> %p0, float %y, i64 1
+  %i16 = mul i32 %i, 16
+  %g = add i32 %i16, %p
+  %gf = uitofp i32 %g to float
+  %c0 = insertelement <4 x float> <float undef, float undef, float 0.0, float 1.0>, float %c, i64 0
+  %c1 = insertelement <4 x float> %c0, float %gf, i64 1
+  %r0 = insertvalue %patched undef, <4 x float> %p1, 0
+  %r1 = insertvalue %patched %r0, <4 x float> %c1, 1
+  ret %patched %r1
+}
+declare { <2 x float> } @_Z6Corner.MTL_CONTROL_POINT_FN(i32, ptr) section "air.externally_defined"
+!air.vertex = !{!140}
+!140 = !{ptr @patch, !141, !142, !143}
+!141 = !{!144, !145}
+!142 = !{!146, !149, !150, !151, !152, !153}
+!143 = !{!"air.patch", !"quad", !"air.patch_control_point", i32 2}
+!144 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}
+!145 = !{!"air.vertex_output", !"generated(5colorDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!146 = !{i32 0, !"air.patch_control_point_input", !147, !148}
+!147 = !{!"air.patch_control_point_function", ptr @_Z6Corner.MTL_CONTROL_POINT_FN}
+!148 = !{!"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float2", !"air.arg_name", !"at"}
+!149 = !{i32 1, !"air.patch_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"c"}
+!150 = !{i32 2, !"air.patch_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float", !"air.arg_name", !"down"}
+!151 = !{i32 3, !"air.position_in_patch", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!152 = !{i32 4, !"air.patch_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
+!153 = !{i32 5, !"air.instance_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+;;; band
+define <4 x float> @band(<4 x float> %c, i32 %p) {
+  %pf = uitofp i32 %p to float
+  %all = insertelement <4 x float> %c, float %pf, i64 2
+  %out = fdiv <4 x float> %all, <float 255.0, float 255.0, float 255.0, float 1.0>
+  ret <4 x float> %out
+}
+!air.fragment = !{!160}
+!160 = !{ptr @band, !161, !162}
+!161 = !{!163}
+!162 = !{!164, !165}
+!163 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!164 = !{i32 0, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!165 = !{i32 1, !"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}

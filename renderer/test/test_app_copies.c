@@ -9,7 +9,7 @@
 #define ARENA_BYTES (4u << 20)
 #include "app_side.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -456,6 +456,63 @@ static int imageblock(struct side *s, uint8_t (*air)[65536], const uint32_t *n) 
     }
     return 0;
 }
+/* four patches side by side in two instances one above the other, through a list of patches and one of control points: the first
+ * is not cut, one has uneven factors, one a factor of 0 and one the most. Then the same with the counts from a buffer, and
+ * with one set of factors for all */
+static int patches(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    static const uint16_t factors[5][6] = {{0}, {0x3c00, 0x3c00, 0x3c00, 0x3c00, 0x3c00, 0x3c00}, {0x4200, 0x3e00, 0x4100, 0x4500, 0x4000, 0x4700},
+                                           {0x3c00, 0, 0x3c00, 0x3c00, 0x3c00, 0x3c00}, {0x7c00, 0x7c00, 0x7c00, 0x7c00, 0x7c00, 0x7c00}};
+    static const uint32_t which[5] = {9, 3, 2, 1, 0}, counts[4] = {4, 2, 1, 1};
+    enum { CORNERS = 0, COLORS = 64, DOWN = 128, FACTORS = 192, WHICH = 256, POINT = 320, COUNTS = 352 };
+    uint8_t *b = s->mem + at[SMALL];
+    float corners[16], colors[4], down[3] = {9, 0, 1};
+    uint16_t point[8];
+    for (uint32_t i = 0; i < 8; i++) {
+        point[i] = (uint16_t)(7 - i);
+        corners[2 * (7 - i)] = -1 + 0.5f * (float)((i + 1) / 2), corners[2 * (7 - i) + 1] = (float)(i % 2);
+        if (i < 4) colors[i] = (float)(100 + i);
+    }
+    memcpy(b + CORNERS, corners, sizeof corners), memcpy(b + COLORS, colors, sizeof colors), memcpy(b + DOWN, down, sizeof down);
+    memcpy(b + FACTORS, factors, sizeof factors), memcpy(b + WHICH, which, sizeof which), memcpy(b + POINT, point, sizeof point);
+    memcpy(b + COUNTS, counts, sizeof counts);
+    len = 0;
+    struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[21] + n[22]);
+    r->id = PATCHES, r->colors = 1, r->samples = 1;
+    r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+    for (uint32_t i = 0; i < 3; i++) { /* float2 for each control point, a float for each patch and one for each instance */
+        r->attr[i].format = i ? 28 : 29, r->attr[i].buffer = i;
+        r->layout[i].stride = i ? 4 : 8, r->layout[i].step = i == 0 ? 4 : i == 1 ? 3 : 2, r->layout[i].rate = 1;
+    }
+    code(&r->code, "patch", n[21], "band", n[22]);
+    memcpy(r + 1, air[21], n[21]);
+    memcpy((uint8_t *)(r + 1) + n[21], air[22], n[22]);
+    for (uint32_t k = 0; k < 6; k++) {
+        const int counted = k == 1, constant = k == 2; /* and 3 to 5: the other ways to round the factors */
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_pass *p = add(MA_PASS, sizeof *p);
+        p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+        struct ma_patches *m = add(MA_PATCHES, sizeof *m);
+        m->d.pipe = PATCHES, m->d.index = BUF0 + SMALL, m->d.index_type = 0, m->d.index_offset = POINT;
+        m->d.v.buf[0] = (struct ma_bind){BUF0 + SMALL, 0, CORNERS}, m->d.v.buf[1] = (struct ma_bind){BUF0 + SMALL, 0, COLORS};
+        m->d.v.buf[2] = (struct ma_bind){BUF0 + SMALL, 0, DOWN};
+        if (counted) m->d.indirect = BUF0 + SMALL, m->d.indirect_offset = COUNTS;
+        else m->start = 1, m->count = 4, m->d.instances = 2, m->d.base_instance = 1;
+        m->points = 2, m->patch_index = BUF0 + SMALL, m->patch_offset = WHICH, m->factors = BUF0 + SMALL;
+        m->factor_offset = FACTORS + (constant ? 24 : 0), m->step = constant ? 0 : 1;
+        m->partition = k > 2 ? k - 2 : 0, m->most = 16, m->scale = 1.5f;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        for (uint32_t i = 0; i < W * H; i++) {
+            const uint32_t x = i % W / (W / 4), y = i / W / (H / 2), position = 4 - x;
+            const uint8_t *t = s->mem + at[WINDOW] + 128 + STRIDE * (i / W) + 4 * (i % W); /* BGRA */
+            const uint32_t want[3] = {100 + x, 16 * (y + 1) + x, position}, drawn = constant || position != 3;
+            if (t[2] != want[0] * drawn || t[1] != want[1] * drawn || t[0] != want[2] * drawn)
+                return printf("draw %u of patches, pixel %u, %u: %u %u %u\n", k, i % W, i / W, t[2], t[1], t[0]), 1;
+        }
+        len = 0;
+    }
+    return 0;
+}
 /* a pass that clears one slice and level of a depth texture leaves the others alone */
 static int layers(struct side *s) {
     len = 0;
@@ -869,10 +926,10 @@ static int kinds(struct side *s) {
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells"};
-    static uint8_t air[21][65536];
-    uint32_t n[21];
-    for (int i = 0; i < 21; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band"};
+    static uint8_t air[23][65536];
+    uint32_t n[23];
+    for (int i = 0; i < 23; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");
@@ -889,8 +946,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17])))
-            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17])))
+            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

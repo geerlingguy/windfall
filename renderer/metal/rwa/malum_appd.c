@@ -25,6 +25,9 @@
 #include "air_stitch.h"
 #include "malum_app_proto.h"
 #include "malum_rays.h"
+#include "tessellator/p_tessellator.h"
+#include "util/half_float.h"
+#include "util/u_math.h"
 
 /* ---- shared memory and waiting; the Linux half exists to test the rest without macOS ---- */
 #ifdef __APPLE__
@@ -323,6 +326,7 @@ struct bound {
 };
 /* streams: the buffer indices the vertex descriptor fetches from, which are not arguments */
 static struct rwa_buffer *cells(void);
+static struct rwa_buffer *patches; /* the vertex stage's AIR_PATCHES_BUFFER, during a draw of patches */
 static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsigned streams, struct bound *b,
                 struct rwa_bindings *out, int dry) {
     memset(b, 0, sizeof *b);
@@ -344,8 +348,8 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
         }
     }
     if (p->uses[stage] >> MA_BUFS & 1) {
-        b->buf[MA_BUFS] = b->tab[MA_BUFS].buffer = dry ? zeros() : cells();
-        if (!b->buf[MA_BUFS]) return -1;
+        b->buf[MA_BUFS] = b->tab[MA_BUFS].buffer = dry ? zeros() : stage || p->cs ? cells() : patches;
+        if (!b->buf[MA_BUFS]) return stage || p->cs ? -1 : bad("a draw with a function for patches");
     }
     for (unsigned i = 0; i < p->decls[stage]; i++) {
         const struct rwa_texture_decl *d = &p->decl[stage][i];
@@ -880,6 +884,180 @@ static int draw(const struct ma_draw *m) {
             free(px);
         }
     return 0;
+}
+/* ---- tessellation ----
+ * The processor makes the triangles of each patch with Mesa's tessellator, and the vertex function reads their points and its
+ * patch from a buffer (AIR_PATCHES_BUFFER). Patches that all have the same factors share the points: they are instances. */
+struct factors { float outer[4], inner[2]; };
+/* Metal's rounding and limits; 0 for a patch that is not drawn */
+static int read_factors(const struct ma_patches *m, float scale, const uint8_t *p, unsigned edges, struct factors *f) {
+    const unsigned inside = edges == 4 ? 2 : 1;
+    memset(f, 0, sizeof *f);
+    for (unsigned i = 0; i < edges + inside; i++) {
+        uint16_t half;
+        memcpy(&half, p + 2 * i, 2);
+        float v = _mesa_half_to_float(half);
+        if (i < edges && !(v > 0)) return 0;
+        v *= scale;
+        if (!(v > 1)) v = 1;
+        if (v > (float)m->most) v = (float)m->most;
+        if (!m->partition) v = (float)util_next_power_of_two((unsigned)ceilf(v));
+        *(i < edges ? &f->outer[i] : &f->inner[i - edges]) = v;
+    }
+    return 1;
+}
+struct grow { uint8_t *p; size_t n, room; };
+static void *more(struct grow *g, size_t n) {
+    if (g->n + n > g->room) {
+        size_t room = (g->n + n) * 2;
+        uint8_t *p = realloc(g->p, room);
+        if (!p) return NULL;
+        g->p = p, g->room = room;
+    }
+    g->n += n;
+    return g->p + g->n - n;
+}
+/* the bytes of a buffer from offset on, for the processor to read; NULL and *n = 0 past its end */
+static const uint8_t *readable(uint32_t id, uint64_t offset, uint64_t *n) {
+    struct obj *o = get(id, K_BUFFER);
+    *n = 0;
+    if (!o || offset > o->size || buf_out(o)) return NULL;
+    *n = o->size - offset;
+    return o->p + offset;
+}
+static struct grow records, lists, points, indices; /* of the triangles not drawn yet */
+/* draws what was collected; instances: of the same triangles */
+static int draw_patches(const struct ma_draw *m, struct obj *p, uint32_t per_patch, uint32_t base, uint32_t instances) {
+    const size_t head = 16 + records.n, at = head + lists.n, index = at + points.n, size = index + indices.n;
+    if (!indices.n) return 0;
+    struct rwa_buffer *b = rwa_buffer_create(dev, size, why, sizeof why);
+    uint8_t *to = b ? rwa_buffer_map(b) : NULL;
+    if (!to) {
+        if (b) rwa_buffer_destroy(b), bad("a buffer for patches that cannot be mapped");
+        return -1;
+    }
+    for (size_t i = 8; i < records.n && lists.n; i += 16) *(uint32_t *)(records.p + i) += (uint32_t)head;
+    memcpy(to, (const uint32_t[4]){(uint32_t)at, per_patch, base, 0}, 16);
+    memcpy(to + 16, records.p, records.n);
+    if (lists.n) memcpy(to + head, lists.p, lists.n);
+    memcpy(to + at, points.p, points.n);
+    memcpy(to + index, indices.p, indices.n);
+    static struct prep w;
+    patches = b;
+    int r = prepare(m, &pass, p, 0, &w);
+    patches = NULL;
+    if (!r) {
+        w.d.index_buffer = b;
+        w.d.index_type = 1;
+        w.d.index_buffer_offset = index;
+        w.d.vertex_count = (unsigned)(indices.n / 4);
+        w.d.instance_count = instances;
+        pending = 1;
+        r = rwa_render_draw(p->rp, &w.d, why, sizeof why) ? -1 : 0;
+    }
+    rwa_buffer_destroy(b); /* the card keeps it until it has drawn */
+    records.n = lists.n = points.n = indices.n = 0;
+    return r < 0 ? -1 : 0;
+}
+#define PATCH_BYTES (8u << 20) /* of points and indices in one draw */
+static int tessellate(const struct ma_patches *m) {
+    struct obj *p = get(m->d.pipe, K_RENDER);
+    if (!p || !p->rp) return bad("a draw without its pipeline");
+    snprintf(named, sizeof named, "draw of patches with %s", p->name);
+    const unsigned domain = rwa_render_patch_domain(p->rp), edges = domain == 2 ? 4 : 3;
+    if (!domain) return bad("a vertex function that is not for patches");
+    if (m->partition > 3 || !m->most || m->most > 64) return bad("tessellation settings that Metal does not have");
+    struct ma_draw d = m->d;
+    uint32_t start = m->start, count = m->count, instances = d.instances, base = d.base_instance;
+    uint64_t nf, np, nc, ni;
+    if (settle_in_place()) return -1;
+    if (d.indirect) {
+        const uint8_t *a = readable(d.indirect, d.indirect_offset, &ni);
+        uint32_t v[4];
+        if (ni < sizeof v) return bad("indirect arguments past their buffer");
+        memcpy(v, a, sizeof v);
+        count = v[0], instances = v[1], start = v[2], base = v[3];
+    }
+    const uint8_t *fp = readable(m->factors, m->factor_offset, &nf), *pp = readable(m->patch_index, m->patch_offset, &np);
+    const uint8_t *cp = readable(d.index, d.index_offset, &nc);
+    if (!fp) return bad("patches without their factors");
+    if (d.index && !cp) return bad("control point indices past their buffer");
+    const int by_patch = m->step & 1, by_instance = m->step >> 1 & 1;
+    const size_t bytes = edges == 4 ? 12 : 8, wide = d.index_type == 1 ? 4 : 2;
+    const uint32_t per_patch = m->points;
+    const float scale = _mesa_half_to_float(_mesa_float_to_half(m->scale));
+    d.prim = 3, d.count = d.instances = 1, d.base_instance = 0, d.index_type = ~0u, d.index = d.indirect = 0;
+    static const enum pipe_tess_spacing spacing[4] = {PIPE_TESS_SPACING_EQUAL, PIPE_TESS_SPACING_EQUAL, PIPE_TESS_SPACING_FRACTIONAL_ODD,
+                                                      PIPE_TESS_SPACING_FRACTIONAL_EVEN};
+    struct pipe_tessellator *t = p_tess_init(edges == 4 ? MESA_PRIM_QUADS : MESA_PRIM_TRIANGLES, spacing[m->partition], m->winding, false);
+    if (!t) return bad("no memory for a tessellator");
+    records.n = lists.n = points.n = indices.n = 0;
+    int same = 1, rc = 0;
+    struct factors last, f;
+    uint32_t drawn = 0; /* patches in the records */
+    struct pipe_tessellator_data made;
+    memset(&last, 0, sizeof last);
+    for (uint32_t i = 0; i < instances && !rc; i++)
+        for (uint32_t k = 0; k < count && !rc; k++) {
+            const uint64_t position = (uint64_t)start + k, instance = (uint64_t)base + i;
+            const uint64_t at = (by_patch ? position * bytes : 0) + (by_instance ? instance * m->instance_stride : 0);
+            if (at + bytes > nf || !read_factors(m, scale, fp + at, edges, &f)) continue;
+            uint32_t patch = (uint32_t)position;
+            if (m->patch_index) {
+                if (position * 4 + 4 > np) continue;
+                memcpy(&patch, pp + position * 4, 4);
+            }
+            if (points.n + indices.n + lists.n > PATCH_BYTES) {
+                rc = draw_patches(&d, p, per_patch, base, same ? drawn : 1);
+                drawn = 0, same = 1;
+                if (rc) break;
+            }
+            const int again = drawn && !memcmp(&f, &last, sizeof f);
+            if (!again) {
+                struct pipe_tessellation_factors tf;
+                memcpy(tf.outer_tf, f.outer, sizeof tf.outer_tf);
+                memcpy(tf.inner_tf, f.inner, sizeof tf.inner_tf);
+                p_tessellate(t, &tf, &made);
+                last = f;
+            }
+            /* one patch unlike the first: the instances so far get points of their own */
+            if (drawn && same && !again) {
+                rc = draw_patches(&d, p, per_patch, base, drawn);
+                drawn = 0;
+                same = 0;
+                if (rc) break;
+            }
+            uint32_t *r = more(&records, 16);
+            uint32_t *l = cp ? more(&lists, 4 * (size_t)per_patch) : NULL;
+            if (!r || (cp && per_patch && !l)) {
+                rc = bad("no memory for patches");
+                break;
+            }
+            r[0] = patch, r[1] = (uint32_t)instance, r[2] = l ? (uint32_t)(lists.n - 4 * (size_t)per_patch) : 0, r[3] = (uint32_t)position;
+            for (uint32_t c = 0; l && c < per_patch; c++) {
+                const uint64_t o = ((uint64_t)patch * per_patch + c) * wide;
+                l[c] = 0;
+                if (o + wide <= nc) memcpy(&l[c], cp + o, wide);
+            }
+            if (!same || !drawn) {
+                const uint32_t first = (uint32_t)(points.n / 12);
+                float *v = more(&points, 12 * (size_t)made.num_domain_points);
+                uint32_t *x = more(&indices, 4 * (size_t)made.num_indices);
+                if (!v || !x) {
+                    rc = bad("no memory for patches");
+                    break;
+                }
+                for (uint32_t c = 0; c < made.num_domain_points; c++) {
+                    v[3 * c] = made.domain_points_u[c], v[3 * c + 1] = made.domain_points_v[c];
+                    memcpy(&v[3 * c + 2], &drawn, 4);
+                }
+                for (uint32_t c = 0; c < made.num_indices; c++) x[c] = first + made.indices[c];
+            }
+            drawn++;
+        }
+    if (!rc) rc = draw_patches(&d, p, per_patch, base, same ? drawn : 1);
+    p_tess_destroy(t);
+    return rc;
 }
 /* ---- compiling ahead ----
  * llvmpipe compiles a fragment variant the first time a draw uses a state, a second or more for RenderBox's shaders,
@@ -1427,7 +1605,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_SWIZZLE] = sizeof(struct ma_swizzle), [MA_TILE_PIPE] = sizeof(struct ma_tile_pipe),
         [MA_TILE] = sizeof(struct ma_tile), [MA_RAYS] = sizeof(struct ma_rays), [MA_RAYS_BUILD] = sizeof(struct ma_rays_build),
         [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size),
-        [MA_REFLECT] = sizeof(struct ma_args)};
+        [MA_REFLECT] = sizeof(struct ma_args), [MA_PATCHES] = sizeof(struct ma_patches)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1494,6 +1672,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_TILE: return dispatch_tiles(v);
     case MA_PASS: return count_end() ? -1 : begin_pass(v);
     case MA_DRAW: return draw(v);
+    case MA_PATCHES: return tessellate(v);
     case MA_TEX_WRITE:
     case MA_TEX_READ: return tex_io(v, end);
     case MA_END: {
