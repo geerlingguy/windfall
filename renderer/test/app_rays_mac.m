@@ -72,6 +72,7 @@ static MTLPrimitiveAccelerationStructureDescriptor *primitives(const struct ma_r
         if (g->data.id) any.primitiveDataBuffer = all, any.primitiveDataBufferOffset = g->data.offset;
         if (g->data.id) any.primitiveDataElementSize = g->data_size, any.primitiveDataStride = g->data_stride ? g->data_stride : g->data_size;
         any.opaque = g->opaque;
+        any.intersectionFunctionTableOffset = g->table_offset;
         [list addObject:any];
     }
     if (!b->count) { /* Metal wants a geometry, but it may be empty */
@@ -124,10 +125,27 @@ static id<MTLComputePipelineState> kernel(NSString *name) {
     if (!made) made = [NSMutableDictionary dictionary];
     if (made[name]) return made[name];
     NSError *e = nil;
-    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
+    MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+    d.computeFunction = [lib newFunctionWithName:name];
+    if ([name isEqual:@"judged"]) {
+        d.linkedFunctions = [MTLLinkedFunctions linkedFunctions];
+        d.linkedFunctions.functions = @[[lib newFunctionWithName:@"even"], [lib newFunctionWithName:@"ball"]];
+    }
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:d options:0 reflection:nil error:&e];
     if (!p) printf("%s: %s\n", name.UTF8String, e.localizedDescription.UTF8String);
     else made[name] = p;
     return p;
+}
+/* triangles are at even places, spheres at odd ones */
+static id<MTLIntersectionFunctionTable> table(void) {
+    MTLIntersectionFunctionTableDescriptor *d = [MTLIntersectionFunctionTableDescriptor intersectionFunctionTableDescriptor];
+    d.functionCount = TABLE_ENTRIES;
+    id<MTLIntersectionFunctionTable> t = [kernel(@"judged") newIntersectionFunctionTableWithDescriptor:d];
+    for (uint32_t i = 0; i < TABLE_ENTRIES; i++)
+        [t setFunction:[kernel(@"judged") functionHandleWithFunction:[lib newFunctionWithName:i & 1 ? @"ball" : @"even"]] atIndex:i];
+    [t setBuffer:all offset:AT_SPHERES atIndex:0];
+    if (!t) printf("no intersection function table\n");
+    return t;
 }
 static id<MTLComputeCommandEncoder> shoot(id<MTLCommandBuffer> c, NSString *name) {
     id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
@@ -274,8 +292,10 @@ int main(int argc, char **argv) {
         queue = [dev newCommandQueue];
         all = [dev newBufferWithLength:ARENA_BYTES options:MTLResourceStorageModeShared];
         uint8_t *mem = all.contents;
-        for (NSString *name in @[@"closest", @"settings", @"query", @"scene"])
+        for (NSString *name in @[@"closest", @"settings", @"query", @"scene", @"judged"])
             if (!kernel(name)) return 1;
+        id<MTLIntersectionFunctionTable> functions = table();
+        if (!functions) return 1;
         int rc = speed();
         if (!rounds) return rc;
 
@@ -300,17 +320,19 @@ int main(int argc, char **argv) {
 
             const uint32_t type = (uint32_t)round % 3 == 2 ? 3 : (uint32_t)round % 3;
             scatter(type);
-            for (int k = 0; k < 2 && !rc; k++) {
+            for (int k = 0; k < 3 && !rc; k++) {
+                NSString *const what = @[@"an intersector", @"a query", @"functions in a table"][(NSUInteger)k];
                 aim(mem, 8);
                 now = *w = round ? (struct settings){rnd(2), rnd(3), rnd(4) ? 0 : 1u << rnd(2), rnd(3) ? 0 : 1 + rnd(2), rnd(3) ? 0 : 1 + rnd(2),
                                                      rnd(3) ? 255 : rnd(256), !rnd(5)} : plain;
                 if (!k) rc = !(top = built(described(mem, type), round & 1));
                 if (rc) break;
                 c = [queue commandBuffer];
-                e = shoot(c, k ? @"query" : @"settings");
+                e = shoot(c, @[@"settings", @"query", @"judged"][(NSUInteger)k]);
                 [e setAccelerationStructure:top atBufferIndex:0];
-                if ((rc = fire(c, e, k ? "a query" : "an intersector"))) break;
-                if (!check(k ? "a query" : "an intersector", mem, NULL, &now, TRANSFORMS | (k ? QUERY | OBJECT_RAY : 0))) continue;
+                if (k == 2) [e setIntersectionFunctionTable:functions atBufferIndex:6];
+                if ((rc = fire(c, e, what.UTF8String))) break;
+                if (!check(what.UTF8String, mem, NULL, &now, TRANSFORMS | (k ? QUERY : 0) | (k == 1 ? OBJECT_RAY : 0))) continue;
                 failed++;
                 printf("   round %d, winding %u, cull %u, geometry %u, opacity %u, forced %u, mask %x, any %u\n", round, now.winding,
                        now.cull, now.geometry_cull, now.opacity_cull, now.opacity, now.mask, now.any);

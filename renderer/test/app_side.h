@@ -79,7 +79,16 @@ static int post(struct side *s) {
         int st;
         if (waitpid(s->pid, &st, WNOHANG) == s->pid) return printf("the renderer died (status %x)\n", st), 2;
     }
-    return s->ctl->status ? printf("refused: %s\n", s->ctl->err), 1 : 0;
+    if (s->ctl->status) return printf("refused: %s\n", s->ctl->err), 1;
+    uint32_t reply = 0; /* the plug-in takes a pipeline of another reply for one that was refused */
+    for (uint32_t at = 0; at < len;) {
+        const struct ma_cmd *c = (const void *)(req + at);
+        const uint32_t t = c->type;
+        if (t == MA_COMPUTE_PIPE || t == MA_TILE_PIPE || t == MA_RENDER_PIPE || t == MA_MESH_PIPE) reply = ma_pipe_reply(t);
+        at += (c->len + 7) & ~7u;
+    }
+    if (reply && s->ctl->out_len != reply) return printf("a reply of %u bytes, not %u\n", s->ctl->out_len, reply), 1;
+    return 0;
 }
 static uint32_t rnd(uint32_t n) { return (uint32_t)(((uint64_t)rand() * n) / ((uint64_t)RAND_MAX + 1)); }
 
@@ -87,5 +96,17 @@ static void code(struct ma_code *c, const char *vs, uint32_t vl, const char *fs,
     c->vs_len = vl, c->fs_len = fl;
     snprintf(c->vs, sizeof c->vs, "%s", vs);
     if (fs) snprintf(c->fs, sizeof c->fs, "%s", fs);
+}
+/* a function linked into a pipeline, the request's last command so far, whose code is `c` */
+static void linked(struct ma_cmd *pipe, struct ma_code *c, const char *name, const uint8_t *air, uint32_t n) {
+    struct ma_linked l = {n, 0, {0}};
+    snprintf(l.name, sizeof l.name, "%s", name);
+    memset(req + len, 0, sizeof l + n + 8);
+    memcpy(req + len, &l, sizeof l);
+    memcpy(req + len + sizeof l, air, n);
+    len += (uint32_t)sizeof l + n;
+    pipe->len = (uint32_t)(req + len - (uint8_t *)pipe);
+    len = (len + 7) & ~7u;
+    c->linked++;
 }
 #endif

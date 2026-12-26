@@ -101,5 +101,6 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 | 32 constant buffers per shader instead of 16: Metal has 31, and Maps uses number 20, which crashed radeonsi | `mesa-26.patch`, `si_state.h` | Maybe |
 | ACO's scratch addresses in the lower half of the address space, where our buffers are (GFX10) | `mesa-26.patch`, `aco_lower_to_hw_instr.cpp` | No: Linux's are in the upper half |
 | Fragments that wait for each other, for Metal's raster order groups (GFX10 and newer): radeonsi sets the registers and passes the wave id, and ACO waits for the stores where a shader's epilog is separate. GFX8 has no such mode, so Polaris still ignores raster order groups | `mesa-raster-order.patch`, and `air-raster-order.patch` in the renderer | Maybe: radeonsi has no `fragment_shader_interlock` |
+| Antialiasing as Metal has it: 2 and 4 samples in Direct3D's order (radeonsi's own differs), and the sample mask that a shader gets is the whole pixel's coverage, also when it runs per sample | `mesa-samples.patch`, and `air-antialiasing.patch` in the renderer | No: GL wants only the sample's own bit |
 
 Malum's own Mesa build (`radeonsi/mesa.patch`, Mesa `a2ca0acb`) has its own list. It also lets shaders write RGBA8 and BGRA8 sRGB textures on llvmpipe, which Maps asks for.

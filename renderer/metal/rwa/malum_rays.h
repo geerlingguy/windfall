@@ -271,6 +271,7 @@ struct rays_geometry {
     const uint8_t *transform; /* a packed 4x3 matrix of columns, or NULL */
     const uint8_t *data;     /* per primitive, or NULL */
     uint32_t data_stride, data_size;
+    uint32_t table_offset;   /* of its intersection functions */
 };
 struct rays_instance {
     const float *columns; /* a packed 4x3 matrix */
@@ -307,9 +308,11 @@ static uint32_t rays_hierarchy(struct rays_ref *refs, uint32_t count, uint32_t l
 /* NULL, or what is wrong */
 static const char *rays_build_primitive(const struct rays_geometry *g, uint32_t geometries, rays_memory memory, void *arg) {
     uint64_t total = 0, extra = 0;
+    int tables = 0;
     for (uint32_t i = 0; i < geometries; i++) {
         total += g[i].count;
         if (g[i].data) extra += (uint64_t)g[i].count * ((g[i].data_size + 15u) & ~15u);
+        tables |= g[i].table_offset != 0;
     }
     if (total >= 1u << (31 - AIR_RAYS_COUNT_BITS)) return "too many primitives";
     struct rays_ref *refs = malloc((total + 1) * sizeof *refs);
@@ -361,16 +364,18 @@ static const char *rays_build_primitive(const struct rays_geometry *g, uint32_t 
     if (!wrong && !(n_nodes = rays_hierarchy(refs, n, AIR_RAYS_LEAF, &nodes))) wrong = "out of memory";
     if (!wrong) {
         const size_t at_nodes = sizeof(struct air_rays_header), at_prims = rays_align(at_nodes + n_nodes * sizeof *nodes),
-                     at_data = rays_align(at_prims + n * sizeof *prims), size = at_data + extra;
+                     at_data = rays_align(at_prims + n * sizeof *prims), at_tables = at_data + extra,
+                     size = at_tables + (tables ? 16 * (size_t)geometries : 0);
         uint8_t *out = size > UINT32_MAX - 64 ? NULL : memory(arg, rays_align(size));
         if (!out) wrong = size > UINT32_MAX - 64 ? "an acceleration structure over 4 GB" : "out of memory";
         else {
             struct air_rays_header h = {.magic = AIR_RAYS_PRIMITIVE, .nodes = (uint32_t)at_nodes, .prims = (uint32_t)at_prims, .count = n,
-                                        .size_lo = (uint32_t)rays_align(size)};
+                                        .size_lo = (uint32_t)rays_align(size), .tables = tables ? (uint32_t)at_tables : 0};
             const struct rays_box all = rays_bounds(refs, n);
             memcpy(h.lo, all.lo, 12), memcpy(h.hi, all.hi, 12);
             memcpy(out, &h, sizeof h);
             memcpy(out + at_nodes, nodes, n_nodes * sizeof *nodes);
+            for (uint32_t i = 0; tables && i < geometries; i++) memcpy(out + at_tables + 16 * (size_t)i, (uint32_t[4]){g[i].table_offset}, 16);
             size_t data = at_data;
             for (uint32_t i = 0; i < n; i++) {
                 struct air_rays_prim p = prims[refs[i].prim];

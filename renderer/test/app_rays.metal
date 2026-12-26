@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// The shaders of test_app_rays.c. app_rays.ll is what Apple's compiler makes of them:
+// The shaders of test_app_rays.c. app_rays.ll is what Apple's compiler makes of them, but for the last three (app_tables.ll):
 //   xcrun metal -std=metal3.1 -O2 -S -emit-llvm app_rays.metal -o app_rays.ll
 #include <metal_stdlib>
 #include <metal_raytracing>
@@ -112,4 +112,47 @@ fragment float4 ground(V in [[stage_in]], instance_acceleration_structure as [[b
     intersector<instancing, triangle_data> x;
     auto h = x.intersect(ray(float3(in.w * 4, 20), float3(0, 0, -1)), as);
     return h.type == intersection_type::none ? float4(0, 0, 1, 1) : float4(float(h.instance_id + 1) / 255, h.triangle_front_facing, 0, 1);
+}
+// what query judges, by functions out of a table instead; the last sphere that was hit is in the ray's payload
+[[intersection(triangle, instancing, triangle_data, world_space_data)]]
+bool even(uint p [[primitive_id]], uint i [[instance_id]]) { return !((p + i) & 1); }
+struct Judged { bool accept [[accept_intersection]]; float t [[distance]]; };
+[[intersection(bounding_box, instancing, triangle_data, world_space_data)]]
+Judged ball(float3 from [[origin]], float3 d [[direction]], float nearest [[min_distance]], float farthest [[max_distance]],
+            uint p [[primitive_id]], ray_data uint &last [[payload]], device const packed_float4 *spheres [[buffer(0)]]) {
+    const float4 s = spheres[p];
+    const float3 o = from - s.xyz;
+    const float a = dot(d, d), b = dot(o, d), c = dot(o, o) - s.w * s.w, e = b * b - a * c;
+    const float t = (-b - sqrt(max(e, 0.0f))) / a;
+    const bool hit = e >= 0 && t >= nearest && t < farthest;
+    if (hit) last = p;
+    return {hit, t};
+}
+kernel void judged(instance_acceleration_structure as [[buffer(0)]], device const Ray *rays [[buffer(2)]],
+                   device Hit *out [[buffer(3)]], constant Settings &s [[buffer(4)]],
+                   intersection_function_table<instancing, triangle_data, world_space_data> table [[buffer(6)]],
+                   uint i [[thread_position_in_grid]]) {
+    intersector<instancing, triangle_data, world_space_data> x;
+    x.set_triangle_front_facing_winding(winding(s.winding));
+    x.set_triangle_cull_mode(triangle_cull_mode(s.cull));
+    x.set_geometry_cull_mode(geometry_cull_mode(s.geometry_cull));
+    x.set_opacity_cull_mode(opacity_cull_mode(s.opacity_cull));
+    x.force_opacity(forced_opacity(s.opacity));
+    x.accept_any_intersection(s.any != 0);
+    uint last = ~0u;
+    auto h = x.intersect(make(rays[i]), as, s.mask, table, last);
+    out[i].type = uint(h.type);
+    out[i].t = h.distance;
+    if (h.type == intersection_type::none) return;
+    const bool box = h.type == intersection_type::bounding_box;
+    out[i].primitive = box ? last : h.primitive_id;
+    out[i].geometry = h.geometry_id;
+    out[i].instance = h.instance_id;
+    out[i].user = h.user_instance_id;
+    out[i].bary = box ? float2(0) : h.triangle_barycentric_coord;
+    out[i].front = box ? 0 : h.triangle_front_facing;
+    for (uint c = 0; c < 4; c++) {
+        out[i].to_object[c] = h.world_to_object_transform[c];
+        out[i].to_world[c] = h.object_to_world_transform[c];
+    }
 }
