@@ -1,5 +1,14 @@
 --- a/air_intrinsics.c
 +++ b/air_intrinsics.c
+@@ -47,7 +47,7 @@ struct air_name {
+  * render thread never left nir_opt_loop -- and what was left of it ir3 could not emit
+  * ("Unhandled ALU op: ffma"). A driver with a real fused one (softpipe) gets ffma.
+  */
+-static nir_def *
++nir_def *
+ air_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
+ {
+    const nir_shader_compiler_options *o = b->shader->options;
 @@ -430,6 +430,17 @@ whole_to_float(nir_builder *b, nir_def *x, bool is_signed)
     return is_signed ? nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_fneg(b, f), f) : f;
  }
@@ -322,15 +331,16 @@
              return;
 --- a/air_private.h
 +++ b/air_private.h
-@@ -366,6 +366,7 @@ void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
+@@ -366,6 +366,8 @@ void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
  nir_def *air_group_threads(struct air_ctx *c);
  nir_def *air_grid_threads(struct air_ctx *c);
  nir_def *air_thread_index(struct air_ctx *c);
 +nir_def *air_folded_nan(nir_builder *b, unsigned n, nir_def *const *x);
++nir_def *air_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z);
  nir_def *air_divide(nir_builder *b, nir_def *x, nir_def *y);
  /* a built-in value by its AIR name, "air.thread_index_in_quadgroup"; NULL where there is none */
  nir_def *air_builtin(struct air_ctx *c, const char *key);
-@@ -439,6 +440,14 @@ air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
+@@ -439,6 +441,14 @@ air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
     return x;
  }
  
@@ -632,6 +642,56 @@
        return air_store_ptr(c, p->ptr, v, in->align);
     }
     case AIR_OP_CALL: {
+@@ -9582,6 +9737,38 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
+    return nir;
+ }
+ 
++/* x * y + z with one rounding, as Apple's compiler makes of a sum in fast math whose operand is a product nothing else
++ * uses */
++static bool
++contract(nir_builder *b, nir_alu_instr *sum, void *data)
++{
++   if ((sum->op != nir_op_fadd && sum->op != nir_op_fsub) || (sum->fp_math_ctrl & nir_fp_exact) || sum->def.bit_size == 64)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      nir_def *m = sum->src[i].src.ssa;
++      nir_alu_instr *alu = nir_def_is_alu(m) ? nir_def_as_alu(m) : NULL;
++      if (!alu || alu->op != nir_op_fmul || (alu->fp_math_ctrl & nir_fp_exact) || !list_is_singular(&m->uses))
++         continue;
++      b->cursor = nir_before_instr(&sum->instr);
++      b->fp_math_ctrl = sum->fp_math_ctrl;
++      nir_def *z = nir_ssa_for_alu_src(b, sum, !i), *p = nir_ssa_for_alu_src(b, alu, 0), *q = nir_ssa_for_alu_src(b, alu, 1);
++      if (sum->def.num_components != m->num_components)
++         continue;
++      unsigned swizzle[NIR_MAX_VEC_COMPONENTS];
++      for (unsigned k = 0; k < sum->def.num_components; k++)
++         swizzle[k] = sum->src[i].swizzle[k];
++      p = nir_swizzle(b, p, swizzle, sum->def.num_components);
++      q = nir_swizzle(b, q, swizzle, sum->def.num_components);
++      if (sum->op == nir_op_fsub && i)
++         p = nir_fneg(b, p);
++      else if (sum->op == nir_op_fsub)
++         z = nir_fneg(b, z);
++      nir_def_replace(&sum->def, air_fma(b, p, q, z));
++      return true;
++   }
++   return false;
++}
++
+ static nir_shader *
+ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+                    const struct air_to_nir_options *options,
+@@ -9938,6 +10125,10 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+    NIR_PASS(_, c.nir, nir_lower_global_vars_to_local);
+    NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+ 
++   NIR_PASS(_, c.nir, nir_opt_copy_prop);
++   NIR_PASS(_, c.nir, nir_opt_dce);
++   NIR_PASS(_, c.nir, nir_shader_alu_pass, contract, nir_metadata_control_flow, NULL);
++
+    /* What the function constants leave dead, gone before any backend sees it. Each constant's
+     * load is its value (AIR_PTR_FUNCTION_CONSTANT), so a specialised uber-shader is mostly
+     * branches on immediates -- but nothing folded them: QuartzCore's fixed_frag_lph_cpf with the
 --- a/nir_air.h
 +++ b/nir_air.h
 @@ -130,6 +130,7 @@ struct air_resource {
