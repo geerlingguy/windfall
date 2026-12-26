@@ -2001,8 +2001,8 @@ static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs,
     *len = at;
     return b;
 }
-/* set while a descriptor's pipeline is only hashed, not made (app_key_of) */
-static __thread uint64_t *app_key;
+/* while a descriptor's pipeline is only hashed, not made (app_key_of): where the hash goes, and the thread that asked */
+static struct { AppLock lock; void *thread; uint64_t *to; } app_key;
 static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t codeAt, uint32_t *idp, id vs, id fs, id linked, id linked2,
                        id label, NSUInteger most, int render, NSError **error) {
     char err[700];
@@ -2017,11 +2017,12 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
     *idp = p->_id = app_id();
     p->_linked = [app_linked(linked, linked2) retain];
     uint8_t *b = app_code(head, headlen, codeAt, vs, fs, p->_linked, &len, err, sizeof err);
-    if (app_key && b) {
+    const int hashed = app_key.to && app_key.thread == pthread_self();
+    if (hashed && b) {
         uint64_t h = 0xcbf29ce484222325ull;
         memset(b + ((uint8_t *)idp - (uint8_t *)head), 0, sizeof *idp);
         for (size_t i = 0; i < len; i++) h = (h ^ b[i]) * 0x100000001b3ull;
-        *app_key = h ? h : 1;
+        *app_key.to = h ? h : 1;
         free(b);
         [p release];
         return nil;
@@ -2040,18 +2041,21 @@ static id app_pipeline(MalumAppDevice *dev, void *head, size_t headlen, size_t c
 /* the hash of the request that makes a descriptor's pipeline; kind: compute, render, tile, mesh. 0 when it can't be made */
 static uint64_t app_key_of(id dev, id d, int kind, NSError **e) {
     uint64_t k = 0;
-    app_key = &k;
+    os_unfair_lock_lock(&app_key.lock);
+    app_key.thread = pthread_self();
+    app_key.to = &k;
     if (kind == 0) [dev newComputePipelineStateWithDescriptor:d error:e];
     else if (kind == 1) [dev newRenderPipelineStateWithDescriptor:d error:e];
     else if (kind == 2) [dev newRenderPipelineStateWithTileDescriptor:d options:0 reflection:NULL error:e];
     else [dev newRenderPipelineStateWithMeshDescriptor:d error:e];
-    app_key = NULL;
+    app_key.to = NULL;
+    os_unfair_lock_unlock(&app_key.lock);
     return k;
 }
 /* A binary archive holds no code, only which pipelines were added to it, each as a hash of the request that would make it: enough
  * for MTLPipelineOptionFailOnBinaryArchiveMiss. (Metal's own archives assert that they know the GPU) */
 #define APP_ARCHIVE_MAGIC 0x6b6e696c6c616677ull
-@interface MalumAppArchive : MalumAppObject { @public id _keys; } @end
+@interface MalumAppArchive : MalumAppObject { @public id _keys; AppLock _lock; } @end
 @implementation MalumAppArchive
 - (const char *)protocols { return "MTLBinaryArchive"; }
 - (void)dealloc { [_keys release]; [super dealloc]; }
@@ -2064,7 +2068,9 @@ static uint64_t app_key_of(id dev, id d, int kind, NSError **e) {
 /* k: of what was being added, 0 when it can't be */
 - (BOOL)add:(uint64_t)k error:(NSError **)e {
     if (k) {
-        @synchronized (self) { if (![self holds:k]) [_keys appendBytes:&k length:8]; }
+        os_unfair_lock_lock(&_lock);
+        if (![self holds:k]) [_keys appendBytes:&k length:8];
+        os_unfair_lock_unlock(&_lock);
         if (e) *e = nil;
     }
     return k != 0;
