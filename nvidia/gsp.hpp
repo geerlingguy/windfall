@@ -85,7 +85,6 @@ std::pair<size_t, size_t> elf_section(const std::vector<uint8_t> &elf, const cha
 struct StaticInfo {
     std::string name, shortName;
     uint64_t vram = 0;
-    uint32_t busWidth = 0, l2Cache = 0;
     std::vector<Region> usable;
     uint32_t client = 0, device = 0, subdevice = 0; // handles for later control calls
 };

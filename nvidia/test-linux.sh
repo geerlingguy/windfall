@@ -89,7 +89,7 @@ case $command in
     undo+=("echo 0 >'$dev/enable'")
     say "identify"
     "$tool" identify | tee "$out/identify.txt"
-    if grep -q "firmware is loaded" "$out/identify.txt" || compgen -G "$huge/windfall-nvidia.*" >/dev/null; then
+    if grep -q "^GSP firmware is loaded" "$out/identify.txt" || compgen -G "$huge/windfall-nvidia.*" >/dev/null; then
       reset_card
       "$tool" identify
     fi

@@ -640,8 +640,6 @@ public:
                 for (int j = 0; j < 3; j++) set(s, 0x160 + size_t(i) * 0x30 + size_t(j) * 8, regions[i][j]);
             s[0x160 + 2 * 0x30 + 0x1e] = 1; // protected
             set(s, 0x4c8, kVram);
-            words(s, 0x4d8, {192});
-            words(s, 0x4e8, {3u << 20});
             memcpy(&s[0x4ec], "NVIDIA made-up card", 20);
             memcpy(&s[0x52c], "GA106-A", 8);
             words(s, 0x640, {0xc1e00004, 0xcaf00000, 0xcaf00001});
@@ -714,7 +712,7 @@ void run_case(Fault fault, const Files &files) {
         gsp.start();
         for (int i = 0; i < 70; i++) { // long enough for both queues to wrap
             const StaticInfo s = gsp.static_info();
-            CHECK(s.name == "NVIDIA made-up card" && s.shortName == "GA106-A" && s.vram == kVram && s.busWidth == 192 && s.l2Cache == 3u << 20);
+            CHECK(s.name == "NVIDIA made-up card" && s.shortName == "GA106-A" && s.vram == kVram);
             CHECK(s.usable.size() == 1 && s.usable[0].address == M && s.usable[0].size == 10999 * M);
             CHECK(s.client == 0xc1e00004 && s.device == 0xcaf00000 && s.subdevice == 0xcaf00001);
         }

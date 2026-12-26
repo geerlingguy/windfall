@@ -775,8 +775,6 @@ StaticInfo Gsp::static_info() {
     i.name = string(s::kName);
     i.shortName = string(s::kShortName);
     i.vram = u64(s::kVram);
-    i.busWidth = u32(s::kBusWidth);
-    i.l2Cache = u32(s::kL2);
     i.client = u32(s::kClient);
     i.device = u32(s::kDevice);
     i.subdevice = u32(s::kSubdevice);

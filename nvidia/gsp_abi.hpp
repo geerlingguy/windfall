@@ -91,7 +91,7 @@ struct UnloadingDriver { uint8_t powerTransition, gc6, padding[2]; uint32_t leve
 // GspStaticConfigInfo, only what is read
 namespace static_info {
 constexpr size_t kSize = 0x678, kRegions = 0x158, kRegionList = 0x160, kRegionSize = 0x30, kMaxRegions = 16;
-constexpr size_t kVram = 0x4c8, kBusWidth = 0x4d8, kL2 = 0x4e8, kName = 0x4ec, kShortName = 0x52c, kNameSize = 64;
+constexpr size_t kVram = 0x4c8, kName = 0x4ec, kShortName = 0x52c, kNameSize = 64;
 constexpr size_t kClient = 0x640, kDevice = 0x644, kSubdevice = 0x648;
 } // namespace static_info
 

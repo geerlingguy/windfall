@@ -258,7 +258,7 @@ int start(const std::string &dir, double hold, const char *logs) {
         gsp.start();
         printf("started in %.2f s\n", double(bus.now_us() - begin) / 1e6);
         const StaticInfo i = gsp.static_info();
-        printf("%s (%s), %" PRIu64 " MiB of VRAM on %u bits, L2 cache %u KiB\n", i.name.c_str(), i.shortName.c_str(), i.vram >> 20, i.busWidth, i.l2Cache >> 10);
+        printf("%s (%s), %" PRIu64 " MiB of VRAM\n", i.name.c_str(), i.shortName.c_str(), i.vram >> 20);
         for (const Region &r : i.usable) printf("usable VRAM: 0x%" PRIx64 ", %" PRIu64 " MiB\n", r.address, r.size >> 20);
         printf("handles: client 0x%x, device 0x%x, subdevice 0x%x\n", i.client, i.device, i.subdevice);
         fflush(stdout);
