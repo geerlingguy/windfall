@@ -260,6 +260,18 @@ bool check_display(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, c
     if (c.packet.size() != 9 || c.packet[0] != 0x000d0282) return printf("  the info frame has %zu words\n", c.packet.size()), false;
     c.i2cStuck = true; // the I2C block hangs once
     if (windfall::amdgpu::gfx12_display_edid(bus, vbios)) return false;
+    // Without UEFI the display engine needs its first setup too, which has no commands here
+    c.display.clear();
+    c.reg[REG(DMU, OTG0_OTG_CONTROL)] = 0, c.reg[REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)] = 0;
+    c.reg[REG(DMU, DMCUB_SCRATCH0)] = 0, c.reg[REG(DMU, DCN_VM_FB_LOCATION_BASE)] = 0, c.reg[REG(DMU, SYMCLK32_SE_CNTL)] = 0xffff;
+    windfall::amdgpu::Gfx10Screen screen;
+    if (windfall::amdgpu::gfx12_modeset(bus, dir, vbios, {1920, 1080, 60}) || c.display != want ||
+        !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
+             {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL), 0x1002},
+             {REG(DMU, SYMCLK32_SE_CNTL), 0}, {REG(DMU, HPO_TOP_HW_CONTROL), 1}, {REG(DMU, COMPBUF_RESERVED_SPACE), 256}}) ||
+        !windfall::amdgpu::gfx12_screen(bus, vbios, screen) || screen.width != 1920 || screen.height != 1080 || screen.pitch != 1920 ||
+        screen.shown != kFbMc + (16u << 20))
+        return printf("SIM: the first mode without UEFI is wrong\n"), false;
 #else
     if (!is({{REG(DMU, DIG0_DIG_CLOCK_PATTERN), 0x1f}})) return false;
     // Its sound: the clock from the pixels, 48 kHz as N and CTS, and what the sound controller says of the monitor

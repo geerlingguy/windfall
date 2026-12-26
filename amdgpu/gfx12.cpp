@@ -1629,6 +1629,8 @@ int gfx12_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
 int gfx12_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds) {
     return display_watch(bus, fwDir, vbios, host, rounds);
 }
+bool gfx12_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) { return screen(bus, vbios, out); }
+void gfx12_flush(const Bus &bus) { Gpu(bus).flush(); }
 int gfx12_display_status(const Bus &bus) { return display_status(bus); }
 int gfx12_display_edid(const Bus &bus, const Gfx10Vbios &vbios) { return display_edid(bus, vbios); }
 

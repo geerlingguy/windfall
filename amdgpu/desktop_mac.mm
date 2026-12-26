@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// `windfall-amdgpu desktop`: extend the macOS desktop onto the RX 460's monitor.
+// `windfall-amdgpu desktop`: extend the macOS desktop onto the card's monitor.
 //
 // No kernel display driver is involved. The tool asks WindowServer for a virtual
 // display the size of the mode `modeset` set, so macOS arranges windows on it like
@@ -175,13 +175,13 @@ int run(const Target &target, double fps, bool left) {
         if (!target.capture_main) {
             CGVirtualDisplayDescriptor *desc = [[descriptorClass alloc] init];
             desc.queue = queue;
-            desc.name = @"Radeon RX 460 (PCIe1)";
+            desc.name = @(target.name);
             desc.maxPixelsWide = target.width;
             desc.maxPixelsHigh = target.height;
             // About 96 dpi, so macOS picks a 1x scale for the mode.
             desc.sizeInMillimeters = CGSizeMake(target.width * 25.4 / 96.0, target.height * 25.4 / 96.0);
             desc.vendorID = 0x1002;
-            desc.productID = 0x67ef;
+            desc.productID = target.product;
             desc.serialNum = 0x0460;
             desc.terminationHandler = ^(id, id) {
               fprintf(stderr, "\nWindowServer removed the virtual display\n");

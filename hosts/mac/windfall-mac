@@ -5,7 +5,7 @@
 #   ./windfall-mac install         the driver extension; needs SIP off (csrutil disable, in Recovery)
 #   ./windfall-mac start VBIOS     starts the card: once each time it is plugged in or the Mac restarts
 #   ./windfall-mac test            Windfall's Metal tests on it
-#   ./windfall-mac run PROGRAM   a program with the card in its list of Metal devices (metal_devices.m: not every one)
+#   ./windfall-mac run PROGRAM     a program with the card in its list of Metal devices (metal_devices.m: not every one)
 #   ./windfall-mac status
 #   ./windfall-mac uninstall       then turn SIP back on (csrutil enable, in Recovery)
 set -euo pipefail

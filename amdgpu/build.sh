@@ -4,7 +4,7 @@
 # Usage: amdgpu/build.sh [macos|malum|mac|linux] [OUT]
 #   macos  on a Mac with the Command Line Tools (the default there): everything, the desktop command too
 #   malum  for macOS from Linux, without Apple's SDK (ZIG=path/to/zig): no desktop command (Malum, the Altra)
-#   mac    on a Mac, for a stock Mac with hosts/mac's driver extension: what malum has, against Apple's SDK
+#   mac    on a Mac, for a stock Mac with hosts/mac's driver extension: what malum has, and a desktop command for Navi 48
 #   linux  for Linux (the default elsewhere): BARs through sysfs, amdgpu unbound (WINDFALL_PCI=DDDD:BB:DD.F)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -31,8 +31,9 @@ malum)
 mac)
     cc="xcrun clang -arch arm64 -mmacosx-version-min=26.0"
     cxx="xcrun clang++ -arch arm64 -mmacosx-version-min=26.0"
-    flags="$flags -DWINDFALL_MALUM"
-    libs="-framework IOKit"
+    flags="$flags -DWINDFALL_MALUM -DWINDFALL_MAC"
+    libs="-framework IOKit -framework CoreFoundation -framework Foundation -framework CoreGraphics
+          -framework CoreMedia -framework CoreVideo -framework ScreenCaptureKit"
     ;;
 linux)
     cc=${CC:-clang}
@@ -51,8 +52,8 @@ done
 for src in gfx10 gfx11 gfx12; do
     $cxx -std=c++20 $flags -isystem "$amd/include" -isystem "$amd" -c "$here/$src.cpp" -o "$obj/$src.o"
 done
+case $mode in mac*) $cxx -std=c++20 -fobjc-arc $flags -c "$here/desktop_mac.mm" -o "$obj/desktop.o" ;; esac
 if [ "$mode" = macos ]; then
-    $cxx -std=c++20 -fobjc-arc $flags -c "$here/desktop_mac.mm" -o "$obj/desktop.o"
     $cxx -std=c++20 $flags -c "$here/sound_mac.cpp" -o "$obj/sound.o"
 fi
 # Power management
