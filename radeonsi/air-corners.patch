@@ -9,7 +9,46 @@
  air_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
  {
     const nir_shader_compiler_options *o = b->shader->options;
-@@ -430,6 +430,17 @@ whole_to_float(nir_builder *b, nir_def *x, bool is_signed)
+@@ -222,8 +222,10 @@ fast_fmod(nir_builder *b, nir_def *x, nir_def *y)
+ /* The angle of (x, y), to about an ulp of a float: nir_atan2's is off by 90 at 45 degrees. atan(u) / u for u from 0 to 1
+  * as a polynomial of u^2, fitted for the least relative error (1.5e-8). */
+ static nir_def *
+-air_atan2(nir_builder *b, nir_def *y, nir_def *x)
++air_atan2(nir_builder *b, nir_def *y, nir_def *x, bool half)
+ {
++   /* (a half's, fitted for a degree less, which is where Apple's few answers beside the nearest half come from) */
++   static const float hk[] = { -0.04432399198412895f, 0.15557482838630676f, -0.32580697536468506f, 0.9997877478599548f };
+    static const float k[] = { 0.002849878277629614f, -0.016068583354353905f, 0.04269144684076309f, -0.07504288107156754f,
+                               0.10640931129455566f, -0.14203643798828125f, 0.1999261975288391f, -0.33333075046539307f };
+    const unsigned bits = x->bit_size;
+@@ -243,10 +245,22 @@ air_atan2(nir_builder *b, nir_def *y, nir_def *x)
+    for (unsigned i = 1; i < ARRAY_SIZE(k); i++)
+       p = air_fma(b, p, s, nir_imm_float(b, k[i]));
+    nir_def *r = air_fma(b, nir_fmul(b, u, s), p, u);
+-   /* pi / 2 and pi, less what a float leaves out of them */
+-   r = nir_bcsel(b, nir_flt(b, ax, ay), nir_fsub(b, nir_imm_float(b, 0x1.921fb6p+0f), nir_fadd_imm(b, r, 0x1.777a5cp-25)), r);
+-   r = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_fsub(b, nir_imm_float(b, 0x1.921fb6p+1f), nir_fadd_imm(b, r, 0x1.777a5cp-24)), r);
+-   r = nir_ior(b, r, nir_iand_imm(b, y, 0x80000000));
++   if (half) {
++      p = nir_imm_float(b, hk[0]);
++      for (unsigned i = 1; i < ARRAY_SIZE(hk); i++)
++         p = air_fma(b, p, s, nir_imm_float(b, hk[i]));
++      r = nir_fmul(b, u, p);
++   }
++   /* a whole number of quarter turns, less what a float leaves out of it, plus or minus r */
++   nir_def *swap = nir_flt(b, ax, ay), *back = nir_ilt_imm(b, x, 0), *none = nir_imm_float(b, 0);
++   r = nir_bcsel(b, nir_ixor(b, swap, back), nir_fneg(b, r), r);
++   nir_def *turn = nir_bcsel(b, swap, nir_imm_float(b, 0x1.921fb6p+0f), nir_bcsel(b, back, nir_imm_float(b, 0x1.921fb6p+1f), none));
++   nir_def *rest = nir_bcsel(b, swap, nir_imm_float(b, 0x1.777a5cp-25f), nir_bcsel(b, back, nir_imm_float(b, 0x1.777a5cp-24f), none));
++   r = nir_fadd(b, turn, nir_fsub(b, r, rest));
++   /* (a quotient too small for a float is +0) */
++   nir_def *lost = nir_iand(b, nir_ult_imm(b, r, 0x800000), nir_uge_imm(b, ay, 0x800000));
++   lost = half ? nir_imm_false(b) : nir_iand(b, lost, nir_flt_imm(b, ax, INFINITY));
++   r = nir_bcsel(b, lost, nir_imm_int(b, 0), nir_ior(b, r, nir_iand_imm(b, y, 0x80000000)));
+    nir_def *numbers = nir_iand(b, nir_feq(b, x, x), nir_feq(b, y, y));
+    r = nir_bcsel(b, numbers, r, nir_imm_int(b, 0x7fc00000));
+    r = air_f2fN(b, r, bits);
+@@ -430,12 +444,25 @@ whole_to_float(nir_builder *b, nir_def *x, bool is_signed)
     return is_signed ? nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_fneg(b, f), f) : f;
  }
  
@@ -26,30 +65,76 @@
 +
  /* sinpi, cospi or tanpi, by the nearest quarter turn, so that zeros and poles are where they belong */
  static nir_def *
- of_pi(nir_builder *b, nir_def *x, char k)
-@@ -457,7 +468,8 @@ static nir_def *
- air_pow(nir_builder *b, nir_def *x, nir_def *y)
+-of_pi(nir_builder *b, nir_def *x, char k)
++of_pi(nir_builder *b, nir_def *x, char k, bool half)
+ {
+    const uint32_t was = b->fp_math_ctrl;
+    b->fp_math_ctrl |= nir_fp_preserve_sz_inf_nan;
++   if (x->bit_size == 32) /* (an even number, whose double can be too large) */
++      x = nir_bcsel(b, nir_iand(b, nir_fge_imm(b, nir_fabs(b, x), 0x1p24), nir_flt_imm(b, nir_fabs(b, x), INFINITY)), nir_imm_float(b, 0), x);
+    nir_def *turn = nir_fround_even(b, nir_fmul_imm(b, x, 2.0));
+    nir_def *at = nir_fmul_imm(b, nir_fsub(b, x, nir_fmul_imm(b, turn, 0.5)), M_PI);
+    nir_def *sn = nir_fsin(b, at), *cs = nir_fcos(b, at);
+@@ -443,10 +470,11 @@ of_pi(nir_builder *b, nir_def *x, char k)
+    nir_def *odd = nir_ior(b, nir_feq_imm(b, quarter, 1.0), nir_feq_imm(b, quarter, 3.0));
+    nir_def *back = nir_fge_imm(b, quarter, 2.0), *mid = nir_ior(b, nir_feq_imm(b, quarter, 1.0), nir_feq_imm(b, quarter, 2.0));
+    nir_def *s = nir_bcsel(b, odd, cs, sn), *c = nir_bcsel(b, odd, sn, cs), *zero = nir_imm_zero(b, 1, x->bit_size);
+-   s = nir_bcsel(b, nir_feq_imm(b, s, 0.0), zero, s);
++   half &= k != 't';
++   s = half ? nir_bcsel(b, nir_feq_imm(b, x, 0.0), x, s) : nir_bcsel(b, nir_feq_imm(b, s, 0.0), zero, s);
+    s = nir_bcsel(b, back, nir_fneg(b, s), s); /* (-0 for an odd number) */
+    c = nir_bcsel(b, mid, nir_fneg(b, c), c);
+-   c = nir_bcsel(b, nir_feq_imm(b, c, 0.0), zero, c);
++   c = half ? c : nir_bcsel(b, nir_feq_imm(b, c, 0.0), zero, c); /* (a half's is -0 for 0.5, 2.5, ...) */
+    nir_def *r = k == 's' ? s : k == 'c' ? c : nir_fdiv(b, s, c);
+    b->fp_math_ctrl = was;
+    return r;
+@@ -454,10 +482,18 @@ of_pi(nir_builder *b, nir_def *x, char k)
+ 
+ /* C's pow, for negative bases, zeros and infinities too; Mesa's is right for a positive base */
+ static nir_def *
+-air_pow(nir_builder *b, nir_def *x, nir_def *y)
++air_pow(nir_builder *b, nir_def *x, nir_def *y, bool precise)
  {
     const uint32_t was = b->fp_math_ctrl;
 -   nir_def *ax = nir_fabs(b, x), *r = nir_fpow(b, ax, y);
-+   nir_def *ax = nir_fabs(b, x), *r = x->bit_size == 16 ? air_f2fN(b, nir_fpow(b, nir_f2f32(b, ax), nir_f2f32(b, y)), 16)
-+                                                        : nir_fpow(b, ax, y);
++   nir_def *const base = x;
++   if (x->bit_size == 32) { /* (a denormal is a zero, whatever a card makes of it) */
++      nir_def *low = nir_ult_imm(b, nir_iand_imm(b, x, 0x7fffffff), 0x800000);
++      x = nir_bcsel(b, low, nir_iand_imm(b, x, 0x80000000), x);
++   }
++   nir_def *ax = nir_fabs(b, x), *r = precise ? air_precise(b, "pow", ax, y) : NULL;
++   if (!r)
++      r = x->bit_size == 16 ? air_f2fN(b, nir_fpow(b, nir_f2f32(b, ax), nir_f2f32(b, y)), 16)
++                            : nir_fpow(b, ax, y);
     b->fp_math_ctrl |= nir_fp_preserve_sz_inf_nan;
     const unsigned bits = x->bit_size;
     nir_def *zero = nir_imm_zero(b, 1, bits), *one = nir_imm_floatN_t(b, 1, bits), *inf = nir_imm_floatN_t(b, INFINITY, bits);
-@@ -509,7 +521,11 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -472,6 +508,8 @@ air_pow(nir_builder *b, nir_def *x, nir_def *y)
+    r = nir_bcsel(b, nir_iand(b, nir_ilt_imm(b, x, 0), odd), nir_fneg(b, r), r);
+    r = nir_bcsel(b, none, nir_imm_floatN_t(b, NAN, bits), r);
+    r = nir_bcsel(b, nir_ior(b, nir_feq_imm(b, y, 0.0), nir_feq_imm(b, x, 1.0)), one, r);
++   if (bits == 32)
++      r = nir_bcsel(b, precise ? nir_feq_imm(b, y, 1.0) : nir_iand(b, nir_feq_imm(b, y, 1.0), nir_feq(b, x, x)), base, r);
+    b->fp_math_ctrl = was;
+    return r;
+ }
+@@ -509,7 +547,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
                               "can store through", op);
        uint32_t was_exact = c->b.fp_math_ctrl;
        c->b.fp_math_ctrl = 0;
+-      nir_def *s = nir_fsin(&c->b, x), *co = nir_fcos(&c->b, x);
 +      const unsigned bits = x->bit_size;
 +      x = nir_f2f32(&c->b, x);
-       nir_def *s = nir_fsin(&c->b, x), *co = nir_fcos(&c->b, x);
++      const bool precise = op[0] == 's' && bits == 32;
++      nir_def *s = precise ? air_precise(&c->b, "sin", x, NULL) : nir_fsin(&c->b, x);
++      nir_def *co = precise ? air_precise(&c->b, "cos", x, NULL) : nir_fcos(&c->b, x);
 +      if (bits == 16)
 +         s = air_f2fN(&c->b, positive_zero(&c->b, s), 16), co = air_f2fN(&c->b, positive_zero(&c->b, co), 16);
        c->b.fp_math_ctrl = was_exact;
        if (!air_store_ptr(c, p->ptr, co, 0))
           return false;
-@@ -548,6 +564,16 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -548,6 +592,16 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
           a[i] = air_bfloat_to_float(&c->b, a[i]);
     }
  
@@ -66,27 +151,101 @@
     bool is_float = air_type_is_float(air_type_scalar(in->base.type));
     /* the sign of an integer operation is the last-but-one part: air.min.s.i32 */
     bool is_signed = n->num >= 3 ? is_signed_part(n->part[1]) : true;
-@@ -589,6 +615,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -560,8 +614,16 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+    c->b.fp_math_ctrl = strstr(op, "min") || strstr(op, "max") || strstr(op, "med") || strstr(op, "clamp")
+                           ? nir_fp_preserve_nan : 0;
+ 
+-   if (!strcmp(op, "fast_fabs") || !strcmp(op, "fabs")) {
++   if (is_float && !half && argc < 3 && strcmp(op, "pow") && (r = air_precise(&c->b, op, a[0], a[1]))) {
++      /* (as Metal's table of them has it) */
++   } else if (!strcmp(op, "fast_fabs") || !strcmp(op, "fabs")) {
+       r = nir_fabs(&c->b, a[0]);
++   } else if (!strcmp(op, "fast_sqrt") && !half && a[0]->bit_size == 32) {
++      /* the number times the reciprocal of its root, as Metal's; zero and infinity themselves */
++      nir_def *mag = nir_iand_imm(&c->b, a[0], 0x7fffffff);
++      r = nir_fmul(&c->b, a[0], nir_frsq(&c->b, a[0]));
++      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0x7f800000), a[0], r);
++      r = nir_bcsel(&c->b, nir_ult_imm(&c->b, mag, 0x800000), nir_iand_imm(&c->b, a[0], 0x80000000), r);
+    } else if (!strcmp(op, "fast_sqrt") || !strcmp(op, "sqrt")) {
+       r = nir_fsqrt(&c->b, a[0]);
+    } else if (!strcmp(op, "fast_rsqrt") || !strcmp(op, "rsqrt")) {
+@@ -589,6 +651,9 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
                      nir_fadd(&c->b, t, nir_fsign(&c->b, a[0])), t);
        /* (Metal's zero is +0, of a number just below it too) */
        r = nir_bcsel(&c->b, nir_feq_imm(&c->b, r, 0.0), nir_imm_zero(&c->b, 1, a[0]->bit_size), r);
-+      if (a[0]->bit_size == 16) { /* (a half's NaN stays the one it was) */
-+         c->b.fp_math_ctrl = nir_fp_no_fast_math;
-+         r = nir_bcsel(&c->b, nir_fneu(&c->b, a[0], a[0]), a[0], r);
-+      }
++      /* (a NaN stays the one it was) */
++      c->b.fp_math_ctrl = nir_fp_no_fast_math;
++      r = nir_bcsel(&c->b, nir_fneu(&c->b, a[0], a[0]), a[0], r);
     } else if (!strcmp(op, "fast_rint") || !strcmp(op, "rint")) {
        r = nir_fround_even(&c->b, a[0]);
     } else if (!strcmp(op, "fast_trunc") || !strcmp(op, "trunc")) {
-@@ -603,6 +633,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -603,6 +668,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
                         nir_imm_floatN_t(&c->b, bits == 16 ? 0x1.ffcp-1 : 0x1.fffffep-1, bits), r);
           r = nir_bcsel(&c->b, nir_feq(&c->b, nir_fabs(&c->b, a[0]), nir_imm_floatN_t(&c->b, INFINITY, bits)),
                         nir_imm_zero(&c->b, 1, bits), r);
-+         if (bits == 16) /* (a half's NaN stays the one it was) */
-+            r = nir_bcsel(&c->b, nir_fneu(&c->b, a[0], a[0]), a[0], r);
++         if (bits == 16) /* (a half's NaN stays the one it was; in fast math it and infinity give the largest number) */
++            r = in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_NNAN)
++                   ? nir_bcsel(&c->b, nir_flt_imm(&c->b, nir_fabs(&c->b, a[0]), INFINITY), r, nir_imm_float16(&c->b, 0x1.ffcp-1))
++                   : nir_bcsel(&c->b, nir_fneu(&c->b, a[0], a[0]), a[0], r);
        }
     } else if (!strcmp(op, "fast_sin") || !strcmp(op, "sin")) {
        r = nir_fsin(&c->b, a[0]);
-@@ -780,8 +812,14 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -612,11 +681,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+               !strcmp(op, "fast_sinpi") || !strcmp(op, "fast_cospi") || !strcmp(op, "fast_tanpi")) {
+       /* of pi times the argument (CMCapture's BBRNetAnisoGaussian, cospi.f16; SetupAssistant's
+        * textFragment, fast_sinpi.f32) */
+-      r = of_pi(&c->b, a[0], op[strncmp(op, "fast_", 5) ? 0 : 5]);
++      r = of_pi(&c->b, a[0], op[strncmp(op, "fast_", 5) ? 0 : 5], half);
+    } else if (!strcmp(op, "fast_tan") || !strcmp(op, "tan")) {
+       r = nir_fdiv(&c->b, nir_fsin(&c->b, a[0]), nir_fcos(&c->b, a[0]));
+    } else if (!strcmp(op, "fast_atan2") || !strcmp(op, "atan2")) {
+-      r = air_atan2(&c->b, a[0], a[1]);
++      if (op[0] == 'f' && !half) {
++         /* the arc tangent of y / x, and half a turn more or less where x is negative: a NaN for two zeros, as Metal's */
++         c->b.fp_math_ctrl = nir_fp_no_fast_math;
++         nir_def *one = nir_imm_floatN_t(&c->b, 1, a[0]->bit_size), *none = nir_imm_floatN_t(&c->b, 0, a[0]->bit_size);
++         r = air_atan2(&c->b, nir_fdiv(&c->b, a[0], a[1]), one, false);
++         nir_def *turn = nir_imm_floatN_t(&c->b, M_PI, a[0]->bit_size);
++         turn = nir_bcsel(&c->b, nir_flt(&c->b, a[0], none), nir_fneg(&c->b, turn), turn);
++         r = nir_bcsel(&c->b, nir_flt(&c->b, a[1], none), nir_fadd(&c->b, r, turn), r);
++      } else {
++         r = air_atan2(&c->b, a[0], a[1], half);
++      }
+    } else if (!strcmp(op, "fast_asin") || !strcmp(op, "asin") ||
+               !strcmp(op, "fast_acos") || !strcmp(op, "acos")) {
+       /* The inverse sine and cosine, reduced to atan2, which this file
+@@ -653,12 +732,16 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+          nir_fmul(&c->b, nir_fsub(&c->b, nir_imm_floatN_t(&c->b, 1.0, x->bit_size), x),
+                   nir_fadd_imm(&c->b, x, 1.0)));
+       bool is_asin = !strcmp(op, "fast_asin") || !strcmp(op, "asin");
+-      r = is_asin ? air_atan2(&c->b, x, root) : air_atan2(&c->b, root, x);
++      r = is_asin ? air_atan2(&c->b, x, root, false) : air_atan2(&c->b, root, x, false);
++      if (is_asin && op[0] == 'a' && !half) /* (itself, by its bits: a denormal too) */
++         r = nir_bcsel(&c->b, nir_ult_imm(&c->b, nir_iand_imm(&c->b, x, 0x7fffffff), 0x39000000), x, r);
+    } else if (!strcmp(op, "fast_atan") || !strcmp(op, "atan")) {
+       /* one argument: the arc tangent of a ratio already taken, which is
+        * Metal's atan(y_over_x) and GLSL's atan(y_over_x) both
+        */
+-      r = air_atan2(&c->b, a[0], nir_imm_floatN_t(&c->b, 1, a[0]->bit_size));
++      r = air_atan2(&c->b, a[0], nir_imm_floatN_t(&c->b, 1, a[0]->bit_size), false);
++      if (a[0]->bit_size == 32 && !half) /* (Metal's is +0 of either zero) */
++         r = nir_bcsel(&c->b, nir_ult_imm(&c->b, nir_iand_imm(&c->b, a[0], 0x7fffffff), 0x800000), nir_imm_float(&c->b, 0), r);
+    } else if (!strcmp(op, "fast_sinh") || !strcmp(op, "sinh")) {
+       /* 0.5 * (e^x - e^-x), which is Mesa's own lowering of GLSL sinh
+        * (vtn_glsl450.c), with the small-argument case taken out of it.
+@@ -685,6 +768,11 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+    } else if (!strcmp(op, "fast_cosh") || !strcmp(op, "cosh")) {
+       r = nir_fmul_imm(&c->b, nir_fadd(&c->b, nir_fexp(&c->b, a[0]),
+                                        nir_fexp(&c->b, nir_fneg(&c->b, a[0]))), 0.5);
++   } else if (!strcmp(op, "fast_tanh") && !half) {
++      /* Metal's fast one: no guard for a small argument, whose last bits it loses, or a large one, a zero or a NaN */
++      c->b.fp_math_ctrl = nir_fp_no_fast_math;
++      nir_def *t = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], 2 * M_LOG2E));
++      r = nir_fmul(&c->b, nir_fadd_imm(&c->b, t, -1), nir_frcp(&c->b, nir_fadd_imm(&c->b, t, 1)));
+    } else if (!strcmp(op, "fast_tanh") || !strcmp(op, "tanh")) {
+       /* (e^x - e^-x) / (e^x + e^-x), with the two guards Mesa's own lowering
+        * of GLSL tanh carries and for the same reasons (vtn_glsl450.c):
+@@ -780,13 +868,30 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        /* powr is pow with x >= 0 promised. For a negative x the precise one of floats is NaN; the others, whose
         * constant exponents Apple multiplies out, answer as pow does. */
        const bool powr = op[strlen(op) - 1] == 'r', constant = nir_def_is_const(a[1]);
@@ -96,13 +255,43 @@
 +      } else if (powr && !constant) {
 +         /* 2^(y * log2(x)) also where that is of zero times infinity, a NaN; a half's in floats, or 10^3 is 1002 */
 +         c->b.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf;
-+         r = nir_fexp2(&c->b, nir_fmul(&c->b, nir_f2fN(&c->b, a[1], 32), nir_flog2(&c->b, nir_f2fN(&c->b, a[0], 32))));
-+         r = a[0]->bit_size == 16 ? air_f2fN(&c->b, r, 16) : r;
++         nir_def *x = nir_f2fN(&c->b, a[0], 32), *y = nir_f2fN(&c->b, a[1], 32);
++         r = nir_fexp2(&c->b, nir_fmul(&c->b, y, nir_flog2(&c->b, x)));
++         c->b.fp_math_ctrl |= nir_fp_no_fast_math;
++         nir_def *of_zero = nir_bcsel(&c->b, nir_flt_imm(&c->b, y, 0), nir_imm_float(&c->b, INFINITY), nir_imm_float(&c->b, NAN));
++         of_zero = nir_bcsel(&c->b, nir_fgt_imm(&c->b, y, 0), nir_imm_float(&c->b, 0), of_zero);
++         r = nir_bcsel(&c->b, nir_ult_imm(&c->b, nir_iand_imm(&c->b, x, 0x7fffffff), 0x800000), of_zero, r);
++         if (a[0]->bit_size == 16) {
++            r = air_f2fN(&c->b, r, 16);
++         } else {
++            nir_def *in = nir_uge_imm(&c->b, nir_iadd_imm(&c->b, a[0], -0x00800000), 0x7f000000);
++            in = nir_ior(&c->b, in, nir_uge_imm(&c->b, nir_iand_imm(&c->b, a[1], 0x7fffffff), 0x7f800000));
++            r = nir_bcsel(&c->b, in, r, air_precise(&c->b, "pow", a[0], a[1]));
++         }
 +      }
        else if (powr && op[0] == 'p' && a[0]->bit_size == 32)
           r = nir_bcsel(&c->b, nir_flt_imm(&c->b, a[0], 0.0), nir_imm_float(&c->b, NAN),
-                        air_pow(&c->b, nir_fabs(&c->b, a[0]), a[1]));
-@@ -806,11 +844,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+-                       air_pow(&c->b, nir_fabs(&c->b, a[0]), a[1]));
++                       air_pow(&c->b, nir_fabs(&c->b, a[0]), a[1], true));
+       else
+-         r = air_pow(&c->b, a[0], a[1]);
++         r = air_pow(&c->b, a[0], a[1], op[0] == 'p');
+    } else if (!strcmp(op, "fast_fmod") || !strcmp(op, "fmod") ||
+               !strcmp(op, "fast_mod") || !strcmp(op, "mod")) {
+       if (!strcmp(op, "fast_fmod") || (!strcmp(op, "fmod") && a[0]->bit_size == 16))
+@@ -794,7 +899,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       else
+          r = air_fmod(&c->b, a[0], a[1]);
+    } else if (!strcmp(op, "fast_divide") || !strcmp(op, "divide")) {
+-      r = op[0] == 'f' ? nir_fdiv(&c->b, a[0], a[1]) : air_divide(&c->b, a[0], a[1]);
++      if (op[0] == 'f')
++         r = a[0]->bit_size == 32 ? nir_fmul(&c->b, a[0], nir_frcp(&c->b, a[1])) : nir_fdiv(&c->b, a[0], a[1]);
++      else
++         r = air_divide(&c->b, a[0], a[1]);
+    } else if (!strcmp(op, "saturate") || !strcmp(op, "fast_saturate")) {
+       r = nir_fsat(&c->b, a[0]);
+    } else if (!strcmp(op, "sign") && is_float) {
+@@ -806,11 +914,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     } else if (!strcmp(op, "sign")) {
        r = nir_isign(&c->b, a[0]);   /* the float case is above */
     } else if (!strcmp(op, "mix")) {
@@ -120,7 +309,7 @@
     } else if (!strcmp(op, "fast_fmin") || !strcmp(op, "fmin") || !strcmp(op, "min")) {
        r = is_float ? nir_fmin(&c->b, a[0], a[1])
                     : (is_signed ? nir_imin(&c->b, a[0], a[1]) : nir_umin(&c->b, a[0], a[1]));
-@@ -829,10 +869,15 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -829,10 +939,15 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
        /* median = max(min(a, b), min(max(a, b), c)) */
        if (is_float) {
@@ -140,9 +329,14 @@
        } else if (is_signed)
           r = nir_imax(&c->b, nir_imin(&c->b, a[0], a[1]),
                        nir_imin(&c->b, nir_imax(&c->b, a[0], a[1]), a[2]));
-@@ -849,7 +894,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -848,8 +963,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+          r = nir_umin(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
     } else if (!strcmp(op, "fast_ldexp") || !strcmp(op, "ldexp")) {
        r = nir_ldexp(&c->b, a[0], nir_i2i32(&c->b, a[1]));
++      if (op[0] == 'l' && a[0]->bit_size == 32) { /* (a NaN stays the one it was) */
++         c->b.fp_math_ctrl = nir_fp_no_fast_math;
++         r = nir_bcsel(&c->b, nir_fneu(&c->b, a[0], a[0]), a[0], r);
++      }
     } else if (!strcmp(op, "fast_fma") || !strcmp(op, "fma") || !strcmp(op, "mad")) {
 -      r = air_fma(&c->b, a[0], a[1], a[2]);
 +      if (!(r = air_folded_nan(&c->b, 3, a)))
@@ -150,21 +344,42 @@
     } else if (!strcmp(op, "abs")) {
        r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
     } else if (!strcmp(op, "abs_diff")) {
-@@ -1201,6 +1247,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+@@ -1201,6 +1321,22 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        *handled = false;
     }
  
++   if (r && !half && r->bit_size == 32 &&
++       (!strcmp(op, "asin") || !strcmp(op, "atan") || !strcmp(op, "asinh") || !strcmp(op, "atanh"))) {
++      /* (these say which sign a NaN had) */
++      c->b.fp_math_ctrl = nir_fp_no_fast_math;
++      r = nir_bcsel(&c->b, nir_fneu(&c->b, a[0], a[0]), nir_ior_imm(&c->b, nir_iand_imm(&c->b, a[0], 0x80000000), 0x7fc00000), r);
++   }
 +   if (half && r) {
-+      /* sin, cos, tan and asin of a half have no negative zero, and no negative NaN */
-+      const char *k = plain[0] == 'a' ? plain + 1 : plain;
-+      if ((!strncmp(k, "sin", 3) && k[3] != 'h') || !strcmp(plain, "cos") || !strcmp(plain, "tan"))
++      /* sin, cos, tan and asin of a half have no negative zero, and no negative NaN but asin's below -1 */
++      if (!strcmp(plain, "sin") || !strcmp(plain, "asin") || !strcmp(plain, "cos") || !strcmp(plain, "tan"))
 +         r = positive_zero(&c->b, r);
 +      r = air_f2fN(&c->b, r, 16);
++      if (!strcmp(plain, "asin")) {
++         c->b.fp_math_ctrl = nir_fp_no_fast_math;
++         r = nir_bcsel(&c->b, nir_flt_imm(&c->b, a[0], -1.0), nir_imm_intN_t(&c->b, 0xfe00, 16), r);
++      }
 +   }
     c->b.fp_math_ctrl = was_exact;
     if (!*handled)
        return true;
-@@ -2472,7 +2525,8 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+@@ -1594,8 +1730,10 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, mesa_scope scope)
+       modes |= nir_var_mem_shared;
+    if (flags & 4)
+       modes |= nir_var_image;
+-   if (flags & 8) /* the imageblock: a tile's attachments, or threadgroup memory */
++   if (flags & 8) { /* the imageblock: a tile's attachments, or threadgroup memory */
+       modes |= nir_var_image | nir_var_mem_shared;
++      c->info->imageblock_barrier = true;
++   }
+    if (!modes)
+       modes = nir_var_mem_shared;
+ 
+@@ -2472,7 +2610,8 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
        nir_def *d = air_get_ssa(c, in->operands[3]);
        if (!a || !b || !d)
           return false;
@@ -174,7 +389,7 @@
        return true;
     }
     if (!strncmp(name, "llvm.fabs.", 10)) {
-@@ -3965,6 +4019,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+@@ -3965,6 +4104,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
        if (!tex.is_image)
           return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                               "written", n->part[0]);
@@ -182,7 +397,7 @@
        if (value->bit_size == 64) {
           value = nir_unpack_64_2x32(&c->b, nir_channel(&c->b, value, 0));
           dest_type = nir_type_uint32;
-@@ -4414,6 +4469,80 @@ command_put(struct air_ctx *c, nir_def *buffer, nir_def *at, unsigned word, nir_
+@@ -4414,6 +4554,80 @@ command_put(struct air_ctx *c, nir_def *buffer, nir_def *at, unsigned word, nir_
                    .write_mask = BITFIELD_MASK(value->num_components));
  }
  
@@ -263,7 +478,7 @@
  /* the buffers that a command keeps for each of three stages */
  static nir_def *
  command_counts(nir_builder *b, nir_def *buffer)
-@@ -4799,18 +4928,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+@@ -4799,18 +5013,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
                                                          t->ptr.binding == AIR_NULL_BINDING)));
        return true;
     }
@@ -284,6 +499,473 @@
     if (!strcmp(n.part[0], "get_read_sampler")) {
        air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SAMPLER,
                                                               .binding = AIR_NULL_BINDING }));
+new file mode 100644
+--- /dev/null
++++ b/air_math.c
+@@ -0,0 +1,463 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * PRECISE MATH: the functions Metal has without fast math (air.sin.f32, not air.fast_sin.f32), inside the limits of the
++ * Metal Shading Language's table of them. A graphics card's own sine, exponential and logarithm are not: they are made for
++ * small arguments and a few bits less.
++ *
++ * All of it is written for a fused multiply-add. The polynomials are minimax fits, their coefficients rounded to floats. An
++ * argument below a function's first step (a zero or a denormal too) is the answer itself, chosen by its bits, because a card
++ * can take a denormal for zero.
++ */
++
++#include "air_private.h"
++
++#define F(v) nir_imm_float(b, (float)(v))
++
++/* a number in two parts, whose sum holds more bits than a float */
++struct pair {
++   nir_def *hi, *lo;
++};
++
++static nir_def *
++poly(nir_builder *b, nir_def *x, const float *k, unsigned n)
++{
++   nir_def *p = F(k[n - 1]);
++   while (--n)
++      p = air_fma(b, p, x, F(k[n - 1]));
++   return p;
++}
++
++/* x * 2^n for a whole number n from -252 to 252, in two steps so that neither factor is out of range */
++static nir_def *
++scale(nir_builder *b, nir_def *x, nir_def *n)
++{
++   nir_def *half = nir_ishr_imm(b, n, 1);
++   x = nir_fmul(b, x, nir_ishl_imm(b, nir_iadd_imm(b, half, 127), 23));
++   return nir_fmul(b, x, nir_ishl_imm(b, nir_iadd_imm(b, nir_isub(b, n, half), 127), 23));
++}
++
++/* e^r - 1 for r from -ln(2) / 2 to ln(2) / 2, and a little more to add to r */
++static nir_def *
++small_expm1(nir_builder *b, nir_def *r, nir_def *more)
++{
++   static const float k[] = { 0x1p-1f, 0x1.555556p-3f, 0x1.5554acp-5f, 0x1.111098p-7f, 0x1.6d76e6p-10f, 0x1.a19712p-13f };
++   nir_def *tail = nir_fmul(b, nir_fmul(b, r, r), poly(b, r, k, ARRAY_SIZE(k)));
++   return nir_fadd(b, r, more ? nir_fadd(b, tail, more) : tail);
++}
++
++/* x - n * ln(2), for the whole number n nearest to x / ln(2) */
++static nir_def *
++less_ln2(nir_builder *b, nir_def *x, nir_def **n)
++{
++   *n = nir_fround_even(b, nir_fmul(b, x, F(M_LOG2E)));
++   nir_def *r = air_fma(b, *n, F(-0x1.62e43p-1), x);
++   return air_fma(b, *n, F(0x1.05c61p-29), r);
++}
++
++static nir_def *
++within(nir_builder *b, nir_def *x, float least, float most)
++{
++   return nir_fmin(b, nir_fmax(b, x, F(least)), F(most));
++}
++
++/* e^x * 2^more */
++static nir_def *
++exponential(nir_builder *b, nir_def *x, int more)
++{
++   nir_def *n, *r = less_ln2(b, within(b, x, -110, 95), &n);
++   return scale(b, nir_fadd_imm(b, small_expm1(b, r, NULL), 1), nir_iadd_imm(b, nir_f2i32(b, n), more));
++}
++
++/* 2^(p + more) */
++static nir_def *
++exponential2(nir_builder *b, nir_def *p, nir_def *more)
++{
++   p = within(b, p, -160, 140);
++   nir_def *n = nir_fround_even(b, p);
++   nir_def *r = nir_fsub(b, p, n);
++   if (more)
++      r = nir_fadd(b, r, more);
++   return scale(b, nir_fadd_imm(b, small_expm1(b, nir_fmul(b, r, F(M_LN2)), NULL), 1), nir_f2i32(b, n));
++}
++
++static nir_def *
++exponential10(nir_builder *b, nir_def *x)
++{
++   x = within(b, x, -47, 41);
++   nir_def *n = nir_fround_even(b, nir_fmul(b, x, F(3.321928094887362)));
++   nir_def *r = air_fma(b, n, F(-0x1.344136p-2), x);
++   r = air_fma(b, n, F(0x1.ec10cp-27), r);
++   nir_def *more = nir_fmul(b, r, F(-0x1.12aabap-25));
++   nir_def *q = nir_fmul(b, r, F(0x1.26bb1cp+1));
++   more = nir_fadd(b, more, air_fma(b, r, F(0x1.26bb1cp+1), nir_fneg(b, q)));
++   return scale(b, nir_fadd_imm(b, small_expm1(b, q, more), 1), nir_f2i32(b, n));
++}
++
++/* e^x - 1 for x from 0 to 30, exact to its last bits also near 0 */
++static nir_def *
++exp_less_1(nir_builder *b, nir_def *x)
++{
++   nir_def *n, *r = less_ln2(b, x, &n);
++   nir_def *to = nir_ishl_imm(b, nir_iadd_imm(b, nir_f2i32(b, n), 127), 23);
++   return air_fma(b, to, small_expm1(b, r, NULL), nir_fadd_imm(b, to, -1));
++}
++
++/* The natural logarithm of a positive number: *e whole numbers of ln(2) and what this returns */
++static struct pair
++logarithm(nir_builder *b, nir_def *x, nir_def **e)
++{
++   static const float k[] = { 0x1.555546p-2f, -0x1.ffffeep-3f, 0x1.99a54cp-3f, -0x1.5562eep-3f, 0x1.233234p-3f, -0x1.fb40fp-4f,
++                              0x1.e656f8p-4f, -0x1.e2fa9p-4f, 0x1.1b48d6p-4f };
++   nir_def *n = nir_ishr_imm(b, nir_iadd_imm(b, x, -0x3f3504f3), 23);
++   nir_def *f = nir_fadd_imm(b, nir_isub(b, x, nir_ishl_imm(b, n, 23)), -1); /* (exact) */
++   *e = nir_i2f32(b, n);
++   nir_def *f2 = nir_fmul(b, f, f), *rest = air_fma(b, f, f, nir_fneg(b, f2));
++   nir_def *half = nir_fmul_imm(b, f2, 0.5);
++   nir_def *hi = nir_fsub(b, f, half);
++   nir_def *lo = nir_fsub(b, nir_fsub(b, nir_fsub(b, f, hi), half), nir_fmul_imm(b, rest, 0.5));
++   lo = air_fma(b, nir_fmul(b, f, f2), poly(b, f, k, ARRAY_SIZE(k)), lo);
++   return (struct pair){ hi, lo };
++}
++
++/* the sum of a, the larger one or zero, and x */
++static struct pair
++plus(nir_builder *b, nir_def *a, struct pair x)
++{
++   nir_def *hi = nir_fadd(b, a, x.hi);
++   return (struct pair){ hi, nir_fadd(b, nir_fadd(b, nir_fsub(b, a, hi), x.hi), x.lo) };
++}
++
++/* the logarithm of x to the base whose logarithm's reciprocal is per + rest */
++static struct pair
++in_base(nir_builder *b, struct pair x, float per, float rest)
++{
++   nir_def *hi = nir_fmul(b, x.hi, F(per));
++   nir_def *lo = air_fma(b, x.hi, F(per), nir_fneg(b, hi));
++   return (struct pair){ hi, air_fma(b, x.lo, F(per), air_fma(b, x.hi, F(rest), lo)) };
++}
++
++static struct pair
++logarithm2(nir_builder *b, nir_def *x)
++{
++   nir_def *e;
++   struct pair r = logarithm(b, x, &e);
++   return plus(b, e, in_base(b, r, 0x1.715476p+0f, 0x1.4ae0cp-26f));
++}
++
++static nir_def *
++total(nir_builder *b, struct pair x)
++{
++   return nir_fadd(b, x.hi, x.lo);
++}
++
++/* ln(u) + more, of a positive number u */
++static nir_def *
++natural(nir_builder *b, nir_def *u, nir_def *more)
++{
++   nir_def *e;
++   struct pair r = logarithm(b, u, &e);
++   r.lo = air_fma(b, e, F(0x1.7f7d1cp-20), r.lo);
++   if (more)
++      r.lo = nir_fadd(b, r.lo, more);
++   return total(b, plus(b, nir_fmul(b, e, F(0x1.62e4p-1)), r)); /* (exact: the factor has 16 bits) */
++}
++
++/* ln(1 + t) for t >= 0 */
++static nir_def *
++log_1_plus(nir_builder *b, nir_def *t)
++{
++   nir_def *u = nir_fadd_imm(b, t, 1);
++   nir_def *lost = nir_bcsel(b, nir_fge_imm(b, t, 1), nir_fsub(b, F(1), nir_fsub(b, u, t)), nir_fsub(b, t, nir_fadd_imm(b, u, -1)));
++   return natural(b, u, nir_fdiv(b, lost, u));
++}
++
++/* A logarithm's answer where its argument is no positive number, a denormal being zero */
++static nir_def *
++log_edges(nir_builder *b, nir_def *x, nir_def *r)
++{
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff);
++   r = nir_bcsel(b, nir_ieq_imm(b, x, 0x7f800000), x, r);
++   r = nir_bcsel(b, nir_ior(b, nir_ilt_imm(b, x, 0), nir_ugt_imm(b, mag, 0x7f800000)), nir_imm_int(b, 0x7fc00000), r);
++   return nir_bcsel(b, nir_ult_imm(b, mag, 0x800000), nir_imm_int(b, 0xff800000), r);
++}
++
++/* 2^(y * log2(x)) for x > 0 */
++static nir_def *
++power(nir_builder *b, nir_def *x, nir_def *y)
++{
++   struct pair l = logarithm2(b, x);
++   nir_def *hi = nir_fadd(b, l.hi, l.lo);
++   nir_def *lo = nir_fadd(b, nir_fsub(b, l.hi, hi), l.lo);
++   /* (where the answer is infinite or zero anyway, the product must not be too large for its rest) */
++   nir_def *p = nir_fmul(b, y, hi);
++   nir_def *more = air_fma(b, y, lo, air_fma(b, y, hi, nir_fneg(b, p)));
++   return exponential2(b, p, nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, p), 200), more, F(0)));
++}
++
++/* 32 bits of 2 / pi, which 31 zeros and its 0 before the point come before, from bit 32 * at on */
++static nir_def *
++two_over_pi(nir_builder *b, nir_def *at)
++{
++   static const uint32_t bits[] = { 0, 0xa2f9836e, 0x4e441529, 0xfc2757d1, 0xf534ddc0, 0xdb629599, 0x3c439041, 0xfe5163ab, 0xdebbc561 };
++   nir_def *r = nir_imm_int(b, 0);
++   for (unsigned i = 1; i < ARRAY_SIZE(bits); i++)
++      r = nir_bcsel(b, nir_ieq_imm(b, at, i), nir_imm_int(b, bits[i]), r);
++   return r;
++}
++
++/* |x| less the nearest whole number of quarter turns, whose last two bits *turns gets: by whole numbers, 2 / pi being
++ * taken from the bit on where |x| times it is below 4 */
++static struct pair
++less_turns(nir_builder *b, nir_def *x, nir_def **turns)
++{
++   nir_def *ax = nir_iand_imm(b, x, 0x7fffffff);
++   nir_def *e = nir_umin_imm(b, nir_ushr_imm(b, ax, 23), 254); /* (infinity and NaN: any number) */
++   nir_def *m = nir_ior_imm(b, nir_iand_imm(b, ax, 0x7fffff), 0x800000);
++   nir_def *from = nir_iadd_imm(b, nir_umax_imm(b, e, 126), 7 - 127);
++   nir_def *word = nir_ushr_imm(b, from, 5), *bit = nir_iand_imm(b, from, 31), *w[4], *s[3];
++   for (unsigned i = 0; i < 4; i++)
++      w[i] = two_over_pi(b, nir_iadd_imm(b, word, i));
++   for (unsigned i = 0; i < 3; i++) /* (two steps: a shift by 32 is one by 0) */
++      s[i] = nir_ior(b, nir_ishl(b, w[i], bit), nir_ushr(b, nir_ushr_imm(b, w[i + 1], 1), nir_isub_imm(b, 31, bit)));
++   /* m * s[0..2], its lowest 32 bits left out: 2 bits before the point and 62 after it */
++   nir_def *lo = nir_imul(b, m, s[1]), *hi = nir_iadd(b, nir_imul(b, m, s[0]), nir_umul_high(b, m, s[1]));
++   nir_def *sum = nir_iadd(b, lo, nir_umul_high(b, m, s[2]));
++   hi = nir_iadd(b, hi, nir_b2i32(b, nir_ult(b, sum, lo)));
++   nir_def *n = nir_ushr_imm(b, nir_iadd_imm(b, hi, 1 << 29), 30);
++   hi = nir_isub(b, hi, nir_ishl_imm(b, n, 30));
++   /* its size, from its first bit on, times pi / 2 */
++   nir_def *neg = nir_ilt_imm(b, hi, 0);
++   nir_def *l = nir_bcsel(b, neg, nir_ineg(b, sum), sum);
++   nir_def *h = nir_bcsel(b, neg, nir_iadd(b, nir_inot(b, hi), nir_b2i32(b, nir_ieq_imm(b, sum, 0))), hi);
++   nir_def *none = nir_ieq_imm(b, h, 0);
++   nir_def *up = nir_isub_imm(b, 31, nir_ufind_msb(b, nir_bcsel(b, none, nir_ior_imm(b, l, 1), h)));
++   nir_def *top = nir_bcsel(b, none, nir_ishl(b, l, up),
++                            nir_ior(b, nir_ishl(b, h, up), nir_ushr(b, nir_ushr_imm(b, l, 1), nir_isub_imm(b, 31, up))));
++   nir_def *q = nir_umul_high(b, top, nir_imm_int(b, 0xc90fdaa2));
++   nir_def *first = nir_iand_imm(b, q, 0xffffff00);
++   nir_def *power = nir_ishl_imm(b, nir_isub_imm(b, 127 - 29, nir_iadd(b, up, nir_bcsel(b, none, nir_imm_int(b, 32), nir_imm_int(b, 0)))), 23);
++   power = nir_ior(b, power, nir_bcsel(b, neg, nir_imm_int(b, 0x80000000), nir_imm_int(b, 0)));
++   struct pair r = { nir_fmul(b, nir_u2f32(b, first), power), nir_fmul(b, nir_u2f32(b, nir_isub(b, q, first)), power) };
++   /* below pi / 4 it is the rest itself */
++   nir_def *small = nir_ult_imm(b, ax, 0x3f490fdb);
++   r.hi = nir_bcsel(b, small, ax, r.hi);
++   r.lo = nir_bcsel(b, small, F(0), r.lo);
++   *turns = nir_bcsel(b, small, nir_imm_int(b, 0), n);
++   return r;
++}
++
++/* the sine, the cosine or the tangent of x */
++static nir_def *
++trigonometric(nir_builder *b, nir_def *x, char k)
++{
++   static const float sk[] = { -0x1.555556p-3f, 0x1.111108p-7f, -0x1.a00f9p-13f, 0x1.6cd534p-19f };
++   static const float ck[] = { 0x1.555556p-5f, -0x1.6c16b8p-10f, 0x1.a01114p-16f, -0x1.24287ep-22f };
++   nir_def *n;
++   struct pair r = less_turns(b, x, &n);
++   nir_def *z = nir_fmul(b, r.hi, r.hi), *half = nir_fmul_imm(b, z, 0.5);
++   nir_def *s = nir_fmul(b, nir_fmul(b, r.hi, z), poly(b, z, sk, ARRAY_SIZE(sk)));
++   s = nir_fadd(b, r.hi, nir_fadd(b, s, air_fma(b, nir_fneg(b, r.lo), half, r.lo)));
++   nir_def *w = nir_fsub(b, F(1), half);
++   nir_def *c = air_fma(b, nir_fmul(b, z, z), poly(b, z, ck, ARRAY_SIZE(ck)), nir_fneg(b, nir_fmul(b, r.hi, r.lo)));
++   c = nir_fadd(b, w, nir_fadd(b, nir_fsub(b, nir_fsub(b, F(1), w), half), c));
++
++   nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, n, 1), 0), *sign = nir_iand_imm(b, x, 0x80000000), *v;
++   if (k == 't') {
++      v = nir_fdiv(b, nir_bcsel(b, odd, nir_fneg(b, c), s), nir_bcsel(b, odd, s, c));
++      v = nir_ixor(b, v, sign);
++   } else {
++      if (k == 'c')
++         n = nir_iadd_imm(b, n, 1);
++      v = nir_bcsel(b, k == 'c' ? nir_inot(b, odd) : odd, c, s);
++      v = nir_ixor(b, v, nir_ishl_imm(b, nir_iand_imm(b, n, 2), 30));
++      if (k == 's')
++         v = nir_ixor(b, v, sign);
++   }
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff);
++   if (k != 'c')
++      v = nir_bcsel(b, nir_ult_imm(b, mag, 0x39000000), x, v);
++   return nir_bcsel(b, nir_uge_imm(b, mag, 0x7f800000), nir_imm_int(b, 0x7fc00000), v);
++}
++
++/* sinh, cosh and tanh */
++static nir_def *
++hyperbolic(nir_builder *b, nir_def *x, char k)
++{
++   static const float sk[] = { 0x1.555556p-3f, 0x1.111136p-7f, 0x1.9ffe04p-13f, 0x1.7a28a8p-19f };
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff), *sign = nir_iand_imm(b, x, 0x80000000), *r;
++   nir_def *one = nir_ult_imm(b, mag, 0x3f800000);
++   if (k == 't') {
++      nir_def *m = exp_less_1(b, nir_fmul_imm(b, within(b, mag, 0, 10), 2));
++      r = nir_fdiv(b, m, nir_fadd_imm(b, m, 2));
++      r = nir_bcsel(b, nir_uge_imm(b, mag, 0x41200000), F(1), r);
++   } else {
++      nir_def *half = exponential(b, mag, -1), *other = nir_fdiv(b, F(0.25), half);
++      r = k == 's' ? nir_fsub(b, half, other) : nir_fadd(b, half, other);
++      if (k == 's') {
++         nir_def *z = nir_fmul(b, mag, mag);
++         r = nir_bcsel(b, one, air_fma(b, nir_fmul(b, mag, z), poly(b, z, sk, ARRAY_SIZE(sk)), mag), r);
++      }
++   }
++   if (k != 'c') {
++      r = nir_ior(b, r, sign);
++      r = nir_bcsel(b, nir_ult_imm(b, mag, 0x39000000), x, r);
++   }
++   return nir_bcsel(b, nir_ugt_imm(b, mag, 0x7f800000), nir_imm_int(b, 0x7fc00000), r);
++}
++
++/* asinh, acosh and atanh */
++static nir_def *
++inverse_hyperbolic(nir_builder *b, nir_def *x, char k)
++{
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff), *sign = nir_iand_imm(b, x, 0x80000000);
++   nir_def *a = k == 't' ? nir_fmin(b, mag, F(0x1.fffffep-1)) : nir_fmin(b, mag, F(0x1p30)), *t;
++   if (k == 't') {
++      t = nir_fdiv(b, nir_fmul_imm(b, a, 2), nir_fsub(b, F(1), a));
++   } else if (k == 's') {
++      nir_def *a2 = nir_fmul(b, a, a);
++      t = nir_fadd(b, a, nir_fdiv(b, a2, nir_fadd_imm(b, nir_fsqrt(b, nir_fadd_imm(b, a2, 1)), 1)));
++   } else {
++      nir_def *d = nir_fadd_imm(b, nir_fmax(b, a, F(1)), -1);
++      t = nir_fadd(b, d, nir_fsqrt(b, air_fma(b, d, d, nir_fmul_imm(b, d, 2))));
++   }
++   nir_def *r = log_1_plus(b, t), *nan = nir_imm_int(b, 0x7fc00000);
++   if (k == 't') {
++      r = nir_fmul_imm(b, r, 0.5);
++      r = nir_bcsel(b, nir_ieq_imm(b, mag, 0x3f800000), nir_imm_int(b, 0x7f800000), r);
++   } else {
++      r = nir_bcsel(b, nir_fge_imm(b, mag, 0x1p28), natural(b, nir_umin_imm(b, mag, 0x7f7fffff), F(M_LN2)), r);
++      r = nir_bcsel(b, nir_ieq_imm(b, mag, 0x7f800000), mag, r);
++   }
++   if (k == 'c')
++      return nir_bcsel(b, nir_ior(b, nir_ilt_imm(b, x, 0x3f800000), nir_ugt_imm(b, mag, 0x7f800000)), nan, r);
++   r = nir_bcsel(b, nir_ult_imm(b, mag, 0x39000000), x, nir_ior(b, r, sign));
++   return nir_bcsel(b, nir_ugt_imm(b, mag, k == 't' ? 0x3f800000 : 0x7f800000), nan, r);
++}
++
++/* The square root or its reciprocal, rounded right: a step or two from the card's answer, on a number
++ * that has all its bits */
++static nir_def *
++root(nir_builder *b, nir_def *x, bool per)
++{
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff), *sign = nir_iand_imm(b, x, 0x80000000);
++   nir_def *low = nir_ult_imm(b, x, 0x20000000);
++   nir_def *v = nir_bcsel(b, low, nir_fmul_imm(b, x, 0x1p64), x);
++   nir_def *r = nir_frsq(b, v), *s = nir_fmul(b, v, r), *half = nir_fmul_imm(b, r, 0.5);
++   if (per) {
++      nir_def *e = air_fma(b, nir_fneg(b, s), r, F(1));
++      e = nir_fsub(b, e, nir_fmul(b, air_fma(b, v, r, nir_fneg(b, s)), r));
++      r = air_fma(b, half, e, r);
++      r = nir_fmul(b, r, nir_bcsel(b, low, F(0x1p32), F(1)));
++   } else {
++      nir_def *e = air_fma(b, nir_fneg(b, s), half, F(0.5));
++      s = air_fma(b, s, e, s);
++      half = air_fma(b, half, e, half);
++      s = air_fma(b, half, air_fma(b, nir_fneg(b, s), s, v), s);
++      r = nir_fmul(b, s, nir_bcsel(b, low, F(0x1p-32), F(1)));
++   }
++   r = nir_bcsel(b, nir_ieq_imm(b, x, 0x7f800000), per ? F(0) : x, r);
++   r = nir_bcsel(b, nir_ior(b, nir_ilt_imm(b, x, 0), nir_ugt_imm(b, mag, 0x7f800000)), nir_imm_int(b, 0x7fc00000), r);
++   return nir_bcsel(b, nir_ult_imm(b, mag, 0x800000), per ? nir_ior_imm(b, sign, 0x7f800000) : sign, r);
++}
++
++/* the 24 bits of a number that is no zero, and in *e the exponent of the last one, 1 for a denormal's */
++static nir_def *
++whole(nir_builder *b, nir_def *mag, nir_def **e)
++{
++   nir_def *m = nir_iand_imm(b, mag, 0x7fffff), *exp = nir_ushr_imm(b, mag, 23);
++   nir_def *denormal = nir_ieq_imm(b, exp, 0);
++   nir_def *up = nir_isub_imm(b, 23, nir_ufind_msb(b, nir_ior_imm(b, m, 1)));
++   *e = nir_bcsel(b, denormal, nir_isub_imm(b, 1, up), exp);
++   return nir_bcsel(b, denormal, nir_ishl(b, m, up), nir_ior_imm(b, m, 0x800000));
++}
++
++/* x - y * trunc(x / y), exactly: a long division of whole numbers, 20 bits at a time */
++static nir_def *
++remainder_of(nir_builder *b, nir_def *x, nir_def *y)
++{
++   nir_def *ax = nir_iand_imm(b, x, 0x7fffffff), *ay = nir_iand_imm(b, y, 0x7fffffff), *ex, *ey;
++   nir_def *mx = whole(b, ax, &ex), *my = nir_umax_imm(b, whole(b, ay, &ey), 1);
++   nir_def *n = nir_iclamp(b, nir_isub(b, ex, ey), nir_imm_int(b, 0), nir_imm_int(b, 280)), *per = nir_frcp(b, nir_u2f32(b, my));
++   nir_def *r = nir_bcsel(b, nir_uge(b, mx, my), nir_isub(b, mx, my), mx);
++   for (unsigned i = 0; i < 280; i += 20) { /* (not a loop: the control flow has no structure yet) */
++      nir_def *bits = nir_umin_imm(b, n, 20);
++      n = nir_isub(b, n, bits);
++      nir_def *to = nir_ishl_imm(b, nir_iadd_imm(b, bits, 127), 23);
++      /* a quotient that can be one off, either way */
++      nir_def *q = nir_f2u32(b, nir_fmul(b, nir_fmul(b, nir_u2f32(b, r), per), to));
++      r = nir_isub(b, nir_ishl(b, r, bits), nir_imul(b, q, my));
++      r = nir_bcsel(b, nir_ilt_imm(b, r, 0), nir_iadd(b, r, my), r);
++      r = nir_bcsel(b, nir_ige(b, r, my), nir_isub(b, r, my), r);
++   }
++   /* back to a float with y's exponent */
++   nir_def *up = nir_isub_imm(b, 23, nir_ufind_msb(b, nir_ior_imm(b, r, 1)));
++   nir_def *e = nir_isub(b, ey, up);
++   nir_def *v = nir_iadd(b, nir_ishl_imm(b, nir_iadd_imm(b, e, -1), 23), nir_ishl(b, r, up));
++   nir_def *down = nir_umin_imm(b, nir_isub_imm(b, 1, e), 31);
++   v = nir_bcsel(b, nir_ilt_imm(b, e, 1), nir_ushr(b, nir_ishl(b, r, up), down), v);
++   v = nir_bcsel(b, nir_ieq_imm(b, r, 0), nir_imm_int(b, 0), v);
++   v = nir_ior(b, v, nir_iand_imm(b, x, 0x80000000));
++   v = nir_bcsel(b, nir_ult(b, ax, ay), x, v);
++   nir_def *none = nir_ior(b, nir_uge_imm(b, ax, 0x7f800000), nir_ugt_imm(b, ay, 0x7f800000));
++   none = nir_ior(b, none, nir_ult_imm(b, ay, 0x800000));
++   return nir_bcsel(b, none, nir_imm_int(b, 0x7fc00000), v);
++}
++
++static nir_def *
++precise(nir_builder *b, const char *op, nir_def *x, nir_def *y)
++{
++   nir_def *nan = nir_imm_int(b, 0x7fc00000), *is_nan = nir_fneu(b, x, x);
++   if (!strcmp(op, "sin") || !strcmp(op, "cos") || !strcmp(op, "tan"))
++      return trigonometric(b, x, op[0]);
++   if (!strcmp(op, "sinh") || !strcmp(op, "cosh") || !strcmp(op, "tanh"))
++      return hyperbolic(b, x, op[0]);
++   if (!strcmp(op, "asinh") || !strcmp(op, "acosh") || !strcmp(op, "atanh"))
++      return inverse_hyperbolic(b, x, op[1]);
++   if (!strcmp(op, "sqrt") || !strcmp(op, "rsqrt"))
++      return root(b, x, op[0] == 'r');
++   if (!strcmp(op, "exp"))
++      return nir_bcsel(b, is_nan, nan, exponential(b, x, 0));
++   if (!strcmp(op, "exp2"))
++      return nir_bcsel(b, is_nan, nan, exponential2(b, x, NULL));
++   if (!strcmp(op, "exp10"))
++      return nir_bcsel(b, is_nan, nan, exponential10(b, x));
++   if (!strcmp(op, "log"))
++      return log_edges(b, x, natural(b, x, NULL));
++   if (!strcmp(op, "log2"))
++      return log_edges(b, x, total(b, logarithm2(b, x)));
++   if (!strcmp(op, "log10")) {
++      nir_def *e;
++      struct pair r = in_base(b, logarithm(b, x, &e), 0x1.bcb7b2p-2f, -0x1.5b235ep-27f);
++      r.lo = air_fma(b, e, F(0x1.3509f8p-18), r.lo);
++      return log_edges(b, x, total(b, plus(b, nir_fmul(b, e, F(0x1.344p-2)), r)));
++   }
++   if (!strcmp(op, "fmod"))
++      return remainder_of(b, x, y);
++   if (!strcmp(op, "pow"))
++      return power(b, x, y);
++   return NULL;
++}
++
++/* A precise function of floats, each component by itself, or NULL if it is none of these. "pow" is of x > 0: its caller has
++ * the rest of C's rules. */
++nir_def *
++air_precise(nir_builder *b, const char *op, nir_def *x, nir_def *y)
++{
++   if (!x || x->bit_size != 32)
++      return NULL;
++   const uint32_t was = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_no_fast_math;
++   nir_def *r = NULL, *part[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < x->num_components; i++) {
++      part[i] = precise(b, op, nir_channel(b, x, i), y ? nir_channel(b, y, i) : NULL);
++      if (!part[i])
++         break;
++      if (i + 1 == x->num_components)
++         r = nir_vec(b, part, x->num_components);
++   }
++   b->fp_math_ctrl = was;
++   return r;
++}
 --- a/air_metal.c
 +++ b/air_metal.c
 @@ -4006,6 +4006,13 @@ stencil_beside_depth(const struct rwa_texture *texture)
@@ -318,6 +1000,72 @@
        if (tmpl.target == PIPE_BUFFER) {
           memset(&tmpl.u, 0, sizeof(tmpl.u));
           tmpl.u.buf.size = t->res->width0;
+@@ -7374,7 +7381,52 @@ rwa_dispatch_tiles(struct rwa_compute *compute, const struct rwa_bindings *bindi
+    rwa_grid_threads(compute, NULL);
+    const unsigned groups[3] = { DIV_ROUND_UP(width, tile[0]), DIV_ROUND_UP(height, tile[1]), 1 };
+    const unsigned size[3] = { threads[0], threads[1], 1 };
+-   return rwa_dispatch_buffers(compute, bindings, table, table_count, groups, size, why, why_size);
++   if (!compute->info.imageblock_barrier || (width % tile[0] == 0 && height % tile[1] == 0))
++      return rwa_dispatch_buffers(compute, bindings, table, table_count, groups, size, why, why_size);
++
++   /* Threads read each other's cells past the pass's edges too: on copies of the attachments with room for whole tiles */
++   struct rwa_device *device = compute->device;
++   struct pipe_context *pipe = device->pipe;
++   struct rwa_texture whole[8];
++   struct rwa_tile_target targets[8] = { 0 };
++   struct rwa_bindings on = *bindings;
++   on.targets = targets;
++   int rc = 0;
++   for (unsigned i = 0; i < 8 && !rc; i++) {
++      const struct rwa_tile_target *at = &bindings->targets[i];
++      if (!at->texture)
++         continue;
++      whole[i] = *at->texture;
++      whole[i].view_level = 0;
++      whole[i].res = device->screen->resource_create(device->screen, &(struct pipe_resource){
++         .target = PIPE_TEXTURE_2D, .format = at->texture->res->format, .width0 = groups[0] * tile[0],
++         .height0 = groups[1] * tile[1], .depth0 = 1, .array_size = 1,
++         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE });
++      if (!whole[i].res) {
++         say(why, why_size, "%s, a tile function: no memory for a copy of color attachment %u", name, i);
++         rc = -1;
++         break;
++      }
++      targets[i].texture = &whole[i];
++      struct pipe_box box;
++      u_box_3d(0, 0, at->slice, width, height, 1, &box);
++      pipe->resource_copy_region(pipe, whole[i].res, 0, 0, 0, 0, at->texture->res,
++                                 at->level + at->texture->view_level, &box);
++   }
++   if (!rc)
++      rc = rwa_dispatch_buffers(compute, &on, table, table_count, groups, size, why, why_size);
++   for (unsigned i = 0; i < 8; i++) {
++      if (!targets[i].texture)
++         continue;
++      const struct rwa_tile_target *at = &bindings->targets[i];
++      struct pipe_box box;
++      u_box_3d(0, 0, 0, width, height, 1, &box);
++      if (!rc)
++         pipe->resource_copy_region(pipe, at->texture->res, at->level + at->texture->view_level, 0, 0, at->slice,
++                                    whole[i].res, 0, &box);
++      pipe_resource_reference(&whole[i].res, NULL);
++   }
++   return rc;
+ }
+ 
+ int
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -780,7 +780,8 @@ int rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings
+ 
+ /* A tile function over the pass whose color attachments are bindings->targets (Metal's -dispatchThreadsPerTile:): a
+  * threadgroup of `threads` for each tile of `tile` pixels, the ones at the pass's edges whole as well. Attachments have
+- * one sample. What a function writes to a tile's pixels past the pass's edge is lost, and reading them gives zeros. */
++ * one sample. What a function writes to a tile's pixels past the pass's edge stays until the dispatch ends if its threads
++ * wait for each other with an imageblock barrier, and is lost otherwise; reading one never written gives zeros. */
+ int rwa_dispatch_tiles(struct rwa_compute *compute, const struct rwa_bindings *bindings,
+                        const struct rwa_buffer_bind *table, unsigned table_count,
+                        const unsigned tile[2], const unsigned threads[2], char *why, size_t why_size);
 --- a/air_module.c
 +++ b/air_module.c
 @@ -2455,7 +2455,7 @@ words_to_pointers(struct air_function *f, struct air_inst *cast)
@@ -331,16 +1079,18 @@
              return;
 --- a/air_private.h
 +++ b/air_private.h
-@@ -366,6 +366,8 @@ void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
+@@ -366,7 +366,10 @@ void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
  nir_def *air_group_threads(struct air_ctx *c);
  nir_def *air_grid_threads(struct air_ctx *c);
  nir_def *air_thread_index(struct air_ctx *c);
 +nir_def *air_folded_nan(nir_builder *b, unsigned n, nir_def *const *x);
 +nir_def *air_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z);
  nir_def *air_divide(nir_builder *b, nir_def *x, nir_def *y);
++nir_def *air_precise(nir_builder *b, const char *op, nir_def *x, nir_def *y); /* air_math.c */
  /* a built-in value by its AIR name, "air.thread_index_in_quadgroup"; NULL where there is none */
  nir_def *air_builtin(struct air_ctx *c, const char *key);
-@@ -439,6 +441,14 @@ air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
+ 
+@@ -439,6 +442,14 @@ air_f2fN(nir_builder *b, nir_def *x, unsigned bits)
     return x;
  }
  
@@ -443,7 +1193,7 @@
        return NULL;
     air_static_run(c);
     struct hash_entry *he = _mesa_hash_table_search(c->static_stores, g);
-@@ -5443,31 +5468,145 @@ fp_keeps(unsigned flags)
+@@ -5443,35 +5468,152 @@ fp_keeps(unsigned flags)
            (flags & AIR_FMF_NINF ? 0 : nir_fp_preserve_inf) | (flags & AIR_FMF_NSZ ? 0 : nir_fp_preserve_signed_zero);
  }
  
@@ -598,7 +1348,15 @@
  static nir_def *
  divide(nir_builder *b, nir_def *x, nir_def *y, unsigned flags)
  {
-@@ -5528,6 +5667,13 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
+-   return flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_ARCP | AIR_FMF_REASSOC) ? nir_fdiv(b, x, y) : air_divide(b, x, y);
++   /* (in fast math Metal's is a product with the reciprocal, as the cards' own) */
++   if (flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_ARCP | AIR_FMF_REASSOC))
++      return x->bit_size == 32 ? nir_fmul(b, x, nir_frcp(b, y)) : nir_fdiv(b, x, y);
++   return air_divide(b, x, y);
+ }
+ 
+ static bool
+@@ -5528,6 +5670,13 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
     if (is_float)
        c->b.fp_math_ctrl = fp_keeps(in->flags);
  
@@ -612,7 +1370,7 @@
     switch (in->sub) {
     case AIR_BINOP_ADD: res = is_float ? nir_fadd(&c->b, x, y) : nir_iadd(&c->b, x, y); break;
     case AIR_BINOP_SUB: res = is_float ? nir_fsub(&c->b, x, y) : nir_isub(&c->b, x, y); break;
-@@ -5762,6 +5908,8 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
+@@ -5762,6 +5911,8 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
      * nir_to_tgsi has no 16-bit arithmetic at all, with or without a bitcast.
      */
     case AIR_CAST_BITCAST: {
@@ -621,7 +1379,7 @@
        unsigned dn = air_nir_components(dt), sn = air_nir_components(st);
        unsigned db = bits, sb = air_nir_bit_size(c, st);
        if (dn == sn && db == sb)
-@@ -6283,6 +6431,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+@@ -6283,6 +6434,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        }
        if (p->kind != AIR_VAL_PTR)
           return air_error(c, "instruction: a load from something that is not a pointer");
@@ -633,7 +1391,7 @@
        /* a pointer read back from the local it was stored into (the store above) */
        if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_SCRATCH) {
           uint64_t slot;
-@@ -6432,6 +6585,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+@@ -6432,6 +6588,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
           return store_through_choice(c, p, v, in->align);
        if (p->kind != AIR_VAL_PTR)
           return air_error(c, "instruction: a store to something that is not a pointer");
@@ -642,7 +1400,7 @@
        return air_store_ptr(c, p->ptr, v, in->align);
     }
     case AIR_OP_CALL: {
-@@ -9582,6 +9737,38 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
+@@ -9582,6 +9740,38 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
     return nir;
  }
  
@@ -681,7 +1439,7 @@
  static nir_shader *
  air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
                     const struct air_to_nir_options *options,
-@@ -9938,6 +10125,10 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+@@ -9938,6 +10128,10 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
     NIR_PASS(_, c.nir, nir_lower_global_vars_to_local);
     NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
  
@@ -692,6 +1450,16 @@
     /* What the function constants leave dead, gone before any backend sees it. Each constant's
      * load is its value (AIR_PTR_FUNCTION_CONSTANT), so a specialised uber-shader is mostly
      * branches on immediates -- but nothing folded them: QuartzCore's fixed_frag_lph_cpf with the
+--- a/meson.build
++++ b/meson.build
+@@ -9,6 +9,7 @@ files_libair = files(
+   'air_bitcode.c',
+   'air_bitcode.h',
+   'air_layout.c',
++  'air_math.c',
+   'air_metallib.c',
+   'air_module.c',
+   'air_module.h',
 --- a/nir_air.h
 +++ b/nir_air.h
 @@ -130,6 +130,7 @@ struct air_resource {
@@ -702,3 +1470,11 @@
  
     /* nothing in the shader, once specialized, reads it: a runtime need not bind it */
     bool unused;
+@@ -309,6 +310,7 @@ struct air_shader_info {
+     * threadgroup buffers after it are placed past width * height * this (the bases of
+     * AIR_THREADGROUP_BASE_INPUT, word 0 included), and variable_shared_mem covers it. 0: none. */
+    unsigned imageblock_pixel_bytes;
++   bool imageblock_barrier;    /* its threads see each other's writes to the imageblock */
+ 
+    /* the kernel's stage-in needs strides from its dispatch (AIR_STAGE_IN_STRIDES) */
+    bool dynamic_strides;

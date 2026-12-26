@@ -904,6 +904,9 @@ declare float @air.pow.f32(float, float)
 declare float @air.fast_atan2.f32(float, float)
 declare float @air.fast_fmod.f32(float, float)
 declare float @air.sign.f32(float)
+declare float @air.cos.f32(float)
+declare float @air.fmod.f32(float, float)
+declare float @air.rsqrt.f32(float)
 declare half @air.sin.f16(half)
 declare half @air.powr.f16(half, half)
 declare float @air.mix.f32(float, float, float)
@@ -1016,6 +1019,15 @@ define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
   %r20 = call float @air.mix.f32(float %e2, float %e3, float %y2)
   %o20 = getelementptr inbounds float, ptr addrspace(1) %o, i64 20
   store float %r20, ptr addrspace(1) %o20, align 4
+  %r21 = call float @air.cos.f32(float %e3)
+  %o21 = getelementptr inbounds float, ptr addrspace(1) %o, i64 21
+  store float %r21, ptr addrspace(1) %o21, align 4
+  %r22 = call float @air.fmod.f32(float %e3, float %x1)
+  %o22 = getelementptr inbounds float, ptr addrspace(1) %o, i64 22
+  store float %r22, ptr addrspace(1) %o22, align 4
+  %r23 = call float @air.rsqrt.f32(float %x1)
+  %o23 = getelementptr inbounds float, ptr addrspace(1) %o, i64 23
+  store float %r23, ptr addrspace(1) %o23, align 4
   ret void
 }
 !air.kernel = !{!10}

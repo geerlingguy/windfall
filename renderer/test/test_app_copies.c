@@ -697,13 +697,14 @@ static int numbers(struct side *s, const uint8_t *air, uint32_t n) {
                                     0x3e2aaaab, 0x3f800000, 0x7fc00000, 0x3f000000, 0x02020001, 0, 0, 0,
                                     0x7fc12345 /* a NaN with a number in it */, 0, 0x40000000, 0x7f000000 /* 2^127 */};
     /* pow(-2, 3) = -8, tanpi(1.5), sinpi(3) = -0, round(-0.3) = 0, fract, min(NaN, 1), bool, 2 * bfloat(0x02020001) */
-    static const uint32_t want[21] = {0xc1000000, 0xff800000, 0x80000000, 0, 0x3f7fffff, 0x3f800000, 0, 0x4c810000,
+    static const uint32_t want[24] = {0xc1000000, 0xff800000, 0x80000000, 0, 0x3f7fffff, 0x3f800000, 0, 0x4c810000,
                                      0x800ffcab /* 170.5 and a little, 1023, 0 for NaN, 2 */,
                                      0x81810040, 0xfffffffc /* in 33 bits */,
                                      0x3f490fdb /* atan2(1, 1) */, 0 /* fmod(-2, 1) */, 0 /* sign(-0) */,
                                      0x7fc00000 /* NaN + 3 */, 0xffc12345 /* -NaN */, 0x3abb7e00 /* as halves: NaN, sin(1) */,
                                      0x7fc00000 /* 0 / 0 */, 0x00800000 /* 2 / 2^127 */,
-                                     0x447a0000 /* 10^3 as halves */, 0x7f000000 /* mix(2, 2^127, 1) */};
+                                     0x447a0000 /* 10^3 as halves */, 0x7f000000 /* mix(2, 2^127, 1) */,
+                                     0x3f482b8f /* cos(2^127) */, 0x40000000 /* 2^127 modulo 3 */, 0x3f13cd3a /* 1 / sqrt(3) */};
     uint32_t *b = (void *)(s->mem + at[SMALL]);
     memcpy(b, in, sizeof in);
     len = 0;
@@ -717,7 +718,7 @@ static int numbers(struct side *s, const uint8_t *air, uint32_t n) {
     for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
     add(MA_END, sizeof(struct ma_cmd));
     if (post(s)) return 1;
-    for (int i = 0; i < 21; i++)
+    for (int i = 0; i < 24; i++)
         if (b[64 + i] != want[i]) return printf("number %d is %x, not %x\n", i, b[64 + i], want[i]), 1;
     return 0;
 }
