@@ -334,10 +334,15 @@ static struct rwa_buffer *zeros(void) {
 struct bound {
     struct rwa_buffer *buf[MA_BUFS + 1]; /* the last: the pass's explicit imageblock (AIR_CELLS_BUFFER) */
     struct rwa_buffer_bind tab[MA_BUFS + 1];
-    struct rwa_texture *tex[MA_TEXS];
     struct rwa_sampler *smp[MA_SMPS];
     struct rwa_vertex_stream vs[MA_BUFS];
+    struct rwa_texture *tex[MA_ALL_TEXS]; /* set as far as the function's last one: bind() */
 };
+static uint32_t far_ids[MA_FARS][MA_ALL_TEXS - MA_TEXS]; /* MA_FAR_TEXTURE */
+static uint32_t texture_id(const struct ma_stage *s, unsigned i) {
+    if (i < MA_TEXS) return s->tex[i];
+    return i < MA_ALL_TEXS && s->far && s->far <= MA_FARS ? far_ids[s->far - 1][i - MA_TEXS] : 0;
+}
 /* streams: the buffer indices the vertex descriptor fetches from, which are not arguments */
 static struct rwa_buffer *cells(void);
 static struct rwa_buffer *patches; /* AIR_PATCHES_BUFFER or AIR_MESH_BUFFER, during a draw of patches or meshes */
@@ -365,7 +370,10 @@ static int find_handles(const struct ma_stage *s, const struct obj *p, int stage
 }
 static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsigned streams, struct bound *b,
                 struct rwa_bindings *out, int dry) {
-    memset(b, 0, sizeof *b);
+    unsigned textures = 0;
+    for (unsigned i = 0; i < p->decls[stage]; i++)
+        if (p->decl[stage][i].index >= textures && p->decl[stage][i].index < MA_ALL_TEXS) textures = p->decl[stage][i].index + 1;
+    memset(b, 0, offsetof(struct bound, tex) + textures * sizeof *b->tex);
     if (p->handles[stage] && !dry && find_handles(s, p, stage)) return -1;
     for (unsigned i = 0; i < MA_BUFS; i++) {
         struct obj *o = get(s->buf[i].id, K_BUFFER);
@@ -393,9 +401,10 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
     }
     for (unsigned i = 0; i < p->decls[stage]; i++) {
         const struct rwa_texture_decl *d = &p->decl[stage][i];
-        if (d->index >= MA_TEXS) continue;
-        struct obj *o = get(s->tex[d->index], K_TEXTURE);
-        if (lost(s->tex[d->index])) return bad(NO_TEXTURE);
+        if (d->index >= MA_ALL_TEXS) continue;
+        const uint32_t id = texture_id(s, d->index);
+        struct obj *o = get(id, K_TEXTURE);
+        if (lost(id)) return bad(NO_TEXTURE);
         if (!o) {
             b->tex[d->index] = nothing(d);
             continue;
@@ -408,7 +417,7 @@ static int bind(const struct ma_stage *s, const struct obj *p, int stage, unsign
         struct obj *o = get(s->smp[i], K_SAMPLER);
         b->smp[i] = o ? o->smp : plain_sampler();
     }
-    *out = (struct rwa_bindings){.buffers = b->buf, .buffer_count = MA_BUFS + 1, .textures = b->tex, .texture_count = MA_TEXS,
+    *out = (struct rwa_bindings){.buffers = b->buf, .buffer_count = MA_BUFS + 1, .textures = b->tex, .texture_count = textures,
                                  .samplers = b->smp, .sampler_count = MA_SMPS};
     return 0;
 }
@@ -462,10 +471,10 @@ static int take_code(struct obj *o, const struct ma_code *c, const uint8_t *byte
 /* the function's name, or NULL for a module's only function: CoreImage's joined kernels have names longer than the request holds */
 static const char *entry(const char *name) { return name[0] && strlen(name) < 127 ? name : NULL; }
 static int declare(struct obj *o, int stage, const uint8_t *bc, size_t size, const char *entry) {
-    struct rwa_texture_decl d[MA_TEXS];
+    struct rwa_texture_decl d[MA_ALL_TEXS];
     unsigned n = 0;
-    if (rwa_module_textures(dev, bc, size, entry, d, MA_TEXS, &n, why, sizeof why)) return -1;
-    if (n > MA_TEXS) n = MA_TEXS;
+    if (rwa_module_textures(dev, bc, size, entry, d, MA_ALL_TEXS, &n, why, sizeof why)) return -1;
+    if (n > MA_ALL_TEXS) n = MA_ALL_TEXS;
     o->decls[stage] = n;
     o->decl[stage] = malloc((n + 1) * sizeof *d);
     memcpy(o->decl[stage], d, n * sizeof *d);
@@ -864,7 +873,7 @@ struct prep {
 /* 0 to draw, 1 for nothing to draw, -1 refused; dry: when scanning ahead, so nothing is uploaded or waited for */
 static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj *p, int dry, struct prep *w) {
     struct rwa_draw *dp = &w->d;
-    memset(w, 0, sizeof *w);
+    memset(w->color, 0, sizeof *w - offsetof(struct prep, color)); /* bind() clears v and f */
     *dp = (struct rwa_draw){.primitive = m->prim, .vertex_start = m->start, .vertex_count = m->count,
                             .base_vertex = m->base_vertex, .instance_count = m->instances, .base_instance = m->base_instance};
     struct obj *ib = get(m->index, K_BUFFER), *ind = get(m->indirect, K_BUFFER);
@@ -1017,7 +1026,9 @@ static int draw(const struct ma_draw *m) {
     struct obj *z = depth_of(&pass);
     pending = 1;
     static unsigned traced;
-    if (getenv("MALUM_APP_DUMP") && traced++ < 400) {
+    static int dump = -1; /* read once: a draw is too often for it */
+    if (dump < 0) dump = getenv("MALUM_APP_DUMP") != NULL;
+    if (dump && traced++ < 400) {
         /* what a draw was given, for comparing a wrong picture with its state */
         printf("draw %s: %u targets", p->name, pass.colors);
         for (unsigned i = 0; i < pass.colors && i < 8; i++)
@@ -1029,7 +1040,7 @@ static int draw(const struct ma_draw *m) {
                m->stencil_ref[0], d.vertex_count, d.instance_count);
     }
     /* the draw and what its stages read from buffers, for replaying it on another machine */
-    if (getenv("MALUM_APP_DUMP") && traced < 400 && strstr(p->name, "path_")) {
+    if (dump && traced < 400 && strstr(p->name, "path_")) {
         char path[300];
         snprintf(path, sizeof path, "%s/%u-%u-draw.bin", getenv("MALUM_APP_DUMP"), ctl->pid, traced);
         FILE *f = fopen(path, "wb");
@@ -1053,7 +1064,7 @@ static int draw(const struct ma_draw *m) {
     static unsigned slow_draws;
     if (now_ms() - t0 > 100 && slow_draws++ < 300) printf("slow draw %s: %.0f ms\n", p->name, now_ms() - t0);
     /* RenderBox's path coverage, saved after each step that makes or reads it */
-    if (getenv("MALUM_APP_DUMP") && traced < 400 && (strstr(p->name, "path_") || strstr(p->name, "accumulator")))
+    if (dump && traced < 400 && (strstr(p->name, "path_") || strstr(p->name, "accumulator")))
         for (unsigned i = 0; i < pass.colors && i < 2; i++) {
             struct obj *t = get(pass.color[i].tex, K_TEXTURE);
             unsigned size[3] = {t ? t->shape.width : 0, t ? t->shape.height : 0, 1}, zero[3] = {0, 0, 0};
@@ -1520,7 +1531,7 @@ struct job {
     struct obj *p;
     const struct ma_draw *m; /* the command, in this request's copy */
     struct prep w;
-    struct rwa_texture_shape cs[8], zs, ts[2][MA_TEXS]; /* targets, depth, what each stage samples */
+    struct rwa_texture_shape cs[8], zs, ts[2][MA_ALL_TEXS]; /* targets, depth, what each stage samples */
     int has_z;
     int state; /* 1 queued, 2 being drawn, 3 done */
 };
@@ -1538,7 +1549,7 @@ static int warm_one(struct rwa_device *wd, struct job *j, char *err, size_t n) {
     if (!zeros && !(zeros = rwa_buffer_create(wd, 1 << 20, err, n))) return 0;
     struct rwa_render *r = rwa_render_sibling(wd, j->p->rp, err, n);
     if (!r) return 0;
-    struct rwa_texture *c[8] = {0}, *z = NULL, *t[2][MA_TEXS] = {{0}};
+    struct rwa_texture *c[8] = {0}, *z = NULL, *t[2][MA_ALL_TEXS] = {{0}};
     unsigned zero[8] = {0};
     int ok = 1;
     for (unsigned i = 0; i < j->w.d.color_count && ok; i++)
@@ -1552,7 +1563,7 @@ static int warm_one(struct rwa_device *wd, struct job *j, char *err, size_t n) {
             if (i < MA_BUFS && b[st]->vs[i].buffer) b[st]->vs[i].buffer = zeros, b[st]->vs[i].offset = 0;
         }
     for (int st = 0; st < 2; st++)
-        for (unsigned i = 0; i < MA_TEXS && ok; i++)
+        for (unsigned i = 0; i < (st ? j->w.d.fragment : j->w.d.vertex).texture_count && ok; i++)
             if (b[st]->tex[i] && !(b[st]->tex[i] = t[st][i] = rwa_texture_create(wd, &j->ts[st][i], err, n))) ok = 0;
     struct rwa_draw d = j->w.d;
     d.vertex.buffers = v.buf, d.vertex.textures = v.tex, d.vertex.samplers = v.smp;
@@ -1582,7 +1593,7 @@ static int warm_one(struct rwa_device *wd, struct job *j, char *err, size_t n) {
         if (c[i]) rwa_texture_destroy(c[i]);
     if (z) rwa_texture_destroy(z);
     for (int st = 0; st < 2; st++)
-        for (unsigned i = 0; i < MA_TEXS; i++)
+        for (unsigned i = 0; i < MA_ALL_TEXS; i++)
             if (t[st][i]) rwa_texture_destroy(t[st][i]);
     rwa_device_cache_idle(wd);
     return ok;
@@ -1647,7 +1658,7 @@ static uint64_t signature(const struct ma_draw *m, const struct ma_pass *ps, con
         const struct ma_stage *sg = st ? &m->f : &m->v;
         for (unsigned i = 0; i < p->decls[st]; i++) {
             unsigned x = p->decl[st][i].index;
-            struct obj *t = x < MA_TEXS ? get(sg->tex[x], K_TEXTURE) : NULL;
+            struct obj *t = get(texture_id(sg, x), K_TEXTURE);
             unsigned hgt = t ? t->shape.height : 0;
             MIX(x), MIX(t ? t->shape.pixel_format : 0), MIX(t ? t->shape.type : 0), MIX(t ? t->shape.mip_levels : 0);
             MIX(hgt && !(hgt & (hgt - 1)));
@@ -1699,8 +1710,8 @@ static void warm_scan(const uint8_t *in, uint32_t len) {
                 for (int st = 0; st < 2; st++)
                     for (unsigned k = 0; k < p->decls[st]; k++) {
                         const struct rwa_texture_decl *d = &p->decl[st][k];
-                        if (d->index >= MA_TEXS) continue;
-                        struct obj *t = get((st ? &m->f : &m->v)->tex[d->index], K_TEXTURE);
+                        if (d->index >= MA_ALL_TEXS) continue;
+                        struct obj *t = get(texture_id(st ? &m->f : &m->v, d->index), K_TEXTURE);
                         if (t) stand_in_shape(&j->ts[st][d->index], t);
                         else j->ts[st][d->index] = nothing_shape(d);
                     }
@@ -2058,7 +2069,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_REFLECT] = sizeof(struct ma_args), [MA_PATCHES] = sizeof(struct ma_patches),
         [MA_EXECUTE] = sizeof(struct ma_execute), [MA_MESH_PIPE] = sizeof(struct ma_mesh_pipe),
         [MA_MESHES] = sizeof(struct ma_meshes), [MA_VIEWPORTS] = sizeof(struct ma_viewports),
-        [MA_RATES] = sizeof(struct ma_rates)};
+        [MA_RATES] = sizeof(struct ma_rates),
+        [MA_FAR_TEXTURE] = sizeof(struct ma_far_texture)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -2145,6 +2157,14 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_REFLECT: return reflect(v, end);
     case MA_ENCODE: return encode(v);
     case MA_USE: return use(v);
+    case MA_FAR_TEXTURE: {
+        const struct ma_far_texture *m = v;
+        if (!m->set || m->set > MA_FARS || m->index < MA_TEXS || m->index >= MA_ALL_TEXS) return bad("a texture past Metal's last");
+        uint32_t *ids = far_ids[m->set - 1];
+        if (m->first) memset(ids, 0, sizeof far_ids[0]);
+        ids[m->index - MA_TEXS] = m->id;
+        return 0;
+    }
     case MA_VISIBLE: return count(v);
     case MA_VIEWPORTS:
         further = *(const struct ma_viewports *)v;

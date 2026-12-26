@@ -19,6 +19,10 @@
 ;   struct Raw { uint c; };
 ;   kernel void alias(imageblock<Raw, imageblock_layout_explicit> t [[alias_implicit_imageblock]], ushort2 p [[thread_position_in_threadgroup]]) {
 ;     t.data(p)->c += p.x + 256 * p.y; }
+;   kernel void slots(array<texture2d<uint>, N> in [[texture(N)]], array<texture2d<uint, access::write>, N> out [[texture(0)]],
+;                     device uint &b [[buffer(0)]]) { out[b].write(in[b].read(uint2(0)) * 3, uint2(0)); } with N 64, known only from the static initializer
+;   kernel void far(texture2d<uint> none [[texture(127)]], texture2d<uint> in [[texture(64)]], texture2d<uint, access::write> out [[texture(100)]]) {
+;     out.write(in.read(uint2(0)) + uint4(out.get_num_mip_levels() * 1000, 0, 0, 0), uint2(0)); }
 ; gaps has none: on int texels, b[0 to 2] a signed minimum's and maximum's old values and the value after, b[3 to 6] a 2 x 2 block read at
 ; the right edge of the texture in slot 20, b[7] the bits of 0xffff and 0x0f0f interleaved, b[8 to 13] a SIMD group's copy of a 3 x 2 tile of
 ; b[20 on], 4 elements a row, from its second column on, b[14] whether that copy's event is null, b[15] whether the null event is
@@ -1106,3 +1110,59 @@ done:
 !532 = !{!533, !534}
 !533 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
 !534 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+
+;;; slots
+@_ZL1N = internal unnamed_addr addrspace(2) global i32 undef, align 4
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @_GLOBAL__sub_I_slots.metal, ptr null }]
+define internal void @_GLOBAL__sub_I_slots.metal() section "air.static_init" {
+  store i32 64, ptr addrspace(2) @_ZL1N, align 4
+  ret void
+}
+declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)
+declare ptr addrspace(2) @air.get_read_sampler()
+define void @slots(ptr addrspace(2) %in, ptr addrspace(2) %out, ptr addrspace(1) %b) {
+  %k = load i32, ptr addrspace(1) %b, align 4
+  %w = zext i32 %k to i64
+  %a1 = getelementptr inbounds ptr addrspace(1), ptr addrspace(2) %in, i64 %w
+  %t = load ptr addrspace(1), ptr addrspace(2) %a1, align 8
+  %q = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %t, ptr addrspace(2) %q, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %x = extractvalue { <4 x i32>, i8 } %r, 0
+  %y = mul <4 x i32> %x, <i32 3, i32 3, i32 3, i32 3>
+  %a2 = getelementptr inbounds ptr addrspace(1), ptr addrspace(2) %out, i64 %w
+  %u = load ptr addrspace(1), ptr addrspace(2) %a2, align 8
+  call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %u, <2 x i32> zeroinitializer, <4 x i32> %y, i32 0, i32 2)
+  ret void
+}
+!air.kernel = !{!10}
+!10 = !{ptr @slots, !11, !12}
+!11 = !{}
+!12 = !{!13, !14, !15}
+!13 = !{i32 0, !"air.texture", !"air.location_index", ptr addrspace(2) @_ZL1N, ptr addrspace(2) @_ZL1N, !"air.read", !"air.arg_type_name", !"array<texture2d<uint, read>, N>", !"air.arg_name", !"in"}
+!14 = !{i32 1, !"air.texture", !"air.location_index", i32 0, ptr addrspace(2) @_ZL1N, !"air.write", !"air.arg_type_name", !"array<texture2d<uint, write>, N>", !"air.arg_name", !"out"}
+!15 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+
+;;; far
+declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)
+declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
+declare ptr addrspace(2) @air.get_read_sampler()
+define void @far(ptr addrspace(1) %none, ptr addrspace(1) %in, ptr addrspace(1) %out) {
+  %q = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %in, ptr addrspace(2) %q, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %x = extractvalue { <4 x i32>, i8 } %r, 0
+  %n = call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %out)
+  %h = mul i32 %n, 1000
+  %v = insertelement <4 x i32> zeroinitializer, i32 %h, i64 0
+  %y = add <4 x i32> %x, %v
+  call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %out, <2 x i32> zeroinitializer, <4 x i32> %y, i32 0, i32 2)
+  ret void
+}
+!air.kernel = !{!10}
+!10 = !{ptr @far, !11, !12}
+!11 = !{}
+!12 = !{!13, !14, !15}
+!13 = !{i32 0, !"air.texture", !"air.location_index", i32 127, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"none"}
+!14 = !{i32 1, !"air.texture", !"air.location_index", i32 64, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"in"}
+!15 = !{i32 2, !"air.texture", !"air.location_index", i32 100, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<uint, write>", !"air.arg_name", !"out"}
