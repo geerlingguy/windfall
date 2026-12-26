@@ -58,7 +58,7 @@ Other cards may work but are not yet verified.
 |---|:---:|:---:|:---:|:---:|:---:|
 | **Displays** | | | | | |
 | HDMI | ✅ | ✅ | ✅ | ✅ <sup>1</sup> | ✅ |
-| DisplayPort | Untested | Untested | ✅ | ✅ | Untested |
+| DisplayPort | Untested | Untested | ✅ | ✅ | ✅ |
 | DVI | Untested | Untested | – | – | – |
 | Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | ✅ |
 | Same picture on several monitors <sup>2</sup> | Untested | ✅ | ❌ | ❌ | ❌ |
