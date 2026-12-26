@@ -14,8 +14,8 @@ mkdir -p "${1:?usage: $0 WORKDIR [SEED...]}"
 cd "$1"
 shift
 mesa=a2ca0acb9f3a830e9fb5d7063d753c3e8b71a8d1 air=14c2b4894156ecd74c9a6cb4854db53e2a293688 # as in altra-gpu/build.sh
-patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams,air-rays,air-reflection,air-features,air-antialiasing,air-imageblocks,air-tessellation,air-commands,air-mesh,air-layers,air-handles,air-numbers,air-tables}.patch)
-sum="$({ echo "$mesa $air"; cat "${patches[@]}"; } | sha256sum)"
+patches=("$wf"/radeonsi/{mesa,air,air-textures,air-compare,air-levels,air-depth,air-swizzle,air-copies,air-results,air-aspects,air-provoking,air-clip,air-functions,air-constants,air-raster-order,air-bicubic,air-texture-buffers,air-tiles,air-thread-order,air-tensors,air-streams,air-rays,air-reflection,air-features,air-antialiasing,air-imageblocks,air-tessellation,air-commands,air-mesh,air-layers,air-handles,air-numbers,air-tables,air-corners}.patch)
+sum="$({ echo "$mesa $air loop-entries-1"; cat "${patches[@]}"; } | sha256sum)"
 if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
     rm -rf mesa build
     mkdir -p mesa
@@ -41,6 +41,7 @@ if [ "$(cat mesa/.sum 2>/dev/null)" != "$sum" ]; then
         }
         cp "air-$air/$f" "mesa/src/compiler/air/$f"
     done
+    perl -0pi -e 's/bool need_var = !\(is_domminated/bool need_var = level->irreducible || !(is_domminated/ or die "nir_lower_goto_ifs.c: need_var not found\n"' mesa/src/compiler/nir/nir_lower_goto_ifs.c
     for p in "${patches[@]:1}"; do patch -s -d mesa/src/compiler/air -p1 < "$p"; done
     echo "$sum" > mesa/.sum
 fi
@@ -73,7 +74,7 @@ link main.o air_metal.o malum_appd.o air_stitch.o -o gpud
 link test_app_streams.o -o test_app_streams
 link test_app_reflection.o air_metal.o -o test_app_reflection
 # the shaders: a module each, from the parts of app_copies.ll
-for n in add corner plain member answers detail texel stencil staged shade tint ordered cubic row tile alias product fetch gaps samples cells patch band encode herd leaf spread handles numbers chosen twice less; do
+for n in add corner plain member answers detail texel stencil staged shade tint ordered cubic row tile alias product fetch gaps samples cells patch band encode herd leaf spread handles numbers chosen twice less turns; do
     { sed '/^;;;/,$d' "$here/app_copies.ll"; sed -n "/^;;; $n\$/,/^;;; /p" "$here/app_copies.ll" | grep -v '^;;;'; } |
         if [ "$n" = answers ]; then sed 's/-i32:32:32//'; else cat; fi | # as LLVM's own tools write the layout
         "$("$LLVM_CONFIG" --bindir)/llvm-as" -o "$n.air"

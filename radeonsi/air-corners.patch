@@ -1,0 +1,33 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -3965,6 +3965,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
+       if (!tex.is_image)
+          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
+                              "written", n->part[0]);
++      dest_type = tex_dest_type(c, in->operands[arg - 1]->type, n);
+       if (value->bit_size == 64) {
+          value = nir_unpack_64_2x32(&c->b, nir_channel(&c->b, value, 0));
+          dest_type = nir_type_uint32;
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -3286,6 +3286,8 @@ handle_type(struct air_ctx *c, const char *fn, bool *write)
+    const char *from = depth ? depth + 7 : dim + 9;
+    const char *of = strchr(from, '.');
+    const int n = of ? (int)(of - from) : (int)strlen(from);
++   if (of && !strncmp(of, ".i16.", 5)) /* the coordinate's */
++      of += 4;
+    const char *elem = "float";
+    if (of && strstr(of, "i32"))
+       elem = strstr(of, "s.") ? "int" : "uint";
+@@ -6283,6 +6285,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+       }
+       if (p->kind != AIR_VAL_PTR)
+          return air_error(c, "instruction: a load from something that is not a pointer");
++      /* a texture or a pointer out of an argument buffer that the function constants leave out */
++      if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_NONE && !p->fn) {
++         air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_NONE }));
++         return true;
++      }
+       /* a pointer read back from the local it was stored into (the store above) */
+       if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_SCRATCH) {
+          uint64_t slot;
