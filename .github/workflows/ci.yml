@@ -128,6 +128,8 @@ jobs:
           restore-keys: linux-pm-v6.18- # after a change to the list, fetch only the new files
       - name: windfall-amdgpu for Malum
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" amdgpu/build.sh malum
+      - name: windfall-nvidia for Malum
+        run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" nvidia/build.sh malum
 
   macos:
     # macOS runner minutes cost ten times as much on private repositories: master and on request only

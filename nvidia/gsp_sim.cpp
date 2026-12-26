@@ -23,6 +23,42 @@
 #include <string>
 #include <vector>
 
+// macOS's side for kext_bus.hpp: a kernel with a card whose registers are plain memory
+using kern_return_t = int;
+using io_object_t = unsigned;
+using io_service_t = unsigned;
+using io_connect_t = unsigned;
+using mach_vm_address_t = uint64_t;
+using mach_vm_size_t = uint64_t;
+constexpr kern_return_t KERN_SUCCESS = 0;
+constexpr unsigned kIOMainPortDefault = 0, kIOMapAnywhere = 1;
+struct {
+    std::vector<uint32_t> registers;
+    std::vector<uint8_t> window;
+    uint64_t registerBytes = 16 << 20, address = 0xa4800000;
+    uint32_t device = 0x2503;
+    int open = 0;
+} kernel;
+const char *IOServiceMatching(const char *name) { return name; }
+io_service_t IOServiceGetMatchingService(unsigned, const char *name) { return std::string(name) == "WindfallAccelerator" ? 7 : 0; }
+kern_return_t IOServiceOpen(io_service_t, unsigned, unsigned, io_connect_t *c) { kernel.open++, *c = 9; return 0; }
+void IOServiceClose(io_connect_t) { kernel.open--; }
+void IOObjectRelease(io_object_t) {}
+unsigned mach_task_self() { return 1; }
+kern_return_t IOConnectCallScalarMethod(io_connect_t c, uint32_t selector, const uint64_t *, uint32_t, uint64_t *out, uint32_t *n) {
+    if (c != 9 || (selector == 6 ? *n != 7 : selector != 8 || *n != 2)) return 1;
+    if (selector == 6) out[0] = kernel.device, out[5] = kernel.registerBytes;
+    else out[0] = kernel.address, out[1] = kernel.window.size();
+    return 0;
+}
+kern_return_t IOConnectMapMemory64(io_connect_t, uint32_t type, unsigned, mach_vm_address_t *at, mach_vm_size_t *size, uint32_t) {
+    if (type != 1 && type != 3) return 1;
+    *at = type == 1 ? reinterpret_cast<uint64_t>(kernel.registers.data()) : reinterpret_cast<uint64_t>(kernel.window.data());
+    *size = type == 1 ? kernel.registers.size() * 4 : kernel.window.size();
+    return 0;
+}
+#include "kext_bus.hpp"
+
 using namespace windfall::nvidia;
 using Bytes = std::vector<uint8_t>;
 
@@ -1120,6 +1156,85 @@ void run_compute(const ComputeCase &c, const Files &files) {
     printf("%-36s %s\n", c.name, error.empty() ? "all results right" : error.c_str());
 }
 
+// macOS: the kernel's one piece of memory, with the simulated card's registers
+class MacCard final : public Bus {
+public:
+    MacCard(Card &c, KextBus &k) : card(c), kext(k) {}
+    uint32_t rd32(uint32_t r) override { return card.rd32(r); }
+    void wr32(uint32_t r, uint32_t v) override { card.wr32(r, v); }
+    uint64_t now_us() override { return card.now_us(); }
+    void delay_us(uint32_t us) override { card.delay_us(us); }
+    void barrier() override { kext.barrier(); }
+    Memory alloc(size_t size) override { return kext.alloc(size); }
+    void log(const std::string &line) override { card.log(line); }
+    Card &card;
+    KextBus &kext;
+};
+void check_macos(const Files &files) {
+    current = "macOS";
+    kernel.registers.assign(4 << 20, 0);
+    kernel.window.assign(128 * M, 0xee);
+    uint32_t *const config = &kernel.registers[0x88000 / 4];
+    const uint32_t values[] = {0x250310de, 0x100006, 0x030000a1, 0, 0x20000000, 0xc, 0x2800, 0xc, 0x2804, 1, 0, 0x12345678};
+    std::copy(std::begin(values), std::end(values), config);
+    const auto refused = [&](const char *want) {
+        std::string error;
+        try {
+            KextBus bus;
+            bus.allow_dma();
+        } catch (const Error &e) {
+            error = e.what();
+        }
+        if (error.find(want) == std::string::npos) bad("\"%s\", want \"%s\"", error.c_str(), want);
+    };
+    kernel.registerBytes = 0x80000;
+    refused("not an Nvidia card's 16 MiB");
+    kernel.registerBytes = 16 * M;
+    kernel.device = 0x7550;
+    refused("not an Nvidia card");
+    kernel.device = 0x2503;
+    config[1] = 2;
+    refused("DMA off");
+    config[1] = 0x100006;
+    kernel.open = 0;
+    {
+        KextBus kext;
+        const PciInfo &i = kext.info;
+        CHECK(i.bar0 == 0x20000000 && i.bar1 == 0x280000000000 && i.bar3 == 0x280400000000 && i.id == 0x250310de);
+        CHECK(i.subsystem == 0x12345678 && i.revision == 0xa1 && i.busDevFn == 0x100);
+        kext.wr32(0xbb0090, 5);
+        CHECK(kernel.registers[0xbb0090 / 4] == 5);
+        kext.allow_dma();
+        Card card(NONE, files);
+        card.load = files.load;
+        card.unload = files.unload;
+        card.pieces[kernel.address] = {kernel.window.data(), kernel.window.size()};
+        MacCard bus(card, kext);
+        const PciInfo pci{0x50000000, 0x280000000000, 0x280400000000, 0x250310de, 0x12345678, 0xa1, 0x300}; // what the stand-in expects
+        Gsp gsp(bus, pci, files.fw, read_rom(bus));
+        try {
+            gsp.start();
+            Compute compute(bus, gsp, gsp.static_info());
+            compute.start();
+            test_collatz(compute, 1024, false);
+            test_collatz(compute, 1024, true);
+            compute.stop();
+        } catch (const Error &e) {
+            bad("%s", e.what());
+        }
+        CHECK(gsp.stop() && card.launches == 2 && card.store_.empty());
+        std::string error;
+        try {
+            kext.alloc(kernel.window.size());
+        } catch (const Error &e) {
+            error = e.what();
+        }
+        CHECK(error.find("is full") != std::string::npos);
+    }
+    CHECK(kernel.open == 0);
+    printf("%-36s all results right\n", "macOS's memory for the card");
+}
+
 // Ours against the one Mesa's own code made for the same launch
 void check_qmd() {
     current = "launch description";
@@ -1175,6 +1290,7 @@ int main(int argc, char **argv) {
         check_broken_files(files);
         check_qmd();
         for (const ComputeCase &c : kComputeCases) run_compute(c, files);
+        check_macos(files);
     }
     printf(problems ? "%d problems\n" : "all good\n", problems);
     return problems ? 1 : 0;
