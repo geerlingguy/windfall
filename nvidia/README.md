@@ -3,7 +3,7 @@
 `windfall-nvidia` starts an Nvidia RTX 30 series card without a driver, the way `windfall-amdgpu` does for AMD cards.
 The first card is the RTX 3060 12GB (GA106): on 2026-12-26 its firmware started in 1.85 s and stopped again, on an
 Ampere Altra's Linux. Other GA10x cards are untested.
-It can also run a compute shader on the card (`compute`), which has only been tried on the simulated card so far.
+It can also run a compute shader (`compute`): all results were right in 3 of 3 runs on the same card and day.
 It does not draw anything, and it does not run on macOS yet.
 
 These cards carry a processor (GSP) that runs Nvidia's signed firmware, which looks after clocks, power, fans and memory.
