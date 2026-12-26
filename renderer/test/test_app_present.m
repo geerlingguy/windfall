@@ -50,7 +50,7 @@ struct app_handlers { id *b; int n, ran; };
 - (void)setSignaledValue:(uint64_t)v { note("signal"); }
 @end
 
-@interface Queue : Object { @public uint32_t _stalled; id _tell; } @end
+@interface Queue : Object { @public uint32_t _stalled; id _tell; void *_on[2]; } @end
 @implementation Queue
 @end
 
