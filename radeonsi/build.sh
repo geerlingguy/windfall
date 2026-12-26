@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Build Mesa's radeonsi for macOS over Windfall's kernel interface (ac_windfall_drm.c), and si_probe, its check.
 #
-# Mesa is the 26.3.2 archive aco/build.sh uses (shared download), unpacked on its own with radeonsi/mesa-26.patch
+# Mesa is the 26.3.3 archive aco/build.sh uses (shared download), unpacked on its own with radeonsi/mesa-26.patch
 # only, and built with ACO and no LLVM. libdrm and libelf are headers only: ac_windfall_drm.c stands in for libdrm,
 # mac_stubs.c for libelf.
 #
@@ -18,7 +18,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
 ROOT="${WINDFALL_RADEONSI_BUILD:-$PROJECT/build/radeonsi}"
 INPUTS="${WINDFALL_INPUTS:-$PROJECT/build/windfall-aco/inputs}"
-ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.2.tar.xz}"
+ARCHIVE="${WINDFALL_MESA_ARCHIVE:-$INPUTS/mesa-26.3.3.tar.xz}"
 mode="${1:-$( [ "$(uname)" = Darwin ] && echo mac || echo zig )}"
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 mkdir -p "$ROOT"
@@ -27,11 +27,11 @@ export PYTHONPATH="$INPUTS/pydeps${PYTHONPATH:+:$PYTHONPATH}"
 
 if [ ! -f "$ARCHIVE" ]; then
     mkdir -p "$(dirname "$ARCHIVE")"
-    curl -fsSL --retry 3 -o "$ARCHIVE.tmp" https://archive.mesa3d.org/mesa-26.3.2.tar.xz
+    curl -fsSL --retry 3 -o "$ARCHIVE.tmp" https://archive.mesa3d.org/mesa-26.3.3.tar.xz
     mv "$ARCHIVE.tmp" "$ARCHIVE"
 fi
-test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d ||
-    { echo "Unexpected Mesa 26.3.2 archive" >&2; exit 1; }
+test "$(sha256 "$ARCHIVE" | cut -d' ' -f1)" = 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 ||
+    { echo "Unexpected Mesa 26.3.3 archive" >&2; exit 1; }
 MESA="$ROOT/mesa"
 AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
@@ -157,7 +157,7 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         perl -0pi -e 's/bool need_var = !\(is_domminated/bool need_var = level->irreducible || !(is_domminated/ or die "nir_lower_goto_ifs.c: need_var not found\n"' "$tmp/src/compiler/nir/nir_lower_goto_ifs.c"
         # Metal's 128 textures a function: together in the card's slots, or by handle
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-slots.patch")
-        # Mesa 26.3.2 marks a function's output parameter with is_return, not main's nir_parameter_out
+        # Mesa 26.3.3 marks a function's output parameter with is_return, not main's nir_parameter_out
         perl -pi -e 's/\.mode = nir_parameter_out,/.is_return = true,/' "$tmp/src/compiler/air/air_to_nir.c"
         perl -0pi -e "s/^(subdir\('spirv'\)\n)/\$1subdir('air')\n/m or die \"src/compiler/meson.build: no spirv\\n\"" \
             "$tmp/src/compiler/meson.build"

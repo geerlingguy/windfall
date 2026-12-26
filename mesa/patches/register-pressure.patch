@@ -1,4 +1,4 @@
-Bound register allocation work on large V3D shaders in Mesa 26.3.2
+Bound register allocation work on large V3D shaders in Mesa 26.3.3
 
 Walk live bitsets and overlapping intervals. Keep sparse neighbor lists
 when the optional adjacency matrix would exceed 4 MiB. On V3D 7.x,
