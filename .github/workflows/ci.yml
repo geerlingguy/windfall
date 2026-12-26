@@ -41,7 +41,7 @@ jobs:
           python3 ci/package/test_module.py build/windfall-image build/pi5-module/windfall-kernel.so
           ci/package/test_install.sh build/windfall-image build/pi5-module/windfall-kernel.so
       - name: Desktop plug-in for the add-on slot
-        run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
+        run: PATH="/usr/lib/llvm-21/bin:$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: An app's frame is finished before it is presented
         run: sudo apt-get install -y gobjc && renderer/test/test_app_present.sh
       - name: Order between an app's queues over a surface

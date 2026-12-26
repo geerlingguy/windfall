@@ -7,6 +7,7 @@
  * reflection of stitchable functions, and which limits CoreImage reads.
  */
 #include "malum_app_proto.h"
+#include "malum_app_rates.h"
 
 typedef struct mg_lock AppLock;
 extern uint32_t notify_register_check(const char *name, int *token);
@@ -796,6 +797,7 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 @end
 
 #include "malum_app_tables.h"
+#include "malum_app_ratemap.h"
 
 @interface MalumAppPipeline : MalumAppObject {
 @public
@@ -958,6 +960,7 @@ struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 1
     unsigned _nrefs, _refroom;
     struct app_act *_acts;
     unsigned _nacts;
+    uint32_t _fars; /* sets of textures past the first MA_TEXS */
     MalumAppBuffer *_small; /* setBytes: */
     size_t _smallUsed;
     struct app_handlers _scheduled, _completed;
@@ -1036,8 +1039,13 @@ static void app_bind_bytes(MalumAppCommands *cb, struct ma_stage *s, const void 
     s->buf[i].id = [cb bytes:p length:n at:&s->buf[i].offset];
 }
 static void app_bind_texture(MalumAppCommands *cb, struct ma_stage *s, MalumAppTexture *t, NSUInteger i) {
-    if (i >= MA_TEXS) { if (t) app_log("app: texture index %lu is not supported", i); return; }
-    s->tex[i] = t ? t->_id : 0;
+    if (i >= MA_ALL_TEXS) { if (t) app_log("app: texture index %lu is not supported", i); return; }
+    if (i < MA_TEXS) s->tex[i] = t ? t->_id : 0;
+    else if (t || s->far) {
+        struct ma_far_texture m = {{MA_FAR_TEXTURE, sizeof m}, s->far, !s->far, (uint32_t)i, t ? t->_id : 0};
+        if (!s->far) m.set = s->far = cb->_fars++ % MA_FARS + 1;
+        [cb put:&m size:sizeof m];
+    }
     [cb keep:t wrote:t && (t->_usage & 2)];
 }
 static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppObject *o, NSUInteger i) {
@@ -1649,6 +1657,17 @@ APP_EXECUTE
     e->_visible = app_o(desc, "visibilityResultBuffer");
     [self keep:e->_visible wrote:1];
     [self put:&m size:sizeof m];
+    MalumAppRateMap *rates = app_o(desc, "rasterizationRateMap");
+    if (rates && rates->_map->layers) {
+        struct ma_run *run = malloc(2 * RATE_ENTRIES * sizeof *run + sizeof(struct ma_rates));
+        struct ma_rates *r = (struct ma_rates *)run;
+        if (!run) return e;
+        r->across = rate_runs(&rates->_map->across[0], (struct ma_run *)(r + 1));
+        r->down = rate_runs(&rates->_map->down, (struct ma_run *)(r + 1) + r->across);
+        r->h = (struct ma_cmd){MA_RATES, (uint32_t)(sizeof *r + (r->across + r->down) * sizeof *run)};
+        [self put:r size:r->h.len];
+        free(run);
+    }
     return e;
 }
 - (void)act:(int)kind event:(id)e value:(uint64_t)v {
@@ -2248,6 +2267,8 @@ RAVYN_RESOLVE_FALLBACK
 - (BOOL)supportsFamily:(NSInteger)f { return f == 3001 || (f == 2002 && app_webgl()); }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { (void)f; return NO; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || n == 2 || n == 4; }
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)n { return n == 1; }
+- (id)newRasterizationRateMapWithDescriptor:(id)d { return app_rate_map(self, d); }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsCounterSampling:(NSUInteger)p { (void)p; return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
@@ -2313,9 +2334,9 @@ RAVYN_RESOLVE_FALLBACK
 - (NSUInteger)maxVertexBuffers { return MA_BUFS; }
 - (NSUInteger)maxFragmentBuffers { return MA_BUFS; }
 - (NSUInteger)maxComputeBuffers { return MA_BUFS; }
-- (NSUInteger)maxVertexTextures { return MA_TEXS; }
-- (NSUInteger)maxFragmentTextures { return MA_TEXS; }
-- (NSUInteger)maxComputeTextures { return MA_TEXS; }
+- (NSUInteger)maxVertexTextures { return MA_ALL_TEXS; }
+- (NSUInteger)maxFragmentTextures { return MA_ALL_TEXS; }
+- (NSUInteger)maxComputeTextures { return MA_ALL_TEXS; }
 - (NSUInteger)maxVertexSamplers { return MA_SMPS; }
 - (NSUInteger)maxFragmentSamplers { return MA_SMPS; }
 - (NSUInteger)maxComputeSamplers { return MA_SMPS; }

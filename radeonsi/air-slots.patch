@@ -666,10 +666,20 @@ index b879fde..7310293 100644
           pipe->delete_sampler_state(pipe, render->frag_own_sampler[i]);
        if (render->vert_own_sampler[i])
 diff --git a/air_to_nir.c b/air_to_nir.c
-index 6951b62..5e88a18 100644
+index 187f23d..a7085a9 100644
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
-@@ -4755,11 +4755,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+@@ -4697,7 +4697,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+          if (index >= 32)
+             return air_error(c, "interface: a threadgroup buffer at index %u",
+                              (unsigned)index);
+-         c->info->threadgroup_buffers |= 1u << index;
++         if (md_key(node, "air.arg_unused") < 0) /* else the app needs no length for it: MPS's max pooling */
++            c->info->threadgroup_buffers |= 1u << index;
+          break;
+       default:
+          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
+@@ -4757,11 +4758,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        uint64_t index = 0, span = 1;
        int tli = md_key(node, "air.location_index");
        if (tli >= 0) {
@@ -686,7 +696,7 @@ index 6951b62..5e88a18 100644
        bool sample = md_key(node, "air.sample") >= 0;
        /* a read_write texture is read too: an image view without READ access reads zeros
         * (softpipe), which is what every texture<..., access::read_write> read() returned */
-@@ -4774,9 +4776,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+@@ -4776,9 +4779,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
           .is_image = write,
        };
        /* an array<texture2d<...>, N> is N bindings from index on, each a resource of its own */
@@ -702,7 +712,7 @@ index 6951b62..5e88a18 100644
        c->params[param] = air_val_ptr(c, p);
        return true;
     }
-@@ -6501,17 +6506,21 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+@@ -6508,17 +6514,21 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
     }
  }
  
@@ -729,7 +739,7 @@ index 6951b62..5e88a18 100644
  }
  
  /* Another slot for the image at slot `of` (nir_air.h, air_resource.alias), the next one past
-@@ -6529,7 +6538,7 @@ air_image_alias(struct air_ctx *c, unsigned of)
+@@ -6536,7 +6546,7 @@ air_image_alias(struct air_ctx *c, unsigned of)
           src = r;
     }
     next = free_image_slot(c, next);
@@ -738,7 +748,7 @@ index 6951b62..5e88a18 100644
        air_error(c, "intrinsic: a write of image %u at another mip level, with %s", of,
                  src ? "no texture slot left for a second view of it" : "no image there");
        return NULL;
-@@ -6558,7 +6567,7 @@ air_target_slot(struct air_ctx *c, unsigned target, bool raw)
+@@ -6565,7 +6575,7 @@ air_target_slot(struct air_ctx *c, unsigned target, bool raw)
           next = MAX2(next, r->index + 1);
     }
     next = free_image_slot(c, next);
@@ -747,7 +757,7 @@ index 6951b62..5e88a18 100644
        air_error(c, "interface: no texture slot left for color attachment %u", target);
        return ~0u;
     }
-@@ -8965,12 +8974,14 @@ run_static_initializers(struct air_ctx *c)
+@@ -8972,12 +8982,14 @@ run_static_initializers(struct air_ctx *c)
   * not a constant counts as a store to every buffer.
   */
  /* Which textures, images and samplers the shader as translated actually reaches (nir_air.h,
@@ -766,7 +776,7 @@ index 6951b62..5e88a18 100644
  
     nir_foreach_function_impl(impl, nir) {
        nir_foreach_block(block, impl) {
-@@ -8978,15 +8989,14 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
+@@ -8985,15 +8997,14 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
              if (instr->type == nir_instr_type_tex) {
                 nir_tex_instr *t = nir_instr_as_tex(instr);
                 if (nir_tex_instr_src_index(t, nir_tex_src_texture_deref) >= 0 ||
@@ -790,7 +800,7 @@ index 6951b62..5e88a18 100644
                    samp |= 1ull << t->sampler_index;
                 continue;
              }
-@@ -8997,24 +9007,29 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
+@@ -9004,24 +9015,29 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
              if (strncmp(iname, "image_", 6) && strncmp(iname, "bindless_image_", 15))
                 continue;
              if (!strncmp(iname, "bindless_", 9) || !nir_src_is_const(intr->src[0]) ||
@@ -830,7 +840,7 @@ index 6951b62..5e88a18 100644
  
     /* An inline sampler goes after the API's samplers (plan_globals), and RenderBox's uber
      * shaders declare all sixteen of those: its own samplers came out at 16 and up, past the
-@@ -9052,6 +9067,162 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
+@@ -9059,6 +9075,162 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
        }
        r->index = to;
     }
@@ -993,7 +1003,7 @@ index 6951b62..5e88a18 100644
  }
  
  static void
-@@ -9854,12 +10025,14 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+@@ -9861,12 +10033,14 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
           break;
        case AIR_RESOURCE_TEXTURE:
           c.nir->info.num_textures = MAX2(c.nir->info.num_textures, r->index + 1);
@@ -1011,7 +1021,7 @@ index 6951b62..5e88a18 100644
              c.nir->info.num_textures = MAX2(c.nir->info.num_textures, r->index + 1);
              BITSET_SET(c.nir->info.textures_used, r->index);
           }
-@@ -10090,8 +10263,9 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
+@@ -10097,8 +10271,9 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
        }
        info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
        air_find_written_buffers(c.nir, info);
@@ -1022,7 +1032,7 @@ index 6951b62..5e88a18 100644
     }
     ralloc_free(ctx);
     /* What the passes above removed -- the callees before inlining, the code the function constants
-@@ -10503,7 +10677,7 @@ reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last)
+@@ -10510,7 +10685,7 @@ reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last)
     int li = md_key(d, "air.location_index");
     if (li >= 0) {
        md_int_or_eval(r->c, d, li + 1, &index);

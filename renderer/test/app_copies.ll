@@ -1035,6 +1035,37 @@ define i32 @less(i32 %i) {
 !522 = !{!524}
 !523 = !{!"air.visible_output", !"air.arg_type_name", !"uint"}
 !524 = !{i32 0, !"air.visible_input", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+;;; turns
+define void @turns(ptr addrspace(1) %o, i32 %i) {
+  %n = zext i32 %i to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %n
+  %low = trunc i32 %i to i1
+  br i1 %low, label %b, label %a
+a:
+  %ar = phi i32 [ 0, %0 ], [ %bn, %b ]
+  %av = phi i32 [ 1, %0 ], [ %bw, %b ]
+  %aw = shl i32 %av, 1
+  %an = add i32 %ar, 1
+  %ad = icmp uge i32 %an, %i
+  br i1 %ad, label %done, label %b
+b:
+  %br = phi i32 [ 0, %0 ], [ %an, %a ]
+  %bv = phi i32 [ 1, %0 ], [ %aw, %a ]
+  %bw = add i32 %bv, 3
+  %bn = add i32 %br, 1
+  %bd = icmp uge i32 %bn, %i
+  br i1 %bd, label %done, label %a
+done:
+  %x = phi i32 [ %aw, %a ], [ %bw, %b ]
+  store i32 %x, ptr addrspace(1) %p, align 4
+  ret void
+}
+!air.kernel = !{!530}
+!530 = !{ptr @turns, !531, !532}
+!531 = !{}
+!532 = !{!533, !534}
+!533 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!534 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 
 ;;; slots
 @_ZL1N = internal unnamed_addr addrspace(2) global i32 undef, align 4
