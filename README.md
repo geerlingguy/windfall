@@ -69,7 +69,7 @@ Other cards may work but are not yet verified.
 | Metal textures | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Metal graphics in apps <sup>3</sup> | Untested | Untested | ✅ | ✅ | ✅ |
 | Metal ray tracing in apps <sup>4</sup> | Untested | Untested | Untested | Untested | ✅ |
-| Metal mesh shaders in apps | – | – | Untested | Untested | ✅ |
+| Metal mesh shaders in apps | – | – | Untested | ✅ | Untested |
 | **Video** | | | | | |
 | Hardware video encoder (VCE on Polaris, VCN on newer cards) <sup>5</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
 | Hardware video decoder (UVD on Polaris, VCN on newer cards) <sup>5</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
