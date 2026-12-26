@@ -1,0 +1,90 @@
+--- a/src/gallium/drivers/radeonsi/si_state.c
++++ b/src/gallium/drivers/radeonsi/si_state.c
+@@ -872,6 +872,7 @@
+ 
+    rs->scissor_enable = state->scissor;
+    rs->clip_halfz = state->clip_halfz;
++   rs->depth_clamp = state->depth_clamp;
+    rs->two_side = state->light_twoside;
+    rs->multisample_enable = state->multisample;
+    rs->clip_plane_enable = state->clip_plane_enable;
+@@ -1237,7 +1238,7 @@
+    else if (sctx->current_rast_prim == MESA_PRIM_POINTS)
+       si_set_clip_discard_distance(sctx, rs->max_point_size);
+ 
+-   if (old_rs->clip_halfz != rs->clip_halfz)
++   if (old_rs->clip_halfz != rs->clip_halfz || old_rs->depth_clamp != rs->depth_clamp)
+       si_mark_atom_dirty(sctx, &sctx->atoms.s.viewports);
+ 
+    if (old_rs->clip_plane_enable != rs->clip_plane_enable ||
+--- a/src/gallium/drivers/radeonsi/si_state.h
++++ b/src/gallium/drivers/radeonsi/si_state.h
+@@ -98,6 +98,7 @@
+    unsigned rasterizer_discard : 1;
+    unsigned scissor_enable : 1;
+    unsigned clip_halfz : 1;
++   unsigned depth_clamp : 1;
+    unsigned polygon_mode_is_lines : 1;
+    unsigned polygon_mode_is_points : 1;
+    unsigned perpendicular_end_caps : 1;
+--- a/src/gallium/drivers/radeonsi/si_state_viewport.c
++++ b/src/gallium/drivers/radeonsi/si_state_viewport.c
+@@ -461,7 +461,8 @@
+       gfx6_emit_one_viewport(ctx, &states[i]);
+ }
+ 
+-static inline void si_viewport_zmin_zmax(const struct pipe_viewport_state *vp, bool halfz,
++static inline void si_viewport_zmin_zmax(const struct si_context *ctx,
++                                         const struct pipe_viewport_state *vp, bool halfz,
+                                          bool window_space_position, float *zmin, float *zmax)
+ {
+    if (window_space_position) {
+@@ -469,6 +470,12 @@
+       *zmax = 1;
+       return;
+    }
++   /* Without depth clamping, Metal keeps the depths that a bias or a shader puts outside the viewport's range */
++   if (!ctx->queued.named.rasterizer->depth_clamp) {
++      *zmin = 0;
++      *zmax = 1;
++      return;
++   }
+    util_viewport_zmin_zmax(vp, halfz, zmin, zmax);
+ }
+ 
+@@ -482,7 +489,7 @@
+ 
+    /* The simple case: Only 1 viewport is active. */
+    if (!ctx->vs_writes_viewport_index) {
+-      si_viewport_zmin_zmax(&states[0], clip_halfz, window_space, &zmin, &zmax);
++      si_viewport_zmin_zmax(ctx, &states[0], clip_halfz, window_space, &zmin, &zmax);
+ 
+       radeon_begin(cs);
+       radeon_set_context_reg_seq(R_0282D0_PA_SC_VPORT_ZMIN_0, 2);
+@@ -498,7 +505,7 @@
+    radeon_begin(cs);
+    radeon_set_context_reg_seq(R_0282D0_PA_SC_VPORT_ZMIN_0, SI_MAX_VIEWPORTS * 2);
+    for (unsigned i = 0; i < SI_MAX_VIEWPORTS; i++) {
+-      si_viewport_zmin_zmax(&states[i], clip_halfz, window_space, &zmin, &zmax);
++      si_viewport_zmin_zmax(ctx, &states[i], clip_halfz, window_space, &zmin, &zmax);
+       radeon_emit(fui(zmin));
+       radeon_emit(fui(zmax));
+    }
+@@ -521,7 +528,7 @@
+ 
+    /* The simple case: Only 1 viewport is active. */
+    if (!ctx->vs_writes_viewport_index) {
+-      si_viewport_zmin_zmax(&states[0], clip_halfz, window_space, &zmin, &zmax);
++      si_viewport_zmin_zmax(ctx, &states[0], clip_halfz, window_space, &zmin, &zmax);
+ 
+       radeon_begin(cs);
+       radeon_set_context_reg_seq(R_02843C_PA_CL_VPORT_XSCALE, 8);
+@@ -544,7 +551,7 @@
+    radeon_set_context_reg_seq(R_02843C_PA_CL_VPORT_XSCALE, SI_MAX_VIEWPORTS * 8);
+ 
+    for (unsigned i = 0; i < SI_MAX_VIEWPORTS; i++) {
+-      si_viewport_zmin_zmax(&states[i], clip_halfz, window_space, &zmin, &zmax);
++      si_viewport_zmin_zmax(ctx, &states[i], clip_halfz, window_space, &zmin, &zmax);
+ 
+       radeon_emit(fui(states[i].scale[0]));
+       radeon_emit(fui(states[i].translate[0]));

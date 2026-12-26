@@ -1,0 +1,152 @@
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_compute.c b/src/gallium/drivers/radeonsi/gfx/si_compute.c
+--- a/src/gallium/drivers/radeonsi/gfx/si_compute.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_compute.c
+@@ -258,21 +258,25 @@ bool si_setup_compute_scratch_buffer(struct si_screen *screen,
+                                      unsigned max_scratch_bytes_per_wave)
+ {
+    uint64_t scratch_bo_size = *scratch_buffer ? (*scratch_buffer)->b.b.width0 : 0;
+-   uint64_t scratch_needed = (uint64_t)max_scratch_bytes_per_wave * screen->info.max_scratch_waves;
++   const unsigned waves = si_scratch_waves(screen, max_scratch_bytes_per_wave);
++   uint64_t scratch_needed = (uint64_t)max_scratch_bytes_per_wave * waves;
+    assert(scratch_needed);
+ 
+-   if (scratch_bo_size < scratch_needed) {
+-      si_resource_reference(scratch_buffer, NULL);
+-
+-      *scratch_buffer =
++   if (!si_scratch_fits(screen, max_scratch_bytes_per_wave))
++      return false;
++   if (scratch_bo_size < scratch_needed ||
++       (waves < screen->info.max_scratch_waves && scratch_bo_size != scratch_needed)) {
++      struct si_resource *bigger =
+          si_aligned_buffer_create(&screen->b,
+                                   PIPE_RESOURCE_FLAG_UNMAPPABLE | SI_RESOURCE_FLAG_DRIVER_INTERNAL |
+                                   SI_RESOURCE_FLAG_DISCARDABLE,
+                                   PIPE_USAGE_DEFAULT,
+                                   scratch_needed, screen->info.pte_fragment_size);
+ 
+-      if (!*scratch_buffer)
++      if (!bigger)
+          return false;
++      si_resource_reference(scratch_buffer, NULL);
++      *scratch_buffer = bigger;
+    }
+ 
+    /* Set the scratch address in the shader binary. */
+@@ -336,14 +340,19 @@ static bool si_switch_compute_shader(struct si_context *sctx, struct si_compute
+       if (!sctx->screen->info.has_scratch_base_registers)
+          simple_mtx_lock(&shader->selector->mutex);
+ 
++      const unsigned seen = sctx->max_seen_compute_scratch_bytes_per_wave;
+       /* Update max_seen_compute_scratch_bytes_per_wave and compute_tmpring_size. */
+       si_get_scratch_tmpring_size(sctx, config->scratch_bytes_per_wave, true,
+                                   &sctx->compute_tmpring_size);
+ 
+       if (!si_setup_compute_scratch_buffer(sctx->screen, shader,
+                                            &sctx->compute_scratch_buffer,
+-                                           sctx->max_seen_compute_scratch_bytes_per_wave))
++                                           sctx->max_seen_compute_scratch_bytes_per_wave)) {
++         /* Only this dispatch is left out, not each one after it that uses less memory */
++         sctx->max_seen_compute_scratch_bytes_per_wave = seen;
++         si_get_scratch_tmpring_size(sctx, 0, true, &sctx->compute_tmpring_size);
+          return false;
++      }
+ 
+       radeon_add_to_buffer_list(sctx, &sctx->gfx_cs, sctx->compute_scratch_buffer,
+                                 RADEON_USAGE_READWRITE | RADEON_PRIO_SCRATCH_BUFFER);
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c b/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c
+--- a/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c
+@@ -497,7 +497,7 @@ static void si_set_task_tmpring_size(struct si_context *sctx, unsigned bytes_per
+       MAX2(sctx->max_seen_task_scratch_bytes_per_wave, bytes_per_wave);
+ 
+    ac_get_scratch_tmpring_size(&sctx->screen->info,
+-                               sctx->screen->info.max_scratch_waves,
++                               si_scratch_waves(sctx->screen, sctx->max_seen_task_scratch_bytes_per_wave),
+                                sctx->max_seen_task_scratch_bytes_per_wave,
+                                &sctx->task_tmpring_size);
+ }
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+--- a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
++++ b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+@@ -3933,25 +3933,35 @@ static bool si_update_scratch_relocs(struct si_context *sctx)
+ 
+ bool si_update_spi_tmpring_size(struct si_context *sctx, unsigned bytes)
+ {
++   const unsigned seen = sctx->max_seen_scratch_bytes_per_wave;
+    unsigned spi_tmpring_size;
+    si_get_scratch_tmpring_size(sctx, bytes, false, &spi_tmpring_size);
+ 
+-   unsigned scratch_needed_size = sctx->max_seen_scratch_bytes_per_wave *
+-                                  sctx->screen->info.max_scratch_waves;
++   const unsigned waves = si_scratch_waves(sctx->screen, sctx->max_seen_scratch_bytes_per_wave);
++   uint64_t scratch_needed_size = (uint64_t)sctx->max_seen_scratch_bytes_per_wave * waves;
++   if (!si_scratch_fits(sctx->screen, sctx->max_seen_scratch_bytes_per_wave)) {
++      sctx->max_seen_scratch_bytes_per_wave = seen;
++      return false;
++   }
+ 
+    if (scratch_needed_size > 0) {
+-      if (!sctx->scratch_buffer || scratch_needed_size > sctx->scratch_buffer->b.b.width0) {
++      if (!sctx->scratch_buffer || scratch_needed_size > sctx->scratch_buffer->b.b.width0 ||
++          (waves < sctx->screen->info.max_scratch_waves && scratch_needed_size != sctx->scratch_buffer->b.b.width0)) {
+          /* Create a bigger scratch buffer */
+-         si_resource_reference(&sctx->scratch_buffer, NULL);
+-
+-         sctx->scratch_buffer = si_aligned_buffer_create(
++         struct si_resource *bigger = si_aligned_buffer_create(
+             &sctx->screen->b,
+             PIPE_RESOURCE_FLAG_UNMAPPABLE | SI_RESOURCE_FLAG_DRIVER_INTERNAL |
+             SI_RESOURCE_FLAG_DISCARDABLE,
+             PIPE_USAGE_DEFAULT, scratch_needed_size,
+             sctx->screen->info.pte_fragment_size);
+-         if (!sctx->scratch_buffer)
++         if (!bigger) {
++            /* Only this draw is left out, not each one after it that uses less memory */
++            sctx->max_seen_scratch_bytes_per_wave = seen;
+             return false;
++         }
++         si_resource_reference(&sctx->scratch_buffer, NULL);
++         sctx->scratch_buffer = bigger;
++         si_mark_atom_dirty(sctx, &sctx->atoms.s.scratch_state);
+       }
+ 
+       if (!sctx->screen->info.has_scratch_base_registers && !si_update_scratch_relocs(sctx))
+@@ -4587,9 +4597,9 @@ si_get_scratch_tmpring_size(struct si_context *sctx, unsigned bytes_per_wave,
+    }
+ 
+    /* TODO: We could decrease WAVES to make the whole buffer fit into the infinity cache. */
+-   ac_get_scratch_tmpring_size(&sctx->screen->info, sctx->screen->info.max_scratch_waves,
+-                               is_compute ? sctx->max_seen_compute_scratch_bytes_per_wave
+-                                          : sctx->max_seen_scratch_bytes_per_wave,
++   const unsigned most = is_compute ? sctx->max_seen_compute_scratch_bytes_per_wave
++                                    : sctx->max_seen_scratch_bytes_per_wave;
++   ac_get_scratch_tmpring_size(&sctx->screen->info, si_scratch_waves(sctx->screen, most), most,
+                                spi_tmpring_size);
+ }
+ 
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.h b/src/gallium/drivers/radeonsi/si_pipe.h
+--- a/src/gallium/drivers/radeonsi/si_pipe.h
++++ b/src/gallium/drivers/radeonsi/si_pipe.h
+@@ -1439,6 +1439,21 @@ void si_gfx_clear_render_target(struct pipe_context *ctx, struct pipe_surface *d
+ void si_init_clear_functions(struct si_context *sctx);
+ 
+ /* si_compute.c */
++/* Windfall: waves that may have scratch memory at once. Past 1 GB for all of them, only as many as one threadgroup
++ * on each shader engine needs: a buffer's size is a 32-bit number here, and past 4 GB its rest hung the card. */
++static inline unsigned si_scratch_waves(const struct si_screen *screen, uint64_t bytes_per_wave)
++{
++   const unsigned all = screen->info.max_scratch_waves, few = MIN2(all, 32 * screen->info.max_se);
++   return bytes_per_wave * all > 1u << 30 ? few : all;
++}
++
++/* The register for the size of one wave's memory has 13 bits of KB, or 15 (GFX11) or 18 (GFX12) of 256 bytes. */
++static inline bool si_scratch_fits(const struct si_screen *screen, uint64_t bytes_per_wave)
++{
++   return bytes_per_wave <= (screen->info.gfx_level >= GFX12 ? 0x3ffff * 256u : 0x1fff * 1024u) &&
++          bytes_per_wave * si_scratch_waves(screen, bytes_per_wave) <= UINT32_MAX;
++}
++
+ bool si_setup_compute_scratch_buffer(struct si_screen *screen,
+                                      struct si_shader *shader,
+                                      struct si_resource **scratch_buffer,

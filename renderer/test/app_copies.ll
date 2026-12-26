@@ -13,6 +13,11 @@
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
 ;   struct In { float4 p [[attribute(0)]]; };
 ;   vertex float4 fetch(In v [[stage_in]]) { return v.p; }
+;   struct Node { device Node *next; uint value, seen; };
+;   kernel void chain(device Node *constant *heads [[buffer(0)]], device uint *o [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+;     uint sum = heads[i] ? 0 : 7; for (device Node *p = heads[i]; p; p = p->next) p->seen = sum = sum * 10 + p->value; o[i] = sum; }
+; kept: threads 0 to 3 keep a generic pointer, into threadgroup memory for even ones and to the device word k[i + 8] for odd ones, in k[i];
+;   after a barrier each adds 10 to what its right neighbor's pointer reaches, and o[i] is what that held, plus 100 if it is threadgroup memory
 ; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture, b[9] entry b[18] of a constant table
 ;   struct Px { half4 c [[color(0)]]; };
 ;   kernel void tile(imageblock<Px> t, ushort2 p [[thread_position_in_threadgroup]]) { Px v = t.read(p); v.c.rgb *= 0.5; t.write(v, p); }
@@ -1123,6 +1128,39 @@ done:
 !533 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
 !534 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 
+;;; chain
+define void @chain(ptr addrspace(2) %heads, ptr addrspace(1) %o, i32 %i) {
+  %n = zext i32 %i to i64
+  %h = getelementptr inbounds ptr addrspace(1), ptr addrspace(2) %heads, i64 %n
+  %first = load ptr addrspace(1), ptr addrspace(2) %h, align 8
+  %none = icmp eq ptr addrspace(1) %first, null
+  br i1 %none, label %done, label %node
+node:
+  %p = phi ptr addrspace(1) [ %first, %0 ], [ %next, %node ]
+  %sum = phi i32 [ 0, %0 ], [ %more, %node ]
+  %vp = getelementptr inbounds i8, ptr addrspace(1) %p, i64 8
+  %v = load i32, ptr addrspace(1) %vp, align 8
+  %tens = mul i32 %sum, 10
+  %more = add i32 %tens, %v
+  %seen = getelementptr inbounds i8, ptr addrspace(1) %p, i64 12
+  store i32 %more, ptr addrspace(1) %seen, align 4
+  %next = load ptr addrspace(1), ptr addrspace(1) %p, align 8
+  %end = icmp eq ptr addrspace(1) %next, null
+  br i1 %end, label %done, label %node
+done:
+  %x = phi i32 [ 7, %0 ], [ %more, %node ]
+  %w = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %n
+  store i32 %x, ptr addrspace(1) %w, align 4
+  ret void
+}
+!air.kernel = !{!540}
+!540 = !{ptr @chain, !541, !542}
+!541 = !{}
+!542 = !{!543, !544, !545}
+!543 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"void", !"air.arg_name", !"heads"}
+!544 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!545 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+
 ;;; slots
 @_ZL1N = internal unnamed_addr addrspace(2) global i32 undef, align 4
 @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @_GLOBAL__sub_I_slots.metal, ptr null }]
@@ -1178,3 +1216,44 @@ define void @far(ptr addrspace(1) %none, ptr addrspace(1) %in, ptr addrspace(1) 
 !13 = !{i32 0, !"air.texture", !"air.location_index", i32 127, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"none"}
 !14 = !{i32 1, !"air.texture", !"air.location_index", i32 64, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"in"}
 !15 = !{i32 2, !"air.texture", !"air.location_index", i32 100, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<uint, write>", !"air.arg_name", !"out"}
+
+;;; kept
+@held = internal unnamed_addr addrspace(3) global [4 x i32] undef, align 4
+declare void @air.wg.barrier(i32, i32)
+declare i1 @air.is_threadgroup_pointer(ptr addrspace(8))
+declare i32 @air.atomic.generic.add.u.i32(ptr addrspace(8), i32, i32, i32, i1)
+define void @kept(ptr addrspace(1) %k, ptr addrspace(1) %o, i32 %i) {
+  %n = zext i32 %i to i64
+  %own = getelementptr inbounds [4 x i32], ptr addrspace(3) @held, i64 0, i64 %n
+  %v = add i32 %i, 5
+  store i32 %v, ptr addrspace(3) %own, align 4
+  %far = add i64 %n, 8
+  %word = getelementptr inbounds i64, ptr addrspace(1) %k, i64 %far
+  %a = addrspacecast ptr addrspace(3) %own to ptr addrspace(8)
+  %b = addrspacecast ptr addrspace(1) %word to ptr addrspace(8)
+  %odd = and i32 %i, 1
+  %even = icmp eq i32 %odd, 0
+  %p = select i1 %even, ptr addrspace(8) %a, ptr addrspace(8) %b
+  %at = getelementptr inbounds ptr addrspace(8), ptr addrspace(1) %k, i64 %n
+  store ptr addrspace(8) %p, ptr addrspace(1) %at, align 8
+  call void @air.wg.barrier(i32 3, i32 1)
+  %r = add i32 %i, 1
+  %m = and i32 %r, 3
+  %w = zext i32 %m to i64
+  %from = getelementptr inbounds ptr addrspace(8), ptr addrspace(1) %k, i64 %w
+  %q = load ptr addrspace(8), ptr addrspace(1) %from, align 8
+  %old = call i32 @air.atomic.generic.add.u.i32(ptr addrspace(8) %q, i32 10, i32 0, i32 2, i1 true)
+  %is = call i1 @air.is_threadgroup_pointer(ptr addrspace(8) %q)
+  %more = select i1 %is, i32 100, i32 0
+  %x = add i32 %old, %more
+  %out = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %n
+  store i32 %x, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!540}
+!540 = !{ptr @kept, !541, !542}
+!541 = !{}
+!542 = !{!543, !544, !545}
+!543 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"k"}
+!544 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!545 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}

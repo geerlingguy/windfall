@@ -41,6 +41,22 @@ python3 cases.py report ~/m2v/src ~/m2v/runs/AppDevice-simple
 
 Use another `--out` folder for each device and build. The same command again runs only the cases that haven't finished.
 
+### The conformance suite
+
+metal2vulkan also has about 3,550 Metal programs with what an M3 Max answered: passes, copies, textures, samplers and
+indirect commands, not only shaders. This runs them, without Xcode, in `~/m2v/conformance`:
+
+```sh
+./conformance.sh AppDevice ~/m2v/conformance-app.tsv
+```
+
+It prints how many cases ended with each verdict, and writes one line for each case. `exact`, `announced` (a difference
+the suite allows) and `skipped` are fine. `divergent` is another result, `refused` an error. `fault` and `ended` stopped
+the program, which goes on with the next case. After a `hang` the run stops: check the card first, then give the same
+command again. On a Pi, run `sudo windfall apps conformance` first, and `sudo windfall apps off` afterwards.
+
+### Groups of the older cases
+
 | Group | Cases | What they are |
 |---|---:|---|
 | `simple` | 289 | Compute with buffers only, no loops |
