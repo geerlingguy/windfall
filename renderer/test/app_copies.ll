@@ -905,6 +905,8 @@ declare float @air.fast_atan2.f32(float, float)
 declare float @air.fast_fmod.f32(float, float)
 declare float @air.sign.f32(float)
 declare half @air.sin.f16(half)
+declare half @air.powr.f16(half, half)
+declare float @air.mix.f32(float, float, float)
 declare float @air.fast_tanpi.f32(float)
 declare float @air.fast_sinpi.f32(float)
 declare float @air.round.f32(float)
@@ -1005,6 +1007,15 @@ define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
   %r18 = fdiv float %e2, %e3
   %o18 = getelementptr inbounds float, ptr addrspace(1) %o, i64 18
   store float %r18, ptr addrspace(1) %o18, align 4
+  %s5 = fptrunc float 1.0e+01 to half
+  %s6 = fptrunc float %x1 to half
+  %s7 = call half @air.powr.f16(half %s5, half %s6)
+  %r19 = fpext half %s7 to float
+  %o19 = getelementptr inbounds float, ptr addrspace(1) %o, i64 19
+  store float %r19, ptr addrspace(1) %o19, align 4
+  %r20 = call float @air.mix.f32(float %e2, float %e3, float %y2)
+  %o20 = getelementptr inbounds float, ptr addrspace(1) %o, i64 20
+  store float %r20, ptr addrspace(1) %o20, align 4
   ret void
 }
 !air.kernel = !{!10}
