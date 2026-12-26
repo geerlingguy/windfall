@@ -1,22 +1,22 @@
 /*
  * SPDX-License-Identifier: MIT
- * ASTC, ETC2 and EAC textures for apps. AMD's cards can't read them, so the renderer keeps them as plain texels and Mesa's
- * decoders unpack the blocks as they arrive. Not here: ASTC's HDR formats, and reading the blocks back. Included by
- * malum_appd.c.
+ * ASTC, ETC2 and EAC textures for apps. AMD's cards can't read them, so the renderer keeps them as plain texels and unpacks
+ * the blocks as they arrive, ETC2 and EAC with Mesa's decoder. Not here: reading the blocks back. Included by malum_appd.c.
  */
-#include "util/texcompress_astc.h"
+#include "malum_app_astc.h"
+#include "util/format/u_formats.h"
 /* util/texcompress_etc.h in new versions of Mesa, main/texcompress_etc.h in older ones (renderer/etc2.c) */
 void _mesa_unpack_etc2_format(uint8_t *dst_row, unsigned dst_stride, const uint8_t *src_row, unsigned src_stride,
                               unsigned src_width, unsigned src_height, enum pipe_format format, bool bgra);
 
 #define BLOCKS_BAND (1u << 20)   /* texels decoded at a time */
-#define BLOCKS_THREADS 4u        /* 30 to 50 million texels a second each: a fifth of a second for 2048x2048 with one */
+#define BLOCKS_THREADS 4u        /* 30 to 200 million texels a second each */
 #define BLOCKS_FEW (1u << 16)    /* so many texels need only one */
 
 /* The format that stands in for one of blocks, or 0 for any other format */
 static uint32_t blocks_plain(uint32_t format) {
     struct ma_block b;
-    if (format < 170 || format > 218 || !ma_compressed(format, &b)) return 0;
+    if (format < 170 || !ma_compressed(format, &b)) return 0;
     switch (format) {
     case 170: return 20; /* R16Unorm */
     case 172: return 22; /* R16Snorm */
@@ -24,7 +24,7 @@ static uint32_t blocks_plain(uint32_t format) {
     case 176: return 62; /* RG16Snorm */
     case 179: case 181: case 183: return 71; /* RGBA8Unorm_sRGB */
     }
-    return format >= 186 && format < 204 ? 71 : 70;
+    return format >= 222 ? 115 /* RGBA16Float */ : format >= 186 && format < 204 ? 71 : 70;
 }
 static enum pipe_format blocks_pipe(uint32_t format) {
     static const enum pipe_format etc[14] = {
@@ -32,27 +32,36 @@ static enum pipe_format blocks_pipe(uint32_t format) {
         [6] = PIPE_FORMAT_ETC2_RG11_SNORM, [8] = PIPE_FORMAT_ETC2_RGBA8, [9] = PIPE_FORMAT_ETC2_SRGBA8,
         [10] = PIPE_FORMAT_ETC2_RGB8, [11] = PIPE_FORMAT_ETC2_SRGB8, [12] = PIPE_FORMAT_ETC2_RGB8A1,
         [13] = PIPE_FORMAT_ETC2_SRGB8A1};
-    static const enum pipe_format astc[15] = {
-        PIPE_FORMAT_ASTC_4x4, PIPE_FORMAT_ASTC_5x4, PIPE_FORMAT_ASTC_5x5, PIPE_FORMAT_ASTC_6x5, PIPE_FORMAT_ASTC_6x6,
-        PIPE_FORMAT_NONE, PIPE_FORMAT_ASTC_8x5, PIPE_FORMAT_ASTC_8x6, PIPE_FORMAT_ASTC_8x8, PIPE_FORMAT_ASTC_10x5,
-        PIPE_FORMAT_ASTC_10x6, PIPE_FORMAT_ASTC_10x8, PIPE_FORMAT_ASTC_10x10, PIPE_FORMAT_ASTC_12x10, PIPE_FORMAT_ASTC_12x12};
-    if (format < 186) return etc[format - 170];
-    const enum pipe_format f = astc[(format - 186) % 18];
-    return format < 204 ? util_format_srgb(f) : f;
+    return format < 186 ? etc[format - 170] : PIPE_FORMAT_NONE; /* none: ASTC */
 }
 struct blocks_part {
     uint8_t *to;
     const uint8_t *from;
     uint64_t row;
-    uint32_t w, h, texel;
-    enum pipe_format format;
+    uint32_t w, h, texel, format;
 };
 static void *blocks_part(void *v) {
     const struct blocks_part *p = v;
-    if (util_format_is_etc(p->format))
-        _mesa_unpack_etc2_format(p->to, p->w * p->texel, p->from, (unsigned)p->row, p->w, p->h, p->format, false);
-    else
-        _mesa_unpack_astc_2d_ldr(p->to, p->w * 4, p->from, (unsigned)p->row, p->w, p->h, p->format);
+    if (blocks_pipe(p->format)) {
+        _mesa_unpack_etc2_format(p->to, p->w * p->texel, p->from, (unsigned)p->row, p->w, p->h, blocks_pipe(p->format), false);
+        return NULL;
+    }
+    const int profile = p->format >= 222 ? ASTC_HDR : p->format < 204 ? ASTC_SRGB : ASTC_LDR;
+    struct ma_block b;
+    ma_compressed(p->format, &b);
+    for (uint32_t y = 0; y < p->h; y += b.h)
+        for (uint32_t x = 0; x < p->w; x += b.w) {
+            uint16_t texels[12 * 12 * 4];
+            const uint32_t w = p->w - x < b.w ? p->w - x : b.w, h = p->h - y < b.h ? p->h - y : b.h;
+            astc_block(p->from + y / b.h * p->row + x / b.w * 16, b.w, b.h, profile, texels);
+            for (uint32_t i = 0; i < h; i++) {
+                const uint16_t *in = texels + 4 * i * b.w;
+                uint8_t *out = p->to + ((size_t)(y + i) * p->w + x) * p->texel;
+                if (profile == ASTC_HDR) memcpy(out, in, w * 8);
+                else if (profile == ASTC_SRGB) for (uint32_t c = 0; c < 4 * w; c++) out[c] = (uint8_t)in[c];
+                else for (uint32_t c = 0; c < 4 * w; c++) out[c] = (uint8_t)((in[c] * 255u + 32767) / 65535);
+            }
+        }
     return NULL;
 }
 /* w x h texels from blocks of bh rows, shared between threads */
@@ -65,7 +74,7 @@ static void blocks_decode(uint8_t *to, const uint8_t *from, uint64_t row, uint32
     for (uint32_t i = 0; i < parts; i++) {
         const uint32_t y = down * i / parts, next = down * (i + 1) / parts;
         p[i] = (struct blocks_part){to + (size_t)w * texel * y * bh, from + y * row, row, w,
-                                    (i + 1 == parts ? h : next * bh) - y * bh, texel, blocks_pipe(format)};
+                                    (i + 1 == parts ? h : next * bh) - y * bh, texel, format};
         runs[i] = i + 1 < parts && !pthread_create(&t[i], NULL, blocks_part, &p[i]);
         if (!runs[i]) blocks_part(&p[i]);
     }
@@ -77,7 +86,7 @@ static int blocks_write(struct obj *t, uint32_t level, uint32_t slice, const uin
                         const uint8_t *src, uint64_t row, uint64_t image, uint64_t room) {
     struct ma_block b;
     ma_compressed(t->blocks, &b);
-    const uint32_t texel = t->shape.pixel_format < 60 ? 2 : 4;
+    const uint32_t texel = t->shape.pixel_format < 60 ? 2 : t->shape.pixel_format == 115 ? 8 : 4;
     if (level >= t->shape.mip_levels) return bad("no such level");
     const uint32_t w = t->shape.width >> level ? t->shape.width >> level : 1;
     const uint32_t h = t->shape.height >> level ? t->shape.height >> level : 1;

@@ -162,7 +162,7 @@ static void app_writes(uint8_t *m, int first) {
 
 /* Kinds of textures that apps make: BC1 with mip levels, whose rows are of blocks, a stencil without depth, and views of
  * slices. What is written has to come back, and a texture that can't be made must only refuse what uses it. */
-enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32, FOUR, SWAPPED, TWICE, ALPHA, GRAY, BOTH, HALF, UNPACKED = 100, BLOCKS = 140, ETC = 2000 };
+enum { BC1 = 40, STENCIL, SLICES, ONE, SOME, LINES, LINE, BAD, MIPS, Z16, Z32, FOUR, SWAPPED, TWICE, ALPHA, GRAY, BOTH, HALF, BLOCKS = 140, UNPACKED = 3000, ETC = 2000 };
 static int texels(struct side *s, uint32_t type, uint32_t id, uint32_t slice, uint32_t level, uint32_t w, uint32_t rows,
                   uint32_t bytes, uint8_t seed) {
     len = 0;
@@ -1263,16 +1263,17 @@ static int blocks(struct side *s) {
     static const uint8_t dims[15][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {0, 0}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
     enum { AW = 400, AH = 250 }; /* no multiple of any height but 5 and 10; large enough for threads */
     uint8_t *mem = s->mem + at[BIG];
-    for (uint32_t f = 0; f < 30; f++) {
-        const uint32_t bw = dims[f % 15][0], bh = dims[f % 15][1], format = (f < 15 ? 186 : 204) + f % 15, id = BLOCKS + 2 * f;
+    for (uint32_t f = 0; f < 45; f++) { /* sRGB, LDR and HDR, whose texels are half floats */
+        const uint32_t bw = dims[f % 15][0], bh = dims[f % 15][1], format = 186 + f / 15 * 18 + f % 15, id = BLOCKS + 2 * f;
+        const int hdr = f >= 30;
         if (!bw) continue;
         len = 0;
         for (uint32_t i = 0; i < 2; i++) {
             struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
-            *t = (struct ma_texture){t->h, i ? UNPACKED + f : id, i ? f < 15 ? 71 : 70 : format, 3, AW, AH, 1, 2, 2, 1, 1, 0, 0, 0};
+            *t = (struct ma_texture){t->h, i ? UNPACKED + f : id, i ? hdr ? 115 : f < 15 ? 71 : 70 : format, 3, AW, AH, 1, 2, 2, 1, 1, 0, 0, 0};
         }
         struct ma_view *v = add(MA_VIEW, sizeof *v);
-        *v = (struct ma_view){v->h, id + 1, id, f < 15 ? format + 18 : format - 18, 0, 1, 1, 1, 2};
+        *v = (struct ma_view){v->h, id + 1, id, hdr ? format : f < 15 ? format + 18 : format - 18, 0, 1, 1, 1, 2};
         if (post(s)) return 1;
         for (uint32_t l = 0; l < 2; l++) {
             const uint32_t w = AW >> l, h = AH >> l, across = (w + bw - 1) / bw, down = (h + bh - 1) / bh, row = across * 16 + 32 * !l;
@@ -1307,11 +1308,17 @@ static int blocks(struct side *s) {
             if (post(s)) return 1;
             len = 0;
             struct ma_tex_io *g = add(MA_TEX_READ, sizeof *g);
-            g->tex = UNPACKED + f, g->level = l, g->stride = w * 4, g->size[0] = w, g->size[1] = h, g->size[2] = 1;
+            g->tex = UNPACKED + f, g->level = l, g->stride = w * (hdr ? 8 : 4), g->size[0] = w, g->size[1] = h, g->size[2] = 1;
             if (post(s)) return 1;
             for (uint32_t i = 0; i < w * h * 4; i++) {
                 const uint32_t x = i / 4 % w / bw, y = i / 4 / w / bh, c = i % 4, n = !l && x == 1 && y == 1 ? 2 : y * across + x;
-                if (s->data[i] != (uint8_t)(n * (2 * c + 1) + c + l))
+                const uint8_t want = (uint8_t)(n * (2 * c + 1) + c + l);
+                if (hdr) { /* the 16-bit number / 65536, rounded towards zero, and 65535 as 1 */
+                    const uint32_t v = want * 257u, half = ((const uint16_t *)s->data)[i];
+                    const double is = half >> 10 ? ldexp(1024 + (half & 1023), (int)(half >> 10) - 9) : ldexp(half, -8);
+                    if (v == 65535 ? half != 0x3c00 : is > v || v - is >= v / 1024.0 + !v)
+                        return printf("ASTC %ux%u HDR level %u: channel %u of %u is %x\n", bw, bh, l, i, v, half), 1;
+                } else if (s->data[i] != want)
                     return printf("ASTC %ux%u format %u level %u: byte %u is %u\n", bw, bh, format, l, i, s->data[i]), 1;
             }
         }
