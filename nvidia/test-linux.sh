@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Tries windfall-nvidia on a real card, on the machine's Linux. As root. No macOS.
-# Usage: nvidia/test-linux.sh record|start|restore OUTDIR [FWDIR]
+# Usage: nvidia/test-linux.sh record|start|compute|restore OUTDIR [FWDIR]
 #   record   changes nothing: PCI state, IOMMU, kernel log. Best with nouveau still bound.
 #   start    takes the card off its driver, saves its VBIOS, starts the GSP firmware for 5 s and stops it.
 #            Needs FWDIR (fetch_firmware.sh) and a compiler. The card has no driver afterwards.
+#   compute  the same, and runs a compute shader in between.
 #   restore  resets the card and gives it back to its driver.
 # OUTDIR gets the log and the VBIOS, which is the card maker's: keep it out of git.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-} fw=${3:-}
-[[ "$command" =~ ^(record|start|restore)$ && -n "$out" ]] || { sed -n 4,11p "$0" >&2; exit 2; }
-[[ $command != start || -f "$fw/gsp-570.144.bin" ]] || { echo "start needs FWDIR, from fetch_firmware.sh" >&2; exit 2; }
+[[ "$command" =~ ^(record|start|compute|restore)$ && -n "$out" ]] || { sed -n 4,10p "$0" >&2; exit 2; }
+[[ ! $command =~ ^(start|compute)$ || -f "$fw/gsp-570.144.bin" ]] || { echo "$command needs FWDIR, from fetch_firmware.sh" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -57,7 +58,7 @@ case $command in
     say "kernel log"
     dmesg | grep -iE "nouveau|nvidia|${gpu%.*}" || true
     ;;
-  start)
+  start|compute)
     CXX=${CXX:-$(command -v clang++ || command -v g++)} "$here/build.sh" "$out/windfall-nvidia"
     tool=$out/windfall-nvidia
     unbind
@@ -81,8 +82,8 @@ case $command in
     change "$dev/power/control" on
     if [[ -e "$dev/iommu_group/type" ]]; then change "$dev/iommu_group/type" identity; fi
     pages=/sys/kernel/mm/hugepages/hugepages-2048kB
-    change $pages/nr_hugepages $(($(cat $pages/nr_hugepages) + 48))
-    [[ $(cat $pages/free_hugepages) -ge 40 ]] || { echo "Linux has only $(cat $pages/free_hugepages) free pages of 2 MiB"; exit 1; }
+    change $pages/nr_hugepages $(($(cat $pages/nr_hugepages) + 56))
+    [[ $(cat $pages/free_hugepages) -ge 48 ]] || { echo "Linux has only $(cat $pages/free_hugepages) free pages of 2 MiB"; exit 1; }
     mkdir -p "$huge"
     mountpoint -q "$huge" || mount -t hugetlbfs -o pagesize=2M,mode=0700 none "$huge"
     echo 1 >"$dev/enable"
@@ -96,11 +97,11 @@ case $command in
     say "VBIOS"
     "$tool" save-rom "$out/vbios.rom"
     "$tool" check "$out/vbios.rom" "$fw"
-    say "start"
+    say "$command"
     mkdir -p "$out/gsp-logs"
     rc=0
-    timeout --kill-after=30 120 "$tool" start "$fw" --hold 5 --logs "$out/gsp-logs" || rc=$?
-    say "start ended with $rc"
+    timeout --kill-after=30 120 "$tool" "$command" "$fw" --hold 5 --logs "$out/gsp-logs" || rc=$?
+    say "$command ended with $rc"
     "$tool" identify || true
     dmesg | tail -20
     exit "$rc"

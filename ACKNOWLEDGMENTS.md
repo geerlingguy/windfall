@@ -9,6 +9,9 @@
 - **libdrm** `amdgpu.ids` (MIT): marketing names by PCI ID and revision.
 - **nouveau** (Linux, `drivers/gpu/drm/nouveau`, MIT) and Nvidia's headers in it (MIT, copyright (c) NVIDIA CORPORATION):
   `nvidia/gsp.cpp` follows its start sequence for the GSP firmware, and `nvidia/gsp_abi.hpp` has the layouts.
+  `nvidia/compute.cpp` follows its channels, contexts and page tables, with the layouts in `nvidia/rm_abi.hpp`.
+- **NAK**, Mesa's shader compiler for Nvidia cards (MIT): it compiled `nvidia/shaders/collatz.hpp`, and the launch description in
+  `nvidia/compute.cpp` has the same contents as Mesa's.
 - **tinygrad** (MIT): its user-space driver showed that this works without a kernel driver, and served as a second source.
 - **Mesa** (MIT): NIR, ACO, addrlib and radeonsi, from the pinned 26.3.3 release with the patches in `mesa/`.
   `amdgpu/vcn_encode.hpp` follows radeonsi's video encoder code, and `amdgpu/vcn_decode.hpp` its `ac_vcn_dec.c`.

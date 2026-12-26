@@ -6,7 +6,10 @@
 //   check ROM FWDIR       offline, no card: takes the VBIOS and the firmware files apart
 //   start FWDIR [--hold SECONDS] [--logs DIR]
 //                         starts the GSP firmware, prints what it says about the card, and stops it again
-// start needs WINDFALL_HUGE: a directory with a hugetlbfs of 2 MiB pages, about 80 MiB free (test-linux.sh makes one).
+//   compute FWDIR [--hold SECONDS] [--logs DIR]
+//                         the same, and in between runs a compute shader and checks its results
+// start and compute need WINDFALL_HUGE: a directory with a hugetlbfs of 2 MiB pages, about 90 MiB free (test-linux.sh makes one).
+#include "compute.hpp"
 #include "gsp.hpp"
 
 #include <cerrno>
@@ -241,7 +244,24 @@ int print_identity(SysfsBus &bus) {
     return id.booted ? 0 : 1;
 }
 
-int start(const std::string &dir, double hold, const char *logs) {
+void compute(SysfsBus &bus, Gsp &gsp, const StaticInfo &info) {
+    const auto timed = [&](const char *what, auto f) {
+        const uint64_t begin = bus.now_us();
+        f();
+        printf("%s: %.3f ms\n", what, double(bus.now_us() - begin) / 1e3);
+        fflush(stdout);
+    };
+    Compute c(bus, gsp, info);
+    timed("channel set up", [&] { c.start(); });
+    timed("first fence", [&] { c.fence(); });
+    timed("shader, 64 numbers in host memory", [&] { test_collatz(c, 1, false); });
+    timed("shader, 65536 numbers in host memory", [&] { test_collatz(c, 1024, false); });
+    timed("shader, 65536 numbers in VRAM", [&] { test_collatz(c, 1024, true); });
+    timed("1000 fences", [&] { for (int i = 0; i < 1000 && !interrupted; i++) c.fence(); }); // the ring wraps
+    timed("channel freed", [&] { c.stop(); });
+}
+
+int start(const std::string &dir, double hold, const char *logs, bool withCompute) {
     const Firmware fw = read_firmware(dir);
     SysfsBus bus;
     if (print_identity(bus)) return 1;
@@ -262,6 +282,7 @@ int start(const std::string &dir, double hold, const char *logs) {
         for (const Region &r : i.usable) printf("usable VRAM: 0x%" PRIx64 ", %" PRIu64 " MiB\n", r.address, r.size >> 20);
         printf("handles: client 0x%x, device 0x%x, subdevice 0x%x\n", i.client, i.device, i.subdevice);
         fflush(stdout);
+        if (withCompute) compute(bus, gsp, i);
         for (const uint64_t end = bus.now_us() + uint64_t(hold * 1e6); bus.now_us() < end && !interrupted;) gsp.poll(100000);
         good = true;
     } catch (const Error &e) {
@@ -284,7 +305,7 @@ int start(const std::string &dir, double hold, const char *logs) {
 #endif
 
 int usage() {
-    fprintf(stderr, "usage: windfall-nvidia identify | save-rom FILE | check ROM FWDIR | start FWDIR [--hold SECONDS] [--logs DIR]\n");
+    fprintf(stderr, "usage: windfall-nvidia identify | save-rom FILE | check ROM FWDIR | start|compute FWDIR [--hold SECONDS] [--logs DIR]\n");
     return 2;
 }
 
@@ -305,7 +326,7 @@ int main(int argc, char **argv) try {
         printf("%zu bytes in %s\n", rom.size(), argv[2]);
         return 0;
     }
-    if (command == "start" && argc >= 3) {
+    if ((command == "start" || command == "compute") && argc >= 3) {
         double hold = 0;
         const char *logs = nullptr;
         for (int i = 3; i < argc; i += 2) {
@@ -314,7 +335,7 @@ int main(int argc, char **argv) try {
             else if (!strcmp(argv[i], "--logs")) logs = argv[i + 1];
             else return usage();
         }
-        return start(argv[2], hold, logs);
+        return start(argv[2], hold, logs, command == "compute");
     }
 #endif
     return usage();

@@ -6,6 +6,6 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$root/build"
 ${CXX:-clang++} -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    "$root/nvidia/gsp.cpp" "$root/nvidia/gsp_sim.cpp" -o "$root/build/gsp_sim"
+    "$root/nvidia/gsp.cpp" "$root/nvidia/compute.cpp" "$root/nvidia/gsp_sim.cpp" -o "$root/build/gsp_sim"
 "$root/build/gsp_sim"
 if [ $# -gt 0 ]; then "$root/build/gsp_sim" "$1"; fi

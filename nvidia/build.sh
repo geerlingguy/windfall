@@ -7,5 +7,5 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-"$here/../build/windfall-nvidia"}
 mkdir -p "$(dirname "$out")"
 cxx=${CXX:-$(command -v clang++ || echo g++)}
-$cxx -std=c++20 -O2 -Wall -Wextra "$here/gsp.cpp" "$here/windfall_nvidia.cpp" -o "$out"
+$cxx -std=c++20 -O2 -Wall -Wextra "$here/gsp.cpp" "$here/compute.cpp" "$here/windfall_nvidia.cpp" -o "$out"
 echo "built $out"

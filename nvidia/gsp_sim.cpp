@@ -3,8 +3,12 @@
 // and a stand-in for the GSP firmware that reads its arguments and answers messages. It checks the order of the steps,
 // the addresses and the layouts in memory. It can't tell whether real hardware agrees, and it checks no real signature.
 // Offsets are written out here, not taken from gsp_abi.hpp, so that a mistake there shows.
+// Then compute.cpp: the stand-in takes channels and page tables, and the card carries out the commands for a compute shader.
+// It doesn't execute the shader's code: it checks that the code arrives and does the same work itself.
 // Usage: gsp_sim [FWDIR]   made-up firmware files, or with FWDIR the real ones (570.144)
+#include "compute.hpp"
 #include "gsp.hpp"
+#include "shaders/collatz.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -15,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -217,7 +222,8 @@ Bytes make_rom(Program &fwsec) {
 }
 
 enum Fault { NONE, FLASH_HEADER, FLASH_HEADER_3, LATE, NEVER_BOOTS, LOADED, OTHER_CHIP, GONE, VGA_LOW, VGA_SET, NEWER_FUSES, UNKNOWN_FUSES, NO_DMA,
-             FWSEC_ERROR, NO_WPR, BOOTER_REFUSES, CORE_DEAD, SILENT, INIT_ERROR, SEC2_FAILS, GARBAGE, SILENT_STOP, KEEPS_WPR, kFaults };
+             FWSEC_ERROR, NO_WPR, BOOTER_REFUSES, CORE_DEAD, SILENT, INIT_ERROR, SEC2_FAILS, GARBAGE, SILENT_STOP, KEEPS_WPR, kFaults,
+             /* with a channel */ REFUSES, NO_GRAPHICS, TLB_HANGS, CHANNEL_HANGS, WRONG_RESULT };
 struct Case { const char *name, *error; bool clean; };
 const Case kCases[kFaults] = {
     {"a good card", nullptr, true},
@@ -304,6 +310,8 @@ public:
         }
         if (Falcon *f = falcon(r)) return falcon_read(*f, r - f->base);
         if (r >= 0x9000 && r < 0x9100) return other[r];
+        if (r >= 0x700000 && r < 0x800000) return vram<uint32_t>(window + (r & 0xfffff));
+        if (r == 0xb830b0) return fault == TLB_HANGS ? 0x80000001 : 1;
         bad("read of register 0x%x", r);
         return 0;
     }
@@ -311,6 +319,20 @@ public:
         tick(1);
         if (Falcon *f = falcon(r)) return falcon_write(*f, r - f->base, v);
         if (r >= 0x9000 && r < 0x9100) { other[r] = v; return; } // the sequencer's
+        if (r == 0x1700) { window = uint64_t(v) << 16; return; }
+        if (r >= 0x700000 && r < 0x800000) {
+            const uint64_t a = window + (r & 0xfffff);
+            CHECK(a >= M && a < 11000 * M);
+            if (tables.count(a >> 12)) stale = true;
+            return set_vram(a, v);
+        }
+        if (r == 0xb830a0 || r == 0xb830a4) { other[r] = v; return; }
+        if (r == 0xb830b0) {
+            CHECK(v == 0x80000001 && other[0xb830a4] == 0);
+            if (!root || other[0xb830a0] == root >> 8) stale = false;
+            return;
+        }
+        if (r == 0xbb0090) return doorbell(v);
         bad("write of register 0x%x", r);
     }
     uint64_t now_us() override { return time; }
@@ -654,6 +676,20 @@ public:
             gsp.reg[0x40] = 0x80000000;
             rmState = kStopped;
             order += 'X';
+        } else if (function == 103) {
+            Bytes b = p;
+            set(b, 16, allocate(p));
+            answer(103, b);
+        } else if (function == 76) {
+            Bytes b = p;
+            control(b);
+            answer(76, b);
+        } else if (function == 10) {
+            const std::pair object{at<uint32_t>(p, 0), at<uint32_t>(p, 8)};
+            CHECK(p.size() == 16 && objects.count(object));
+            for (const auto &[key, o] : objects) CHECK(key.first != object.first || o.parent != object.second || key == object); // children first
+            objects.erase(object);
+            answer(10, p);
         } else {
             bad("message %u", function);
         }
@@ -674,8 +710,307 @@ public:
         }
     }
 
+    // --- VRAM, and what the firmware does with objects
+    struct Object { uint32_t cls, parent; };
+    struct Channel { uint64_t ring = 0, instance = 0; uint32_t entries = 0, id = 0, get = 0; bool bound = false, on = false, dead = false; };
+    static constexpr uint32_t kRunlist = 5;
+    template <class T> T vram(uint64_t a) {
+        T v{};
+        const auto page = vramPages.find(a >> 12);
+        if (page != vramPages.end()) memcpy(&v, &page->second[a & 4095], sizeof v);
+        return v;
+    }
+    template <class T> void set_vram(uint64_t a, T v) {
+        Bytes &page = vramPages[a >> 12];
+        page.resize(4096);
+        memcpy(&page[a & 4095], &v, sizeof v);
+    }
+    uint32_t class_of(uint32_t client, uint32_t object) {
+        const auto o = objects.find({client, object});
+        if (o != objects.end()) return o->second.cls;
+        bad("no object 0x%x of client 0x%x", object, client);
+        return ~0u;
+    }
+    uint32_t allocate(const Bytes &p) {
+        const uint32_t client = at<uint32_t>(p, 0), parent = at<uint32_t>(p, 4), object = at<uint32_t>(p, 8), cls = at<uint32_t>(p, 12);
+        CHECK(at<uint32_t>(p, 16) == 0 && at<uint32_t>(p, 20) == p.size() - 32 && at<uint32_t>(p, 24) == 0);
+        CHECK(!objects.count({client, object}));
+        const Bytes a(p.begin() + 32, p.end());
+        const uint32_t above = cls ? class_of(client, parent) : 0;
+        switch (cls) {
+        case 0: CHECK(client == object && client == parent && a.size() == 0x78 && at<uint32_t>(a, 0) == client && at<uint32_t>(a, 4) == ~0u); break;
+        case 0x80: CHECK(above == 0 && a.size() == 0x38 && at<uint32_t>(a, 0) == 0 && at<uint32_t>(a, 4) == client); break;
+        case 0x2080: CHECK(above == 0x80 && a == Bytes(4)); break;
+        case 0x90f1:
+            CHECK(above == 0x80 && a.size() == 0x30 && at<uint32_t>(a, 0) == 0 && at<uint32_t>(a, 4) == (golden ? 8u : 0u));
+            root = 0;
+            break;
+        case 0xc56f: {
+            if (fault == REFUSES) return 0x1a;
+            const uint32_t flags = at<uint32_t>(a, 0x14), id = (flags >> 8 & 7) + (flags >> 12 & 0x1ff) * 8;
+            CHECK(above == 0x80 && a.size() == 0x170 && root && class_of(client, at<uint32_t>(a, 0x1c)) == 0x90f1 && at<uint32_t>(a, 0x80) == 1);
+            CHECK((flags & ~0x1ff700u) == (golden ? 0x200000u : 0x200020u)); // privileged only for the golden context
+            CHECK(at<uint32_t>(a, 0xf4) == (golden ? 0x14u : 0x15u));
+            const uint64_t instance = at<uint64_t>(a, 0x90), method = at<uint64_t>(a, 0xd8);
+            const uint64_t parts[3][2] = {{instance, 0x1000}, {instance + 0x1000, 0x200}, {instance, 0x200}}; // instance, USERD, RAMFC
+            for (size_t i = 0; i < 3; i++)
+                CHECK(at<uint64_t>(a, 0x90 + i * 24) == parts[i][0] && at<uint64_t>(a, 0x98 + i * 24) == parts[i][1] &&
+                      at<uint32_t>(a, 0xa0 + i * 24) == 2 && at<uint32_t>(a, 0xa4 + i * 24) == 1);
+            CHECK(!(instance & 4095) && !tables.count(instance >> 12));
+            for (uint32_t i = 0; i < 0x2000; i += 4) CHECK(vram<uint32_t>(instance + i) == 0);
+            CHECK(at<uint64_t>(a, 0xe0) == 0x6000 && at<uint32_t>(a, 0xe8) == 1 && at<uint32_t>(a, 0xec) == 0);
+            CHECK(host(method, 0x6000) == Bytes(0x6000));
+            channel = {at<uint64_t>(a, 8), instance, at<uint32_t>(a, 0x10), id};
+            CHECK((object & 0xff) == id && channel.entries == 512);
+            break;
+        }
+        case 0xc797:
+            CHECK(!golden && above == 0xc56f && a.empty() && promoted == 9);
+            golden = true;
+            promoted = 0;
+            for (const auto &[page, id] : contexts) set_vram(page << 12 | 64, 0xa5a5a5a5u); // to see whether anything else is there
+            break;
+        case 0xc7c0: CHECK(golden && above == 0xc56f && a.empty() && promoted == 8 && channel.on); break;
+        default: bad("object of class 0x%x", cls);
+        }
+        objects[{client, object}] = {cls, parent};
+        return 0;
+    }
+    void control(Bytes &b) {
+        const uint32_t client = at<uint32_t>(b, 0), object = at<uint32_t>(b, 4), command = at<uint32_t>(b, 8), size = at<uint32_t>(b, 16);
+        CHECK(at<uint32_t>(b, 12) == 0 && size == b.size() - 24 && at<uint32_t>(b, 20) == 0);
+        const Bytes p(b.begin() + 24, b.end());
+        const bool query = command == 0x20800a32 || command == 0x20801112 || command == 0x20802a08;
+        if (query) CHECK(client == 0xc1e00004 && object == 0xcaf00001 && p == Bytes(size)); // the firmware's own subdevice
+        const uint32_t cls = query ? 0 : class_of(client, object);
+        switch (command) {
+        case 0x20800a32: { // sizes of context buffers, per engine 26 of them, the graphics engine first
+            CHECK(size == 8 * 0x1a * 8);
+            const uint32_t sizes[][2] = {{0, 0x14e00}, {0x10, 0x2000}, {0x11, 0x3000}, {0x12, 0x20000}, {0x13, 0x2f0000}, {0x14, 0x80000}, {0x17, 0x1000}, {0x18, fault ? 0x3000u : 0x210000u}};
+            for (const auto &x : sizes) set(b, 24 + x[0] * 8, x[1]);
+            break;
+        }
+        case 0x20801112:
+            CHECK(size == 12 + 32 * 0x64);
+            set(b, 24 + 4, uint32_t(3));
+            for (uint32_t i = 0; i < 3; i++) { // copy engine, graphics, video
+                const uint32_t engine[] = {9, fault == NO_GRAPHICS ? 10u : 1u, 0x13};
+                set(b, 24 + 12 + i * 0x64 + 8, engine[i]);
+                set(b, 24 + 12 + i * 0x64 + 12, i == 1 ? kRunlist : i);
+            }
+            break;
+        case 0x20802a08:
+            CHECK(size == 4);
+            set(b, 24, uint32_t(0x6000));
+            break;
+        case 0x90f10106: {
+            CHECK(!golden && cls == 0x90f1 && size == 0xb8 && at<uint32_t>(p, 0) == 0 && at<uint32_t>(p, 4) == 0);
+            CHECK(at<uint64_t>(p, 8) == 0x20000000 && at<uint64_t>(p, 16) == 0x100000000 && at<uint64_t>(p, 24) == 0x11fffffff && at<uint32_t>(p, 32) == 3);
+            root = at<uint64_t>(p, 0x28);
+            uint64_t table = root;
+            const uint32_t shift[] = {47, 38, 29}, bytes[] = {0x20, 0x1000, 0x1000};
+            for (size_t i = 0; i < 3; i++) {
+                CHECK(at<uint64_t>(p, 0x28 + i * 24) == table && at<uint64_t>(p, 0x30 + i * 24) == bytes[i] && at<uint32_t>(p, 0x38 + i * 24) == 1 && p[0x3c + i * 24] == shift[i]);
+                const uint64_t entry = table + (0x100000000 >> shift[i]) % 512 * 8;
+                if (i < 2) table = next_table(vram<uint64_t>(entry));
+                else CHECK(vram<uint64_t>(entry) == 0);
+            }
+            set_vram(table + (0x100000000 >> 29) % 512 * 8, uint64_t(0x7770002)); // the firmware's own tables
+            break;
+        }
+        case 0x801813:
+            CHECK(golden && cls == 0x80 && size == 0x20 && at<uint32_t>(p, 8) == 4 && at<uint32_t>(p, 12) == 0 && class_of(client, at<uint32_t>(p, 16)) == 0x90f1);
+            CHECK(at<uint32_t>(p, 20) == 0 && at<uint32_t>(p, 24) == 0 && at<uint32_t>(p, 28) == 0);
+            root = at<uint64_t>(p, 0);
+            break;
+        case 0x801814: CHECK(cls == 0x80 && size == 8 && class_of(client, at<uint32_t>(p, 0)) == 0x90f1 && root); root = 0; break;
+        case 0xa06f0104: CHECK(cls == 0xc56f && size == 4 && at<uint32_t>(p, 0) == 1); channel.bound = true; break;
+        case 0xa06f0103: CHECK(cls == 0xc56f && size == 2 && p[0] == 1 && p[1] == 0 && channel.bound); channel.on = true; break;
+        case 0x2080012b: promote(client, cls, p); break;
+        default: bad("command 0x%x", command);
+        }
+    }
+    void promote(uint32_t client, uint32_t cls, const Bytes &p) {
+        CHECK(cls == 0x2080 && p.size() == 0x230 && at<uint32_t>(p, 0) == 1 && at<uint32_t>(p, 4) == 0 && at<uint32_t>(p, 8) == 0);
+        CHECK(at<uint32_t>(p, 12) == client && class_of(client, at<uint32_t>(p, 16)) == 0xc56f);
+        // By number: size, whether all contexts share it, whether it must be zero and named by its physical address
+        struct Want { uint64_t size; bool global, zero; };
+        const std::map<uint32_t, Want> want = {{0, {0x55000, false, true}}, {2, {0x2000, false, true}}, {3, {0x3000, true, false}}, {4, {0x20000, true, false}},
+            {5, {0x2f0000, true, false}}, {6, {0x80000, true, false}}, {9, {0x1000, true, true}}, {10, {fault ? 0x3000u : 0x210000u, true, true}}, {11, {fault ? 0x3000u : 0x210000u, true, true}}};
+        promoted = at<uint32_t>(p, 0x28);
+        CHECK(promoted == (golden ? 8 : 9));
+        std::set<uint32_t> seen;
+        for (uint32_t i = 0; i < promoted; i++) {
+            const Bytes e(p.begin() + 0x30 + i * 32, p.begin() + 0x50 + i * 32);
+            const uint32_t id = at<uint16_t>(e, 0x1c);
+            const uint64_t physical = at<uint64_t>(e, 0), address = at<uint64_t>(e, 8);
+            const auto w = want.find(id);
+            if (w == want.end() || !seen.insert(id).second || (golden && id == 11)) { bad("context buffer %u", id); continue; }
+            const bool fresh = !golden || !w->second.global;
+            CHECK(e[0x1e] == (fresh && w->second.zero) && e[0x1f] == (!golden && id == 10));
+            if (e[0x1e]) CHECK(physical && at<uint64_t>(e, 0x10) == w->second.size && at<uint32_t>(e, 0x18) == 4);
+            else CHECK(!physical && !at<uint64_t>(e, 0x10) && !at<uint32_t>(e, 0x18));
+            CHECK(e[0x1f] ? !address : address >= 0x200000000 && !(address & 4095));
+            if (id == 5) CHECK(!(address & 0x3fffff)); // aligned to its size, rounded up to a power of two
+            for (uint64_t at = 0; at < w->second.size; at += 4096) {
+                uint64_t page = physical + at;
+                if (address) {
+                    const uint64_t entry = walk(address + at);
+                    page = (entry & ~0xfffull);
+                    CHECK(entry & 1 && !(entry & 6) && entry & 0x20 && bool(entry & 0x40) == (id >= 10)); // VRAM, privileged
+                    if (physical) CHECK(page == physical + at);
+                }
+                CHECK(!tables.count(page >> 12) && page >> 12 != channel.instance >> 12);
+                if (fresh) CHECK(contexts.emplace(page >> 12, id).second); // nobody else's
+                else CHECK(contexts.count(page >> 12) && contexts[page >> 12] == id);
+                if (fresh && w->second.zero && vramPages.count(page >> 12)) CHECK(vramPages[page >> 12] == Bytes(4096));
+                else if (fresh && w->second.zero) bad("context buffer %u isn't cleared at 0x%llx", id, (unsigned long long)at);
+            }
+        }
+    }
+
+    // --- the card's side of a channel
+    uint64_t next_table(uint64_t entry) {
+        CHECK((entry & 0xff) == 2 && entry >> 8); // in VRAM
+        const uint64_t table = (entry & ~0xffull) << 4;
+        tables.insert(table >> 12);
+        return table;
+    }
+    // The page behind an address: its physical address, with the low bits of its entry (valid, aperture, volatile, privileged, read-only). 0: none
+    uint64_t walk(uint64_t a) {
+        if (!root || a >> 49) return 0;
+        tables.insert(root >> 12);
+        uint64_t table = root;
+        for (const uint32_t shift : {47, 38, 29}) {
+            const uint64_t entry = vram<uint64_t>(table + (a >> shift) % (shift == 47 ? 4 : 512) * 8);
+            if (!entry) return 0;
+            table = next_table(entry);
+        }
+        const uint64_t slot = table + (a >> 21) % 256 * 16, large = vram<uint64_t>(slot), small = vram<uint64_t>(slot + 8);
+        CHECK(!large || !small);
+        if (large) {
+            CHECK(large & 1 && !((large & ~0xffull) << 4 & (2 * M - 1)));
+            return ((large & ~0xffull) << 4) + (a & (2 * M - 1) & ~4095ull) + (large & 0xff);
+        }
+        if (!small) return 0;
+        const uint64_t entry = vram<uint64_t>(next_table(small) + (a >> 12) % 512 * 8);
+        return entry & 1 ? ((entry & ~0xffull) << 4) + (entry & 0xff) : 0;
+    }
+    struct PageFault { uint64_t address; };
+    void gpu(uint64_t address, void *to, size_t size, bool write = false) {
+        auto *p = static_cast<uint8_t *>(to);
+        while (size) {
+            const uint64_t entry = walk(address), physical = (entry & ~4095ull) + (address & 4095);
+            if (!entry || entry & 0x20 || (write && entry & 0x40)) throw PageFault{address};
+            const size_t n = std::min<size_t>(size, 4096 - (address & 4095));
+            if ((entry >> 1 & 3) == 2) {
+                CHECK(entry & 8);
+                copy(physical, p, n, write);
+            } else {
+                CHECK((entry >> 1 & 3) == 0);
+                Bytes &page = vramPages[physical >> 12];
+                page.resize(4096);
+                if (write) memcpy(&page[address & 4095], p, n);
+                else memcpy(p, &page[address & 4095], n);
+            }
+            address += n, p += n, size -= n;
+        }
+    }
+    template <class T> T gpu(uint64_t address) {
+        T v{};
+        gpu(address, &v, sizeof v);
+        return v;
+    }
+    void doorbell(uint32_t v) {
+        CHECK(v == (kRunlist << 16 | channel.id) && channel.on && objects.size() >= 5);
+        if (fault == CHANNEL_HANGS || channel.dead) return;
+        CHECK(!stale);
+        try {
+            const uint32_t put = vram<uint32_t>(channel.instance + 0x108c);
+            CHECK(put < channel.entries);
+            while (channel.get != put) {
+                const auto entry = gpu<uint64_t>(channel.ring + channel.get * 8ull);
+                CHECK(!(entry & 0x30000000003) && !(entry >> 63));
+                Bytes c((entry >> 42 & 0x1fffff) * 4);
+                gpu(entry & 0xffffffffff, c.data(), c.size());
+                run_commands(c);
+                channel.get = (channel.get + 1) % channel.entries;
+                set_vram(channel.instance + 0x1088, channel.get);
+            }
+        } catch (const PageFault &f) {
+            channel.dead = true;
+            Bytes b(0x28);
+            words(b, 0, {1, channel.id, 0, 0, 31, 1, 0, uint32_t(f.address), uint32_t(f.address >> 32), 2});
+            answer(0x1004, b);
+        }
+    }
+    void run_commands(const Bytes &c) {
+        for (size_t i = 0; i + 4 <= c.size();) {
+            const uint32_t header = at<uint32_t>(c, i), count = header >> 16 & 0x1fff, unit = header >> 13 & 7;
+            CHECK(header >> 29 == 1 && unit < 2 && i + 4 + count * 4 <= c.size());
+            i += 4;
+            for (uint32_t n = 0; n < count; n++, i += 4) method(unit, (header & 0xfff) * 4 + n * 4, at<uint32_t>(c, i));
+        }
+    }
+    void method(uint32_t unit, uint32_t m, uint32_t v) {
+        if (unit == 0) { // the host
+            CHECK(m >= 0x5c && m <= 0x6c);
+            methods[m] = v;
+            if (m != 0x6c) return;
+            CHECK(v == 0x100001 && methods[0x68] == 0); // 32 bits, once everything before it is done
+            uint32_t value = methods[0x64];
+            gpu(uint64_t(methods[0x60]) << 32 | methods[0x5c], &value, 4, true);
+            return;
+        }
+        const auto pair = [&](uint32_t high) { return uint64_t(methods[high]) << 32 | methods[high + 4]; };
+        CHECK(m == 0 || methods[0] == 0xc7c0);
+        methods[m] = v;
+        switch (m) {
+        case 0: CHECK(v == 0xc7c0); break;
+        case 0x2a0: case 0x2a4: case 0x7b0: case 0x7b4: break;
+        case 0x21c: CHECK(v == 0x1011); fresh = true; break;
+        case 0x298: case 0x2b4: break;
+        case 0x2c0:
+            CHECK(v == 3 && fresh && methods.count(0x298) && pair(0x2a0) == 0xfe000000 && pair(0x7b0) == 0xff000000);
+            fresh = false;
+            launch(uint64_t(methods[0x2b4]) << 8);
+            break;
+        default: bad("compute method 0x%x", m);
+        }
+    }
+    void launch(uint64_t qmd) {
+        namespace shader = windfall::nvidia::collatz;
+        uint32_t q[64];
+        gpu(qmd, q, sizeof q);
+        const uint32_t groups = q[12];
+        const uint64_t code = q[48] | uint64_t(q[49] & 0x1ffff) << 32, constants = q[32] | uint64_t(q[33] & 0xff) << 32;
+        CHECK(q[13] == 1 && q[14] == 1 && (q[11] >> 16 & 3) == 1 && q[33] >> 19 == 0x100 / 16 && !(constants & 0xff));
+        for (uint32_t i = 0; i < std::size(shader::kCode); i++) CHECK(gpu<uint32_t>(code + i * 4) == shader::kCode[i]);
+        gpu<uint64_t>(code + sizeof shader::kCode + 0x800); // reads ahead
+        const uint64_t from = gpu<uint64_t>(constants), to = gpu<uint64_t>(constants + 8);
+        std::vector<uint32_t> values(groups * 64);
+        gpu(from, values.data(), values.size() * 4);
+        for (size_t i = 0; i < values.size(); i++) {
+            uint32_t steps = 0;
+            for (uint32_t v = values[i]; v >= 2; steps++) v = v % 2 ? v * 3 + 1 : v / 2;
+            values[i] = steps * 65536 ^ uint32_t(i / 64);
+        }
+        if (fault == WRONG_RESULT) values[27] ^= 1;
+        gpu(to, values.data(), values.size() * 4, true);
+        launches++;
+    }
+
     Fault fault;
     const Files &files_;
+    std::map<uint64_t, Bytes> vramPages;
+    std::set<uint64_t> tables;             // pages that hold page tables
+    std::map<uint64_t, uint32_t> contexts; // pages of context buffers, and their numbers
+    std::map<std::pair<uint32_t, uint32_t>, Object> objects;
+    std::map<uint32_t, uint32_t> methods;
+    Channel channel;
+    uint64_t window = 0, root = 0;
+    uint32_t promoted = 0, launches = 0;
+    bool golden = false, stale = false, fresh = false;
     Program fwsec, load, unload;
     Bytes rom;
     Falcon gsp{0x110000}, sec2{0x840000};
@@ -735,6 +1070,66 @@ void run_case(Fault fault, const Files &files) {
     printf("%-36s %s%s\n", c.name, error.empty() ? "started" : error.c_str(), clean ? "" : " (not clean)");
 }
 
+struct ComputeCase { Fault fault; const char *name, *error; };
+const ComputeCase kComputeCases[] = {
+    {NONE, "compute on a good card", nullptr},
+    {REFUSES, "a refused channel", "refuses an object of class 0xc56f with 0x1a"},
+    {NO_GRAPHICS, "no graphics engine", "no graphics engine among 3"},
+    {TLB_HANGS, "a TLB that hangs", "address translations"},
+    {CHANNEL_HANGS, "a channel that does nothing", "no fence 1 from the card after 5 s (at 0, ring read up to 0 of 1)"},
+    {WRONG_RESULT, "a wrong result", "1 of 64 results are wrong, the first at 27: 0x6f0001, want 0x6f0000"},
+};
+void run_compute(const ComputeCase &c, const Files &files) {
+    current = c.name;
+    Card card(c.fault, files);
+    card.load = files.load;
+    card.unload = files.unload;
+    const PciInfo pci{0x50000000, 0x280000000000, 0x280400000000, 0x250310de, 0x12345678, 0xa1, 0x300};
+    Gsp gsp(card, pci, files.fw, read_rom(card));
+    std::string error;
+    try {
+        gsp.start();
+        Compute compute(card, gsp, gsp.static_info());
+        compute.start();
+        for (int i = 0; i < 600; i++) compute.fence(); // the ring wraps
+        test_collatz(compute, 1, false);
+        for (const bool vram : {false, true}) test_collatz(compute, 1024, vram);
+        CHECK(card.launches == 3);
+        compute.stop();
+        CHECK(card.objects.empty());
+        // A second channel, whose shader gets addresses that lead nowhere
+        Compute broken(card, gsp, gsp.static_info());
+        card.golden = false;
+        card.contexts.clear();
+        card.tables.clear();
+        card.vramPages.clear();
+        card.methods.clear();
+        broken.start();
+        std::string fault;
+        try {
+            broken.run({collatz::kCode, std::size(collatz::kCode), collatz::kRegisters, collatz::kBarriers, collatz::kLocalSize}, {0x5000001000, 0}, 1);
+        } catch (const Error &e) {
+            fault = e.what();
+        }
+        if (fault != "channel 2 failed: error 31, fault type 0x2 at 0x5000001000") bad("page fault: \"%s\"", fault.c_str());
+    } catch (const Error &e) {
+        error = e.what();
+    }
+    if (c.error ? error.find(c.error) == std::string::npos : !error.empty()) bad("error \"%s\", want \"%s\"", error.c_str(), c.error ? c.error : "");
+    CHECK(gsp.stop());
+    printf("%-36s %s\n", c.name, error.empty() ? "all results right" : error.c_str());
+}
+
+// Ours against the one Mesa's own code made for the same launch
+void check_qmd() {
+    current = "launch description";
+    auto q = make_qmd({nullptr, 0, collatz::kRegisters, collatz::kBarriers, collatz::kLocalSize}, 0x123456700, 0x2345678900, 0x100, 77);
+    CHECK((q[11] >> 16 & 3) == 1);
+    q[11] &= ~(3u << 16); // Mesa makes results visible to the host in another way
+    for (uint32_t i = 0; i < 64; i++)
+        if (q[i] != collatz::kMesaQmd[i]) bad("word %u is 0x%08x, Mesa has 0x%08x", i, q[i], collatz::kMesaQmd[i]);
+}
+
 void check_broken_files(const Files &files) {
     current = "broken files";
     Program p;
@@ -778,6 +1173,8 @@ int main(int argc, char **argv) {
     } else {
         for (int f = 0; f < kFaults; f++) run_case(Fault(f), files);
         check_broken_files(files);
+        check_qmd();
+        for (const ComputeCase &c : kComputeCases) run_compute(c, files);
     }
     printf(problems ? "%d problems\n" : "all good\n", problems);
     return problems ? 1 : 0;
