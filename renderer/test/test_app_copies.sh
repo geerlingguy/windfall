@@ -98,6 +98,10 @@ for n in even ball judged; do
 done
 clang -Wall -Wextra -O2 -I"$wf/renderer/metal" "$here/test_app_rays.c" -lm -o test_app_rays
 [ $# -gt 0 ] || set -- 1 2 3 4 5 6 7 8
+# llvmpipe without AVX-512, so that every x86 machine runs the same shaders: on GitHub's AMD EPYC 9V45 a ray query compiled
+# for it never ended, though the same code did on others, and nobody knows why. The Pi and the Altra are ARM.
+grep -m1 'model name' /proc/cpuinfo || true
+export GALLIUM_OVERRIDE_CPU_CAPS=${GALLIUM_OVERRIDE_CPU_CAPS-avx2}
 rc=0
 RWA_SOFTWARE=1 ./test_app_streams . || rc=1
 # as Apple's Metal describes them, but for the vertex buffers, which the plug-in adds ("argument 0")
@@ -106,5 +110,5 @@ if diff <(sed -n '/^== extra 1/,$p' "$here/app_reflection.txt" | grep -v '^==\|^
     echo "the arguments of functions, as Apple's Metal says them: PASS"
 else rc=1; fi
 for seed in "$@"; do ./test_app_copies ./gpud . "$seed" 150 > run.log 2>&1 && grep '^seed' run.log || { rc=1; cat run.log; }; done
-for seed in "$@"; do SPIN_DEBUG="$here/spin_debug.sh" ./test_app_rays ./gpud . "$seed" 4 > run.log 2>&1 && grep '^seed' run.log || { rc=1; cat run.log; break; }; done
+for seed in "$@"; do ./test_app_rays ./gpud . "$seed" 4 > run.log 2>&1 && grep '^seed' run.log || { rc=1; cat run.log; break; }; done
 exit $rc
