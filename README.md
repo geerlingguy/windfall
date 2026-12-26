@@ -96,10 +96,12 @@ macOS has no AMD driver on Apple silicon. With the card in a Thunderbolt or USB4
 | Metal compute in Windfall's own tests | ✅ |
 | llama.cpp, started with `windfall-mac run` | ✅ |
 | Connecting the dock while macOS runs | ✅ |
+| A test pattern on the card's HDMI port | ✅ |
+| Extending the Mac's desktop onto the card's HDMI port | Untested |
 | Geekbench | Untested |
 | RX 6700 XT and PRO W7700 | Untested |
 | Sleep | Untested |
-| Metal graphics, desktop and apps drawn by the card | ❌ |
+| Desktop and apps drawn by the card | ❌ |
 | The card in every app's list of GPUs | ❌ |
 | System Integrity Protection on | ❌ |
 
