@@ -389,6 +389,19 @@ bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *di
         return {0, 0, 0, 0};
     };
     if (NAVI(display_watch)(bus, dir, vbios, host, 20) || wrong || held != 2 || offered != 2) return fail("lost links and cables");
+    // The DisplayPort monitor comes back while the adapter has the desktop: first only its active adapter, which gets nothing
+    held = offered = rounds = 0;
+    host.modes = [&](const wf_display &) { return ++offered, true; };
+    host.wanted = [&]() -> DisplayPick {
+        if (++rounds == 3) plug(true), c.dp.dpcd[5] |= 1, c.dp.dpcd[0x200] = 0;
+        if (rounds == 15) wrong |= held != 0, c.dp.dpcd[5] &= ~1, c.dp.dpcd[0x200] = 1;
+        return {0, 0, 0, 0};
+    };
+    if (NAVI(display_watch)(bus, dir, vbios, host, 30) || wrong || held != 1 || offered != 2 || !c.dp.receives())
+        return fail("the monitor that comes back does not get the desktop");
+    if (NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60})) return false;
+    plug(false);
+    if (NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60})) return false; // the adapter again
     // Without the adapter it finds the DisplayPort connector by itself
     c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0;
     held = offered = rounds = 0;

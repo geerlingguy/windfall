@@ -1321,6 +1321,7 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
     bool there = false;
     uint32_t served = 0;
     unsigned poll = 0, lost = 0; // rounds since the last look at a DisplayPort link; attempts to bring it back
+    unsigned earlier = 0;        // rounds since a connector before this one got a monitor
     for (unsigned round = 0; !rounds || round < rounds; ++round, sleep_us(100000)) {
         if (!there && !monitor_there(g, port)) find_port(g, vbios, port); // it may come back on another port
         bool connected = monitor_there(g, port);
@@ -1339,6 +1340,19 @@ int display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, co
             if (windfall::dp_read(aux, 0x200, &count, 1) && !(count & 0x3f)) connected = false;
         }
         if (!connected && there) stop_sound(g), printf("The monitor was unplugged\n"), fflush(stdout), there = false;
+        // The first connector with a monitor has the desktop, as after a start: one that was only off gets it back
+        Port first{};
+        if (!there || !find_port(g, vbios, first) || first.phy == port.phy || !monitor_there(g, first)) earlier = 0;
+        else if (++earlier % 10 == 0 && earlier <= 30) { // it may need a moment before it answers
+            windfall::Monitor m;
+            std::vector<uint8_t> edid;
+            look_at_port(g, first);
+            if (read_monitor(g, first, m, edid)) {
+                printf("A monitor is on an earlier connector: the desktop moves there\n"), fflush(stdout);
+                stop_sound(g);
+                port = first, there = false, earlier = 0;
+            }
+        }
         if (connected && !there) {
             sleep_us(500000); // the plug may still bounce, and the monitor's memory wake up
             std::vector<uint8_t> edid;
