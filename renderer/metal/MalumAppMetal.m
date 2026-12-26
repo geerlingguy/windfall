@@ -1375,16 +1375,6 @@ APP_STAGE(Tile, _t.s, 1)
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v { [self act:1 event:e value:v]; }
 /* one that comes after the others ran, as from Swift's `await completed()`, runs at once */
-/* TEST ONLY: `windfall apps Maps delay300 nowait` draws into surfaces 300 ms late, with the old return at once */
-static int tDelay, tNoWait;
-static void t_who(const char *what, void *pc, int late, id cb) {
-    RavynDlInfo d;
-    memset(&d, 0, sizeof d);
-    dladdr((void *)((uintptr_t)pc & 0x7fffffffffull), &d);
-    const char *f = d.dli_fname ? d.dli_fname : "?", *b = f;
-    for (; *f; f++) if (*f == '/') b = f + 1;
-    app_log("t: %s %p surface %d from %s %s at %.3f", what, (void *)cb, late, b, d.dli_sname ? d.dli_sname : "?", app_now());
-}
 static void app_handler(MalumAppCommands *cb, struct app_handlers *l, id b) {
     if (!b) return;
     os_unfair_lock_lock(&cb->_handlers);
@@ -1459,11 +1449,6 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     free(b);
     if (rc && !_error) _error = [app_error("MTLCommandBufferErrorDomain", 1, err) retain];
 }
-- (int)late {
-    for (unsigned i = 0; i < _nrefs; i++)
-        if (_wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface) return 1;
-    return 0;
-}
 - (void)schedule {
     __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
     app_tell(self, &_scheduled);
@@ -1478,11 +1463,6 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
         late = _wrote[i] && [_refs[i] respondsToSelector:@selector(iosurfacePlane)] && ((MalumAppTexture *)_refs[i])->_surface;
     if (!late) [self schedule];
     if (!ma_order_wait(&_order)) app_log("app: gave up waiting for another queue's work on a surface");
-    if (late && tDelay) {
-        uint32_t never = 0;
-        for (double end = app_now() + tDelay / 1000.0; app_now() < end;)
-            os_sync_wait_on_address_with_timeout(&never, 0, 4, 0, 32, 5000000);
-    }
     size_t at = 0;
     for (unsigned i = 0; i < _nacts; i++) {
         [self runFrom:at to:_acts[i].at];
@@ -1501,7 +1481,6 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     [self runFrom:at to:_n];
     ma_order_done(&_order); /* before the app hears of it, or presents */
     if (late) [self schedule];
-    if (late) app_log("t: pixels there %p at %.3f", (void *)self, app_now());
     for (int i = 0; i < _npresent; i++) [_present[i] present];
     _end = app_now();
     __atomic_store_n(&_status, _error ? 5 : 4, __ATOMIC_RELEASE);
@@ -1540,7 +1519,6 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
 - (void)commitAndHold { [self commit]; }
 - (void)commit {
     if (_status >= 2) return;
-    if ([self late]) t_who(_scheduled.n ? "commit with scheduled handler" : "commit", __builtin_return_address(0), 1, self);
     _status = 2;
     [self busy:1];
     unsigned n = [self surfaces];
@@ -1549,13 +1527,8 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
     dispatch_async(_queue->_work, ^{ [self execute]; });
     if (n) os_unfair_lock_unlock(&_queue->_commit);
 }
-/* Core Animation hands a surface to the window server after these: see -execute for why that has to wait */
-- (void)commitAndWaitUntilSubmitted {
-    t_who("submit", __builtin_return_address(0), [self late], self);
-    [self commit];
-    if (!tNoWait) [self waitUntilScheduled];
-}
-- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commitAndWaitUntilSubmitted]; return YES; }
+- (void)commitAndWaitUntilSubmitted { [self commit]; }
+- (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
 - (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from one of its own handlers */
@@ -1613,6 +1586,8 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
 /* ---- pipelines ---- */
 #include "malum_app_gl.h"
 #include "malum_app_window.h"
+#include "malum_app_reflect.h"
+#include "malum_app_vfx.h"
 /* a pipeline request: head, the stages' code, then the linked functions' */
 static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, id linked2, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
@@ -1733,7 +1708,8 @@ RAVYN_RESOLVE_FALLBACK
 /* ---- argument buffers ---- */
 @interface MalumAppArguments : MalumAppObject {
 @public
-    struct ma_args_info _info;
+    NSUInteger _length, _align;
+    MalumAppStructType *_type; /* what is in it; nil for a set that the function never reads */
     MalumAppBuffer *_into;
     NSUInteger _at;
     uint8_t _none[256];
@@ -1741,9 +1717,9 @@ RAVYN_RESOLVE_FALLBACK
 @end
 @implementation MalumAppArguments
 - (const char *)protocols { return "MTLArgumentEncoder"; }
-- (void)dealloc { [_into release]; [super dealloc]; }
-- (NSUInteger)encodedLength { return _info.length; }
-- (NSUInteger)alignment { return _info.alignment; }
+- (void)dealloc { [_into release]; [_type release]; [super dealloc]; }
+- (NSUInteger)encodedLength { return _length; }
+- (NSUInteger)alignment { return _align; }
 - (void)setArgumentBuffer:(id)b offset:(NSUInteger)o {
     [b retain];
     [_into release];
@@ -1751,13 +1727,13 @@ RAVYN_RESOLVE_FALLBACK
     _at = o;
 }
 - (void)setArgumentBuffer:(id)b startOffset:(NSUInteger)o arrayElement:(NSUInteger)i {
-    [self setArgumentBuffer:b offset:o + i * _info.length];
+    [self setArgumentBuffer:b offset:o + i * _length];
 }
 /* A shared buffer's bytes change at once, whatever is still running, and so does this. The app keeps what it encodes
  * alive, as for Metal, and says what it uses (MA_USE) */
 - (void)put:(MalumAppObject *)o kind:(uint32_t)kind offset:(NSUInteger)off at:(NSUInteger)i {
-    if (!_into || !o) return;
-    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o->_id, _at, off};
+    if (!_into) return;
+    struct ma_encode m = {{MA_ENCODE, sizeof m}, _into->_id, (uint32_t)i, kind, o ? o->_id : 0, _at, o ? off : 0};
     app_setup(&m, sizeof m);
 }
 - (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self put:b kind:0 offset:o at:i]; }
@@ -1775,10 +1751,9 @@ RAVYN_RESOLVE_FALLBACK
 }
 - (void *)constantDataAtIndex:(NSUInteger)i {
     uint8_t *p = [_into contents];
-    for (uint32_t k = 0; p && k < _info.count; k++) {
-        const struct ma_member *m = &_info.member[k];
-        if (m->id == i && m->kind == 3 && _at + m->offset + m->size <= _into->_len) return p + _at + m->offset;
-    }
+    struct ma_node n = {0};
+    NSUInteger at = 0;
+    if (p && app_reflect_find(_type, i, &n, &at) && _at + at + n.size <= _into->_len) return p + _at + at;
     app_log("app: no constant data at index %lu of an argument buffer", i);
     return _none;
 }
@@ -1787,28 +1762,84 @@ RAVYN_RESOLVE_FALLBACK
     return nil;
 }
 @end
-static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
-    char err[500] = "no AIR";
-    id bc = app_o(fn, "bitcodeData");
-    const char *name = [[fn name] UTF8String];
-    size_t n = [bc length];
-    int rc = 1;
+/* the encoder of a struct type of our reflection */
+static id app_encoder(MalumAppDevice *dev, MalumAppStructType *type) {
     MalumAppArguments *a = [[MalumAppArguments alloc] init];
     a->_device = dev;
-    if (n) {
-        struct ma_args *m = calloc(1, sizeof *m + n + 8);
-        m->h = (struct ma_cmd){MA_ARGS, (uint32_t)(sizeof *m + n)};
-        m->code_len = (uint32_t)n;
-        m->index = (uint32_t)index;
-        snprintf(m->name, sizeof m->name, "%s", name ? name : "");
-        memcpy(m + 1, [bc bytes], n);
-        rc = app_run((const uint8_t *)m, sizeof *m + n, err, sizeof err, &a->_info, sizeof a->_info);
-        free(m);
+    a->_type = [type retain];
+    a->_length = type ? type->_t.size : 8;
+    a->_align = type && type->_t.align ? type->_t.align : 8;
+    return a;
+}
+static id app_arguments(MalumAppDevice *dev, id fn, NSUInteger index) {
+    id all = app_bindings(dev, fn, nil);
+    if (!all) return nil;
+    for (NSUInteger k = 0; k < [all count]; k++) {
+        MalumAppBinding *b = [all objectAtIndex:k];
+        if (!b->_t.kind && b->_t.index == index) return app_encoder(dev, [b bufferStructType]);
     }
-    if (!rc) return a;
-    app_log("app: no argument encoder for buffer %lu of %s: %s", index, name ? name : "?", err);
-    [a release];
-    return nil;
+    return app_encoder(dev, nil);
+}
+/* bytes and alignment of a value of an MTLDataType; 0 for what isn't one */
+static uint32_t app_data_size(NSUInteger type, uint32_t *align) {
+    static const struct { uint8_t first, bytes; } kinds[] = {{3, 4}, {16, 2}, {29, 4}, {33, 4}, {37, 2}, {41, 2},
+                                                             {45, 1}, {49, 1}, {53, 1}, {81, 8}, {85, 8}, {121, 2}};
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        NSUInteger n = type - kinds[i].first + 1; /* 1 to 4 of them */
+        if (type >= kinds[i].first && n <= 4) return *align = kinds[i].bytes * (n == 3 ? 4 : (uint32_t)n);
+    }
+    int half = type >= 20 && type <= 28;
+    if (!half && (type < 7 || type > 15)) return 0;
+    NSUInteger m = type - (half ? 20 : 7), rows = m % 3 + 2; /* a matrix: columns of vectors */
+    *align = (half ? 2 : 4) * (rows == 3 ? 4 : (uint32_t)rows);
+    return *align * (uint32_t)(m / 3 + 2);
+}
+/* An encoder for a list of MTLArgumentDescriptor: the members in the order of their indices, each at the next place that
+ * is aligned for it, resources eight bytes each. Metal's own version asks the device for private objects (VFX calls it) */
+static id app_described(MalumAppDevice *dev, id list) {
+    MalumAppStructType *type = [[MalumAppStructType alloc] init];
+    id members = [objc_getClass("NSMutableArray") array];
+    uint32_t at = 0, most = 8;
+    NSUInteger from = 0;
+    for (NSUInteger left = [list count]; left; left--) {
+        id d = nil;
+        for (NSUInteger i = 0; i < [list count]; i++) {
+            id x = [list objectAtIndex:i];
+            if (app_u(x, "index", 0) >= from && (!d || app_u(x, "index", 0) < app_u(d, "index", 0))) d = x;
+        }
+        if (!d) break; /* an index given twice */
+        MalumAppStructMember *m = [[MalumAppStructMember alloc] init];
+        uint32_t align = 8, size = 0, block = (uint32_t)app_u(d, "constantBlockAlignment", 0);
+        NSUInteger n = app_u(d, "arrayLength", 0);
+        m->_t = (struct ma_node){.type = (uint32_t)app_u(d, "dataType", 0), .index = (uint32_t)app_u(d, "index", 0)};
+        size = app_data_size(m->_t.type, &align);
+        if (!size) size = align = 8;
+        if (align > most) most = align; /* a block's own alignment doesn't count */
+        if (block > align) align = block;
+        at = (at + align - 1) & ~(align - 1);
+        m->_t.offset = at;
+        m->_t.size = size;
+        m->_name = [app_str("") copy];
+        if (n) {
+            MalumAppArrayType *a = [[MalumAppArrayType alloc] init];
+            a->_t = m->_t;
+            a->_of = m->_t;
+            a->_of.type = m->_t.type = APP_DATA_ARRAY;
+            a->_of.count = (uint32_t)n;
+            a->_of.stride = size;
+            a->_of.index_stride = 1;
+            m->_inner = a;
+        }
+        at += size * (uint32_t)(n ? n : 1);
+        from = app_u(d, "index", 0) + 1;
+        [members addObject:m];
+        [m release];
+    }
+    type->_t = (struct ma_node){.type = APP_DATA_STRUCT, .size = (at + most - 1) & ~(most - 1), .align = most};
+    type->_inner = [members copy];
+    id e = app_encoder(dev, type);
+    [type release];
+    return e;
 }
 /* Functions are Apple's objects. Their own method asks the device's compiler for reflection in a format we don't write,
  * and stops the app without it */
@@ -1822,7 +1853,14 @@ static id app_new_args(id self, SEL sel, NSUInteger i) {
 }
 static id app_new_args_reflect(id self, SEL sel, NSUInteger i, id *r) {
     if (!app_ours(self)) return gAppNewArgsReflect(self, sel, i, r);
-    if (r) *r = nil;
+    if (r) {
+        id all = app_bindings([self device], self, nil);
+        *r = nil;
+        for (NSUInteger k = 0; k < [all count] && !*r; k++) {
+            MalumAppBinding *b = [all objectAtIndex:k];
+            if (!b->_t.kind && b->_t.index == i) *r = [[b retain] autorelease];
+        }
+    }
     return app_arguments([self device], self, i);
 }
 static void app_hook_functions(void) {
@@ -2125,18 +2163,18 @@ static struct ma_stencil app_stencil(id s) {
 }
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err]; }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    if (r) *r = nil;
-    return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
+    id p = [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
+    if (r) *r = p ? app_compute_reflection(self, fn, o) : nil;
+    return p;
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
     return [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
                   label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    if (r) *r = nil;
-    return [self newComputePipelineStateWithDescriptor:d error:err];
+    id p = [self newComputePipelineStateWithDescriptor:d error:err];
+    if (r) *r = p ? app_compute_reflection(self, app_o(d, "computeFunction"), o) : nil;
+    return p;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)err {
     struct ma_render_pipe m = {{MA_RENDER_PIPE, 0}};
@@ -2177,13 +2215,11 @@ static struct ma_stencil app_stencil(id s) {
     return p;
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
-    id p = [self newRenderPipelineStateWithDescriptor:d error:err];
-    if (r) *r = p ? app_gl_reflection(self, d) : nil;
+    id p = [self newRenderPipelineStateWithDescriptor:d error:err], gl = p && r ? app_gl_reflection(self, d) : nil;
+    if (r) *r = gl ? gl : p ? app_render_reflection(self, d, o) : nil;
     return p;
 }
 - (id)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    (void)o;
     struct ma_tile_pipe m = {{MA_TILE_PIPE, 0}};
     id fn = app_o(d, "tileFunction"), all = app_o(d, "colorAttachments");
     if (r) *r = nil;
@@ -2201,9 +2237,12 @@ static struct ma_stencil app_stencil(id s) {
     if (p) {
         p->_pixel = pixel;
         p->_whole = app_b(d, "threadgroupSizeMatchesTileSize");
+        if (r) *r = app_render_reflection(self, d, o);
     }
     return p;
 }
+- (id)newArgumentEncoderWithBufferBinding:(MalumAppBinding *)b { return app_encoder(self, [b bufferStructType]); }
+- (id)newArgumentEncoderWithArguments:(id)list { return app_described(self, list); }
 /* the same, answered later */
 - (void)later:(void (^)(void))b {
     if (!_work) _work = dispatch_queue_create("org.malum.gpu.compile", nil);
@@ -2217,14 +2256,14 @@ static void app_invoke3(id blk, id a1, id a2, id a3) {
 }
 /* the handler may be a block on the caller's stack, which capturing as an object does not copy */
 #define APP_LATER2(decl, make) decl { id hc = [h copy]; [self later:^{ NSError *e = nil; id p = make; ravyn_invoke_block2(hc, p, e); [p release]; [hc release]; }]; }
-#define APP_LATER3(decl, make) decl { (void)o; id hc = [h copy]; [self later:^{ NSError *e = nil; id p = make; app_invoke3(hc, p, nil, e); [p release]; [hc release]; }]; }
+#define APP_LATER3(decl, make) decl { id hc = [h copy]; [self later:^{ NSError *e = nil; id r = nil, p = make; app_invoke3(hc, p, r, e); [p release]; [hc release]; }]; }
 APP_LATER2(- (void)newComputePipelineStateWithFunction:(id)f completionHandler:(id)h, [self newComputePipelineStateWithFunction:f error:&e])
 APP_LATER2(- (void)newComputePipelineStateWithDescriptor:(id)d completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d error:&e])
 APP_LATER2(- (void)newRenderPipelineStateWithDescriptor:(id)d completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newComputePipelineStateWithFunction:(id)f options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithFunction:f error:&e])
-APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d error:&e])
-APP_LATER3(- (void)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithTileDescriptor:d options:0 reflection:NULL error:&e])
+APP_LATER3(- (void)newComputePipelineStateWithFunction:(id)f options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithFunction:f options:o reflection:&r error:&e])
+APP_LATER3(- (void)newComputePipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newComputePipelineStateWithDescriptor:d options:o reflection:&r error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithDescriptor:d options:o reflection:&r error:&e])
+APP_LATER3(- (void)newRenderPipelineStateWithTileDescriptor:(id)d options:(NSUInteger)o completionHandler:(id)h, [self newRenderPipelineStateWithTileDescriptor:d options:o reflection:&r error:&e])
 @end
 
 /* names the only programs that get a device; "*" is all of them */
@@ -2240,7 +2279,6 @@ static int app_listed(const char *prog) {
     int fd = open(APP_LIST, 0);
     if (fd < 0) return APP_UNLISTED;
     char b[4096], line[128];
-    int yes = 0;
     long n = read(fd, b, sizeof b);
     close(fd);
     for (long i = 0, k = 0; i < n; i++) {
@@ -2250,12 +2288,9 @@ static int app_listed(const char *prog) {
         }
         line[k] = 0;
         k = 0;
-        if (!strcmp(line, "nowait")) tNoWait = 1;
-        if (!strcmp(line, "delay300")) tDelay = 300;
-        if (!strcmp(line, "delay2000")) tDelay = 2000;
-        if (!strcmp(line, "*") || !strcmp(line, prog)) yes = 1;
+        if (!strcmp(line, "*") || !strcmp(line, prog)) return 1;
     }
-    return yes;
+    return 0;
 }
 static id malum_app_device(mach_port_t port) {
     const char *prog = getprogname();
@@ -2273,5 +2308,6 @@ static id malum_app_device(mach_port_t port) {
     d->_port = port;
     IORegistryEntryGetRegistryEntryID(port, &d->_reg);
     app_hook_functions();
+    if (strcmp(prog, "WindowServer")) app_vfx();
     return d;
 }

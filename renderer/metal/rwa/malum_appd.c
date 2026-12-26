@@ -526,6 +526,18 @@ static int args_of(const struct ma_args *m, const uint8_t *end) {
     struct ma_args_info none = {8, 8, 0, 0, {{0}}};
     return answer(&none, sizeof none);
 }
+static int reflect(const struct ma_args *m, const uint8_t *end) {
+    char name[128];
+    void *r;
+    size_t n = 0;
+    snprintf(name, sizeof name, "%.127s", m->name);
+    snprintf(named, sizeof named, "the arguments of %s", name);
+    if (m->code_len > (size_t)(end - (const uint8_t *)(m + 1))) return bad("cut-off code");
+    if (rwa_module_reflect(m + 1, m->code_len, entry(name), &r, &n, why, sizeof why)) return -1;
+    int rc = answer(r, n);
+    free(r);
+    return rc;
+}
 static int encode(const struct ma_encode *m) {
     struct obj *into = get(m->into, K_BUFFER);
     snprintf(named, sizeof named, "argument buffer member %u", m->member);
@@ -1364,7 +1376,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_USE] = sizeof(struct ma_use), [MA_VISIBLE] = sizeof(struct ma_visible),
         [MA_SWIZZLE] = sizeof(struct ma_swizzle), [MA_TILE_PIPE] = sizeof(struct ma_tile_pipe),
         [MA_TILE] = sizeof(struct ma_tile), [MA_RAYS] = sizeof(struct ma_rays), [MA_RAYS_BUILD] = sizeof(struct ma_rays_build),
-        [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size)};
+        [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size),
+        [MA_REFLECT] = sizeof(struct ma_args)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -1438,6 +1451,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         return tex_out_all() ? -1 : rc;
     }
     case MA_ARGS: return args_of(v, end);
+    case MA_REFLECT: return reflect(v, end);
     case MA_ENCODE: return encode(v);
     case MA_USE: return use(v);
     case MA_VISIBLE: return count(v);

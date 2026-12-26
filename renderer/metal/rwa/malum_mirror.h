@@ -39,23 +39,7 @@ static int mirror_beats(void) {
 }
 
 /* On the reader thread. 1: answer this present now. */
-static int mirror_test(void) { /* TEST ONLY: /private/tmp/windfall-test starting with n: WindowServer waits for each frame */
-    static double next;
-    static int now;
-    const double t = now_ms();
-    if (t < next) return now;
-    next = t + 200;
-    char b[8] = "";
-    FILE *f = fopen("/private/tmp/windfall-test", "r");
-    if (f) {
-        if (!fgets(b, sizeof b, f)) b[0] = 0;
-        fclose(f);
-    }
-    if (now != (b[0] == 'n')) printf("TEST: %s\n", now ? "early again" : "no early");
-    return now = b[0] == 'n';
-}
 static int mirror_promise(const struct mg_present *m) {
-    if (mirror_test()) return 0;
     int yes = 0;
     pthread_mutex_lock(&prom.mu);
     if (prom.ok && !prom.waiting && m->slot && m->surface && !m->dw && m->w == mir.w && m->h == mir.h && mirror_beats()) {
@@ -194,7 +178,7 @@ static int mirror_resize(const struct tex *e, uint32_t surface) {
 static int mirror_ahead(void) {
     static int off = -1;
     if (off < 0) off = getenv("MALUM_GPU_WAIT") || getenv("MALUM_GPU_SYNC") || getenv("MALUM_GPU_DUMP");
-    return !off && !mirror_test() && mir.state > 0 && mirror_alive();
+    return !off && mir.state > 0 && mirror_alive();
 }
 
 /* At most two frames wait for the GPU: more would only add delay */

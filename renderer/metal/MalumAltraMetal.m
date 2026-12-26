@@ -4603,27 +4603,6 @@ static void malum_multi_log(const char *what, NSUInteger c) {
 }
 @end
 
-/* TEST ONLY: words in /private/tmp/windfall-test change one thing at a time without a restart */
-extern void dispatch_async(id queue, void (^block)(void));
-extern id dispatch_queue_create(const char *label, id attr);
-enum { TEST_ASYNC = 1, TEST_TIME = 2 };
-static int malum_test(void) {
-    static uint64_t next;
-    static int now;
-    const uint64_t t = clock_gettime_nsec_np(8); /* CLOCK_UPTIME_RAW */
-    if (!gRavynIsWS || t < next) return now;
-    next = t + 200000000ull;
-    char b[64] = "";
-    int fd = open("/private/tmp/windfall-test", 0), was = now;
-    if (fd >= 0) {
-        long n = read(fd, b, sizeof b - 1);
-        b[n > 0 ? n : 0] = 0;
-        close(fd);
-    }
-    now = b[0] == 'a' ? TEST_ASYNC : b[0] == 't' ? TEST_TIME : 0;
-    if (now != was) ravyn_public_log(now == TEST_ASYNC ? "TEST: async" : now ? "TEST: time" : "TEST: nothing");
-    return now;
-}
 @implementation RavynV3DMTLCommandBuffer
 RAVYN_RESOLVE_FALLBACK
 - (void)dealloc {
@@ -4768,20 +4747,6 @@ static int gRavynCommitLog = 0;
             IOSurfaceLock(_presentTex->_iosurface, 0u, NULL);
         }
     }
-    if (malum_test() == TEST_ASYNC) {
-        static id q;
-        if (!q) q = dispatch_queue_create("windfall.completed", nil);
-        [self retain];
-        _status = 3;
-        malum_blocks_drain(&_scheduled, self);
-        dispatch_async(q, ^{
-            _status = 4;
-            malum_blocks_drain(&_completed, self);
-            [self release];
-        });
-        [self release];
-        return;
-    }
     _status = 3;
     malum_blocks_drain(&_scheduled, self);
     _status = 4;
@@ -4794,9 +4759,7 @@ static int gRavynCommitLog = 0;
     [self release];
 }
 - (void)waitUntilScheduled { }
-- (void)waitUntilCompleted {
-    for (int i = 0; *(volatile NSUInteger *)&_status == 3 && i < 1000; i++) poll(NULL, 0, 1);
-}
+- (void)waitUntilCompleted { }
 - (NSUInteger)status { return _status; }
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)o { (void)o; } /* set on every one: too often for the fallback */
@@ -4804,7 +4767,7 @@ static int gRavynCommitLog = 0;
 - (double)kernelStartTime { return 0.0; }
 - (double)kernelEndTime { return 0.0; }
 - (double)GPUStartTime { return 0.0; }
-- (double)GPUEndTime { return malum_test() == TEST_TIME ? 0.004 : 0.0; }
+- (double)GPUEndTime { return 0.0; }
 - (id)device { return _device; }
 - (BOOL)conformsToProtocol:(Protocol *)aProtocol {
     const char *pn = aProtocol ? protocol_getName(aProtocol) : "";

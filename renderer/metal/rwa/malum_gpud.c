@@ -824,66 +824,8 @@ static unsigned char *bake_swizzle(const unsigned char *src, unsigned fmt, unsig
 }
 
 /* ---- messages ----------------------------------------------------------------------------------------------------- */
-
-/* TEST ONLY: what each frame of the desktop is made of, one line per message, to find what a frame lacked */
-static FILE *jfile;
-static double jnl_at(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
-}
-static int jnl_on(void) {
-    static long left;
-    if (jfile && left-- > 0) return 1;
-    if (jfile) {
-        fclose(jfile); /* the last two parts are kept */
-        rename("/private/tmp/windfall-journal.log", "/private/tmp/windfall-journal.1.log");
-    }
-    jfile = fopen("/private/tmp/windfall-journal.log", "w");
-    left = 500000;
-    if (jfile) fchmod(fileno(jfile), 0644);
-    return jfile != NULL;
-}
-/* how many of 4096 evenly spread words are not 0, and a hash of them */
-static void jnl_tex(const struct mg_tex *m, const uint8_t *b) {
-    if (!jnl_on()) return;
-    uint32_t n = m->len / 4, step = n > 4096 ? n / 4096 | 1 : 1, nz = 0, seen = 0, h = 2166136261u;
-    for (uint32_t i = 0; i < n; i += step, seen++) {
-        uint32_t w;
-        memcpy(&w, b + (size_t)i * 4, 4);
-        nz += w != 0, h = (h ^ w) * 16777619u;
-    }
-    fprintf(jfile, "T %llx %ux%u f%u %u/%u %08x\n", (unsigned long long)m->id, m->w, m->h, m->fmt, nz, seen, h);
-}
-static void jnl_draw(const struct mg_draw *m, const uint8_t *data) {
-    if (!jnl_on()) return;
-    size_t at = 0;
-    for (unsigned i = 0; i < 16; i++) at += (m->vb_len[i] & ~MG_SAME) + (size_t)(m->fb_len[i] & ~MG_SAME);
-    unsigned top = m->indexed ? 0 : m->start + m->count - 1;
-    for (unsigned i = 0; m->indexed && i < m->count && m->ib_len; i++) {
-        unsigned v = m->itype ? ((const uint32_t *)(data + at))[i] : ((const uint16_t *)(data + at))[i];
-        if (v > top) top = v;
-    }
-    const unsigned len = m->vb_len[0] & ~MG_SAME, stride = len / (top + 1) & ~3u;
-    float a[4] = {1e9f, 1e9f, -1e9f, -1e9f};
-    for (unsigned v = 0; stride >= 8 && v <= top && v < 4096; v++) {
-        float q[2];
-        memcpy(q, data + (size_t)v * stride, 8);
-        for (int k = 0; k < 2; k++) {
-            if (q[k] < a[k]) a[k] = q[k];
-            if (q[k] > a[k + 2]) a[k + 2] = q[k];
-        }
-    }
-    fprintf(jfile, "D %s rt %llx n%u st%u b %g,%g,%g,%g", m->label, (unsigned long long)m->rt_id, m->count, stride, a[0], a[1], a[2], a[3]);
-    if (m->has_sc) fprintf(jfile, " sc %u,%u,%u,%u", m->sc[0], m->sc[1], m->sc[2], m->sc[3]);
-    for (unsigned i = 0; i < 32; i++)
-        if (m->ft_kind[i]) fprintf(jfile, " %u:%llx%s", i, (unsigned long long)m->ft_id[i], m->ft_kind[i] == 1 ? "r" : "");
-    fprintf(jfile, "\n");
-}
-
 static void on_pass(const struct mg_pass *m, const uint8_t *init) {
     char why[600] = "";
-    if (jnl_on()) fprintf(jfile, "R %llx %ux%u f%u load %u init %u\n", (unsigned long long)m->id, m->w, m->h, m->fmt, m->load, m->init_len);
 #if TARGET_ALTRA
     if (dirty_since_finish && !getenv("MALUM_GPU_SYNC")) rwa_flush(dev); /* serve() holds the pipe lock; the last pass
                                                                            starts on the GPU now, not at present */
@@ -947,7 +889,6 @@ static void on_pass(const struct mg_pass *m, const uint8_t *init) {
 
 static void on_tex(const struct mg_tex *m, const uint8_t *bytes) {
     char why[600] = "";
-    jnl_tex(m, bytes);
     if (traced(m->id))
         printf("trace #%llu texture: %llx %ux%u fmt %u sw %#x\n", (unsigned long long)frame_no, (unsigned long long)m->id,
                m->w, m->h, m->fmt, m->sw);
@@ -1545,7 +1486,6 @@ static const struct mg_draw *draw_unsame(const struct mg_draw *m, const uint8_t 
 
 static void on_draw(const struct mg_draw *m, const uint8_t *data) {
     n_draws++;
-    jnl_draw(m, data);
 #if TARGET_ALTRA
     int tr = traced(m->rt_id);
     for (unsigned i = 0; i < 32; i++) tr |= m->ft_kind[i] && traced(m->ft_id[i]);
@@ -1562,7 +1502,6 @@ static void on_draw(const struct mg_draw *m, const uint8_t *data) {
     struct tex *rt = tex_find(m->rt_id);
     if (!rt) {
         n_refused++;
-        if (jnl_on()) fprintf(jfile, "! no render target\n");
         note(m->label, "no render target");
         return;
     }
@@ -1661,12 +1600,6 @@ static int warm_states(unsigned part, unsigned of) {
 
 static void on_compute(const struct mg_compute *m, const uint8_t *data) {
     char why[600] = "";
-    if (jnl_on()) {
-        fprintf(jfile, "K %s", m->name);
-        for (unsigned i = 0; i < 16; i++)
-            if (m->tex[i]) fprintf(jfile, " %u:%llx", i, (unsigned long long)m->tex[i]);
-        fprintf(jfile, "\n");
-    }
     n_draws++;
     for (unsigned i = 0; i < 16; i++)
         if (traced(m->tex[i])) {
@@ -1729,8 +1662,6 @@ refuse:
 
 static void on_copy(const struct mg_copy *m) {
     char why[300] = "";
-    if (jnl_on())
-        fprintf(jfile, "C %llx %u,%u > %llx %u,%u %ux%u\n", (unsigned long long)m->src, m->sx, m->sy, (unsigned long long)m->dst, m->dx, m->dy, m->w, m->h);
     struct tex *s = tex_find(m->src), *d = tex_find(m->dst);
     if (traced(m->src) || traced(m->dst))
         printf("trace #%llu copy %llx %u,%u -> %llx %u,%u %ux%u\n", (unsigned long long)frame_no,
@@ -1943,14 +1874,9 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep, int *sh
 #if TARGET_ALTRA
     all_refused += n_refused;
 #endif
-    const unsigned j_ref = n_refused, j_ok = n_ok;
     n_draws = n_ok = n_refused = 0;
     struct tex *e = tex_find(m->id);
     frame_no++;
-    if (jnl_on())
-        fprintf(jfile, "P %.3f #%llu %llx s%u slot %u cpu %u ok %u refused %u damage %u,%u,%u,%u%s\n", jnl_at(), (unsigned long long)frame_no,
-                (unsigned long long)m->id, m->surface, m->slot, m->dw, j_ok, j_ref, e ? e->dx0 : 0, e ? e->dy0 : 0,
-                e ? e->dx1 : 0, e ? e->dy1 : 0, e ? "" : " GONE"), fflush(jfile);
 #if TARGET_ALTRA
     dump_textures();
 #endif
@@ -2012,7 +1938,6 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep, int *sh
         stale = ~0u;
         *shown_ahead = fence != 0;
     } else if (early) { /* WindowServer has gone on: the next present brings it these pixels */
-        if (jnl_on()) fprintf(jfile, "! DROPPED %.3f\n", jnl_at()), fflush(jfile);
         to_cpu = 0;
         stale = ~0u;
     } else if (!m->dw && m->slot && stale >> (m->slot & 31) & 1) {
@@ -2026,14 +1951,6 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep, int *sh
 #else
     if (!to_cpu && rwa_finish(dev, why, sizeof why)) printf("scanout finish: %s\n", why);
 #endif
-    if (jnl_on())
-        fprintf(jfile, "Q #%llu %s\n", (unsigned long long)frame_no,
-#ifdef WINDFALL_MIRROR
-                m->dw || !m->slot ? "to cpu" : !to_cpu && !*shown_ahead && early ? "early, mirror fence 0 or DROPPED" : !to_cpu ? "mirror" : "cpu path"
-#else
-                "-"
-#endif
-                ), fflush(jfile);
     double t3 = now_ms();
     if (timed) tm_sum[2] += t3 - t2;
     tm_pscan = t3 - t2;
@@ -2480,7 +2397,6 @@ static int dispatch(const struct mg_hdr *h, uint8_t *buf, struct mg_reply *rep) 
         if (!(client_caps & MG_CAP_TEX_RELEASE) || h->len != sizeof id) return -1;
         memcpy(&id, buf, sizeof id);
         struct tex *e = tex_find(id);
-        if (jnl_on()) fprintf(jfile, "X %llx%s\n", (unsigned long long)id, e ? "" : " unknown");
         if (e) {
             tex_drop(e);
             textures_released++;
