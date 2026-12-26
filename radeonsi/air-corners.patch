@@ -110,9 +110,70 @@
     if (!strcmp(n.part[0], "get_read_sampler")) {
        air_set(c, &in->base, air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_SAMPLER,
                                                               .binding = AIR_NULL_BINDING }));
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -4006,6 +4006,13 @@ stencil_beside_depth(const struct rwa_texture *texture)
+           !strcmp(texture->format_name, "MTLPixelFormatStencil8");
+ }
+ 
++/* the format shaders read a texture in */
++static enum pipe_format
++shader_format(const struct rwa_texture *t)
++{
++   return stencil_beside_depth(t) ? PIPE_FORMAT_X32_S8X24_UINT : TEXFMT(t);
++}
++
+ /* Its bytes to or from `box`, rows `row` and slices `image` bytes apart. The depth beside them is written as 0. */
+ static bool
+ stencil_copy(struct rwa_texture *texture, unsigned level, const struct pipe_box *box, uint8_t *bytes, size_t row,
+@@ -5818,7 +5825,7 @@ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *
+     * slot_element's -- shared with the query so that what a caller is told to bind and
+     * what it is refused for cannot be two different things.
+     */
+-   nir_alu_type want = util_format_is_pure_uint(TEXFMT(t)) ? nir_type_uint
++   nir_alu_type want = util_format_is_pure_uint(shader_format(t)) ? nir_type_uint
+                      : util_format_is_pure_sint(TEXFMT(t)) ? nir_type_int
+                                                                 : nir_type_float;
+    nir_alu_type have;
+@@ -6250,7 +6257,7 @@ texture_view(struct rwa_device *device, struct rwa_texture *t, unsigned index, c
+    simple_mtx_lock(&view_lock);
+    if (!t->view) {
+       struct pipe_sampler_view tmpl = { 0 };
+-      u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
++      u_sampler_view_default_template(&tmpl, t->res, shader_format(t));
+       if (tmpl.target == PIPE_BUFFER) {
+          memset(&tmpl.u, 0, sizeof(tmpl.u));
+          tmpl.u.buf.size = t->res->width0;
+--- a/air_module.c
++++ b/air_module.c
+@@ -2455,7 +2455,7 @@ words_to_pointers(struct air_function *f, struct air_inst *cast)
+       const struct air_inst *in = web[w];
+       if (in->op == AIR_OP_LOAD) {
+          const struct air_value *p = in->operands[0];
+-         for (const struct air_inst *g; (g = air_value_as_inst(p)) && g->op == AIR_OP_GEP;)
++         for (const struct air_inst *g; (g = air_value_as_inst(p)) && (g->op == AIR_OP_GEP || (g->op == AIR_OP_CAST && g->sub == AIR_CAST_BITCAST));)
+             p = g->operands[0];
+          if (p->kind != AIR_VALUE_ARGUMENT || p->type->addrspace)
+             return;
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
-@@ -3286,6 +3286,8 @@ handle_type(struct air_ctx *c, const char *fn, bool *write)
+@@ -831,6 +831,15 @@ air_get_ssa(struct air_ctx *c, const struct air_value *v)
+    /* a pointer cast to an integer, for the distance from another one: every buffer has a made-up address */
+    if (val->kind == AIR_VAL_PTR && v->type->kind == AIR_TYPE_INT && v->type->bits >= 32 &&
+        (val->ptr.class == AIR_PTR_SSBO || val->ptr.class == AIR_PTR_UBO)) {
++      for (unsigned i = 0; i < c->info->num_resources; i++) {
++         const struct air_resource *r = &c->info->resources[i];
++         if (r->commands && r->index == val->ptr.binding && val->ptr.class == AIR_PTR_SSBO) {
++            c->info->names_buffers = true;
++            nir_def *name = nir_load_ssbo(&c->b, 1, 32, nir_imm_int(&c->b, AIR_NAMES_BUFFER), nir_imm_int(&c->b, 16 * r->index),
++                                          .align_mul = 16);
++            return nir_u2uN(&c->b, name, air_nir_bit_size(c, v->type));
++         }
++      }
+       const uint64_t base = (val->ptr.class == AIR_PTR_UBO ? 2ull : 1ull) << 36 | (uint64_t)val->ptr.binding << 28;
+       nir_def *at = val->ptr.offset ? nir_u2u64(&c->b, val->ptr.offset) : nir_imm_int64(&c->b, 0);
+       return nir_u2uN(&c->b, nir_iadd_imm(&c->b, at, base), air_nir_bit_size(c, v->type));
+@@ -3286,6 +3295,8 @@ handle_type(struct air_ctx *c, const char *fn, bool *write)
     const char *from = depth ? depth + 7 : dim + 9;
     const char *of = strchr(from, '.');
     const int n = of ? (int)(of - from) : (int)strlen(from);
@@ -121,7 +182,59 @@
     const char *elem = "float";
     if (of && strstr(of, "i32"))
        elem = strstr(of, "s.") ? "int" : "uint";
-@@ -6283,6 +6285,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+@@ -3594,13 +3605,16 @@ table_buffers(struct air_ctx *c, unsigned param, unsigned index)
+ static void
+ allocate_argbuf_indices(struct air_ctx *c)
+ {
+-   unsigned next_buffer = 0, next_texture = 0, next_sampler = 0;
++   unsigned next_buffer = 0, next_texture = 0, next_sampler = 0, members = 0;
++   uint32_t taken = 1u << AIR_NAMES_BUFFER;
+    for (unsigned i = 0; i < c->info->num_resources; i++) {
+       const struct air_resource *r = &c->info->resources[i];
+       switch (r->kind) {
+       case AIR_RESOURCE_CONSTANT_BUFFER:
+       case AIR_RESOURCE_DEVICE_BUFFER:
+          next_buffer = MAX2(next_buffer, r->index + 1);
++         if (r->index < 32)
++            taken |= 1u << r->index;
+          break;
+       case AIR_RESOURCE_TEXTURE:
+       case AIR_RESOURCE_IMAGE:
+@@ -3614,6 +3628,14 @@ allocate_argbuf_indices(struct air_ctx *c)
+       }
+    }
+ 
++   for (unsigned s = 0; s < c->num_argbufs; s++)
++      for (unsigned k = 0; k < c->argbufs[s].num_members; k++) {
++         const struct air_argbuf_member *m = &c->argbufs[s].members[k];
++         members += !m->value && (m->kind == AIR_RESOURCE_CONSTANT_BUFFER || m->kind == AIR_RESOURCE_DEVICE_BUFFER);
++      }
++   /* a buffer at a high index leaves too few above it: then the members go in the gaps */
++   const bool gaps = next_buffer + members > AIR_NAMES_BUFFER && members <= 32 - util_bitcount(taken);
++
+    for (unsigned s = 0; s < c->num_argbufs; s++) {
+       struct air_argbuf *ab = &c->argbufs[s];
+       for (unsigned k = 0; k < ab->num_members; k++) {
+@@ -3623,7 +3645,9 @@ allocate_argbuf_indices(struct air_ctx *c)
+          switch (m->kind) {
+          case AIR_RESOURCE_CONSTANT_BUFFER:
+          case AIR_RESOURCE_DEVICE_BUFFER:
+-            m->index = next_buffer++;
++            m->index = gaps ? (unsigned)ffs((int)~taken) - 1 : next_buffer++;
++            if (gaps)
++               taken |= 1u << m->index;
+             break;
+          case AIR_RESOURCE_TEXTURE:
+          case AIR_RESOURCE_IMAGE:
+@@ -3640,6 +3664,7 @@ allocate_argbuf_indices(struct air_ctx *c)
+          r->argbuf_set = ab->metal_index;
+          r->argbuf_id = m->metal_id;
+          r->argbuf_place = ab->raw ? (unsigned)m->offset + 1 : 0;
++         r->commands = md_key(m->node, "air.command_buffer") >= 0;
+       }
+    }
+ }
+@@ -6283,6 +6308,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        }
        if (p->kind != AIR_VAL_PTR)
           return air_error(c, "instruction: a load from something that is not a pointer");
@@ -133,3 +246,13 @@
        /* a pointer read back from the local it was stored into (the store above) */
        if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_SCRATCH) {
           uint64_t slot;
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -130,6 +130,7 @@ struct air_resource {
+    bool target_raw;
+ 
+    bool names; /* AIR_NAMES_BUFFER, which the runtime makes */
++   bool commands; /* an argument buffer's indirect command buffer: as a number it is its name */
+ 
+    /* nothing in the shader, once specialized, reads it: a runtime need not bind it */
+    bool unused;
