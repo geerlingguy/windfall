@@ -700,7 +700,7 @@ static int numbers(struct side *s, const uint8_t *air, uint32_t n) {
     static const uint32_t want[24] = {0xc1000000, 0xff800000, 0x80000000, 0, 0x3f7fffff, 0x3f800000, 0, 0x4c810000,
                                      0x800ffcab /* 170.5 and a little, 1023, 0 for NaN, 2 */,
                                      0x81810040, 0xfffffffc /* in 33 bits */,
-                                     0x3f490fdb /* atan2(1, 1) */, 0 /* fmod(-2, 1) */, 0 /* sign(-0) */,
+                                     0x3f490fda /* fast atan2(1, 1), as an M3 Max has it */, 0 /* fmod(-2, 1) */, 0 /* sign(-0) */,
                                      0x7fc00000 /* NaN + 3 */, 0xffc12345 /* -NaN */, 0x3abb7e00 /* as halves: NaN, sin(1) */,
                                      0x7fc00000 /* 0 / 0 */, 0x00800000 /* 2 / 2^127 */,
                                      0x447a0000 /* 10^3 as halves */, 0x7f000000 /* mix(2, 2^127, 1) */,
