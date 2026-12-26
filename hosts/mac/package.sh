@@ -14,6 +14,9 @@ mkdir -p "$OUT"
 "$PROJECT/aco/build.sh"
 "$PROJECT/metal/build.sh"
 cp -R "$PROJECT/build/mac/Windfall.app" "$PROJECT/build/windfall-metal/WindfallMetal.bundle" "$OUT/"
+xcrun clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -I"$PROJECT/include" \
+    -framework Foundation -framework IOKit -framework Metal -install_name @rpath/windfall-metal-devices.dylib \
+    "$HERE/metal_devices.m" -o "$OUT/windfall-metal-devices.dylib"
 cp "$PROJECT/build/windfall-metal/windfall-metal-test" "$HERE/windfall-mac" "$HERE/README.md" "$PROJECT/LICENSE" \
     "$PROJECT/LICENSE-MIT" "$OUT/"
 sort -u -k2 "$HERE/firmware.sha256" <(grep -v polaris "$PROJECT/package/firmware.sha256") >"$OUT/firmware.sha256"

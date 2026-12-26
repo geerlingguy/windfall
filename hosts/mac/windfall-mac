@@ -1,10 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Windfall on a stock Apple silicon Mac, with the card in a Thunderbolt or USB4 dock. Beside it: Windfall.app,
-# windfall-amdgpu, WindfallMetal.bundle and windfall-metal-test (hosts/mac/package.sh).
+# windfall-amdgpu, WindfallMetal.bundle, windfall-metal-devices.dylib and windfall-metal-test (hosts/mac/package.sh).
 #   ./windfall-mac install         the driver extension; needs SIP off (csrutil disable, in Recovery)
 #   ./windfall-mac start VBIOS     starts the card: once each time it is plugged in or the Mac restarts
 #   ./windfall-mac test            Windfall's Metal tests on it
+#   ./windfall-mac run PROGRAM     a program with the card in its list of Metal devices (metal_devices.m: not every one)
 #   ./windfall-mac status
 #   ./windfall-mac uninstall       then turn SIP back on (csrutil enable, in Recovery)
 set -euo pipefail
@@ -49,6 +50,10 @@ start)
 test)
     "$HERE/windfall-metal-test" "$HERE/WindfallMetal.bundle" "${@:2}"
     ;;
+run)
+    [ $# -ge 2 ] || die "usage: $0 run PROGRAM [ARGUMENTS]"
+    DYLD_INSERT_LIBRARIES="$HERE/windfall-metal-devices.dylib" exec "${@:2}"
+    ;;
 status)
     csrutil status
     systemextensionsctl list | grep -i windfall || echo "The extension is not installed"
@@ -62,5 +67,5 @@ uninstall)
     rm -rf "$APP"
     ! sip_off || echo "Now turn System Integrity Protection back on: 'csrutil enable' in Recovery's Terminal, then restart."
     ;;
-*) sed -n '3,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+*) sed -n '3,11s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

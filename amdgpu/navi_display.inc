@@ -406,7 +406,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
                g.rd(REG(DMU, DMCUB_OUTBOX0_WPTR)), g.rd(REG(DMU, DMCUB_UNDEFINED_ADDRESS_FAULT_ADDR)));
     }
 #endif
-    return ok && (DCN41 || !cold || init_display(g, true)); // not tried on Navi 48
+    return ok && (!cold || init_display(g, true));
 }
 
 constexpr uint32_t kDmubVbios = 128; // DMUB_CMD__VBIOS; its sub types are dmub_cmd_vbios_type
@@ -646,7 +646,7 @@ bool reset_pipe0(const Gpu &g) {
 }
 
 // What UEFI's display driver does once and nobody has done on a host without UEFI (dcn30_init_hw, dcn32_init_hw,
-// hubbub3_init_dchub_sys_ctx): the firmware's own first setup, where VRAM is, and the hub's timer.
+// dcn401_init_hw, hubbub3_init_dchub_sys_ctx): the firmware's own first setup, where VRAM is, and the hub's timer.
 bool init_display(const Gpu &g, bool never) {
     const uint32_t base = REG(DMU, DCN_VM_FB_LOCATION_BASE), top = REG(DMU, DCN_VM_FB_LOCATION_TOP);
     const uint32_t offset = REG(DMU, DCN_VM_FB_OFFSET), timer = REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL);
@@ -654,11 +654,18 @@ bool init_display(const Gpu &g, bool never) {
     if (!never && g.rd(base) == first && g.rd(timer) >> 12 & 1) return true; // UEFI may end VRAM higher than memBytes does
     printf("The display engine was never set up: VRAM 0x%x to 0x%x + 0x%x, timer 0x%x\n", g.rd(base), g.rd(top),
            g.rd(offset), g.rd(timer));
+#if DCN41 // dccg401_init, hubbub401_init_crb. Linux leaves the firmware's own setup out here
+    const uint32_t streams = REG(DMU, SYMCLK32_SE_CNTL); // from the reference clock: a link that is off would hang them
+    g.wr(streams, g.rd(streams) & ~0xffffu);
+    g.wr(REG(DMU, HPO_TOP_HW_CONTROL), g.rd(REG(DMU, HPO_TOP_HW_CONTROL)) | 1u); // HPO_IO_EN
+    g.wr(REG(DMU, COMPBUF_RESERVED_SPACE), 256);
+#else
     // enable_disp_power_gating_v2_1: ATOM_INIT for all, then ATOM_DISABLE for each pipe
     for (int pipe = -1; pipe < (DCN32 ? 4 : 5); ++pipe) {
         const uint8_t p[20] = {uint8_t(std::max(pipe, 0)), uint8_t(pipe < 0 ? 7 : 0)};
         if (!dmub_command(g, pipe < 0 ? "display engine" : "pipe", kDmubVbios, 3, p, sizeof p)) return false;
     }
+#endif
     g.wr(base, first);
     g.wr(top, std::max(g.rd(top), last)); // ASIC_Init may count the reserved end too
     g.wr(offset, uint32_t(g.fbPa >> 24));
@@ -1004,7 +1011,7 @@ bool set_mode(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios, const Port &po
         else if (!wait_reg(g, otg, 1u << 16, 0, 100)) printf("The timing generator does not stop\n"); // OTG_CURRENT_MASTER_EN_STATE
         if (DCN41 && !switch_link_off(g, vbios, port)) return false;
     }
-    if (!DCN41 && !init_display(g, false)) return false;
+    if (!init_display(g, false)) return false;
     if (!reset_pipe0(g) || !set_display_clocks(g, m.clock)) return false;
     const bool fast = !port.dp && m.clock > kUnscrambledMax;
     if (!port.dp && monitor && monitor->scdc && !set_monitor_scrambling(g, port, fast) && fast) return false;
@@ -1464,6 +1471,7 @@ int display_port(const Bus &bus, const Gfx10Vbios &vbios) {
     else if (there && !port_is_fed(g, port)) printf("    HDMI link not sent\n"); // the card still sends to the last monitor
     return 0;
 }
+#endif
 
 bool screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
     Gpu g(bus);
@@ -1484,6 +1492,7 @@ bool screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out) {
     return false;
 }
 
+#if !DCN41
 bool screen_frame(const Bus &bus, Gfx10Screen &s, uint32_t w, uint32_t h) {
     const Gpu g(bus);
     windfall::Mode m{};

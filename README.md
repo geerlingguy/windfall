@@ -86,6 +86,30 @@ tracing hardware and uses none. Not supported: motion and curves, and any ray tr
 <sup>5</sup> H.264 and HEVC, in programs started with [`windfall video`](package/README.md#video-encoding-and-decoding). The PRO W7700 on
 the Raspberry Pi 5, the RX 9070 XT on the Ampere Altra.
 
+### Apple silicon Macs
+
+macOS has no AMD driver on Apple silicon. With the card in a Thunderbolt or USB4 dock, Windfall's
+[driver extension](hosts/mac) gives a Mac Metal compute on it. Tested on an M4 Mac mini with an RX 9070 XT.
+
+| | |
+|---|:---:|
+| Metal compute in Windfall's own tests | ✅ |
+| llama.cpp, started with `windfall-mac run` | ✅ |
+| Connecting the dock while macOS runs | ✅ |
+| A test pattern on the card's HDMI port | ✅ |
+| Extending the Mac's desktop onto the card's HDMI port | Untested |
+| Geekbench | Untested |
+| RX 6700 XT and PRO W7700 | Untested |
+| Sleep | Untested |
+| Desktop and apps drawn by the card | ❌ |
+| The card in every app's list of GPUs | ❌ |
+| System Integrity Protection on | ❌ |
+
+| Llama 3.2 3B on the M4 Mac mini (tokens/s) | RX 9070 XT | M4's own GPU |
+|---|---:|---:|
+| Prompt processing | 2557.8 | 549.8 |
+| Token generation | 190.9 | 46.6 |
+
 ## Install
 
 ### Raspberry Pi 5 (Pectin or Malum)

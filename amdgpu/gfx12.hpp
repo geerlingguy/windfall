@@ -22,6 +22,8 @@ bool gfx12_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
 int gfx12_reset(const Bus &bus);
 int gfx12_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const ModeRequest &want);
 int gfx12_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds);
+bool gfx12_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out);
+void gfx12_flush(const Bus &bus); // makes what the CPU wrote to VRAM visible to the card
 int gfx12_display_status(const Bus &bus);
 int gfx12_display_edid(const Bus &bus, const Gfx10Vbios &vbios);
 std::unique_ptr<VideoBlock> gfx12_video(const Bus &bus, const char *fwDir);
