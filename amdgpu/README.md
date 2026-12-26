@@ -51,7 +51,7 @@ The PRO W7700 and the RX 9070 XT (on the Altra) and the RX 6700 XT (on the Pi) d
 - The fastest rate used is 5.4 Gbit/s a lane: 715 MHz with four lanes, enough for 3840x2160 at 60 Hz. On Polaris modes stop at 340 MHz.
 - On the Pi, `modeset --mode edid` picks the largest size up to 340 MHz, because the Pi's own display gets the same mode: 2560x1440 on a 4K monitor. `modeset --mode 3840x2160@60` sets 4K by hand.
 - `info` (Polaris) and `display-edid` (Navi) tell what is connected and whether the link is trained.
-- On Navi `display-watch` looks at the link once a second and trains it again when the monitor lost it, or came back on another connector. On Polaris `desk-auto.sh` does that when a cable is plugged in.
+- On Navi `display-watch` looks at the link once a second and trains it again when the monitor lost it, or came back on another connector. With several monitors connected, the first connector that has one gets the desktop, also when that monitor comes back later. On Polaris `desk-auto.sh` does that when a cable is plugged in.
 - Missing: 8.1 Gbit/s, compression (DSC), several monitors on one connector (MST), and audio.
 
 ## Extending the desktop
