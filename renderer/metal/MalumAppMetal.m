@@ -7,6 +7,7 @@
  * reflection of stitchable functions, and which limits CoreImage reads.
  */
 #include "malum_app_proto.h"
+#include "malum_app_rates.h"
 
 typedef struct mg_lock AppLock;
 extern uint32_t notify_register_check(const char *name, int *token);
@@ -796,6 +797,7 @@ static MalumAppSampler *app_sampler(MalumAppDevice *d, const struct ma_sampler *
 @end
 
 #include "malum_app_tables.h"
+#include "malum_app_ratemap.h"
 
 @interface MalumAppPipeline : MalumAppObject {
 @public
@@ -1649,6 +1651,17 @@ APP_EXECUTE
     e->_visible = app_o(desc, "visibilityResultBuffer");
     [self keep:e->_visible wrote:1];
     [self put:&m size:sizeof m];
+    MalumAppRateMap *rates = app_o(desc, "rasterizationRateMap");
+    if (rates && rates->_map->layers) {
+        struct ma_run *run = malloc(2 * RATE_ENTRIES * sizeof *run + sizeof(struct ma_rates));
+        struct ma_rates *r = (struct ma_rates *)run;
+        if (!run) return e;
+        r->across = rate_runs(&rates->_map->across[0], (struct ma_run *)(r + 1));
+        r->down = rate_runs(&rates->_map->down, (struct ma_run *)(r + 1) + r->across);
+        r->h = (struct ma_cmd){MA_RATES, (uint32_t)(sizeof *r + (r->across + r->down) * sizeof *run)};
+        [self put:r size:r->h.len];
+        free(run);
+    }
     return e;
 }
 - (void)act:(int)kind event:(id)e value:(uint64_t)v {
@@ -2248,6 +2261,8 @@ RAVYN_RESOLVE_FALLBACK
 - (BOOL)supportsFamily:(NSInteger)f { return f == 3001 || (f == 2002 && app_webgl()); }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { (void)f; return NO; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || n == 2 || n == 4; }
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)n { return n == 1; }
+- (id)newRasterizationRateMapWithDescriptor:(id)d { return app_rate_map(self, d); }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsCounterSampling:(NSUInteger)p { (void)p; return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }

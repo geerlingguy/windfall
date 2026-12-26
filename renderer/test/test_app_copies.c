@@ -8,8 +8,9 @@
 #include <math.h>
 #define ARENA_BYTES (4u << 20)
 #include "app_side.h"
+#include "malum_app_rates.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -764,6 +765,72 @@ static int turns(struct side *s, const uint8_t *air, uint32_t n) {
     }
     return 0;
 }
+/* the tiles Apple's GPUs make, as metal2vulkan's authors measured them, and the same places by the table's way there and back */
+static int rate_tiles(void) {
+    static const struct { uint32_t pixels, count; float quality[3]; uint32_t tile[4][2]; } known[] = {
+        {80, 1, {.5f}, {{63, 32}, {17, 16}}},       {40, 1, {.5f}, {{40, 32}}},
+        {128, 1, {.25f}, {{126, 32}, {2, 1}}},      {32, 1, {.25f}, {{32, 16}}},
+        {37, 2, {.5f, 1}, {{33, 32}, {4, 4}}},      {23, 2, {1, .5f}, {{23, 23}}},
+        {60, 2, {.25f, 1}, {{41, 32}, {19, 19}}},   {120, 3, {1, .25f, 1}, {{32, 32}, {53, 32}, {32, 32}, {3, 3}}}};
+    for (uint32_t i = 0; i < sizeof known / sizeof *known; i++) {
+        static struct rate_map m;
+        const struct rate_samples s[1][2] = {{{known[i].quality, known[i].count}, {known[i].quality, known[i].count}}};
+        rate_map_make(&m, s, 1, known[i].pixels, known[i].pixels);
+        for (uint32_t k = 0; k < 4; k++)
+            if (m.down.tile[k].pixels != known[i].tile[k][0] || m.down.tile[k].texels != known[i].tile[k][1] || (known[i].tile[k][0] && k >= m.down.count))
+                return printf("tile %u of %u pixels: %u to %u\n", k, known[i].pixels, m.down.tile[k].pixels, m.down.tile[k].texels), 1;
+        for (float x = .5f; x < (float)known[i].pixels; x++) {
+            const float to = rate_to_physical(m.words + RATE_ACROSS_TO_PHYSICAL, known[i].pixels, x);
+            const float back = rate_to_screen(m.words + RATE_ACROSS_TO_SCREEN, m.across[0].texels, to);
+            if (fabsf(back - x) > .02f) return printf("pixel %g of %u is at %g, which is %g\n", x, known[i].pixels, to, back), 1;
+        }
+    }
+    return 0;
+}
+/* the right and lower part of the screen in a pass with a rate map, below a scissor's edge */
+static int rated(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    if (rate_tiles()) return 1;
+    static const float quality[3] = {1, .25f, 1};
+    static struct rate_map m;
+    const struct rate_samples sample[1][2] = {{{quality, 3}, {quality + 1, 2}}};
+    rate_map_make(&m, sample, 1, W, H);
+    const float left = -.3f, top = .4f, white[4] = {1, 1, 1, 1};
+    const float corners[16] = {left, top, 0, 1, 1, top, 0, 1, left, -1, 0, 1, 1, -1, 0, 1};
+    memcpy(s->mem + at[POINTS], corners, sizeof corners);
+    memcpy(s->mem + at[SMALL], white, sizeof white);
+    len = 0;
+    struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[1] + n[2]);
+    r->id = RATED, r->colors = 1, r->samples = 1;
+    r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+    code(&r->code, "corner", n[1], "plain", n[2]);
+    memcpy(r + 1, air[1], n[1]);
+    memcpy((uint8_t *)(r + 1) + n[1], air[2], n[2]);
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    struct ma_pass *p = add(MA_PASS, sizeof *p);
+    p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+    struct ma_run run[2 * RATE_ENTRIES];
+    const uint32_t across = rate_runs(&m.across[0], run), down = rate_runs(&m.down, run + across);
+    struct ma_rates *rates = add(MA_RATES, sizeof *rates + (across + down) * sizeof *run);
+    rates->across = across, rates->down = down;
+    memcpy(rates + 1, run, (across + down) * sizeof *run);
+    struct ma_draw *d = add(MA_DRAW, sizeof *d);
+    d->pipe = RATED, d->prim = 4, d->instances = 1, d->index_type = ~0u, d->count = 4;
+    d->v.buf[0].id = BUF0 + POINTS, d->f.buf[0].id = BUF0 + SMALL;
+    d->has_scissor = 1, d->scissor[0] = 0, d->scissor[1] = 0, d->scissor[2] = W, d->scissor[3] = m.down.tile[0].pixels;
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    for (uint32_t i = 0; i < W * H; i++) {
+        const uint32_t x = i % W, y = i / W;
+        const float sx = rate_to_screen(m.words + RATE_ACROSS_TO_SCREEN, m.across[0].texels, (float)x + .5f);
+        const float sy = rate_to_screen(m.words + RATE_DOWN_TO_SCREEN, m.down.texels, (float)y + .5f);
+        const float ex = sx - (left + 1) / 2 * W, ey = sy - (1 - top) / 2 * H;
+        if (fabsf(ex) < .1f || fabsf(ey) < .1f) continue;
+        const int in = ex > 0 && ey > 0 && x < m.across[0].texels && y < m.down.tile[0].texels;
+        const uint8_t *t = s->mem + at[WINDOW] + 128 + STRIDE * y + 4 * x;
+        if (t[0] != (in ? 255 : 0)) return printf("texel %u, %u is %u, at %g, %g of the screen\n", x, y, t[0], sx, sy), 1;
+    }
+    return 0;
+}
 /* a pass over three layers, two viewports, depth and stencil in a texture each, and vertices from the buffer at index 30:
  * five instances cover the left halves of all layers and the right halves of the first two. Last, because llvmpipe misses a
  * shader's write to a buffer that is still bound as constants, as this one leaves it */
@@ -1232,8 +1299,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || handles(&s[i], air[27], n[27]) || numbers(&s[i], air[28], n[28]) || table(&s[i], air + 29, n + 29) || turns(&s[i], air[32], n[32]) || spreads(&s[i], air, n)))
-            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports, texture IDs in a buffer, math at its edges or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || depths(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || handles(&s[i], air[27], n[27]) || numbers(&s[i], air[28], n[28]) || table(&s[i], air + 29, n + 29) || turns(&s[i], air[32], n[32]) || rated(&s[i], air, n) || spreads(&s[i], air, n)))
+            printf("textures of some kind, ASTC blocks, depths, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports, texture IDs in a buffer, math at its edges, a rate map or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

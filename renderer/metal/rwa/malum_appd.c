@@ -150,6 +150,8 @@ static uint8_t *data;
 static unsigned cb_no = 1;
 static int pending; /* draws the renderer has not finished */
 static struct ma_viewports further; /* viewports and scissors */
+static struct ma_rates rates; /* of the pass, and its runs across and down */
+static struct ma_run runs[2][MA_RUNS];
 static struct ma_pass pass;
 static unsigned cell_bytes; /* the most that a pipeline of this app keeps for a pixel */
 static char why[900];
@@ -820,6 +822,7 @@ static int begin_pass(const struct ma_pass *m) {
     if (part()) return -1;
     pass = *m;
     further.viewports = further.scissors = 0;
+    rates.across = rates.down = 0;
     if (pass_cells) rwa_buffer_destroy(pass_cells), pass_cells = NULL;
     if (pass.colors > 8) pass.colors = 8;
     snprintf(named, sizeof named, "pass");
@@ -944,6 +947,63 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     dp->depth_bias_clamp = m->bias_clamp;
     return 0;
 }
+static int set_rates(const struct ma_rates *m, const uint8_t *end) {
+    const struct ma_run *r = (const void *)(m + 1);
+    if (!m->across || !m->down || m->across > MA_RUNS || m->down > MA_RUNS || (size_t)(end - (const uint8_t *)r) / sizeof *r < m->across + m->down)
+        return bad("a malformed rasterization rate map");
+    rates = *m;
+    memcpy(runs[0], r, m->across * sizeof *r);
+    memcpy(runs[1], r + m->across, m->down * sizeof *r);
+    return 0;
+}
+/* a place on an axis of the screen, in the texels of a run */
+static float rated(const struct ma_run *r, float x) { return (x - (float)r->screen) * (float)r->texels / (float)r->pixels + (float)r->physical; }
+static void rate_view(const struct ma_run *const r[2], const float *from, float *to) {
+    memcpy(to, from, 6 * sizeof *to);
+    for (int k = 0; k < 2; k++) to[k] = rated(r[k], from[k]), to[2 + k] = rated(r[k], from[k] + from[2 + k]) - to[k];
+}
+static int rate_cut(const struct ma_run *const r[2], const uint32_t *from, uint32_t *to) {
+    for (int k = 0; k < 2; k++) {
+        uint32_t a = r[k]->physical, b = a + r[k]->texels;
+        if (from) {
+            const float lo = floorf(rated(r[k], (float)from[k])), hi = ceilf(rated(r[k], (float)from[k] + (float)from[2 + k]));
+            if (hi <= (float)a || lo >= (float)b) return 1;
+            if (lo > (float)a) a = (uint32_t)lo;
+            if (hi < (float)b) b = (uint32_t)hi;
+        }
+        to[k] = a, to[2 + k] = b - a;
+    }
+    return 0;
+}
+static int render(struct obj *p, const struct rwa_draw *d) {
+    if (!rates.across) return rwa_render_draw(p->rp, d, why, sizeof why);
+    float whole[6] = {0, 0, (float)pass.width, (float)pass.height, 0, 1};
+    const struct obj *t = depth_of(&pass);
+    uint32_t level = pass.depth_level;
+    for (uint32_t i = 0; i < pass.colors && !t; i++) t = get(pass.color[i].tex, K_TEXTURE), level = pass.color[i].level;
+    if (t) whole[2] = (float)MAX2(t->shape.width >> level, 1), whole[3] = (float)MAX2(t->shape.height >> level, 1);
+    if (d->viewport) memcpy(whole, d->viewport, 4 * sizeof *whole);
+    for (uint32_t i = 0; i < rates.across * rates.down; i++) {
+        const struct ma_run *const r[2] = {&runs[0][i % rates.across], &runs[1][i / rates.across]};
+        struct rwa_draw one = *d;
+        float view[6], views[15][6];
+        uint32_t cut[4], cuts[15][4];
+        rate_view(r, whole, view);
+        /* a scissor that cuts all away still has to leave the other viewports theirs */
+        if (rate_cut(r, d->scissor, cut)) {
+            if (!d->more_viewport_count) continue;
+            memcpy(cut, (uint32_t[4]){0, 0, 0, 0}, sizeof cut);
+        }
+        one.viewport = view, one.scissor = cut;
+        for (uint32_t k = 0; k < 15; k++) {
+            if (k < d->more_viewport_count) rate_view(r, d->more_viewports[k], views[k]);
+            if (rate_cut(r, k < d->more_scissor_count ? d->more_scissors[k] : NULL, cuts[k])) memset(cuts[k], 0, sizeof cuts[k]);
+        }
+        one.more_viewports = views, one.more_scissors = cuts, one.more_scissor_count = 15;
+        if (rwa_render_draw(p->rp, &one, why, sizeof why)) return -1;
+    }
+    return 0;
+}
 static int warm_wait(const struct ma_draw *m);
 static int draw(const struct ma_draw *m) {
     struct obj *p = get(m->pipe, K_RENDER);
@@ -988,7 +1048,7 @@ static int draw(const struct ma_draw *m) {
         if (f) fclose(f);
     }
     double t0 = now_ms();
-    if (rwa_render_draw(p->rp, &d, why, sizeof why)) return -1;
+    if (render(p, &d)) return -1;
     /* a slow draw is llvmpipe compiling a shader variant for this state */
     static unsigned slow_draws;
     if (now_ms() - t0 > 100 && slow_draws++ < 300) printf("slow draw %s: %.0f ms\n", p->name, now_ms() - t0);
@@ -1080,7 +1140,7 @@ static int draw_patches(const struct ma_draw *m, struct obj *p, uint32_t per_pat
         w.d.vertex_count = (unsigned)(indices.n / 4);
         w.d.instance_count = instances;
         pending = 1;
-        r = rwa_render_draw(p->rp, &w.d, why, sizeof why) ? -1 : 0;
+        r = render(p, &w.d) ? -1 : 0;
     }
     rwa_buffer_destroy(b); /* the card keeps it until it has drawn */
     records.n = lists.n = points.n = indices.n = 0;
@@ -1260,7 +1320,7 @@ static int draw_rows(const struct ma_meshes *m, struct obj *p, const struct rwa_
             w.v.tab[MA_BUFS].offset = rows[i].at;
             w.d.vertex_count = rows[i].count * f->primitives * f->corners;
             pending = 1;
-            rc = rwa_render_draw(p->rp, &w.d, why, sizeof why);
+            rc = render(p, &w.d);
         }
     }
     rwa_buffer_destroy(b); /* the card keeps it until it has drawn */
@@ -1997,7 +2057,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_RAYS_COPY] = sizeof(struct ma_rays_copy), [MA_RAYS_SIZE] = sizeof(struct ma_rays_size),
         [MA_REFLECT] = sizeof(struct ma_args), [MA_PATCHES] = sizeof(struct ma_patches),
         [MA_EXECUTE] = sizeof(struct ma_execute), [MA_MESH_PIPE] = sizeof(struct ma_mesh_pipe),
-        [MA_MESHES] = sizeof(struct ma_meshes), [MA_VIEWPORTS] = sizeof(struct ma_viewports)};
+        [MA_MESHES] = sizeof(struct ma_meshes), [MA_VIEWPORTS] = sizeof(struct ma_viewports),
+        [MA_RATES] = sizeof(struct ma_rates)};
     snprintf(named, sizeof named, "command %u", c->type);
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
     const void *v = c;
@@ -2090,6 +2151,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         if (further.viewports > 15) further.viewports = 15;
         if (further.scissors > 15) further.scissors = 15;
         return 0;
+    case MA_RATES: return set_rates(v, end);
     case MA_RAYS: return make_rays(v);
     case MA_RAYS_BUILD: return build_rays(v, end);
     case MA_RAYS_COPY: return copy_rays(v);

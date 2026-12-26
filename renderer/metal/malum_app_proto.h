@@ -64,7 +64,8 @@ enum {
     MA_MESH_PIPE, /* a mesh pipeline: the reply is a compute pipeline's, for the object and the mesh function */
     MA_MESHES,  /* draw with one */
     MA_VIEWPORTS, /* the viewports and scissors after the first, for the pass's next draws */
-    MA_LAST = MA_VIEWPORTS,
+    MA_RATES,   /* the pass's rasterization rate map, right after MA_PASS */
+    MA_LAST = MA_RATES,
 };
 
 /* IDs are the app's, unique over all kinds, never 0 */
@@ -137,6 +138,11 @@ struct ma_node {
 struct ma_encode { struct ma_cmd h; uint32_t into, member, kind, id; uint64_t at, offset; }; /* at: in the argument buffer */
 struct ma_use { struct ma_cmd h; uint32_t id, write; };
 struct ma_viewports { struct ma_cmd h; uint32_t viewports, scissors; float viewport[15][6]; uint32_t scissor[15][4]; };
+/* A run of pixels on one axis of the screen, and the texels it covers. across + down runs follow the command: every draw is
+ * done once for each pair, with the viewports and scissors that take the screen there. */
+struct ma_run { uint32_t screen, physical, pixels, texels; };
+struct ma_rates { struct ma_cmd h; uint32_t across, down; };
+#define MA_RUNS 512u
 /* buffer 0 ends the count, as do a new pass and the command buffer's end; the result is 64 bits at offset */
 struct ma_visible { struct ma_cmd h; uint32_t buffer, pad; uint64_t offset; };
 

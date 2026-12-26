@@ -149,7 +149,7 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-numbers.patch")
         # Tables of visible functions, their length and empty entries; tables of functions that judge what a ray hits
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-tables.patch")
-        # Writes with 16-bit coordinates, pointers out of an argument buffer that isn't there
+        # Writes with 16-bit coordinates, pointers out of an argument buffer that isn't there, rasterization rate maps
         (cd "$tmp/src/compiler/air" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/air-corners.patch")
         # A loop entered at several places picks its next block again in each round, so the choice is a variable
         perl -0pi -e 's/bool need_var = !\(is_domminated/bool need_var = level->irreducible || !(is_domminated/ or die "nir_lower_goto_ifs.c: need_var not found\n"' "$tmp/src/compiler/nir/nir_lower_goto_ifs.c"
