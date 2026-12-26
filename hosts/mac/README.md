@@ -1,10 +1,10 @@
 # Windfall on a stock Mac
 
-For an Apple silicon Mac with the card in a Thunderbolt or USB4 dock: Metal compute, not the desktop. **Never run with a
-card yet:** CI builds it and macOS accepts it for installation, as far as the click that allows it. Pectin and Malum
-have Windfall's driver in their own kernel; a stock Mac can't, so here the same interface
-([windfall_abi.h](../../include/windfall_abi.h)) is a DriverKit extension, and `windfall-amdgpu` and the Metal device
-work on it as they are.
+For an Apple silicon Mac with the card in a Thunderbolt or USB4 dock: Metal compute, not the desktop. **Runs on an M4
+Mac mini** (macOS 27.2.1, RX 9070 XT in an ADT-UT3G dock): `start` and all 135 checks of `test` passed on 2026-12-26.
+The other cards, long loads and sleep are untested there. Pectin and Malum have Windfall's driver in their own kernel;
+a stock Mac can't, so here the same interface ([windfall_abi.h](../../include/windfall_abi.h)) is a DriverKit
+extension, and `windfall-amdgpu` and the Metal device work on it as they are.
 
 **Needs:** macOS 26 or later, an RX 9070 XT, PRO W7700 or RX 6700 XT, and a dock that passes PCIe through (an ADT-UT3G
 does; comma.ai's chestnut, as shipped, does not), with a power supply that is enough for the card.
@@ -34,7 +34,10 @@ Afterwards run `./windfall-mac uninstall`, then `csrutil enable` in Recovery the
 - If `start` fails half-way, switch the dock's power off and on before the next try: the card's security processor starts
   once per reset.
 - Unplugging the dock ends the programs that use the card. Keep the Mac awake (`caffeinate`): sleep is not handled.
-- Only one driver can have the card. Uninstall tinygrad's TinyGPU extension first.
+- Only one driver can have the card. Uninstall tinygrad's TinyGPU extension first; with SIP off,
+  `sudo systemextensionsctl uninstall 9YG3G8543N org.tinygrad.tinygpu.driver2` does it.
+- `status` says "No card has the driver" although the dock is connected: check the card's own power cables first.
+- The M4 mini maps 256 MiB of the RX 9070 XT's memory, which is enough: Metal can use 15.2 GiB of it.
 - Log: `log stream --predicate 'eventMessage CONTAINS "windfall:"'`.
 - Metal lists the card to no app. `windfall-metal-test` loads the Metal bundle itself.
 
