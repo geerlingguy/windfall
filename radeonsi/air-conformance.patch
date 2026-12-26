@@ -580,7 +580,7 @@ index 77930cd..c6cb646 100644
  /* A pointer into an argument buffer's VALUES as the pointer into the set's own buffer it
   * is; false and an error for a set that has none. */
 diff --git a/air_to_nir.c b/air_to_nir.c
-index 9db7f45..fc16f68 100644
+index 9db7f45..9e08b46 100644
 --- a/air_to_nir.c
 +++ b/air_to_nir.c
 @@ -171,6 +171,14 @@ ptr_encode(struct air_ctx *c, const struct air_val *v)
@@ -1340,8 +1340,177 @@ index 9db7f45..fc16f68 100644
  
     if (c.info->mesh.kind && !mesh_vertex)
        guard_mesh_threads(&c);
+@@ -10623,7 +10929,7 @@ struct reflect {
+    unsigned num_nodes, max_nodes;
+    char *names;
+    size_t names_len, names_max;
+-   bool full;
++   bool full, object;
+ };
+ 
+ /* node 0 is what "none" points at */
+@@ -10755,9 +11061,12 @@ reflect_pointer(struct reflect *r, unsigned at, const struct air_md *d, unsigned
+    md_key_int(d, "air.arg_type_align_size", &align);
+    struct air_reflect_node *n = &r->node[at];
+    n->type = AIR_REFLECT_POINTER;
++   uint64_t space = 0;
+    n->access = reflect_access(d);
++   if (!md_key_int(d, "air.address_space", &space)) /* libraries for macOS 12 and earlier */
++      space = n->access ? 1 : 2;
+    n->size = size;
+-   n->align = align;
++   n->align = space == 2 ? MAX2(align, 4) : align; /* a constant buffer's is at least 4 */
+    n->argument_buffer = md_key(d, "air.indirect_buffer") >= 0;
+    unsigned to = reflect_node(r);
+    r->node[at].child = to;
+@@ -10892,8 +11201,63 @@ reflect_members(struct reflect *r, const struct air_md *sti, unsigned depth)
+    return first;
+ }
+ 
++/* The values that a function's code reads, in the order in which it does, with those of the functions it calls: which
++ * arguments it uses (metadata says so only since macOS 12), and which resources declared outside of it */
++struct reflect_uses {
++   const struct air_value **seen;
++   unsigned num, max;
++   void *ctx;
++};
++
++static bool
++reflect_used(const struct reflect_uses *u, const struct air_value *v)
++{
++   for (unsigned i = 0; i < u->num; i++) {
++      if (u->seen[i] == v)
++         return true;
++   }
++   return false;
++}
++
+ static void
+-reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last)
++reflect_use(struct reflect_uses *u, const struct air_value *v)
++{
++   if (!v || (v->kind != AIR_VALUE_ARGUMENT && v->kind != AIR_VALUE_GLOBAL && v->kind != AIR_VALUE_FUNCTION && v->kind != AIR_VALUE_CONSTANT))
++      return;
++   const struct air_constant *k = air_value_as_constant(v);
++   if (k) {
++      for (unsigned i = 0; i < k->num_operands; i++)
++         reflect_use(u, k->operands[i]);
++      for (unsigned i = 0; k->ckind == AIR_CONST_AGGREGATE && i < k->num_elems; i++)
++         reflect_use(u, k->elems[i]);
++      return;
++   }
++   if (reflect_used(u, v))
++      return;
++   if (u->num == u->max)
++      u->seen = reralloc(u->ctx, u->seen, const struct air_value *, u->max = MAX2(u->max * 2, 64));
++   u->seen[u->num++] = v;
++   if (v->kind != AIR_VALUE_FUNCTION)
++      return;
++   const struct air_function *f = (const struct air_function *)v;
++   for (unsigned b = 0; b < f->num_blocks; b++) {
++      for (unsigned i = 0; i < f->blocks[b].num_insts; i++) {
++         const struct air_inst *in = f->blocks[b].insts[i];
++         for (unsigned o = 0; o < in->num_operands; o++)
++            reflect_use(u, in->operands[o]);
++      }
++   }
++}
++
++static int
++reflect_by_name(const void *a, const void *b)
++{
++   const char *x = (*(const struct air_value *const *)a)->name, *y = (*(const struct air_value *const *)b)->name;
++   return strcmp(x ? x : "", y ? y : "");
++}
++
++static void
++reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last, const struct reflect_uses *uses)
+ {
+    static const struct {
+       const char *key;
+@@ -10907,7 +11271,11 @@ reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last)
+       { "air.primitive_acceleration_structure", 25 },
+       { "air.instance_acceleration_structure", 26 },
+       { "air.intersection_function_table", 27 },
++      { "air.imageblock", 17 },
++      { "air.imageblock_data", 16 },
++      { "air.payload", AIR_REFLECT_KIND_PAYLOAD },
+       { "air.vertex_input", AIR_REFLECT_KIND_ATTRIBUTE },
++      { "air.stage_in", AIR_REFLECT_KIND_ATTRIBUTE }, /* a kernel's */
+    };
+    unsigned k = 0;
+    while (k < ARRAY_SIZE(kinds) && md_key(d, kinds[k].key) < 0)
+@@ -10920,7 +11288,15 @@ reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last)
+       md_int_or_eval(r->c, d, li + 1, &index);
+       md_int_or_eval(r->c, d, li + 2, &span);
+    }
+-   md_key_int(d, "air.address_space", &space);
++   /* the argument itself: its number is the node's first word, -1 for a resource declared outside the function */
++   int64_t number = -1;
++   uint64_t first = 0;
++   if (md_int(d, 0, &first))
++      number = (int32_t)first;
++   const struct air_value *arg = number >= 0 && number < r->c->fn->num_args ? &r->c->fn->args[number] : NULL;
++   /* libraries for macOS 11 and earlier don't write it down */
++   if (!md_key_int(d, "air.address_space", &space) && arg && arg->type->kind == AIR_TYPE_POINTER)
++      space = arg->type->addrspace;
+ 
+    unsigned at = reflect_node(r);
+    if (!at)
+@@ -10929,11 +11305,18 @@ reflect_argument(struct reflect *r, const struct air_md *d, unsigned *last)
+    unsigned label = reflect_name(r, md_key_str(d, "air.arg_name"));
+    struct air_reflect_node *n = &r->node[at];
+    n->kind = kinds[k].kind == AIR_REFLECT_KIND_BUFFER && space == 3 ? AIR_REFLECT_KIND_THREADGROUP : kinds[k].kind;
+-   if (n->kind == AIR_REFLECT_KIND_BUFFER && n->align)
+-      n->align = MAX2(n->align, 4);
++   if (n->kind == AIR_REFLECT_KIND_PAYLOAD) {
++      uint64_t bytes = 0;
++      md_key_int(d, "air.arg_type_size", &bytes);
++      n->size = bytes;
++      md_key_int(d, "air.arg_type_align_size", &bytes);
++      n->align = bytes;
++      n->access = r->object ? 1 : 0;
++      index = UINT32_MAX;
++   }
+    n->index = index;
+    n->count = MAX2(span, 1);
+-   n->used = md_key(d, "air.arg_unused") < 0;
++   n->used = md_key(d, "air.arg_unused") < 0 && (!arg || n->kind == 17 || reflect_used(uses, arg));
+    n->name = label;
+    r->node[*last].next = at;
+    *last = at;
+@@ -10952,7 +11335,7 @@ air_reflect(void *mem_ctx, const void *bitcode, size_t size, const char *entry_p
+    const struct air_md *entry = NULL;
+    if (!c.m)
+       goto done;
+-   module_stage(c.m, &entry);
++   r.object = module_stage(c.m, &entry) == MESA_SHADER_COMPUTE && named_md(c.m, "air.object");
+    if (!entry || !entry->num_ops || !entry->ops[0] || entry->ops[0]->kind != AIR_MD_VALUE ||
+        entry->ops[0]->value->kind != AIR_VALUE_FUNCTION) {
+       why = "stage: no entry point metadata";
+@@ -10966,9 +11349,19 @@ air_reflect(void *mem_ctx, const void *bitcode, size_t size, const char *entry_p
+    r.names = rzalloc_size(ctx, r.names_max = 1024);
+    unsigned last = reflect_node(&r);
+    const struct air_md *args = entry->num_ops > 2 ? entry->ops[2] : NULL;
++   struct reflect_uses uses = { .ctx = ctx };
++   reflect_use(&uses, &c.fn->base);
+    for (unsigned i = 0; args && args->kind == AIR_MD_NODE && i < args->num_ops; i++)
+       if (args->ops[i] && args->ops[i]->kind == AIR_MD_NODE)
+-         reflect_argument(&r, args->ops[i], &last);
++         reflect_argument(&r, args->ops[i], &last, &uses);
++   /* resources declared outside of functions: Metal has them by their mangled names */
++   qsort(uses.seen, uses.num, sizeof(*uses.seen), reflect_by_name);
++   for (unsigned i = 0; i < uses.num; i++) {
++      const struct air_md *d = uses.seen[i]->kind == AIR_VALUE_GLOBAL ?
++         global_binding_of(&c, (const struct air_global *)uses.seen[i]) : NULL;
++      if (d)
++         reflect_argument(&r, d, &last, &uses);
++   }
+    if (r.full) {
+       why = "interface: more members than a reflection holds";
+       goto done;
 diff --git a/nir_air.h b/nir_air.h
-index d8a74fa..eca51cc 100644
+index d8a74fa..483a8be 100644
 --- a/nir_air.h
 +++ b/nir_air.h
 @@ -90,6 +90,7 @@ struct air_sampler_state {
@@ -1388,3 +1557,11 @@ index d8a74fa..eca51cc 100644
  
  /* An indirect command buffer is a buffer, made by the runtime. It starts with eight words: the number of commands, the bytes of
   * one, how many buffers each keeps for the kernel, vertex or mesh stage and for the fragment stage, one for the runtime, how
+@@ -538,6 +549,7 @@ struct air_reflect_node {
+ #define AIR_REFLECT_KIND_THREADGROUP 1u
+ #define AIR_REFLECT_KIND_TEXTURE 2u
+ #define AIR_REFLECT_KIND_SAMPLER 3u
++#define AIR_REFLECT_KIND_PAYLOAD 34u
+ #define AIR_REFLECT_KIND_ATTRIBUTE 0xffffu
+ void *air_reflect(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
+                   const struct air_to_nir_options *options, size_t *out_size, const char **error);

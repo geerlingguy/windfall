@@ -24,13 +24,20 @@
 #define APP_DATA_ARRAY 2u
 #define APP_DATA_TEXTURE 58u
 #define APP_DATA_POINTER 60u
+#define APP_KIND_PAYLOAD 34u
 #define APP_KIND_ATTRIBUTE 0xffffu
 /* _inner of a node with that data type */
 #define APP_INNER(type_) (_t.type == (type_) ? _inner : nil)
 
 /* _inner: its members */
+static BOOL app_member_holds_resources(id member);
 APP_REFLECT_TYPE(MalumAppStructType, MTLStructType)
 - (id)members { return _inner; }
+- (BOOL)holdsResources {
+    for (NSUInteger i = 0; i < [_inner count]; i++)
+        if (app_member_holds_resources([_inner objectAtIndex:i])) return YES;
+    return NO;
+}
 - (id)memberByName:(NSString *)n {
     const char *want = [n UTF8String];
     for (NSUInteger i = 0; want && i < [_inner count]; i++) {
@@ -46,6 +53,13 @@ APP_REFLECT_TYPE(MalumAppTextureType, MTLTextureReferenceType)
 - (NSUInteger)access { return _t.access; }
 - (BOOL)isDepthTexture { return _t.depth ? YES : NO; }
 @end
+/* textures, buffers and the like, or a struct that holds some */
+static BOOL app_holds_resources(id inner, const struct ma_node *n) {
+    static const uint32_t kinds[] = {APP_DATA_TEXTURE, 59, APP_DATA_POINTER, 78, 79, 80, 115, 116, 117, 118};
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++)
+        if (n->type == kinds[i]) return YES;
+    return [inner holdsResources];
+}
 /* _t is the element's or pointee's node with, for an array or pointer, that node's own fields in _of */
 @interface MalumAppArrayType : MTLArrayType { @public struct ma_node _t, _of; id _inner; } @end
 @implementation MalumAppArrayType
@@ -53,7 +67,8 @@ RAVYN_RESOLVE_FALLBACK
 - (void)dealloc { [_inner release]; [super dealloc]; }
 - (NSUInteger)dataType { return APP_DATA_ARRAY; }
 - (NSUInteger)arrayLength { return _of.count; }
-- (NSUInteger)stride { return _of.stride; }
+- (NSUInteger)stride { return _of.index_stride && app_holds_resources(_inner, &_t) ? 0 : _of.stride; } /* as Metal says it */
+- (BOOL)holdsResources { return app_holds_resources(_inner, &_t); }
 - (NSUInteger)argumentIndexStride { return _of.index_stride; }
 - (NSUInteger)elementType { return _t.type; }
 - (id)elementStructType { return APP_INNER(APP_DATA_STRUCT); }
@@ -88,6 +103,10 @@ RAVYN_RESOLVE_FALLBACK
 - (id)pointerType { return APP_INNER(APP_DATA_POINTER); }
 - (id)tensorReferenceType { return nil; }
 @end
+static BOOL app_member_holds_resources(id member) {
+    const MalumAppStructMember *m = member;
+    return app_holds_resources(m->_inner, &m->_t);
+}
 /* the member with that [[id(n)]] in an argument buffer, looked for in the structs and arrays inside it too, the object of
  * its type, and where it is */
 static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_node *found, id *type, NSUInteger *at);
@@ -121,12 +140,13 @@ static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_nod
 @implementation MalumAppBinding
 - (const char *)protocols {
     return _t.kind == 0 ? "MTLBinding MTLBufferBinding" : _t.kind == 1 ? "MTLBinding MTLThreadgroupBinding" :
-           _t.kind == 2 ? "MTLBinding MTLTextureBinding" : "MTLBinding";
+           _t.kind == 2 ? "MTLBinding MTLTextureBinding" :
+           _t.kind == APP_KIND_PAYLOAD ? "MTLBinding MTLObjectPayloadBinding" : "MTLBinding";
 }
 - (void)dealloc { [_inner release]; [super dealloc]; }
 - (NSString *)name { return _label; }
 - (NSUInteger)type { return _t.kind; }
-- (NSUInteger)index { return _t.index; }
+- (NSUInteger)index { return _t.index; } /* a payload's is 0xffffffff, as Metal has it */
 - (NSUInteger)access { return _t.access; }
 - (BOOL)isUsed { return _t.used ? YES : NO; }
 - (BOOL)isActive { return [self isUsed]; }
@@ -139,6 +159,8 @@ static int app_reflect_find(MalumAppStructType *s, NSUInteger id_, struct ma_nod
 - (id)bufferPointerType { return APP_INNER(APP_DATA_POINTER); }
 - (NSUInteger)threadgroupMemoryAlignment { return _t.align; }
 - (NSUInteger)threadgroupMemoryDataSize { return _t.size; }
+- (NSUInteger)objectPayloadAlignment { return _t.align; }
+- (NSUInteger)objectPayloadDataSize { return _t.size; }
 - (NSUInteger)textureType { return _t.texture_type; }
 - (NSUInteger)textureDataType { return _t.texture_data; }
 - (BOOL)isDepthTexture { return _t.depth ? YES : NO; }
@@ -195,10 +217,10 @@ static id app_reflect_inner(const struct app_reflected *r, const struct ma_node 
     }
     return nil;
 }
-/* the vertex buffers that a function's [[stage_in]] is read from, which Metal lists as arguments too */
-static void app_reflect_streams(MalumAppDevice *dev, const struct app_reflected *r, id vd, id list) {
+/* the buffers that a function's [[stage_in]] is read from, which Metal lists as arguments too, numbered in their order */
+static void app_reflect_streams(MalumAppDevice *dev, const struct app_reflected *r, id vd, const char *prefix, id list) {
     id at = app_o(vd, "attributes"), la = app_o(vd, "layouts");
-    uint32_t used = 0;
+    uint32_t used = 0, number = 0;
     for (uint32_t i = r->node[0].next, left = r->nodes; at && i && i < r->nodes && left; i = r->node[i].next, left--) {
         const struct ma_node *n = &r->node[i];
         if (n->kind != APP_KIND_ATTRIBUTE || !n->used || n->index > 30) continue;
@@ -211,7 +233,7 @@ static void app_reflect_streams(MalumAppDevice *dev, const struct app_reflected 
         MalumAppBinding *x = [[MalumAppBinding alloc] init];
         MalumAppPointerType *p = [[MalumAppPointerType alloc] init];
         char name[32];
-        snprintf(name, sizeof name, "vertexBuffer.%u", b);
+        snprintf(name, sizeof name, "%s.%u", prefix, number++);
         x->_device = dev;
         x->_implied = 1;
         x->_label = [app_str(name) copy];
@@ -224,7 +246,7 @@ static void app_reflect_streams(MalumAppDevice *dev, const struct app_reflected 
         [x release];
     }
 }
-/* the arguments of a function as MTLBindings; vd: its vertex descriptor. nil without a function or an answer */
+/* the arguments of a function as MTLBindings; vd: its vertex or stage input descriptor. nil without a function or an answer */
 static id app_bindings(MalumAppDevice *dev, id fn, id vd) {
     id bc = app_o(fn, "bitcodeData"), list = nil;
     const char *name = [[fn name] UTF8String];
@@ -251,7 +273,7 @@ static id app_bindings(MalumAppDevice *dev, id fn, id vd) {
         struct app_reflected r = {(const struct ma_node *)(h + 1), (const char *)((const struct ma_node *)(h + 1) + h->nodes),
                                   h->nodes, h->names};
         list = [objc_getClass("NSMutableArray") array];
-        if (vd) app_reflect_streams(dev, &r, vd, list);
+        if (vd) app_reflect_streams(dev, &r, vd, [fn functionType] == 3 ? "stageInBuffer" : "vertexBuffer", list);
         for (uint32_t i = r.node[0].next, left = r.nodes; i && i < r.nodes && left; i = r.node[i].next, left--) {
             if (r.node[i].kind == APP_KIND_ATTRIBUTE) continue;
             MalumAppBinding *b = [[MalumAppBinding alloc] init];
@@ -305,8 +327,8 @@ static id app_render_reflection(MalumAppDevice *dev, id d, NSUInteger options) {
     }
     return r;
 }
-static id app_compute_reflection(MalumAppDevice *dev, id fn, NSUInteger options) {
-    id args = APP_WANTS_REFLECTION(options) ? app_bindings(dev, fn, nil) : nil;
+static id app_compute_reflection(MalumAppDevice *dev, id fn, id input, NSUInteger options) {
+    id args = APP_WANTS_REFLECTION(options) ? app_bindings(dev, fn, input) : nil;
     if (!args) return nil;
     MalumAppComputeReflection *r = [[[MalumAppComputeReflection alloc] init] autorelease];
     r->_args = [args copy];

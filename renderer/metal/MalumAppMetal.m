@@ -2653,7 +2653,7 @@ static struct ma_stencil app_stencil(id s) {
 - (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err]; }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
     id p = [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
-    if (r) *r = p ? app_compute_reflection(self, fn, o) : nil;
+    if (r) *r = p ? app_compute_reflection(self, fn, nil, o) : nil;
     return p;
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
@@ -2669,7 +2669,7 @@ static struct ma_stencil app_stencil(id s) {
     if (r) *r = nil;
     if (!app_archived(self, d, 0, o, err)) return nil;
     id p = [self newComputePipelineStateWithDescriptor:d error:err];
-    if (r) *r = p ? app_compute_reflection(self, app_o(d, "computeFunction"), o) : nil;
+    if (r) *r = p ? app_compute_reflection(self, app_o(d, "computeFunction"), app_o(d, "stageInputDescriptor"), o) : nil;
     return p;
 }
 /* what a pipeline draws into */
