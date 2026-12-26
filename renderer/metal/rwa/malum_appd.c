@@ -1943,12 +1943,25 @@ static int size_rays(const struct ma_rays_size *m) {
     buf_changed(b);
     return 0;
 }
-static int copy(const struct ma_copy *m) {
+/* The last blocks of a level reach past its edge, and Metal takes sizes that count them whole */
+static void to_edge(const struct obj *t, uint32_t level, const uint32_t origin[3], uint32_t size[3]) {
+    struct ma_block b;
+    if (!t || !ma_compressed(t->shape.pixel_format, &b)) return;
+    for (int i = 0; i < 2; i++) {
+        const uint32_t full = i ? t->shape.height : t->shape.width, side = level < 32 && full >> level ? full >> level : 1;
+        if (origin[i] < side && size[i] > side - origin[i]) size[i] = side - origin[i];
+    }
+}
+static int copy(const struct ma_copy *of) {
+    struct ma_copy edged = *of;
+    const struct ma_copy *const m = &edged;
     snprintf(named, sizeof named, "copy %u", m->h.type - MA_COPY_BB);
     if (settle_in_place()) return -1;
     struct obj *sb = get(m->src, K_BUFFER), *db = get(m->dst, K_BUFFER);
     struct obj *st = get(m->src, K_TEXTURE), *dt = get(m->dst, K_TEXTURE);
     if (lost(m->src) || lost(m->dst)) return bad(NO_TEXTURE);
+    if (m->h.type != MA_COPY_BT) to_edge(st, m->src_level, m->src_origin, edged.size);
+    if (m->h.type != MA_COPY_TB) to_edge(dt, m->dst_level, m->dst_origin, edged.size);
     if ((st && tex_in(st)) || (dt && tex_in(dt))) return -1;
     if (dt) tex_dirty(dt);
     if ((sb && buf_out(sb)) || (db && buf_out(db))) return -1;
@@ -1994,6 +2007,9 @@ static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
     struct ma_block b;
     if (!ma_compressed(t->blocks ? t->blocks : t->shape.pixel_format, &b)) b.h = 1;
     const size_t rows = ((size_t)m->size[1] + b.h - 1) / b.h;
+    uint32_t size[3];
+    memcpy(size, m->size, sizeof size);
+    to_edge(t, m->level, m->origin, size);
     if ((m->h.type == MA_TEX_READ ? settle() : settle_in_place()) || tex_in(t)) return -1;
     if (m->h.type == MA_TEX_READ) {
         if (t->blocks) return bad("these blocks can't be read back");
@@ -2001,7 +2017,7 @@ static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
         size_t n = (size_t)m->stride * rows * m->size[2];
         if (!n || n > MA_DATA_SIZE) return bad("a read that does not fit");
         if (!tmp && !(tmp = malloc(MA_DATA_SIZE))) return bad("out of memory");
-        return rwa_texture_read(t->tex, m->level, m->slice + t->slice, m->origin, m->size, tmp, m->stride, why, sizeof why)
+        return rwa_texture_read(t->tex, m->level, m->slice + t->slice, m->origin, size, tmp, m->stride, why, sizeof why)
                    ? -1
                    : answer(tmp, n);
     }
@@ -2011,7 +2027,7 @@ static int tex_io(const struct ma_tex_io *m, const uint8_t *end) {
     if (t->blocks)
         return blocks_write(t, m->level, m->slice + t->slice, m->origin, m->size, (const uint8_t *)(m + 1), m->stride, 0,
                           (uint64_t)(end - (const uint8_t *)(m + 1)));
-    return rwa_texture_write(t->tex, m->level, m->slice + t->slice, m->origin, m->size, m + 1, m->stride, why, sizeof why);
+    return rwa_texture_write(t->tex, m->level, m->slice + t->slice, m->origin, size, m + 1, m->stride, why, sizeof why);
 }
 static int make_texture(const struct ma_texture *m) {
     struct obj *o = put(m->id, K_TEXTURE);
