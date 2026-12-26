@@ -560,6 +560,13 @@ static int render_code(struct obj *o, const struct ma_render_pipe *m, const uint
     s->stencil_format = m->stencil;
     if (m->depth && m->stencil && m->depth != m->stencil) s->depth_format = s->stencil_format = 260; /* join() */
     s->sample_count = m->samples;
+    s->samples_dropped = m->legacy.dropped;
+    s->alpha_test = m->legacy.alpha_test;
+    s->logic_operation = m->legacy.logic;
+    s->covers = m->legacy.covers;
+    s->sample_coverage = m->legacy.coverage;
+    s->compare_clamps = m->legacy.clamps;
+    s->kind = m->legacy.kind;
     for (unsigned i = 0; i < s->color_count; i++) {
         const struct ma_blend *b = &m->color[i];
         s->color_format[i] = b->format;
@@ -880,6 +887,7 @@ static int begin_pass(const struct ma_pass *m) {
     struct obj *d = depth_of(&pass);
     if (d) depth = d->tex, pass.depth_slice += d->slice;
     if (!mask && !pass.clear_depth && !pass.clear_stencil) return 0;
+    if (d && d->shape.pixel_format == 250) pass.depth_value = floorf(pass.depth_value * 65535 + 1 / 256.f) / 65535; /* Depth16Unorm: Apple drops the rest */
     pending = 1;
     return rwa_clear_pass_levels(color, level, layer, pass.colors, mask, (const float(*)[4])value, depth,
                                  pass.depth_level, pass.depth_slice, pass.clear_depth ? &pass.depth_value : NULL,
@@ -955,7 +963,15 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     dp->depth_stencil = ds ? ds->ds : NULL;
     dp->stencil_reference[0] = m->stencil_ref[0];
     dp->stencil_reference[1] = m->stencil_ref[1];
-    if (m->h.len >= sizeof *m) memcpy(dp->blend_color, m->blend, sizeof m->blend);
+    if (m->h.len >= sizeof *m) {
+        memcpy(dp->blend_color, m->blend, sizeof m->blend);
+        dp->line_width = m->line_width;
+        dp->alpha_reference = m->alpha_reference;
+        dp->restart = m->restart;
+        dp->restart_index = m->restart_index;
+        dp->provoking_last = m->provoking_last;
+        dp->opengl = m->opengl;
+    }
     dp->vertex_streams = w->v.vs;
     dp->vertex_stream_count = p->ri.vertex_streams;
     dp->vertex_buffer_table = w->v.tab;
@@ -1670,7 +1686,7 @@ static int warm_on(void) {
 static uint64_t signature(const struct ma_draw *m, const struct ma_pass *ps, const struct obj *p) {
     uint64_t h = 1469598103934665603ull;
 #define MIX(x) (h = (h ^ (uint64_t)(x)) * 1099511628211ull)
-    MIX(m->pipe), MIX(m->depth_state), MIX(m->prim), MIX(m->cull), MIX(m->winding), MIX(m->fill), MIX(m->depth_clamp);
+    MIX(m->pipe), MIX(m->depth_state), MIX(m->prim), MIX(m->cull), MIX(m->winding), MIX(m->fill), MIX(m->depth_clamp), MIX(m->provoking_last);
     MIX(m->bias != 0 || m->slope != 0);
     for (unsigned i = 0; i < ps->colors && i < 8; i++) {
         struct obj *t = get(ps->color[i].tex, K_TEXTURE);

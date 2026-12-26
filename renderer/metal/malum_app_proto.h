@@ -13,7 +13,7 @@
 #define MA_HELLO "org.malum.gpu.hello"
 #define MA_READY "org.malum.gpu.ready" /* its state is 1 while the daemon runs */
 #define MA_MAGIC 0x4d475041u
-#define MA_VERSION 5u
+#define MA_VERSION 6u
 #define MA_ROW 65536u      /* bytes per row of every surface we create */
 #define MA_CTL_ROWS 1031u  /* an unusual height, to tell our control surface from others before mapping it */
 #define MA_DATA 65536u     /* offset of the request and reply data */
@@ -105,12 +105,17 @@ struct ma_stage_in {
 struct ma_compute_pipe { struct ma_cmd h; uint32_t id, staged; struct ma_stage_in in; struct ma_code code; };
 struct ma_tile_pipe { struct ma_cmd h; uint32_t id, pad, format[8]; struct ma_code code; }; /* format: the color attachments' */
 struct ma_blend { uint32_t format, on, rgb_op, a_op, src_rgb, dst_rgb, src_a, dst_a, mask; };
+/* What Apple's OpenGL layer sets in a pipeline's descriptor through private API; all 0 without any. dropped: the complement of
+ * the sample mask; alpha_test: 1 + MTLCompareFunction; logic: 1 + Apple's number of the operation; clamps: samplers whose
+ * comparisons clamp the reference, the shader's own at bit 31. kind: 1 without rasterization, 2 in OpenGL mode */
+struct ma_legacy { uint32_t dropped, alpha_test, logic, covers; float coverage; uint32_t clamps, kind, pad; };
 struct ma_render_pipe {
     struct ma_cmd h;
     uint32_t id, colors, depth, stencil, samples, tess; /* tess: MA_TESS */
     struct ma_blend color[8];
     struct { uint32_t format, offset, buffer; } attr[31];
     struct { uint32_t stride, step, rate; } layout[31];
+    struct ma_legacy legacy;
     struct ma_code code;
 };
 /* A mesh pipeline: object_bytes of code follow, the object function's or none, padded to 8, and then what follows a
@@ -213,6 +218,9 @@ struct ma_draw {
     uint64_t index_offset, indirect_offset;
     struct ma_stage v, f;
     float blend[4]; /* at the end: a plug-in from before it sends a shorter message */
+    /* Apple's OpenGL layer's own. restart: 1 lists restart too, 2 not even strips; restart_index: 1 + the index, or 0 for all ones */
+    float line_width, alpha_reference;
+    uint32_t restart, restart_index, provoking_last, opengl; /* opengl: the pass is in OpenGL mode */
 };
 #define MA_DRAW_LEAST offsetof(struct ma_draw, blend)
 /* A draw of patches. In d the index buffer holds the control points' indices, the indirect buffer patch counts; prim, start and

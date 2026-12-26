@@ -10,7 +10,7 @@
 #include "app_side.h"
 #include "malum_app_rates.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, LEGACY, LEGACY_ALPHA, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -267,6 +267,37 @@ static int blends(struct side *s) {
     const uint8_t *t = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2);
     for (int i = 0; i < 4; i++)
         if (t[i] < 190 || t[i] > 192) return printf("a blend color gave %u instead of 191\n", t[i]), 1;
+    return 0;
+}
+/* what only Apple's OpenGL layer asks for: XOR as the logic operation, and an alpha test that a draw fails and one passes */
+static int legacies(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    static const float points[16] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1, 90 / 255.f, 90 / 255.f, 90 / 255.f, 90 / 255.f};
+    memcpy(s->mem + at[POINTS], points, sizeof points);
+    for (uint32_t k = 0; k < 3; k++) {
+        len = 0;
+        if (k < 2) {
+            struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[1] + n[2]);
+            r->id = LEGACY + k, r->colors = 1, r->samples = 1;
+            r->color[0] = (struct ma_blend){.format = 80, .mask = 15};
+            r->legacy.logic = k ? 0 : 11, r->legacy.alpha_test = k ? 5 : 0; /* XOR; greater */
+            code(&r->code, "corner", n[1], "plain", n[2]);
+            memcpy(r + 1, air[1], n[1]);
+            memcpy((uint8_t *)(r + 1) + n[1], air[2], n[2]);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_pass *p = add(MA_PASS, sizeof *p);
+        p->colors = 1, p->color[0].tex = LINEAR, p->color[0].clear = 1;
+        for (int i = 0; i < 4; i++) p->color[0].color[i] = 1;
+        struct ma_draw *d = add(MA_DRAW, sizeof *d);
+        d->pipe = LEGACY + (k > 0), d->prim = 3, d->instances = 1, d->index_type = ~0u, d->count = 3;
+        d->v.buf[0].id = BUF0 + POINTS, d->f.buf[0] = (struct ma_bind){BUF0 + POINTS, 0, 48};
+        d->alpha_reference = k == 1 ? 0.5f : 0.25f;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        const uint8_t *t = s->mem + at[WINDOW] + 128 + STRIDE * (H / 2) + 4 * (W / 2), want = k ? k == 1 ? 255 : 90 : 165;
+        for (int i = 0; i < 4; i++)
+            if (t[i] != want) return printf("the OpenGL layer's draw %u gave %u instead of %u\n", k, t[i], want), 1;
+    }
     return 0;
 }
 /* A color that the shader reaches through an argument buffer, and visibility results: of a draw over the whole target, of
@@ -1508,8 +1539,8 @@ int main(int argc, char **argv) {
     memcpy(s[1].mem, s[0].mem, ARENA_BYTES);
     for (int i = 0; i < 2 && !rc; i++) {
         setup((uint32_t)(id + 2 * i + 1), air, n);
-        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || etc(&s[i]) || depths(&s[i]) || kindred(&s[i]) || blends(&s[i]) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || handles(&s[i], air[27], n[27]) || numbers(&s[i], air[28], n[28]) || table(&s[i], air + 29, n + 29) || turns(&s[i], air[32], n[32]) || rated(&s[i], air, n) || slots(&s[i], air + 33, n + 33) || chain(&s[i], air[35], n[35]) || kept(&s[i], air[36], n[36]) || spreads(&s[i], air, n)))
-            printf("textures of some kind, ASTC, ETC2 or EAC blocks, depths, copies between depth and color, blend colors, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports, texture IDs in a buffer, math at its edges, a rate map, more textures than slots or a shader's answers are wrong\n");
+        if (!(rc = post(&s[i])) && (rc = kinds(&s[i]) || blocks(&s[i]) || etc(&s[i]) || depths(&s[i]) || kindred(&s[i]) || blends(&s[i]) || legacies(&s[i], air, n) || arguments(&s[i], air[3], n[3]) || answers(&s[i], air[4], n[4]) || gaps(&s[i], air[18], n[18]) || samples(&s[i], air, n) || layers(&s[i]) || imageblock(&s[i], air, n) || patches(&s[i], air, n) || commands(&s[i], air[23], n[23]) || meshes(&s[i], air, n) || details(&s[i], air, n) || swizzles(&s[i], air, n) || stencils(&s[i], air[8], n[8]) || stages(&s[i], air[9], n[9]) || flats(&s[i], air, n) || orders(&s[i], air, n) || cubics(&s[i], air[13], n[13]) || rows(&s[i], air[14], n[14]) || tiles(&s[i], air + 15, n + 15) || products(&s[i], air[17], n[17]) || handles(&s[i], air[27], n[27]) || numbers(&s[i], air[28], n[28]) || table(&s[i], air + 29, n + 29) || turns(&s[i], air[32], n[32]) || rated(&s[i], air, n) || slots(&s[i], air + 33, n + 33) || chain(&s[i], air[35], n[35]) || kept(&s[i], air[36], n[36]) || spreads(&s[i], air, n)))
+            printf("textures of some kind, ASTC, ETC2 or EAC blocks, depths, copies between depth and color, blend colors, the OpenGL layer's state, argument buffers, swizzles, stage-in, flat colors, raster order, bicubic samples, texture buffers, tile functions, a matrix product, signed texture atomics, block reads, SIMD group copies, a pass with 4 samples and no attachments, a depth slice, an imageblock, patches, indirect commands, meshes, layers and viewports, texture IDs in a buffer, math at its edges, a rate map, more textures than slots or a shader's answers are wrong\n");
     }
     unsigned changed = 0;
     static uint8_t before[ARENA_BYTES];

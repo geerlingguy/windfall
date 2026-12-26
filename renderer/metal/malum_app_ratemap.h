@@ -2,10 +2,19 @@
 /* Part of MalumAppMetal.m: MTLRasterizationRateMap (malum_app_rates.h). A pass with one draws everything once for each part of the
  * target that is as coarse as itself (MA_RATES). */
 typedef struct { float x, y; } MTLSamplePosition;
-@interface MalumAppRateMap : MalumAppObject { @public struct rate_map *_map; } @end
+@interface MalumAppRateMap : MalumAppObject { @public struct rate_map *_map; float _least; } @end
+static struct rate_map *app_rate_make(id desc);
 @implementation MalumAppRateMap
 - (const char *)protocols { return "MTLRasterizationRateMap"; }
 - (void)dealloc { free(_map); [super dealloc]; }
+- (float)minFactor { return _least; }
+- (void)resetUsingDescriptor:(id)d { /* its label stays */
+    struct rate_map *map = app_rate_make(d);
+    if (!map) return;
+    free(_map);
+    _map = map;
+    _least = app_f(d, "minFactor", 0);
+}
 - (NSUInteger)layerCount { return _map->layers; }
 - (MTLSize)screenSize { return (MTLSize){_map->pixels[0], _map->pixels[1], 0}; }
 - (MTLSize)physicalGranularity { return (MTLSize){RATE_TILE, RATE_TILE, 0}; }
@@ -35,13 +44,13 @@ typedef struct { float x, y; } MTLSamplePosition;
 - (const float *)horizontalSampleStorage;
 - (const float *)verticalSampleStorage;
 @end
-static id app_rate_map(MalumAppDevice *dev, id desc) {
+static struct rate_map *app_rate_make(id desc) {
     const MTLSize screen = [desc screenSize];
     const NSUInteger layers = app_u(desc, "layerCount", 0);
     if (!desc || layers > RATE_LAYERS || !screen.width || !screen.height || screen.width > RATE_SCREEN || screen.height > RATE_SCREEN) {
         app_log("app: no rasterization rate map of %lu layers for %lu x %lu", (unsigned long)layers, (unsigned long)screen.width,
                 (unsigned long)screen.height);
-        return nil;
+        return NULL;
     }
     struct rate_samples s[RATE_LAYERS][2] = {{{0}}};
     for (NSUInteger l = 0; l < layers; l++) {
@@ -53,11 +62,17 @@ static id app_rate_map(MalumAppDevice *dev, id desc) {
         if (!s[l][1].quality) s[l][1].count = 0;
     }
     struct rate_map *map = malloc(sizeof *map);
-    if (!map) return nil;
+    if (!map) return NULL;
     rate_map_make(map, (const struct rate_samples(*)[2])s, (uint32_t)layers, (uint32_t)screen.width, (uint32_t)screen.height);
+    return map;
+}
+static id app_rate_map(MalumAppDevice *dev, id desc) {
+    struct rate_map *map = app_rate_make(desc);
+    if (!map) return nil;
     MalumAppRateMap *m = [[MalumAppRateMap alloc] init];
     m->_device = dev;
     m->_label = [app_o(desc, "label") copy];
     m->_map = map;
+    m->_least = app_f(desc, "minFactor", 0);
     return m;
 }
