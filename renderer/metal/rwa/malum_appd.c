@@ -644,7 +644,7 @@ static int dispatch_tiles(const struct ma_tile *m) {
 static int covers(const struct obj *t) {
     for (unsigned i = 0; i <= pass.colors; i++) {
         const uint32_t id = i < pass.colors ? pass.color[i].tex : pass.depth;
-        const unsigned level = i < pass.colors ? pass.color[i].level : 0;
+        const unsigned level = i < pass.colors ? pass.color[i].level : pass.depth_level;
         const struct obj *o = get(id, K_TEXTURE);
         if (id && (!o || o->shape.width >> level < t->shape.width || o->shape.height >> level < t->shape.height)) return 0;
     }
@@ -673,11 +673,11 @@ static int begin_pass(const struct ma_pass *m) {
     }
     if (lost(pass.depth)) return bad(NO_TEXTURE);
     struct obj *d = get(pass.depth ? pass.depth : pass.stencil, K_TEXTURE);
-    if (d) depth = d->tex;
+    if (d) depth = d->tex, pass.depth_slice += d->slice;
     if (!mask && !pass.clear_depth && !pass.clear_stencil) return 0;
     pending = 1;
     return rwa_clear_pass_levels(color, level, layer, pass.colors, mask, (const float(*)[4])value, depth,
-                                 pass.clear_depth ? &pass.depth_value : NULL,
+                                 pass.depth_level, pass.depth_slice, pass.clear_depth ? &pass.depth_value : NULL,
                                  pass.clear_stencil ? &pass.stencil : NULL, why, sizeof why);
 }
 /* a draw's description for the renderer, with everything it points at kept beside it */
@@ -738,6 +738,10 @@ static int prepare(const struct ma_draw *m, const struct ma_pass *ps, struct obj
     dp->color_level = w->level;
     dp->color_layer = w->layer;
     dp->depth = z ? z->tex : NULL;
+    dp->depth_level = ps->depth_level;
+    dp->depth_layer = ps->depth_slice;
+    dp->width = ps->width;
+    dp->height = ps->height;
     dp->depth_stencil = ds ? ds->ds : NULL;
     dp->stencil_reference[0] = m->stencil_ref[0];
     dp->stencil_reference[1] = m->stencil_ref[1];
@@ -893,6 +897,8 @@ static int warm_one(struct rwa_device *wd, struct job *j, char *err, size_t n) {
     d.color = c;
     d.color_level = d.color_layer = zero;
     d.depth = z;
+    d.depth_level = d.depth_layer = 0;
+    d.width = d.height = 1;
     d.viewport = NULL;
     d.depth_range = NULL;
     d.scissor = NULL;

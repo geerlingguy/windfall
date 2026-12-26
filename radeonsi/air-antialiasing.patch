@@ -1,0 +1,354 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -2100,29 +2100,21 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
+       return true;
+    }
+ 
+-   /* air.get_sample_position(index, 0): the position of one sample within the
+-    * pixel, which the hardware's sample pattern decides.
+-    *
+-    * REFUSED BY NAME, and the reason is half a pixel. NIR has the operation
+-    * and the Adreno has the instruction -- nir_load_sample_pos_from_id, which
+-    * ir3 emits as RGETPOS -- but that intrinsic's convention is an OFFSET
+-    * from the pixel's centre, in [-0.5, 0.5]: ir3's own lowering of
+-    * gl_SamplePosition adds (0.5, 0.5) to it and cites the dEQP case that
+-    * fixes the difference (ir3_nir_lower_load_barycentric_at_sample.c).
+-    * Metal's convention is not stated by anything on this machine -- not by
+-    * the metal_graphics header on the device, which only names the function
+-    * and its MSL section, and not by any string in the compiler libraries --
+-    * and the two readings differ by exactly half a pixel, which is the kind
+-    * of wrongness that looks like a slightly soft image rather than like a
+-    * bug. 4 of Resident Evil 4's 7 879 modules call it, and the way to settle
+-    * it is a measurement on the phone (draw one multisampled pixel, read the
+-    * positions back) rather than a choice made here.
+-    */
+-   if (!strcmp(op, "get_sample_position"))
+-      return air_error(c, "intrinsic: air.%s -- NIR's sample position is an offset "
+-                          "from the pixel centre and Metal's convention is not "
+-                          "attested anywhere on this machine; the two differ by half "
+-                          "a pixel, so this is left to a measurement", n->part[0]);
++   /* air.get_sample_position(index, 0): the place in the pixel, from its top left. Metal's default places are Direct3D's,
++    * and an index past them wraps. */
++   if (!strcmp(op, "get_sample_position")) {
++      nir_builder *b = &c->b;
++      const unsigned samples = c->options && c->options->sample_count ? c->options->sample_count : 1;
++      nir_def *i = nir_iand_imm(b, nir_u2u32(b, a0), samples - 1), *at = nir_imm_vec2(b, 0.5, 0.5);
++      static const float two[2][2] = { { 0.75, 0.75 }, { 0.25, 0.25 } };
++      static const float four[4][2] = { { 0.375, 0.125 }, { 0.875, 0.375 }, { 0.125, 0.625 }, { 0.625, 0.875 } };
++      for (unsigned s = 0; s < samples && (samples == 2 || samples == 4); s++) {
++         const float *p = samples == 2 ? two[s] : four[s];
++         at = nir_bcsel(b, nir_ieq_imm(b, i, s), nir_imm_vec2(b, p[0], p[1]), at);
++      }
++      air_set(c, &in->base, air_val_ssa(c, at));
++      return true;
++   }
+ 
+    *handled = false;
+    return true;
+@@ -4200,6 +4192,34 @@ texture_op_chosen(struct air_ctx *c, const struct air_inst *in, const struct air
+    return texture_op(c, in, n);
+ }
+ 
++/* air.interpolate_{center,centroid,sample,offset}_[no_]perspective: an interpolant read at a place in the pixel. Metal
++ * counts an offset from the pixel's top left, NIR from its center, and a sample past the last one wraps. */
++static bool
++interpolate_op(struct air_ctx *c, const struct air_inst *in, const char *at)
++{
++   nir_builder *b = &c->b;
++   struct air_val *v = air_get(c, in->operands[1]);
++   if (!v || v->kind != AIR_VAL_PTR || v->ptr.class != AIR_PTR_VARIABLE || !v->ptr.var)
++      return air_error(c, "intrinsic: air.interpolate_%s of something that is not an interpolant", at);
++   nir_def *deref = &nir_build_deref_var(b, v->ptr.var)->def, *d;
++   const unsigned num = glsl_get_vector_elements(v->ptr.var->type);
++   if (!strncmp(at, "center_", 7)) {
++      d = nir_load_var(b, v->ptr.var);
++   } else if (!strncmp(at, "centroid_", 9)) {
++      d = nir_interp_deref_at_centroid(b, num, 32, deref);
++   } else {
++      nir_def *x = in->num_operands > 2 ? air_get_ssa(c, in->operands[2]) : NULL;
++      if (!x)
++         return air_error(c, "intrinsic: air.interpolate_%s without its place", at);
++      const unsigned samples = c->options && c->options->sample_count ? c->options->sample_count : 1;
++      d = !strncmp(at, "sample_", 7)
++             ? nir_interp_deref_at_sample(b, num, 32, deref, nir_iand_imm(b, nir_u2u32(b, x), samples - 1))
++             : nir_interp_deref_at_offset(b, num, 32, deref, nir_fadd_imm(b, x, -0.5));
++   }
++   air_set(c, &in->base, air_val_ssa(c, air_f2fN(b, d, air_nir_bit_size(c, in->base.type))));
++   return true;
++}
++
+ bool
+ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name)
+ {
+@@ -4260,6 +4280,8 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+    }
+    if (!strcmp(n.part[0], "atomic"))
+       return atomic_op(c, in, &n);
++   if (!strncmp(n.part[0], "interpolate_", 12))
++      return interpolate_op(c, in, n.part[0] + 12);
+    /* air.get_num_samples(): the render target's sample count, which the pipeline fixes and hands the
+     * translation (air_to_nir_options.sample_count) -- RealityKit's occlusion and overdraw shaders */
+    if (!strcmp(n.part[0], "get_num_samples")) {
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1698,6 +1698,58 @@ single_sample_mask(nir_builder *b, nir_intrinsic_instr *in, void *data)
+    return true;
+ }
+ 
++/* Whether Metal runs a fragment function of a multisampled pass once for each covered sample: with [[sample_id]], a
++ * varying read at the sample, a framebuffer fetch, or a write to memory. */
++static bool
++runs_per_sample(nir_shader *fs)
++{
++   nir_foreach_shader_in_variable(v, fs)
++      if (v->data.sample)
++         return true;
++   nir_foreach_function_impl(impl, fs) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            if (in->intrinsic == nir_intrinsic_load_sample_id ||
++                (in->intrinsic == nir_intrinsic_load_output && nir_intrinsic_io_semantics(in).fb_fetch_output) ||
++                nir_intrinsic_writes_external_memory(in))
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++/* The position and the varyings of such a function stay at the pixel's center, where the drivers follow GL and move them to
++ * the sample. */
++static bool
++keep_at_center(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++   if (in->intrinsic != nir_intrinsic_load_deref)
++      return false;
++   nir_deref_instr *d = nir_src_as_deref(in->src[0]);
++   nir_variable *v = nir_deref_instr_get_variable(d);
++   if (!v)
++      return false;
++   if (v->data.mode == nir_var_system_value && v->data.location == SYSTEM_VALUE_FRAG_COORD) {
++      b->cursor = nir_after_instr(&in->instr);
++      nir_def *at = nir_fadd_imm(b, nir_ffloor(b, nir_trim_vector(b, &in->def, 2)), 0.5);
++      nir_def *all = nir_vec4(b, nir_channel(b, at, 0), nir_channel(b, at, 1), nir_channel(b, &in->def, 2),
++                              nir_channel(b, &in->def, 3));
++      nir_def_rewrite_uses_after(&in->def, all);
++      return true;
++   }
++   if (v->data.mode != nir_var_shader_in || v->data.location < VARYING_SLOT_VAR0 || v->data.sample || v->data.centroid ||
++       v->data.interpolation == INTERP_MODE_FLAT || !glsl_type_is_float(glsl_without_array(v->type)))
++      return false;
++   b->cursor = nir_before_instr(&in->instr);
++   nir_def_replace(&in->def, nir_interp_deref_at_offset(b, in->def.num_components, in->def.bit_size, &d->def,
++                                                        nir_imm_vec2(b, 0, 0)));
++   return true;
++}
++
+ static void
+ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+ {
+@@ -6614,7 +6666,7 @@ rwa_clear_pass(struct rwa_texture *const *color, unsigned color_count, unsigned
+                const float *clear_depth, const unsigned *clear_stencil,
+                char *why, size_t why_size)
+ {
+-   return rwa_clear_pass_levels(color, NULL, NULL, color_count, clear_mask, clear_colors, depth,
++   return rwa_clear_pass_levels(color, NULL, NULL, color_count, clear_mask, clear_colors, depth, 0, 0,
+                                 clear_depth, clear_stencil, why, why_size);
+ }
+ 
+@@ -6622,10 +6674,13 @@ int
+ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_level,
+                       const unsigned *color_layer, unsigned color_count, unsigned clear_mask,
+                       const float (*clear_colors)[4], struct rwa_texture *depth,
++                      unsigned depth_level, unsigned depth_layer,
+                       const float *clear_depth, const unsigned *clear_stencil,
+                       char *why, size_t why_size)
+ {
+-   struct rwa_texture *any = color_count ? color[0] : depth;
++   struct rwa_texture *any = depth;
++   for (unsigned i = 0; i < color_count && !any; i++)
++      any = color[i];
+    if (!any) {
+       say(why, why_size, "a pass with nothing to clear");
+       return -1;
+@@ -6641,8 +6696,8 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
+       h = MIN2(h, u_minify(color[i]->shape.height ? color[i]->shape.height : 1, level));
+    }
+    if (depth) {
+-      w = MIN2(w, depth->shape.width);
+-      h = MIN2(h, depth->shape.height ? depth->shape.height : 1);
++      w = MIN2(w, u_minify(depth->shape.width, depth_level));
++      h = MIN2(h, u_minify(depth->shape.height ? depth->shape.height : 1, depth_level));
+    }
+    struct pipe_framebuffer_state fb = { .width = w, .height = h,
+                                         .nr_cbufs = MIN2(color_count, 8u), .samples = 1 };
+@@ -6657,6 +6712,8 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
+    if (depth) {
+       fb.zsbuf.texture = depth->res;
+       fb.zsbuf.format = depth->res->format;
++      fb.zsbuf.level = depth_level + depth->view_level;
++      fb.zsbuf.first_layer = fb.zsbuf.last_layer = depth_layer;
+    }
+    pipe->set_framebuffer_state(pipe, &fb);
+    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
+@@ -6740,7 +6797,10 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
+    blit.dst.level = dst_level;
+    u_box_3d(dst_origin[0], dst_origin[1], layer_or_z(dst, dst_slice, dst_origin[2]),
+             size[0], size[1], MAX2(size[2], 1u), &blit.dst.box);
+-   blit.mask = PIPE_MASK_RGBA;
++   blit.mask = (format_has_depth(sf) && format_has_depth(df) ? PIPE_MASK_Z : 0) |
++               (format_has_stencil(sf) && format_has_stencil(df) ? PIPE_MASK_S : 0);
++   if (!blit.mask)
++      blit.mask = PIPE_MASK_RGBA;
+    blit.filter = PIPE_TEX_FILTER_NEAREST;
+    pipe->blit(pipe, &blit);
+    return 0;
+@@ -8655,6 +8715,7 @@ struct rwa_render {
+    struct air_shader_info finfo;
+    struct air_shader_info vinfo;      /* valid only when a vertex module was supplied */
+    bool generated_vertex;
++   bool per_sample; /* the fragment function runs once a sample (runs_per_sample) */
+ 
+    struct rwa_render_shape shape;
+ 
+@@ -9992,18 +10053,6 @@ rwa_render_create(struct rwa_device *device,
+       say(why, why_size, "%zu bytes is not a fragment shader module", fragment_size);
+       return NULL;
+    }
+-   /* No colour attachment is allowed only with a depth one, which is Metal's own rule
+-    * (a depth-only pass is a shadow map) and is the one case where a draw that writes
+-    * no colour still produces something a caller can read. Without either there is
+-    * nothing for the fragment shader to write at all, and the draw would "succeed"
+-    * having left no mark.
+-    */
+-   if (shape->color_count == 0 && shape->depth_format == 0 && shape->stencil_format == 0) {
+-      say(why, why_size, "a render pipeline with no colour attachments and no depth "
+-                         "attachment: there would be nothing for the fragment shader to "
+-                         "write");
+-      return NULL;
+-   }
+    if (shape->color_count > PIPE_MAX_COLOR_BUFS) {
+       say(why, why_size, "%u colour attachments, more than the %u this GPU can bind",
+           shape->color_count, (unsigned)PIPE_MAX_COLOR_BUFS);
+@@ -10338,8 +10387,12 @@ rwa_render_create(struct rwa_device *device,
+    if (!render->generated_vertex &&
+        !link_varyings(vs, &render->vinfo, fs, &render->finfo, why, why_size))
+       goto fail;
+-   if (samples <= 1)
++   if (samples <= 1) {
+       NIR_PASS(_, fs, nir_shader_intrinsics_pass, single_sample_mask, nir_metadata_control_flow, NULL);
++   } else if (runs_per_sample(fs)) {
++      render->per_sample = fs->info.fs.uses_sample_shading = true;
++      NIR_PASS(_, fs, nir_shader_intrinsics_pass, keep_at_center, nir_metadata_control_flow, NULL);
++   }
+    render->times_ms[2] = cost_now_ms() - t_link;
+ 
+    /* Compile both stages now. A failure here is a creation failure and says so; the
+@@ -10739,11 +10792,11 @@ static bool
+ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
+                       char *why, size_t why_size)
+ {
+-   unsigned want_type = samples > 1 ? RWA_TYPE_2D_MULTISAMPLE : RWA_TYPE_2D;
+-   if (t->shape.type != want_type) {
+-      say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
+-          what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s",
+-          texture_type_name(want_type));
++   /* one slice of an array, a cube face or a plane of a 3D texture is as good as a 2D texture */
++   const bool multisampled = t->shape.type == RWA_TYPE_2D_MULTISAMPLE || t->shape.type == RWA_TYPE_2D_MULTISAMPLE_ARRAY;
++   if (multisampled != (samples > 1) || t->shape.type == RWA_TYPE_TEXTURE_BUFFER) {
++      say(why, why_size, "%s is a %s in a pass of %u sample%s per pixel",
++          what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s");
+       return false;
+    }
+    unsigned have = t->pretended_samples ? t->pretended_samples
+@@ -11080,8 +11133,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+                             "could be drawn into", t->format_name);
+          return -1;
+       }
+-      unsigned tw = t->shape.width;
+-      unsigned th = t->shape.height ? t->shape.height : 1;
++      if (draw->depth_level > t->res->last_level || draw->depth_layer >= t->res->array_size) {
++         say(why, why_size, "the depth attachment is level %u slice %u of a texture of %u levels and %u slices",
++             draw->depth_level, draw->depth_layer, t->res->last_level + 1, t->res->array_size);
++         return -1;
++      }
++      unsigned tw = u_minify(t->shape.width, draw->depth_level);
++      unsigned th = u_minify(t->shape.height ? t->shape.height : 1, draw->depth_level);
+       /* a depth-only pass is the depth attachment's size; otherwise the smallest, as above */
+       w = draw->color_count == 0 ? tw : MIN2(w, tw);
+       h = draw->color_count == 0 ? th : MIN2(h, th);
+@@ -11112,6 +11170,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * field left at zero that happens to mean "one sample" is a thing to be found out by
+     * the next driver rather than by this comment.
+     */
++   if (!draw->color_count && !draw->depth) /* a pass without attachments says its own size */
++      w = MAX2(draw->width, 1), h = MAX2(draw->height, 1);
+    struct pipe_framebuffer_state fb = { .width = w, .height = h,
+                                         .nr_cbufs = draw->color_count,
+                                         .samples = samples };
+@@ -11125,8 +11185,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    if (draw->depth) {
+       fb.zsbuf.texture = draw->depth->res;
+       fb.zsbuf.format = draw->depth->res->format;
++      fb.zsbuf.level = draw->depth_level + draw->depth->view_level;
++      fb.zsbuf.first_layer = fb.zsbuf.last_layer = draw->depth_layer;
+    }
+    pipe->set_framebuffer_state(pipe, &fb);
++   if (pipe->set_min_samples)
++      pipe->set_min_samples(pipe, render->per_sample ? samples : 1);
+ 
+    /* The viewport, and now its z as well. Gallium's window depth is
+     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -722,6 +722,7 @@ int rwa_clear_pass(struct rwa_texture *const *color, unsigned color_count, unsig
+ int rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_level,
+ 			  const unsigned *color_layer, unsigned color_count, unsigned clear_mask,
+ 			  const float (*clear_colors)[4], struct rwa_texture *depth,
++			  unsigned depth_level, unsigned depth_layer,
+ 			  const float *clear_depth, const unsigned *clear_stencil,
+ 			  char *why, size_t why_size);
+ 
+@@ -1541,6 +1542,8 @@ struct rwa_draw {
+ 	unsigned cull_mode;
+ 	unsigned winding;
+ 	unsigned fill_mode;
++	unsigned depth_level, depth_layer; /* the depth attachment's */
++	unsigned width, height;            /* of a pass without attachments; 0 is 1 */
+ 	unsigned depth_clamp;
+ 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+ 
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -4188,6 +4188,17 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+          return translate_compute_stage_in(c, node, param, t);
+       unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
+       const char *name = md_key_str(node, "air.arg_name");
++      /* an interpolant<T, P>: a handle whose place in the pixel the shader chooses (interpolate_op), its type only named */
++      const bool pull = md_key(node, "air.interpolation_function") >= 0;
++      static const struct air_type f32 = { .kind = AIR_TYPE_FLOAT, .bits = 32 };
++      static const struct air_type vec[3] = { { .kind = AIR_TYPE_VECTOR, .count = 2, .elem = &f32 },
++                                              { .kind = AIR_TYPE_VECTOR, .count = 3, .elem = &f32 },
++                                              { .kind = AIR_TYPE_VECTOR, .count = 4, .elem = &f32 } };
++      if (pull) {
++         const char *type = md_key_str(node, "air.arg_type_name");
++         const unsigned last = type && *type ? type[strlen(type) - 1] - '0' : 0;
++         t = last >= 2 && last <= 4 ? &vec[last - 2] : &f32;
++      }
+       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
+       var->data.driver_location = c->nir->num_inputs++;
+       if (md_key(node, "air.flat") >= 0)
+@@ -4205,6 +4216,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
+          const char *link = fi >= 0 ? md_str(node, fi + 1) : NULL;
+          add_varying(c, link ? link : name, slot, air_nir_components(t), node);
+       }
++      if (pull) {
++         c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_VARIABLE, .var = var, .pointee = t });
++         return true;
++      }
+       nir_def *in_v = nir_load_var(&c->b, var);
+       unsigned want = air_nir_bit_size(c, t);
+       if (want == 1)

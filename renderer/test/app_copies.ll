@@ -564,3 +564,35 @@ declare i1 @air.is_null_simdgroup_event(ptr)
 !113 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
 !114 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<int, read_write>", !"air.arg_name", !"t"}
 !115 = !{i32 2, !"air.texture", !"air.location_index", i32 20, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<int, read>", !"air.arg_name", !"u"}
+;;; samples
+define void @samples(<4 x float> %p, i32 %s, ptr addrspace(1) %b) {
+  %at = tail call fast <2 x float> @air.get_sample_position.v2f32(i32 %s, i32 0)
+  %x = extractelement <4 x float> %p, i64 0
+  %y = extractelement <4 x float> %p, i64 1
+  %xi = fptoui float %x to i32
+  %yi = fptoui float %y to i32
+  %row = shl i32 %yi, 3
+  %pixel = add i32 %row, %xi
+  %first = shl i32 %pixel, 2
+  %i = add i32 %first, %s
+  %x2 = fmul float %x, 2.0
+  %y2 = fmul float %y, 32.0
+  %sx = extractelement <2 x float> %at, i64 0
+  %sx8 = fmul float %sx, 2048.0
+  %xy = fadd float %x2, %y2
+  %all = fadd float %xy, %sx8
+  %v = fptoui float %all to i32
+  %e = getelementptr i32, ptr addrspace(1) %b, i32 %i
+  %old = load i32, ptr addrspace(1) %e, align 4
+  %new = add i32 %old, %v
+  store i32 %new, ptr addrspace(1) %e, align 4
+  ret void
+}
+declare <2 x float> @air.get_sample_position.v2f32(i32, i32)
+!air.fragment = !{!120}
+!120 = !{ptr @samples, !121, !122}
+!121 = !{}
+!122 = !{!123, !124, !125}
+!123 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+!124 = !{i32 1, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"s"}
+!125 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}

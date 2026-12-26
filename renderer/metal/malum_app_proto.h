@@ -176,6 +176,7 @@ struct ma_pass {
     uint32_t depth, clear_depth, clear_stencil, stencil;
     float depth_value;
     uint32_t colors;
+    uint32_t depth_level, depth_slice, width, height; /* width, height: the size of a pass without attachments */
 };
 struct ma_draw {
     struct ma_cmd h;

@@ -1087,7 +1087,7 @@ static void app_bind_sampler(MalumAppCommands *cb, struct ma_stage *s, MalumAppO
 @interface MalumAppRender : MalumAppEncoder {
 @public
     struct ma_draw _d;
-    struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[8];
+    struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[9]; /* the color attachments' and the depth's */
     MalumAppBuffer *_visible; /* for visibility results; the command buffer keeps it */
     int _counting;
     struct ma_tile _t;
@@ -1234,7 +1234,7 @@ APP_STAGE(Tile, _t.s, 1)
 }
 - (void)endEncoding {
     [self setVisibilityResultMode:0 offset:0];
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
         MalumAppTexture *s = _resolve[i].from, *d = _resolve[i].to;
         if (!s || !d) continue;
         NSUInteger w = s->_w >> _resolve[i].level, h = s->_h >> _resolve[i].level;
@@ -1318,6 +1318,15 @@ APP_STAGE(Tile, _t.s, 1)
 - (id)computeCommandEncoderWithDescriptor:(id)d { (void)d; return [self computeCommandEncoder]; }
 - (id)accelerationStructureCommandEncoder { return [self encoder:objc_getClass("MalumAppBuild")]; }
 - (id)accelerationStructureCommandEncoderWithDescriptor:(id)d { (void)d; return [self accelerationStructureCommandEncoder]; }
+- (void)resolve:(MalumAppTexture *)t to:(MalumAppTexture *)r with:(MalumAppRender *)e at:(int)i of:(id)a {
+    [self keep:r wrote:1];
+    e->_resolve[i].from = t;
+    e->_resolve[i].to = r;
+    e->_resolve[i].level = (uint32_t)app_u(a, "level", 0);
+    e->_resolve[i].slice = (uint32_t)app_u(a, "slice", 0) + (uint32_t)app_u(a, "depthPlane", 0);
+    e->_resolve[i].toLevel = (uint32_t)app_u(a, "resolveLevel", 0);
+    e->_resolve[i].toSlice = (uint32_t)app_u(a, "resolveSlice", 0);
+}
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
     MalumAppRender *e = [self encoder:objc_getClass("MalumAppRender")];
     struct ma_pass m = {{MA_PASS, sizeof m}};
@@ -1332,15 +1341,7 @@ APP_STAGE(Tile, _t.s, 1)
                                         (uint32_t)app_u(a, "depthPlane", 0), [a loadAction] == 2,
                                         {(float)c.red, (float)c.green, (float)c.blue, (float)c.alpha}};
         [self keep:t wrote:1];
-        if (r) {
-            [self keep:r wrote:1];
-            e->_resolve[i].from = t;
-            e->_resolve[i].to = r;
-            e->_resolve[i].level = m.color[i].level;
-            e->_resolve[i].slice = m.color[i].slice;
-            e->_resolve[i].toLevel = (uint32_t)app_u(a, "resolveLevel", 0);
-            e->_resolve[i].toSlice = (uint32_t)app_u(a, "resolveSlice", 0);
-        }
+        if (r) [self resolve:t to:r with:e at:(int)i of:a];
     }
     id z = app_o(desc, "depthAttachment"), s = app_o(desc, "stencilAttachment");
     MalumAppTexture *zt = app_o(z, "texture"), *st = app_o(s, "texture");
@@ -1350,6 +1351,7 @@ APP_STAGE(Tile, _t.s, 1)
         m.clear_depth = [z loadAction] == 2;
         m.depth_value = (float)((double (*)(id, SEL))objc_msgSend)(z, cd);
         [self keep:zt wrote:0];
+        if (app_o(z, "resolveTexture")) [self resolve:zt to:app_o(z, "resolveTexture") with:e at:8 of:z]; /* sample 0's */
     }
     if (st) {
         if (!zt) m.depth = st->_id;
@@ -1357,6 +1359,12 @@ APP_STAGE(Tile, _t.s, 1)
         m.stencil = (uint32_t)app_u(s, "clearStencil", 0);
         [self keep:st wrote:0];
     }
+    if (zt || st) {
+        m.depth_level = (uint32_t)app_u(zt ? z : s, "level", 0);
+        m.depth_slice = (uint32_t)app_u(zt ? z : s, "slice", 0);
+    }
+    m.width = (uint32_t)app_u(desc, "renderTargetWidth", 0);
+    m.height = (uint32_t)app_u(desc, "renderTargetHeight", 0);
     e->_t.tile[0] = (uint32_t)app_u(desc, "tileWidth", 0);
     e->_t.tile[1] = (uint32_t)app_u(desc, "tileHeight", 0);
     if (!e->_t.tile[0] || !e->_t.tile[1]) e->_t.tile[0] = e->_t.tile[1] = 32; /* what Apple's GPUs take for small pixels */
@@ -1926,7 +1934,7 @@ RAVYN_RESOLVE_FALLBACK
  * WebKit is the exception (app_webgl) */
 - (BOOL)supportsFamily:(NSInteger)f { return f == 3001 || (f == 2002 && app_webgl()); }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { (void)f; return NO; }
-- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || (n == 4 && (app_webgl() || app_opengl())); }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1 || n == 2 || n == 4; }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsCounterSampling:(NSUInteger)p { (void)p; return NO; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
