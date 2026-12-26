@@ -58,7 +58,7 @@ Other cards may work but are not yet verified.
 |---|:---:|:---:|:---:|:---:|:---:|
 | **Displays** | | | | | |
 | HDMI | ✅ | ✅ | ✅ | ✅ <sup>1</sup> | ✅ |
-| DisplayPort | Untested | Untested | ✅ | ✅ | Untested |
+| DisplayPort | Untested | Untested | ✅ | ✅ | ✅ |
 | DVI | Untested | Untested | – | – | – |
 | Changing resolution in macOS | ❌ | ❌ | ✅ | ✅ | ✅ |
 | Same picture on several monitors <sup>2</sup> | Untested | ✅ | ❌ | ❌ | ❌ |
@@ -69,7 +69,7 @@ Other cards may work but are not yet verified.
 | Metal textures | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Metal graphics in apps <sup>3</sup> | Untested | Untested | ✅ | ✅ | ✅ |
 | Metal ray tracing in apps <sup>4</sup> | Untested | Untested | Untested | Untested | ✅ |
-| Metal mesh shaders | – | – | ❌ | ❌ | ❌ |
+| Metal mesh shaders in apps | – | – | Untested | ✅ | Untested |
 | **Video** | | | | | |
 | Hardware video encoder (VCE on Polaris, VCN on newer cards) <sup>5</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
 | Hardware video decoder (UVD on Polaris, VCN on newer cards) <sup>5</sup> | ❌ | ❌ | ❌ | ✅ | ✅ |
@@ -82,7 +82,7 @@ Other cards may work but are not yet verified.
 <sup>2</sup> On the Raspberry Pi 5.<br>
 <sup>3</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws apps' Metal graphics, except in apps named with [`windfall apps`](package/README.md#apps-drawn-by-the-card) (tested with Maps on the PRO W7700).<br>
 <sup>4</sup> Intersectors and ray queries over triangles, bounding boxes and instances. The shader follows the ray itself, so it needs no ray
-tracing hardware and uses none. Not supported: intersection functions, motion and curves, and any ray tracing on Windfall's compute-only Metal device.<br>
+tracing hardware and uses none. Not supported: motion and curves, and any ray tracing on Windfall's compute-only Metal device.<br>
 <sup>5</sup> H.264 and HEVC, in programs started with [`windfall video`](package/README.md#video-encoding-and-decoding). The PRO W7700 on
 the Raspberry Pi 5, the RX 9070 XT on the Ampere Altra.
 

@@ -10,13 +10,14 @@
 - **nouveau** (Linux, `drivers/gpu/drm/nouveau`, MIT) and Nvidia's headers in it (MIT, copyright (c) NVIDIA CORPORATION):
   `nvidia/gsp.cpp` follows its start sequence for the GSP firmware, and `nvidia/gsp_abi.hpp` has the layouts.
 - **tinygrad** (MIT): its user-space driver showed that this works without a kernel driver, and served as a second source.
-- **Mesa** (MIT): NIR, ACO, addrlib and radeonsi, from the pinned 26.3.2 release with the patches in `mesa/`.
+- **Mesa** (MIT): NIR, ACO, addrlib and radeonsi, from the pinned 26.3.3 release with the patches in `mesa/`.
   `amdgpu/vcn_encode.hpp` follows radeonsi's video encoder code, and `amdgpu/vcn_decode.hpp` its `ac_vcn_dec.c`.
 - **nvenc** (github.com/mickys/nvenc, MIT) and WebKit's `CMBaseObjectSPI.h` and `VTVideoDecoderSPI.h`: what a VideoToolbox
   encoder and decoder look like, for `video/encoder_mac.cpp` and `video/decoder_mac.cpp`.
 - **AMDRadeonRDNA4** (github.com/RX4Darwin/AMDRadeonRDNA4, BSD 3-Clause, copyright (c) 2026 Sunneva N. Mariu): its
   measurements of queues on an RX 9070 XT (`docs/mes-plan.md`, `docs/gpu-parallel-plan.md`) decided the design in
-  [docs/gpu-queues.md](docs/gpu-queues.md). No code of it is used.
+  [docs/gpu-queues.md](docs/gpu-queues.md), and its record of what Linux does on DCN 4.0.1 is what the RX 9070 XT's
+  DisplayPort code was checked against. No code of it is used.
 - **Project Malum** (github.com/Cam396/ProjectMalum): the arm64e slice method and the macOS-without-SDK build ideas
   used by `metal/build-zig.sh`.
 - **Pectin** (github.com/Cosmo/pectin) and **macos-on-ampere**: the hosts Windfall came from.

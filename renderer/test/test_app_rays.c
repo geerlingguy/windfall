@@ -13,8 +13,9 @@
 #include "app_rays.h"
 
 /* ---- the renderer's side ---- */
-static const char *const names[] = {"closest", "settings", "query", "scene", "sky", "ground"};
-enum { CLOSEST, SETTINGS, QUERIES, SCENES, SKY, GROUNDS, FUNCTIONS };
+static const char *const names[] = {"closest", "settings", "query", "scene", "sky", "ground", "judged", "even", "ball"};
+enum { CLOSEST, SETTINGS, QUERIES, SCENES, SKY, GROUNDS, JUDGED, EVEN, BALL, FUNCTIONS };
+enum { TABLE = 70 };
 static uint8_t air[FUNCTIONS][100000];
 static uint32_t n_air[FUNCTIONS];
 static struct ma_dispatch *shoot(uint32_t kernel) {
@@ -100,6 +101,21 @@ static int odd_ones(struct side *s) {
         if (end(s) != 1) return 1;
     }
     return 0;
+}
+/* a kernel with two functions linked into it, and a table of them: the triangles' at even places, the boxes' at odd ones */
+static int functions(struct side *s) {
+    len = 0;
+    struct ma_compute_pipe *c = add(MA_COMPUTE_PIPE, sizeof *c + n_air[JUDGED]);
+    c->id = KERNEL + JUDGED;
+    code(&c->code, names[JUDGED], n_air[JUDGED], NULL, 0);
+    memcpy(c + 1, air[JUDGED], n_air[JUDGED]);
+    for (int k = EVEN; k <= BALL; k++) linked(&c->h, &c->code, names[k], air[k], n_air[k]);
+    for (uint64_t k = 0; k < TABLE_ENTRIES; k++) ((uint64_t *)(s->mem + AT_TABLE))[k] = 1 + k % 2;
+    struct ma_buffer *b = add(MA_BUFFER, sizeof *b);
+    b->id = TABLE, b->arena = ARENA, b->offset = AT_TABLE, b->size = 8 * TABLE_ENTRIES;
+    struct ma_encode *e = add(MA_ENCODE, sizeof *e);
+    e->into = TABLE, e->id = ALL, e->offset = AT_SPHERES;
+    return post(s);
 }
 /* in an argument buffer, and with no more than the plug-in's MA_USE for it */
 static int in_arguments(struct side *s) {
@@ -202,7 +218,7 @@ int main(int argc, char **argv) {
             memcpy(c + 1, air[k], n_air[k]);
             rc = post(&s[i]);
         }
-        rc = rc || no_holes(&s[i]) || odd_ones(&s[i]);
+        rc = rc || functions(&s[i]) || no_holes(&s[i]) || odd_ones(&s[i]);
         for (int round = 0; round < rounds && !rc; round++) {
             aim(mem, 4);
             begin(mem);
@@ -215,15 +231,17 @@ int main(int argc, char **argv) {
 
             const uint32_t type = (uint32_t)round % 3 == 2 ? 3 : (uint32_t)round % 3;
             scatter(type);
-            for (int k = 0; k < 2 && !rc; k++) {
+            for (int k = 0; k < 3 && !rc; k++) {
                 aim(mem, 8);
                 now = *w = round ? (struct settings){rnd(2), rnd(3), rnd(4) ? 0 : 1u << rnd(2), rnd(3) ? 0 : 1 + rnd(2), rnd(3) ? 0 : 1 + rnd(2),
                                                      rnd(3) ? 255 : rnd(256), !rnd(5)} : plain;
                 begin(mem);
                 if (!k) instances(mem, TOP, type);
-                d = shoot(k ? QUERIES : SETTINGS);
+                d = shoot(k == 2 ? JUDGED : k ? QUERIES : SETTINGS);
                 d->s.buf[0].id = TOP;
-                rc = end(&s[i]) || check(k ? "a query" : "an intersector", mem, NULL, &now, TRANSFORMS | (k ? QUERY | OBJECT_RAY : 0));
+                if (k == 2) d->s.buf[6].id = TABLE;
+                rc = end(&s[i]) || check(k == 2 ? "functions in a table" : k ? "a query" : "an intersector", mem, NULL, &now,
+                                          TRANSFORMS | (k ? QUERY : 0) | (k == 1 ? OBJECT_RAY : 0));
                 if (rc) printf("   round %d, winding %u, cull %u, geometry %u, opacity %u, forced %u, mask %x, any %u\n", round, now.winding,
                                now.cull, now.geometry_cull, now.opacity_cull, now.opacity, now.mask, now.any);
             }

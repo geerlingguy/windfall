@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
+enum { PATIENCE = 120 }; /* seconds for a request; the longest takes a few */
 struct side {
     struct ma_ctl *ctl;
     uint8_t *data, *mem;
@@ -67,19 +68,41 @@ static void start(struct side *s, const char *gpud, int id, int copies) {
         _exit(1);
     }
 }
+/* what a renderer without an answer is doing: its threads' states and processor time, and, as it dies of it, its command */
+static int stuck(struct side *s) {
+    char line[200];
+    printf("no answer from the renderer for %d s\n", PATIENCE);
+    fflush(stdout);
+    snprintf(line, sizeof line, "grep -m1 'model name' /proc/cpuinfo; for t in /proc/%d/task/*; do cut -d' ' -f1-3,14,15 $t/stat; cat $t/wchan; echo; done", (int)s->pid);
+    if (system(line)) printf("(and its threads can't be read)\n");
+    kill(s->pid, SIGSEGV);
+    usleep(500000);
+    return 2;
+}
 static int post(struct side *s) {
     memcpy(s->data, req, len);
     s->ctl->len = len;
     uint32_t was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE), want = s->ctl->req + 1;
     __atomic_store_n(&s->ctl->req, want, __ATOMIC_RELEASE);
     syscall(SYS_futex, &s->ctl->req, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    const time_t began = time(NULL);
     while ((was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE)) != want) {
         struct timespec t = {0, 100000000};
         syscall(SYS_futex, &s->ctl->rep, FUTEX_WAIT, was, &t, NULL, 0);
         int st;
         if (waitpid(s->pid, &st, WNOHANG) == s->pid) return printf("the renderer died (status %x)\n", st), 2;
+        if (time(NULL) - began > PATIENCE) return stuck(s);
     }
-    return s->ctl->status ? printf("refused: %s\n", s->ctl->err), 1 : 0;
+    if (s->ctl->status) return printf("refused: %s\n", s->ctl->err), 1;
+    uint32_t reply = 0; /* the plug-in takes a pipeline of another reply for one that was refused */
+    for (uint32_t at = 0; at < len;) {
+        const struct ma_cmd *c = (const void *)(req + at);
+        const uint32_t t = c->type;
+        if (t == MA_COMPUTE_PIPE || t == MA_TILE_PIPE || t == MA_RENDER_PIPE || t == MA_MESH_PIPE) reply = ma_pipe_reply(t);
+        at += (c->len + 7) & ~7u;
+    }
+    if (reply && s->ctl->out_len != reply) return printf("a reply of %u bytes, not %u\n", s->ctl->out_len, reply), 1;
+    return 0;
 }
 static uint32_t rnd(uint32_t n) { return (uint32_t)(((uint64_t)rand() * n) / ((uint64_t)RAND_MAX + 1)); }
 
@@ -87,5 +110,17 @@ static void code(struct ma_code *c, const char *vs, uint32_t vl, const char *fs,
     c->vs_len = vl, c->fs_len = fl;
     snprintf(c->vs, sizeof c->vs, "%s", vs);
     if (fs) snprintf(c->fs, sizeof c->fs, "%s", fs);
+}
+/* a function linked into a pipeline, the request's last command so far, whose code is `c` */
+static void linked(struct ma_cmd *pipe, struct ma_code *c, const char *name, const uint8_t *air, uint32_t n) {
+    struct ma_linked l = {n, 0, {0}};
+    snprintf(l.name, sizeof l.name, "%s", name);
+    memset(req + len, 0, sizeof l + n + 8);
+    memcpy(req + len, &l, sizeof l);
+    memcpy(req + len + sizeof l, air, n);
+    len += (uint32_t)sizeof l + n;
+    pipe->len = (uint32_t)(req + len - (uint8_t *)pipe);
+    len = (len + 7) & ~7u;
+    c->linked++;
 }
 #endif

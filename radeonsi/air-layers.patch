@@ -1,0 +1,311 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -6726,6 +6726,13 @@ unbind_stage(struct rwa_device *device, mesa_shader_stage stage,
+    }
+ }
+ 
++/* the last layer of an attachment in a pass of so many layers */
++static unsigned
++last_layer_of(const struct rwa_texture *t, unsigned level, unsigned first, unsigned layers)
++{
++   return layers < 2 ? first : MIN2(first + layers - 1, util_max_layer(t->res, level));
++}
++
+ /*
+  * A render pass that clears and draws nothing (an encoder ended with no draw in it): its
+  * load actions still have to happen. Each colour attachment in `clear_mask` is cleared to
+@@ -6738,7 +6745,7 @@ rwa_clear_pass(struct rwa_texture *const *color, unsigned color_count, unsigned
+                char *why, size_t why_size)
+ {
+    return rwa_clear_pass_levels(color, NULL, NULL, color_count, clear_mask, clear_colors, depth, 0, 0,
+-                                clear_depth, clear_stencil, why, why_size);
++                                clear_depth, clear_stencil, 1, why, why_size);
+ }
+ 
+ int
+@@ -6746,7 +6753,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
+                       const unsigned *color_layer, unsigned color_count, unsigned clear_mask,
+                       const float (*clear_colors)[4], struct rwa_texture *depth,
+                       unsigned depth_level, unsigned depth_layer,
+-                      const float *clear_depth, const unsigned *clear_stencil,
++                      const float *clear_depth, const unsigned *clear_stencil, unsigned layers,
+                       char *why, size_t why_size)
+ {
+    struct rwa_texture *any = depth;
+@@ -6778,13 +6785,15 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
+       fb.cbufs[i].texture = color[i]->res;
+       fb.cbufs[i].format = TEXFMT(color[i]);
+       fb.cbufs[i].level = (color_level ? color_level[i] : 0) + color[i]->view_level;
+-      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = color_layer ? color_layer[i] : 0;
++      fb.cbufs[i].first_layer = color_layer ? color_layer[i] : 0;
++      fb.cbufs[i].last_layer = last_layer_of(color[i], fb.cbufs[i].level, fb.cbufs[i].first_layer, layers);
+    }
+    if (depth) {
+       fb.zsbuf.texture = depth->res;
+       fb.zsbuf.format = depth->res->format;
+       fb.zsbuf.level = depth_level + depth->view_level;
+-      fb.zsbuf.first_layer = fb.zsbuf.last_layer = depth_layer;
++      fb.zsbuf.first_layer = depth_layer;
++      fb.zsbuf.last_layer = last_layer_of(depth, fb.zsbuf.level, depth_layer, layers);
+    }
+    pipe->set_framebuffer_state(pipe, &fb);
+    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
+@@ -6877,6 +6886,36 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
+    return 0;
+ }
+ 
++int
++rwa_texture_copy_aspect(struct rwa_texture *src, unsigned src_level, unsigned src_layer, struct rwa_texture *dst,
++                        unsigned dst_level, unsigned dst_layer, int stencil, char *why, size_t why_size)
++{
++   struct pipe_context *pipe = src->device->pipe;
++   struct pipe_blit_info blit = { 0 };
++   src_level += src->view_level;
++   dst_level += dst->view_level;
++   const unsigned w = MIN2(u_minify(src->res->width0, src_level), u_minify(dst->res->width0, dst_level));
++   const unsigned h = MIN2(u_minify(src->res->height0, src_level), u_minify(dst->res->height0, dst_level));
++   if (MAX2(src->res->nr_samples, 1) != MAX2(dst->res->nr_samples, 1) ||
++       !(stencil ? format_has_stencil(src->res->format) && format_has_stencil(dst->res->format)
++                 : format_has_depth(src->res->format) && format_has_depth(dst->res->format))) {
++      say(why, why_size, "a copy of the %s from %s to %s", stencil ? "stencil" : "depth", src->format_name, dst->format_name);
++      return -1;
++   }
++   blit.src.resource = src->res;
++   blit.src.format = src->res->format;
++   blit.src.level = src_level;
++   u_box_3d(0, 0, src_layer, w, h, 1, &blit.src.box);
++   blit.dst.resource = dst->res;
++   blit.dst.format = dst->res->format;
++   blit.dst.level = dst_level;
++   u_box_3d(0, 0, dst_layer, w, h, 1, &blit.dst.box);
++   blit.mask = stencil ? PIPE_MASK_S : PIPE_MASK_Z;
++   blit.filter = PIPE_TEX_FILTER_NEAREST;
++   pipe->blit(pipe, &blit);
++   return 0;
++}
++
+ int
+ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
+                 size_t dst_offset, size_t size, char *why, size_t why_size)
+@@ -8388,6 +8427,24 @@ struct rwa_vertex_state {
+    unsigned bytes[RWA_MAX_VERTEX_BUFFERS];   /* the largest element end in each */
+ };
+ 
++/* Gallium's elements and buffer slots: radeonsi has 16 slots, and Metal's buffers go to 31, so the slots are the buffers in
++ * use one after another. from[]: the Metal index of each, RWA_MAX_VERTEX_BUFFERS for the placeholder's. Returns their number. */
++static unsigned
++pack_vertex_slots(const struct rwa_vertex_state *v, struct pipe_vertex_element element[16], unsigned char from[16])
++{
++   unsigned n = 0;
++   for (unsigned i = 0; i < v->count; i++) {
++      unsigned k = 0;
++      element[i] = v->element[i];
++      while (k < n && from[k] != v->element[i].vertex_buffer_index)
++         k++;
++      if (k == n)
++         from[n++] = v->element[i].vertex_buffer_index;
++      element[i].vertex_buffer_index = k;
++   }
++   return n;
++}
++
+ static bool
+ build_vertex_state(const struct air_shader_info *vinfo,
+                    const struct rwa_render_shape *shape, const char *vname,
+@@ -8840,6 +8897,7 @@ struct rwa_render {
+    unsigned rast_cached;
+    bool rast_halfz, rast_multisample;   /* what the pipeline's own two were made with */
+    bool vs_point_size;                  /* the vertex stage writes [[point_size]] */
++   bool vs_viewport;                    /* ... and [[viewport_array_index]] */
+    struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
+ 
+    /* What the vertex descriptor was turned into, empty for a stage that fetches no
+@@ -10431,8 +10489,10 @@ rwa_render_create(struct rwa_device *device,
+          say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
+          goto fail;
+       }
+-      nir_foreach_shader_out_variable(v, vs)
++      nir_foreach_shader_out_variable(v, vs) {
+          render->vs_point_size |= v->data.location == VARYING_SLOT_PSIZ;
++         render->vs_viewport |= v->data.location == VARYING_SLOT_VIEWPORT;
++      }
+       if (render->vinfo.stage != MESA_SHADER_VERTEX) {
+          say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
+                             "takes a vertex function",
+@@ -10673,9 +10733,11 @@ rwa_render_create(struct rwa_device *device,
+     * unconfigured is fetched from it at stride 0 rather than from an empty VFD slot,
+     * and the generated stage and every attribute-less vertex module still draw with it.
+     */
++   struct pipe_vertex_element packed[16];
++   unsigned char slots[16];
++   pack_vertex_slots(&render->vstate, packed, slots);
+    render->velem = render->vstate.count
+-      ? device->pipe->create_vertex_elements_state(device->pipe, render->vstate.count,
+-                                                   render->vstate.element)
++      ? device->pipe->create_vertex_elements_state(device->pipe, render->vstate.count, packed)
+       : device->pipe->create_vertex_elements_state(device->pipe, 1,
+            &(struct pipe_vertex_element){
+               .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
+@@ -11323,20 +11385,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    if (!draw->color_count && !draw->depth) /* a pass without attachments says its own size */
+       w = MAX2(draw->width, 1), h = MAX2(draw->height, 1);
+    struct pipe_framebuffer_state fb = { .width = w, .height = h,
+-                                        .nr_cbufs = draw->color_count,
++                                        .nr_cbufs = draw->color_count, .layers = draw->layers,
+                                         .samples = samples };
+    for (unsigned i = 0; i < draw->color_count; i++) {
+       fb.cbufs[i].texture = draw->color[i]->res;
+       fb.cbufs[i].format = TEXFMT(draw->color[i]);
+       fb.cbufs[i].level = draw->color_level ? draw->color_level[i] : 0;
+       fb.cbufs[i].level += draw->color[i]->view_level;
+-      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = draw->color_layer ? draw->color_layer[i] : 0;
++      fb.cbufs[i].first_layer = draw->color_layer ? draw->color_layer[i] : 0;
++      fb.cbufs[i].last_layer = last_layer_of(draw->color[i], fb.cbufs[i].level, fb.cbufs[i].first_layer, draw->layers);
+    }
+    if (draw->depth) {
+       fb.zsbuf.texture = draw->depth->res;
+       fb.zsbuf.format = draw->depth->res->format;
+       fb.zsbuf.level = draw->depth_level + draw->depth->view_level;
+-      fb.zsbuf.first_layer = fb.zsbuf.last_layer = draw->depth_layer;
++      fb.zsbuf.first_layer = draw->depth_layer;
++      fb.zsbuf.last_layer = last_layer_of(draw->depth, fb.zsbuf.level, draw->depth_layer, draw->layers);
+    }
+    pipe->set_framebuffer_state(pipe, &fb);
+    if (pipe->set_min_samples)
+@@ -11355,26 +11419,38 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    float vy = draw->viewport ? draw->viewport[1] : 0.0f;
+    float vw = draw->viewport ? draw->viewport[2] : (float)w;
+    float vh = draw->viewport ? draw->viewport[3] : (float)h;
+-   pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
+-      /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
+-       * here. Metal's render-target origin is the top left and its NDC y points up, so clip
+-       * y = +1 belongs in memory row 0; a positive y scale puts clip y = -1 there, which is
+-       * OpenGL's drawable rule and what this code did until now (docs/metal.md 10.28). Mesa
+-       * negates y in exactly this place, for exactly this reason, when it draws to a window.
+-       *
+-       * It is landed only now because until the varying was fixed (10.32) nothing could see
+-       * it: every draw of the corpus either writes a constant or samples one fixed texel, and
+-       * over a constant an orientation is invisible. The sixteen-pixel grid of 10.32 is what
+-       * it is landed against -- it must turn from (100+x, 200+y, ...) into
+-       * (100+x, 200+(3-y), ...), the texture mirrored vertically, on both back ends.
+-       */
+-      .scale = { vw / 2.0f, -(vh / 2.0f), zfar - znear },
+-      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } });
++   /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
++    * here. Metal's render-target origin is the top left and its NDC y points up, so clip
++    * y = +1 belongs in memory row 0; a positive y scale puts clip y = -1 there, which is
++    * OpenGL's drawable rule and what this code did until now (docs/metal.md 10.28). Mesa
++    * negates y in exactly this place, for exactly this reason, when it draws to a window.
++    *
++    * It is landed only now because until the varying was fixed (10.32) nothing could see
++    * it: every draw of the corpus either writes a constant or samples one fixed texel, and
++    * over a constant an orientation is invisible. The sixteen-pixel grid of 10.32 is what
++    * it is landed against -- it must turn from (100+x, 200+y, ...) into
++    * (100+x, 200+(3-y), ...), the texture mirrored vertically, on both back ends.
++    */
++   struct pipe_viewport_state vp[PIPE_MAX_VIEWPORTS];
++   vp[0] = (struct pipe_viewport_state){ .scale = { vw / 2.0f, -(vh / 2.0f), zfar - znear },
++                                         .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } };
++   /* a vertex function that chooses a viewport which the app did not set draws with the first */
++   for (unsigned i = 1; i < (render->vs_viewport ? PIPE_MAX_VIEWPORTS : 1); i++) {
++      const float *v = i <= draw->more_viewport_count ? draw->more_viewports[i - 1] : NULL;
++      vp[i] = v ? (struct pipe_viewport_state){ .scale = { v[2] / 2, -(v[3] / 2), v[5] - v[4] },
++                                                .translate = { v[0] + v[2] / 2, v[1] + v[3] / 2, v[4] } }
++                : vp[0];
++   }
++   pipe->set_viewport_states(pipe, 0, render->vs_viewport ? PIPE_MAX_VIEWPORTS : 1, vp);
+    if (draw->scissor) {
+-      unsigned sx = MIN2(draw->scissor[0], w), sy = MIN2(draw->scissor[1], h);
+-      pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){
+-         .minx = sx, .miny = sy,
+-         .maxx = MIN2(sx + draw->scissor[2], w), .maxy = MIN2(sy + draw->scissor[3], h) });
++      struct pipe_scissor_state sc[PIPE_MAX_VIEWPORTS];
++      for (unsigned i = 0; i < (render->vs_viewport ? PIPE_MAX_VIEWPORTS : 1); i++) {
++         const unsigned *r = i && i <= draw->more_scissor_count ? draw->more_scissors[i - 1] : draw->scissor;
++         unsigned sx = MIN2(r[0], w), sy = MIN2(r[1], h);
++         sc[i] = (struct pipe_scissor_state){ .minx = sx, .miny = sy,
++                                              .maxx = MIN2(sx + r[2], w), .maxy = MIN2(sy + r[3], h) };
++      }
++      pipe->set_scissor_states(pipe, 0, render->vs_viewport ? PIPE_MAX_VIEWPORTS : 1, sc);
+    }
+ 
+    pipe->bind_blend_state(pipe, render->blend);
+@@ -11433,27 +11509,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * util_set_vertex_buffers_count). In older Mesa they took over the caller's
+     * (take_ownership), and giving it back was one release too many.
+     */
+-   /*
+-    * The streams, when the stage fetches attributes: one pipe_vertex_buffer per slot
+-    * from 0 to the highest index any element names, because set_vertex_buffers takes a
+-    * COUNT from slot 0 where Metal's -setVertexBuffer:atIndex: takes an index. A slot no
+-    * element names is left empty on purpose -- a descriptor that uses index 5 alone is
+-    * an array of six with five empty entries -- and the slot one past Metal's highest is
+-    * where the placeholder for a gated, unconfigured attribute reads this library's own
+-    * quad.
+-    */
++   /* The streams, when the stage fetches attributes: one slot for each buffer in use (pack_vertex_slots). The placeholder for
++    * a gated, unconfigured attribute reads this library's own quad. */
+    struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
++   struct pipe_vertex_element packed[16];
++   unsigned char slots[16];
+    unsigned nvb = 1;
+    if (vst->count) {
+-      nvb = MIN2(vst->stream_count, (unsigned)PIPE_MAX_ATTRIBS);
++      nvb = pack_vertex_slots(vst, packed, slots);
+       for (unsigned k = 0; k < nvb; k++) {
+-         if (k == RWA_MAX_VERTEX_BUFFERS) {
++         if (slots[k] == RWA_MAX_VERTEX_BUFFERS) {
+             pipe_resource_reference(&vbs[k].buffer.resource, render->vbuf);
+             continue;
+          }
+-         if (!(vst->stream_mask & (1u << k)))
+-            continue;
+-         const struct rwa_vertex_stream *s = &draw->vertex_streams[k];
++         const struct rwa_vertex_stream *s = &draw->vertex_streams[slots[k]];
+          vbs[k].buffer_offset = (unsigned)s->offset;
+          pipe_resource_reference(&vbs[k].buffer.resource, s->buffer->res);
+       }
+@@ -11466,7 +11535,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
+     * other order worked; it worked by permission and not by contract.
+     */
+-   void *velem = vst == &strided ? pipe->create_vertex_elements_state(pipe, vst->count, vst->element) : render->velem;
++   void *velem = vst == &strided ? pipe->create_vertex_elements_state(pipe, vst->count, packed) : render->velem;
+    pipe->bind_vertex_elements_state(pipe, velem);
+    pipe->set_vertex_buffers(pipe, nvb, vbs);
+    for (unsigned k = 0; k < nvb; k++)
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -709,6 +709,10 @@ struct rwa_mesh_info {
+ int rwa_compute_mesh(const struct rwa_compute *compute, struct rwa_mesh_info *out); /* 0: neither */
+ int rwa_render_draws_mesh(const struct rwa_render *render);
+ 
++/* The depth or the stencil of one layer and level into another texture's, whatever else the two hold */
++int rwa_texture_copy_aspect(struct rwa_texture *src, unsigned src_level, unsigned src_layer, struct rwa_texture *dst,
++                            unsigned dst_level, unsigned dst_layer, int stencil, char *why, size_t why_size);
++
+ /* Metal's blit encoder (air_metal.c): copies between textures and buffers, fills, mipmaps. */
+ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level,
+ 		     const unsigned src_origin[3], const unsigned size[3],
+@@ -739,7 +743,7 @@ int rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *colo
+ 			  const unsigned *color_layer, unsigned color_count, unsigned clear_mask,
+ 			  const float (*clear_colors)[4], struct rwa_texture *depth,
+ 			  unsigned depth_level, unsigned depth_layer,
+-			  const float *clear_depth, const unsigned *clear_stencil,
++			  const float *clear_depth, const unsigned *clear_stencil, unsigned layers,
+ 			  char *why, size_t why_size);
+ 
+ int rwa_dispatch(struct rwa_compute *compute, const struct rwa_bindings *bindings,
+@@ -1561,6 +1565,12 @@ struct rwa_draw {
+ 	unsigned fill_mode;
+ 	unsigned depth_level, depth_layer; /* the depth attachment's */
+ 	unsigned width, height;            /* of a pass without attachments; 0 is 1 */
++	/* A layered pass draws into so many layers of each attachment, from color_layer and depth_layer on; 0 is 1.
++	 * more_viewports: x, y, width, height, near and far of viewport 1 on, more_scissors likewise. */
++	unsigned layers;
++	unsigned more_viewport_count, more_scissor_count;
++	const float (*more_viewports)[6];
++	const unsigned (*more_scissors)[4];
+ 	unsigned depth_clamp;
+ 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+ 

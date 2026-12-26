@@ -265,11 +265,11 @@ static id app_bindings(MalumAppDevice *dev, id fn, id vd) {
     return list;
 }
 
-@interface MalumAppRenderReflection : MTLRenderPipelineReflection { @public id _args[3]; } @end /* vertex, fragment, tile */
+@interface MalumAppRenderReflection : MTLRenderPipelineReflection { @public id _args[5]; } @end /* vertex, fragment, tile, object, mesh */
 @implementation MalumAppRenderReflection
 RAVYN_RESOLVE_FALLBACK
 - (void)dealloc {
-    for (int i = 0; i < 3; i++) [_args[i] release];
+    for (int i = 0; i < 5; i++) [_args[i] release];
     [super dealloc];
 }
 - (id)vertexBindings { return _args[0]; }
@@ -278,8 +278,8 @@ RAVYN_RESOLVE_FALLBACK
 - (id)vertexArguments { return _args[0]; }
 - (id)fragmentArguments { return _args[1]; }
 - (id)tileArguments { return _args[2]; }
-- (id)objectBindings { return nil; }
-- (id)meshBindings { return nil; }
+- (id)objectBindings { return _args[3]; }
+- (id)meshBindings { return _args[4]; }
 - (id)performanceStatistics { return nil; }
 @end
 @interface MalumAppComputeReflection : MTLComputePipelineReflection { @public id _args; } @end
@@ -298,7 +298,9 @@ static id app_render_reflection(MalumAppDevice *dev, id d, NSUInteger options) {
     r->_args[0] = [app_bindings(dev, app_o(d, "vertexFunction"), app_o(d, "vertexDescriptor")) copy];
     r->_args[1] = [app_bindings(dev, app_o(d, "fragmentFunction"), nil) copy];
     r->_args[2] = [app_bindings(dev, app_o(d, "tileFunction"), nil) copy];
-    return r->_args[0] || r->_args[2] ? r : nil;
+    r->_args[3] = [app_bindings(dev, app_o(d, "objectFunction"), nil) copy];
+    r->_args[4] = [app_bindings(dev, app_o(d, "meshFunction"), nil) copy];
+    return r->_args[0] || r->_args[2] || r->_args[4] ? r : nil;
 }
 static id app_compute_reflection(MalumAppDevice *dev, id fn, NSUInteger options) {
     id args = APP_WANTS_REFLECTION(options) ? app_bindings(dev, fn, nil) : nil;

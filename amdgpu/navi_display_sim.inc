@@ -81,6 +81,11 @@
 #endif
         dp.pattern = reg[LINK(DP, _DP_LINK_CNTL)] >> 4 & 1 ? 0 : uint8_t(reg[LINK(DP, _DP_DPHY_TRAINING_PATTERN_SEL)] + 1);
         dp.write(aux(), reg, r, v);
+#if DCN41 // the front end takes nothing without the link's clock
+        for (const uint32_t t : {FRONT(DP, _DP_MSA_TIMING_PARAM1), FRONT(DP, _DP_MSA_TIMING_PARAM2), FRONT(DP, _DP_MSA_TIMING_PARAM3),
+                                 FRONT(DP, _DP_MSA_TIMING_PARAM4)})
+            if (r == t && !dp.on) reg[r] = 0;
+#endif
         if (r == FRONT(DP, _DP_VID_STREAM_CNTL)) reg[r] = (v & ~(1u << 16)) | (v & 1) << 16;
     }
     void dp_command(const uint32_t *c) { // the display firmware's transmitter command
@@ -88,6 +93,7 @@
         if (link != kLink) return;
         if (action == 11) dp.drive = what;
         else dp.on = action && !what, dp.lanes = lanes, dp.rate = uint8_t(c[2] / 2700), dp.drive = 0;
+        if (DCN41 && c[3] >> 24 != 0xf4) bad("the link is given an encoder for DisplayPort 2", c[3]);
         if (dp.on && lanes != reg[LINK(DP, _DP_CONFIG)] + 1) bad("the link has another number of lanes", lanes);
     }
 #if DCN41
@@ -119,7 +125,9 @@
             if (v & 2) i2cStuck = false;
             if (v & 1 && i2cStuck) reg[REG(DMU, DC_I2C_SW_STATUS)] = 1;
             else if (v & 1) i2c_transfer(v);
+            if (!(v & 2) && !reg[REG(DMU, DC_I2C_ARBITRATION)]) reg[REG(DMU, DC_I2C_ARBITRATION)] = 1;
         }
+        if (reg[REG(DMU, DC_I2C_CONTROL)] & 2) reg[REG(DMU, DC_I2C_ARBITRATION)] = 0; // in reset it takes nothing
 #if !DCN41
         if (r == REG(DMU, DIG0_AFMT_CNTL)) reg[r] = (v & ~0x100u) | (v & 1) << 8;
         if (r == REG(DMU, AZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_DATA)) {
@@ -338,16 +346,18 @@ bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *di
     plug(true);
     if (NAVI(display_edid)(bus, vbios)) return fail("no EDID");
     c.display.clear();
+    constexpr uint32_t none = DCN41 ? 0xf4000000 : 0, own = none | (DCN41 ? 0x13 << 16 : 0); // no DisplayPort 2; the connector
     const std::vector<uint32_t> want{1, 60, 0x04030000 | Card::kHdmiLink, 0, 4, // the adapter's link off, then 4 lanes at 2.7 Gbit/s and their drive
-                                     1, 60, 0x04000100 | Card::kLink, 27000, 1, 1, 60, 0x04000b00 | Card::kLink, 27000, 1, 1, 60, 0x04090b00 | Card::kLink, 27000, 1,
-                                     1, 60, 0x04090b00 | Card::kLink, 27000, 1};
+                                     1, 60, 0x04000100 | Card::kLink, 27000, 1 | none, 1, 60, 0x04000b00 | Card::kLink, 27000, 1 | own,
+                                     1, 60, 0x04090b00 | Card::kLink, 27000, 1 | own, 1, 60, 0x04090b00 | Card::kLink, 27000, 1 | own};
     if (NAVI(modeset)(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives() || c.display != want ||
         !is({{REG(DMU, DP_DTO0_PHASE), 241500000}, {REG(DMU, DP_DTO0_MODULO), DCN41 ? 720000000 : 716666000}, {REG(DMU, OTG0_PIXEL_RATE_CNTL), 0x1010},
              {REG(DMU, OTG_PIXEL_RATE_DIV), DCN41 ? 1 : 6}, {LINK(DIG, _DIG_BE_CNTL), DCN41 ? 0x400 : 0x100}, {HDMI(DIG, _DIG_BE_CNTL), 0x30000000 | kHdmiMode},
              {LINK(DP, _DP_CONFIG), 3}, {FRONT(DP, _DP_MSA_TIMING_PARAM1), 2720u << 16 | 1481},
              {FRONT(DP, _DP_MSA_TIMING_PARAM2), 112u << 16 | 38}, {FRONT(DP, _DP_MSA_TIMING_PARAM3), 32u << 16 | 1u << 15 | 5},
              {FRONT(DP, _DP_MSA_TIMING_PARAM4), 2560u << 16 | 1440}, {FRONT(DP, _DP_VID_N), 0x8000},
-             {FRONT(DP, _DP_VID_M), 29309}, {FRONT(DP, _DP_VID_STREAM_CNTL), 0x10001}, {FRONT(DP, _DP_STEER_FIFO), DCN41}}))
+             {FRONT(DP, _DP_VID_M), 29309}, {FRONT(DP, _DP_VID_STREAM_CNTL), DCN41 ? 0x10201 : 0x10001}, {FRONT(DP, _DP_STEER_FIFO), DCN41},
+             {REG(DMU, OTG0_OTG_CONTROL), DCN41 ? 0x11201 : 0x10201}}))
         return fail("2560x1440 is not set as it should be");
 #if !DCN41
     if (!c.announced() || c.sound[0x25] != 0x20001 ||
@@ -379,6 +389,19 @@ bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *di
         return {0, 0, 0, 0};
     };
     if (NAVI(display_watch)(bus, dir, vbios, host, 20) || wrong || held != 2 || offered != 2) return fail("lost links and cables");
+    // The DisplayPort monitor comes back while the adapter has the desktop: first only its active adapter, which gets nothing
+    held = offered = rounds = 0;
+    host.modes = [&](const wf_display &) { return ++offered, true; };
+    host.wanted = [&]() -> DisplayPick {
+        if (++rounds == 3) plug(true), c.dp.dpcd[5] |= 1, c.dp.dpcd[0x200] = 0;
+        if (rounds == 15) wrong |= held != 0, c.dp.dpcd[5] &= ~1, c.dp.dpcd[0x200] = 1;
+        return {0, 0, 0, 0};
+    };
+    if (NAVI(display_watch)(bus, dir, vbios, host, 30) || wrong || held != 1 || offered != 2 || !c.dp.receives())
+        return fail("the monitor that comes back does not get the desktop");
+    if (NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60})) return false;
+    plug(false);
+    if (NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60})) return false; // the adapter again
     // Without the adapter it finds the DisplayPort connector by itself
     c.reg[REG(DMU, HPD3_DC_HPD_INT_STATUS)] = 0;
     held = offered = rounds = 0;
@@ -394,6 +417,8 @@ bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *di
     c.dp.goodLanes = 2;
     if (NAVI(modeset)(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives() || c.dp.lanes != 2 || c.dp.rate != 0x14)
         return fail("two lanes");
+    c.dp.goodLanes = 4, c.dp.deaf = 9; // three links that carry the mode, three times each: only the fourth round works
+    if (NAVI(modeset)(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives()) return fail("a monitor that needs more attempts");
     c.dp.goodLanes = 0;
     if (!NAVI(modeset)(bus, dir, vbios, {2560, 1440, 60})) return fail("a dead cable is not noticed");
     c.dp.goodLanes = 4;

@@ -41,13 +41,15 @@ jobs:
           python3 ci/package/test_module.py build/windfall-image build/pi5-module/windfall-kernel.so
           ci/package/test_install.sh build/windfall-image build/pi5-module/windfall-kernel.so
       - name: Desktop plug-in for the add-on slot
-        run: PATH="$(dirname "$(ls /usr/lib/llvm-*/bin/clang | head -1)"):$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
+        run: PATH="/usr/lib/llvm-21/bin:$PATH" MALUM_OUT_DIR=build/addon-desktop python3 renderer/metal/build_altra_metal.py --addon
       - name: An app's frame is finished before it is presented
         run: sudo apt-get install -y gobjc && renderer/test/test_app_present.sh
       - name: Order between an app's queues over a surface
         run: cc -O2 -Wall -Wextra -Wno-missing-field-initializers -Irenderer/metal renderer/test/test_app_order.c -o /tmp/app-order -lpthread && /tmp/app-order
       - name: An app's texels, compressed formats too
         run: renderer/test/test_app_texels.sh
+      - name: What VFX and CoreVideo hear about virtual machines
+        run: renderer/test/test_app_vm.sh
       - name: Video pixel conversion
         run: cc -Wall -Wextra -Irenderer/metal renderer/test/test_ycbcr.c -o /tmp/ycbcr && /tmp/ycbcr
       - name: Extended-range pixel formats
@@ -79,8 +81,8 @@ jobs:
         run: nvidia/build.sh && ci/nvidia_sim.sh
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - name: windfall-aco (AIR front end + Mesa ACO)
         run: LLVM_CONFIG=llvm-config-21 aco/build.sh
       - name: Texture layouts, descriptors and kernels
@@ -139,8 +141,8 @@ jobs:
           python3 -m pip install --user --break-system-packages mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/linux-pm-v6.18
@@ -171,8 +173,8 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz
@@ -192,8 +194,8 @@ jobs:
           pip install --user meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz
@@ -213,8 +215,8 @@ jobs:
           pip install --user ziglang==0.17.1 meson mako pyyaml packaging
       - uses: actions/cache@v4
         with:
-          path: build/windfall-aco/inputs/mesa-26.3.2.tar.xz
-          key: mesa-26.3.2
+          path: build/windfall-aco/inputs/mesa-26.3.3.tar.xz
+          key: mesa-26.3.3
       - uses: actions/cache@v4
         with:
           path: build/windfall-aco/inputs/libdrm-*.tar.gz
