@@ -516,17 +516,18 @@ static int patches(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
 }
 /* An indirect command buffer. A kernel writes three commands and clears one that the app wrote, with the pipeline of the random work,
  * the buffers of its own and a size that differs from the others'; they run in the same command buffer. Then two of them
- * again, from a range in a buffer, one of which the app changed in between; then a draw that the app wrote */
+ * again, from a range in a buffer, one of which the app changed in between; then a draw that the app wrote. The kernel also has a
+ * buffer at Metal's last index, and compares the command buffer's ID */
 static int commands(struct side *s, const uint8_t *air, uint32_t n) {
-    enum { SET = 1024, KS = 2048, RANGE = 3072, DATA = 4096, AT = (3u << 20) + 524288, SLOT = sizeof(struct ma_command) + 2 * sizeof(struct ma_pointer) };
+    enum { SET = 1024, KS = 2048, RANGE = 3072, ID = 3584, DATA = 4096, AT = (3u << 20) + 524288, SLOT = sizeof(struct ma_command) + 2 * sizeof(struct ma_pointer) };
     static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
     static const uint32_t range[2] = {1, 3};
     uint8_t *b = s->mem + at[SMALL], *all = s->mem + AT;
     uint32_t want[256], k[16];
-    const uint64_t pipe = KERNEL;
+    const uint64_t pipe = KERNEL, id = COMMANDS;
     for (uint32_t i = 0; i < 256; i++) want[i] = i * 7;
     for (uint32_t i = 0; i < 16; i++) k[i] = i % 4 ? 3 : 1000 * (i / 4 + 1);
-    memcpy(b + DATA, want, sizeof want), memcpy(b + KS, k, sizeof k), memcpy(b + RANGE, range, sizeof range), memcpy(b + SET + 8, &pipe, 8);
+    memcpy(b + DATA, want, sizeof want), memcpy(b + KS, k, sizeof k), memcpy(b + RANGE, range, sizeof range), memcpy(b + SET + 8, &pipe, 8), memcpy(b + ID, &id, 8);
     *(struct ma_commands *)all = (struct ma_commands){.count = 4, .stride = SLOT, .buffers = {2, 0}};
     struct ma_command *c = (void *)(all + sizeof(struct ma_commands) + 2 * SLOT);
     *c = (struct ma_command){.kind = MA_THREADS, .pipe = KERNEL, .dispatch = {{64, 1, 1}, {1, 1, 1}}};
@@ -548,13 +549,14 @@ static int commands(struct side *s, const uint8_t *air, uint32_t n) {
             struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
             d->pipe = ENCODE, d->groups[0] = 4, d->groups[1] = d->groups[2] = d->size[0] = d->size[1] = d->size[2] = 1;
             d->s.buf[0] = (struct ma_bind){BUF0 + SMALL, 0, SET}, d->s.buf[1] = (struct ma_bind){BUF0 + SMALL, 0, DATA};
-            d->s.buf[2] = (struct ma_bind){BUF0 + SMALL, 0, KS};
+            d->s.buf[2] = (struct ma_bind){BUF0 + SMALL, 0, KS}, d->s.buf[30] = (struct ma_bind){BUF0 + SMALL, 0, ID};
         }
         struct ma_execute *x = add(MA_EXECUTE, sizeof *x);
         x->commands = COMMANDS, x->compute = 1, x->count = 4;
         if (round) x->range = BUF0 + SMALL, x->range_offset = RANGE;
         add(MA_END, sizeof(struct ma_cmd));
         if (post(s)) return 1;
+        if (*(uint64_t *)(b + ID) != 1) return printf("an indirect command buffer has another ID to a shader\n"), 1;
         for (uint32_t i = round; i < 4; i++)
             for (uint32_t t = 0; i != 2 && t < (round && i == 1 ? 2 : i * 10 + 5); t++) want[64 * i + t] = want[64 * i + t] * 3 + 1000 * (i + 1) + t;
         for (uint32_t i = 0; i < 256; i++) {
@@ -735,14 +737,18 @@ static int slots(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     return 0;
 }
 static int numbers(struct side *s, const uint8_t *air, uint32_t n) {
-    static const uint32_t in[13] = {0xc0000000 /* -2 */, 0x40400000 /* 3 */, 0x3fc00000 /* 1.5 */, 0xbe99999a /* -0.3 */,
+    static const uint32_t in[20] = {0xc0000000 /* -2 */, 0x40400000 /* 3 */, 0x3fc00000 /* 1.5 */, 0xbe99999a /* -0.3 */,
                                     0xb2000000 /* just below 0 */, 0x7fc00000 /* NaN */, 0x3f800000, 1 /* a denormal */,
-                                    0x3e2aaaab, 0x3f800000, 0x7fc00000, 0x3f000000, 0x02020001};
+                                    0x3e2aaaab, 0x3f800000, 0x7fc00000, 0x3f000000, 0x02020001, 0, 0, 0,
+                                    0x7fc12345 /* a NaN with a number in it */, 0, 0x40000000, 0x7f000000 /* 2^127 */};
     /* pow(-2, 3) = -8, tanpi(1.5), sinpi(3) = -0, round(-0.3) = 0, fract, min(NaN, 1), bool, 2 * bfloat(0x02020001) */
-    static const uint32_t want[14] = {0xc1000000, 0xff800000, 0x80000000, 0, 0x3f7fffff, 0x3f800000, 0, 0x4c810000,
+    static const uint32_t want[21] = {0xc1000000, 0xff800000, 0x80000000, 0, 0x3f7fffff, 0x3f800000, 0, 0x4c810000,
                                      0x800ffcab /* 170.5 and a little, 1023, 0 for NaN, 2 */,
                                      0x81810040, 0xfffffffc /* in 33 bits */,
-                                     0x3f490fdb /* atan2(1, 1) */, 0 /* fmod(-2, 1) */, 0 /* sign(-0) */};
+                                     0x3f490fdb /* atan2(1, 1) */, 0 /* fmod(-2, 1) */, 0 /* sign(-0) */,
+                                     0x7fc00000 /* NaN + 3 */, 0xffc12345 /* -NaN */, 0x3abb7e00 /* as halves: NaN, sin(1) */,
+                                     0x7fc00000 /* 0 / 0 */, 0x00800000 /* 2 / 2^127 */,
+                                     0x447a0000 /* 10^3 as halves */, 0x7f000000 /* mix(2, 2^127, 1) */};
     uint32_t *b = (void *)(s->mem + at[SMALL]);
     memcpy(b, in, sizeof in);
     len = 0;
@@ -756,7 +762,7 @@ static int numbers(struct side *s, const uint8_t *air, uint32_t n) {
     for (int i = 0; i < 3; i++) d->size[i] = d->groups[i] = 1;
     add(MA_END, sizeof(struct ma_cmd));
     if (post(s)) return 1;
-    for (int i = 0; i < 14; i++)
+    for (int i = 0; i < 21; i++)
         if (b[64 + i] != want[i]) return printf("number %d is %x, not %x\n", i, b[64 + i], want[i]), 1;
     return 0;
 }

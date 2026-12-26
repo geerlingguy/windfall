@@ -42,9 +42,9 @@
 ;   fragment float4 band(Shaded in [[stage_in]], uint p [[primitive_id]]) { return float4(in.color.xy, p, 1) / float4(255, 255, 255, 1); }
 ;   struct Commands { command_buffer c; compute_pipeline_state p; };
 ;   kernel void encode(constant Commands &to [[buffer(0)]], device uint *data [[buffer(1)]], constant uint4 *k [[buffer(2)]],
-;                      uint i [[thread_position_in_grid]]) {
+;                      device ulong *id [[buffer(30)]], uint i [[thread_position_in_grid]]) {
 ;     compute_command c(to.c, i);
-;     if (i == 2) { c.reset(); return; }
+;     if (i == 2) { c.reset(); *id = *id == the ID of to.c ? 1 : 2; return; }
 ;     c.set_compute_pipeline_state(to.p); c.set_kernel_buffer(data + i * 64, 0); c.set_kernel_buffer(k + i, 1);
 ;     c.concurrent_dispatch_threads(uint3(i * 10 + 5, 1, 1), uint3(4, 1, 1)); }
 ;   struct Herd { uint o; };
@@ -711,7 +711,7 @@ define <4 x float> @band(<4 x float> %c, i32 %p) {
 !165 = !{i32 1, !"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"p"}
 ;;; encode
 %struct.Commands = type { ptr addrspace(1), ptr addrspace(1) }
-define void @encode(ptr addrspace(2) %to, ptr addrspace(1) %data, ptr addrspace(2) %k, i32 %i) {
+define void @encode(ptr addrspace(2) %to, ptr addrspace(1) %data, ptr addrspace(2) %k, ptr addrspace(1) %id, i32 %i) {
   %cp = getelementptr inbounds %struct.Commands, ptr addrspace(2) %to, i32 0, i32 0
   %pp = getelementptr inbounds %struct.Commands, ptr addrspace(2) %to, i32 0, i32 1
   %c = load ptr addrspace(1), ptr addrspace(2) %cp, align 8
@@ -720,6 +720,11 @@ define void @encode(ptr addrspace(2) %to, ptr addrspace(1) %data, ptr addrspace(
   br i1 %none, label %clear, label %set
 clear:
   tail call void @air.reset_compute_command(ptr addrspace(1) %c, i32 %i)
+  %word = ptrtoint ptr addrspace(1) %c to i64
+  %known = load i64, ptr addrspace(1) %id, align 8
+  %same = icmp eq i64 %word, %known
+  %sum = select i1 %same, i64 1, i64 2
+  store i64 %sum, ptr addrspace(1) %id, align 8
   br label %end
 set:
   tail call void @air.set_pipeline_state_compute_command(ptr addrspace(1) %c, i32 %i, ptr addrspace(1) %p)
@@ -744,14 +749,15 @@ declare void @air.concurrent_dispatch_threads_compute_command(ptr addrspace(1), 
 !air.kernel = !{!170}
 !170 = !{ptr @encode, !171, !172}
 !171 = !{}
-!172 = !{!173, !177, !178, !179}
+!172 = !{!173, !177, !178, !535, !179}
 !173 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !174, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Commands", !"air.arg_name", !"to"}
 !174 = !{i32 0, i32 8, i32 0, !"command_buffer", !"c", !"air.indirect_argument", !175, i32 8, i32 8, i32 0, !"compute_pipeline_state", !"p", !"air.indirect_argument", !176}
 !175 = !{i32 0, !"air.command_buffer", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"command_buffer", !"air.arg_name", !"c"}
 !176 = !{i32 1, !"air.compute_pipeline_state", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"compute_pipeline_state", !"air.arg_name", !"p"}
 !177 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"data"}
 !178 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"k"}
-!179 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!535 = !{i32 3, !"air.buffer", !"air.location_index", i32 30, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"id"}
+!179 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 ;;; herd
 %struct.Herd = type { i32 }
 define void @herd(ptr addrspace(6) %h, ptr addrspace(3) %g, ptr addrspace(2) %count, i32 %o) {
@@ -902,6 +908,9 @@ declare float @air.pow.f32(float, float)
 declare float @air.fast_atan2.f32(float, float)
 declare float @air.fast_fmod.f32(float, float)
 declare float @air.sign.f32(float)
+declare half @air.sin.f16(half)
+declare half @air.powr.f16(half, half)
+declare float @air.mix.f32(float, float, float)
 declare float @air.fast_tanpi.f32(float)
 declare float @air.fast_sinpi.f32(float)
 declare float @air.round.f32(float)
@@ -976,6 +985,41 @@ define void @numbers(ptr addrspace(1) %a, ptr addrspace(1) %o) {
   %r13 = call float @air.sign.f32(float %r2)
   %o13 = getelementptr inbounds float, ptr addrspace(1) %o, i64 13
   store float %r13, ptr addrspace(1) %o13, align 4
+  %p4 = getelementptr inbounds <4 x float>, ptr addrspace(1) %a, i64 4
+  %e = load <4 x float>, ptr addrspace(1) %p4, align 16
+  %e0 = extractelement <4 x float> %e, i64 0
+  %e1 = extractelement <4 x float> %e, i64 1
+  %e2 = extractelement <4 x float> %e, i64 2
+  %e3 = extractelement <4 x float> %e, i64 3
+  %r14 = fadd float %e0, %x1
+  %o14 = getelementptr inbounds float, ptr addrspace(1) %o, i64 14
+  store float %r14, ptr addrspace(1) %o14, align 4
+  %r15 = fneg float %e0
+  %o15 = getelementptr inbounds float, ptr addrspace(1) %o, i64 15
+  store float %r15, ptr addrspace(1) %o15, align 4
+  %s0 = fptrunc float %e0 to half
+  %s1 = fptrunc float %y2 to half
+  %s2 = call half @air.sin.f16(half %s1)
+  %s3 = insertelement <2 x half> undef, half %s0, i64 0
+  %s4 = insertelement <2 x half> %s3, half %s2, i64 1
+  %r16 = bitcast <2 x half> %s4 to i32
+  %o16 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 16
+  store i32 %r16, ptr addrspace(1) %o16, align 4
+  %r17 = fdiv float %e1, %e1
+  %o17 = getelementptr inbounds float, ptr addrspace(1) %o, i64 17
+  store float %r17, ptr addrspace(1) %o17, align 4
+  %r18 = fdiv float %e2, %e3
+  %o18 = getelementptr inbounds float, ptr addrspace(1) %o, i64 18
+  store float %r18, ptr addrspace(1) %o18, align 4
+  %s5 = fptrunc float 1.0e+01 to half
+  %s6 = fptrunc float %x1 to half
+  %s7 = call half @air.powr.f16(half %s5, half %s6)
+  %r19 = fpext half %s7 to float
+  %o19 = getelementptr inbounds float, ptr addrspace(1) %o, i64 19
+  store float %r19, ptr addrspace(1) %o19, align 4
+  %r20 = call float @air.mix.f32(float %e2, float %e3, float %y2)
+  %o20 = getelementptr inbounds float, ptr addrspace(1) %o, i64 20
+  store float %r20, ptr addrspace(1) %o20, align 4
   ret void
 }
 !air.kernel = !{!10}
