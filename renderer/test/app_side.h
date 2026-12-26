@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include "malum_app_proto.h"
 
+enum { PATIENCE = 120 }; /* seconds for a request; the longest takes a few */
 struct side {
     struct ma_ctl *ctl;
     uint8_t *data, *mem;
@@ -67,17 +68,30 @@ static void start(struct side *s, const char *gpud, int id, int copies) {
         _exit(1);
     }
 }
+/* what a renderer without an answer is doing: its threads' states and processor time, and, as it dies of it, its command */
+static int stuck(struct side *s) {
+    char line[200];
+    printf("no answer from the renderer for %d s\n", PATIENCE);
+    fflush(stdout);
+    snprintf(line, sizeof line, "grep -m1 'model name' /proc/cpuinfo; for t in /proc/%d/task/*; do cut -d' ' -f1-3,14,15 $t/stat; cat $t/wchan; echo; done", (int)s->pid);
+    if (system(line)) printf("(and its threads can't be read)\n");
+    kill(s->pid, SIGSEGV);
+    usleep(500000);
+    return 2;
+}
 static int post(struct side *s) {
     memcpy(s->data, req, len);
     s->ctl->len = len;
     uint32_t was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE), want = s->ctl->req + 1;
     __atomic_store_n(&s->ctl->req, want, __ATOMIC_RELEASE);
     syscall(SYS_futex, &s->ctl->req, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    const time_t began = time(NULL);
     while ((was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE)) != want) {
         struct timespec t = {0, 100000000};
         syscall(SYS_futex, &s->ctl->rep, FUTEX_WAIT, was, &t, NULL, 0);
         int st;
         if (waitpid(s->pid, &st, WNOHANG) == s->pid) return printf("the renderer died (status %x)\n", st), 2;
+        if (time(NULL) - began > PATIENCE) return stuck(s);
     }
     if (s->ctl->status) return printf("refused: %s\n", s->ctl->err), 1;
     uint32_t reply = 0; /* the plug-in takes a pipeline of another reply for one that was refused */
