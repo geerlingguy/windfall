@@ -351,8 +351,8 @@ if [ "$mode" = zig ] && [ -n "${MAC_LLVM_LIB:-}" ]; then
     LLVM_LINK=("$MAC_LLVM_LIB"/libLLVM*.a)
 fi
 for f in "$MESA/src/compiler/air/air_metal.c" "$R/rwa/malum_gpud.c" "$R/rwa/malum_appd.c" "$STITCH" \
-         "$PROJECT/renderer/sw_stubs.c"; do
-    "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" -DTARGET_ALTRA=1 -DGALLIUM_RADEONSI -DWINDFALL_MIRROR=1 "${RINC[@]}" -O2 -g \
+         "$PROJECT/renderer/sw_stubs.c" "$PROJECT/renderer/etc2.c"; do
+    "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" -DTARGET_ALTRA=1 -DGALLIUM_RADEONSI -DWINDFALL_MIRROR=1 "${RINC[@]}" -I"$MESA/src/mesa" -O2 -g \
         -std=gnu11 -w -fno-math-errno -fno-trapping-math -c "$f" -o "$ROOT/obj/$(basename "$f" .c).o"
 done
 # Mesa's tessellator, which libgallium has only with LLVM
@@ -361,7 +361,7 @@ for f in tessellator p_tessellator; do
         -c "$MESA/src/gallium/auxiliary/tessellator/$f.cpp" -o "$ROOT/obj/$f.o"
 done
 case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
-"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,ac_windfall_drm,vram_fixup,mac_stubs,tessellator,p_tessellator}.o \
+"$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,etc2,ac_windfall_drm,vram_fixup,mac_stubs,tessellator,p_tessellator}.o \
     "$ROOT/obj/$(basename "$STITCH" .c).o" "${LIBS[@]}" ${LLVM_LINK[@]+"${LLVM_LINK[@]}"} "${TBDS[@]}" -o "$ROOT/malum_gpud"
 # rec_replay: plays a MALUM_GPU_RECORD recording into a renderer (MALUM_GPU_FIFO), to test it without WindowServer
 "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -O2 -std=gnu11 -Wall -c "$HERE/test/rec_replay.c" -o "$ROOT/obj/rec_replay.o"

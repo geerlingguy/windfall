@@ -5,7 +5,9 @@
  * malum_appd.c.
  */
 #include "util/texcompress_astc.h"
-#include "util/texcompress_etc.h"
+/* util/texcompress_etc.h in new versions of Mesa, main/texcompress_etc.h in older ones (renderer/etc2.c) */
+void _mesa_unpack_etc2_format(uint8_t *dst_row, unsigned dst_stride, const uint8_t *src_row, unsigned src_stride,
+                              unsigned src_width, unsigned src_height, enum pipe_format format, bool bgra);
 
 #define BLOCKS_BAND (1u << 20)   /* texels decoded at a time */
 #define BLOCKS_THREADS 4u        /* 30 to 50 million texels a second each: a fifth of a second for 2048x2048 with one */

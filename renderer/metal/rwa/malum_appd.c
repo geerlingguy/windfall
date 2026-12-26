@@ -2033,6 +2033,12 @@ static int make_texture(const struct ma_texture *m) {
     }
     return 0;
 }
+/* the name that shaders find it by in memory */
+static int named_texture(uint32_t id) {
+    struct obj *o = get(id, K_TEXTURE);
+    if (o) rwa_texture_name(o->tex, id);
+    return 0;
+}
 static int make_view(const struct ma_view *m) {
     struct obj *of = get(m->of, K_TEXTURE), *o;
     if (!(o = put(m->id, K_TEXTURE))) return bad("a texture ID in use");
@@ -2126,8 +2132,8 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         if (o->buf) rwa_buffer_name(o->buf, m->id);
         return o->buf ? 0 : -1;
     }
-    case MA_TEXTURE: return make_texture(v);
-    case MA_VIEW: return make_view(v);
+    case MA_TEXTURE: return make_texture(v) ? -1 : named_texture(((const struct ma_texture *)v)->id);
+    case MA_VIEW: return make_view(v) ? -1 : named_texture(((const struct ma_view *)v)->id);
     case MA_SWIZZLE: {
         const struct ma_swizzle *m = v;
         struct obj *o = get(m->id, K_TEXTURE);
@@ -2141,6 +2147,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         struct rwa_sampler_state s = {{m->s, m->t, m->r}, m->min, m->mag, m->mip, m->compare, m->aniso, m->normalized,
                                       m->lod_min < m->lod_max ? m->lod_min : m->lod_max, m->lod_max, m->border}; /* the upper clamp wins */
         o->smp = rwa_sampler_create(dev, &s, why, sizeof why);
+        if (o->smp) rwa_sampler_name(o->smp, m->id);
         return o->smp ? 0 : -1;
     }
     case MA_DEPTH: {

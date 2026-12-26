@@ -13,6 +13,9 @@
 ;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
 ;   struct In { float4 p [[attribute(0)]]; };
 ;   vertex float4 fetch(In v [[stage_in]]) { return v.p; }
+;   struct Node { device Node *next; uint value, seen; };
+;   kernel void chain(device Node *constant *heads [[buffer(0)]], device uint *o [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+;     uint sum = heads[i] ? 0 : 7; for (device Node *p = heads[i]; p; p = p->next) p->seen = sum = sum * 10 + p->value; o[i] = sum; }
 ; answers has no Metal source: b[0 to 7] are comparisons of the floats b[16] and b[17], b[8] the mip levels of a written texture, b[9] entry b[18] of a constant table
 ;   struct Px { half4 c [[color(0)]]; };
 ;   kernel void tile(imageblock<Px> t, ushort2 p [[thread_position_in_threadgroup]]) { Px v = t.read(p); v.c.rgb *= 0.5; t.write(v, p); }
@@ -1122,6 +1125,39 @@ done:
 !532 = !{!533, !534}
 !533 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
 !534 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+
+;;; chain
+define void @chain(ptr addrspace(2) %heads, ptr addrspace(1) %o, i32 %i) {
+  %n = zext i32 %i to i64
+  %h = getelementptr inbounds ptr addrspace(1), ptr addrspace(2) %heads, i64 %n
+  %first = load ptr addrspace(1), ptr addrspace(2) %h, align 8
+  %none = icmp eq ptr addrspace(1) %first, null
+  br i1 %none, label %done, label %node
+node:
+  %p = phi ptr addrspace(1) [ %first, %0 ], [ %next, %node ]
+  %sum = phi i32 [ 0, %0 ], [ %more, %node ]
+  %vp = getelementptr inbounds i8, ptr addrspace(1) %p, i64 8
+  %v = load i32, ptr addrspace(1) %vp, align 8
+  %tens = mul i32 %sum, 10
+  %more = add i32 %tens, %v
+  %seen = getelementptr inbounds i8, ptr addrspace(1) %p, i64 12
+  store i32 %more, ptr addrspace(1) %seen, align 4
+  %next = load ptr addrspace(1), ptr addrspace(1) %p, align 8
+  %end = icmp eq ptr addrspace(1) %next, null
+  br i1 %end, label %done, label %node
+done:
+  %x = phi i32 [ 7, %0 ], [ %more, %node ]
+  %w = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %n
+  store i32 %x, ptr addrspace(1) %w, align 4
+  ret void
+}
+!air.kernel = !{!540}
+!540 = !{ptr @chain, !541, !542}
+!541 = !{}
+!542 = !{!543, !544, !545}
+!543 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"void", !"air.arg_name", !"heads"}
+!544 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!545 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 
 ;;; slots
 @_ZL1N = internal unnamed_addr addrspace(2) global i32 undef, align 4
