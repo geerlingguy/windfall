@@ -1874,7 +1874,7 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
 #include "malum_app_gl.h"
 #include "malum_app_window.h"
 #include "malum_app_reflect.h"
-#include "malum_app_vfx.h"
+#include "malum_app_vm.h"
 /* what two MTLLinkedFunctions hold, a render pipeline's for its vertex and its fragment stage */
 static id app_linked(id linked, id linked2) {
     static const char *const lists[] = {"functions", "privateFunctions", "binaryFunctions"};
@@ -2372,6 +2372,9 @@ RAVYN_RESOLVE_FALLBACK
         return app_log("app: no texture of format %lu over a surface", pf), nil;
     if (h > rows || w * app_bpp(pf) > stride)
         return app_log("app: %lux%lu of format %lu does not fit a surface of %zux%zu bytes", w, h, pf, stride, rows), nil;
+    if (stride * rows > IOSurfaceGetAllocSize(s)) /* compressed: its rows are rows of tiles */
+        return app_log("app: a surface of %zu bytes with %zu rows of %zu, format %#x: compressed?", IOSurfaceGetAllocSize(s), rows,
+                       stride, IOSurfaceGetPixelFormat(s)), nil;
     MalumAppBuffer *copy = app_buffer(self, stride * h, 0);
     if (!copy) return nil;
     MalumAppTexture *t = app_texture(self, d, copy, 0, stride);
@@ -2678,6 +2681,6 @@ static id malum_app_device(mach_port_t port) {
     d->_port = port;
     IORegistryEntryGetRegistryEntryID(port, &d->_reg);
     app_hook_functions();
-    if (strcmp(prog, "WindowServer")) app_vfx();
+    if (strcmp(prog, "WindowServer")) app_vm();
     return d;
 }
