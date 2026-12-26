@@ -1,0 +1,84 @@
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_compute.c b/src/gallium/drivers/radeonsi/gfx/si_compute.c
+--- a/src/gallium/drivers/radeonsi/gfx/si_compute.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_compute.c
+@@ -258,10 +258,14 @@
+                                      unsigned max_scratch_bytes_per_wave)
+ {
+    uint64_t scratch_bo_size = *scratch_buffer ? (*scratch_buffer)->b.b.width0 : 0;
+-   uint64_t scratch_needed = (uint64_t)max_scratch_bytes_per_wave * screen->info.max_scratch_waves;
++   const unsigned waves = si_scratch_waves(screen, max_scratch_bytes_per_wave);
++   uint64_t scratch_needed = (uint64_t)max_scratch_bytes_per_wave * waves;
+    assert(scratch_needed);
+ 
+-   if (scratch_bo_size < scratch_needed) {
++   if (scratch_needed > UINT32_MAX)
++      return false;
++   if (scratch_bo_size < scratch_needed ||
++       (waves < screen->info.max_scratch_waves && scratch_bo_size != scratch_needed)) {
+       si_resource_reference(scratch_buffer, NULL);
+ 
+       *scratch_buffer =
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c b/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c
+--- a/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c
++++ b/src/gallium/drivers/radeonsi/gfx/si_mesh_shader.c
+@@ -497,7 +497,7 @@
+       MAX2(sctx->max_seen_task_scratch_bytes_per_wave, bytes_per_wave);
+ 
+    ac_get_scratch_tmpring_size(&sctx->screen->info,
+-                               sctx->screen->info.max_scratch_waves,
++                               si_scratch_waves(sctx->screen, sctx->max_seen_task_scratch_bytes_per_wave),
+                                sctx->max_seen_task_scratch_bytes_per_wave,
+                                &sctx->task_tmpring_size);
+ }
+diff --git a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+--- a/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
++++ b/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+@@ -3934,11 +3934,14 @@
+    unsigned spi_tmpring_size;
+    si_get_scratch_tmpring_size(sctx, bytes, false, &spi_tmpring_size);
+ 
+-   unsigned scratch_needed_size = sctx->max_seen_scratch_bytes_per_wave *
+-                                  sctx->screen->info.max_scratch_waves;
++   const unsigned waves = si_scratch_waves(sctx->screen, sctx->max_seen_scratch_bytes_per_wave);
++   uint64_t scratch_needed_size = (uint64_t)sctx->max_seen_scratch_bytes_per_wave * waves;
++   if (scratch_needed_size > UINT32_MAX)
++      return false;
+ 
+    if (scratch_needed_size > 0) {
+-      if (!sctx->scratch_buffer || scratch_needed_size > sctx->scratch_buffer->b.b.width0) {
++      if (!sctx->scratch_buffer || scratch_needed_size > sctx->scratch_buffer->b.b.width0 ||
++          (waves < sctx->screen->info.max_scratch_waves && scratch_needed_size != sctx->scratch_buffer->b.b.width0)) {
+          /* Create a bigger scratch buffer */
+          si_resource_reference(&sctx->scratch_buffer, NULL);
+ 
+@@ -4585,9 +4588,9 @@
+    }
+ 
+    /* TODO: We could decrease WAVES to make the whole buffer fit into the infinity cache. */
+-   ac_get_scratch_tmpring_size(&sctx->screen->info, sctx->screen->info.max_scratch_waves,
+-                               is_compute ? sctx->max_seen_compute_scratch_bytes_per_wave
+-                                          : sctx->max_seen_scratch_bytes_per_wave,
++   const unsigned most = is_compute ? sctx->max_seen_compute_scratch_bytes_per_wave
++                                    : sctx->max_seen_scratch_bytes_per_wave;
++   ac_get_scratch_tmpring_size(&sctx->screen->info, si_scratch_waves(sctx->screen, most), most,
+                                spi_tmpring_size);
+ }
+ 
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.h b/src/gallium/drivers/radeonsi/si_pipe.h
+--- a/src/gallium/drivers/radeonsi/si_pipe.h
++++ b/src/gallium/drivers/radeonsi/si_pipe.h
+@@ -1439,6 +1439,14 @@
+ void si_init_clear_functions(struct si_context *sctx);
+ 
+ /* si_compute.c */
++/* Windfall: waves that may have scratch memory at once. Past 1 GB for all of them, only as many as one threadgroup
++ * on each shader engine needs: a buffer's size is a 32-bit number here, and past 4 GB its rest hung the card. */
++static inline unsigned si_scratch_waves(const struct si_screen *screen, uint64_t bytes_per_wave)
++{
++   const unsigned all = screen->info.max_scratch_waves, few = MIN2(all, 32 * screen->info.max_se);
++   return bytes_per_wave * all > 1u << 30 ? few : all;
++}
++
+ bool si_setup_compute_scratch_buffer(struct si_screen *screen,
+                                      struct si_shader *shader,
+                                      struct si_resource **scratch_buffer,

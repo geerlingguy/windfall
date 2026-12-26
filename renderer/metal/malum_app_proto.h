@@ -80,6 +80,8 @@ struct ma_texture {
     uint32_t id, format, type, w, height, depth, layers, levels, samples, usage;
     uint32_t mem, stride; /* a buffer ID: the texels live there, in rows of stride bytes */
     uint64_t offset;
+    uint32_t matrix, full, stride2, pad; /* a second plane, of chroma or alpha: 0 BT.601, 1 BT.709, 2 BT.2020; luma from 0 */
+    uint64_t offset2;
 };
 struct ma_view { struct ma_cmd h; uint32_t id, of, format, level, levels, slice, slices, type; };
 #define MA_PLAIN 0x05040302u /* red, green, blue, alpha */
@@ -93,8 +95,9 @@ struct ma_sampler {
 struct ma_stencil { uint32_t compare, fail, depth_fail, pass, read_mask, write_mask; };
 struct ma_depth { struct ma_cmd h; uint32_t id, compare, write, stencil; struct ma_stencil front, back; };
 
-/* code: vs_len and fs_len bytes follow (a kernel is the vertex part), then `linked` struct ma_linked with their code */
-struct ma_code { uint32_t vs_len, fs_len, linked, pad; char vs[128], fs[128]; };
+/* code: vs_len and fs_len bytes follow (a kernel is the vertex part), then `linked` struct ma_linked with their code.
+ * depth: maxCallStackDepth */
+struct ma_code { uint32_t vs_len, fs_len, linked, depth; char vs[128], fs[128]; };
 struct ma_linked { uint32_t len, pad; char name[128]; };
 /* a compute pipeline's stageInputDescriptor, in Metal's numbers; a format of 0 is an attribute it does not describe */
 struct ma_stage_in {

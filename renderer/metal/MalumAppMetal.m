@@ -28,6 +28,7 @@ extern void dispatch_sync(id queue, void (^block)(void));
 extern id dispatch_data_create(const void *p, size_t n, id queue, id destructor);
 extern void *IOSurfaceCreate(id properties);
 extern uint32_t IOSurfaceGetPixelFormat(void *surface);
+extern void *IOSurfaceCopyValue(void *surface, void *key);
 
 @interface NSObject (MalumAppHints)
 + (id)numberWithUnsignedLong:(NSUInteger)v;
@@ -108,7 +109,8 @@ static int app_block(NSUInteger pf, struct ma_block *b) {
     if (b->bytes != 4) return 1;
     switch (pf) { /* ravyn_bpp says 4 for every format it doesn't know */
     case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65: case 70: case 71: case 72: case 73: case 74:
-    case 80: case 81: case 90: case 91: case 92: case 93: case 94: case 252: case 255: case 262: case 554: case 555:
+    case 80: case 81: case 90: case 91: case 92: case 93: case 94: case 252: case 255: case 262: case 550: case 551:
+    case 554: case 555:
         return 1;
     }
     return 0;
@@ -450,6 +452,7 @@ RAVYN_RESOLVE_FALLBACK
     size_t _offset, _stride;
     void *_surface;
     NSUInteger _plane;
+    size_t _offset2, _stride2; /* where the copy has the surface's second plane, if the format reads it too */
     int _only, _drawable; /* framebufferOnly, and what CAMetalLayer marks */
 }
 - (void)swizzleBy:(uint32_t)sw;
@@ -479,7 +482,26 @@ static MalumAppBuffer *app_buffer(MalumAppDevice *dev, size_t len, NSUInteger op
     return app_buffer_of(objc_getClass("MalumAppBuffer"), dev, len, options);
 }
 
-static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size_t offset, size_t stride) {
+/* a format of two planes: luma and a pair of chroma for 2x2 (2x1, 1x1) texels, or colors and alpha */
+struct app_planes {
+    uint32_t bytes, bytes2; /* of a texel, and of the second plane's element */
+    uint32_t xs, ys;        /* log2 of the texels to such an element */
+    uint32_t matrix, full;
+    size_t offset2, stride2;
+};
+static int app_planes(NSUInteger pf, struct app_planes *p) {
+    static const uint8_t kind[8] = {1, 0, 2, 3, 0, 1, 2, 3}; /* of 500 to 507: 1 is 4:2:0, 2 is 4:2:2, 3 is 4:4:4 */
+    *p = (struct app_planes){4, 1, 0, 0, 0, 0, 0, 0};
+    if (pf == 550 || pf == 551) return 1;
+    const int raw = pf >= 540 && pf <= 545;
+    const NSUInteger n = raw ? 0 : pf >= 520 && pf <= 527 ? pf - 520 : pf - 500;
+    if (!raw && (pf < 500 || n > 7 || !kind[n])) return 0;
+    const uint32_t k = raw ? (uint32_t)(pf - 540) % 3 + 1 : kind[n], ten = raw ? pf >= 543 : n >= 5;
+    *p = (struct app_planes){1 + ten, 2 + 2 * ten, k < 3, k < 2, 0, 0, 0, 0};
+    return 1;
+}
+static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size_t offset, size_t stride,
+                      const struct app_planes *two) {
     MalumAppTexture *t = [[MalumAppTexture alloc] init];
     t->_device = dev;
     t->_pf = app_u(desc, "pixelFormat", 70);
@@ -506,7 +528,12 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     struct ma_texture m = {{MA_TEXTURE, sizeof m}, t->_id, (uint32_t)t->_pf, (uint32_t)t->_type, (uint32_t)t->_w,
                            (uint32_t)t->_h, (uint32_t)t->_d, (uint32_t)t->_layers, (uint32_t)t->_levels,
                            (uint32_t)t->_samples, (uint32_t)usage, linear ? linear->_id : 0,
-                           (uint32_t)stride, offset};
+                           (uint32_t)stride, offset, 0, 0, 0, 0, 0};
+    if (two) {
+        m.matrix = two->matrix, m.full = two->full;
+        m.stride2 = (uint32_t)(t->_stride2 = two->stride2);
+        m.offset2 = t->_offset2 = two->offset2;
+    }
     app_setup(&m, sizeof m);
     [t swizzleBy:(uint32_t)app_u(desc, "swizzle", 0)];
     return t;
@@ -534,7 +561,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
 - (void)removeAllDebugMarkers { }
 - (void *)iosurface { return _surface; }
 - (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr {
-    MalumAppTexture *t = app_texture(_device, desc, self, off, bpr);
+    MalumAppTexture *t = app_texture(_device, desc, self, off, bpr, NULL);
     t->_buffer = self;
     t->_options = _options;
     return t;
@@ -614,6 +641,8 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     t->_stride = _stride;
     if (_surface) t->_surface = CFRetain(_surface);
     t->_plane = _plane;
+    t->_offset2 = _offset2;
+    t->_stride2 = _stride2;
     t->_pf = pf;
     t->_type = tt;
     t->_level0 = lv.location;
@@ -770,12 +799,12 @@ static MTLAccelerationStructureSizes app_rays_sizes(id desc);
     return b;
 }
 - (id)newTextureWithDescriptor:(id)desc {
-    MalumAppTexture *t = app_texture(_device, desc, nil, 0, 0);
+    MalumAppTexture *t = app_texture(_device, desc, nil, 0, 0, NULL);
     [self took:t];
     return t;
 }
 - (id)newTextureWithDescriptor:(id)desc offset:(NSUInteger)at {
-    MalumAppTexture *t = app_texture(_device, desc, nil, 0, 0);
+    MalumAppTexture *t = app_texture(_device, desc, nil, 0, 0, NULL);
     [self took:t at:at];
     return t;
 }
@@ -1870,11 +1899,16 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
             MalumAppTexture *t = (MalumAppTexture *)o;
             if (t->_surface) {
                 if (IOSurfaceLock(t->_surface, in ? 1 : 0, NULL)) { app_log("app: a surface that cannot be locked"); continue; }
+                const size_t one = t->_stride2 ? t->_offset2 : t->_linear->_len;
                 uint8_t *p = IOSurfaceGetPlaneCount(t->_surface) ? IOSurfaceGetBaseAddressOfPlane(t->_surface, t->_plane)
                                                                  : IOSurfaceGetBaseAddress(t->_surface);
                 MalumAppBuffer *l = t->_linear;
-                if (p && in) memcpy(l->_mem, p, l->_len);
-                else if (p) memcpy(p, l->_mem, l->_len);
+                if (p && in) memcpy(l->_mem, p, one);
+                else if (p) memcpy(p, l->_mem, one);
+                if (t->_stride2 && (p = IOSurfaceGetBaseAddressOfPlane(t->_surface, t->_plane + 1))) {
+                    if (in) memcpy(l->_mem + one, p, l->_len - one);
+                    else memcpy(p, l->_mem + one, l->_len - one);
+                }
                 IOSurfaceUnlock(t->_surface, in ? 1 : 0, NULL);
                 continue;
             }
@@ -2070,11 +2104,16 @@ static id app_linked(id linked, id linked2) {
     }
     return all;
 }
+static uint32_t app_depth(id d, const char *first) {
+    const NSUInteger a = app_u(d, first, 1), b = app_u(d, "maxFragmentCallStackDepth", 1);
+    return (uint32_t)(a > b ? a : b);
+}
 /* a pipeline request: head, the stages' code, then the linked functions' */
 static uint8_t *app_code(const void *head, size_t headlen, size_t codeAt, id vs, id fs, id linked, size_t *len, char *err, size_t n) {
     id fn[2] = {vs, fs}, bc[2] = {nil, nil};
     struct ma_code c;
     memset(&c, 0, sizeof c);
+    c.depth = ((const struct ma_code *)((const uint8_t *)head + codeAt))->depth;
     for (int i = 0; i < 2; i++) {
         if (!fn[i]) continue;
         bc[i] = app_air(fn[i]);
@@ -2648,23 +2687,46 @@ RAVYN_RESOLVE_FALLBACK
     b->_user = IOSurfaceGetBaseAddress(s);
     return b;
 }
-- (id)newTextureWithDescriptor:(id)d { return app_texture(self, d, nil, 0, 0); }
+- (id)newTextureWithDescriptor:(id)d {
+    struct app_planes two;
+    const NSUInteger pf = app_u(d, "pixelFormat", 70);
+    if (pf < 550 && app_planes(pf, &two)) return app_log("app: a video format, %lu, without a surface", pf), nil;
+    return app_texture(self, d, nil, 0, 0, NULL);
+}
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)plane {
     if (!s) return nil;
     int planes = IOSurfaceGetPlaneCount(s) != 0;
     size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
     size_t rows = planes ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s);
     NSUInteger pf = app_u(d, "pixelFormat", 0), w = app_u(d, "width", 0), h = app_u(d, "height", 0);
-    if (pf >= 500 && pf != 552 && pf != 553 && pf != 554 && pf != 555)
-        return app_log("app: no texture of format %lu over a surface", pf), nil;
-    if (h > rows || w * app_bpp(pf) > stride)
+    struct app_planes two;
+    const int second = app_planes(pf, &two);
+    if (pf >= 500 && !second && (pf < 552 || pf > 555)) return app_log("app: no texture of format %lu over a surface", pf), nil;
+    if (h > rows || w * (second ? two.bytes : app_bpp(pf)) > stride)
         return app_log("app: %lux%lu of format %lu does not fit a surface of %zux%zu bytes", w, h, pf, stride, rows), nil;
     if (stride * rows > IOSurfaceGetAllocSize(s)) /* compressed: its rows are rows of tiles */
         return app_log("app: a surface of %zu bytes with %zu rows of %zu, format %#x: compressed?", IOSurfaceGetAllocSize(s), rows,
                        stride, IOSurfaceGetPixelFormat(s)), nil;
-    MalumAppBuffer *copy = app_buffer(self, stride * h, 0);
+    size_t rows2 = 0;
+    if (second) {
+        const NSUInteger usage = app_u(d, "usage", 1);
+        if (IOSurfaceGetPlaneCount(s) < plane + 2) return app_log("app: format %lu needs a surface of two planes", pf), nil;
+        if (((w & two.xs) || (h & two.ys)) && (!usage || usage & 4)) return nil; /* Metal draws to whole chroma pairs only */
+        two.stride2 = IOSurfaceGetBytesPerRowOfPlane(s, plane + 1);
+        two.offset2 = (stride * h + 255) & ~(size_t)255;
+        rows2 = (h + two.ys) >> two.ys;
+        if (rows2 > IOSurfaceGetHeightOfPlane(s, plane + 1) || ((w + two.xs) >> two.xs) * two.bytes2 > two.stride2)
+            return app_log("app: %lux%lu of format %lu does not fit the surface's second plane", w, h, pf), nil;
+        const uint32_t type = IOSurfaceGetPixelFormat(s); /* '420f', '444f', 'xf20', ... */
+        two.full = (type & 0xff) == 'f' || (type >> 16 & 0xff) == 'f';
+        id matrix = (id)IOSurfaceCopyValue(s, app_str("IOSurfaceYCbCrMatrix"));
+        if ([matrix isKindOfClass:objc_getClass("NSString")])
+            two.matrix = [matrix isEqualToString:app_str("ITU_R_709_2")] ? 1 : [matrix isEqualToString:app_str("ITU_R_2020")] ? 2 : 0;
+        [matrix release];
+    }
+    MalumAppBuffer *copy = app_buffer(self, second ? two.offset2 + two.stride2 * rows2 : stride * h, 0);
     if (!copy) return nil;
-    MalumAppTexture *t = app_texture(self, d, copy, 0, stride);
+    MalumAppTexture *t = app_texture(self, d, copy, 0, stride, second ? &two : NULL);
     [copy release];
     t->_surface = CFRetain(s);
     t->_plane = plane;
@@ -2674,7 +2736,7 @@ RAVYN_RESOLVE_FALLBACK
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l options:(NSUInteger)o { (void)l; (void)o; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
 /* a window's buffers for the OpenGL layer, or nil */
 - (id)newGLDrawable { return app_drawable(_port); }
-- (id)newSharedTextureWithDescriptor:(id)d { return app_texture(self, d, nil, 0, 0); }
+- (id)newSharedTextureWithDescriptor:(id)d { return app_texture(self, d, nil, 0, 0, NULL); }
 - (id)newSharedTextureWithHandle:(id)h { (void)h; return nil; }
 - (id)newHeapWithDescriptor:(id)d {
     MalumAppHeap *h = [[MalumAppHeap alloc] init];
@@ -2751,8 +2813,9 @@ static struct ma_stencil app_stencil(id s) {
     return s;
 }
 
-- (id)kernel:(id)fn stageIn:(id)in linked:(id)linked label:(id)label most:(NSUInteger)most error:(NSError **)err {
+- (id)kernel:(id)fn stageIn:(id)in linked:(id)linked label:(id)label most:(NSUInteger)most deep:(NSUInteger)deep error:(NSError **)err {
     struct ma_compute_pipe m = {{MA_COMPUTE_PIPE, 0}};
+    m.code.depth = (uint32_t)deep;
     id at = app_o(in, "attributes"), la = app_o(in, "layouts");
     for (NSUInteger i = 0; i < 31 && at && la; i++) {
         id a = [at objectAtIndexedSubscript:i], l = [la objectAtIndexedSubscript:i];
@@ -2772,15 +2835,16 @@ static struct ma_stencil app_stencil(id s) {
     }
     return app_pipeline(self, &m, sizeof m, offsetof(struct ma_compute_pipe, code), &m.id, fn, nil, linked, nil, label, most, 0, err);
 }
-- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err]; }
+- (id)newComputePipelineStateWithFunction:(id)fn error:(NSError **)err { return [self kernel:fn stageIn:nil linked:nil label:nil most:0 deep:1 error:err]; }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)o reflection:(id *)r error:(NSError **)err {
-    id p = [self kernel:fn stageIn:nil linked:nil label:nil most:0 error:err];
+    id p = [self kernel:fn stageIn:nil linked:nil label:nil most:0 deep:1 error:err];
     if (r) *r = p ? app_compute_reflection(self, fn, nil, o) : nil;
     return p;
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d error:(NSError **)err {
     MalumAppPipeline *p = [self kernel:app_o(d, "computeFunction") stageIn:app_o(d, "stageInputDescriptor") linked:app_o(d, "linkedFunctions")
-                                 label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0) error:err];
+                                 label:app_o(d, "label") most:app_u(d, "maxTotalThreadsPerThreadgroup", 0)
+                                  deep:app_u(d, "maxCallStackDepth", 1) error:err];
     if (!p) return nil;
     p->_commands = app_b(d, "supportIndirectCommandBuffers");
     p->_required = app_size(d, "requiredThreadsPerThreadgroup");
@@ -2849,6 +2913,7 @@ static void app_drawing(MalumAppPipeline *p, id d, const struct ma_render_pipe *
         m.layout[i].step = (uint32_t)app_u(l, "stepFunction", 1);
         m.layout[i].rate = (uint32_t)app_u(l, "stepRate", 1);
     }
+    m.code.depth = app_depth(d, "maxVertexCallStackDepth");
     id vl = app_o(d, "vertexLinkedFunctions"), fl = app_o(d, "fragmentLinkedFunctions");
     MalumAppPipeline *p = app_pipeline(self, &m, sizeof m, offsetof(struct ma_render_pipe, code), &m.id, app_o(d, "vertexFunction"),
                         app_o(d, "fragmentFunction"), vl, fl, app_o(d, "label"), 0, 1, err);
@@ -2898,6 +2963,7 @@ static void app_drawing(MalumAppPipeline *p, id d, const struct ma_render_pipe *
         memcpy(m + 1, [code bytes], n);
     }
     app_targets(&m->r, d);
+    m->r.code.depth = app_depth(d, "maxMeshCallStackDepth");
     MalumAppPipeline *p = app_pipeline(self, m, sizeof *m + room, offsetof(struct ma_mesh_pipe, r.code), &m->r.id, app_o(d, "meshFunction"),
                                        app_o(d, "fragmentFunction"), app_o(d, "meshLinkedFunctions"), app_o(d, "fragmentLinkedFunctions"),
                                        app_o(d, "label"), 0, 1, err);
@@ -2930,6 +2996,7 @@ static void app_drawing(MalumAppPipeline *p, id d, const struct ma_render_pipe *
         m.format[i] = (uint32_t)app_u([all objectAtIndexedSubscript:i], "pixelFormat", 0);
         if (m.format[i]) pixel += app_bpp(m.format[i]);
     }
+    m.code.depth = (uint32_t)app_u(d, "maxCallStackDepth", 1);
     MalumAppPipeline *p = app_pipeline(self, &m, sizeof m, offsetof(struct ma_tile_pipe, code), &m.id, fn, nil, app_o(d, "linkedFunctions"),
                                        nil, app_o(d, "label"), app_u(d, "maxTotalThreadsPerThreadgroup", 0), 1, err);
     if (p) {
