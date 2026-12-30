@@ -21,6 +21,7 @@
  * The threadgroup size is fixed when compiling, so a Metal pipeline is
  * compiled once per threadgroup size it is dispatched with.
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1169,13 +1170,13 @@ place_tg_buffers(nir_builder *b, nir_intrinsic_instr *in, void *data)
  * ac_nir_flag_smem_for_loads, which needs real alignment). MFCS_NO_UNALIGNED=1
  * turns it off.
  */
-static bool g_unaligned_global;
+static _Thread_local bool t_unaligned_global;
 
 static bool
 paco_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size, unsigned num_components,
                   int64_t hole_size, nir_intrinsic_instr *low, nir_intrinsic_instr *high, void *data)
 {
-   if (g_unaligned_global && low->intrinsic == nir_intrinsic_load_global &&
+   if (t_unaligned_global && low->intrinsic == nir_intrinsic_load_global &&
        high->intrinsic == nir_intrinsic_load_global && bit_size < 32 && hole_size <= 0 &&
        nir_combined_align(align_mul, align_offset) < 4 && bit_size * num_components <= 128)
       return true;
@@ -1256,11 +1257,12 @@ paco_gpu_info(struct radeon_info *info)
 {
    static const struct {
       uint32_t gfx;
-      const char *name; /* same ISA: the table only lists a Polaris 10, a Navi 21, a Navi 31 and a Navi 48 */
+      const char *name; /* same ISA: the table only lists a Polaris 10, a Navi 10, a Navi 21, a Navi 31 and a Navi 48 */
       enum radeon_family family;
    } k_chips[] = {
       {PACO_GFX8, "polaris10", CHIP_POLARIS11},
       {PACO_GFX10, "navi21", CHIP_NAVI22},
+      {PACO_GFX10_1, "navi10", CHIP_NAVI14},
       {PACO_GFX11, "navi31", CHIP_NAVI32},
       {PACO_GFX12, "gfx1201", CHIP_GFX1201},
    };
@@ -1311,15 +1313,15 @@ aco_done(void **priv, const aco_callback_params *p)
    h->lds_bytes = cfg->lds_size; /* ACO spills into threadgroup memory that is left */
    /* COMPUTE_PGM_RSRC1/2 (radv_postprocess_binary_config) */
    h->rsrc1 = ((cfg->num_vgprs - 1) / 4) | (cfg->float_mode & 0xff) << 12;
-   if (h->gfx < PACO_GFX12)
+   if (g_info.gfx_level < GFX12)
       h->rsrc1 |= 1u << 21; /* DX10_CLAMP; another field on GFX12 */
    if (h->gfx >= PACO_GFX10) /* fixed SGPR count; CU mode (WGP_MODE 0) */
       h->rsrc1 |= (cfg->mem_ordered ? 1u : 0u) << 30;
    else
       h->rsrc1 |= ((cfg->num_sgprs - 1) / 8) << 6;
    /* counted in 512 bytes, allocated in 1024 from GFX10.3 on (ac_shader_encode_lds_size) */
-   const uint32_t lds_granules = h->gfx >= PACO_GFX10 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
-   h->rsrc2 = (h->scratch_bytes_per_wave ? 1u : 0u) | PACO_USER_SGPRS << 1 | 1u << 7 | 1u << 8 | 1u << 9 |
+   const uint32_t lds_granules = g_info.gfx_level >= GFX10_3 ? (h->lds_bytes + 1023) / 1024 * 2 : (h->lds_bytes + 511) / 512;
+   h->rsrc2 = (h->scratch_bytes_per_wave ? 1u : 0u) | h->user_sgprs << 1 | 1u << 7 | 1u << 8 | 1u << 9 |
               2u << 11 /* TIDIG_COMP_CNT: x, y, z */ | lds_granules << 15;
    k->code = malloc(p->code_dw * 4u);
    if (k->code)
@@ -1327,7 +1329,7 @@ aco_done(void **priv, const aco_callback_params *p)
 }
 
 static bool
-paco_init(char *err, size_t errlen)
+paco_init_locked(char *err, size_t errlen)
 {
    static bool ready;
    if (ready)
@@ -1350,9 +1352,23 @@ paco_init(char *err, size_t errlen)
    mf_air_global_size(true);        /* lower_grid_size */
    mf_air_barrier_flags(is_nvidia()); /* its barrier for buffers takes long */
    mf_air_constant_tables(true);         /* they go behind the code */
-   mf_air_private_words(is_nvidia() ? 8 : UINT32_MAX); /* paco_nak.c puts the larger ones into scratch memory */
+   /* Larger arrays go to scratch memory: paco_nak.c, pick_arrays. With 128 words as RDNA4's limit, Blender's shade_background
+    * had five times the code and took 72 s to compile instead of 6, and was no faster. Cards on which scratch memory hasn't
+    * run yet keep in registers what they did before. */
+   mf_air_private_words(is_nvidia() ? 8 : g_info.gfx_level >= GFX12 ? 32 : 1024);
    ready = true;
    return true;
+}
+
+/* Kernels compile in parallel, on the caller's threads */
+static bool
+paco_init(char *err, size_t errlen)
+{
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   pthread_mutex_lock(&lock);
+   const bool ok = paco_init_locked(err, errlen);
+   pthread_mutex_unlock(&lock);
+   return ok;
 }
 
 /* An Nvidia card stops at a vector that isn't aligned to its whole size. Shaders promise that alignment, but llama.cpp and
@@ -1537,6 +1553,7 @@ find_waiting_source(nir_src *src, void *source)
 /* Moves every calculation down to its first use in the block. Kernels that work out many values long before they use
  * them (tinygrad's unpacked weights) otherwise hold them all in registers. */
 static _Thread_local bool t_sink;
+static _Thread_local bool t_spills; /* the kernel is known to spill to scratch memory */
 static void
 sink_to_first_use(nir_function_impl *impl)
 {
@@ -1578,6 +1595,16 @@ sink_to_first_use(nir_function_impl *impl)
 }
 
 /* The back end: a compute shader in NIR to machine code. Frees s. */
+/* A private array that is indexed at run time goes to scratch memory. In registers it takes a choice between all its
+ * elements for every access, which is only worth it for smaller ones (mf_air_private_words has dealt with those). */
+static void
+pick_arrays(struct util_dynarray *vars, void *data)
+{
+   (void)data;
+   util_dynarray_foreach(vars, nir_variable *, v)
+      (*v)->data.pass_flags = true;
+}
+
 static bool
 compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const uint32_t *tg_len,
             const struct mf_air_info *airp, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
@@ -1588,6 +1615,13 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    s->info.workgroup_size[1] = local[1];
    s->info.workgroup_size[2] = local[2];
    s->info.workgroup_size_variable = false;
+
+   bool scratch = false;
+   if (!is_nvidia()) {
+      NIR_PASS(_, s, nir_lower_vars_to_scratch_global, glsl_get_natural_size_align_bytes, pick_arrays, NULL);
+      out->private_bytes = align(align(s->scratch_size, 4) * 64, g_info.gfx_level >= GFX11 ? 256 : 1024);
+      scratch = g_info.gfx_level < GFX11 && (t_spills || s->scratch_size); /* later cards know the address themselves */
+   }
 
    struct ac_shader_args args;
    memset(&args, 0, sizeof(args));
@@ -1601,12 +1635,16 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
    ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &args.num_work_groups);
    ac_add_arg(&args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &st.grid);
    ac_add_arg(&args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &st.first_group);
+   if (scratch)
+      ac_add_arg(&args, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &args.ring_offsets); /* PACO_SCRATCH_SGPRS */
    for (int i = 0; i < 3; i++) {
       if (g_info.gfx_level >= GFX12)
          args.workgroup_ids[i].used = true; /* in ttmp9 and ttmp7 */
       else
          ac_add_arg(&args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args.workgroup_ids[i]);
    }
+   if (scratch)
+      ac_add_arg(&args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &args.scratch_offset); /* the wave's part, from the hardware */
    if (g_info.compiler_info.local_invocation_ids_packed) {
       ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &args.local_invocation_ids_packed);
    } else {
@@ -1739,7 +1777,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
     * ds_read_b64/b128), with alignments derived from the offsets */
    NIR_PASS(_, s, nir_opt_load_store_update_alignments);
    bool vec = false;
-   g_unaligned_global = !getenv("MFCS_NO_UNALIGNED");
+   t_unaligned_global = !getenv("MFCS_NO_UNALIGNED");
    NIR_PASS(vec, s, nir_opt_load_store_vectorize,
             &(nir_load_store_vectorize_options){
                .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared | nir_var_mem_global,
@@ -1754,7 +1792,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       NIR_PASS(_, s, nir_opt_shrink_stores, true);
    }
    NIR_PASS(_, s, ac_nir_flag_smem_for_loads, g_info.gfx_level, false);
-   if (g_unaligned_global)
+   if (t_unaligned_global)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, assume_dword_aligned, nir_metadata_all, NULL);
    NIR_PASS(_, s, ac_nir_lower_mem_access_bit_sizes, g_info.gfx_level, false);
    /* as RADV's late pass: pairs of LDS accesses become ds_read2/ds_write2 */
@@ -1817,7 +1855,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       .version = PACO_VERSION,
       .gfx = g_gfx,
       .local = {local[0], local[1], local[2]},
-      .user_sgprs = PACO_USER_SGPRS,
+      .user_sgprs = PACO_USER_SGPRS + (scratch ? PACO_SCRATCH_SGPRS : 0),
       .buffer_mask = air.buffer_mask,
       .write_mask = st.written,
       .lds_bytes = s->info.shared_size,
@@ -1933,7 +1971,29 @@ paco_kernel_free(struct paco_kernel *k)
    k->code = NULL;
 }
 
-/* A kernel that spills (scratch: slow, and refused before GFX12) is compiled again in two other ways, and the
+/* paco_compile_once; again if the kernel turns out to need the address of scratch memory (GFX8 and 10) */
+static bool
+compile_way(const void *air_bytes, size_t air_size, const char *kernel, const struct mf_air_linked_function *linked,
+            unsigned linked_count, const unsigned local[3], const uint32_t *tg_len, bool print_nir, bool disasm,
+            struct paco_kernel *out, char *err, size_t errlen)
+{
+   const struct paco_kernel in = *out;
+   if (!paco_compile_once(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir, disasm, out, err,
+                          errlen))
+      return false;
+   if (is_nvidia() || g_info.gfx_level >= GFX11 || !out->h.scratch_bytes_per_wave ||
+       out->h.user_sgprs != PACO_USER_SGPRS)
+      return true;
+   paco_kernel_free(out);
+   *out = in;
+   t_spills = true;
+   const bool ok = paco_compile_once(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir, disasm,
+                                     out, err, errlen);
+   t_spills = false;
+   return ok;
+}
+
+/* A kernel that spills (scratch: slow) is compiled again in two other ways, and the
  * one with the least scratch wins: with simdgroup_matrix loops rolled, as unrolled ones keep every tile in registers,
  * and with every calculation next to its first use. Not a very large one: Blender's shading kernels have 350,000 to
  * 2,200,000 dwords and take minutes each time. */
@@ -1945,15 +2005,15 @@ paco_compile_linked(const void *air_bytes, size_t air_size, const char *kernel,
                     size_t errlen)
 {
    const uint32_t aligned = out->aligned, constants = out->constants;
-   if (!paco_compile_once(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir, disasm, out,
-                          err, errlen))
+   if (!compile_way(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir, disasm, out, err,
+                    errlen))
       return false;
    for (int way = 0; way < 2 && out->h.scratch_bytes_per_wave > out->private_bytes && out->h.code_dw < MAX_DWORDS_AGAIN; way++) {
       struct paco_kernel other = {.aligned = aligned, .constants = constants, .wide = out->wide};
       mf_air_matrix_unroll(way != 0);
       t_sink = way == 1;
-      const bool ok = paco_compile_once(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir,
-                                        disasm, &other, err, errlen);
+      const bool ok = compile_way(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir, disasm,
+                                  &other, err, errlen);
       mf_air_matrix_unroll(true);
       t_sink = false;
       if (!ok)

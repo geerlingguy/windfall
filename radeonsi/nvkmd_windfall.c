@@ -68,7 +68,7 @@ void vram_fixup_install(void *base, uint64_t size); /* vram_fixup.c */
 #define IO_BUSY 0xe00002d5    /* kIOReturnBusy */
 
 #define VRAM_STEP (64ull << 20) /* what to ask the kernel for at a time */
-#define LOW_STEP (16ull << 20)  /* where the CPU reaches only a part, which is for every program */
+#define LOW_STEP (4ull << 20)   /* where the CPU reaches only a part, which is for every program */
 #define HOST_STEP (4ull << 20) /* the window is 256 MiB, for every program */
 #define PAGE 4096u
 

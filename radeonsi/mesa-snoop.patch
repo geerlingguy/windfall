@@ -223,3 +223,18 @@ diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
  static const char *
  zink_get_name(struct pipe_screen *pscreen)
  {
+diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -279,7 +279,10 @@
+ 
+       result = nvk_descriptor_table_init(dev, &dev->images,
+                                          sizeof(struct nil_descriptor),
+-                                         1024, 1024 * 1024);
++                                         1024,
++                                         /* Windfall takes all of it at once. Without snooping only the 256 MiB of VRAM
++                                          * that every program shares can hold it: 4 MiB each instead of 32. */
++                                         pdev->nvkmd->kmd_info.no_snoop ? 128 * 1024 : 1024 * 1024);
+       if (result != VK_SUCCESS)
+          goto fail_zero_page;
+ 

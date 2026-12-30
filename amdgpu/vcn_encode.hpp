@@ -232,6 +232,7 @@ public:
     Encoder(const Format &f, uint32_t firmwareInterface, uint32_t generation = 4)
         : f_(f), l_(f), five_(generation >= 5), minor_(std::min(firmwareInterface, five_ ? 10u : 15u)) {}
     const Layout &layout() const { return l_; }
+    const Format &format() const { return f_; }
     bool next_is_key() const { return !frames_ || force_ || (f_.keyInterval && sinceKey_ >= f_.keyInterval); }
     void force_key() { force_ = true; }
 

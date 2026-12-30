@@ -53,11 +53,17 @@
 #include <unistd.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <linux/pci_regs.h>
+#include <linux/vfio.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #endif
@@ -631,22 +637,37 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
     uint32_t n = 7;
     if (IOConnectCallScalarMethod(g_accel, WF_SEL_INFO, nullptr, 0, info, &n) != KERN_SUCCESS || !info[0]) die("the GPU is not running");
     if (!host.allocate(4096, false, fill)) die("no VRAM for the video service");
-    host.clear = [&bus, fbMc = info[3], fill](uint64_t offset, uint64_t bytes) { // the command processor's DMA_DATA, 16 MiB at a time
+    std::mutex dma; // one list of commands at a time
+    // The command processor's DMA_DATA, 16 MiB at a time: zeros, or the start of these pieces of RAM
+    const auto fill_vram = [&bus, &dma, fbMc = info[3], fill](const std::vector<windfall::amdgpu::HostMemory> *from, uint64_t offset, uint64_t bytes) {
+        const std::lock_guard lock(dma);
         auto *ib = reinterpret_cast<volatile uint32_t *>(bus.vram + fill);
         uint32_t dwords = 0;
-        for (uint64_t done = 0; done < bytes; dwords += 7) {
-            const uint64_t n = std::min<uint64_t>(bytes - done, 16u << 20), to = fbMc + offset + done;
+        size_t piece = 0;
+        for (uint64_t done = 0, before = 0; done < bytes; dwords += 7) {
+            uint64_t n = std::min<uint64_t>(bytes - done, 16u << 20), source = 0;
+            const uint64_t to = fbMc + offset + done;
+            if (from) {
+                if (piece == from->size()) return false;
+                const windfall::amdgpu::HostMemory &m = (*from)[piece];
+                source = m.bus + (done - before), n = std::min(n, before + m.bytes - done);
+                if (done + n == before + m.bytes) before += m.bytes, ++piece;
+            }
             if (dwords + 7 + 8 > 1024) return false;
-            const uint32_t p[7] = {3u << 30 | 5u << 16 | 0x50u << 8, 2u << 29 | 3u << 20, 0, 0, uint32_t(to), uint32_t(to >> 32), uint32_t(n)};
+            const uint32_t p[7] = {3u << 30 | 5u << 16 | 0x50u << 8, (from ? 3u : 2u) << 29 | 3u << 20, uint32_t(source), uint32_t(source >> 32),
+                                   uint32_t(to), uint32_t(to >> 32), uint32_t(n)};
             for (int i = 0; i < 7; ++i) ib[dwords + i] = p[i];
             done += n;
         }
+        if (from) ib[dwords - 6] = 1u << 31 | 3u << 29 | 3u << 20; // the last one: CP_SYNC, so that all of it is there
         for (; dwords % 8; ++dwords) ib[dwords] = 3u << 30 | 0x3fffu << 16 | 0x10u << 8; // NOP
         __asm__ volatile("dsb sy" ::: "memory");
         (void)ib[0];
         const uint32_t fence = accel_submit(nullptr, fbMc + fill, dwords);
         return fence && accel_wait(nullptr, fence);
     };
+    host.clear = [&](uint64_t offset, uint64_t bytes) { return fill_vram(nullptr, offset, bytes); };
+    host.copy = [&](const std::vector<windfall::amdgpu::HostMemory> &from, uint64_t bytes, uint64_t to) { return fill_vram(&from, to, bytes); };
     if (kernel_caps() & WF_CAP_HOSTALLOC)
         host.memory = [](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
             uint64_t out[2] = {};
@@ -676,9 +697,27 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
             m = {window.hostBus + at, bytes, reinterpret_cast<volatile uint8_t *>(windowAt + at)};
             return true;
         };
-    printf("Serving the video encoder and decoder at %s\n", windfall::video::kSocket);
+#ifdef WINDFALL_MAC
+    host.everything = true; // the CPU reaches 256 MiB of a card in a dock, and clients get 32 of them
+#endif
+    printf("Serving the video encoder and decoder at %s\n", windfall::video::socket_path());
     fflush(stdout);
-    return serve_video(host, windfall::video::kSocket);
+    return serve_video(host, windfall::video::socket_path());
+}
+
+// `video-door`: lets the service that runs listen at PATH too
+int video_door(const char *path) {
+    using namespace windfall;
+    video::Request q;
+    q.what = video::DOOR;
+    char door[video::kDoorBytes] = {};
+    if (strlen(path) >= sizeof door) die("%s is too long for a socket", path);
+    strcpy(door, path);
+    video::Reply r;
+    const int fd = video::connect_to(video::socket_path());
+    if (fd < 0 || !video::send_all(fd, &q, sizeof q) || !video::send_all(fd, door, sizeof door) || !video::receive_all(fd, &r, sizeof r) || !r.ok)
+        die("the video service does not listen at %s", path);
+    return close(fd), 0;
 }
 
 // `encode`: raw NV12 frames through that service, to FILE.h264 and FILE.hevc.
@@ -808,6 +847,7 @@ int client_run_kernel(const char *path, const char *check) {
     bus.fbMc = info[3];
     bus.area = info[4];
     bus.gfx10 = kernel_caps() & WF_CAP_GFX10;
+    bus.gfx10_1 = kernel_caps() & WF_CAP_GFX10_1;
     bus.gfx11 = kernel_caps() & WF_CAP_GFX11;
     bus.gfx12 = kernel_caps() & WF_CAP_GFX12;
     return windfall::amdgpu::gfx_client_run_kernel(bus, path, check);
@@ -2099,7 +2139,7 @@ int scanout_mirror(const Device &dev, double fps, double seconds, bool useDamage
 #else
 int host_test(int) { die("needs macOS"); }
 #ifdef __linux__
-// Linux test backend (Astra): the card at WINDFALL_PCI (DDDD:BB:DD.F) with no driver bound, BARs through sysfs.
+// Linux test backend: the card at WINDFALL_PCI (DDDD:BB:DD.F). With no driver bound (Astra), BARs through sysfs.
 void *map_sysfs(const std::string &path, uint64_t &size) {
     const int fd = ::open(path.c_str(), O_RDWR | O_SYNC);
     if (fd < 0) die("open %s: %s", path.c_str(), strerror(errno));
@@ -2111,10 +2151,80 @@ void *map_sysfs(const std::string &path, uint64_t &size) {
     if (p == MAP_FAILED) die("mmap %s: %s", path.c_str(), strerror(errno));
     return p;
 }
+// The same for a card that vfio-pci holds, as for a virtual machine: no root needed, only access to the card's group in
+// /dev/vfio, and nobody else can have the card meanwhile. The kernel resets the card before and after if it knows how, and
+// then nothing lasts from one command to the next. The card reaches no host memory: none is mapped for it, and bus mastering stays off.
+std::string link_name(const std::string &path) {
+    char to[256];
+    const ssize_t n = readlink(path.c_str(), to, sizeof to);
+    const std::string s(to, n > 0 ? size_t(n) : 0);
+    return s.substr(s.rfind('/') + 1);
+}
+void open_vfio(Device &dev, const char *pci, const std::string &base) {
+    const std::string node = "/dev/vfio/" + link_name(base + "iommu_group");
+    const int container = ::open("/dev/vfio/vfio", O_RDWR), group = ::open(node.c_str(), O_RDWR);
+    if (container < 0 || group < 0) die("open %s: %s", container < 0 ? "/dev/vfio/vfio" : node.c_str(), strerror(errno));
+    vfio_group_status status{};
+    status.argsz = sizeof status;
+    if (ioctl(group, VFIO_GROUP_GET_STATUS, &status) || !(status.flags & VFIO_GROUP_FLAGS_VIABLE))
+        die("%s: another device of the card's IOMMU group has a driver", node.c_str());
+    if (ioctl(group, VFIO_GROUP_SET_CONTAINER, &container) || ioctl(container, VFIO_SET_IOMMU, VFIO_TYPE1v2_IOMMU))
+        die("%s: %s", node.c_str(), strerror(errno));
+    const int fd = ioctl(group, VFIO_GROUP_GET_DEVICE_FD, pci); // these stay open until the end
+    if (fd < 0) die("%s: %s", pci, strerror(errno));
+    vfio_device_info info{};
+    info.argsz = sizeof info;
+    if (ioctl(fd, VFIO_DEVICE_GET_INFO, &info)) die("%s: %s", pci, strerror(errno));
+    if (!(info.flags & VFIO_DEVICE_FLAGS_RESET))
+        printf("Linux cannot reset this card: once its firmware has started, it has to be power-cycled before the next start\n");
+    const auto region = [&](uint32_t index) {
+        vfio_region_info r{};
+        r.argsz = sizeof r, r.index = index;
+        if (ioctl(fd, VFIO_DEVICE_GET_REGION_INFO, &r)) die("VFIO region %u: %s", index, strerror(errno));
+        return r;
+    };
+    const auto map = [&](uint32_t index, uint64_t &size) {
+        const vfio_region_info r = region(index);
+        size = r.size;
+        void *p = r.flags & VFIO_REGION_INFO_FLAG_MMAP ? mmap(nullptr, r.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off_t(r.offset))
+                                                       : MAP_FAILED;
+        if (p == MAP_FAILED) die("cannot map BAR%u", index);
+        return p;
+    };
+    const off_t config = off_t(region(VFIO_PCI_CONFIG_REGION_INDEX).offset);
+    const auto get = [&](uint32_t at) {
+        uint16_t v = 0;
+        if (pread(fd, &v, 2, config + at) != 2) die("could not read the card's configuration");
+        return v;
+    };
+    const auto set = [&](uint32_t at, uint32_t value) {
+        const uint16_t v = uint16_t(value);
+        if (pwrite(fd, &v, 2, config + at) != 2) die("could not write the card's configuration");
+    };
+    // The reset may leave the card asleep (vendor-reset does, in D3hot), and touching a BAR is then a bus error. Waking
+    // it comes first: some cards forget their command register then.
+    unsigned steps = 0;
+    for (uint32_t cap = get(PCI_CAPABILITY_LIST) & 0xfc; cap && steps++ < 48; cap = get(cap) >> 8 & 0xfc)
+        if ((get(cap) & 0xff) == PCI_CAP_ID_PM && get(cap + PCI_PM_CTRL) & PCI_PM_CTRL_STATE_MASK) {
+            set(cap + PCI_PM_CTRL, get(cap + PCI_PM_CTRL) & ~PCI_PM_CTRL_STATE_MASK);
+            usleep(20000);
+            if (get(cap + PCI_PM_CTRL) & PCI_PM_CTRL_STATE_MASK) die("the card does not wake up");
+        }
+    set(PCI_COMMAND, (get(PCI_COMMAND) | PCI_COMMAND_MEMORY) & ~PCI_COMMAND_MASTER);
+    if (dev.rom.empty()) {
+        const vfio_region_info r = region(VFIO_PCI_ROM_REGION_INDEX);
+        dev.rom.resize(r.size);
+        const ssize_t n = pread(fd, dev.rom.data(), r.size, off_t(r.offset));
+        dev.rom.resize(n > 0 ? size_t(n) : 0);
+    }
+    dev.regs = static_cast<volatile uint32_t *>(map(VFIO_PCI_BAR5_REGION_INDEX, dev.regsSize));
+    dev.vram = static_cast<volatile uint8_t *>(map(VFIO_PCI_BAR0_REGION_INDEX, dev.vramSize));
+}
 void open_hardware(Device &dev) {
     const char *pci = getenv("WINDFALL_PCI");
     if (!pci) die("set WINDFALL_PCI to the card's address, e.g. 0004:01:00.0");
     const std::string base = std::string("/sys/bus/pci/devices/") + pci + "/";
+    const bool vfio = link_name(base + "driver") == "vfio-pci";
     uint8_t cfg[64] = {};
     FILE *f = fopen((base + "config").c_str(), "rb");
     if (!f || fread(cfg, 1, sizeof cfg, f) != sizeof cfg) die("could not read %sconfig", base.c_str());
@@ -2124,9 +2234,11 @@ void open_hardware(Device &dev) {
     dev.subsystemVendor = uint16_t(cfg[0x2c] | cfg[0x2d] << 8);
     dev.subsystemId = uint16_t(cfg[0x2e] | cfg[0x2f] << 8);
     const char *romFile = getenv("WINDFALL_ROM");
+    f = nullptr;
     if (romFile) {
         f = fopen(romFile, "rb");
-    } else {
+        if (!f) die("open WINDFALL_ROM %s: %s", romFile, strerror(errno));
+    } else if (!vfio) {
         FILE *en = fopen((base + "rom").c_str(), "w");
         if (en) fputs("1", en), fclose(en);
         f = fopen((base + "rom").c_str(), "rb");
@@ -2137,13 +2249,17 @@ void open_hardware(Device &dev) {
         while ((n = fread(buf, 1, sizeof buf, f)) > 0) dev.rom.insert(dev.rom.end(), buf, buf + n);
         fclose(f);
     }
-    if (!romFile) {
+    if (!romFile && !vfio) {
         FILE *en = fopen((base + "rom").c_str(), "w");
         if (en) fputs("0", en), fclose(en);
     }
+    if (romFile && dev.rom.empty()) die("WINDFALL_ROM %s: nothing to read", romFile); // never the card's own instead
+    if (vfio) open_vfio(dev, pci, base);
     if (dev.rom.size() < 512 || dev.rom[0] != 0x55 || dev.rom[1] != 0xaa) die("no option ROM (set WINDFALL_ROM)");
-    dev.regs = static_cast<volatile uint32_t *>(map_sysfs(base + "resource5", dev.regsSize));
-    dev.vram = static_cast<volatile uint8_t *>(map_sysfs(base + "resource0", dev.vramSize));
+    if (!vfio) {
+        dev.regs = static_cast<volatile uint32_t *>(map_sysfs(base + "resource5", dev.regsSize));
+        dev.vram = static_cast<volatile uint8_t *>(map_sysfs(base + "resource0", dev.vramSize));
+    }
     printf("Mapped BAR5 registers (%llu KiB) and BAR0 VRAM aperture (%llu MiB), ROM %zu bytes\n",
            (unsigned long long)dev.regsSize >> 10, (unsigned long long)dev.vramSize >> 20, dev.rom.size());
 }
@@ -2160,6 +2276,7 @@ int show_turns(const char *) { die("needs macOS"); }
 int video_service(const windfall::amdgpu::Bus &, const char *) { die("needs macOS"); }
 int encode_file(const char *, uint32_t, uint32_t, double) { die("needs macOS"); }
 int decode_file(const char *) { die("needs macOS"); }
+int video_door(const char *) { die("needs macOS"); }
 #endif
 
 void load_rom(Device &dev, const char *path) {
@@ -3169,10 +3286,12 @@ void usage() {
             "                                         (Navi 32 and 48: --power-limit, --sclk-max)\n"
             "       sudo windfall-amdgpu gfx-reset   (Navi 32 and 48: stop everything on the card; then scan its PCI bus again and post it)\n"
             "       windfall-amdgpu gfx-stop   (a stock Mac: the card as after power-on, for the next gfx-init; needs no VBIOS)\n"
-            "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer] [--fw DIR] [--chip NAME]\n"
+            "       sudo windfall-amdgpu run-kernel FILE.paco [--check fill-buffer|copy-bytes] [--fw DIR] [--chip NAME]\n"
             "       sudo windfall-amdgpu gfx-init [--fw DIR] [--chip NAME] [--no-pm] [--power-limit W] [--sclk-max MHZ] [--mclk-max MHZ] [--pp-feature MASK] [--mclk-high]\n"
+            "                                         (Navi 14: boot clocks, unless --pm or another power option is given)\n"
             "                                         (--mclk-high: as clocks --mclk-level max, at every start)\n"
             "                                         [--tiling FILE]  (radeonsi: amdgpu's tiling tables from a recording)\n"
+            "                                         (Navi 14: also --pp-step, the SMU's features one by one, --pp-pll, the engine clock from its PLL, and --pp-soft-table, the firmware's power table; --pp-patch OFFSET:HEX changes a word of the table)\n"
             "                                         (Navi 22: --no-pm, --power-limit, --sclk-max; --pp-feature takes SMU feature bits)\n"
             "                                         [--card FILE]    (Navi cards: writes the card's description, for radeonsi)\n"
             "                                         [--pcie-gen N | --no-pcie-retrain]  (default: the fastest PCIe speed)\n"
@@ -3180,7 +3299,7 @@ void usage() {
             "       windfall-amdgpu gfx-ready   (no sudo; exit 0 once gfx-init has run since boot)\n"
             "       sudo windfall-amdgpu turns [on|off]   (how long the desktop's and other programs' work waited since the last call;\n"
             "                                         on, the default: programs take turns, the desktop first; off: in the order it comes)\n"
-            "       windfall-amdgpu client-run FILE.paco [--check fill-buffer]   (no sudo; after gfx-init)\n"
+            "       windfall-amdgpu client-run FILE.paco [--check fill-buffer|copy-bytes]   (no sudo; after gfx-init)\n"
             "       sudo windfall-amdgpu [--fw DIR] video   (Navi 32 and 48: share the video block; launchd runs it)\n"
             "       windfall-amdgpu encode FILE.nv12 --size WxH [--fps N]   (no sudo; raw frames to FILE.nv12.h264 and .hevc)\n"
             "       windfall-amdgpu decode FILE.h264|FILE.hevc   (no sudo; to FILE.h264.yuv: NV12, or P010 with 10 bits)\n"
@@ -3188,12 +3307,13 @@ void usage() {
             "       sudo windfall-amdgpu clocks [--sclk MHZ] [--mclk MHZ] [--fan PCT]   (show clocks/temp/fan, or set)\n"
             "       sudo windfall-amdgpu pcie [--gen N]   (the card's side of the PCIe link; --gen: retrain at Gen N)\n"
             "       sudo windfall-amdgpu power [--power-limit W] [--sclk-max MHZ]   (Navi 22: start power management after gfx-init --no-pm)\n"
+            "       sudo windfall-amdgpu power-tables [--fw DIR]   (Navi 14: how the VBIOS's power table and the firmware's differ)\n"
             "       sudo windfall-amdgpu clocks [--sclk MHZ|0] [--profile burst|default|3d|compute|list]   (Navi cards: show them; hold the engine clock, or 0: free it; how eagerly it rises)\n"
             "                                         (Navi cards: --mclk MHZ keeps the memory clock at least so high)\n"
             "       sudo windfall-amdgpu clocks --mclk-level max|auto|N   (max: memory at its highest clock, for benchmarks, until\n"
             "                                         the next boot; auto: the card chooses, for less power; N: Polaris level N only)\n"
             "       windfall-amdgpu --rom FILE info\n"
-            "       windfall-amdgpu fw-check --fw DIR [--chip navi32|navi48]   (no card; list a Navi card's firmware images; Navi 22 without --chip)\n"
+            "       windfall-amdgpu fw-check --fw DIR [--chip navi14|navi32|navi48]   (no card; list a Navi card's firmware images; Navi 22 without --chip)\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
@@ -3305,7 +3425,7 @@ int post_navi(const Device &dev, atom::Context *ctx, uint32_t scratch7) {
 int start_done(const windfall::amdgpu::Handoff &h, bool described) {
     hand_off(h);
     printf("\n===== Results =====\nRESULT: the GPU is running and the kernel owns its ring. Without sudo, run:\n"
-           "  ./windfall-amdgpu client-run fill%llu.paco\n", (unsigned long long)h.gfx);
+           "  ./windfall-amdgpu client-run fill%s.paco\n", h.gfx == WF_HANDOFF_GFX10_1 ? "10.1" : std::to_string(h.gfx).c_str());
     return described ? 0 : 1;
 }
 
@@ -3486,7 +3606,8 @@ int play_sound() {
     static Device dev;
     if (!nvidia) open_hardware(dev);
     const bool navi22 = windfall::amdgpu::is_navi22(dev.deviceId), navi48 = windfall::amdgpu::is_navi48(dev.deviceId);
-    if (!nvidia && !navi22 && !navi48 && !windfall::amdgpu::is_navi32(dev.deviceId)) return printf("Sound: not on this card yet\n"), 0;
+    const bool navi14 = windfall::amdgpu::is_navi14(dev.deviceId);
+    if (!nvidia && !navi14 && !navi22 && !navi48 && !windfall::amdgpu::is_navi32(dev.deviceId)) return printf("Sound: not on this card yet\n"), 0;
     dev.soc15 = true;
     const auto map = [](io_connect_t from, uint32_t type, const char *what) {
         mach_vm_address_t at = 0;
@@ -3533,6 +3654,7 @@ int play_sound() {
     }
     static windfall::amdgpu::Bus bus = navi_bus(dev);
     card.connected = navi22   ? +[](void *, bool &dp) { return windfall::amdgpu::gfx10_sound_connected(bus, dp); }
+                     : navi14 ? +[](void *, bool &dp) { return windfall::amdgpu::navi14::gfx10_sound_connected(bus, dp); }
                      : navi48 ? +[](void *, bool &dp) { return windfall::amdgpu::gfx12_sound_connected(bus, dp); }
                               : +[](void *, bool &dp) { return windfall::amdgpu::gfx11_sound_connected(bus, dp); };
     run_sound(card);
@@ -3614,6 +3736,121 @@ int run_navi32(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd == "gfx-reset") return windfall::amdgpu::gfx11_reset(bus);
     if (cmd != "post") die("'%s' does not support Navi 32 yet (only info, regs, post, modeset, desktop --scanout, or desktop on a stock Mac, mirror-off, display-status, display-edid, display-watch, clocks, gfx-status, gfx-test, run-kernel, gfx-init, describe and gfx-reset)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
+}
+
+// Navi 14 (gfx10.cpp built for GFX10.1). Its display is set up through the VBIOS's command tables.
+// The power table in the SMU's firmware file (smc_firmware_header_v2_0): for cards whose VBIOS says to take the driver's
+// (smu_v11_0_setup_pptable). Empty if there is none.
+std::vector<uint8_t> firmware_power_table(const char *fwDir) {
+    std::ifstream in(std::string(fwDir) + "/navi14_smc.bin", std::ios::binary);
+    const std::vector<uint8_t> f((std::istreambuf_iterator<char>(in)), {});
+    if (f.size() < 44) return {};
+    const Rom b{f};
+    const uint32_t at = b.u32(36), bytes = b.u32(40);
+    if (b.u16(8) != 2 || b.u16(10) != 0 || bytes < 8 || at > f.size() || bytes > f.size() - at) return {};
+    return {f.begin() + at, f.begin() + at + bytes};
+}
+int run_navi14(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const char *path,
+               const char *check, const char *card, const windfall::amdgpu::Gfx10Power &power, int sclkMHz, int mclkMHz,
+               int profile, bool ownMode, const char *modeName, const Video &video, bool scanout, bool fullFrames) {
+    namespace navi14 = windfall::amdgpu::navi14;
+    windfall::amdgpu::Bus bus = navi_bus(dev);
+    const Rom rom{dev.rom};
+    windfall::amdgpu::Gfx10Vbios vbios{};
+    vbios.connector = g_naviConnector;
+    uint16_t at = 0;
+    uint8_t frev = 0, crev = 0;
+    if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3)
+        die("the VBIOS has no firmware information table of version 3");
+    vbios.engineClock = rom.u32(at + 8u);
+    vbios.memoryClock = rom.u32(at + 12u);
+    vbios.capability = rom.u32(at + 16u);                // the same places as in run_navi22
+    if (crev >= 4) vbios.reservedKb = rom.u32(at + 84u);
+    const uint32_t scratch7 = rom.u32(at + 24u) + 7;
+    uint16_t smu = 0;
+    uint8_t smuRev = 0;
+    if (atom::data_table(ctx, kSmuInfo, &smu, nullptr, &smuRev, nullptr) && smuRev == 3) vbios.refClock = rom.u32(smu + 16u);
+    display_tables(dev, ctx, vbios);
+    vbios.command = [ctx](int table, uint32_t *params, int dwords) {
+        // The revisions whose parameters navi_display.inc writes: the encoder's 1.5, the transmitter's 1.6, the pixel
+        // clock's 1.7 and power gating's 2.1
+        const uint8_t want = table == kDIGxEncoderControl ? 5 : table == kDIG1TransmitterControl ? 6 : table == kSetPixelClock ? 7 : 1;
+        const uint8_t have = command_crev(ctx, table);
+        if (have != want) return printf("  %s has revision %u, not %u\n", command_name(table), have, want), false;
+        const int r = atom::execute_table(ctx, table, params, dwords);
+        if (r || atom::errors(ctx)) printf("  %s: %d, %u problems\n", command_name(table), r, atom::errors(ctx));
+        return !r && !atom::errors(ctx);
+    };
+    if (cmd == "info") {
+        uint8_t f = 0, c = 0;
+        atom::command_revision(ctx, 0, &f, &c);
+        printf("Navi 14 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz, capabilities 0x%x, %u KiB reserved; "
+               "ASIC_Init %u.%u\n",
+               frev, crev, vbios.engineClock / 100, vbios.memoryClock / 100, vbios.capability, vbios.reservedKb, f, c);
+        printf("Display tables: encoder %u, transmitter %u, pixel clock %u, power gating %u\n", command_crev(ctx, kDIGxEncoderControl),
+               command_crev(ctx, kDIG1TransmitterControl), command_crev(ctx, kSetPixelClock), command_crev(ctx, kEnableDispPowerGating));
+        return dev.offline ? 0 : navi14::gfx10_display_port(bus, vbios); // desk-auto.sh asks every few seconds
+    }
+    uint16_t table = 0, size = 0;
+    uint8_t tf = 0, tc = 0;
+    const auto whole = [&] { return size_t(table) + size <= dev.rom.size() && size > 8; };
+    if (atom::data_table(ctx, kPowerPlayInfo, &table, &size, nullptr, nullptr) && whole()) vbios.powerPlay = dev.rom.data() + table;
+    if (atom::data_table(ctx, kSmcDpmInfo, &table, &size, &tf, &tc) && whole() && tf == 4 && tc == 5)
+        vbios.board = dev.rom.data() + table; // atom_smc_dpm_info_v4_5
+    const uint32_t tableId = crev >= 3 ? rom.u32(at + 60u) : 0; // pplib_pptable_id
+    static std::vector<uint8_t> soft;
+    if (cmd == "power-tables" || tableId || power.softTable) soft = firmware_power_table(fwDir);
+    if (cmd == "power-tables") { // offline too: what the VBIOS's power table and the firmware's differ in
+        const auto u16 = [](const uint8_t *p) { return uint32_t(p[0] | p[1] << 8); };
+        printf("The VBIOS asks for power table %u (0: its own); its table has %u bytes, the firmware's %zu\n", tableId,
+               vbios.powerPlay ? u16(vbios.powerPlay) : 0, soft.size());
+        if (!vbios.powerPlay || soft.empty() || u16(vbios.powerPlay) != soft.size()) return 1;
+        for (size_t i = 0; i + 1 < soft.size(); i += 2)
+            if (u16(vbios.powerPlay + i) != u16(&soft[i]))
+                printf("  %4zu: VBIOS 0x%04x, firmware 0x%04x\n", i, u16(vbios.powerPlay + i), u16(&soft[i]));
+        for (const uint8_t *p : {vbios.powerPlay, vbios.board})
+            for (uint32_t i = 0; p && i < u16(p); ++i) printf("%02x%s", p[i], i % 64 == 63 || i + 1 == u16(p) ? "\n" : "");
+        return 0;
+    }
+    if (tableId || power.softTable) {
+        if (soft.empty()) printf("The SMU's firmware file has no power table (--fw DIR)\n");
+        else printf("Power table: the firmware's (the VBIOS asks for %u)\n", tableId);
+        vbios.powerPlay = soft.empty() ? nullptr : soft.data(); // without one power management stays off
+    }
+    if (cmd == "modeset") {
+        const windfall::amdgpu::ModeRequest want = wanted_mode(modeName);
+        return set_navi_mode([&](wf_display *follow) { return navi14::gfx10_modeset(bus, fwDir, vbios, ownMode, want, follow); });
+    }
+#ifdef WINDFALL_MALUM
+    if (cmd == "mirror-off") return mirror(dev, false);
+    if (cmd == "display-watch") return display_watch(bus, fwDir, vbios, navi14::gfx10_display_watch);
+#endif
+    if (cmd == "desktop") {
+        windfall::amdgpu::Gfx10Screen screen;
+        return navi14::gfx10_screen(bus, vbios, screen) ? mirror_navi(dev, bus, screen, navi14::kGfx10ScreenCalls, video, scanout, fullFrames) : 1;
+    }
+    if (cmd == "display-status") return navi14::gfx10_display_status(bus);
+    if (cmd == "display-edid") return navi14::gfx10_display_edid(bus, vbios);
+    if (cmd == "display-link-on" || cmd == "display-link-off")
+        return navi14::gfx10_display_link(bus, fwDir, vbios, cmd == "display-link-on");
+    if (cmd != "post" && cmd != "gfx-init" && cmd != "gfx-status" && cmd != "gfx-test" && cmd != "run-kernel" && cmd != "clocks" && cmd != "power")
+        die("'%s' does not support Navi 14 yet (only info, regs, post, modeset, desktop --scanout, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
+    if (const int r = post_navi(dev, ctx, scratch7)) return r; // through VFIO the card has usually just been reset
+    if (cmd == "gfx-init") {
+        host_window(bus);
+        windfall::amdgpu::Handoff h{};
+        if (const int r = navi14::gfx10_init(bus, fwDir, vbios, power, h)) return r;
+        return start_done(h, !card || navi14::gfx10_write_card(bus, fwDir, vbios, card));
+    }
+    if (cmd == "gfx-status") return navi14::gfx10_status(bus);
+    if (cmd == "run-kernel") return navi14::gfx10_run_kernel(bus, fwDir, vbios, path, check);
+    if (cmd == "power") return navi14::gfx10_power(bus, vbios, power);
+    if (cmd == "clocks") { // after a reset, through VFIO before every command, there is nothing to ask yet
+        if (!navi14::gfx10_runs(bus))
+            if (const int r = navi14::gfx10_ring_test(bus, fwDir, vbios, power)) return r;
+        return navi14::gfx10_clocks(bus, sclkMHz, mclkMHz, profile);
+    }
+    return cmd == "post" ? 0 : navi14::gfx10_ring_test(bus, fwDir, vbios, power);
 }
 
 // Navi 48: posting, the state of its blocks, and the graphics engine's first tests (gfx12.cpp).
@@ -3707,7 +3944,8 @@ int main(int argc, char **argv) {
     int profile = -1;
     int pcieGen = 0;
     int fanPct = -1;
-    bool noPm = false, mclkHigh = false;
+    bool noPm = false, wantPm = false, mclkHigh = false, ppStep = false, ppPll = false, ppSoft = false;
+    std::vector<std::pair<uint32_t, uint16_t>> ppPatches;
     uint32_t powerLimitW = 0, sclkMaxMHz = 0, mclkMaxMHz = 0;
     uint64_t ppFeature = 0; // Polaris: amdgpu's PP_FEATURE_MASK; Navi 22: SMU feature bits
     int mclkLevel = -1;
@@ -3746,7 +3984,16 @@ int main(int argc, char **argv) {
             mclkLevel = v == "max" ? kMclkLevelMax : v == "auto" ? kMclkLevelAuto : int(strtol(v.c_str(), nullptr, 10));
         }
         else if (a == "--no-pm") noPm = true;
+        else if (a == "--pm") wantPm = true;
         else if (a == "--mclk-high") mclkHigh = true;
+        else if (a == "--pp-step") ppStep = true;
+        else if (a == "--pp-pll") ppPll = true;
+        else if (a == "--pp-soft-table") ppSoft = true;
+        else if (a == "--pp-patch" && i + 1 < argc) {
+            uint32_t at = 0, value = 0;
+            if (sscanf(argv[++i], "%u:%x", &at, &value) != 2 || value > 0xffff) die("--pp-patch takes OFFSET:HEX, a 16-bit word");
+            ppPatches.push_back({at, uint16_t(value)});
+        }
         else if (a == "--no-mclk-high") {} // the default now; Malum's scripts still pass it
         else if (a == "--power-limit" && i + 1 < argc) powerLimitW = uint32_t(strtoul(argv[++i], nullptr, 10));
         else if (a == "--sclk-max" && i + 1 < argc) sclkMaxMHz = uint32_t(strtoul(argv[++i], nullptr, 10));
@@ -3777,16 +4024,17 @@ int main(int argc, char **argv) {
         cmd != "client-run" && cmd != "clocks" && cmd != "host-test" && cmd != "pcie" && cmd != "snapshot" &&
         cmd != "post" && cmd != "fw-check" && cmd != "mirror" && cmd != "mirror-off" && cmd != "regs" && cmd != "gfx-ready" &&
         cmd != "display-status" && cmd != "display-edid" && cmd != "display-watch" && cmd != "display-link-on" && cmd != "display-link-off" &&
-        cmd != "power" && cmd != "audio" && cmd != "video" && cmd != "encode" && cmd != "decode" && cmd != "turns" && cmd != "describe")
+        cmd != "power" && cmd != "power-tables" && cmd != "audio" && cmd != "video" && cmd != "video-door" && cmd != "encode" && cmd != "decode" && cmd != "turns" && cmd != "describe")
         usage();
     if (cmd == "audio") return play_sound();
     if (cmd == "gfx-ready") return gpu_running() ? 0 : 1;
     if (cmd == "host-test") return host_test(video.path ? atoi(video.path) : 99);
     if (cmd == "turns" && (!video.path || !strcmp(video.path, "on") || !strcmp(video.path, "off")))
         return show_turns(video.path ? video.path : "");
-    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode" || cmd == "decode") !=
+    if ((cmd == "play" || cmd == "run-kernel" || cmd == "client-run" || cmd == "snapshot" || cmd == "encode" || cmd == "decode" || cmd == "video-door") !=
         (video.path != nullptr))
         usage();
+    if (cmd == "fw-check" && chip && !strcmp(chip, "navi14")) return windfall::amdgpu::navi14::gfx10_firmware_check(fwDir);
     if (cmd == "fw-check")
         return chip && !strcmp(chip, "navi48")   ? windfall::amdgpu::gfx12_firmware_check(fwDir)
                : chip && !strcmp(chip, "navi32") ? windfall::amdgpu::gfx11_firmware_check(fwDir)
@@ -3794,6 +4042,7 @@ int main(int argc, char **argv) {
     if (cmd == "client-run") return client_run_kernel(video.path, check);
     if (cmd == "encode") return encode_file(video.path, video.w, video.h, video.fps);
     if (cmd == "decode") return decode_file(video.path);
+    if (cmd == "video-door") return video_door(video.path);
     if (cmd == "video")
         while (!gpu_running()) sleep(2); // launchd starts both at once
 
@@ -3803,19 +4052,26 @@ int main(int argc, char **argv) {
         load_rom(dev, romPath);
     } else {
 #ifdef WINDFALL_MAC
-        open_hardware(dev, cmd == "gfx-init" ? Open::Start : cmd == "gfx-stop" ? Open::NoRom : Open::Look);
+        open_hardware(dev, cmd == "gfx-init" ? Open::Start : cmd == "gfx-stop" || cmd == "video" ? Open::NoRom : Open::Look);
 #else
         open_hardware(dev);
 #endif
     }
     const bool navi22 = windfall::amdgpu::is_navi22(dev.deviceId);
     const bool navi32 = windfall::amdgpu::is_navi32(dev.deviceId);
+    const bool navi14 = windfall::amdgpu::is_navi14(dev.deviceId);
+    // The first W5500 under macOS stopped when the SMU raised its engine clock: boot clocks, unless power management is asked for
+    if (navi14 && cmd == "gfx-init" && !wantPm && !ppStep && !ppPll && !ppSoft && !ppFeature && ppPatches.empty() && !powerLimitW && !sclkMaxMHz && !mclkHigh)
+        noPm = true;
     const bool navi48 = windfall::amdgpu::is_navi48(dev.deviceId);
-    dev.soc15 = navi22 || navi32 || navi48;
+    dev.soc15 = navi14 || navi22 || navi32 || navi48;
 #ifdef WINDFALL_MAC
     if (cmd == "gfx-stop") return stop_card(dev);
 #endif
     if (cmd == "video" && !navi32 && !navi48) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that
+#ifdef WINDFALL_MAC
+    if (cmd == "video") return video_service(navi_bus(dev), fwDir); // without the VBIOS
+#endif
     if (cmd == "regs") {
         // Reads only: --reg OFFSET[:COUNT],... in dwords. GRBM_GFX_INDEX (0xc200, as gfx8.cpp has it) picks one
         // shader engine for per-SE registers, then goes back to broadcast.
@@ -3848,6 +4104,13 @@ int main(int argc, char **argv) {
     const int naviMclk = mclkLevel == kMclkLevelMax ? INT_MAX : mclkLevel == kMclkLevelAuto ? 0 : mclkSet ? int(mclkMHz) : -1;
     if (navi22) {
         const int r = run_navi22(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh},
+                                 sclkSet ? int(sclkMHz) : -1, naviMclk, profile, ownMode, modeName, video, scanout, fullFrames);
+        atom::destroy(ctx);
+        return r;
+    }
+
+    if (navi14) {
+        const int r = run_navi14(dev, ctx, cmd, fwDir, video.path, check, cardFile, {noPm, powerLimitW, sclkMaxMHz, ppFeature, mclkHigh, ppStep, ppPll, ppSoft, ppPatches},
                                  sclkSet ? int(sclkMHz) : -1, naviMclk, profile, ownMode, modeName, video, scanout, fullFrames);
         atom::destroy(ctx);
         return r;

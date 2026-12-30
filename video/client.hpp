@@ -2,6 +2,8 @@
 #pragma once
 // Streams that the card encodes or decodes, for any program (protocol.hpp). Portable; the caller maps VRAM.
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -90,6 +92,13 @@ inline int connect_to(const char *path) { // -1: nobody serves it
     close(fd);
     return -1;
 }
+inline int connect_to_service() {
+    const int fd = connect_to(socket_path());
+    const char *home = getenv("HOME");
+    if (fd >= 0 || !home) return fd;
+    char path[1024];
+    return snprintf(path, sizeof path, "%s%s", home, kDoor) < int(sizeof path) ? connect_to(path) : -1;
+}
 
 // One connection, and the VRAM or the shared memory that its buffers are in.
 class Link {
@@ -103,7 +112,7 @@ protected:
 
     // The first question of a stream; its buffers have to lie in the mapping.
     bool open(const Request &q, const char *path, uint64_t picture, uint64_t bitstream) {
-        if (fd_ >= 0 || (fd_ = connect_to(path)) < 0 || !ask(q)) return false;
+        if (fd_ >= 0 || (fd_ = path ? connect_to(path) : connect_to_service()) < 0 || !ask(q)) return false;
         opened_ = reply_;
         if (opened_.shared) {
             const bool all = opened_.shared == EVERYTHING;
@@ -192,7 +201,7 @@ class Client : Link {
 public:
     Client(volatile uint8_t *vram, uint64_t vramBytes) : Link(vram, vramBytes) {}
 
-    bool open(const vcn::Format &f, const char *path = kSocket) {
+    bool open(const vcn::Format &f, const char *path = nullptr) {
         if (!vcn::usable(f)) return false;
         Request q;
         q.what = OPEN, q.format = f;
@@ -262,7 +271,7 @@ class DecoderClient : Link {
 public:
     DecoderClient(volatile uint8_t *vram, uint64_t vramBytes) : Link(vram, vramBytes) {}
 
-    bool open(const vcn::CodedFormat &f, const char *path = kSocket) {
+    bool open(const vcn::CodedFormat &f, const char *path = nullptr) {
         if (!vcn::usable(f)) return false;
         Request q;
         q.what = OPEN_DECODER, q.coded = f;

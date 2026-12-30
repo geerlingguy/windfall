@@ -16,8 +16,7 @@ environment variables:
   through subgroup shuffles. Without it, prompts run through matrix-vector
   kernels one row at a time.
 - `GGML_METAL_BF16=1`: use the `bfloat` kernels. A model with BF16 weights needs it, or llama.cpp multiplies those on the
-  CPU: Qwen4 35B A3B UD-IQ2_XXS writes 87 tokens per second with it on an RX 9070 XT, 29 without
-  (being rechecked, [issue 382](https://github.com/geerlingguy/windfall/issues/382)).
+  CPU: Qwen4 35B A3B UD-IQ2_XXS writes 33 tokens per second with it on an RTX A2000, 22 without.
 - `GGML_METAL_MUL_MM_GCN=1`: with `GGML_METAL_SIMDGROUP_MM=1`, multiply Q4_K, Q6_K and Q8_0
   weights with `mul_mm_gcn.metal`, written for GCN's 64-lane waves instead of
   8x8 `simdgroup_matrix` operations. Other types, and rows whose length isn't a
@@ -82,33 +81,33 @@ GGML_METAL_NVIDIA=1 GGML_METAL_BF16=1 GGML_METAL_NO_RESIDENCY=1 \
 - Tokens are written by one GPU after the other, so text comes at a speed between the two. A model that fits on the faster GPU writes fastest there.
 - More than 4 GiB of weights on the card need Windfall PR 379.
 
-An RTX A2000 12GB with an M4 Mac mini (32 GB), 2026-12-30, the card's clocks held high, in tokens per second:
+With an M4 Mac mini (32 GB), 2026-12-30, in tokens per second for a prompt of 512 / a prompt of 2048 / text:
 
-| Model | Layers | Prompt of 512 | Prompt of 2048 | Text |
-|---|---|---:|---:|---:|
-| Qwen3-Next 80B A3B UD-IQ3_XXS (33.1 GB), too large for either GPU | M4, 28 layers on its GPU and the rest on the CPU | 82 | 91 | 20.4 |
-| | M4, the experts of 24 layers on the CPU | 108 | 153 | 18.7 |
-| | both, `-ts 16/33` | **259** | **389** | **28.0** |
-| Qwen4 35B A3B UD-Q6_K, too large for either GPU | M4, the last layer on the CPU | 260 | 274 | 22.0 |
-| | both, `-ts 3/5` | 308 | **458** | **24.8** |
-| Qwen4 35B A3B UD-Q4_K_M, too large for the card | M4 | **343** | 348 | 24.9 |
-| | both, `-ts 3/5` | 334 | **497** | **26.0** |
-| Llama 3.2 3B Q4_K_M, fits on both | M4 | 555 | 524 | 45.3 |
-| | A2000 | **1228** | 1167 | **98.5** |
-| | both, `-ts 3/1` | 967 | **1251** | 63.8 |
+| Model | The Mac without a card | with an RTX A2000 12GB | with an RX 9070 XT 16GB |
+|---|---|---|---|
+| Qwen3-Next 80B A3B Q3_K_M (38.3 GB) | 70 / 64 / 20.3 (16 layers on the GPU) or 88 / 102 / 16.9 (experts of 36 layers on the CPU) | too large | **403 / 470 / 35.4**, `-ts 19/30` |
+| Qwen3-Next 80B A3B UD-IQ3_XXS (33.1 GB) | 82 / 91 / 20.4 (28 layers on the GPU) or 108 / 153 / 18.7 (experts of 24 layers on the CPU) | 259 / 389 / 28.0, `-ts 16/33` | **465 / 563 / 41.4**, `-ts 23/26` |
+| Qwen4 35B A3B UD-Q6_K | 260 / 274 / 22.0 (the last layer on the CPU) | 308 / 458 / 24.8, `-ts 3/5` | **558 / 748 / 33.3**, `-ts 9/8` |
+| Qwen4 35B A3B UD-Q4_K_M | 343 / 348 / 24.9 | 334 / 497 / 26.0, `-ts 3/5` | **719 / 954 / 38.0**, `-ts 5/3` |
 
-Qwen3-Next 80B leaves 1.1 GiB free on the card with that split. Its text reads well, but isn't word for word what the M4 and the CPU write.
+- None of these fits on either card alone, and only the last one on the M4's GPU.
+- Llama 3.2 3B Q4_K_M fits everywhere: 555 / 524 / 45.3 on the M4, 1228 / 1167 / 98.5 on the A2000, 967 / 1251 / 63.8 on both (`-ts 3/1`).
+- The more layers on the card, the faster, until its memory is full. Qwen3-Next 80B leaves about 1 GiB free on either card with these splits.
+- The texts read well, but aren't always word for word what the Mac writes without a card.
+- The A2000's clocks were held high. The RX 9070 XT (`"Radeon,Apple M4"`) ran without `GGML_METAL_NVIDIA` and without
+  `GGML_METAL_MUL_MM_GCN`. The first run of a series sometimes read prompts about 20% slower on it, so its prompt numbers may be a little low.
+- Without a card, Qwen3-Next's prompts vary by up to a quarter from run to run, as parts of the model don't stay in the Mac's memory.
 
 How large a model fits on both, with a 32 GB Mac mini (macOS gives its GPU about 27 GB) and room for a context of a few thousand
-tokens. Only 12 GB has been tried, with a model of 33 GB; the rest are estimates:
+tokens. Tried with 33 GB on a card with 12 GB and 38 GB on one with 16, which was the limit; the rest are estimates:
 
 | Card's memory | Model's size, about |
 |---:|---:|
 | none | 25 GB |
-| 12 GB | 36 GB |
-| 16 GB | 40 GB |
-| 24 GB | 48 GB |
-| 32 GB | 56 GB |
+| 12 GB | 35 GB |
+| 16 GB | 38 GB |
+| 24 GB | 47 GB |
+| 32 GB | 55 GB |
 
 Mixtures of experts suit this best, as each token uses only a small part of their weights. Qwen4's files are larger than what they
 need here, because llama.cpp reads one of its tables (11 to 22 GB) from the SSD.

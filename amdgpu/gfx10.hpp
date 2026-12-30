@@ -6,11 +6,14 @@
 #include "gfx8.hpp"
 #include "windfall_abi.h"
 
+#include <utility>
+#include <vector>
 #include <functional>
 
 namespace windfall::amdgpu {
 
 inline bool is_navi22(uint16_t deviceId) { return deviceId == 0x73df; }
+inline bool is_navi14(uint16_t deviceId) { return deviceId == 0x7341; } // Radeon Pro W5500 (namespace navi14 below)
 
 // What the start code needs from the VBIOS's firmwareinfo table (atomfirmware.h, atom_firmware_info_v3_x).
 struct Gfx10Vbios {
@@ -22,6 +25,8 @@ struct Gfx10Vbios {
     const uint8_t *connectors = nullptr, *gpioPins = nullptr; // displayobjectinfo v1.4 and gpio_pin_lut v2.1
     const uint8_t *rom = nullptr; // all of it, for the display controller's firmware
     uint32_t romBytes = 0;
+    // Runs one of the VBIOS's command tables, with its parameters in dwords: Navi 14's display is set up through them
+    std::function<bool(int table, uint32_t *params, int dwords)> command;
     int connector = -1; // the display port to use, as info counts them; -1: the first with a monitor
 };
 // Power management at the start: on unless off is set.
@@ -31,6 +36,10 @@ struct Gfx10Power {
     uint32_t maxMHz = 0;    // engine clock; 0: the card's own
     uint64_t features = 0;  // SMU feature bits instead of ours
     bool highMemory = false; // hold the memory at its highest clock
+    bool step = false;       // Navi 14: switch the SMU's features on one by one, to find one that stops it
+    bool pll = false;        // Navi 14: the engine clock from its PLL, not the DFLL
+    bool softTable = false;  // Navi 14: the power table from the SMU's firmware file, not the VBIOS
+    std::vector<std::pair<uint32_t, uint16_t>> patches = {}; // Navi 14: 16-bit words to change in the SMU's part, by byte offset
 };
 
 // CONFIG_MEMSIZE in MiB: 0 before the card is posted.
@@ -109,5 +118,28 @@ int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, 
 int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power, Handoff &out);
 // The same start and tests; then runs a kernel compiled by windfall-aco --gfx 10, as gfx_run_kernel does.
 int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check);
+
+// RDNA1 (GFX10.1): Navi 14 (Radeon Pro W5500). gfx10.cpp built for its registers.
+namespace navi14 {
+int gfx10_status(const Bus &bus);
+int gfx10_firmware_check(const char *fwDir);
+int gfx10_ring_test(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power = {});
+int gfx10_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path, const char *check); // --gfx 10.1
+int gfx10_power(const Bus &bus, const Gfx10Vbios &vbios, const Gfx10Power &power);
+int gfx10_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile);
+bool gfx10_runs(const Bus &bus); // started since the last reset
+int gfx10_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const Gfx10Power &power, Handoff &out);
+bool gfx10_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const char *path);
+int gfx10_modeset(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool own, const ModeRequest &want = {},
+                  wf_display *follow = nullptr);
+int gfx10_display_watch(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const DisplayHost &host, unsigned rounds = 0);
+int gfx10_display_port(const Bus &bus, const Gfx10Vbios &vbios);
+bool gfx10_sound_connected(const Bus &bus, bool &dp);
+bool gfx10_screen(const Bus &bus, const Gfx10Vbios &vbios, Gfx10Screen &out);
+extern const ScreenCalls kGfx10ScreenCalls;
+int gfx10_display_status(const Bus &bus);
+int gfx10_display_edid(const Bus &bus, const Gfx10Vbios &vbios);
+int gfx10_display_link(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, bool on);
+} // namespace navi14
 
 } // namespace windfall::amdgpu

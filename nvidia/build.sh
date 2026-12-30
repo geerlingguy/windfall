@@ -13,11 +13,11 @@ case ${1:-} in linux | malum | pi5 | mac) mode=$1; shift ;; esac
 out=${1:-"$here/../build/windfall-nvidia"}
 mkdir -p "$(dirname "$out")"
 # Instructions that the Pi 5 and the Altra lack are emulated by their hosts, but not on the card's memory: no stlur, ldapur, eor3.
-set -- -std=c++20 -O2 -Wall -Wextra -I"$here/../include" -I"$here/../amdgpu" "$here/gsp.cpp" "$here/compute.cpp" "$here/display.cpp" "$here/screen.cpp" "$here/mirror.cpp" "$here/sensors.cpp" "$here/video.cpp" "$here/video_test.cpp" "$here/video_service.cpp" "$here/shared_test.cpp" "$here/windfall_nvidia.cpp" -o "$out"
+set -- -std=c++20 -O2 -Wall -Wextra -I"$here/../include" -I"$here/../amdgpu" "$here/gsp.cpp" "$here/compute.cpp" "$here/display.cpp" "$here/screen.cpp" "$here/mirror.cpp" "$here/screens.cpp" "$here/host_monitors.cpp" "$here/sensors.cpp" "$here/video.cpp" "$here/video_test.cpp" "$here/video_service.cpp" "$here/shared_test.cpp" "$here/windfall_nvidia.cpp" -o "$out"
 if [ "$mode" = malum ]; then
     "${ZIG:?set ZIG to zig}" c++ -target aarch64-macos.15.0 -mcpu=apple_m1-rcpc_immo-sha3 -DWINDFALL_MALUM "$@" "$here/../amdgpu/IOKit.tbd"
 elif [ "$mode" = pi5 ]; then
-    xcrun clang++ -arch arm64 -mmacosx-version-min=14.0 -mcpu=cortex-a76 -DWINDFALL_MALUM "$@" -framework IOKit -framework CoreFoundation
+    xcrun clang++ -arch arm64 -mmacosx-version-min=14.0 -mcpu=cortex-a76 -DWINDFALL_MALUM -DWINDFALL_PI5 "$@" -framework IOKit -framework CoreFoundation
     codesign -s - -f "$out"
 elif [ "$mode" = mac ]; then
     xcrun clang++ -arch arm64 -mmacosx-version-min=26.0 -DWINDFALL_MALUM -DWINDFALL_MAC -fobjc-arc "$@" "$here/desktop.cpp" "$here/../amdgpu/desktop_mac.mm" \

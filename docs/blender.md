@@ -20,23 +20,11 @@ Turning the view takes 32 ms a frame in material preview, 38 in EEVEE, 23 in sol
 
 ## Times
 
-One frame of the scene above, 1920x1080, 128 samples, no denoiser, kernels already compiled:
+All cards and CPUs are compared in the [README](../README.md#blender), measured with [`blender-bench.sh`](charts/blender-bench.sh). The
+RTX A4000 takes 27.4 s for one frame, 1920x1080 with 128 samples. Before #426 it took about twice as long, before #420 about four times.
 
-| | |
-|---|---|
-| RX 9070 XT, in a Mac mini's dock | 6.5 s |
-| Ampere Altra Max, 128 cores | 7.6 s |
-| **RTX A4000, in the Altra** | **28.3 s** (59.5 s before #426, 109.6 s before #420) |
-| Apple M4, its CPU | 51.7 s |
-
-The RX 9070 XT and M4 rows were measured on the Mac mini, the others on the Altra. The first render compiles the kernels and takes
-longer: 83.5 s on the RTX A4000, 16.8 s on the RX 9070 XT. Later starts find them on disk.
-
-A much simpler scene (a cube, a sphere, a torus), also 1920x1080 and 128 samples: RX 9070 XT 6.0 s, Altra's CPU 5.6 s, RTX A4000 57
-s before #426. Don't compare it with the table.
-
-The CPU's picture differs a little from any card's by itself: Cycles uses its light tree on the CPU only here. With the light tree
-off, the two are the same apart from noise, and the CPU is faster (6.0 s on the Altra, 42.2 s on the M4).
+The first render compiles the kernels and takes longer: 83.5 s on the RTX A4000, 16.8 s on the RX 9070 XT. Later starts find them on
+disk.
 
 ## What it needs
 
@@ -55,5 +43,5 @@ off, the two are the same apart from noise, and the CPU is faster (6.0 s on the 
 
 Blender 4.2 draws EEVEE and the material preview black on a Mac without an Apple GPU ([issue 122729](https://projects.blender.org/blender/blender/issues/122729)):
 between writing its G-buffer and reading it, it ends the pass, starts another one with the same targets and clears them again.
-Windfall leaves out that second clear, in Blender alone (`org.blenderfoundation.blender`) and only for a pass that directly follows one
+Windfall (#423) leaves out that second clear, in Blender alone (`org.blenderfoundation.blender`) and only for a pass that directly follows one
 with the same three or more color targets. It does so on every card. `WINDFALL_BLENDER_KEEPS=0` in Blender's environment turns it off.

@@ -1,0 +1,15 @@
+--- a/src/gallium/drivers/radeonsi/si_state.c
++++ b/src/gallium/drivers/radeonsi/si_state.c
+@@ -4347,6 +4347,12 @@
+    assert(s->magic == SI_SAMPLER_STATE_MAGIC);
+    s->magic = 0;
+ #endif
++   /* Windfall: binding NULL leaves the last sampler in its slot, and a new one at the freed address then counts as bound */
++   struct si_context *sctx = (struct si_context *)ctx;
++   for (unsigned i = 0; i < ARRAY_SIZE(sctx->samplers); i++)
++      for (unsigned j = 0; j < SI_NUM_SAMPLERS; j++)
++         if (sctx->samplers[i].sampler_states[j] == state)
++            sctx->samplers[i].sampler_states[j] = NULL;
+    free(state);
+ }
+ 

@@ -9,7 +9,7 @@ the_renderer() { # CARD, what `start` wrote about an AMD card: sets renderer_nam
         settings=(RWA_ZINK=any)
     else
         renderer_name=malum_gpud
-        settings=(AC_WINDFALL_CARD="$1" AC_WINDFALL_HEAP_MB=8 AC_WINDFALL_HIGH_MB=4096
+        settings=(AC_WINDFALL_CARD="$1" AC_WINDFALL_HEAP_MB=8 AC_WINDFALL_HIGH_MB="${AC_WINDFALL_HIGH_MB:-65536}" AC_WINDFALL_HIGH_STEP_MB=256
             AC_WINDFALL_GTT_MB="${AC_WINDFALL_GTT_MB:-160}" AC_WINDFALL_GTT_STEP_MB=16 RWA_RADEONSI=/dev/null)
     fi
 }

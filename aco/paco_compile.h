@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-/* The GPU family to compile for: PACO_GFX8 (the default), PACO_GFX10, PACO_GFX11, PACO_GFX12, PACO_SM86 or PACO_SM120. Once per process, before anything else here. */
+/* The GPU family to compile for: PACO_GFX8 (the default), PACO_GFX10, PACO_GFX10_1, PACO_GFX11, PACO_GFX12, PACO_SM86 or PACO_SM120. Once per process, before anything else here. */
 void paco_set_gfx(uint32_t gfx);
 
 /* The most that a byte offset can be: base + the sum of per[i] * (threadgroups along i - 1) */

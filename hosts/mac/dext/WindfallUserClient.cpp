@@ -5,6 +5,7 @@
 #include <PCIDriverKit/PCIDriverKit.h>
 
 #include "WindfallDriver.h"
+#include "WindfallMetalEntry.h"
 #include "WindfallUserClient.h"
 
 struct WindfallUserClient_IVars {
@@ -26,7 +27,8 @@ void WindfallUserClient::free() {
 kern_return_t IMPL(WindfallUserClient, Start) {
     kern_return_t r = Start(provider, SUPERDISPATCH);
     if (r) return r;
-    ivars->driver = OSDynamicCast(WindfallDriver, provider);
+    WindfallMetalEntry *const entry = OSDynamicCast(WindfallMetalEntry, provider); // Metal's plug-in opens this one
+    ivars->driver = OSDynamicCast(WindfallDriver, entry ? entry->Driver() : provider);
     if (!ivars->driver) return kIOReturnBadArgument;
     ivars->driver->retain();
     // A queue of its own: one client's WAIT must not hold up the others

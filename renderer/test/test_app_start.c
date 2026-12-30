@@ -97,6 +97,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "--spare")) {
         const uint32_t id = spare_wait(atoi(argv[2]));
         if (getenv("TEST_SPARE")) spare_again(argv[0], id);
+        if (is("TEST_CACHE", "own")) return id == 77 && open_files() == 0 && !getenv("RWA_RADEONSI") && !getenv("MALUM_APP_SOFTWARE") ? 72 : 73;
         return id == 77 && open_files() == 0 && is("TEST_CACHE", "card") ? 70 : 71;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -155,8 +156,20 @@ int main(int argc, char **argv) {
     start_spares("/proc/self/exe");
     close(waiting[0]);
     expect("the daemon is gone: the waiting renderer ends", wait(&st) > 0 && WIFEXITED(st) && !WEXITSTATUS(st));
-    waiting_count = 0;
+    /* the Pi 5: the daemon is the card's build itself */
     unsetenv("MALUM_APP_CARD");
+    setenv("TEST_CACHE", "own", 1);
+    waiting_count = -1;
+    start_spares("/proc/self/exe");
+    expect("no other build for the card, and no number: none waits", !waiting_count && start(surface) == 10);
+    setenv("MALUM_APP_SPARES", "1", 1);
+    waiting_count = -1;
+    start_spares("/proc/self/exe");
+    expect("... with a number: the daemon's own build waits, in its settings", start(surface) == 72);
+    if (waiting[0] >= 0) close(waiting[0]), wait(&st);
+    waiting_count = 0;
+    unsetenv("MALUM_APP_SPARES");
+    unsetenv("TEST_CACHE");
     retries(surface);
     printf("%s\n", fails ? "FAILED" : "all pass");
     return fails != 0;

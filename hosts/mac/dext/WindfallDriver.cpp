@@ -14,6 +14,7 @@
 
 #include "WindfallDriver.h"
 #include "accel.hpp"
+#include "metal_entry.hpp"
 
 using namespace windfall::mac;
 
@@ -26,6 +27,7 @@ struct WindfallDriver_IVars {
     IOBufferMemoryDescriptor *hostMemory;
     IOMemoryDescriptor *hostView; // the part of hostMemory that is the host window
     IODMACommand *hostDma;
+    MetalEntry metal;
     Accel accel;
 };
 
@@ -138,7 +140,8 @@ bool WindfallDriver::init() {
     ivars = IONewZero(WindfallDriver_IVars, 1);
     if (!ivars) return false;
     ivars->lock = IOLockAlloc();
-    return ivars->lock != nullptr;
+    ivars->metal.lock = IOLockAlloc();
+    return ivars->lock && ivars->metal.lock;
 }
 
 void WindfallDriver::free() {
@@ -146,6 +149,7 @@ void WindfallDriver::free() {
         CloseCard();
         OSSafeReleaseNULL(ivars->pci);
         if (ivars->lock) IOLockFree(ivars->lock);
+        metal_entry_free(ivars->metal);
     }
     IOSafeDeleteNULL(ivars, WindfallDriver_IVars, 1);
     super::free();
@@ -268,6 +272,7 @@ kern_return_t IMPL(WindfallDriver, Stop) {
     ivars->accel.gone = true;
     if (pci) set_command(pci, 0, kIOPCICommandBusMaster); // before the host window goes back to macOS
     CloseCard();
+    metal_entry(this, ivars->metal, false, nullptr); // it holds on to the driver
     if (pci) pci->Close(this, 0); // released in free(): a client's last WAIT may still look at it
     return Stop(provider, SUPERDISPATCH);
 }
@@ -305,8 +310,11 @@ kern_return_t IMPL(WindfallDriver, NewUserClient) {
 
 kern_return_t WindfallDriver::Call(const void *client, uint64_t selector, IOUserClientMethodArguments *args) {
     OSData *const data = args->structureInput;
-    return call(ivars->accel, client, selector, args->scalarInput, args->scalarInputCount, args->scalarOutput,
-                &args->scalarOutputCount, data ? data->getBytesNoCopy() : nullptr, data ? data->getLength() : 0);
+    Accel &a = ivars->accel;
+    const Result r = call(a, client, selector, args->scalarInput, args->scalarInputCount, args->scalarOutput,
+                          &args->scalarOutputCount, data ? data->getBytesNoCopy() : nullptr, data ? data->getLength() : 0);
+    metal_entry(this, ivars->metal, a.ready && !a.gone, model(a.device, a.revision)); // the card may have started or stopped
+    return r;
 }
 
 void WindfallDriver::Closed(const void *client) { client_closed(ivars->accel, client); }

@@ -163,9 +163,9 @@ uint64_t Compute::range(uint64_t size) {
     for (uint64_t i = 0; i < size; i += kHugePage) space_->table(12, at + i);
     return at;
 }
-void Compute::point(uint64_t address, uint64_t physical, uint64_t size, uint64_t was) {
+void Compute::point(uint64_t address, uint64_t physical, uint64_t size, uint64_t was, bool write) {
     for (uint64_t i = 0; i < std::max(size, was); i += kPage) {
-        if (i < size) space_->map(address + i, physical + i, false, AddressSpace::kHost | AddressSpace::kReadOnly);
+        if (i < size) space_->map(address + i, physical + i, false, AddressSpace::kHost | (write ? 0u : uint32_t(AddressSpace::kReadOnly)));
         else vram_wr64(space_->table(12, address + i) + ((address + i) >> 12 & 511) * 8, 0);
     }
     flush_tlb();

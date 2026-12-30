@@ -51,7 +51,7 @@ struct aval {
    nir_def *m[MAX_AGG];   /* AV_AGG members */
    unsigned nm;
    unsigned res;          /* buffer / texture / sampler slot */
-   nir_def *offset;       /* AV_PTR_* byte offset (32-bit; 64-bit into buffers with g_wide; AV_PTR_ADDR: signed 32-bit) */
+   nir_def *offset;       /* AV_PTR_* byte offset (32-bit; 64-bit into buffers with t_wide; AV_PTR_ADDR: signed 32-bit) */
    nir_def *nn;           /* AV_PTR_* that may be null (a select / phi with a null side): 1-bit
                            * "not null"; loads through it read 0 when null. NULL = never null */
    nir_variable *priv;    /* AV_PTR_PRIV: the uint[] variable backing the alloca */
@@ -279,12 +279,12 @@ md_find(LLVMValueRef *ops, unsigned n, const char *key)
 /* The function being translated uses the upper halves of 64-bit integers (uses_int64): they stay
  * 64-bit values and lower_int64() splits them at the end. Per thread: shaders compile in parallel. */
 static _Thread_local bool t_int64;
-static bool g_wide; /* see mf_air_wide_offsets */
+static _Thread_local bool t_wide; /* see mf_air_wide_offsets */
 /* the size of a pointer's byte offset, and a constant one */
 static unsigned
 off_bits(enum aval_kind kind)
 {
-   return g_wide && (kind == AV_PTR_SSBO || kind == AV_PTR_UBO) ? 64 : 32;
+   return t_wide && (kind == AV_PTR_SSBO || kind == AV_PTR_UBO) ? 64 : 32;
 }
 static nir_def *
 off_imm(nir_builder *b, enum aval_kind kind, int64_t x)
@@ -298,7 +298,7 @@ static bool g_global_size; /* see mf_air_global_size */
 static bool g_barrier_flags; /* see mf_air_barrier_flags */
 static bool g_constant_tables; /* see mf_air_constant_tables */
 static uint32_t g_private_words = UINT32_MAX; /* see mf_air_private_words */
-static bool g_no_matrix_unroll; /* see mf_air_matrix_unroll */
+static _Thread_local bool t_no_matrix_unroll; /* see mf_air_matrix_unroll */
 
 /* bfloat, or a vector of it: no GPU arithmetic here works on it, so its values are their 16 bits, an integer (see
  * bf_to_float) */
@@ -931,6 +931,90 @@ tile_thread(struct ctx *c, nir_def **pos, nir_def **ti)
    *ti = c->tile_ti;
 }
 
+/* A kernel's built-in value, by the kind of argument that asks for it ("air.thread_position_in_grid"). NULL: it isn't one */
+static nir_def *
+compute_builtin(struct ctx *c, const char *kind, LLVMTypeRef ty)
+{
+   nir_builder *b = &c->b;
+   if (!c->simd32 && !strcmp(kind, "air.thread_position_in_grid")) {
+      /* (a tile function's thread positions and indices: tile_thread, below - these generic
+       * branches used to come first and shadowed it, so tile functions ran row-major threads
+       * against 2x2 quads: 2z3 hardware run, tile_downsample_4/8, tile_average_luma(_quad),
+       * qmap_t) */
+      return cast_compute_sysval(b, nir_load_global_invocation_id(b, 32), ty);
+   } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_threadgroup")) {
+      return cast_compute_sysval(b, nir_load_local_invocation_id(b), ty);
+   } else if (!strcmp(kind, "air.threadgroup_position_in_grid")) {
+      return cast_compute_sysval(b, nir_load_workgroup_id(b), ty);
+   } else if (!strcmp(kind, "air.threads_per_threadgroup") || !strcmp(kind, "air.dispatch_threads_per_threadgroup")) {
+      return cast_compute_sysval(b, nir_load_workgroup_size(b), ty);
+   } else if (!strcmp(kind, "air.threadgroups_per_grid")) {
+      return cast_compute_sysval(b, nir_load_num_workgroups(b), ty);
+   } else if (!strcmp(kind, "air.threads_per_grid")) {
+      nir_def *tpg = g_global_size ? nir_load_global_size(b, 32)
+                                   : nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b));
+      return cast_compute_sysval(b, tpg, ty);
+   } else if (!c->simd32 && !strcmp(kind, "air.thread_index_in_threadgroup")) {
+      return cast_compute_sysval(b, nir_load_local_invocation_index(b), ty);
+   } else if (c->simd32 && (!strcmp(kind, "air.thread_position_in_threadgroup") ||
+                            !strcmp(kind, "air.thread_index_in_threadgroup") ||
+                            !strcmp(kind, "air.thread_position_in_grid") ||
+                            !strcmp(kind, "air.quadgroup_index_in_threadgroup"))) {
+      /* a tile function: Apple's thread order (tile_thread) */
+      nir_def *pos, *ti, *v;
+      tile_thread(c, &pos, &ti);
+      if (!strcmp(kind, "air.thread_position_in_threadgroup"))
+         v = pos;
+      else if (!strcmp(kind, "air.thread_index_in_threadgroup"))
+         v = ti;
+      else if (!strcmp(kind, "air.quadgroup_index_in_threadgroup"))
+         v = nir_ushr_imm(b, ti, 2);
+      else
+         v = nir_iadd(b, nir_imul(b, nir_load_workgroup_id(b), nir_load_workgroup_size(b)), pos);
+      return cast_compute_sysval(b, v, ty);
+   } else if (c->simd32 && (!strcmp(kind, "air.simdgroup_index_in_threadgroup") ||
+                            !strcmp(kind, "air.simdgroups_per_threadgroup") ||
+                            !strcmp(kind, "air.thread_index_in_simdgroup") ||
+                            !strcmp(kind, "air.threads_per_simdgroup") ||
+                            !strcmp(kind, "air.thread_index_in_quadgroup"))) {
+      /* 32-wide SIMD-groups (emit_simd32_call): lane l of SIMD-group g = local invocation 32g + l */
+      nir_def *li = nir_load_local_invocation_index(b), *v;
+      if (!strcmp(kind, "air.simdgroup_index_in_threadgroup"))
+         v = nir_ushr_imm(b, li, 5);
+      else if (!strcmp(kind, "air.simdgroups_per_threadgroup")) {
+         nir_def *wg = nir_load_workgroup_size(b);
+         nir_def *nt = nir_imul(b, nir_imul(b, nir_channel(b, wg, 0), nir_channel(b, wg, 1)), nir_channel(b, wg, 2));
+         v = nir_ushr_imm(b, nir_iadd_imm(b, nt, 31), 5);
+      } else if (!strcmp(kind, "air.thread_index_in_simdgroup"))
+         v = nir_iand_imm(b, li, 31);
+      else if (!strcmp(kind, "air.threads_per_simdgroup"))
+         v = nir_imm_int(b, 32);
+      else
+         v = nir_iand_imm(b, li, 3);   /* thread_index_in_quadgroup */
+      return cast_compute_sysval(b, v, ty);
+   } else if (!strcmp(kind, "air.simdgroup_index_in_threadgroup")) {
+      return cast_compute_sysval(b, nir_load_subgroup_id(b), ty);
+   } else if (!strcmp(kind, "air.simdgroups_per_threadgroup")) {
+      return cast_compute_sysval(b, nir_load_num_subgroups(b), ty);
+   } else if (!strcmp(kind, "air.thread_index_in_simdgroup")) {
+      return cast_compute_sysval(b, nir_load_subgroup_invocation(b), ty);
+   } else if (!strcmp(kind, "air.thread_index_in_quadgroup")) {
+      /* quadgroups are lanes 4q..4q+3 of a SIMD-group (the quad_* operations' lanes) */
+      return cast_compute_sysval(b, nir_iand_imm(b, nir_load_subgroup_invocation(b), 3), ty);
+   } else if (!strcmp(kind, "air.quadgroup_index_in_threadgroup")) {
+      nir_def *lane = nir_iadd(b, nir_imul(b, nir_load_subgroup_id(b), nir_load_subgroup_size(b)),
+                               nir_load_subgroup_invocation(b));
+      return cast_compute_sysval(b, nir_ushr_imm(b, lane, 2), ty);
+   } else if (!strcmp(kind, "air.threads_per_simdgroup")) {
+      return cast_compute_sysval(b, nir_load_subgroup_size(b), ty);
+   } else if (!strcmp(kind, "air.quadgroups_per_threadgroup")) {
+      nir_def *wg = nir_load_workgroup_size(b);
+      nir_def *nt = nir_imul(b, nir_imul(b, nir_channel(b, wg, 0), nir_channel(b, wg, 1)), nir_channel(b, wg, 2));
+      return cast_compute_sysval(b, nir_ushr_imm(b, nir_iadd_imm(b, nt, 3), 2), ty);
+   }
+   return NULL;
+}
+
 static void
 bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
 {
@@ -957,6 +1041,7 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
       if (n < 2)
          continue;
       const unsigned argi = (unsigned)md_int(ops[0], -1);
+      nir_def *builtin;
       /* a predicated argument exists only when its predicate is true; when
        * absent its uses were dead-code eliminated */
       const int present = fc_predicate(c, ops, &n, 1);
@@ -1181,78 +1266,8 @@ bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md)
          new_val(c, arg, AV_VALUE)->def = nir_load_base_instance(b);
       } else if (!strcmp(kind, "air.base_vertex")) {
          new_val(c, arg, AV_VALUE)->def = nir_load_base_vertex(b);
-      } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_grid")) {
-         /* (a tile function's thread positions and indices: tile_thread, below - these generic
-          * branches used to come first and shadowed it, so tile functions ran row-major threads
-          * against 2x2 quads: 2z3 hardware run, tile_downsample_4/8, tile_average_luma(_quad),
-          * qmap_t) */
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_global_invocation_id(b, 32), ty);
-      } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_threadgroup")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_local_invocation_id(b), ty);
-      } else if (!strcmp(kind, "air.threadgroup_position_in_grid")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_workgroup_id(b), ty);
-      } else if (!strcmp(kind, "air.threads_per_threadgroup")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_workgroup_size(b), ty);
-      } else if (!strcmp(kind, "air.threadgroups_per_grid")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_num_workgroups(b), ty);
-      } else if (!strcmp(kind, "air.threads_per_grid")) {
-         nir_def *tpg = g_global_size ? nir_load_global_size(b, 32)
-                                      : nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b));
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, tpg, ty);
-      } else if (!c->simd32 && !strcmp(kind, "air.thread_index_in_threadgroup")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_local_invocation_index(b), ty);
-      } else if (c->simd32 && (!strcmp(kind, "air.thread_position_in_threadgroup") ||
-                               !strcmp(kind, "air.thread_index_in_threadgroup") ||
-                               !strcmp(kind, "air.thread_position_in_grid") ||
-                               !strcmp(kind, "air.quadgroup_index_in_threadgroup"))) {
-         /* a tile function: Apple's thread order (tile_thread) */
-         nir_def *pos, *ti, *v;
-         tile_thread(c, &pos, &ti);
-         if (!strcmp(kind, "air.thread_position_in_threadgroup"))
-            v = pos;
-         else if (!strcmp(kind, "air.thread_index_in_threadgroup"))
-            v = ti;
-         else if (!strcmp(kind, "air.quadgroup_index_in_threadgroup"))
-            v = nir_ushr_imm(b, ti, 2);
-         else
-            v = nir_iadd(b, nir_imul(b, nir_load_workgroup_id(b), nir_load_workgroup_size(b)), pos);
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, v, ty);
-      } else if (c->simd32 && (!strcmp(kind, "air.simdgroup_index_in_threadgroup") ||
-                               !strcmp(kind, "air.simdgroups_per_threadgroup") ||
-                               !strcmp(kind, "air.thread_index_in_simdgroup") ||
-                               !strcmp(kind, "air.threads_per_simdgroup") ||
-                               !strcmp(kind, "air.thread_index_in_quadgroup"))) {
-         /* 32-wide SIMD-groups (emit_simd32_call): lane l of SIMD-group g = local invocation 32g + l */
-         nir_def *li = nir_load_local_invocation_index(b), *v;
-         if (!strcmp(kind, "air.simdgroup_index_in_threadgroup"))
-            v = nir_ushr_imm(b, li, 5);
-         else if (!strcmp(kind, "air.simdgroups_per_threadgroup")) {
-            nir_def *wg = nir_load_workgroup_size(b);
-            nir_def *nt = nir_imul(b, nir_imul(b, nir_channel(b, wg, 0), nir_channel(b, wg, 1)), nir_channel(b, wg, 2));
-            v = nir_ushr_imm(b, nir_iadd_imm(b, nt, 31), 5);
-         } else if (!strcmp(kind, "air.thread_index_in_simdgroup"))
-            v = nir_iand_imm(b, li, 31);
-         else if (!strcmp(kind, "air.threads_per_simdgroup"))
-            v = nir_imm_int(b, 32);
-         else
-            v = nir_iand_imm(b, li, 3);   /* thread_index_in_quadgroup */
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, v, ty);
-      } else if (!strcmp(kind, "air.simdgroup_index_in_threadgroup")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_subgroup_id(b), ty);
-      } else if (!strcmp(kind, "air.simdgroups_per_threadgroup")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_num_subgroups(b), ty);
-      } else if (!strcmp(kind, "air.thread_index_in_simdgroup")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_subgroup_invocation(b), ty);
-      } else if (!strcmp(kind, "air.thread_index_in_quadgroup")) {
-         /* quadgroups are lanes 4q..4q+3 of a SIMD-group (the quad_* operations' lanes) */
-         new_val(c, arg, AV_VALUE)->def =
-            cast_compute_sysval(b, nir_iand_imm(b, nir_load_subgroup_invocation(b), 3), ty);
-      } else if (!strcmp(kind, "air.quadgroup_index_in_threadgroup")) {
-         nir_def *lane = nir_iadd(b, nir_imul(b, nir_load_subgroup_id(b), nir_load_subgroup_size(b)),
-                                  nir_load_subgroup_invocation(b));
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_ushr_imm(b, lane, 2), ty);
-      } else if (!strcmp(kind, "air.threads_per_simdgroup")) {
-         new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_subgroup_size(b), ty);
+      } else if ((builtin = compute_builtin(c, kind, ty))) {
+         new_val(c, arg, AV_VALUE)->def = builtin;
       } else if (!strcmp(kind, "air.imageblock")) {
          /* Explicit compute imageblocks map to threadgroup shared memory.
           * Implicit imageblocks belong to TBDR tile shaders (not programmable on V3D)
@@ -3511,7 +3526,8 @@ s32_uniform(struct ctx *c, LLVMValueRef v, LLVMValueRef *stack, unsigned depth)
       LLVMValueRef callee = LLVMGetCalledValue(v);
       size_t len = 0;
       const char *nm = callee ? LLVMGetValueName2(callee, &len) : NULL;
-      return nm && starts(nm, "air.get_simdgroup_size.");
+      return nm && (starts(nm, "air.get_simdgroup_size.") || starts(nm, "air.get_group_id.") || starts(nm, "air.get_num_groups.") ||
+                    starts(nm, "air.get_local_size.") || starts(nm, "air.get_global_size."));
    }
    case LLVMAdd: case LLVMFAdd: case LLVMSub: case LLVMFSub: case LLVMMul: case LLVMFMul:
    case LLVMUDiv: case LLVMSDiv: case LLVMFDiv: case LLVMURem: case LLVMSRem: case LLVMFRem:
@@ -4978,6 +4994,46 @@ precise_div(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, plain, q, nir_fmul(b, x, nir_frcp(b, y)));
 }
 
+/* Built-in values declared outside a function (uint3 at [[thread_position_in_grid]]; Metal 3.1): each use is a call,
+ * air.get_global_id.i32(dimension), or without a dimension for those with one component. */
+static bool
+emit_builtin_call(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nargs)
+{
+   static const struct {
+      const char *call, *kind;
+   } renamed[] = {
+      {"global_id", "air.thread_position_in_grid"},
+      {"local_id", "air.thread_position_in_threadgroup"},
+      {"local_linear_id", "air.thread_index_in_threadgroup"},
+      {"group_id", "air.threadgroup_position_in_grid"},
+      {"global_size", "air.threads_per_grid"},
+      {"local_size", "air.threads_per_threadgroup"},
+      {"num_groups", "air.threadgroups_per_grid"},
+   };
+   name += strlen("air.get_");
+   const char *dot = strchr(name, '.');
+   char kind[64];
+   if (!dot || nargs > 1 || snprintf(kind, sizeof(kind), "air.%.*s", (int)(dot - name), name) >= (int)sizeof(kind))
+      return false;
+   for (unsigned i = 0; i < ARRAY_SIZE(renamed); i++)
+      if (!strcmp(kind + 4, renamed[i].call))
+         strcpy(kind, renamed[i].kind);
+   nir_builder *b = &c->b;
+   LLVMTypeRef ty = LLVMTypeOf(inst);
+   if (LLVMGetTypeKind(ty) != LLVMIntegerTypeKind)
+      return false;
+   LLVMTypeRef vec = nargs ? LLVMVectorType(ty, 3) : ty;
+   nir_def *v = compute_builtin(c, kind, vec);
+   if (!v || v->num_components != (nargs ? 3 : 1))
+      return false;
+   if (strstr(kind, "simdgroup") || strstr(kind, "quadgroup"))
+      c->has_subgroups = true;
+   if (nargs)
+      v = nir_vector_extract(b, v, nir_u2u32(b, getd(c, LLVMGetOperand(inst, 0))));
+   set_def(c, inst, v);
+   return true;
+}
+
 static void
 emit_call(struct ctx *c, LLVMValueRef inst)
 {
@@ -5055,6 +5111,8 @@ emit_call(struct ctx *c, LLVMValueRef inst)
       emit_sgmat_call(c, inst, name, nargs);
       return;
    }
+   if (starts(name, "air.get_") && emit_builtin_call(c, inst, name, nargs))
+      return;
    if (starts(name, "air.windfall_matmul16")) {
       emit_wave_matmul(c, inst, name, nargs);
       return;
@@ -7249,13 +7307,13 @@ unresolved_calls(struct ctx *c)
 void
 mf_air_matrix_unroll(bool on)
 {
-   g_no_matrix_unroll = !on;
+   t_no_matrix_unroll = !on;
 }
 
 int
 mf_air_matrix_unroll_enabled(void)
 {
-   return !g_no_matrix_unroll;
+   return !t_no_matrix_unroll;
 }
 
 void
@@ -7276,7 +7334,7 @@ mf_air_keep_int64(bool keep)
 void
 mf_air_wide_offsets(bool on)
 {
-   g_wide = on;
+   t_wide = on;
 }
 
 void
@@ -7730,7 +7788,7 @@ mf_air_to_nir_linked(struct mf_device *dev, const void *bitcode, size_t size, co
             c.simd32 = true;
       }
    }
-   t_int64 = g_wide || uses_int64(fn);
+   t_int64 = t_wide || uses_int64(fn);
    bind_args(&c, fn, md[2]);
    if (!c.failed && LLVMGetTypeKind(ret) != LLVMVoidTypeKind)
       make_outputs(&c, ret, md[1], &outs);

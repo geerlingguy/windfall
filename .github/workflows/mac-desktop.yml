@@ -4,13 +4,18 @@
 name: Mac desktop probe
 on:
   pull_request:
-    paths: ['hosts/mac-desktop/**', 'renderer/metal/**', '.github/workflows/mac-desktop.yml']
+    paths: ['hosts/mac-desktop/**', 'renderer/metal/**', '.github/workflows/mac-desktop.yml', '!**.md']
   workflow_dispatch:
+# A new push stops the checks of the one before it. See also closed.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.number || github.run_id }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   load:
     runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: hosts/mac-desktop/build.sh build/mac-desktop

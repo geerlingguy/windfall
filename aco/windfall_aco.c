@@ -99,7 +99,7 @@ static void
 usage(void)
 {
    fprintf(stderr, "usage: windfall-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes|copy_plane] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--aligned] [--wide] [--groups X,Y,Z] [--nir] "
-                   "[--disasm] [--gfx 8|10|11|12|sm86|sm120] -o OUT.paco\n"
+                   "[--disasm] [--gfx 8|10|10.1|11|12|sm86|sm120] -o OUT.paco\n"
                    "       windfall-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
    exit(2);
 }
@@ -144,10 +144,14 @@ main(int argc, char **argv)
          out = argv[++i];
       else if (!strcmp(argv[i], "--gfx") && i + 1 < argc) {
          const char *gfx = argv[++i];
-         if (strcmp(gfx, "8") && strcmp(gfx, "10") && strcmp(gfx, "11") && strcmp(gfx, "12") && strcmp(gfx, "sm86") &&
-             strcmp(gfx, "sm120"))
+         const uint32_t known[] = {PACO_GFX8, PACO_GFX10, PACO_GFX10_1, PACO_GFX11, PACO_GFX12, PACO_SM86, PACO_SM120};
+         const unsigned count = sizeof(known) / sizeof(known[0]);
+         unsigned n = 0;
+         while (n < count && strcmp(gfx, paco_gfx_name(known[n])))
+            n++;
+         if (n == count)
             usage();
-         paco_set_gfx(!strcmp(gfx, "sm86") ? PACO_SM86 : !strcmp(gfx, "sm120") ? PACO_SM120 : (uint32_t)atoi(gfx));
+         paco_set_gfx(known[n]);
       } else if (!strcmp(argv[i], "--aligned"))
          g_aligned = ~0u;
       else if (!strcmp(argv[i], "--wide"))
@@ -222,9 +226,9 @@ main(int argc, char **argv)
       perror(out);
       return 1;
    }
-   printf("%s: %u dwords of GFX%u code, %u SGPRs, %u VGPRs, %u bytes threadgroup memory, scratch %u bytes/wave, "
+   printf("%s: %u dwords of GFX%s code, %u SGPRs, %u VGPRs, %u bytes threadgroup memory, scratch %u bytes/wave, "
           "RSRC1 0x%08x RSRC2 0x%08x, buffers 0x%x, writes 0x%x%s%s%s\n",
-          out, k.h.code_dw, k.h.gfx, k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes, k.h.scratch_bytes_per_wave, k.h.rsrc1,
+          out, k.h.code_dw, paco_gfx_name(k.h.gfx), k.h.num_sgprs, k.h.num_vgprs, k.h.lds_bytes, k.h.scratch_bytes_per_wave, k.h.rsrc1,
           k.h.rsrc2, k.h.buffer_mask, k.h.write_mask, k.loads_addresses ? ", follows addresses" : "",
           k.stores_addresses ? ", writes through addresses" : "",
           k.texture_handles ? ", textures from memory" : "");

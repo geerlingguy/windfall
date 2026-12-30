@@ -93,7 +93,7 @@
 <div id="charts"></div>
 <h2 id="results">All results</h2>
 <div class="scroll"><table id="table"></table></div>
-<p class="note">Llama and Qwen4: prompt processing / text generation, in tokens per second. Empty: not measured. Qwen4 results with * are being rechecked, because a driver bug may have fed the model wrong weights (<a href="https://github.com/geerlingguy/windfall/issues/382">issue 382</a>).</p>
+<p class="note">Llama, Qwen4 and Qwen3-Next: prompt processing / text generation, in tokens per second. Empty: not measured. Qwen4 results with * are being rechecked, because a driver bug may have fed the model wrong weights (<a href="https://github.com/geerlingguy/windfall/issues/382">issue 382</a>).</p>
 <h2 id="where-from" style="margin-top:36px">Where the numbers come from</h2>
 <ul class="sources" id="sources"></ul>
 </main>
@@ -121,11 +121,17 @@
       note: 'llama-bench, UD-Q4_K_M, 512-token prompt. Too big for most cards: the CPU runs the experts of 33 of 40 layers. Don\'t compare with IQ2_XXS.' },
     { key: 'qwen4q4_tg', title: 'Qwen4 35B A3B (Q4_K_M), Text Generation', unit: 'tokens/s',
       note: 'llama-bench, UD-Q4_K_M, 128 tokens, split between the card and the CPU like the prompt chart.' },
+    { key: 'qwen3next_pp', title: 'Qwen3-Next 80B A3B (IQ3_XXS), Prompt Processing', unit: 'tokens/s',
+      note: 'llama-bench, UD-IQ3_XXS (33 GB), 512-token prompt. Too big for the 32 GB Mac mini\'s GPU or the card: the layers are split over both. Without a card, the CPU helps.' },
+    { key: 'qwen3next_tg', title: 'Qwen3-Next 80B A3B (IQ3_XXS), Text Generation', unit: 'tokens/s',
+      note: 'llama-bench, UD-IQ3_XXS (33 GB), 128 tokens, split between the card and the Mac\'s own GPU like the prompt chart.' },
     { section: '3D / Gaming', id: '3d-gaming' },
     { key: 'godot', title: 'Godot Third-Person Shooter Demo', unit: 'fps',
       note: '1280x720 window, no vsync. One CPU core is the limit with AMD cards; with the RTX 3060 on the M4 Mac mini it is mostly the card.' },
     { key: 'vkquake', title: 'vkQuake', unit: 'fps',
       note: '1920x1080, full screen, no vsync. On the M4 mini, the RTX 3060 and A2000 drew straight to their own monitor (30 Hz). With the RTX PRO 6000, macOS allows two pictures per refresh of its 60 Hz monitor.' },
+    { key: 'blender', title: 'Blender Cycles Render', unit: 'samples per minute',
+      note: 'Blender 4.2.0, our own scene, 1920x1080, 128 samples, and the whole render in seconds. Cards need two changed lines in Cycles\' kernel source.' },
     { section: 'Video Acceleration', id: 'video-acceleration' },
     { key: 'h264_enc', title: '4K H.264 Encoding', unit: 'fps',
       note: 'ffmpeg, 3840x2160, 20 Mbit/s asked for. Cards and Macs use their video block through VideoToolbox, CPUs x264 (medium).' },
@@ -154,9 +160,9 @@
 
   // Every computer, in the order of "By system".
   var SYSTEMS = {
-    pi5: 'Raspberry Pi 5', altra: 'Ampere Altra', m4mini: 'M4 Mac mini',
+    pi5: 'Raspberry Pi 5', altra: 'Ampere Altra', m4mini: 'M4 Mac mini', m4both: 'with the M4 Mac mini\'s GPU',
     m6mini: 'M6 Mac mini', m5promini: 'M5 Pro Mac mini', m4promini: 'M4 Pro Mac mini', m2promini: 'M2 Pro Mac mini', m2mini: 'M2 Mac mini', m1mini: 'M1 Mac mini',
-    m5ultra: 'M5 Ultra Mac Studio', m3ultra: 'M3 Ultra Mac Studio', m2ultra: 'M2 Ultra Mac Studio', m1ultra: 'M1 Ultra Mac Studio'
+    m5ultra: 'M5 Ultra Mac Studio', m3ultra: 'M3 Ultra Mac Studio', m2ultra: 'M2 Ultra Mac Studio', m1ultra: 'M1 Ultra Mac Studio', m4max: 'M4 Max Mac Studio'
   };
 
   // One entry per card and system. Only measured results: leave out what wasn't run.
@@ -167,7 +173,7 @@
   var RECHECK = {
     qwen4iq2: {
       wrong: [],
-      check: ['RX 9070 XT m4mini', 'RX 9070 XT altra', 'RX 9070 XT pi5', 'PRO W7700 pi5', 'RX 6700 XT pi5', 'RTX PRO 6000 Max-Q altra',
+      check: ['RX 9070 XT altra', 'RX 9070 XT pi5', 'PRO W7700 pi5', 'RX 6700 XT pi5', 'RTX PRO 6000 Max-Q altra',
         'RTX PRO 6000 Max-Q m4mini', 'RTX 3060 pi5', 'RTX 3080 Ti pi5', 'RTX A4000 pi5']
     },
     qwen4q4: {
@@ -181,8 +187,12 @@
   var RESULTS = [
     { card: 'RX 9070 XT', system: 'm4mini', geekbench: 225756, gb: 548261,
       llama3b_pp: 2584.13, llama3b_tg: 199.39, llama1b_pp: 7535.85, llama1b_tg: 300.51,
-      qwen4iq2_pp: 1352.87, qwen4iq2_tg: 97.20, godot: 79, vkquake: 95,
-      source: '2026-12-27 and 28, in a USB4 dock, Windfall 63c0f52 for llama.cpp.' },
+      qwen4iq2_pp: 1310.23, qwen4iq2_tg: 95.80, godot: 79, vkquake: 95, blender: [1252, '6.1 s'],
+      h264_enc: 124.4, hevc_enc: 78.1, h264_dec: 94.6, hevc_dec: 94.7,
+      source: '2026-12-27 and 28, in a USB4 dock, Windfall 63c0f52 for Llama. Qwen4 on 2026-12-30 (952bfca), with GGML_METAL_BF16=1; the first run of a series sometimes reads prompts at only 1044. Video on 2026-12-30 (10d8b7d), with ffmpeg 9.1. Blender on 2026-12-30 with a test build of Windfall with PRs 416 and 424 (7d505ec).' },
+    { card: 'RX 9070 XT', system: 'm4both',
+      qwen3next_pp: 464.73, qwen3next_tg: 41.44,
+      source: '2026-12-30, in a USB4 dock, Windfall 952bfca, GGML_METAL_BF16=1, 23 of 49 layers on the card. A prompt of 2048 tokens: 563 tokens/s. The larger Q3_K_M (38 GB) runs too: 403 and 35.4.' },
     { card: 'RX 9070 XT', system: 'altra', geekbench: 161493, gb: 554977,
       llama3b_pp: 2598.04, llama3b_tg: 190.36, llama1b_pp: 7539.11, llama1b_tg: 282.30,
       qwen4iq2_pp: 1431.69, qwen4iq2_tg: 88.89, qwen4q4_pp: 124.63, qwen4q4_tg: 18.41,
@@ -249,9 +259,9 @@
     { card: 'RTX A4000', system: 'altra', geekbench: 109244, gb: 558872,
       llama3b_pp: 2480.47, llama3b_tg: 138.15, llama1b_pp: 6398.33, llama1b_tg: 213.80,
       qwen4iq2_pp: [585.98, 'best of 2 runs'], qwen4iq2_tg: [45.51, 'best of 2 runs'], qwen4q4_pp: [121.38, 'best of 2 runs'], qwen4q4_tg: [18.69, 'best of 2 runs'],
-      godot: 16, vkquake: [118.9, '120 fps limit'],
+      godot: 16, vkquake: [118.9, '120 fps limit'], blender: [280, '27.4 s'],
       h264_enc: 79.3, hevc_enc: 71.3, h264_dec: 98.2, hevc_dec: 144.7,
-      source: '16 GB, 2026-12-29, PCIe Gen 4 x16, Windfall 2d62a9b, clocks held high, GGML_METAL_NVIDIA=1. The card runs Llama at its 140 W limit. Qwen4 again on 2026-12-30 with Windfall PR 379 (06565bf), after a check of its text. IQ2_XXS with its per-layer embeddings on the CPU and GGML_METAL_BF16=1; the other run gave 322.54 tokens/s for prompts and 42.67 for text, cause unknown. Q4_K_M with -ncmoe 33 -t 24; the other run gave 104.65 and 18.31. Godot ran once.' },
+      source: '16 GB, 2026-12-29, PCIe Gen 4 x16, Windfall 2d62a9b, clocks held high, GGML_METAL_NVIDIA=1. The card runs Llama at its 140 W limit. Qwen4 again on 2026-12-30 with Windfall PR 379 (06565bf), after a check of its text. IQ2_XXS with its per-layer embeddings on the CPU and GGML_METAL_BF16=1; the other run gave 322.54 tokens/s for prompts and 42.67 for text, cause unknown. Q4_K_M with -ncmoe 33 -t 24; the other run gave 104.65 and 18.31. Godot ran once. Blender on 2026-12-30 with PRs 397 and 426; its first start took 60 s, with compiling.' },
     { card: 'RTX A2000', system: 'altra', geekbench: 70070, gb: 558718,
       llama3b_pp: 1201.71, llama3b_tg: 95.73, llama1b_pp: 3183.37, llama1b_tg: 151.20,
       qwen4q4_pp: 96.82, qwen4q4_tg: 17.03, godot: 15, vkquake: [117.2, '120 fps limit'],
@@ -261,6 +271,9 @@
       llama3b_pp: 1209.5, llama3b_tg: 97.7, llama1b_pp: 3232.6, llama1b_tg: 152.7,
       qwen4iq2_pp: 310.35, qwen4iq2_tg: 32.73, godot: 92, vkquake: 254,
       source: '12 GB, 2026-12-30, in a USB4 dock, Windfall PR 358, clocks held high, GGML_METAL_NVIDIA=1. The card runs Llama at its 70 W limit. vkQuake reaches 183 fps in a window with PR 377. Qwen4 with PR 379 (06565bf) and GGML_METAL_BF16=1 (without it 304 and 21.9), its per-layer embeddings on the Mac\'s CPU because the model needs more than 12 GB.' },
+    { card: 'RTX A2000', system: 'm4both',
+      qwen3next_pp: 259.40, qwen3next_tg: 27.96,
+      source: '12 GB, 2026-12-30, in a USB4 dock, Windfall PR 379 (06565bf), clocks held high, GGML_METAL_NVIDIA=1, GGML_METAL_BF16=1, 16 of 49 layers on the card. A prompt of 2048 tokens: 389 tokens/s.' },
     { card: 'RTX A2000', system: 'pi5', geekbench: 61830, gb: 555409,
       llama3b_pp: 1185.3, llama3b_tg: 89.1, llama1b_pp: 3070, llama1b_tg: 132.3, godot: 9, vkquake: 72,
       h264_enc: 35.1, hevc_enc: 35.5, h264_dec: 38.7, hevc_dec: 42.8,
@@ -284,15 +297,17 @@
       source: '4 GB card, 2026-12-22, PCIe Gen 3 x1, Windfall bf3a2c6.' },
     { card: 'Built-in GPU', system: 'm4mini', geekbench: 55821, gb: 548253,
       llama3b_pp: 555.12, llama3b_tg: 45.92, llama1b_pp: 1670.58, llama1b_tg: 71.94,
-      qwen4iq2_pp: 369.05, qwen4iq2_tg: 31.92, godot: 100, vkquake: 211,
+      qwen4iq2_pp: 369.05, qwen4iq2_tg: 31.92, qwen3next_pp: [107.67, 'with the CPU'], qwen3next_tg: [20.37, 'with the CPU'], godot: 100, vkquake: 211, blender: [1135, '6.8 s'],
       h264_enc: 60.5, hevc_enc: 57.9, h264_dec: 150.3, hevc_dec: 157.2,
-      source: 'The M4\'s 10-core GPU, 2026-12-27 and 28, stock macOS 27.2.1, 32 GB. Video on 2026-12-29 with ffmpeg 9.1. With `-prio_speed 1` it encodes HEVC at 101.5 fps, and H.264 no faster.' },
+      source: 'The M4\'s 10-core GPU, 2026-12-27 and 28, stock macOS 27.2.1, 32 GB. Video on 2026-12-29 with ffmpeg 9.1. With `-prio_speed 1` it encodes HEVC at 101.5 fps, and H.264 no faster. Qwen3-Next on 2026-12-30 runs out of memory on the GPU alone. Prompts: the experts of 24 layers on the CPU (108, varies by 25; 18.7 for text). Text: 28 layers on the GPU (82 for prompts). Blender on 2026-12-30 with its defaults for Apple GPUs: optimized kernels, and hardware ray tracing left to Blender.' },
     { card: 'Built-in GPU', system: 'pi5', geekbench: 219, hevc_dec: 115.3,
       source: 'The Pi\'s V3D, from the "macOS on Pi 5" project. Video on 2026-12-29 in Debian 13 with ffmpeg 7.1.6; 171 fps without copying the pictures back.' },
     { card: 'Built-in CPU', system: 'altra',
       llama3b_pp: 377.1, llama3b_tg: 29.1, llama1b_pp: 1439.6, llama1b_tg: 42.6, qwen4q4_pp: 5.0, qwen4q4_tg: 8.3,
-      h264_enc: 69.1, hevc_enc: 19.5, h264_dec: 390.1, hevc_dec: 178.9,
-      source: '32 threads of the Altra Max M128, 2026-12-21 and 22. Steps that llama.cpp runs on one thread hold back its Qwen4 prompts. Video on 2026-12-29 in Ubuntu 26.04 with all 128 cores, ffmpeg 8.0.1; faster presets reach 104.3 fps (x264 veryfast) and 40.7 fps (x265 superfast).' },
+      h264_enc: 69.1, hevc_enc: 19.5, h264_dec: 390.1, hevc_dec: 178.9, blender: [1397, '5.5 s'],
+      source: '32 threads of the Altra Max M128, 2026-12-21 and 22. Steps that llama.cpp runs on one thread hold back its Qwen4 prompts. Video on 2026-12-29 in Ubuntu 26.04 with all 128 cores, ffmpeg 8.0.1; faster presets reach 104.3 fps (x264 veryfast) and 40.7 fps (x265 superfast). Blender on 2026-12-30 in macOS, on all 128 cores.' },
+    { card: 'Built-in CPU', system: 'm4mini', blender: [183, '42.0 s'],
+      source: 'The M4\'s 10 cores, 2026-12-30, macOS 27.2.1. With Cycles\' light tree, which the cards don\'t have, about 52 s.' },
     { card: 'Built-in CPU', system: 'pi5', llama3b_pp: 33.53, llama3b_tg: 5.46, llama1b_pp: 55.59, llama1b_tg: 8.74,
       h264_enc: 7.3, hevc_enc: 3.5, h264_dec: 66.0, hevc_dec: 48.8,
       source: '4 threads of the 8 GB Pi 5, 2026-12-28, in macOS with llama.cpp 0e66caddc and no layers on the card. Video on 2026-12-29 in macOS 27.2.1 with ffmpeg 9.1, 2.4 GHz throughout and no overclock; faster presets reach 14.6 fps (x264 veryfast) and 6.7 fps (x265 superfast).' },
@@ -301,6 +316,10 @@
       qwen4iq2_pp: 3382.68, qwen4iq2_tg: 109.45, qwen4q4_pp: [3274.15, 'all on the GPU'], qwen4q4_tg: [102.62, 'all on the GPU'],
       h264_enc: 266.8, hevc_enc: 256.1, h264_dec: 236.3, hevc_dec: 225.9,
       source: '80-core GPU, 256 GB, 2026-12-29, stock macOS 27.2.1 without a display, llama.cpp 3e09b63 and ffmpeg 9.1, with mac-bench.sh. Another Geekbench run scored 354,808. Geekbench\'s averages are 345,404 for the 80-core GPU and 333,629 for the 64-core one.' },
+    { card: 'Built-in GPU', system: 'm4max', blender: [3919, '2.0 s'],
+      source: '40-core GPU, 64 GB, 2026-12-30, macOS 26.7.3, with Blender\'s defaults for Apple GPUs.' },
+    { card: 'Built-in CPU', system: 'm4max', blender: [325, '23.6 s'],
+      source: '16 cores, 12 of them performance cores, 2026-12-30, macOS 26.7.3.' },
     // For reference, not runs with Windfall: averages of the results people uploaded to Geekbench, and llama-bench runs from github.com/geerlingguy/ai-benchmarks.
     { card: 'Built-in GPU', system: 'm3ultra', geekbench: [247422, 'average'], smaller: 224474,
       llama3b_pp: 3334.43, llama3b_tg: 154.60,
@@ -586,8 +605,8 @@
         td.appendChild(a);
       }],
       ['Llama 3.2 3B', pair('llama3b')], ['Llama 3.2 1B', pair('llama1b')],
-      ['Qwen4 IQ2_XXS', pair('qwen4iq2')], ['Qwen4 Q4_K_M', pair('qwen4q4')],
-      ['Godot, fps', plain('godot')], ['vkQuake, fps', plain('vkquake')],
+      ['Qwen4 IQ2_XXS', pair('qwen4iq2')], ['Qwen4 Q4_K_M', pair('qwen4q4')], ['Qwen3-Next IQ3_XXS', pair('qwen3next')],
+      ['Godot, fps', plain('godot')], ['vkQuake, fps', plain('vkquake')], ['Blender, samples/min', plain('blender')],
       ['4K H.264, encode / decode fps', pair('h264', '_enc', '_dec')], ['4K HEVC, encode / decode fps', pair('hevc', '_enc', '_dec')]
     ];
     columns.forEach(function (c) { var th = el('th', null, c[0]); th.scope = 'col'; head.appendChild(th); });

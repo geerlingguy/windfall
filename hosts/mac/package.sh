@@ -14,16 +14,21 @@ mkdir -p "$OUT"
 "$PROJECT/amdgpu/build.sh" mac "$OUT/windfall-amdgpu"
 "$PROJECT/nvidia/build.sh" mac "$OUT/windfall-nvidia"
 "$PROJECT/aco/build.sh"
-"$PROJECT/metal/build.sh"
+WINDFALL_METAL_ARM64E=no "$PROJECT/metal/build.sh"
 cp -R "$PROJECT/build/mac/Windfall.app" "$PROJECT/build/windfall-metal/WindfallMetal.bundle" "$OUT/"
 xcrun clang -arch arm64 -arch arm64e -mmacosx-version-min=26.0 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -I"$PROJECT/include" \
     -framework Foundation -framework IOKit -framework Metal -framework QuartzCore -install_name @rpath/windfall-metal-devices.dylib \
     "$HERE/metal_devices.m" -o "$OUT/windfall-metal-devices.dylib"
+"$PROJECT/video/build.sh" "$OUT/WindfallVideo.dylib"
 "$HERE/build_keeper.sh" "$OUT/windfall-keeper"
 xcrun clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework ApplicationServices -framework Foundation \
     "$HERE/old_displays.m" -o "$OUT/windfall-old-displays"
 cp "$PROJECT/build/windfall-metal/windfall-metal-test" "$HERE/windfall-mac" "$HERE/card.sh" "$HERE/README.md" "$PROJECT/LICENSE" \
-    "$PROJECT/LICENSE-MIT" "$HERE/firmware-nvidia.sha256" "$HERE/firmware-nvidia-gb202.sha256" "$OUT/"
+    "$PROJECT/LICENSE-MIT" "$PROJECT/ACKNOWLEDGMENTS.md" "$HERE/firmware-nvidia.sha256" "$HERE/firmware-nvidia-gb202.sha256" "$OUT/"
+# What is linked into the programs, with its license
+mkdir "$OUT/licenses"
+cp "${WINDFALL_ACO_BUILD:-$PROJECT/build/windfall-aco}/mesa/docs/license.rst" "$OUT/licenses/mesa.rst"
+cp /opt/homebrew/opt/llvm/LICENSE.TXT "$OUT/licenses/llvm.txt"
 grep -q /libnak.a "${WINDFALL_ACO_BUILD:-$PROJECT/build/windfall-aco}/mesa.libs" ||
     echo "Metal in this package leaves Nvidia cards alone: that needs rustc, bindgen and cbindgen (aco/build.sh)" >&2
 if [ "${1:-}" = --3d ]; then
@@ -31,9 +36,12 @@ if [ "${1:-}" = --3d ]; then
     MALUM_ARM64E=apple MALUM_OUT_DIR="$PROJECT/build/addon-desktop" python3 "$PROJECT/renderer/metal/build_altra_metal.py" --addon
     "$PROJECT/renderer/build.sh" mac
     cp "$PROJECT/build/renderer/malum_gpud" "$OUT/"
+    cp /opt/homebrew/opt/zstd/LICENSE "$OUT/licenses/zstd.txt"
     if command -v rustc bindgen cbindgen >/dev/null; then
         WINDFALL_NVIDIA=1 "$PROJECT/renderer/build.sh" mac
         cp "$PROJECT/build/renderer-nvidia/malum_gpud" "$OUT/malum_gpud-nvidia"
+        cp /opt/homebrew/opt/spirv-llvm-translator/LICENSE.TXT "$OUT/licenses/spirv-llvm-translator.txt"
+        cp /opt/homebrew/opt/spirv-tools/LICENSE "$OUT/licenses/spirv-tools.txt"
     fi
     cp -R "$PROJECT/build/addon-desktop/AddonDesktop.bundle" "$OUT/"
     xcrun clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation \

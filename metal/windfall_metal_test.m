@@ -1124,7 +1124,7 @@ static void narrow_load_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     }
 }
 
-/* Private arrays too large for registers: spills to threadgroup memory, with the whole GPU busy. */
+/* Private arrays, most of them too large for registers, with the whole GPU busy. */
 static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
         "template <int N> static uint walk(uint i) {\n"
@@ -1141,15 +1141,10 @@ static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
     id<MTLComputePipelineState> p[4] = {nil, nil, nil, nil};
     static NSString *const names[] = {@"small", @"medium", @"large", @"huge"};
-    static const uint32_t words[] = {96, 256, 700, 2560}; /* in registers, spilled to threadgroup memory, to scratch too, and 320 KiB of it per wave */
-    const BOOL nvidia = strstr(dev.name.UTF8String ?: "", "NVIDIA") != NULL;
-    const int all = nvidia ? 4 : 3; /* the AMD cards' compiler makes branches over the whole array instead */
+    static const uint32_t words[] = {96, 256, 700, 2560}; /* in registers, the others in scratch memory: up to 640 KiB per wave of 64 threads */
     int count = 0;
-    while (count < all && lib && (p[count] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[count]] error:&err])) ++count;
-    const char *const why = count < all ? err.description.UTF8String ?: "" : "";
-    if ((count && strstr(why, "scratch memory is supported on")) || (nvidia && strstr(why, "scratch"))) {
-        printf("  %u words: skipped, no scratch memory on this card yet\n", words[count]);
-    } else if (count < all) {
+    while (count < 4 && lib && (p[count] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[count]] error:&err])) ++count;
+    if (count < 4) {
         check(NO, [NSString stringWithFormat:@"kernels with private arrays: %s", err.description.UTF8String]);
         return;
     }
@@ -1180,6 +1175,47 @@ static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             check(ran && !wrong, [NSString stringWithFormat:@"private array of %u words, %u threads (%u wrong)", N, n, wrong]);
         }
     }
+}
+
+/* Pipelines made on several threads at once, as Blender does. A second run of this test takes them from the cache on disk. */
+static void parallel_pipeline_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    enum { COUNT = 12, THREADS = 4096 };
+    printf("Pipelines compiled at the same time:\n");
+    NSMutableString *src = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "template <int N> static uint walk(uint i) {\n"
+        "    uint a[8] = {i, 1, 2, 3, 4, 5, 6, 7};\n"
+        "    for (int r = 0; r < N; ++r) { a[r % 8] = a[r % 8] * 33u + (a[(r * 5 + 1) % 8] ^ uint(r)); }\n"
+        "    uint s = 0; for (int k = 0; k < 8; ++k) s = s * 31u + a[k]; return s; }\n"];
+    for (int k = 0; k < COUNT; ++k)
+        [src appendFormat:@"kernel void walk_%d(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = walk<%d>(i); }\n", k, 40 + k];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    __strong id<MTLComputePipelineState> pipes[COUNT] = {nil};
+    __strong id<MTLComputePipelineState> *const p = pipes;
+    id<MTLBuffer> out = [dev newBufferWithLength:COUNT * THREADS * 4ul options:MTLResourceStorageModeShared];
+    dispatch_apply(lib ? COUNT : 0, DISPATCH_APPLY_AUTO, ^(size_t k) {
+        p[k] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:[NSString stringWithFormat:@"walk_%zu", k]] error:NULL];
+    });
+    int made = 0;
+    for (int k = 0; k < COUNT; ++k) made += pipes[k] != nil;
+    check(made == COUNT, [NSString stringWithFormat:@"%d of %d pipelines", made, COUNT]);
+    if (made != COUNT) return;
+    const BOOL ran = run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        for (int k = 0; k < COUNT; ++k) {
+            [e setComputePipelineState:p[k]];
+            [e setBuffer:out offset:k * THREADS * 4ul atIndex:0];
+            [e dispatchThreads:MTLSizeMake(THREADS, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+    });
+    uint32_t wrong = 0;
+    for (uint32_t k = 0; k < COUNT; ++k)
+        for (uint32_t i = 0; i < THREADS; ++i) {
+            uint32_t a[8] = {i, 1, 2, 3, 4, 5, 6, 7}, s = 0;
+            for (uint32_t r = 0; r < 40 + k; ++r) a[r % 8] = a[r % 8] * 33u + (a[(r * 5 + 1) % 8] ^ r);
+            for (int j = 0; j < 8; ++j) s = s * 31u + a[j];
+            wrong += ((const uint32_t *)out.contents)[k * THREADS + i] != s;
+        }
+    check(ran && !wrong, [NSString stringWithFormat:@"each runs its own code (%u wrong)", wrong]);
 }
 
 /* A crash prints its stack (image and offset; symbolize the bundle's frames
@@ -2615,6 +2651,7 @@ int main(int argc, char **argv) {
             linked_function_checks(dev, q);
             many_groups_checks(dev, q);
             private_array_checks(dev, q);
+            parallel_pipeline_checks(dev, q);
             funnel_shift_checks(dev, q);
             narrow_load_checks(dev, q);
         }

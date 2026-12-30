@@ -358,6 +358,10 @@ static int gRavynTraceCount = 0;
 + (instancetype)stringWithUTF8String:(const char *)cstr;
 - (const char *)UTF8String;
 @end
+@interface NSObject (WindfallDisplay) /* CAWindowServerDisplay */
+- (NSString *)uniqueId;
+- (id)arrayWithObjects:(const id *)objects count:(NSUInteger)count; /* NSArray's */
+@end
 
 @interface NSMethodSignature : NSObject
 + (id)signatureWithObjCTypes:(const char *)types;
@@ -4807,6 +4811,149 @@ static void malum_install_finish_hook(void) {
     ravyn_public_log(b);
 }
 #endif
+#if TARGET_ALTRA && defined(WINDFALL_ADDON)
+/* Mirrored displays, where a card draws the desktop on the Pi: QuartzCore copies the picture to the second display with a hardware
+ * scaler that there isn't, and stops WindowServer if the sizes differ. So it isn't told of the mirroring: `windfall-nvidia serve`
+ * is, and shows the first display's frames on the second one's monitor too. */
+#include "../../include/windfall_desktop.h"
+extern int strncmp(const char *, const char *, size_t);
+static uint32_t gFollows[WF_DESKTOP_DISPLAYS]; /* as wf_desktop has it */
+static struct wf_desktop *gFollowsFile;
+static uint64_t gFollowsNode;
+static int gFollowsBusy;
+static void malum_follows_tell(int look) {
+    if (__atomic_exchange_n(&gFollowsBusy, 1, __ATOMIC_ACQUIRE)) return; /* the next frame does it */
+    struct mg_stat now;
+    if (look && (stat(WF_DESKTOP_PATH, &now) || now.ino != gFollowsNode)) { /* serve makes a new file each time that it starts */
+        if (gFollowsFile) munmap(gFollowsFile, sizeof *gFollowsFile);
+        gFollowsFile = NULL, gFollowsNode = 0;
+        const int fd = open(WF_DESKTOP_PATH, 2 /* O_RDWR */, 0);
+        if (fd >= 0) {
+            void *m = fstat(fd, &now) ? (void *)-1 : mmap(NULL, sizeof *gFollowsFile, 3 /* PROT_READ | PROT_WRITE */, 1 /* MAP_SHARED */, fd, 0);
+            close(fd);
+            struct wf_desktop *const f = m == (void *)-1 ? NULL : m;
+            if (f && __atomic_load_n(&f->magic, __ATOMIC_SEQ_CST) == WF_DESKTOP_MAGIC && f->version == WF_DESKTOP_VERSION) gFollowsFile = f, gFollowsNode = now.ino;
+            else if (f) munmap(f, sizeof *f);
+        }
+    }
+    for (int i = 0; gFollowsFile && i < WF_DESKTOP_DISPLAYS; i++)
+        __atomic_store_n(&gFollowsFile->follows[i], __atomic_load_n(&gFollows[i], __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gFollowsBusy, 0, __ATOMIC_RELEASE);
+}
+/* The host's number of a display, which Pectin puts at the end of its unique ID, or -1 */
+static int malum_display_number(id display) {
+    static const char kId[] = "52415659-4E50-4935-4449-53504C41593";
+    const char *const s = [display respondsToSelector:@selector(uniqueId)] ? [[display uniqueId] UTF8String] : NULL;
+    if (!s || strncmp(s, kId, sizeof kId - 1)) return -1;
+    const int n = s[sizeof kId - 1] - '0';
+    return n >= 0 && n < WF_DESKTOP_DISPLAYS && !s[sizeof kId] ? n : -1;
+}
+typedef void (*MalumCloneFn)(id, SEL, id);
+typedef void (*MalumCloneOptionsFn)(id, SEL, id, id);
+typedef void (*MalumClonesFn)(id, SEL);
+static MalumCloneFn gOrigAddClone, gOrigRemoveClone;
+static MalumCloneOptionsFn gOrigAddCloneOptions;
+static MalumClonesFn gOrigRemoveClones;
+typedef id (*MalumAskFn)(id, SEL);
+static MalumAskFn gOrigClones, gOrigCloneMaster;
+static id gCloneOf[WF_DESKTOP_DISPLAYS][2]; /* by gFollows' index: the display that follows, and the one it shows */
+static int malum_unfollow(int at) {
+    if (at < 0 || !__atomic_exchange_n(&gFollows[at], 0u, __ATOMIC_SEQ_CST)) return 0;
+    for (int k = 0; k < 2; k++) [gCloneOf[at][k] autorelease], gCloneOf[at][k] = nil;
+    char b[64];
+    snprintf(b, sizeof b, "mirroring: display %d is on its own", at);
+    ravyn_public_log(b);
+    return 1;
+}
+static int malum_follow(id self, id clone) { /* 1: done here */
+    const int to = malum_display_number(self), at = malum_display_number(clone);
+    const int ours = to >= 0 && at >= 0 && to != at && (to > 1 || at > 1); /* one of them is on the card */
+    char b[96];
+    snprintf(b, sizeof b, "mirroring: display %d shows display %d%s", at, to, ours ? "" : ", by QuartzCore");
+    ravyn_public_log(b);
+    if (!ours) return 0;
+    malum_unfollow(at);
+    if (__atomic_load_n(&gFollows[to], __ATOMIC_SEQ_CST) == (uint32_t)at + 1u) malum_unfollow(to); /* the other way round now */
+    gCloneOf[at][0] = [clone retain], gCloneOf[at][1] = [self retain];
+    __atomic_store_n(&gFollows[at], (uint32_t)to + 1u, __ATOMIC_SEQ_CST);
+    malum_follows_tell(1);
+    return 1;
+}
+static void malum_add_clone(id self, SEL cmd, id clone) {
+    if (!malum_follow(self, clone)) gOrigAddClone(self, cmd, clone);
+}
+static void malum_add_clone_options(id self, SEL cmd, id clone, id options) {
+    if (!malum_follow(self, clone)) gOrigAddCloneOptions(self, cmd, clone, options);
+}
+static void malum_remove_clone(id self, SEL cmd, id clone) {
+    if (!malum_unfollow(malum_display_number(clone))) return gOrigRemoveClone(self, cmd, clone);
+    malum_follows_tell(1);
+}
+static void malum_remove_clones(id self, SEL cmd) {
+    const int to = malum_display_number(self);
+    for (int i = 0; to >= 0 && i < WF_DESKTOP_DISPLAYS; i++)
+        if (__atomic_load_n(&gFollows[i], __ATOMIC_SEQ_CST) == (uint32_t)to + 1u) malum_unfollow(i);
+    malum_follows_tell(1);
+    gOrigRemoveClones(self, cmd);
+}
+/* WindowServer asks these before it takes a clone away */
+static void malum_clone_asked(const char *what, int display) {
+    static int n;
+    if (n >= 12) return;
+    n++;
+    char b[80];
+    snprintf(b, sizeof b, "mirroring: asked for %s of display %d", what, display);
+    ravyn_public_log(b);
+}
+static id malum_clones(id self, SEL cmd) {
+    const int to = malum_display_number(self);
+    id all[WF_DESKTOP_DISPLAYS];
+    NSUInteger n = 0;
+    for (int i = 0; to >= 0 && i < WF_DESKTOP_DISPLAYS; i++)
+        if (__atomic_load_n(&gFollows[i], __ATOMIC_SEQ_CST) == (uint32_t)to + 1u) all[n++] = gCloneOf[i][0];
+    if (!n) return gOrigClones(self, cmd);
+    malum_clone_asked("the clones", to);
+    return [objc_getClass("NSArray") arrayWithObjects:all count:n];
+}
+static id malum_clone_master(id self, SEL cmd) {
+    const int at = malum_display_number(self);
+    if (at < 0 || !__atomic_load_n(&gFollows[at], __ATOMIC_SEQ_CST)) return gOrigCloneMaster(self, cmd);
+    malum_clone_asked("the master", at);
+    return gCloneOf[at][1];
+}
+static void malum_install_clone_hooks(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    id cls = objc_getClass("CAWindowServerDisplay");
+    const struct { SEL sel; const char *types; } want[6] = {
+        {@selector(addClone:), "v24@0:8@16"}, {@selector(addClone:options:), "v32@0:8@16@24"},
+        {@selector(removeClone:), "v24@0:8@16"}, {@selector(removeAllClones), "v16@0:8"},
+        {@selector(clones), "@16@0:8"}, {@selector(cloneMaster), "@16@0:8"}};
+    void *m[6];
+    int same = cls != NULL;
+    for (int i = 0; same && i < 6; i++) {
+        m[i] = class_getInstanceMethod(cls, want[i].sel);
+        const char *const types = m[i] ? method_getTypeEncoding(m[i]) : NULL;
+        same = types && !strcmp(types, want[i].types);
+    }
+    if (same) {
+        gOrigAddClone = (MalumCloneFn)method_getImplementation(m[0]);
+        gOrigAddCloneOptions = (MalumCloneOptionsFn)method_getImplementation(m[1]);
+        gOrigRemoveClone = (MalumCloneFn)method_getImplementation(m[2]);
+        gOrigRemoveClones = (MalumClonesFn)method_getImplementation(m[3]);
+        gOrigClones = (MalumAskFn)method_getImplementation(m[4]);
+        gOrigCloneMaster = (MalumAskFn)method_getImplementation(m[5]);
+        method_setImplementation(m[0], (MalumIMP)malum_add_clone);
+        method_setImplementation(m[1], (MalumIMP)malum_add_clone_options);
+        method_setImplementation(m[2], (MalumIMP)malum_remove_clone);
+        method_setImplementation(m[3], (MalumIMP)malum_remove_clones);
+        method_setImplementation(m[4], (MalumIMP)malum_clones);
+        method_setImplementation(m[5], (MalumIMP)malum_clone_master);
+    }
+    ravyn_public_log(same ? "mirroring: Windfall does it" : "mirroring: QuartzCore does it, its methods are unknown");
+}
+#endif
 static uint32_t malum_scanout_slot(RavynV3DMTLTexture *tex) {
     static uint32_t ids[2], last;
     if (!tex->_iosurface || tex->_width < 640 || tex->_height < 480 ||
@@ -4831,10 +4978,14 @@ static uint32_t malum_scanout_slot(RavynV3DMTLTexture *tex) {
     } else { /* a new framebuffer replaces the one not presented last */
         s = !ids[0] ? 0 : !ids[1] ? 1 : last ^ 1u;
         ids[s] = sid;
+        static uint32_t known[16], next; /* several displays have more than two framebuffers, which take turns here */
+        int seen = 0;
+        for (int i = 0; i < 16; i++) seen |= known[i] == sid;
+        if (!seen) known[next++ % 16u] = sid;
         char b[96];
         snprintf(b, sizeof b, "scanout slot %u: surface %u, %lux%lu", s, sid, (unsigned long)tex->_width,
                  (unsigned long)tex->_height);
-        ravyn_public_log(b);
+        if (!seen) ravyn_public_log(b);
         gScanoutTag[s] = ~0u;
         gScanoutCopied[s] = 0;
     }
@@ -4859,6 +5010,10 @@ static int malum_gpu_present(RavynV3DMTLTexture *tex, uint32_t epoch) {
 #if TARGET_ALTRA
     p.slot = malum_scanout_slot(tex);
     p.surface = tex->_iosurface ? IOSurfaceGetID(tex->_iosurface) : 0;
+#ifdef WINDFALL_ADDON
+    static uint32_t presents;
+    if (presents++ % 32u == 0) malum_follows_tell(1);
+#endif
     static uint64_t tWait, tCopy, tGap, tLast; /* microseconds over the last 20 presents */
     uint64_t t0 = malum_gpu_now() / 1000u;
 #endif
@@ -5286,6 +5441,9 @@ RAVYN_RESOLVE_FALLBACK
         malum_install_fc_hooks();
 #ifdef MALUM_STOCK_MAC
         malum_install_finish_hook();
+#endif
+#if TARGET_ALTRA && defined(WINDFALL_ADDON)
+        malum_install_clone_hooks();
 #endif
 #if TARGET_ALTRA
     } else {

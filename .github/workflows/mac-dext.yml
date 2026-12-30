@@ -1,34 +1,38 @@
 # SPDX-License-Identifier: MIT
 # The driver extension for a stock Mac (hosts/mac), and the package around it. Apart from ci.yml: it needs a Mac with
-# Xcode, so it runs only when these files change.
+# Xcode, so it runs only when these files change. A tag such as v0.1.0 also publishes the package as a release.
 name: Mac extension
 on:
   pull_request:
-    paths: ['hosts/mac/**', 'include/**', 'nvidia/**', 'renderer/**', 'radeonsi/**', 'kernel/windfall_channels.hpp', '.github/workflows/mac-dext.yml']
+    paths: ['hosts/mac/**', 'include/**', 'nvidia/**', 'renderer/**', 'radeonsi/**', 'kernel/windfall_channels.hpp', '.github/workflows/mac-dext.yml', '!**.md']
   push:
     branches: [master]
-    paths: ['hosts/mac/**', 'include/**', 'nvidia/**', 'renderer/**', 'radeonsi/**', 'kernel/windfall_channels.hpp', '.github/workflows/mac-dext.yml']
+    tags: ['v[0-9]*'] # whatever has changed: paths don't count for tags
+    paths: ['hosts/mac/**', 'include/**', 'nvidia/**', 'renderer/**', 'radeonsi/**', 'kernel/windfall_channels.hpp', '.github/workflows/mac-dext.yml', '!**.md']
   workflow_dispatch:
+# A pull request's new push stops the checks of the one before it. On master a run finishes, and of the merges that came in
+# meanwhile only the newest is checked. A tag has a group of its own, so nothing stops a release. See also closed.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck -S error hosts/mac/windfall-mac hosts/mac/*.sh
       - name: The driver's logic against a made-up card, and the keeper's against a made-up Mac
         run: hosts/mac/test.sh
-  old-displays:
+  extension:
     runs-on: macos-26
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Only disconnected displays that Windfall made are forgotten
         run: hosts/mac/test_old_displays.sh
-  extension:
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v4
       - name: Windfall.app with the driver extension
         run: hosts/mac/build.sh
       - name: Does the keeper stop the card when the Mac shuts down?
@@ -50,8 +54,9 @@ jobs:
           name: windfall-extension
           path: build/mac/Windfall.app
   package:
-    needs: extension
+    needs: [test, extension] # the long job, so only once the quick ones pass
     runs-on: macos-26
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -76,6 +81,9 @@ jobs:
           path: .ccache
           key: mac-ccache-${{ github.run_id }}
           restore-keys: mac-ccache-
+      - name: A release's version, from its tag
+        if: github.ref_type == 'tag'
+        run: echo "WINDFALL_VERSION=${GITHUB_REF_NAME#v}" >>"$GITHUB_ENV"
       - name: The package
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -85,3 +93,37 @@ jobs:
         with:
           name: windfall-mac
           path: build/windfall-mac.tar.gz
+  list: # apart from the package: if a program with the plug-in took the desktop down, the job would end with it
+    needs: package
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windfall-mac
+      - name: Is the card in every program's list of GPUs, from its start to its stop?
+        run: tar xzf windfall-mac.tar.gz && hosts/mac/stand_in/try.sh windfall-mac
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, package, list]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windfall-mac
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat >notes.md <<END
+          Windfall for Apple silicon Macs with an AMD or Nvidia card in a Thunderbolt or USB4 dock.
+
+          Download \`windfall-mac.tar.gz\` and follow the [install steps](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/README.md#apple-silicon-mac-thunderbolt-or-usb4-dock). They list what you need and which cards work.
+
+          **This is experimental.** The driver isn't signed by Apple, so macOS loads it only with System Integrity Protection off, which makes the whole Mac less secure.
+          END
+          gh release create "$GITHUB_REF_NAME" windfall-mac.tar.gz --verify-tag --title "Windfall ${GITHUB_REF_NAME#v} for Apple silicon Macs" --notes-file notes.md

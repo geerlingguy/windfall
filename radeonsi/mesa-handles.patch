@@ -43,15 +43,112 @@ index 63dae22..4af4b1d 100644
        return true;
  
 diff --git a/src/gallium/drivers/radeonsi/si_descriptors.c b/src/gallium/drivers/radeonsi/si_descriptors.c
-index 2c4898d..8ba7eee 100644
+index ebc1a4f..75231fd 100644
 --- a/src/gallium/drivers/radeonsi/si_descriptors.c
 +++ b/src/gallium/drivers/radeonsi/si_descriptors.c
-@@ -2768,6 +2768,8 @@ static void si_delete_image_handle(struct pipe_context *ctx, uint64_t handle)
+@@ -1885,6 +1885,33 @@ static void si_upload_bindless_descriptors(struct si_context *sctx)
+    if (!sctx->bindless_descriptors_dirty)
+       return;
+ 
++   /* Each slot is written into the array by itself, up to the number that has room in the command buffer. The whole array
++    * goes into a new buffer when it has grown, or with many new handles, once for all of them. */
++   unsigned num_dirty = 0;
++   util_dynarray_foreach (&sctx->resident_tex_handles, struct si_texture_handle *, tex_handle)
++      num_dirty += (*tex_handle)->desc_dirty;
++   util_dynarray_foreach (&sctx->resident_img_handles, struct si_image_handle *, img_handle)
++      num_dirty += (*img_handle)->desc_dirty;
++
++   if (sctx->bindless_descriptors_new || !sctx->bindless_descriptors.buffer || num_dirty > 16) {
++      si_upload_descriptors(sctx, &sctx->bindless_descriptors);
++
++      util_dynarray_foreach (&sctx->resident_tex_handles, struct si_texture_handle *, tex_handle)
++         (*tex_handle)->desc_dirty = false;
++      util_dynarray_foreach (&sctx->resident_img_handles, struct si_image_handle *, img_handle)
++         (*img_handle)->desc_dirty = false;
++
++      sctx->bindless_descriptors_new = false;
++      sctx->bindless_descriptors_dirty = false;
++
++      /* Make sure to re-emit the shader pointers for all stages. */
++      sctx->graphics_bindless_pointer_dirty = true;
++      sctx->compute_bindless_pointer_dirty = true;
++      sctx->task_bindless_pointer_dirty = true;
++      si_mark_atom_dirty(sctx, &sctx->atoms.s.gfx_shader_pointers);
++      return;
++   }
++
+    /* Wait for graphics/compute to be idle before updating the resident
+     * descriptors directly in memory, in case the GPU is using them.
+     */
+@@ -1906,7 +1933,7 @@ static void si_upload_bindless_descriptors(struct si_context *sctx)
+       if (!(*img_handle)->desc_dirty)
+          continue;
+ 
+-      si_upload_bindless_descriptor(sctx, desc_slot, 8);
++      si_upload_bindless_descriptor(sctx, desc_slot, 16); /* with the fmask, if any */
+       (*img_handle)->desc_dirty = false;
+    }
+ 
+@@ -2567,6 +2594,7 @@ static unsigned si_get_first_free_bindless_slot(struct si_context *sctx)
+          REALLOC(desc->list, desc->num_elements * slot_size, new_num_elements * slot_size);
+       desc->num_elements = new_num_elements;
+       desc->num_active_slots = new_num_elements;
++      sctx->bindless_descriptors_new = true;
+    }
+ 
+    assert(desc_slot);
+@@ -2591,15 +2619,8 @@ static unsigned si_create_bindless_descriptor(struct si_context *sctx, uint32_t
+    /* Copy the descriptor into the array. */
+    memcpy(desc->list + desc_slot_offset, desc_list, size);
+ 
+-   /* Re-upload the whole array of bindless descriptors into a new buffer.
+-    */
+-   si_upload_descriptors(sctx, desc);
+-
+-   /* Make sure to re-emit the shader pointers for all stages. */
+-   sctx->graphics_bindless_pointer_dirty = true;
+-   sctx->compute_bindless_pointer_dirty = true;
+-   sctx->task_bindless_pointer_dirty = true;
+-   si_mark_atom_dirty(sctx, &sctx->atoms.s.gfx_shader_pointers);
++   /* Uploaded before the first draw with the handle resident. The whole array for each new handle, as Mesa has it, took
++    * 128 KiB and more each time until the commands were submitted, all of it in the little memory that has 32-bit addresses. */
+ 
+    return desc_slot;
+ }
+@@ -2661,6 +2682,7 @@ static uint64_t si_create_texture_handle(struct pipe_context *ctx, struct pipe_s
+       return 0;
+    }
+ 
++   tex_handle->desc_dirty = true;
+    handle = tex_handle->desc_slot;
+ 
+    if (!_mesa_hash_table_insert(sctx->tex_handles, (void *)(uintptr_t)handle, tex_handle)) {
+@@ -2793,6 +2815,7 @@ static uint64_t si_create_image_handle(struct pipe_context *ctx, const struct pi
+       return 0;
+    }
+ 
++   img_handle->desc_dirty = true;
+    handle = img_handle->desc_slot;
+ 
+    if (!_mesa_hash_table_insert(sctx->img_handles, (void *)(uintptr_t)handle, img_handle)) {
+@@ -2822,6 +2845,8 @@ static void si_delete_image_handle(struct pipe_context *ctx, uint64_t handle)
  
     img_handle = (struct si_image_handle *)entry->data;
  
-+   /* else the descriptor array, uploaded whole with every new handle, only grows */
++   /* else the descriptor array only grows */
 +   util_idalloc_free(&sctx->bindless_used_slots, img_handle->desc_slot);
     util_copy_image_view(&img_handle->view, NULL);
     _mesa_hash_table_remove(sctx->img_handles, entry);
     FREE(img_handle);
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.h b/src/gallium/drivers/radeonsi/si_pipe.h
+index b137a01..3bf004f 100644
+--- a/src/gallium/drivers/radeonsi/si_pipe.h
++++ b/src/gallium/drivers/radeonsi/si_pipe.h
+@@ -1182,6 +1182,7 @@ struct si_context {
+    struct util_idalloc bindless_used_slots;
+    unsigned num_bindless_descriptors;
+    bool bindless_descriptors_dirty;
++   bool bindless_descriptors_new; /* the whole array has to be uploaded, not only the dirty slots */
+    bool graphics_internal_bindings_pointer_dirty;
+    bool compute_internal_bindings_pointer_dirty;
+    bool task_internal_bindings_pointer_dirty;

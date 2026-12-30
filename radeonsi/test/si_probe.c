@@ -711,6 +711,88 @@ static void pixel_textures_test(struct pipe_screen *screen, struct pipe_context 
    pipe_resource_reference(&color, NULL);
 }
 
+/* Textures by handle, as an app names thousands of them (renderer/metal): a new one before each of so many dispatches that
+ * the driver's array of handles grows, all in one submission. With the array uploaded for each new handle, the memory with
+ * 32-bit addresses ran out. Each dispatch writes its texture's number. */
+static void handles_test(struct pipe_screen *screen, struct pipe_context *ctx)
+{
+   enum { COUNT = 1500, TEXTURES = 8 };
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, screen->nir_options[MESA_SHADER_COMPUTE], "handles");
+   b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 1;
+   b.shader->info.num_ubos = 1;
+   b.shader->info.uses_bindless = true;
+   nir_def *in = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 16, .range = 8);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_uint32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_ivec2(&b, 1, 1));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, nir_channel(&b, in, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_ssbo(&b, nir_channel(&b, &tex->def, 0), nir_imm_int(&b, 0), nir_imul_imm(&b, nir_channel(&b, in, 1), 4), .align_mul = 4);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   if (screen->finalize_nir)
+      screen->finalize_nir(screen, b.shader, true);
+   void *cs = ctx->create_compute_state(ctx, &(struct pipe_compute_state){.ir_type = PIPE_SHADER_IR_NIR, .prog = b.shader});
+
+   struct pipe_resource *textures[TEXTURES];
+   struct pipe_sampler_view *views[TEXTURES];
+   for (unsigned i = 0; i < TEXTURES; i++) {
+      struct pipe_resource tt = {.target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R32_UINT, .width0 = 4, .height0 = 4,
+                                 .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_SAMPLER_VIEW};
+      uint32_t texels[16];
+      for (unsigned j = 0; j < 16; j++)
+         texels[j] = 100 + i;
+      textures[i] = screen->resource_create(screen, &tt);
+      ctx->texture_subdata(ctx, textures[i], 0, PIPE_MAP_WRITE, &(struct pipe_box){.width = 4, .height = 4, .depth = 1}, texels, 16, 0);
+      struct pipe_sampler_view sv;
+      u_sampler_view_default_template(&sv, textures[i], textures[i]->format);
+      views[i] = ctx->create_sampler_view(ctx, textures[i], &sv);
+   }
+   struct pipe_resource *out = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, COUNT * 4);
+   ctx->bind_compute_state(ctx, cs);
+   ctx->set_shader_buffers(ctx, MESA_SHADER_COMPUTE, 0, 1, &(struct pipe_shader_buffer){.buffer = out, .buffer_size = COUNT * 4}, 1);
+   static uint64_t handles[COUNT];
+   unsigned made = 0;
+   for (unsigned i = 0; i < COUNT; i++) {
+      handles[i] = ctx->create_texture_handle(ctx, views[i % TEXTURES], &(struct pipe_sampler_state){0});
+      if (!handles[i])
+         break;
+      made++;
+      const uint32_t words[4] = {(uint32_t)handles[i], i};
+      ctx->make_texture_handle_resident(ctx, handles[i], true);
+      ctx->set_constant_buffer(ctx, MESA_SHADER_COMPUTE, 0, &(struct pipe_constant_buffer){.user_buffer = words, .buffer_size = sizeof(words)});
+      ctx->launch_grid(ctx, &(struct pipe_grid_info){.work_dim = 1, .block = {1, 1, 1}, .grid = {1, 1, 1}});
+      ctx->make_texture_handle_resident(ctx, handles[i], false);
+   }
+   ctx->memory_barrier(ctx, PIPE_BARRIER_ALL);
+   struct pipe_transfer *t = NULL;
+   const uint32_t *m = pipe_buffer_map(ctx, out, PIPE_MAP_READ, &t);
+   unsigned bad = 0;
+   for (unsigned i = 0; m && i < COUNT; i++)
+      bad += m[i] != 100 + i % TEXTURES;
+   if (m)
+      pipe_buffer_unmap(ctx, t);
+   printf("textures by handle: %u of %u wrong\n", bad, (unsigned)COUNT);
+   check("textures by handle: room", made == COUNT);
+   check("textures by handle", m && !bad);
+   ctx->bind_compute_state(ctx, NULL);
+   ctx->delete_compute_state(ctx, cs);
+   ctx->set_constant_buffer(ctx, MESA_SHADER_COMPUTE, 0, NULL);
+   ctx->set_shader_buffers(ctx, MESA_SHADER_COMPUTE, 0, 1, NULL, 0);
+   while (made)
+      ctx->delete_texture_handle(ctx, handles[--made]);
+   for (unsigned i = 0; i < TEXTURES; i++) {
+      ctx->sampler_view_release(ctx, views[i]);
+      pipe_resource_reference(&textures[i], NULL);
+   }
+   pipe_resource_reference(&out, NULL);
+}
+
 int main(int argc, char **argv)
 {
    if (argc != 2) {
@@ -922,6 +1004,7 @@ int main(int argc, char **argv)
    order_test(screen, ctx);
    pixel_textures_test(screen, ctx, "a level for each pixel's texture", nir_texop_lod);
    pixel_textures_test(screen, ctx, "a sample of each pixel's texture", nir_texop_tex);
+   handles_test(screen, ctx);
 
    pipe_resource_reference(&buf, NULL);
    ctx->destroy(ctx);

@@ -59,10 +59,10 @@ public:
     // which the CPU reaches. far: it doesn't need to reach the pictures, so they don't take any of what it reaches
     struct ShowArea { uint64_t pictures = 0, rest = 0; };
     ShowArea show_area(uint64_t size, uint64_t more, bool far = false);
-    // Addresses that show the card other host memory than its own, which it can only read: range() before share(), point() at any
+    // Addresses that show the card other host memory than its own, which it can only read, unless `write`: range() before share(), point() at any
     // time. physical: on the bus. was: how many bytes the last point() there had
     uint64_t range(uint64_t size);
-    void point(uint64_t address, uint64_t physical, uint64_t size, uint64_t was);
+    void point(uint64_t address, uint64_t physical, uint64_t size, uint64_t was, bool write = false);
     void watch(uint32_t us); // handles the firmware's messages for a while; throws Error if the first channel has failed. Another
                              // one's client hears of it from the kernel (WF_NV_LOST), and the rest goes on
     static constexpr uint64_t kVramBase = 1ull << 37; // and again wf_nv_kind() further on

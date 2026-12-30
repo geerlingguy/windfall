@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace windfall::nvidia {
@@ -38,11 +39,29 @@ template <size_t N> uint64_t Mirror::reach(Range (&ranges)[N], uint64_t most, ui
 ScreenHost Mirror::screen_host(const Screen &screen) {
     screen_ = &screen;
     ScreenHost h;
-    if (View v; !host_.look(v) || !v.width || !v.height) fail("the host shows nothing yet");
-    else width_ = displayWidth_ = v.width, height_ = displayHeight_ = v.height;
+    width_ = height_ = displayWidth_ = displayHeight_ = modeWidth_ = modeHeight_ = rate_ = 0;
+    if (View v; host_.look(v) && v.width && v.height) width_ = displayWidth_ = modeWidth_ = v.width, height_ = displayHeight_ = modeHeight_ = v.height, rate_ = v.rate;
+    else if (host_.gone && host_.modes) h.modesFirst = true;
+    else fail("the host shows nothing yet");
+    modes_.clear();
+    last_ = {}, drawn_ = {}, any_ = false, pointer_ = false, next_ = 0, taken_ = 0, slot_ = screen.black();
     h.modes = [this](const wf_display &d) {
         modes_.assign(d.modes, d.modes + d.count);
         if (!host_.modes || modes_.empty()) return;
+        if (host_.own) { // it takes all modes. The first is the monitor's preferred size at the highest rate, or what was asked for
+            wf_display all = d;
+            const auto rate = [](const wf_mode &x) { return Mode{x.clock, 0, 0, 0, x.htotal, 0, 0, 0, x.vtotal, false, false}.millihertz(); };
+            const uint32_t w = size_.hdisplay ? size_.hdisplay : modes_[0].hdisplay, h = size_.hdisplay ? size_.vdisplay : modes_[0].vdisplay;
+            uint32_t best = 0;
+            for (uint32_t i = 0; i < modes_.size(); i++)
+                if (modes_[i].hdisplay == w && modes_[i].vdisplay == h && (modes_[best].hdisplay != w || modes_[best].vdisplay != h || rate(modes_[i]) > rate(modes_[best]))) best = i;
+            std::rotate(all.modes, all.modes + best, all.modes + best + 1);
+            if (!width_) {
+                width_ = modeWidth_ = modes_[best].hdisplay, height_ = modeHeight_ = modes_[best].vdisplay; // until the display exists
+                rate_ = rate(modes_[best]);
+            }
+            return host_.modes(all);
+        }
         // The host takes the first size in the EDID. 4K would come at 20 to 25 pictures a second over the Pi's one PCIe lane
         wf_display one = d;
         const auto small = std::find_if(modes_.begin(), modes_.end(), [&](const wf_mode &x) {
@@ -52,6 +71,7 @@ ScreenHost Mirror::screen_host(const Screen &screen) {
         const Mode first{m.clock, uint16_t(m.hdisplay), uint16_t(m.hsync_start), uint16_t(m.hsync_end), uint16_t(m.htotal),
                          uint16_t(m.vdisplay), uint16_t(m.vsync_start), uint16_t(m.vsync_end), uint16_t(m.vtotal), bool(m.negative & 1), bool(m.negative & 2)};
         one_mode_edid(d.edid, first, one.edid);
+        if (!width_) width_ = modeWidth_ = first.hdisplay, height_ = modeHeight_ = first.vdisplay; // until the display exists
         displayWidth_ = displayHeight_ = 0;
         host_.modes(one);
     };
@@ -59,13 +79,15 @@ ScreenHost Mirror::screen_host(const Screen &screen) {
     h.hold = [] {};
     h.shown = [](uint32_t) {};
     h.state = [this](uint64_t glyph) { return state(glyph); };
+    h.holds = host_.holds, h.gone = host_.gone;
     h.taken = [this](uint32_t slot) { taken_ = slot; };
     return h;
 }
 
 bool Mirror::look(View &v) {
     if (!host_.look(v)) return false;
-    displayWidth_ = std::max(displayWidth_, v.width), displayHeight_ = std::max(displayHeight_, v.height);
+    if (host_.own) displayWidth_ = v.width, displayHeight_ = v.height;
+    else displayWidth_ = std::max(displayWidth_, v.width), displayHeight_ = std::max(displayHeight_, v.height);
     const Drawn d = host_.drawn ? host_.drawn(v.surface) : Drawn{};
     if (d.slot && !said_) said_ = true, printf("the card draws the desktop, and nothing is copied from the host\n"), fflush(stdout);
     if (drawn_.runs && !d.runs) any_ = false; // the host's own picture again
@@ -75,16 +97,28 @@ bool Mirror::look(View &v) {
     return true;
 }
 
-// Another size of the host's: the monitor's mode of that size, or else the first that is large enough
+// Another size of the host's: the monitor's mode of that size, at the rate nearest to the host's, or else the first that is large enough
 ScreenHost::Pick Mirror::wanted() {
-    if (View v; !sequence_ && look(v) && v.width && v.height && (v.width != width_ || v.height != height_)) {
-        width_ = v.width, height_ = v.height, serial_++;
-        any_ = false;
+    if (View v; !sequence_ && look(v) && v.width && v.height) {
+        uint32_t w = host_.own ? displayWidth_ : v.width, h = host_.own ? displayHeight_ : v.height;
+        if (v.modeWidth) w = v.modeWidth, h = v.modeHeight;
+        if (v.modeWidth && (v.width > w || v.height > h)) w = v.width, h = v.height; // the card's display engine only enlarges
+        if (v.width != width_ || v.height != height_ || w != modeWidth_ || h != modeHeight_ || (v.rate && v.rate != rate_)) {
+            width_ = v.width, height_ = v.height, modeWidth_ = w, modeHeight_ = h, serial_++;
+            if (v.rate) rate_ = v.rate;
+            any_ = false;
+        }
     }
     uint32_t index = 0xffff;
-    for (const bool exactly : {true, false})
-        for (uint32_t i = 0; i < modes_.size() && index == 0xffff; i++)
-            if (exactly ? modes_[i].hdisplay == width_ && modes_[i].vdisplay == height_ : modes_[i].hdisplay >= width_ && modes_[i].vdisplay >= height_) index = i;
+    int64_t nearest = INT64_MAX;
+    for (uint32_t i = 0; i < modes_.size(); i++) {
+        const wf_mode &m = modes_[i];
+        if (m.hdisplay != modeWidth_ || m.vdisplay != modeHeight_) continue;
+        const int64_t off = rate_ ? std::abs(int64_t(m.clock) * 1000000 / (int64_t(m.htotal) * m.vtotal) - int64_t(rate_)) : 0;
+        if (off < nearest) nearest = off, index = i;
+    }
+    for (uint32_t i = 0; i < modes_.size() && index == 0xffff; i++)
+        if (modes_[i].hdisplay >= width_ && modes_[i].vdisplay >= height_) index = i;
     return {serial_, index, width_, height_};
 }
 
@@ -103,12 +137,14 @@ ScreenHost::State Mirror::state(uint64_t glyph) {
     ScreenHost::State s{slot_, 0, 0, false};
     View v;
     if (!look(v)) return s;
+    s.off = v.off;
     if (sequence_ && host_.done(sequence_)) {
         sequence_ = 0;
         if (next_ && !drawn_.runs) slot_ = next_;
         next_ = 0;
     }
     if (drawn_.slot && v.width == screen_->width() && v.height == screen_->height()) slot_ = drawn_.slot; // else after the mode change
+    if (!v.picture && !drawn_.runs) slot_ = screen_->black(); // another display may copy into the last frame's buffer
     s.slot = slot_;
     point_at(s, v);
     if (sequence_) return s;
@@ -117,7 +153,7 @@ ScreenHost::State Mirror::state(uint64_t glyph) {
     const bool flipped = any_ && (v.picture != last_.picture || v.flips != last_.flips);
     flips_ |= flipped || v.swaps;
     // Only once the last picture is on the monitor: then the other two buffers are free
-    const bool picture = !drawn_.runs && taken_ == slot_ && v.width == width_ && v.height == height_ && v.width == screen_->width() && v.height == screen_->height() &&
+    const bool picture = v.picture && !drawn_.runs && taken_ == slot_ && v.width == width_ && v.height == height_ && v.width == screen_->width() && v.height == screen_->height() &&
                          (!any_ || flipped || now - pictureAt_ >= (flips_ ? kAgain : kInPlace));
     // New pointers may come at the same address, and near the edges the pointer moves inside its picture
     const bool shape = v.pointer != last_.pointer || v.pointerWidth != last_.pointerWidth || v.pointerHeight != last_.pointerHeight || v.pointerPitch != last_.pointerPitch;
@@ -144,7 +180,8 @@ ScreenHost::State Mirror::state(uint64_t glyph) {
     if (picture) {
         const uint64_t from = v.pitch >= v.width * 4 ? reach(pictures_, kMostPicture, v.picture, uint64_t(v.pitch) * v.height) : 0;
         if (!from) fail("the host's picture, %ux%u with 0x%x bytes a row, can't be copied", v.width, v.height, v.pitch);
-        next_ = slot_ % Screen::kBuffers + 1;
+        const uint32_t first = screen_->first_buffer();
+        next_ = slot_ > first && slot_ <= first + Screen::kBuffers ? first + (slot_ - first) % Screen::kBuffers + 1 : first + 1;
         const uint64_t to = Compute::kVramBase + (uint64_t(screen_->vram_mib()) << 20) + (next_ - 1) * screen_->buffer_bytes();
         dwords += copy_rows(commands + dwords, from, v.pitch, to, screen_->pitch(), v.width * 4, v.height);
         last_.picture = v.picture, last_.flips = v.flips;

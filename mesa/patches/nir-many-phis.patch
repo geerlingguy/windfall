@@ -1,0 +1,95 @@
+Two passes of NIR that took minutes on kernels with thousands of phis and
+loops (Blender's shade_volume and shade_shadow). The code they make is the
+same.
+
+- nir_lower_64bit_phis walked past all phis of the block for every one it
+  split. It looks the last one up once now.
+- nir_opt_loop_unroll went through the whole function for each loop, to make
+  derefs local to their blocks. It goes through the loop now.
+
+--- a/src/compiler/nir/nir_lower_bit_size.c
++++ b/src/compiler/nir/nir_lower_bit_size.c
+@@ -377,7 +377,7 @@
+ }
+ 
+ static void
+-split_phi(nir_builder *b, nir_phi_instr *phi)
++split_phi(nir_builder *b, nir_phi_instr *phi, nir_phi_instr *last_phi)
+ {
+    nir_phi_instr *lowered[2] = {
+       nir_phi_instr_create(b->shader),
+@@ -405,30 +405,42 @@
+    nir_builder_instr_insert(b, &lowered[0]->instr);
+    nir_builder_instr_insert(b, &lowered[1]->instr);
+ 
+-   b->cursor = nir_after_phis(nir_cursor_current_block(b->cursor));
++   b->cursor = nir_after_instr(&last_phi->instr);
+    nir_def *merged = nir_pack_64_2x32_split(b, &lowered[0]->def, &lowered[1]->def);
+    nir_def_replace(&phi->def, merged);
+ }
+ 
+ static bool
+-lower_64bit_phi_instr(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
++lower_64bit_phis_impl(nir_function_impl *impl)
+ {
+-   if (instr->type != nir_instr_type_phi)
+-      return false;
++   nir_builder b = nir_builder_create(impl);
++   bool progress = false;
+ 
+-   nir_phi_instr *phi = nir_instr_as_phi(instr);
+-
+-   if (phi->def.bit_size <= 32)
+-      return false;
++   nir_foreach_block(block, impl) {
++      /* Looked up once: a block can have thousands of phis. */
++      nir_phi_instr *last_phi = nir_block_last_phi_instr(block);
++
++      nir_foreach_phi_safe(phi, block) {
++         assert(phi->def.bit_size <= 64);
++         if (phi->def.bit_size < 64)
++            continue;
++
++         split_phi(&b, phi, last_phi);
++         progress = true;
++      }
++   }
+ 
+-   split_phi(b, phi);
+-   return true;
++   return nir_progress(progress, impl, nir_metadata_control_flow);
+ }
+ 
+ bool
+ nir_lower_64bit_phis(nir_shader *shader)
+ {
+-   return nir_shader_instructions_pass(shader, lower_64bit_phi_instr,
+-                                       nir_metadata_control_flow,
+-                                       NULL);
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, shader) {
++      progress |= lower_64bit_phis_impl(impl);
++   }
++
++   return progress;
+ }
+--- a/src/compiler/nir/nir_opt_loop_unroll.c
++++ b/src/compiler/nir/nir_opt_loop_unroll.c
+@@ -48,8 +48,14 @@
+ static void
+ loop_prepare_for_unroll(nir_loop *loop)
+ {
+-   nir_rematerialize_derefs_in_use_blocks_impl(
+-      nir_cf_node_get_function(&loop->cf_node));
++   /* Only derefs that leave the loop are in the way here, so the rest of the function, which can be much larger, doesn't
++    * have to be walked for every loop. */
++   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type == nir_instr_type_deref)
++            nir_rematerialize_deref_in_use_blocks(nir_instr_as_deref(instr));
++      }
++   }
+ 
+    nir_convert_loop_to_lcssa(loop);
+ 

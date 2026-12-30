@@ -565,6 +565,9 @@ read_whole_vectors(nir_shader *s)
    return true;
 }
 
+#define SLOW_THREAD_BYTES 4096
+#define ROOM_REGISTERS 192
+
 /* A private array that is indexed at run time goes to scratch memory. NAK makes a tree of branches over registers instead,
  * which is only worth it for a few elements. */
 static void
@@ -650,6 +653,7 @@ paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm,
    nir_validate_shader(s, "paco_nak");
    if (print_nir)
       nir_print_shader(s, stdout);
+   const unsigned threads = s->info.workgroup_size[0] * s->info.workgroup_size[1] * s->info.workgroup_size[2];
    struct nak_shader_bin *bin = nak_compile_shader(s, disasm, g_nak, 0, NULL, false);
    ralloc_free(s);
    if (!bin) {
@@ -662,6 +666,14 @@ paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm,
    struct paco_header *h = &out->h;
    h->code_dw = (bin->code_size + tables) / 4;
    h->num_vgprs = bin->info.num_gprs;
+   /* A kernel that spills into much thread memory waits for that memory, not for the processor: with every group that its
+    * registers have room for, they push each other's out of the cache. So it is launched as if it had more registers, and
+    * fewer groups run at a time. Blender's shade_surface (12 KiB a thread) takes less than half the time with it. A whole
+    * threadgroup still has to fit into the 64 Ki registers of a processor. */
+   if (bin->info.num_spills_to_mem && bin->info.slm_size >= SLOW_THREAD_BYTES) {
+      const unsigned room = MIN2(ROOM_REGISTERS, 65536 / MAX2(align(threads, 128), 128) & ~7u); /* as NAK's own limit */
+      h->num_vgprs = MAX2(h->num_vgprs, room);
+   }
    h->rsrc1 = bin->info.num_control_barriers;
    h->rsrc2 = constants.used;
    h->lds_bytes = bin->info.cs.smem_size;

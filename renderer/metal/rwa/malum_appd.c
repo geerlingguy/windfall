@@ -3431,6 +3431,11 @@ static void died(int sig) {
     signal(sig, SIG_DFL);
     raise(sig);
 }
+/* Before open_device(): the card's driver then handles SIGBUS for unaligned accesses to VRAM itself, and passes on the others */
+static void report_death(void) {
+    signal(SIGSEGV, died);
+    signal(SIGBUS, died);
+}
 static int open_device(void) {
     const char *threads = getenv("WINDFALL_APP_THREADS"); /* 0: the driver works in this thread too, to compare */
     rwa_threaded(!threads || atoi(threads));
@@ -3452,8 +3457,7 @@ static int arena_open(const struct ma_arena *m, struct shm *mem) {
 }
 /* opened: 1 if a spare has opened the card already */
 static int serve(char **argv, uint32_t id, const char *record, int opened) {
-    signal(SIGSEGV, died);
-    signal(SIGBUS, died);
+    if (!opened) report_death();
     struct shm m;
     if (shm_open_id(id, 1, &m)) return printf("no control surface %u\n", id), 1;
     ctl = (void *)m.p;
@@ -3468,6 +3472,7 @@ static int serve(char **argv, uint32_t id, const char *record, int opened) {
         return 1;
     }
     ctl->server = (uint32_t)getpid();
+    ctl->card = on_card;
     if (__atomic_exchange_n(&ctl->claimed, 2, __ATOMIC_ACQ_REL) == MA_NO_RENDERER) return 0; /* the app gave up */
     wake_word(&ctl->claimed);
     printf("app %d: ready on %s\n", (int)app, rwa_device_name(dev));
@@ -3600,6 +3605,7 @@ int malum_appd(int argc, char **argv) {
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--serve"))
         return serve(argv, (uint32_t)strtoul(argv[2], NULL, 0), argc == 4 ? argv[3] : NULL, 0);
     if (argc == 3 && !strcmp(argv[1], "--spare")) {
+        report_death();
         const int failed = open_device();
         const uint32_t id = spare_wait(atoi(argv[2]));
         if (failed) spare_again(argv[0], id);

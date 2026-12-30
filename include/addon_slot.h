@@ -36,7 +36,7 @@ struct addon_slot {
  * Ask again for every picture and don't keep the address: a mode change or scanout_release moves the picture, and the
  * old buffer is freed later. A picture is new if phys, flip, generation or swap changed. */
 struct addon_scanout {
-    uint64_t phys; /* 32-bit XRGB */
+    uint64_t phys; /* 32-bit XRGB; 0: a display that only the add-on's card draws; flip is then its refresh rate in mHz */
     uint32_t width, height, pitch;
     uint32_t flip;   /* counts the host's flips; for scanout_target, the buffer's index */
     uint64_t cursor; /* 0: none */
@@ -44,6 +44,14 @@ struct addon_scanout {
     uint32_t cursor_w, cursor_h, cursor_pitch;
     uint32_t generation; /* changes when the buffers move or change size; 0: the host does not say */
     uint64_t swap; /* IOSurface ID of WindowServer's newest swap | swap count << 32; 0: unknown */
+};
+
+/* As wf_mode in windfall_abi.h */
+struct addon_mode {
+    uint32_t clock; /* kHz */
+    uint16_t hdisplay, hsync_start, hsync_end, htotal;
+    uint16_t vdisplay, vsync_start, vsync_end, vtotal;
+    uint32_t negative; /* sync pulses: 1 horizontal, 2 vertical */
 };
 
 /* What the host offers, in static storage: the driver keeps the pointer. New members go at the end; read one only if bytes covers it. */
@@ -65,6 +73,23 @@ struct addon_host {
      * takes the size of the first detailed timing. edid: the first block, 128 bytes, copied; null: none. May wait for a
      * mode change. */
     void (*monitor)(const uint8_t *edid);
+
+    /* The same for each of the host's displays, for a card with several monitors. Display 0 is the one above. Another
+     * exists only while display_monitor() has an EDID for it, or a monitor is on its own port. Both or none (null). */
+    int (*display_view)(uint32_t display, struct addon_scanout *out); /* 0: nothing, also for a display that isn't there */
+    /* As monitor(), and null says that the display's monitor was unplugged: the display goes away after a few seconds,
+     * number 0 as well, although display_view is still called. modes: for a display without a picture in RAM, all that the
+     * monitor and the card can do, copied; it starts with the first. */
+    void (*display_monitor)(uint32_t display, const uint8_t *edid, const struct addon_mode *modes, uint32_t count);
+    /* As scanout_target() and scanout_flip(), for each display with a picture in RAM, for a driver whose card draws the desktop
+     * and copies it to monitors on the host's own ports. target also gives `swap`. scanout_release() covers all of them. */
+    int32_t (*display_target)(uint32_t display, uintptr_t owner, struct addon_scanout *out);
+    int (*display_flip)(uint32_t display, uintptr_t owner, uint32_t index);
+    uint32_t displays;        /* how many there can be */
+    uint32_t displays_in_ram; /* of them, the first ones, which have a picture in RAM. The others are only for monitors on the
+                               * driver's card, and only it draws them */
+    /* Whether macOS has turned a display off, to save power or for sleep: its monitor on the card gets no signal then. May be null */
+    int (*display_off)(uint32_t display);
 };
 
 typedef void (*addon_entry_t)(const struct addon_host *host);

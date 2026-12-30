@@ -2,21 +2,27 @@
 name: CI
 on:
   pull_request:
-    paths-ignore: ['**.md', 'docs/**']
+    paths-ignore: ['**.md', 'docs/**', '.github/workflows/mac-*.yml', '.github/workflows/pages.yml', '.github/workflows/closed.yml']
   push:
     branches: [master]
-    paths-ignore: ['**.md', 'docs/**']
+    paths-ignore: ['**.md', 'docs/**', '.github/workflows/mac-*.yml', '.github/workflows/pages.yml', '.github/workflows/closed.yml']
   workflow_dispatch:
     inputs:
       macos:
         description: Also build the macOS user package
         type: boolean
         default: false
+# A pull request's new push stops the checks of the one before it. On master a run finishes, and of the merges that came in
+# meanwhile only the newest is checked. See also closed.yml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -37,6 +43,7 @@ jobs:
       - name: Clients taking turns on a simulated ring
         run: ci/kernel/turns_test.sh
       - name: Pi 5 package tools (stand-in kernel image, emulated module)
+        timeout-minutes: 5 # half a minute, but a service that never comes up would keep it waiting
         run: |
           pip install --user unicorn==2.1.4
           hosts/pi5/build.sh build/pi5-module
@@ -81,7 +88,7 @@ jobs:
         run: amdgpu/build.sh linux
       - name: Power management against a simulated card
         run: ci/pm_sim.sh
-      - name: Navi 22 bring-up against a simulated card
+      - name: Navi 22 and Navi 14 bring-up against simulated cards
         run: ci/gfx10_sim.sh
       - name: Reading video streams
         run: ci/video_stream.sh
@@ -120,6 +127,8 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/handles.sh
       - name: Spilled registers
         run: LLVM_CONFIG=llvm-config-21 aco/test/spills.sh
+      - name: Private arrays in scratch memory
+        run: LLVM_CONFIG=llvm-config-21 aco/test/scratch.sh
       - name: How much memory a large kernel takes to compile
         run: LLVM_CONFIG=llvm-config-21 aco/test/large.sh
       - name: How Nvidia shaders read memory
@@ -132,6 +141,10 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/wide.sh
       - name: Where a kernel's stores can end
         run: LLVM_CONFIG=llvm-config-21 aco/test/ends.sh
+      - name: Built-in values declared outside a kernel
+        run: LLVM_CONFIG=llvm-config-21 aco/test/builtins.sh
+      - name: Several kernels at once, and the cache on disk
+        run: LLVM_CONFIG=llvm-config-21 aco/test/parallel.sh
       - uses: actions/cache@v4
         with:
           path: |
@@ -147,6 +160,8 @@ jobs:
           build/windfall-aco/windfall-aco --builtin copy_bytes -o build/copy.paco
           build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 10 -o build/fill10.paco
           build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 10 -o build/copy10.paco
+          build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 10.1 -o build/fill10.1.paco
+          build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 10.1 -o build/copy10.1.paco
           build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 11 -o build/fill11.paco
           build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 11 -o build/copy11.paco
           build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 12 -o build/fill12.paco
@@ -160,6 +175,7 @@ jobs:
   malum:
     # macOS binaries without Apple's SDK, the way the Altra builds them
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install Zig 0.17.1 (the version Malum's Altra build uses)
@@ -178,6 +194,7 @@ jobs:
     # macOS runner minutes cost ten times as much on private repositories: master and on request only
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.macos)
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -206,24 +223,24 @@ jobs:
           name: windfall-pi5
           path: build/windfall-pi5.tar.gz
 
-  host-changes:
-    # The way metal/host_changes.h finds writes depends on the kernel, so on the oldest macOS that the Metal bundle supports
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.macos)
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v4
-      - run: clang -O2 -Wall -Wextra -Werror metal/test_host_changes.c -o /tmp/host_changes && /tmp/host_changes
-
   arguments:
-    # Argument encoders, compared with those of the runner's own Metal device. A minute or so, so pull requests get it too
+    # What needs a Mac but takes seconds, in one job because Mac runners are few. Pull requests get it too
     runs-on: macos-26
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: clang -O2 -Wall -Wextra -Wno-missing-field-initializers -Werror -fno-objc-arc -framework Metal -framework Foundation -framework CoreGraphics metal/test_arguments.m -o /tmp/arguments && /tmp/arguments
+      - name: Argument encoders, compared with those of the runner's own Metal device
+        run: clang -O2 -Wall -Wextra -Wno-missing-field-initializers -Werror -fno-objc-arc -framework Metal -framework Foundation -framework CoreGraphics metal/test_arguments.m -o /tmp/arguments && /tmp/arguments
+      # The way metal/host_changes.h finds writes depends on the kernel, so on the oldest macOS that the Metal bundle supports
+      - name: Which pages a program wrote
+        run: clang -O2 -Wall -Wextra -Werror metal/test_host_changes.c -o /tmp/host_changes && /tmp/host_changes
+      - name: The test of barycentric coordinates, against Apple's
+        run: clang -O2 -Wall -Wextra -Wno-missing-field-initializers -Werror -fobjc-arc -framework Metal -framework Foundation renderer/test/test_app_barycentric.m -o /tmp/barycentric && /tmp/barycentric
 
   radeonsi:
     # Mesa's radeonsi for macOS over Windfall's kernel interface, cross-built like the malum job
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -245,6 +262,7 @@ jobs:
   radeonsi-stand-in:
     # radeonsi for Linux, whose command buffers a made-up Navi 22 card checks (Arm: the shim has Arm assembly)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -266,6 +284,7 @@ jobs:
   renderer:
     # the desktop renderer (Malum's malum_gpud) on radeonsi, with the AIR front end
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install tools

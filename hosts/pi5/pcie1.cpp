@@ -517,8 +517,8 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
 
 // Windfall's own tool posts a Navi card and starts it (windfall-amdgpu gfx-init): its registers are elsewhere, and its
 // firmware takes seconds. Until then the service has no VRAM size.
-bool navi(const Function &f) { // RX 6700 XT, PRO W7700, RX 9070 and 9070 XT
-    return f.id == 0x73df1002u || f.id == 0x74701002u || f.id == 0x75501002u;
+bool navi(const Function &f) { // Pro W5500, RX 6700 XT, PRO W7700, RX 9070 and 9070 XT
+    return f.id == 0x73411002u || f.id == 0x73df1002u || f.id == 0x74701002u || f.id == 0x75501002u;
 }
 
 // On Pectin the card is an IOGPU, as its V3D is, and WindowServer may use it. On Malum its own IOGPU drives
@@ -585,11 +585,9 @@ void probe_nvidia(State *state, Pci &pci, const Function &f, IOService *dev) {
                     .hostPieces = pieces,
                     .hostPieceCount = count,
                     .hostCtx = state->host,
-                    .capsOff = (host::has_display(state->host) ? 0 : WF_CAP_SCANOUT) | (host::has_monitor(state->host) ? 0 : WF_CAP_DISPLAY),
+                    .capsOff = host::caps_off(state->host),
                     .acceleratorOnly = acceleratorOnly});
 }
-
-constexpr uint32_t kDisplayCaps = WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP;
 
 void probe_display(State *state, Pci &pci, const Function &f, IOService *dev, uint64_t next) {
     uint32_t length = 0;
@@ -642,8 +640,7 @@ void probe_display(State *state, Pci &pci, const Function &f, IOService *dev, ui
                                .hostPa = 0,
                                .hostBytes = 0,
                                .hostCtx = state->host,
-                               .capsOff = (host::has_display(state->host) ? 0 : kDisplayCaps) |
-                                          (host::has_monitor(state->host) ? 0 : WF_CAP_DISPLAY),
+                               .capsOff = host::caps_off(state->host),
                                .acceleratorOnly = acceleratorOnly});
     }
     if (rom) kpi_IOFreeData(rom, length);

@@ -1,0 +1,52 @@
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -427,8 +427,26 @@
+                     : !v->fn && (v->ptr.class == AIR_PTR_TEXTURE || v->ptr.class == AIR_PTR_SAMPLER);
+ }
+ 
++/* Whether something in this function reads or writes through the pointer that `in` loads, or steps on from it. A
++ * texture, a sampler or a function is only ever handed on, so then it is none of them: Blender's shaders that fetch
++ * their own vertices keep the vertex buffers in a local array, beside the sampler. */
++static bool
++loads_data_pointer(struct air_ctx *c, const struct air_inst *in)
++{
++   for (unsigned bi = 0; bi < c->fn->num_blocks; bi++) {
++      const struct air_block *blk = &c->fn->blocks[bi];
++      for (unsigned k = 0; k < blk->num_insts; k++) {
++         const struct air_inst *use = blk->insts[k];
++         if (((use->op == AIR_OP_LOAD || use->op == AIR_OP_GEP) && use->num_operands > 0 && use->operands[0] == &in->base) ||
++             (use->op == AIR_OP_STORE && use->num_operands > 1 && use->operands[1] == &in->base))
++            return true;
++      }
++   }
++   return false;
++}
++
+ static struct air_val *
+-fn_table_load(struct air_ctx *c, nir_def *offset)
++fn_table_load(struct air_ctx *c, nir_def *offset, const struct air_type *type)
+ {
+    uint64_t keys[64];
+    struct air_val *vals[64];
+@@ -438,7 +456,9 @@
+       functions |= handle_slot(e.data, true);
+    hash_table_u64_foreach(c->ptr_slots, e) {
+       struct air_val *v = e.data;
+-      if (n < ARRAY_SIZE(keys) && handle_slot(v, functions)) {
++      /* a texture is in address space 1 and a sampler in 2: one is never the other */
++      if (n < ARRAY_SIZE(keys) && handle_slot(v, functions) &&
++          (functions || type->addrspace != (v->ptr.class == AIR_PTR_TEXTURE ? 2 : 1))) {
+          /* in order of place, so the choice is the same every time */
+          unsigned at = n++;
+          while (at && keys[at - 1] > e.key) {
+@@ -7140,8 +7160,8 @@
+          uint64_t slot;
+          /* a function out of a local table of them at an index the shader computes: the choice
+           * between every function stored into a local, by where (fn_table_load) */
+-         if (c->ptr_slots && !ptr_slot_of(&p->ptr, &slot)) {
+-            struct air_val *chosen = fn_table_load(c, p->ptr.offset);
++         if (c->ptr_slots && !ptr_slot_of(&p->ptr, &slot) && !loads_data_pointer(c, in)) {
++            struct air_val *chosen = fn_table_load(c, p->ptr.offset, in->base.type);
+             if (chosen) {
+                air_set(c, &in->base, chosen);
+                return true;

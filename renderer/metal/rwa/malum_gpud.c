@@ -1798,8 +1798,8 @@ static void dump_textures(void) {
  * before the copy to the CPU that WindowServer
  * gets. Each new frame of one of WindowServer's two framebuffers goes into the buffer neither holds now: never the
  * one on screen, nor the one waiting for the next vertical blank. The plug-in tags the framebuffer with it, and the
- * kext shows it when it swaps that framebuffer in. */
-static struct rwa_texture *scanout[3];
+ * kext shows it when it swaps that framebuffer in. With several displays, there are more of both: windfall_desktop.h. */
+static struct rwa_texture *scanout[24];
 #if TARGET_ALTRA && defined(WINDFALL_NVK)
 #define DESK_AHEAD /* tested on Nvidia cards only */
 #include "malum_ahead.h"
@@ -1809,9 +1809,10 @@ static void ahead_open(void);
 #else
 static int scanout_of[2] = {-1, -1}, scanout_last_fb = -1;
 #endif
-static unsigned scanout_mib, scanout_step = 8, scanout_w[3], scanout_h[3]; /* the sizes follow the display's mode */
+static unsigned scanout_mib, scanout_step = 8, scanout_w[sizeof scanout / sizeof *scanout], scanout_h[sizeof scanout / sizeof *scanout]; /* the sizes follow the display's mode */
 #if TARGET_ALTRA && defined(WINDFALL_NVK)
 #include "windfall_desktop.h"
+_Static_assert(WF_DESKTOP_BUFFERS <= sizeof scanout / sizeof *scanout, "room for every buffer");
 static struct wf_desktop *desktop_file; /* MALUM_GPU_DESKTOP=FILE: where the buffers are, and whose frames are in them */
 static void desktop_open(void) {
     const char *path = getenv("MALUM_GPU_DESKTOP");
@@ -1876,7 +1877,7 @@ static double tm_pres, tm_pwait, tm_pscan, tm_gsum[3]; /* last present's own tim
 static int tm_moving;
 static unsigned long long tm_req_n[16], tm_req_bytes[16]; /* requests by type since the last times line */
 static unsigned tm_n;
-static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y, unsigned w, unsigned h) {
+static unsigned scanout_copy(struct tex *e, unsigned fb, uint32_t surface, unsigned x, unsigned y, unsigned w, unsigned h) {
     static int tried;
     char why[300] = "";
     if (!tried) {
@@ -1892,11 +1893,27 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
         if (desktop_file) scanout_mib = desktop_file->vram_mib, scanout_step = desktop_file->step_mib, scanout_only = 1;
 #endif
     }
+#ifdef WINDFALL_NVK
+    else if (!desktop_file && (tried = tried % 32 + 1) == 32) { /* with a monitor on the host's own port the desktop is there first */
+        desktop_open();
+        if (desktop_file) scanout_mib = desktop_file->vram_mib, scanout_step = desktop_file->step_mib, scanout_only = 1;
+    }
+#endif
+    (void)surface;
     if (!scanout_mib || !fb || fb > 2) return 0; /* only WindowServer's display framebuffers */
     const unsigned pitch = (e->w + 63) / 64 * 64 * 4; /* as windfall-amdgpu's modeset sets it */
     if ((uint64_t)pitch * e->h > (uint64_t)scanout_step << 20) return 0;
     fb--;
     int full = 0;
+    unsigned slot;
+#ifdef WINDFALL_NVK
+    if (desktop_file) { /* a framebuffer of any display; fb only says that it is one */
+        static uint64_t filled[WF_DESKTOP_BUFFERS], frames;
+        slot = wf_desktop_pick(desktop_file, surface, filled);
+        filled[slot] = ++frames;
+    } else
+#endif
+    {
 #ifdef DESK_AHEAD
     ahead_open();
 #endif
@@ -1913,7 +1930,8 @@ static unsigned scanout_copy(struct tex *e, unsigned fb, unsigned x, unsigned y,
         full = 1;
     }
     scanout_last_fb = (int)fb;
-    const unsigned slot = (unsigned)scanout_of[fb];
+    slot = (unsigned)scanout_of[fb];
+    }
     if (scanout[slot] && (e->w != scanout_w[slot] || e->h != scanout_h[slot])) { /* another mode */
         rwa_texture_destroy(scanout[slot]);
         scanout[slot] = NULL;
@@ -2108,8 +2126,11 @@ static void on_present(const struct mg_present *m, struct mg_reply *rep, int *sh
     }
 #if TARGET_ALTRA
     double t2 = now_ms();
-    const unsigned shown = m->dw ? 0 : scanout_copy(e, m->slot, x, y, w, h);
+    const unsigned shown = m->dw ? 0 : scanout_copy(e, m->slot, m->surface, x, y, w, h);
     rep->slot = shown;
+#ifdef WINDFALL_NVK
+    if (desktop_file) rep->slot = 0; /* the file says whose frame it is, not a tag on the framebuffer */
+#endif
     int to_cpu = m->dw || !scanout_only; /* else WindowServer keeps its old pixels: the screen is the card's */
 #ifdef DESK_DIRECT
     static uint32_t behind[8]; /* WindowServer's framebuffers (surfaces) that lack pixels which the monitor got */

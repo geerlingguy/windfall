@@ -14,7 +14,7 @@
 | RX 5600 XT, 5700, 5700 XT | Navi 10 | 731f | ➖ | ➖ | ➖ |
 | Radeon Pro W5700 | Navi 10 | 7312 | ➖ | ➖ | ➖ |
 | RX 5500 XT | Navi 14 | 7340 | ➖ | ➖ | ➖ |
-| Radeon Pro W5500 <sup>1</sup> | Navi 14 | 7341 | ➖ | ➖ | ➖ |
+| Radeon Pro W5500 | Navi 14 | 7341 | ✅ <sup>1</sup> | Untested | ➖ |
 | RX 6800, 6800 XT, 6900 XT, 6950 XT | Navi 21 | 73bf, 73af, 73a5 | ➖ | ➖ | ➖ |
 | PRO W6800 | Navi 21 | 73a3 | ➖ | ➖ | ➖ |
 | RX 6700 XT | Navi 22 | 73df | ✅ | ✅ | ✅ |
@@ -34,7 +34,7 @@
 | Radeon AI PRO R9700 | Navi 48 | 7551 | ➖ | ➖ | ➖ |
 | RX 9060 XT | Navi 44 | 7590 | ➖ | ➖ | ➖ |
 
-<sup>1</sup> In progress: it runs compute kernels under Linux ([#115](https://github.com/geerlingguy/windfall/pull/115)).
+1. <sub>At its slow boot clocks only, with one monitor at 1080p60. Sound is untested ([#404](https://github.com/geerlingguy/windfall/pull/404), built on [#115](https://github.com/geerlingguy/windfall/pull/115) by Alex Ballas).</sub>
 
 What works on each tested card is in the [main README](../README.md#supported-features).
 
@@ -211,6 +211,35 @@ windfall-amdgpu decode in.nv12.hevc                         # in.nv12.hevc.yuv, 
 - `ci/gfx11_sim.sh` and `ci/gfx12_sim.sh` run all of it against a simulated card and have ffmpeg read the streams; `ci/video_stream.sh` checks the
   reading of headers
 
+### Navi 14 (Radeon Pro W5500)
+
+The tool accepts the W5500 alone (PCI ID 7341), with the commands of the RX 6700 XT. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers. Kernels and power management ran on a real W5500 under Linux ([PR 115](https://github.com/geerlingguy/windfall/pull/115) by Alex Ballas). On a Raspberry Pi 5, `gfx-init` starts the card at its boot clocks (300 MHz engine, 100 MHz memory; `--pm` turns power management on), all Metal checks pass, and one monitor at a time works at 1080p60, over DisplayPort and through a passive HDMI adapter (2026-12-30). Sound has run only against the simulated card in `ci/gfx10_sim.sh`.
+
+Its display engine (DCN 2.0) has no firmware of its own, so the tool runs the VBIOS's command tables to set up the connectors. The card has four DisplayPorts and no HDMI.
+
+`--fw` needs these linux-firmware files: `navi14_` `sos`, `smc`, `sdma`, `sdma1`, `rlc`, and the workstation cards' own `ce_wks`, `pfp_wks`, `me_wks`, `mec_wks` and `mec2_wks` (each `.bin`). `windfall-amdgpu fw-check --chip navi14 --fw DIR` checks them without a card.
+
+On Linux the tool also takes a card that `vfio-pci` holds, as for a virtual machine. That needs access to the card's group in `/dev/vfio`, but no root:
+
+```sh
+WINDFALL_PCI=0000:08:00.0 build/windfall-amdgpu gfx-test --fw DIR
+```
+
+If Linux can reset the card, it does so before and after each command, so `gfx-status`, `gfx-test` and `run-kernel` post it themselves, and `clocks` starts it. If it cannot, the tool says so, and a second `gfx-test` stops because the PSP already runs. `gfx-test` passed seven times out of seven on a W5500 in an x86 PC (2026-12-24), with the [vendor-reset](https://github.com/gnif/vendor-reset) module doing the resets; without that module it is untested.
+
+Kernels for it come from `windfall-aco --gfx 10.1`, and both built-in ones pass on the W5500, no Mac needed:
+
+```sh
+build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 10.1 -o copy.paco
+WINDFALL_PCI=0000:08:00.0 build/windfall-amdgpu run-kernel copy.paco --check copy-bytes --fw DIR
+```
+
+Power management works as on the RX 6700 XT, with Navi 14's own power table and without the display's clocks. On the W5500 (105 W limit) the engine held about 1840 MHz under load for half a minute: 5.1 TFLOPS of multiply-adds at 90 W, 84 C hotspot, fan at 3400 rpm. The SMU raises the memory clock from 100 to 875 MHz when a kernel uses the memory (170 GB/s written, no errors in the samples checked); at rest the card takes 8 to 9 W, or 17 W with `--mclk-level max`. If a picture is on the display already, the memory clock is held at its highest, which has only run in the simulator.
+
+Power management doesn't work yet with the W5500 on the Pi, so `gfx-init` leaves it off: the SMU stops answering when the engine clock comes under its control. It ran at 800 MHz with the lowest engine voltage raised from 700 to 900 mV (`power --pp-feature 0x83a380033b --sclk-max 800 --pp-patch 104:e10`). Another 6-pin cable changed nothing. Whether that card or the code is at fault is open. To look into it, `power` also takes `--pp-step` (the SMU's features one by one), `--pp-pll` (the engine clock from its PLL), `--pp-soft-table` (the firmware's power table) and `--pp-patch OFFSET:HEX` (a 16-bit word of the table), and `power-tables` shows how the two tables differ.
+
+RDNA1 can't be told a texture's row pitch. A texture on a buffer works only if its rows are its width rounded up to 256 bytes; any other `bytesPerRow` is refused.
+
 ### Navi 48 (RX 9070, RX 9070 XT)
 
 An RX 9070 XT runs under macOS on an Ampere Altra (2026-12-24, `navi48-mac-1` to `-4`): the desktop on HDMI from boot, resolution changes, Metal compute with textures, apps' windows and power management, also after a cold start. The tool takes PCI ID 7550 with the same commands as Navi 32, and `fw-check --chip navi48`. A [DisplayPort monitor](#displayport) works at up to 3840x2160 and 60 Hz (2026-12-26), also after a replug; that code was checked step by step against Linux 6.18 and [AMDRadeonRDNA4](https://github.com/RX4Darwin/AMDRadeonRDNA4). Kernels for it come from `windfall-aco --gfx 12`. [gfx12.cpp](gfx12.cpp) follows Linux 6.18's amdgpu and takes the same steps as Navi 32. The differences:
@@ -244,7 +273,7 @@ The build uses the same pinned Mesa archive and patches as [third_party/mesa/bui
 
 The kernel ABI, in [paco.h](paco.h): buffers bound at Metal `[[buffer(n)]]` slots become global memory accesses through a binding table whose VRAM address the kernel receives in its first two user SGPRs, followed by the grid size in threadgroups. Textures, samplers, threadgroup buffers and imageblocks are not supported yet, and the threadgroup size is fixed at compile time.
 
-`run-kernel` loads the result into the work area next to the ring and checks it. The `fill-buffer` check runs Pectin's `pectin_fill_buffer` kernel (what `-[MTLBlitCommandEncoder fillBuffer:range:value:]` uses) over eight byte ranges, from single bytes at odd offsets to 64 KiB, and compares every byte of a 128 KiB window with the expected result, so stray writes outside the range count as failures too.
+`run-kernel` loads the result into the work area next to the ring and checks it. The `fill-buffer` check runs Pectin's `pectin_fill_buffer` kernel (what `-[MTLBlitCommandEncoder fillBuffer:range:value:]` uses) over eight byte ranges, from single bytes at odd offsets to 64 KiB, and compares every byte of a 128 KiB window with the expected result, so stray writes outside the range count as failures too. `--check copy-bytes` does the same for the `copy_bytes` kernel.
 
 ## Safety
 

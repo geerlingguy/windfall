@@ -35,14 +35,16 @@ Not yet: compressed and multisample textures, texture buffers, IOSurface
 textures, `generateMipmapsForTexture:`, reading a cube texture without a
 sampler or writing one, rendering, threadgroup buffer arguments
 (`setThreadgroupMemoryLength:atIndex:`; static `threadgroup` arrays work),
-scratch memory except on RDNA4 and Nvidia (kernels that spill more registers
-than fit in threadgroup memory, or any on GFX8),
 samplers in argument buffers, and writing a texture from one. A kernel that needs one of these
 fails at pipeline creation with an error.
 
+Kernels that need scratch memory (more registers than there are, or a large
+private array) work on RDNA4 and Nvidia cards. On GFX8 and RDNA1 to 3 that is
+written but hasn't run on a card yet.
+
 Argument buffers with buffers and values work: a kernel follows a buffer's
 address from memory, reads, writes and does atomics through it, and passes it
-around. Not run on a card yet. The app has to name such buffers with
+around (tested on an RTX A4000). The app has to name such buffers with
 `useResource:usage:`, as Metal demands: that is how the plug-in knows which host
 copies to upload before the kernel and, with `MTLResourceUsageWrite`, to read
 back after it. `useHeap:` does this for private heaps only, whose memory needs
@@ -107,6 +109,14 @@ threadgroup counts.
   ACO for a fixed threadgroup size. A pipeline compiles 64x1x1 when created,
   to report errors and size `maxTotalThreadsPerThreadgroup`, and any other
   size the first time it's dispatched with it.
+- **Several kernels compile at once**, each on the thread that asked for its pipeline: one per CPU core, but no more than
+  have 6 GB of memory each, as Blender's largest kernels take that much. Programs see the number as
+  `maximumConcurrentCompilationTaskCount`; `WINDFALL_COMPILE_JOBS=n` sets it.
+- **Compiled kernels stay on disk** for the program's next start (`aco/paco_cache.h`), if they took 50 ms or more: in
+  `WindfallMetal` in the user's cache directory (`getconf DARWIN_USER_CACHE_DIR`), at most 1 GiB, and those used longest ago go
+  first. Pipelines of one kernel that are made at the same time wait for the first one's code. A new build of the plug-in
+  compiles everything again. `WINDFALL_KERNEL_CACHE=0` turns this off, and a path there names another directory. It is safe
+  to delete.
 - **Textures are linear on AMD cards** (tiled on Nvidia's, see `nvidia/README.md`). `aco/paco_texture.c` lays a texture out as rows of
   texels, so the copy kernel can fill and read it, and makes the descriptor the
   GPU's image instructions use. The pixel format is in the descriptor, so a
@@ -128,7 +138,11 @@ threadgroup counts.
   idle before each.
 - **Another name for one program.** `WINDFALL_NAME` replaces the device's name.
   Blender 4.2's Cycles skips every card without "AMD", "Intel" or "Apple" in its
-  name. What else it needs: [docs/blender.md](../docs/blender.md).
+  name. `WINDFALL_NAME="AMD (NVIDIA RTX A4000)"` rendered correct pictures on an
+  RTX A4000, but on an Arm Mac only with one line of Cycles' kernel source changed:
+  in `kernel/types.h`, line 766 packs the path state on the GPU for "Apple" only,
+  while the CPU's side always packs it there. Without that, the first kernel reads
+  from a wrong address. "Apple" would need no change; no render has been tried with it.
 - **One process at a time.** VRAM is allocated inside the process. Two
   processes using the device would overlap. Kernel-side allocation is part of
   stage 4d.

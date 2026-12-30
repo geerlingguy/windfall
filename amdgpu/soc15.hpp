@@ -134,7 +134,7 @@ inline bool fill_client_table(const Card &g, uint64_t table, uint64_t tableEnd, 
 
 // One "name value..." line per fact, for radeonsi's ac_windfall_drm.c. gc: the discovery table's gc_info_v1_0 from gc_num_se on.
 inline void write_card_head(FILE *f, const Card &g, unsigned major, unsigned minor, unsigned rev, uint32_t chipRev,
-                            uint32_t gbAddrConfig, const uint32_t (&gc)[17]) {
+                            uint32_t gbAddrConfig, const uint32_t *gc) {
     fprintf(f, "# written by windfall-amdgpu: what the card, its VBIOS and its firmware files say\n");
     fprintf(f, "gc_version %u %u %u\n", major, minor, rev);
     fprintf(f, "device 0x%x 0x%x %u\n", g.bus.deviceId, g.bus.revision, chipRev);
@@ -180,12 +180,12 @@ inline bool load_file(const std::string &path, std::vector<uint8_t> &out) {
     return true;
 }
 // The clocks, and each firmware file's ucode_version and feature version; closes f.
-inline bool write_card_tail(FILE *f, const Gfx10Vbios &vbios, const std::string &firmware) {
+inline bool write_card_tail(FILE *f, const Gfx10Vbios &vbios, const std::string &firmware, const char *suffix = ".bin") {
     fprintf(f, "clocks_10khz %u %u %u\n", vbios.refClock, vbios.engineClock, vbios.memoryClock);
     bool ok = true;
     for (const char *name : {"pfp", "me", "mec"}) {
         std::vector<uint8_t> raw;
-        ok = ok && load_file(firmware + name + ".bin", raw);
+        ok = ok && load_file(firmware + name + suffix, raw);
         const Bytes b{raw};
         fprintf(f, "fw_%s %u %u\n", name, b.u32(16), b.u32(32));
     }

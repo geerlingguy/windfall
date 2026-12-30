@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: MIT
  * The rules behind air-exact.patch, asked of Metal itself: a Mac's own device, or Windfall's in an app. Unpacked bytes and 16-bit
  * fields are the nearest floats, sinpi and tanpi are close and have their zeros and poles, a sampler's lowest level is kept in
- * steps of 1/64, and a sum over the SIMD group before a discard counts the pixels that are left. It also says how far a linear depth
+ * steps of 1/64, and a sum over the SIMD group before a discard counts the pixels that are left. Those behind air-edges.patch: quad
+ * operations at a target's edge, and a 1D array filled with 0 bytes per row. And samplers that come and go, for mesa-samplers.patch. It also says how far a linear depth
  * comparison is from weights in steps of 1/256 of a texel and a result in steps of 1/4080, which the renderer leaves to the card,
  * and how far BC5 texels are from the exact steps between their two ends, and from weights in steps of 1/64, as Apple has them.
  *   clang -O2 -fobjc-arc app_exact_mac.m -framework Foundation -framework Metal -o app_exact_mac && ./app_exact_mac
@@ -35,11 +36,27 @@ static NSString *const source = @""
     "    o[p.y * 1024 + p.x] = float4(u.read(p).rg, s.read(p).rg);\n"
     "    o[p.y * 1024 + p.x + 65536] = float4(u.sample(n, float2(p) + 0.5f, level(0)).rg, s.sample(n, float2(p) + 0.5f, level(0)).rg);\n"
     "}\n"
+    /* the same kernel with three samplers in four orders */
+    "#define CHOSEN(n) kernel void chosen##n(device float4 *o [[buffer(0)]], constant uint &i [[buffer(1)]], texture2d<float> t [[texture(0)]]) {\\\n"
+    "    constexpr sampler a(mip_filter::nearest, lod_clamp(float(n % 4), 15.0f)), b(mip_filter::nearest, lod_clamp(float((n + 1) % 4), 15.0f)),\\\n"
+    "                      c(mip_filter::nearest, lod_clamp(float((n + 2) % 4), 15.0f));\\\n"
+    "    const float2 p(0.5f);\\\n"
+    "    o[i] = float4(t.sample(a, p, level(0)).r, t.sample(b, p, level(0)).r, t.sample(c, p, level(0)).r, 0);\\\n"
+    "}\n"
+    "CHOSEN(0) CHOSEN(1) CHOSEN(2) CHOSEN(3)\n"
     "vertex float4 corner(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
     "fragment float4 left(float4 p [[position]]) {\n"
     "    const float n = simd_sum(1.0f);\n"
     "    if (uint(p.x) & 1) discard_fragment();\n"
     "    return float4(n / 255, simd_sum(1.0f) / 255, 0, 1);\n"
+    "}\n"
+    "fragment float4 edges(float4 p [[position]]) {\n"
+    "    const float x = uint(p.x) + 64 * uint(p.y);\n"
+    "    return float4(quad_shuffle_rotate_up(x, ushort(1)), quad_shuffle_and_fill_down(x, x + 10000, ushort(2)), 0, 1);\n"
+    "}\n"
+    "kernel void lines(device float4 *o [[buffer(0)]], texture1d_array<float> t [[texture(0)]], uint i [[thread_position_in_grid]]) {\n"
+    "    constexpr sampler s(filter::nearest);\n"
+    "    o[i] = t.sample(s, (i % 4 + 0.5f) / 4, i / 4);\n"
     "}\n"
     "fragment float4 level_of(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, float2(0.5)); }\n";
 
@@ -147,6 +164,46 @@ int main(void) {
                       toBuffer:pixels destinationOffset:(NSUInteger)i * 256 * 48 destinationBytesPerRow:256 destinationBytesPerImage:256 * 48];
             [b endEncoding];
         }
+        /* a target whose last column and row have half a quad each */
+        cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:7 height:5 mipmapped:NO];
+        cd.usage = MTLTextureUsageRenderTarget, cd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> odd = [dev newTextureWithDescriptor:cd];
+        id<MTLBuffer> cut = [dev newBufferWithLength:256 * 5 options:MTLResourceStorageModeShared];
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = [lib newFunctionWithName:@"corner"], rd.fragmentFunction = [lib newFunctionWithName:@"edges"];
+        rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+        id<MTLRenderPipelineState> rp = [dev newRenderPipelineStateWithDescriptor:rd error:&error];
+        if (!rp) return fprintf(stderr, "%s\n", error.description.UTF8String), 2;
+        MTLRenderPassDescriptor *pd = [MTLRenderPassDescriptor renderPassDescriptor];
+        pd.colorAttachments[0].texture = odd, pd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:pd];
+        [r setRenderPipelineState:rp];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [r endEncoding];
+        /* two lines of four texels, each from the buffer with 0 bytes per row */
+        MTLTextureDescriptor *ld = [MTLTextureDescriptor new];
+        ld.textureType = MTLTextureType1DArray, ld.pixelFormat = MTLPixelFormatRGBA32Float, ld.width = 4, ld.arrayLength = 2;
+        ld.usage = MTLTextureUsageShaderRead, ld.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> line = [dev newTextureWithDescriptor:ld];
+        id<MTLBuffer> given = [dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sampled = [dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+        for (int i = 0; i < 32; i++) ((float *)given.contents)[i] = i + 1;
+        b = [cb blitCommandEncoder];
+        [b copyFromTexture:odd sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(7, 5, 1)
+                  toBuffer:cut destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256 * 5];
+        for (NSUInteger i = 0; i < 2; i++)
+            [b copyFromBuffer:given sourceOffset:64 * i sourceBytesPerRow:0 sourceBytesPerImage:0 sourceSize:MTLSizeMake(4, 1, 1)
+                    toTexture:line destinationSlice:i destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+        e = [cb computeCommandEncoder];
+        id<MTLComputePipelineState> lp = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"lines"] error:&error];
+        if (!lp) return fprintf(stderr, "%s\n", error.description.UTF8String), 2;
+        [e setComputePipelineState:lp];
+        [e setBuffer:sampled offset:0 atIndex:0];
+        [e setTexture:line atIndex:0];
+        [e dispatchThreads:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+        [e endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) return fprintf(stderr, "%s\n", cb.error.description.UTF8String), 2;
@@ -193,6 +250,41 @@ int main(void) {
         printf("the largest such sum: %ld\n", first);
         say("a lowest level of 2.505 reads level 2", p[1][24][32][0] != 12, 1);
         say("a lowest level of 2.52 reads level 3", p[2][24][32][0] != 13, 1);
+
+        long turned = 0, filled = 0;
+        for (int y = 0; y < 5; y++)
+            for (int x = 0; x < 7; x++) {
+                const float *t = (const float *)((const uint8_t *)cut.contents + 256 * y) + 4 * x;
+                const int lane = (x & 1) + 2 * (y & 1), from = (lane + 3) & 3, base = (x & ~1) + 64 * (y & ~1);
+                turned += t[0] != base + (from & 1) + 64 * (from >> 1);
+                filled += t[1] != base + (x & 1) + 64 * (lane >> 1 ^ 1) + (lane > 1 ? 10000 : 0);
+            }
+        say("quad rotations over quads that the target's edge cuts", turned, 35);
+        say("quad fills over them", filled, 35);
+        say("two lines of a 1D array, filled with 0 bytes per row", memcmp(given.contents, sampled.contents, 128) != 0, 1);
+
+        /* a pipeline for each dispatch, gone before the next one: a driver may find the next one's samplers at the same addresses */
+        id<MTLBuffer> levels = [dev newBufferWithLength:1024 * 16 options:MTLResourceStorageModeShared];
+        long stale = 0;
+        for (uint32_t i = 0; i < 1024; i++) @autoreleasepool {
+            NSString *name = [NSString stringWithFormat:@"chosen%u", i * 3 % 4];
+            id<MTLComputePipelineState> chosen = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&error];
+            if (!chosen) return fprintf(stderr, "%s\n", error.description.UTF8String), 2;
+            id<MTLCommandBuffer> one = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> c = [one computeCommandEncoder];
+            [c setComputePipelineState:chosen];
+            [c setBuffer:levels offset:0 atIndex:0];
+            [c setBytes:&i length:4 atIndex:1];
+            [c setTexture:mips atIndex:0];
+            [c dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [c endEncoding];
+            [one commit];
+            [one waitUntilCompleted];
+        }
+        for (uint32_t i = 0; i < 1024; i++)
+            for (uint32_t k = 0; k < 3; k++)
+                stale += fabsf(((const float *)levels.contents)[4 * i + k] * 255 - (10 + (i * 3 + k) % 4)) > 0.01f;
+        say("samplers that a new pipeline has are the ones that it uses", stale, 3072);
 
         const float *g = sums.contents;
         long off = 0;

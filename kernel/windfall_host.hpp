@@ -51,6 +51,16 @@
  *   With WF_CAP_DISPLAY:
  *     void display_modes(ctx, const wf_display &)
  *                                         offer a new monitor's modes
+ *   With WF_CAP_DISPLAYS (needs SCANOUT and DISPLAY):
+ *     uint32_t displays(ctx)              how many there can be
+ *     bool display_view(ctx, uint32_t display, ScanoutView &)
+ *     bool display_off(ctx, uint32_t display)  macOS has turned it off
+ *     IOReturn display_target(ctx, uint32_t display, uintptr_t client, ScanoutView &)
+ *     bool display_flip(ctx, uint32_t display, uintptr_t client, uint32_t index)   as scanout_target() and scanout_flip()
+ *     uint32_t displays_in_ram(ctx)       of them, the first ones, with a picture in RAM
+ *     void display_monitor(ctx, uint32_t display, const wf_display *)
+ *                                         the monitor for that display, or
+ *                                         null: it was unplugged
  *   With WF_CAP_DISPLAY and CURSOR_FLIP:
  *     uint32_t display_wanted(uint32_t &index, uint32_t &w, uint32_t &h)
  *                                         changes with each mode picked;

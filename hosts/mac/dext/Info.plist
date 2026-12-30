@@ -15,7 +15,7 @@
 	<key>CFBundlePackageType</key>
 	<string>DEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1</string>
+	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>
 	<string>@BUILD@</string>
 	<key>CFBundleSupportedPlatforms</key>
@@ -48,6 +48,26 @@
 			<string>WindfallDriver</string>
 			<key>IOUserServerName</key>
 			<string>org.windfall.mac.driver</string>
+			<key>AcceleratorProperties</key>
+			<dict>
+				<key>IOClass</key>
+				<string>IOAccelerator</string>
+				<key>IOMatchCategory</key>
+				<string>IOAccelerator</string>
+				<key>IOUserClass</key>
+				<string>WindfallMetalEntry</string>
+				<key>MetalPluginClassName</key>
+				<string>WindfallDevice</string>
+				<key>MetalPluginName</key>
+				<string>WindfallMetal</string>
+				<key>UserClientProperties</key>
+				<dict>
+					<key>IOClass</key>
+					<string>IOUserUserClient</string>
+					<key>IOUserClass</key>
+					<string>WindfallUserClient</string>
+				</dict>
+			</dict>
 			<key>UserClientProperties</key>
 			<dict>
 				<key>IOClass</key>

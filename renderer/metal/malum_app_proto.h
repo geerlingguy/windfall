@@ -44,6 +44,7 @@ struct ma_ctl {
     uint32_t came;     /* waited on, too */
     uint32_t bad[8];   /* a number that went wrong, at itself modulo 8; bad_err has the last one's reason */
     char bad_err[300];
+    uint32_t card;     /* set before `claimed` is 2: the renderer draws on a card, not on llvmpipe */
 };
 
 /* every command starts on 8 bytes with this; len covers the whole command */

@@ -15,15 +15,20 @@
 #   ./windfall-mac run PROGRAM     a program with the card in its list of Metal devices (metal_devices.m: not every one)
 #   ./windfall-mac draw PROGRAM    the same with a device that also draws (3D, unfinished). draw --direct PROGRAM: while
 #                                  `windfall-amdgpu desktop` runs, frames of its size go straight to the card's monitor
+#   ./windfall-mac video PROGRAM   a program, such as ffmpeg or HandBrake, whose VideoToolbox encodes and decodes on an RX 9070 XT or PRO W7700
+#   ./windfall-mac list on|off     the card in the list of Metal devices of apps while it runs, for computing, however they are started. Not in macOS's own
 #   ./windfall-mac old-displays  lists the displays that macOS remembers. --forget: removes the disconnected ones that `desktop` made
 #   ./windfall-mac status
 #   ./windfall-mac uninstall       then turn SIP back on (csrutil enable, in Recovery)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP=/Applications/Windfall.app
+PLUGIN=/Library/GPUBundles/WindfallMetal.bundle
 FIRMWARE=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124
 NVIDIA_LOG=/tmp/windfall-nvidia.log
 KEEPER_LOG=/tmp/windfall-keeper.log
+VIDEO_LOG=/tmp/windfall-video.log
+VIDEO_SOCKET=/tmp/org.windfall.video.sock
 GUARD=org.windfall.mac.keeper
 die() { echo "$*" >&2; exit 1; }
 sip_off() { csrutil status | grep -q 'status: disabled'; }
@@ -95,8 +100,35 @@ start_once() {
     wait "$tool" && return 1
 }
 
+video_service() { pgrep -f '(^|/)windfall-amdgpu --fw .* video$'; }
+
+sandboxed_helper() { # its Info.plist
+    case "$1" in *.xpc/Contents/Info.plist) ;; *) return 1 ;; esac
+    codesign -d --entitlements - --xml "${1%/Contents/Info.plist}" 2>/dev/null | grep com.apple.security.app-sandbox >/dev/null
+}
+
+# macOS makes a sandboxed helper's container when it first runs. Without this, an app's first encode would miss the card.
+# Started like this, not by launchd, the helper does nothing else.
+make_container() { # Info.plist, bundle ID
+    local tmp="$HOME/Library/Containers/$2/Data/tmp" name
+    [ ! -d "$tmp" ] || return 0
+    name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$1" 2>/dev/null) || return 0
+    ( # it aborts without launchd, and the shell would print that
+        "${1%/Info.plist}/MacOS/$name" >/dev/null </dev/null &
+        for _ in $(seq 30); do [ ! -d "$tmp" ] || break; sleep 0.1; done
+        kill $! || true
+        wait $! || true
+    ) 2>/dev/null
+    [ -d "$tmp" ] || echo "$2 has no container yet: its first encode won't reach the card, the next start's will" >&2
+}
+
 card_stop() {
     local tool
+    # It switches the card's video block off, so it has to end before the card does
+    if tool=$(video_service); then
+        kill -TERM $tool 2>/dev/null || true
+        for _ in $(seq 20); do video_service >/dev/null || break; sleep 0.2; done
+    fi
     # These have the card's registers or buffers, which are gone after this
     pkill -TERM -f "(^|/)windfall-(nvidia|amdgpu) desktop" && sleep 1 || true
     pkill -TERM -f "^$HERE/malum_gpud(-nvidia)? --apps" || true
@@ -157,6 +189,7 @@ Shut down, hold the power button until the startup options appear, open Options 
     rm -rf "$APP"
     cp -R "$HERE/Windfall.app" "$APP"
     "$APP/Contents/MacOS/Windfall" install
+    [ ! -d "$PLUGIN" ] || diff -rq "$HERE/WindfallMetal.bundle" "$PLUGIN" >/dev/null || echo "Now run '$0 list on' again: other programs still have the last version"
     for _ in 1 2 3; do old_driver || break; sleep 1; done
     ! old_driver || echo "$REPLUG"
     ;;
@@ -239,6 +272,53 @@ draw)
     fi
     WINDFALL_3D=1 DYLD_INSERT_LIBRARIES="$HERE/windfall-metal-devices.dylib" exec "${@:2}"
     ;;
+video)
+    [ $# -ge 2 ] || die "usage: $0 video PROGRAM [ARGUMENTS], for example: $0 video ffmpeg -i in.mp4 -c:v hevc_videotoolbox out.mp4"
+    ! nvidia_card || die "Video on an Nvidia card is not set up on a Mac yet"
+    if ! video_service >/dev/null; then # one for all programs, until the card is stopped
+        "$HERE/windfall-amdgpu" gfx-ready || die "The card isn't running: $0 start VBIOS"
+        rm -f "$VIDEO_SOCKET"
+        WINDFALL_VIDEO_SOCKET="$VIDEO_SOCKET" nohup "$HERE/windfall-amdgpu" --fw "$HERE/firmware" video >"$VIDEO_LOG" 2>&1 </dev/null &
+        for _ in $(seq 50); do [ ! -S "$VIDEO_SOCKET" ] || break; sleep 0.1; done
+        [ -S "$VIDEO_SOCKET" ] || { cat "$VIDEO_LOG" >&2; die "The video service did not start"; }
+    fi
+    # A sandboxed app, or its helper, reaches only a socket in its own container
+    case "$2" in
+    *.app/Contents/MacOS/*)
+        app=${2%/Contents/MacOS/*}
+        for plist in "$app/Contents/Info.plist" "$app"/Contents/XPCServices/*.xpc/Contents/Info.plist; do
+            id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null) || continue
+            sandboxed_helper "$plist" && make_container "$plist" "$id"
+            [ -d "$HOME/Library/Containers/$id/Data/tmp" ] || continue
+            WINDFALL_VIDEO_SOCKET="$VIDEO_SOCKET" "$HERE/windfall-amdgpu" video-door "$HOME/Library/Containers/$id/Data/tmp/windfall.sock" || true
+        done
+        ;;
+    esac
+    # An app's own helpers (XPC services: HandBrake encodes in one) get what is named __XPC_
+    export WINDFALL_VIDEO_SOCKET="$VIDEO_SOCKET" __XPC_WINDFALL_VIDEO_SOCKET="$VIDEO_SOCKET"
+    export __XPC_DYLD_INSERT_LIBRARIES="$HERE/WindfallVideo.dylib"
+    [ -z "${WINDFALL_VIDEO_LOG:-}" ] || export __XPC_WINDFALL_VIDEO_LOG="$WINDFALL_VIDEO_LOG"
+    DYLD_INSERT_LIBRARIES="$HERE/WindfallVideo.dylib" exec "${@:2}"
+    ;;
+list)
+    case "${2:-}" in
+    on)
+        [ -d "$APP" ] || die "Run '$0 install' first"
+        sip_off || die "Metal takes the plug-in only with System Integrity Protection off"
+        sudo mkdir -p "$(dirname "$PLUGIN")"
+        sudo rm -rf "$PLUGIN" # programs that have it open keep the old one
+        sudo cp -R "$HERE/WindfallMetal.bundle" "$PLUGIN"
+        sudo chown -R root:wheel "$PLUGIN"
+        sudo xattr -dr com.apple.quarantine "$PLUGIN" 2>/dev/null || true
+        echo "Apps list the card while it runs. Take it out again with '$0 list off'"
+        ;;
+    off)
+        sudo rm -rf "$PLUGIN"
+        echo "Apps that you open from now on don't list the card"
+        ;;
+    *) die "usage: $0 list on|off" ;;
+    esac
+    ;;
 old-displays) # too many of them, and all displays stall every 5 seconds (old_displays.m)
     tool="$HERE/windfall-old-displays"
     [ "${2:-}" = --forget ] || { [ $# -eq 1 ] || die "usage: $0 old-displays [--forget]"; exec "$tool"; }
@@ -261,6 +341,7 @@ old-displays) # too many of them, and all displays stall every 5 seconds (old_di
 status)
     csrutil status
     systemextensionsctl list | grep -i windfall || echo "The extension is not installed"
+    [ ! -d "$PLUGIN" ] || echo "Apps list the card while it runs (list off ends that)"
     if ! ioreg -rn WindfallAccelerator | grep -q .; then echo "No card has the driver (is the dock on and connected?)"
     elif nvidia_card; then
         if nvidia_tool >/dev/null; then echo "The card is running (log: $NVIDIA_LOG)"; else echo "The driver has the card; it is not started yet"; fi
@@ -272,9 +353,10 @@ status)
     ;;
 uninstall)
     [ -d "$APP" ] || die "$APP is not there"
+    [ ! -d "$PLUGIN" ] || sudo rm -rf "$PLUGIN"
     "$APP/Contents/MacOS/Windfall" uninstall
     rm -rf "$APP"
     ! sip_off || echo "Now turn System Integrity Protection back on: 'csrutil enable' in Recovery's Terminal, then restart."
     ;;
-*) sed -n '3,20s/^# \{0,1\}//p' "$0"; exit 2 ;;
+*) sed -n '3,22s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

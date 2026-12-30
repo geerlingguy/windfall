@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+# Stops a pull request's checks when it is merged or closed: after a merge, master runs the same ones. Each job joins the
+# group of one workflow, which cancels what runs or waits there. The names are those workflows' names.
+name: Closed pull request
+on:
+  pull_request:
+    types: [closed]
+permissions: {}
+jobs:
+  stop:
+    strategy:
+      matrix:
+        workflow: [CI, Mac extension, Mac desktop probe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: ${{ matrix.workflow }}-${{ github.event.number }}
+      cancel-in-progress: true
+    steps:
+      - run: echo "Stopped"

@@ -129,6 +129,8 @@ in 2 of 2 runs there, and llama.cpp runs on it ([benchmarks](../README.md#benchm
 | `display.cpp`, `display.hpp` | Monitors and a picture on the card's own outputs |
 | `screen.cpp`, `screen.hpp` | The macOS desktop on them |
 | `mirror.cpp`, `mirror.hpp` | The same for a host that draws it itself, into RAM (the Pi 5): the card's copy engine fetches each picture |
+| `screens.cpp`, `screens.hpp` | Several monitors, each with a display of the host's |
+| `host_monitors.cpp`, `host_monitors.hpp` | The way back: frames that the card drew, for monitors on the host's own ports |
 | `sensors.cpp`, `sensors.hpp` | Power, temperature and clocks, and the file that `monitor` reads |
 | `rm_abi.hpp` | The firmware's calls for all of that |
 | `nvdec.hpp`, `nvenc.hpp`, `nvenc_controls.hpp`, `video_abi.hpp` | What the video decoder and encoder are told |
@@ -243,6 +245,8 @@ and macOS must be restarted before the card is used again if it did not stop cle
 `--clocks max` asks the firmware for the card's fastest state while `serve` runs, which costs power. The default, `auto`, leaves the
 state to the firmware. Both print the state at the start and at the end. With `auto` the
 RTX 3060 goes to its fastest state (P0) by itself under load. The benchmarks were run with `max`.
+On a stock Mac and on the Pi 5, `serve` with `auto` also asks for that state while a program or the desktop draws one frame after
+another, and lets go 2 s after the last: the firmware can take seconds to notice.
 
 - The kernel puts each app's commands in the card's ring with a fence behind them, as it does for AMD's cards.
 - Kernels are compiled by Mesa's NAK. `aco/build.sh` and `metal/build-zig.sh` include it when `rustc` (1.85 or later, with the
@@ -336,7 +340,25 @@ Without a monitor, or when it is pulled out, `serve` looks for the next one, on 
 name, modes and sound. On December 29, 2026, an RTX A2000 in a Pi 5 went from a monitor on one Mini DisplayPort connector to
 another in about 2 seconds, and then to an HDMI device behind a passive adapter, without a restart.
 
-Not done: HDMI above 340 MHz (4K at 60 Hz needs scrambling), several monitors on one DisplayPort connector or at once.
+Several monitors at once, on a host with a display for each (`WF_CAP_DISPLAYS`: the Pi 5 with a Pectin that has it) and `--monitor any`:
+`screens.cpp` gives each monitor one of macOS's displays, with a head, a picture and a pointer of its own, so System Settings
+arranges or mirrors them. A new monitor gets the first free display. An unplugged one takes its display along after about two seconds,
+which leaves time to move the cable to another port; the last one's display stays and waits. All displays share one pool of buffers,
+four of 32 MiB for each display, and the renderer never draws into one that a monitor shows (`wf_desktop_pick`).
+
+- **The card draws the desktop** (`serve --desktop card`, which `windfall` adds after `windfall desktop on`): its monitors get Pectin's four displays
+  that have no picture in the Pi's RAM. macOS offers all of a monitor's resolutions and refresh rates for them, and starts with the highest rate at
+  the monitor's preferred size. If the card stops drawing, they go black.
+- **The Pi's own GPU draws it**: the card's monitors borrow the displays of the Pi's two HDMI ports, at one resolution each, and the card copies their pictures.
+- **Monitors on the Pi's own ports** while the card draws the desktop: the card's copy engine writes each finished frame into the hidden one of
+  Pectin's two buffers for that port (`host_monitors.cpp`), and Pectin shows it.
+
+On December 29, 2026, an RTX 3060 in a Pi 5 drove a JetKVM on HDMI at 1920x1080, 60 Hz, and an MSI G241 on DisplayPort at 1920x1080, 144 Hz, with a desktop
+on each. Changing the MSI to 60 Hz and back left the other picture alone. A day later an EDID emulator on another DisplayPort and a monitor on the Pi's own
+HDMI port joined them, four displays in all, which System Settings arranged. The JetKVM lost its power and came back meanwhile, and the MSI kept its picture. The emulator, moved to another DisplayPort, came back in the same place.
+A fourth monitor on the card and one on the Pi's second HDMI port have only run in the simulator so far (`gsp_sim --screens`).
+
+Not done: HDMI above 340 MHz (4K at 60 Hz needs scrambling), several monitors on one DisplayPort connector, several at once on the Altra.
 
 Sound plays on the RTX PRO 6000 in the Altra: heard from macOS on December 29, 2026, 48 kHz stereo over DisplayPort at 4K60.
 An RTX A2000 and an RTX A4000 played there too, on the same day and monitor. On an RTX A2000 in a Pi 5

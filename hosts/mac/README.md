@@ -12,8 +12,9 @@ does; comma.ai's chestnut, as shipped, does not), with a power supply that is en
 
 ## Install
 
-`hosts/mac/package.sh` builds `build/windfall-mac.tar.gz` on a Mac with Xcode; the "Mac extension" workflow has it as an
-artifact (a zip around the tar.gz). The extension is signed ad hoc, and macOS loads such a driver only with System
+The [latest release](https://github.com/geerlingguy/windfall/releases/latest) has `windfall-mac.tar.gz`. `hosts/mac/package.sh` builds it
+on a Mac with Xcode, and the "Mac extension" workflow has one for each change as an artifact (a zip around the tar.gz). Pushing a tag such as
+`v0.1.1` has the workflow publish a release with that version. The extension is signed ad hoc, and macOS loads such a driver only with System
 Integrity Protection (SIP) off. Leave SIP off only for the test:
 
 1. Shut the Mac down, hold the power button until the startup options appear, then Options, Utilities, Terminal:
@@ -138,6 +139,39 @@ If all displays stall for a moment every 5 seconds, `./windfall-mac old-displays
 `desktop` could add one at each start. With `--forget` it removes the disconnected ones that `desktop` made, never a real monitor. It first
 copies macOS's list to a file beside it, and needs your password.
 
+## Video encoding and decoding
+
+`./windfall-mac video PROGRAM` runs a program in which macOS's VideoToolbox finds an RX 9070 XT's encoder and decoder, for H.264 and HEVC (8 bits,
+and HEVC with 10 bits to decode). Nvidia cards can't do this on a Mac yet, and the PRO W7700 is untested here.
+
+```sh
+./windfall-mac video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:v 20M -tag:v hvc1 -c:a copy out.mp4
+./windfall-mac video HandBrakeCLI -i in.mp4 -o out.mp4 -e vt_h265 -b 20000 --enable-hw-decoding videotoolbox
+```
+
+On an M4 mini (2026-12-30), in 4K frames per second with [video-bench.sh](../../docs/charts/video-bench.sh) and HandBrakeCLI 1.12.0:
+
+| | RX 9070 XT | The M4's own |
+|---|---:|---:|
+| Encode H.264 | 124.4 | 60.6 |
+| Encode HEVC | 78.1 | 58.1 |
+| Decode H.264 | 94.6 | 154.2 |
+| Decode HEVC | 94.7 | 160.8 |
+| HandBrakeCLI, H.264 to H.264, both on the card | 54.9 | 62.7 |
+| HandBrakeCLI, H.264 to HEVC, both on the card | 43.5 | 60.9 |
+
+- The Mac has an encoder and decoder of its own, so a program that works doesn't prove that the card did it. `/tmp/windfall-video.log` has a line for
+  each stream on the card.
+- The first `video` starts a service (`windfall-amdgpu video`) that owns the card's video block until `./windfall-mac stop`.
+- Pictures go through shared memory and the host window, because programs reach only 32 MiB of the card's memory in a dock. The service copies each
+  one to VRAM before it is encoded: HEVC ran at 16.8 fps when the encoder read them from the Mac's memory.
+- HandBrake's app works too, when it is started this way and not from the Dock:
+  `./windfall-mac video /Applications/HandBrake.app/Contents/MacOS/HandBrake`. Open it normally once before, for macOS's question about a downloaded
+  app. It encodes in sandboxed helpers: `video` passes the plug-in on to those, and the service listens in their containers. Tested with 1.12.0's
+  preset "H.265 Apple VideoToolbox 2160p 4K"; hardware decoding (off in HandBrake's settings) and H.264 are untested in the app.
+- Programs in macOS's `/usr/bin` can't be started this way: they are arm64e and can't load the plug-in, which is arm64.
+- [How it works](../../package/README.md#video-encoding-and-decoding), and options for ffmpeg.
+
 ## Good to know
 
 - **While it is installed, any program on the Mac can control the card.** A driver extension can't ask whether a client is
@@ -150,10 +184,28 @@ copies macOS's list to a file beside it, and needs your password.
 - `status` says "No card has the driver" although the dock is connected: check the card's own power cables first.
 - The M4 mini maps 256 MiB of the RX 9070 XT's memory, which is enough: Metal can use 15.2 GiB of it.
 - Log: `log stream --predicate 'eventMessage CONTAINS "windfall:"'`.
-- Metal lists the card to no app. `./windfall-mac run PROGRAM` adds it to one program's list, by a library that macOS loads
+- Without [`list on`](#the-card-in-the-list-of-every-app), Metal lists the card to no app. `./windfall-mac run PROGRAM` adds it to one program's list, by a library that macOS loads
   into it ([metal_devices.m](metal_devices.m)). macOS ignores the library in its own programs. Apps with the
   hardened runtime take it while SIP is off: Geekbench 7 lists the card. llama.cpp works this way, with [Windfall's patch](../../metal/llama.cpp):
   `WINDFALL_DEFAULT_DEVICE=1 ./windfall-mac run llama-bench -m MODEL -ngl 99`.
+
+## The card in the list of every app
+
+**Works on an RTX A2000** on the M4 mini, macOS 27, since 2026-12-30, with SIP off; other cards are untested. Ordinary, hardened and sandboxed programs
+list the card and compute on it, also when opened from the Finder and several at once, and Geekbench 7 lists it.
+
+`./windfall-mac list on` installs Windfall's Metal plug-in for the whole Mac. From then on, while the card runs, apps list it however they are started.
+It asks for your password, because the plug-in goes into `/Library/GPUBundles`. `list off` or `uninstall` takes it out again.
+
+- The card is for computing here; it can't draw a window. The Mac's own GPU stays the default, but the card is first in the list, so a
+  program that takes the first GPU, or an external one, and wants to draw with it fails. Then run `list off`.
+- Games don't get the card, and macOS's own programs can't load the plug-in. Programs that insist on Apple's or their own maker's signature (library validation) refuse it
+  too. `WINDFALL_SYSTEM=0` hides the card from one program, `1` shows it to a game.
+- A program that was open before `start` is told that a GPU was added. After `stop` and another `start`, quit and reopen the programs that used the card.
+- After you install another version, run `list on` again.
+
+How it works: the driver extension publishes an `IOAccelerator` that names the plug-in while the card runs, and Metal looks for just that
+([issue 320](https://github.com/geerlingguy/windfall/issues/320)). No kernel extension is needed.
 
 ## 3D (unfinished)
 
@@ -170,6 +222,13 @@ card's own monitor. Without vsync it's slower than on the M4: it mostly waits fo
   desktop, draw windows, shadows and text on the card, off screen. Without `draw` it runs on the Mac's own GPU; `--compare` tells the two pictures apart.
 - `draw --direct` skips that for a program that fills the card's monitor at exactly its resolution (`--full --screen card`),
   while `windfall-amdgpu desktop` (Nvidia: `windfall-mac desktop`) runs. macOS doesn't draw the pointer, menus or alerts over it.
+
+`draw` lists the card once, as the device that draws. A program that also computes on the card, like Blender with Cycles, needs `WINDFALL_BOTH=1` too: then the
+card's computing device is in the list as well. Tested on an RX 9070 XT.
+
+In a 4K window an AMD card's renderer can run out of the Mac's memory that it may use, 160 of the 256 MiB that all programs on the card share (`/tmp/windfall-3d.log` says
+"out of VRAM"). `AC_WINDFALL_GTT_MB=640` before `draw` lets it take all that is free, until that renderer ends. On the RX 9070 XT, Blender's window then took 24 instead of 30 ms a frame,
+but with 256, and the video service running beside it, the memory ran out again and nothing was gained.
 
 Apple's own programs take no library from outside, so Chess runs as a copy with another signature (tested on an RTX A2000):
 
@@ -203,3 +262,4 @@ to compare. On an RTX A2000, vkQuake runs at 183 fps in a 1920x1080 window with 
 - [app/](app/): `Windfall.app`, which macOS wants around a driver extension.
 
 The way the extension is built, signed and installed follows tinygrad's TinyGPU (MIT).
+- [stand_in/](stand_in/): the driver with memory in place of the card, for a virtual Mac. [try.sh](stand_in/try.sh) checks there which programs list it.

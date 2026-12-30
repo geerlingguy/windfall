@@ -100,8 +100,9 @@ static void run_renderer(const char *card, const char *self, char *const args[],
 }
 /*
  * Opening the card takes half a second, and an app's window stays empty for as long. So the daemon keeps WAITING renderers
- * that have opened it already and wait on a pipe for their app's surface. MALUM_APP_SPARES=N keeps another number, 0 none;
- * without MALUM_APP_CARD there are none: the CPU's renderer starts fast, and its machine may have little memory.
+ * that have opened it already and wait on a pipe for their app's surface. MALUM_APP_SPARES=N keeps another number, 0 none.
+ * Without it and MALUM_APP_CARD there are none: the CPU's renderer starts fast, and its machine may have little memory.
+ * A daemon that is the card's build itself, as on the Pi 5, has only MALUM_APP_SPARES.
  */
 #define WAITING 2
 #define WAITING_MAX 8
@@ -110,7 +111,7 @@ static pid_t waiting_pid[WAITING_MAX];
 static void start_spares(const char *self) {
     const char *card = getenv("MALUM_APP_CARD"), *want = getenv("MALUM_APP_SPARES");
     if (waiting_count < 0) {
-        waiting_count = !card || !*card ? 0 : want ? atoi(want) : WAITING;
+        waiting_count = want ? atoi(want) : card && *card ? WAITING : 0;
         waiting_count = waiting_count < 0 ? 0 : waiting_count > WAITING_MAX ? WAITING_MAX : waiting_count;
         for (int i = 0; i < WAITING_MAX; i++) waiting[i] = -1;
         if (waiting_count) signal(SIGPIPE, SIG_IGN); /* a spare that died */
@@ -123,8 +124,8 @@ static void start_spares(const char *self) {
         fcntl(fd[1], F_SETFD, FD_CLOEXEC);
         snprintf(from, sizeof from, "%d", fd[0]);
         char *const args[] = {(char *)self, "--spare", from, NULL};
-        char **env = card_env(self);
-        pid_t child = env ? fork() : -1;
+        char **env = card && *card ? card_env(self) : NULL;
+        pid_t child = env || !card || !*card ? fork() : -1;
         if (!child) run_renderer(card, self, args, env, fd[0]);
         free(env);
         close(fd[0]);
