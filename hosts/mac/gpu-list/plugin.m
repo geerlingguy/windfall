@@ -3,6 +3,7 @@
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include <objc/runtime.h>
+#include <mach-o/dyld.h>
 #include <os/log.h>
 #include <unistd.h>
 @interface _MTLDevice : NSObject
@@ -16,8 +17,12 @@
 - (instancetype)initWithAcceleratorPort:(io_service_t)port { return [self initWithAcceleratorPort:port options:0]; }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts {
     if (!(self = [super init])) return nil;
-    if (!strcmp(getprogname(), "WindowServer") && access("/Library/GPUBundles/gpulist-all", F_OK)) {
-        os_log(OS_LOG_DEFAULT, "gpulist: no device for WindowServer");
+    char path[1024] = "?";
+    uint32_t n = sizeof path;
+    _NSGetExecutablePath(path, &n);
+    /* As WindfallMetal does: no device for macOS's own programs. */
+    if (access("/Library/GPUBundles/gpulist-all", F_OK) && (!strncmp(path, "/System/", 8) || !strncmp(path, "/usr/", 5))) {
+        os_log(OS_LOG_DEFAULT, "gpulist: no device for %{public}s", path);
         [self release];
         return nil;
     }

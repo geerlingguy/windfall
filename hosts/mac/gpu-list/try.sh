@@ -35,12 +35,13 @@ pause() { sudo kill "-$1" "$(pgrep -x WindowServer)"; echo "$(date +%T) WindowSe
 direct() {
     for p in ./list ./list-hardened ./list-lv ./ListApp.app/Contents/MacOS/ListApp ./Sandboxed.app/Contents/MacOS/ListApp; do echo "-- $p"; $p; done
 }
-echo "== while WindowServer is stopped"
-pause STOP; edit activated_waiting_for_user activated_enabling
-wait_for enabling; direct; ioreg -r -n GpuListDriver -l -w0 | head -90
-pause CONT
-for _ in $(seq 20); do sleep .5; echo "$(date +%T) WindowServer $(pgrep -x WindowServer)"
-    for f in /Library/Logs/DiagnosticReports/WindowServer*.ips; do [ -f "$f" ] && { sudo cat "$f" | tail -n +2 | python3 crash.py; break 2; }; done; done
+echo "== the first look"
+(for _ in $(seq 100); do sleep .3; for f in /Library/Logs/DiagnosticReports/*.ips ~/Library/Logs/DiagnosticReports/*.ips; do
+    if [ -f "$f" ] && [[ $f != *Jetsam* ]] && [ ! -e "/tmp/seen-${f##*/}" ]; then touch "/tmp/seen-${f##*/}"; echo "CRASH $f"; sudo tail -n +2 "$f" | python3 crash.py; fi; done; done) & disown -a
+[ "$PLUGIN" = all ] && pause STOP
+edit activated_waiting_for_user activated_enabling
+wait_for enabling; direct; sleep 3; echo "WindowServer $(pgrep -x WindowServer)"
+[ "$PLUGIN" = all ] && { pause CONT; sleep 10; }
 ioreg -r -n GpuListDriver -l -w0 | head -90; ioclasscount IOAccelerator; ls -t ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports | head -20
 echo "== after"; all
 echo "IOAccelerator matching:"; ioreg -r -c IOAccelerator -w0 -d1 | grep class
