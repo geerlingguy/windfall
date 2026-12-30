@@ -4,7 +4,6 @@ name: GPU list probe
 on:
   push:
     branches: [claude/gpu-list-probe]
-concurrency: { group: gpu-list, cancel-in-progress: true }
 permissions:
   contents: read
 jobs:
