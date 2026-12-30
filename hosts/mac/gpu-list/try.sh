@@ -18,13 +18,22 @@ sudo cp -R GpuList.app /Applications/
 for _ in $(seq 20); do sleep 1; [ -s install.log ] && break; done; cat install.log; systemextensionsctl list
 DB=/Library/SystemExtensions/db.plist
 kill %1 2>/dev/null; pkill -f MacOS/Windfall
-sudo plutil -convert xml1 -o /tmp/db.plist $DB; sudo sed -i '' 's/activated_waiting_for_user/activated_enabled/' /tmp/db.plist
-sudo plutil -convert binary1 /tmp/db.plist; sudo killall -9 sysextd; sudo cp /tmp/db.plist $DB; sudo plutil -p $DB | grep state; sleep 1
-systemextensionsctl list
+edit() { # changes macOS's list while its daemon is down: STATE NEWSTATE. The other boot ID makes the daemon do what it does after a restart
+    sudo plutil -convert xml1 -o /tmp/db.plist $DB; sudo sed -i '' "s/>$1</>$2</" /tmp/db.plist
+    sudo plutil -replace bootUUID -string "$(uuidgen)" /tmp/db.plist; sudo plutil -convert binary1 /tmp/db.plist
+    sudo killall -9 sysextd; sudo cp /tmp/db.plist $DB; sleep 1; systemextensionsctl list
+}
 found() { ioreg -r -n GpuListDriver -w0 -d1 | grep -c GpuListDriver; }
-sudo rm -rf /Applications/GpuList.app; sudo cp -R GpuList2.app /Applications/GpuList.app
-/Applications/GpuList.app/Contents/MacOS/Windfall install >install2.log 2>&1 &
-for _ in $(seq 15); do sleep 1; [ "$(found)" != 0 ] && break; done; cat install2.log; systemextensionsctl list; sudo plutil -p $DB | grep state
+wait_for() { for _ in $(seq 8); do sleep 1; [ "$(found)" != 0 ] && break; done; echo "running after $1: $(found)"; }
+edit activated_waiting_for_user activated_enabled; wait_for "a pretended restart"
+if [ "$(found)" = 0 ]; then edit activated_enabled activated_enabling; wait_for "enabling"; fi
+if [ "$(found)" = 0 ]; then
+    sudo rm -rf /Applications/GpuList.app; sudo cp -R GpuList2.app /Applications/GpuList.app
+    edit activated_enabling activated_enabled
+    /Applications/GpuList.app/Contents/MacOS/Windfall install >install2.log 2>&1 &
+    wait_for "an update"; cat install2.log; systemextensionsctl list
+    edit none none; wait_for "the update's restart"
+fi
 echo "running: $(found)"
 log show --last 1m --info --style compact --predicate 'process == "sysextd" OR (process == "kernelmanagerd" AND subsystem != "com.apple.BootPolicy") OR (process == "kernel" AND (eventMessage CONTAINS "gpulist" OR eventMessage CONTAINS "GpuList" OR eventMessage BEGINSWITH "DK"))' | grep -v "System Policy\|xpc:conn\|Img4\|policy" | cut -c1-240 | tail -70
 ioreg -r -n GpuListDriver -l -w0 | head -60
