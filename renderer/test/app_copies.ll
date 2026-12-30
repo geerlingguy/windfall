@@ -65,6 +65,7 @@
 ;   kernel void cubic(device float *b [[buffer(0)]], texture2d<float> t [[texture(0)]], uint i [[thread_position_in_grid]]) {
 ;     constexpr sampler s(filter::bicubic, address::clamp_to_edge);
 ;     b[i] = t.sample(s, float2(b[i], b[i + 4])).x; }
+;   pixels: the same with constexpr sampler s(coord::pixel, address::clamp_to_edge)
 ;   kernel void row(texture_buffer<uint> t [[texture(0)]], texture_buffer<uint, access::write> u [[texture(1)]],
 ;                   uint i [[thread_position_in_grid]]) { u.write(t.read(i) + t.get_width(), i); }
 ;   struct Corner { float2 at [[attribute(0)]]; };
@@ -398,6 +399,33 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 !94 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
 !95 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 !96 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+
+;;; pixels
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601050697, i64 0], align 8
+define void @pixels(ptr addrspace(1) %b, ptr addrspace(1) %t, i32 %i) {
+  %px = getelementptr inbounds float, ptr addrspace(1) %b, i32 %i
+  %j = add i32 %i, 4
+  %py = getelementptr inbounds float, ptr addrspace(1) %b, i32 %j
+  %x = load float, ptr addrspace(1) %px, align 4
+  %y = load float, ptr addrspace(1) %py, align 4
+  %c = insertelement <2 x float> undef, float %x, i32 0
+  %at = insertelement <2 x float> %c, float %y, i32 1
+  %s = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> %at, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %s, 0
+  %r = extractelement <4 x float> %v, i32 0
+  store float %r, ptr addrspace(1) %px, align 4
+  ret void
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.kernel = !{!612}
+!air.sampler_states = !{!618}
+!612 = !{ptr @pixels, !613, !614}
+!613 = !{}
+!614 = !{!615, !616, !617}
+!615 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"b"}
+!616 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+!617 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!618 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
 
 ;;; row
 @__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 -8646911284551352256, i64 0], align 8

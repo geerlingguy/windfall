@@ -11,7 +11,7 @@
 #include "app_side.h"
 #include "malum_app_rates.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, LEGACY, LEGACY_ALPHA, LAPS = 880, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT, MOVED, UNSEEN, HIGH, COPY, CALLS, NARROW, NARROW_ALPHA, ALPHAS, FADE, FADES, FADED, FADED_TWO, FADED_THREE, TRADE, TRADED, TRADED_TWO, UNORDERED, PICK, DEEP, PUNNED, FACES, FACES_FLAT, FACES_CUBE, PAIRS, PAIRED, ARRAYS, WIDE, MATRICES, ARRAY_TEX, LATER_MEM = ARRAY_TEX + 9, LATER_TEX = LATER_MEM + 2, PRIVATE_ARGS = LATER_TEX + 4, OVER_PRIVATE, OVER_PRIVATE_TEX, WALK, DEPTH_FOUR, EXACT, LEFT, LEVELED, BOUNDS, BOUND_LOW, BOUND_OVER, MARKED, MARKED_COLOR = MARKED + 2, MARKED_DEPTH = MARKED + 4, MARKED_STENCIL = MARKED + 6, MARK = MARKED + 8 };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, LEGACY, LEGACY_ALPHA, LAPS = 880, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT, MOVED, UNSEEN, HIGH, COPY, CALLS, NARROW, NARROW_ALPHA, ALPHAS, FADE, FADES, FADED, FADED_TWO, FADED_THREE, TRADE, TRADED, TRADED_TWO, UNORDERED, PICK, DEEP, PUNNED, FACES, FACES_FLAT, FACES_CUBE, PAIRS, PAIRED, ARRAYS, WIDE, MATRICES, ARRAY_TEX, LATER_MEM = ARRAY_TEX + 9, LATER_TEX = LATER_MEM + 2, PRIVATE_ARGS = LATER_TEX + 4, OVER_PRIVATE, OVER_PRIVATE_TEX, WALK, DEPTH_FOUR, EXACT, LEFT, LEVELED, BOUNDS, BOUND_LOW, BOUND_OVER, MARKED, MARKED_COLOR = MARKED + 2, MARKED_DEPTH = MARKED + 4, MARKED_STENCIL = MARKED + 6, MARK = MARKED + 8, PIXELS = MARK + 16, PIXELS_TEX };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -768,6 +768,50 @@ static int cubics(struct side *s, const uint8_t *air, uint32_t n) {
     if (post(s)) return 1;
     for (int i = 0; i < 4; i++)
         if (b[i] < want[i] - .001f || b[i] > want[i] + .001f) return printf("bicubic sample %d is %f, not %f\n", i, b[i], want[i]), 1;
+    return 0;
+}
+/* a sampler in pixels, coord::pixel, reads texel n at n.0 and at n.5, from level 0, whether or not the texture has more levels */
+static int pixels(struct side *s, const uint8_t *air, uint32_t n) {
+    enum { SIZE = 24 };
+    static const float at_x[8] = {5, 6.5f, 0, 23, 7, 20.5f, 0, 23.5f};
+    static const uint32_t formats[4] = {55, 25, 70, 10}, bytes[4] = {4, 2, 4, 1}; /* R32Float, R16Float, RGBA8Unorm, R8Unorm */
+    float *b = (void *)(s->mem + at[SMALL]);
+    for (uint32_t turn = 0; turn < 8; turn++) {
+        const uint32_t f = turn / 2, levels = turn % 2 ? 4 : 1;
+        memcpy(b, at_x, sizeof at_x);
+        len = 0;
+        struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+        *t = (struct ma_texture){t->h, PIXELS_TEX + turn, formats[f], 2, SIZE, SIZE, 1, 1, levels, 1, 1, 0, 0, 0};
+        for (uint32_t l = 0; l < levels; l++) {
+            const uint32_t side = SIZE >> l, row = side * bytes[f];
+            struct ma_tex_io *w = add(MA_TEX_WRITE, sizeof *w + side * row);
+            w->tex = PIXELS_TEX + turn, w->level = l, w->stride = row, w->size[0] = w->size[1] = side, w->size[2] = 1;
+            for (uint32_t i = 0; i < side * side; i++) {
+                const uint32_t v = l ? 200 + l : i % side * 5 + i / side * 3; /* 184 at most in level 0 */
+                uint8_t *to = (uint8_t *)(w + 1) + i * bytes[f];
+                if (f == 0) memcpy(to, &(float){(float)v / 256}, 4);
+                else if (f == 1) memcpy(to, &(_Float16){(_Float16)v / 256}, 2);
+                else *to = (uint8_t)v;
+            }
+        }
+        if (!turn) {
+            struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+            k->id = PIXELS;
+            code(&k->code, "pixels", n, NULL, 0);
+            memcpy(k + 1, air, n);
+        }
+        add(MA_BEGIN, sizeof(struct ma_cmd));
+        struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+        d->pipe = PIXELS, d->s.buf[0].id = BUF0 + SMALL, d->s.tex[0] = PIXELS_TEX + turn;
+        for (int i = 0; i < 3; i++) d->size[i] = 1, d->groups[i] = i ? 1 : 4;
+        add(MA_END, sizeof(struct ma_cmd));
+        if (post(s)) return 1;
+        for (int i = 0; i < 4; i++) {
+            const float want = (float)((int)at_x[i] * 5 + (int)at_x[i + 4] * 3) / (f < 2 ? 256 : 255);
+            if (fabsf(b[i] - want) > .0005f)
+                return printf("format %u, %u levels: the texel at %g, %g is %f, not %f\n", formats[f], levels, at_x[i], at_x[i + 4], b[i], want), 1;
+        }
+    }
     return 0;
 }
 /* 256 texels of two halves of 16 bits from one texture buffer to another, in the app's memory: twice, as the app changes them */
@@ -2754,6 +2798,7 @@ static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const
     CHECK(flats, air, n)
     CHECK(orders, air, n)
     CHECK(cubics, air[13], n[13])
+    CHECK(pixels, air[61], n[61])
     CHECK(rows, air[14], n[14])
     CHECK(tiles, air + 15, n + 15)
     CHECK(products, air[17], n[17])
@@ -2801,10 +2846,10 @@ static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less", "turns", "slots", "far", "chain", "kept", "laps", "moved", "high", "copy", "calls", "halves", "narrow", "narrower", "fade", "fades", "unordered", "pick", "trade", "deep", "punned", "faces", "pairs", "arrays", "wide", "matrices", "walk", "exact", "left", "marked"};
-    static uint8_t air[61][65536];
-    uint32_t n[61];
-    for (int i = 0; i < 61; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less", "turns", "slots", "far", "chain", "kept", "laps", "moved", "high", "copy", "calls", "halves", "narrow", "narrower", "fade", "fades", "unordered", "pick", "trade", "deep", "punned", "faces", "pairs", "arrays", "wide", "matrices", "walk", "exact", "left", "marked", "pixels"};
+    static uint8_t air[62][65536];
+    uint32_t n[62];
+    for (int i = 0; i < 62; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");

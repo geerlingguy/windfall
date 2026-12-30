@@ -1,0 +1,96 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -116,12 +116,12 @@
+ #define RWA_MAX_SAMPLERS 32
+ /* how many textures and images the screen has slots for, and whether a shader can take them by handle (air_place_textures) */
+ static unsigned texture_slots = RWA_MAX_TEXTURES, image_slots = 64;
+-static bool takes_handles, fixed_images;
++static bool takes_handles, fixed_images; /* fixed_images: Zink and nvc0, whose samplers in pixels need one level too */
+ static unsigned constant_reach;
+ static nir_shader *air_to_nir_kept(struct rwa_device *device, void *mem_ctx, const void *bitcode, size_t size, const char *entry,
+                                    const struct air_to_nir_options *opts, const nir_shader_compiler_options *nir_options,
+                                    struct air_shader_info *info, const char **error);
+-#define RWA_SLOTS .texture_slots = texture_slots, .image_slots = image_slots, .handles = takes_handles, .fixed_images = fixed_images, .constant_reach = constant_reach
++#define RWA_SLOTS .texture_slots = texture_slots, .image_slots = image_slots, .handles = takes_handles, .fixed_images = fixed_images, .constant_reach = constant_reach, .pixels_by_size = fixed_images
+ 
+ struct stage_cache_entry {
+    blake3_hash key;
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -11204,6 +11204,56 @@
+    return true;
+ }
+ 
++/* coord::pixel in a shader's own sampler, on a driver whose samplers in pixels reach textures with one level only (Vulkan's
++ * rule, and Nvidia's cards read wrong texels with more): the coordinates are divided by the texture's size, and
++ * air_lower_pixels makes the sampler a normalized one. Metal allows such a sampler without mip_filter only, so it reads
++ * level 0 whatever level a call names. With the nearest filter the coordinates go to a texel's center first, as an app
++ * that reads texel n at n.0 sits on the edge between two. */
++static bool
++pixel_sample(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   const struct air_shader_info *info = data;
++   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl && tex->op != nir_texop_tg4)
++      return false;
++   const struct air_sampler_state *state = NULL;
++   for (unsigned i = 0; i < info->num_resources; i++) {
++      const struct air_resource *r = &info->resources[i];
++      if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler && r->index == tex->sampler_index)
++         state = &r->sampler;
++   }
++   if (!state || !state->pixel_coord || nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0)
++      return false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++   const int at = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   nir_def *coord = tex->src[at].src.ssa;
++   const unsigned axes = tex->coord_components - tex->is_array;
++   nir_def *size = nir_trim_vector(b, nir_get_texture_size(b, tex), axes);
++   nir_def *c[4];
++   for (unsigned i = 0; i < tex->coord_components; i++) {
++      c[i] = nir_channel(b, coord, i);
++      if (i >= axes)
++         continue;
++      c[i] = nir_f2f32(b, c[i]);
++      if (state->mag_filter == AIR_SAMPLER_NEAREST && tex->op != nir_texop_tg4)
++         c[i] = nir_fadd_imm(b, nir_ffloor(b, c[i]), 0.5);
++      c[i] = nir_fdiv(b, c[i], nir_u2f32(b, nir_channel(b, size, i)));
++   }
++   nir_src_rewrite(&tex->src[at].src, nir_vec(b, c, tex->coord_components));
++   return true;
++}
++
++static void
++air_lower_pixels(nir_shader *nir, struct air_shader_info *info)
++{
++   nir_shader_tex_pass(nir, pixel_sample, nir_metadata_control_flow, info);
++   for (unsigned i = 0; i < info->num_resources; i++) {
++      struct air_resource *r = (struct air_resource *)&info->resources[i];
++      if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler)
++         r->sampler.pixel_coord = false;
++   }
++}
++
+ /* Metal's filter::bicubic, which a shader's own sampler can ask for and no GPU of ours has: 16 samples for each one of a
+  * 2D texture. A constexpr sampler takes it only for both filters and without levels, so the level is always the first.
+  * An M3 Max filters 1D textures linearly, and 32-bit floats too; ours are bicubic, as the format isn't known here. */
+@@ -11879,6 +11929,8 @@
+          any_image = false;
+       }
+       air_lower_bicubic(c.nir, info);
++      if (options && options->pixels_by_size)
++         air_lower_pixels(c.nir, info);
+       air_place_textures(c.nir, info, options, any_image);
+    }
+    ralloc_free(ctx);
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -501,6 +501,8 @@
+    bool fixed_images;
+    /* the bytes of a constant buffer that it reaches; 0: as many as there are */
+    unsigned constant_reach;
++   /* samplers in pixels reach textures with one level only: coord::pixel is worked out in the shader */
++   bool pixels_by_size;
+ };
+ 
+ /* Translates one AIR module (one function of a .metallib). entry_point may
