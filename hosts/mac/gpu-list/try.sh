@@ -36,6 +36,7 @@ direct() {
     for p in ./list ./list-hardened ./list-lv ./ListApp.app/Contents/MacOS/ListApp ./Sandboxed.app/Contents/MacOS/ListApp; do echo "-- $p"; $p; done
 }
 echo "== the first look"
+for f in /Library/Logs/DiagnosticReports/*.ips ~/Library/Logs/DiagnosticReports/*.ips; do touch "/tmp/seen-${f##*/}"; done
 (for _ in $(seq 100); do sleep .3; for f in /Library/Logs/DiagnosticReports/*.ips ~/Library/Logs/DiagnosticReports/*.ips; do
     if [ -f "$f" ] && [[ $f != *Jetsam* ]] && [ ! -e "/tmp/seen-${f##*/}" ]; then touch "/tmp/seen-${f##*/}"; echo "CRASH $f"; sudo tail -n +2 "$f" | python3 crash.py; fi; done; done) & disown -a
 [ "$PLUGIN" = all ] && pause STOP

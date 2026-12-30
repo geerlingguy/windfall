@@ -54,4 +54,15 @@
 - (uint64_t)recommendedMaxWorkingSetSize { return 1ull << 30; }
 - (BOOL)supportsFamily:(MTLGPUFamily)f { return f == MTLGPUFamilyCommon1; }
 - (BOOL)supportsFeatureSet:(NSUInteger)f { return NO; }
+- (uint64_t)featureProfile { return 0; }
+/* Anything else that Metal asks: zero, not an exception, which would end the program (loginwindow, too). */
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+    NSMethodSignature *m = [super methodSignatureForSelector:sel];
+    return m ?: [NSMethodSignature signatureWithObjCTypes:"Q@:QQQQ"];
+}
+- (void)forwardInvocation:(NSInvocation *)inv {
+    os_log(OS_LOG_DEFAULT, "gpulist: missing %{public}s", sel_getName(inv.selector));
+    uint64_t zero = 0;
+    [inv setReturnValue:&zero];
+}
 @end
