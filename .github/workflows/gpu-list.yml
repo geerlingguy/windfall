@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Issue 320: how Metal finds GPU plug-ins on Apple silicon. Runs on GitHub's Mac, a virtual machine that is thrown away.
+name: GPU list probe
+on:
+  push:
+    branches: [claude/gpu-list-probe]
+permissions:
+  contents: read
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-26, macos-27] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: hosts/mac/gpu-list/look.sh 2>&1 | tee look.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "look-${{ matrix.os }}", path: "*.log" }
