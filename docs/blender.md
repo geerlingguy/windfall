@@ -26,7 +26,6 @@ One frame of the scene above, 1920x1080, 128 samples, no denoiser, kernels alrea
 |---|---|
 | RX 9070 XT, in a Mac mini's dock | 6.5 s |
 | Ampere Altra Max, 128 cores | 7.6 s |
-| Apple M4, its own GPU | 17.2 s |
 | **RTX A4000, in the Altra** | **28.3 s** (59.5 s before #426, 109.6 s before #420) |
 | Apple M4, its CPU | 51.7 s |
 
