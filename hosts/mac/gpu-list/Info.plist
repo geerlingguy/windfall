@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleExecutable</key><string>org.windfall.gpulist.driver</string>
+	<key>CFBundleIdentifier</key><string>org.windfall.gpulist.driver</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>org.windfall.gpulist.driver</string>
+	<key>CFBundlePackageType</key><string>DEXT</string>
+	<key>CFBundleShortVersionString</key><string>0.1</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleSupportedPlatforms</key><array><string>DriverKit</string></array>
+	<key>OSMinimumDriverKitVersion</key><string>24.0</string>
+	<key>OSBundleUsageDescription</key><string>Test: an entry in Metal's list of GPUs.</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>GpuList</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>org.windfall.gpulist.driver</string>
+			<key>CFBundleIdentifierKernel</key><string>com.apple.kpi.iokit</string>
+			<key>IOClass</key><string>IOUserService</string>
+			<key>IOMatchCategory</key><string>GpuListDriver</string>
+			<key>IOPCIMatch</key><string>0x10591af4</string>
+			<key>IOProviderClass</key><string>IOPCIDevice</string>
+			<key>IOUserClass</key><string>GpuListDriver</string>
+			<key>IOUserServerName</key><string>org.windfall.gpulist.driver</string>
+			<key>AcceleratorProperties</key>
+			<dict>
+				<key>IOClass</key><string>IOAccelerator</string>
+				<key>IOUserClass</key><string>GpuListAccelerator</string>
+				<key>IOMatchCategory</key><string>IOAccelerator</string>
+				<key>MetalPluginName</key><string>GpuListMetal</string>
+				<key>MetalPluginClassName</key><string>GpuListDevice</string>
+			</dict>
+		</dict>
+	</dict>
+</dict>
+</plist>

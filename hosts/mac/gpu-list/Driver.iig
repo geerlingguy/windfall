@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MIT
+#ifndef Driver_h
+#define Driver_h
+#include <Availability.h>
+#include <DriverKit/IOService.iig>
+// Takes a PCI device and publishes a second service below it, which is an IOAccelerator to the kernel.
+class GpuListDriver : public IOService {
+public:
+    virtual kern_return_t Start(IOService *provider) override;
+};
+#endif

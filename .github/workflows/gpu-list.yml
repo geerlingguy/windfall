@@ -7,7 +7,17 @@ on:
 permissions:
   contents: read
 jobs:
-  look:
+  read:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          F=/System/Library/Frameworks/Metal.framework/Metal
+          xcrun dyld_info -disassemble $F >d.txt; head -5 d.txt
+          python3 hosts/mac/gpu-list/disasm.py d.txt MetalPlugin GPUBundles _IOServiceGetMatchingServices _IOServiceAddMatchingNotification | cut -c1-200 | head -1500
+          plutil -p /System/Library/Extensions/IOKitRegistryCompatibility.kext/Contents/Info.plist | grep -B12 -A12 Metal | head -80
+  try:
     strategy:
       fail-fast: false
       matrix: { os: [macos-26, macos-27] }
@@ -15,7 +25,5 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: hosts/mac/gpu-list/look.sh 2>&1 | tee look.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: "look-${{ matrix.os }}", path: "*.log" }
+      - run: hosts/mac/gpu-list/build.sh
+      - run: hosts/mac/gpu-list/try.sh 2>&1

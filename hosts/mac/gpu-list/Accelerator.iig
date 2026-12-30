@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT
+#ifndef Accelerator_h
+#define Accelerator_h
+#include <Availability.h>
+#include <DriverKit/IOService.iig>
+class GpuListAccelerator : public IOService {
+public:
+    virtual kern_return_t Start(IOService *provider) override;
+};
+#endif

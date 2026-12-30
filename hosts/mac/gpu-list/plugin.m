@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: MIT */
+/* A Metal device that is only a name: does Metal load it, and in which programs? */
+#import <IOKit/IOKitLib.h>
+#import <Metal/Metal.h>
+#include <os/log.h>
+@interface _MTLDevice : NSObject
+@end
+@interface GpuListDevice : _MTLDevice
+@end
+@implementation GpuListDevice {
+    uint64_t _id;
+    id _svc;
+}
+- (instancetype)initWithAcceleratorPort:(io_service_t)port { return [self initWithAcceleratorPort:port options:0]; }
+- (instancetype)initWithAcceleratorPort:(io_service_t)port options:(uint64_t)opts {
+    if (!(self = [super init])) return nil;
+    IORegistryEntryGetRegistryEntryID(port, &_id);
+    os_log(OS_LOG_DEFAULT, "gpulist: device made in %{public}s", getprogname());
+    return self;
+}
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    const char *n = protocol_getName(p);
+    return !strcmp(n, "MTLDevice") || !strcmp(n, "MTLDeviceSPI") || [super conformsToProtocol:p];
+}
+- (void)_setAcceleratorService:(id)svc { _svc = [svc retain]; }
+- (id)_acceleratorService { return _svc; }
+- (void)_purgeDevice { }
+- (id)_deviceWrapper { return self; }
+- (id)targetDeviceArchitecture { return [[NSClassFromString(@"MTLTargetDeviceArchitecture") new] autorelease]; }
+- (NSString *)name { return @"Windfall test GPU"; }
+- (NSString *)vendorName { return @"Windfall"; }
+- (NSString *)familyName { return @"Test"; }
+- (NSString *)productName { return [self name]; }
+- (uint64_t)registryID { return _id; }
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isHeadless { return YES; }
+- (BOOL)isRemovable { return YES; }
+- (BOOL)hasUnifiedMemory { return NO; }
+- (MTLDeviceLocation)location { return MTLDeviceLocationExternal; }
+- (NSUInteger)locationNumber { return 0; }
+- (uint64_t)maxTransferRate { return 0; }
+- (uint64_t)recommendedMaxWorkingSetSize { return 1ull << 30; }
+- (BOOL)supportsFamily:(MTLGPUFamily)f { return f == MTLGPUFamilyCommon1; }
+- (BOOL)supportsFeatureSet:(NSUInteger)f { return NO; }
+@end
