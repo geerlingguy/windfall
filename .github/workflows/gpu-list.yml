@@ -11,7 +11,7 @@ jobs:
   try:
     strategy:
       fail-fast: false
-      matrix: { os: [macos-26] }
+      matrix: { os: [macos-26, xcode-27] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -23,8 +23,10 @@ jobs:
           cat >cmds <<'M'
           b main
           run
-          image lookup -r -s gpu_bundle_
-          disassemble -n gpu_bundle_find_trusted
+          target modules lookup -r -s GPU_STANDARD
+          disassemble -n gpu_bundle_is_path_trusted
+          memory read -f s -s 8 -c 2 `gpu_bundle_find_trusted.GPU_STANDARD_BUNDLE_PATHS`
+          p ((char **)&gpu_bundle_find_trusted.GPU_STANDARD_BUNDLE_PATHS)[0]
           M
           xcrun lldb -b -s cmds build/gpu-list/list 2>&1 | cut -c1-200 | head -500
-          man -k gpu_bundle; ls -la /System/Library/Extensions | grep -i metal | wc -l
+          man -k gpu_bundle; strings -a /usr/lib/system/libsystem_sandbox.dylib 2>/dev/null | grep -i bundle || true
