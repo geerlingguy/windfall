@@ -9,7 +9,7 @@ mkdir -p "$DEXT" "$APP/Contents/MacOS"
 SDK="$(xcrun --sdk driverkit --show-sdk-path)"
 FLAGS=(-isysroot "$SDK" -std=gnu++20 -fno-exceptions -fno-rtti -isystem "$SDK/System/DriverKit/Runtime/usr/include"
        -isystem "$SDK/System/DriverKit/usr/include" -F"$SDK/System/DriverKit/System/Library/Frameworks" -I"$O")
-for c in Driver Accelerator; do
+for c in GpuListDriver GpuListAccelerator; do
     xcrun --sdk driverkit iig --def "$HERE/$c.iig" --header "$O/$c.h" --impl "$O/$c.iig.cpp" --deployment-target 24.0 -- "${FLAGS[@]}" -x c++ -D__IIG=1
 done
 xcrun --sdk driverkit clang++ -target arm64-apple-driverkit24.0 "${FLAGS[@]}" -O2 "$O"/*.iig.cpp "$HERE/driver.cpp" -framework DriverKit -o "$DEXT/$ID"

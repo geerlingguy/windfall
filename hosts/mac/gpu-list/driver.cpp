@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <DriverKit/DriverKit.h>
 #include <DriverKit/IOLib.h>
-#include "Accelerator.h"
-#include "Driver.h"
+#include "GpuListAccelerator.h"
+#include "GpuListDriver.h"
 #define LOG(fmt, ...) os_log(OS_LOG_DEFAULT, "gpulist: " fmt, ##__VA_ARGS__)
 
 kern_return_t IMPL(GpuListAccelerator, Start) { return Start(provider, SUPERDISPATCH); }
