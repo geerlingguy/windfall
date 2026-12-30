@@ -96,6 +96,24 @@ static BOOL app_chess_family(NSInteger f) {
     const char *prog = getprogname();
     return (f == 1001 || f == 1002) && prog && !strcmp(prog, "Chess") && getenv("WINDFALL_3D");
 }
+/* A workaround for a bug in Blender (its issue 122729: EEVEE draws black on a Mac without an Apple GPU). Between writing its G-buffer
+ * and reading it, Blender 4.2 ends the pass and starts another one with the same targets, and asks for the same clear again. So in
+ * Blender alone, a pass that follows one with the same three or more color targets, with nothing between them, keeps what they hold.
+ * It goes for every card. WINDFALL_BLENDER_KEEPS=0 turns it off */
+static BOOL app_is_blender(void) {
+    static int blender = -1;
+    if (blender < 0) {
+        const char *set = getenv("WINDFALL_BLENDER_KEEPS");
+        const char *app = [[[objc_getClass("NSBundle") mainBundle] bundleIdentifier] UTF8String];
+        blender = !(set && !strcmp(set, "0")) && app && !strcmp(app, "org.blenderfoundation.blender");
+    }
+    return blender;
+}
+static BOOL app_blender_keeps(const uint32_t *was, const uint32_t *now) {
+    unsigned n = 0;
+    for (int i = 0; i < 8; i++) n += now[i] != 0;
+    return n >= 3 && !memcmp(was, now, 8 * sizeof *now);
+}
 /* To find out what a program needs: WINDFALL_APP_FAMILIES=2002,5001 has it see these families too, and tells of each one that it asks
  * for. They promise more than works here, so it is only for tests */
 static BOOL app_test_family(NSInteger f, BOOL known) {
@@ -1425,6 +1443,7 @@ struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 1
     unsigned _listed;    /* of _uses */
     int _lines, _ready;  /* in its queue's _line; and committed */
     int _pends; /* its surfaces say that their pictures are on their way */
+    uint32_t _colors[8]; /* the pass before, while nothing has followed it: its color targets (app_blender_keeps) */
     int _slot, _loose; /* counted in its queue's _open; made with unretained references, which it retains all the same */
 }
 - (void)number;
@@ -2217,6 +2236,7 @@ APP_EXECUTE
     MalumAppEncoder *e = [[c alloc] init];
     e->_device = _device;
     e->_cb = [self retain];
+    memset(_colors, 0, sizeof _colors);
     return [e autorelease];
 }
 - (id)blitCommandEncoder { return [self encoder:objc_getClass("MalumAppBlit")]; }
@@ -2248,7 +2268,14 @@ APP_EXECUTE
     e->_resolve[i].toSlice = (uint32_t)app_u(a, "resolveSlice", 0);
 }
 - (id)renderCommandEncoderWithDescriptor:(id)desc {
+    uint32_t colors[8] = {0};
+    for (NSUInteger i = 0; i < 8 && app_is_blender(); i++) {
+        MalumAppTexture *t = app_o([app_o(desc, "colorAttachments") objectAtIndexedSubscript:i], "texture");
+        colors[i] = t ? t->_id : 0;
+    }
+    const BOOL keeps = app_blender_keeps(_colors, colors);
     MalumAppRender *e = [self encoder:objc_getClass("MalumAppRender")];
+    memcpy(_colors, colors, sizeof colors);
     if (e) {
         e->_factorScale = e->_d.alpha_reference = 1;
         e->_d.restart = e->_d.opengl = (uint32_t)app_b(desc, "openGLModeEnabled");
@@ -2264,9 +2291,9 @@ APP_EXECUTE
         m.colors = (uint32_t)i + 1;
         MTLClearColor c = [a clearColor];
         m.color[i] = (struct ma_target){t->_id, (uint32_t)app_u(a, "level", 0), (uint32_t)app_u(a, "slice", 0) +
-                                        (uint32_t)app_u(a, "depthPlane", 0), [a loadAction] == 2,
+                                        (uint32_t)app_u(a, "depthPlane", 0), [a loadAction] == 2 && !keeps,
                                         {(float)c.red, (float)c.green, (float)c.blue, (float)c.alpha}};
-        if (!rated && (!across || across >= t->_w) && (!down || down >= t->_h) && [a loadAction] != 1 && !app_u(a, "level", 0) && !app_u(a, "slice", 0)) [self replaces:t];
+        if (!rated && (!across || across >= t->_w) && (!down || down >= t->_h) && [a loadAction] != 1 && !keeps && !app_u(a, "level", 0) && !app_u(a, "slice", 0)) [self replaces:t];
         [self keep:t wrote:1];
         if (r) [self resolve:t to:r with:e at:(int)i of:a];
     }

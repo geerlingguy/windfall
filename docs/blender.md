@@ -27,3 +27,10 @@ Altra's 128 cores. Nearly all of the card's time is one kernel, `shade_surface`,
 - A helper library for the test that gives Cycles the compute device, and answers yes for the window's device to the GPU family
   (Mac2) and barycentric coordinates that Blender asks for at its start.
 - Compiling the kernels takes about 3 minutes the first time. With kernels kept on disk, a render starts within 2 seconds.
+
+## A workaround for one bug in Blender
+
+Blender 4.2 draws EEVEE and the material preview black on a Mac without an Apple GPU ([issue 122729](https://projects.blender.org/blender/blender/issues/122729)):
+between writing its G-buffer and reading it, it ends the pass, starts another one with the same targets and clears them again.
+Windfall leaves out that second clear, in Blender alone (`org.blenderfoundation.blender`) and only for a pass that directly follows one
+with the same three or more color targets. It does so on every card. `WINDFALL_BLENDER_KEEPS=0` in Blender's environment turns it off.
