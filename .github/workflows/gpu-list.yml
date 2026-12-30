@@ -11,15 +11,11 @@ jobs:
   try:
     strategy:
       fail-fast: false
-      matrix: { os: [macos-26, xcode-27] }
+      matrix: { os: [macos-26, xcode-27], plugin: [none, apps, all] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: hosts/mac/gpu-list/build.sh
       - run: hosts/mac/gpu-list/try.sh 2>&1
-      - if: always()
-        run: |
-          for f in /System/Library/PrivateFrameworks/KernelManagement.framework/KernelManagement /usr/libexec/kernelmanagerd /usr/lib/system/libsystem_sandbox.dylib /System/Library/PrivateFrameworks/PackageKit.framework/PackageKit; do
-            echo "== $f"; xcrun dyld_info -section __TEXT __cstring $f 2>&1 | grep -iE "GPU.?Bundle|Cannot|error" | head; done
-          ls ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports
+        env: { PLUGIN: "${{ matrix.plugin }}" }
