@@ -20,13 +20,22 @@ jobs:
       - run: hosts/mac/gpu-list/try.sh 2>&1
       - if: always()
         run: |
-          cat >cmds <<'M'
-          b main
-          run
-          target modules lookup -r -s GPU_STANDARD
-          disassemble -n gpu_bundle_is_path_trusted
-          memory read -f s -s 8 -c 2 `gpu_bundle_find_trusted.GPU_STANDARD_BUNDLE_PATHS`
-          p ((char **)&gpu_bundle_find_trusted.GPU_STANDARD_BUNDLE_PATHS)[0]
-          M
-          xcrun lldb -b -s cmds build/gpu-list/list 2>&1 | cut -c1-200 | head -500
-          man -k gpu_bundle; strings -a /usr/lib/system/libsystem_sandbox.dylib 2>/dev/null | grep -i bundle || true
+          cat >paths.py <<'P'
+          def go(debugger, cmd, result, d):
+              t = debugger.GetSelectedTarget(); p = t.process; import lldb
+              e = lldb.SBError()
+              a = t.FindSymbols("gpu_bundle_find_trusted.GPU_STANDARD_BUNDLE_PATHS")[0].symbol.addr.GetLoadAddress(t)
+              for i in range(2):
+                  v = p.ReadPointerFromMemory(a + 8 * i, e) & 0x7fffffffff
+                  print(i, hex(v), p.ReadCStringFromMemory(v, 200, e))
+          P
+          printf 'b main\nrun\ncommand script import paths.py\ncommand script add -f paths.go paths\npaths\ndisassemble -n rootless_check_trusted_class\ndisassemble -n rootless_check_trusted_internal\n' >cmds
+          xcrun lldb -b -s cmds build/gpu-list/list 2>&1 | cut -c1-200 | tail -n +18 | head -300
+      - if: always()
+        run: |
+          sw_vers
+          grep -n "GPUBundles\|KernelExtensionManagement" /System/Library/Sandbox/rootless.conf /System/Library/Sandbox/*.plist || true
+          ls -laO@ /Library/GPUBundles; ls -ldO@ /Library/GPUBundles
+          for f in /usr/libexec/kernelmanagerd /usr/bin/kmutil /usr/libexec/sysextd /System/Library/PrivateFrameworks/PackageKit.framework/Resources/system_installd; do
+            echo "== $f"; strings -a $f | grep -iE "GPUBundle|gpu bundle" | sort -u | head -20; codesign -d --entitlements - $f 2>&1 | grep -A4 rootless | head -20
+          done
