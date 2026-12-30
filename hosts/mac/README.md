@@ -139,6 +139,39 @@ If all displays stall for a moment every 5 seconds, `./windfall-mac old-displays
 `desktop` could add one at each start. With `--forget` it removes the disconnected ones that `desktop` made, never a real monitor. It first
 copies macOS's list to a file beside it, and needs your password.
 
+## Video encoding and decoding
+
+`./windfall-mac video PROGRAM` runs a program in which macOS's VideoToolbox finds an RX 9070 XT's encoder and decoder, for H.264 and HEVC (8 bits,
+and HEVC with 10 bits to decode). Nvidia cards can't do this on a Mac yet, and the PRO W7700 is untested here.
+
+```sh
+./windfall-mac video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:v 20M -tag:v hvc1 -c:a copy out.mp4
+./windfall-mac video HandBrakeCLI -i in.mp4 -o out.mp4 -e vt_h265 -b 20000 --enable-hw-decoding videotoolbox
+```
+
+On an M4 mini (2026-12-30), in 4K frames per second with [video-bench.sh](../../docs/charts/video-bench.sh) and HandBrakeCLI 1.12.0:
+
+| | RX 9070 XT | The M4's own |
+|---|---:|---:|
+| Encode H.264 | 124.4 | 60.6 |
+| Encode HEVC | 78.1 | 58.1 |
+| Decode H.264 | 94.6 | 154.2 |
+| Decode HEVC | 94.7 | 160.8 |
+| HandBrakeCLI, H.264 to H.264, both on the card | 54.9 | 62.7 |
+| HandBrakeCLI, H.264 to HEVC, both on the card | 43.5 | 60.9 |
+
+- The Mac has an encoder and decoder of its own, so a program that works doesn't prove that the card did it. `/tmp/windfall-video.log` has a line for
+  each stream on the card.
+- The first `video` starts a service (`windfall-amdgpu video`) that owns the card's video block until `./windfall-mac stop`.
+- Pictures go through shared memory and the host window, because programs reach only 32 MiB of the card's memory in a dock. The service copies each
+  one to VRAM before it is encoded: HEVC ran at 16.8 fps when the encoder read them from the Mac's memory.
+- HandBrake's app works too, when it is started this way and not from the Dock:
+  `./windfall-mac video /Applications/HandBrake.app/Contents/MacOS/HandBrake`. Open it normally once before, for macOS's question about a downloaded
+  app. It encodes in sandboxed helpers: `video` passes the plug-in on to those, and the service listens in their containers. Tested with 1.12.0's
+  preset "H.265 Apple VideoToolbox 2160p 4K"; hardware decoding (off in HandBrake's settings) and H.264 are untested in the app.
+- Programs in macOS's `/usr/bin` can't be started this way: they are arm64e and can't load the plug-in, which is arm64.
+- [How it works](../../package/README.md#video-encoding-and-decoding), and options for ffmpeg.
+
 ## Good to know
 
 - **While it is installed, any program on the Mac can control the card.** A driver extension can't ask whether a client is
@@ -189,6 +222,13 @@ card's own monitor. Without vsync it's slower than on the M4: it mostly waits fo
   desktop, draw windows, shadows and text on the card, off screen. Without `draw` it runs on the Mac's own GPU; `--compare` tells the two pictures apart.
 - `draw --direct` skips that for a program that fills the card's monitor at exactly its resolution (`--full --screen card`),
   while `windfall-amdgpu desktop` (Nvidia: `windfall-mac desktop`) runs. macOS doesn't draw the pointer, menus or alerts over it.
+
+`draw` lists the card once, as the device that draws. A program that also computes on the card, like Blender with Cycles, needs `WINDFALL_BOTH=1` too: then the
+card's computing device is in the list as well. Tested on an RX 9070 XT.
+
+In a 4K window an AMD card's renderer can run out of the Mac's memory that it may use, 160 of the 256 MiB that all programs on the card share (`/tmp/windfall-3d.log` says
+"out of VRAM"). `AC_WINDFALL_GTT_MB=640` before `draw` lets it take all that is free, until that renderer ends. On the RX 9070 XT, Blender's window then took 24 instead of 30 ms a frame,
+but with 256, and the video service running beside it, the memory ran out again and nothing was gained.
 
 Apple's own programs take no library from outside, so Chess runs as a copy with another signature (tested on an RTX A2000):
 

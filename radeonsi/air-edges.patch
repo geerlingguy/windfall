@@ -1,0 +1,24 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -2140,6 +2140,9 @@
+       return true;
+    }
+    *handled = true;
++   /* A fragment's helpers are lanes of its quad: without this ACO leaves the values that the others read from them unset */
++   if (!strncmp(op, "quad_", 5) && c->b.shader->info.stage == MESA_SHADER_FRAGMENT)
++      c->b.shader->info.fs.require_full_quads = true;
+ 
+    /* The rest of the 8x8 simdgroup matrix operations, on the two elements a thread holds (row fm,
+     * columns fn and fn + 1, as the multiply below lays them out):
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -8115,6 +8115,9 @@
+    struct pipe_box box;
+    unsigned depth = MAX2(size[2], 1u);
+ 
++   /* one row has no next one, and Metal takes 0 bytes per row for it, as for a 1D texture */
++   if (util_format_get_nblocksy(texture->res->format, size[1]) == 1)
++      bytes_per_row = util_format_get_stride(texture->res->format, size[0]);
+    if (texture->res->target == PIPE_BUFFER) {
+       say(why, why_size, "a copy between a buffer and a texture buffer");
+       return -1;

@@ -225,3 +225,43 @@ paco_cache_store(const char *dir, const struct paco_cache_key *key, const struct
    pthread_mutex_unlock(&lock);
    return true;
 }
+
+static pthread_mutex_t g_claims_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_claims_changed = PTHREAD_COND_INITIALIZER;
+static struct paco_cache_claim *g_claims; /* the kernels that compile now */
+
+bool
+paco_cache_load_or_claim(const char *dir, struct paco_cache_claim *claim, struct paco_kernel *out)
+{
+   if (paco_cache_load(dir, &claim->key, out))
+      return true;
+   pthread_mutex_lock(&g_claims_lock);
+   for (struct paco_cache_claim *c = g_claims; c;) {
+      if (strcmp(c->key.name, claim->key.name)) {
+         c = c->next;
+         continue;
+      }
+      pthread_cond_wait(&g_claims_changed, &g_claims_lock);
+      c = g_claims;
+   }
+   claim->next = g_claims;
+   g_claims = claim;
+   pthread_mutex_unlock(&g_claims_lock);
+   /* another thread can have stored it since the first look, also without a wait */
+   if (!paco_cache_load(dir, &claim->key, out))
+      return false;
+   paco_cache_release(claim);
+   return true;
+}
+
+void
+paco_cache_release(struct paco_cache_claim *claim)
+{
+   pthread_mutex_lock(&g_claims_lock);
+   struct paco_cache_claim **at = &g_claims;
+   while (*at != claim)
+      at = &(*at)->next;
+   *at = claim->next;
+   pthread_cond_broadcast(&g_claims_changed);
+   pthread_mutex_unlock(&g_claims_lock);
+}

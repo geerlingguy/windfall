@@ -307,7 +307,7 @@ __attribute__((used, section("__DATA,__interpose"))) const struct { const void *
     reinterpret_cast<const void *>(create_session), reinterpret_cast<const void *>(VTDecompressionSessionCreate)};
 
 __attribute__((constructor)) void add_decoders() {
-    const int fd = video::connect_to(video::kSocket);
+    const int fd = video::connect_to_service();
     if (fd < 0) return;
     close(fd);
     // As for encoders, where there is one: it takes a rating and says that this is hardware

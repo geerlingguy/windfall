@@ -1,0 +1,416 @@
+ACO: spill with much less memory. The pairs of spilled variables that can't share a place are bits, in pages that exist only where
+one is set, and affinities are found by an index. What a block knows of spilled and renamed variables goes when no other block needs
+it. aco_util.h: past 4 GiB in one buffer, align() cut the place off to 32 bits, and maps were written over live ones. The result is the same. Mesa's license (MIT).
+
+--- a/src/amd/compiler/aco_spill.cpp
++++ b/src/amd/compiler/aco_spill.cpp
+@@ -10,7 +10,9 @@
+ #include "aco_util.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstring>
++#include <deque>
+ #include <map>
+ #include <optional>
+ #include <set>
+@@ -50,9 +52,13 @@
+    Instruction* instr;
+ };
+ 
++/* A block's own, on the heap: they go when no other block needs them any more (release_blocks) */
++using spill_map = std::unordered_map<Temp, uint32_t>;
++using rename_map = std::map<Temp, Temp>;
++
+ struct loop_info {
+    uint32_t index;
+-   aco::unordered_map<Temp, uint32_t> spills;
++   spill_map spills;
+    IDSet live_in;
+ };
+ 
+@@ -62,21 +68,76 @@
+    float score() { return static_cast<float>(last_use) / static_cast<float>(num_uses); }
+ };
+ 
++/* Which spill ids interfere: a bit for each pair, in pages that exist once one of their bits is set.
++ * Large shaders have hundreds of millions of pairs.
++ */
++struct interference_graph {
++   static constexpr unsigned page_words = 8;
++   static constexpr unsigned page_bits = page_words * 64;
++   using page = std::array<uint64_t, page_words>;
++
++   std::vector<RegClass> rc;
++   std::vector<std::vector<uint32_t>> rows; /* index of the page plus one, or 0 */
++   std::deque<page> pages;
++
++   size_t size() const { return rc.size(); }
++
++   void add_node(RegClass reg_class)
++   {
++      rc.push_back(reg_class);
++      rows.emplace_back();
++   }
++
++   bool insert(uint32_t first, uint32_t second)
++   {
++      std::vector<uint32_t>& row = rows[first];
++      const unsigned idx = second / page_bits;
++      if (idx >= row.size())
++         row.resize(idx + 1);
++      if (!row[idx]) {
++         pages.push_back(page{});
++         row[idx] = pages.size();
++      }
++      uint64_t& word = pages[row[idx] - 1][second % page_bits / 64];
++      const uint64_t bit = 1ull << (second % 64);
++      const bool inserted = !(word & bit);
++      word |= bit;
++      return inserted;
++   }
++
++   template <typename F> void for_each(uint32_t id, F&& func) const
++   {
++      const std::vector<uint32_t>& row = rows[id];
++      for (unsigned idx = 0; idx < row.size(); idx++) {
++         if (!row[idx])
++            continue;
++         const page& p = pages[row[idx] - 1];
++         for (unsigned i = 0; i < page_words; i++) {
++            u_foreach_bit64 (bit, p[i])
++               func(idx * page_bits + i * 64 + bit);
++         }
++      }
++   }
++};
++
+ struct spill_ctx {
+    RegisterDemand target_pressure;
+    Program* program;
+    aco::monotonic_buffer_resource memory;
+ 
+-   std::vector<aco::map<Temp, Temp>> renames;
+-   std::vector<aco::unordered_map<Temp, uint32_t>> spills_entry;
+-   std::vector<aco::unordered_map<Temp, uint32_t>> spills_exit;
++   std::vector<rename_map> renames;
++   std::vector<spill_map> spills_entry;
++   std::vector<spill_map> spills_exit;
+ 
+    std::vector<bool> processed;
++   std::vector<bool> released;
++   std::vector<std::vector<unsigned>> release_after; /* the blocks whose maps nothing needs after this one */
+    std::vector<loop_info> loop;
+ 
+    std::vector<use_info> ssa_infos;
+-   std::vector<std::pair<RegClass, std::unordered_set<uint32_t>>> interferences;
+-   std::vector<std::vector<uint32_t>> affinities;
++   interference_graph interferences;
++   std::vector<std::vector<uint32_t>> affinities; /* empty ones were merged into another */
++   std::vector<uint32_t> affinity_of;             /* for each spill id: index plus one, or 0 */
+    std::vector<bool> is_reloaded;
+    aco::unordered_map<Temp, remat_info> remat;
+    std::set<Instruction*> unused_remats;
+@@ -97,45 +158,85 @@
+    spill_ctx(const RegisterDemand target_pressure_, Program* program_, unsigned extra_vgprs_,
+              unsigned max_lds_spill_slots_)
+        : target_pressure(target_pressure_), program(program_), memory(),
+-         renames(program->blocks.size(), aco::map<Temp, Temp>(memory)),
+-         spills_entry(program->blocks.size(), aco::unordered_map<Temp, uint32_t>(memory)),
+-         spills_exit(program->blocks.size(), aco::unordered_map<Temp, uint32_t>(memory)),
+-         processed(program->blocks.size(), false), ssa_infos(program->peekAllocationId()),
++         renames(program->blocks.size()),
++         spills_entry(program->blocks.size()),
++         spills_exit(program->blocks.size()),
++         processed(program->blocks.size(), false),
++         released(program->blocks.size(), false), ssa_infos(program->peekAllocationId()),
+          remat(memory), wave_size(program->wave_size), sgpr_spill_slots(0), vgpr_spill_slots(0),
+          extra_vgprs(extra_vgprs_), resume_idx(0), max_lds_spill_slots(max_lds_spill_slots_)
+-   {}
++   {
++      find_releases();
++   }
+ 
+-   void add_affinity(uint32_t first, uint32_t second)
++   /* A block's maps are for the blocks after it, and for a loop's header and what leads back to it until the loop ends:
++    * with thousands of spilled variables, those of all blocks together take gigabytes. */
++   void find_releases()
+    {
+-      unsigned found_first = affinities.size();
+-      unsigned found_second = affinities.size();
+-      for (unsigned i = 0; i < affinities.size(); i++) {
+-         std::vector<uint32_t>& vec = affinities[i];
+-         for (uint32_t entry : vec) {
+-            if (entry == first)
+-               found_first = i;
+-            else if (entry == second)
+-               found_second = i;
+-         }
++      const std::vector<Block>& blocks = program->blocks;
++      std::vector<unsigned> loop_end(blocks.size()), open;
++      for (unsigned i = 0; i < blocks.size(); i++) {
++         if (blocks[i].kind & block_kind_loop_header)
++            open.push_back(i);
++         while (!open.empty() && (i + 1 == blocks.size() || blocks[i + 1].loop_nest_depth <
++                                                               blocks[open.back()].loop_nest_depth)) {
++            loop_end[open.back()] = i;
++            open.pop_back();
++         }
++      }
++      release_after.resize(blocks.size());
++      for (unsigned i = 0; i < blocks.size(); i++) {
++         unsigned last = i;
++         auto needs = [&](unsigned succ)
++         { last = MAX2(last, blocks[succ].kind & block_kind_loop_header ? loop_end[succ] : succ); };
++         if (blocks[i].kind & block_kind_loop_header)
++            needs(i);
++         for (unsigned succ : blocks[i].linear_succs)
++            needs(succ);
++         for (unsigned succ : blocks[i].logical_succs)
++            needs(succ);
++         release_after[last].push_back(i);
++      }
++   }
++
++   void release_blocks(unsigned block_idx)
++   {
++      for (unsigned i : release_after[block_idx]) {
++         renames[i] = rename_map();
++         spills_exit[i] = spill_map();
++         /* end_unused_spill_vgprs needs these */
++         if (!(program->blocks[i].kind & block_kind_top_level))
++            spills_entry[i] = spill_map();
++         released[i] = true;
+       }
+-      if (found_first == affinities.size() && found_second == affinities.size()) {
++   }
++
++   void add_affinity(uint32_t first, uint32_t second)
++   {
++      assert(first != second);
++      const uint32_t found_first = affinity_of[first];
++      const uint32_t found_second = affinity_of[second];
++      if (!found_first && !found_second) {
+          affinities.emplace_back(std::vector<uint32_t>({first, second}));
+-      } else if (found_first < affinities.size() && found_second == affinities.size()) {
+-         affinities[found_first].push_back(second);
+-      } else if (found_second < affinities.size() && found_first == affinities.size()) {
+-         affinities[found_second].push_back(first);
++         affinity_of[first] = affinity_of[second] = affinities.size();
++      } else if (found_first && !found_second) {
++         affinities[found_first - 1].push_back(second);
++         affinity_of[second] = found_first;
++      } else if (found_second && !found_first) {
++         affinities[found_second - 1].push_back(first);
++         affinity_of[first] = found_second;
+       } else if (found_first != found_second) {
+          /* merge second into first */
+-         affinities[found_first].insert(affinities[found_first].end(),
+-                                        affinities[found_second].begin(),
+-                                        affinities[found_second].end());
+-         affinities.erase(std::next(affinities.begin(), found_second));
+-      } else {
+-         assert(found_first == found_second);
++         std::vector<uint32_t> merged = std::move(affinities[found_second - 1]);
++         affinities[found_second - 1].clear();
++         for (uint32_t id : merged)
++            affinity_of[id] = found_first;
++         affinities[found_first - 1].insert(affinities[found_first - 1].end(), merged.begin(),
++                                            merged.end());
+       }
+    }
+ 
+-   uint32_t add_to_spills(Temp to_spill, aco::unordered_map<Temp, uint32_t>& spills)
++   uint32_t add_to_spills(Temp to_spill, spill_map& spills)
+    {
+       const uint32_t spill_id = allocate_spill_id(to_spill.regClass());
+       for (auto pair : spills)
+@@ -151,17 +252,17 @@
+ 
+    void add_interference(uint32_t first, uint32_t second)
+    {
+-      if (interferences[first].first.type() != interferences[second].first.type())
++      if (interferences.rc[first].type() != interferences.rc[second].type())
+          return;
+ 
+-      bool inserted = interferences[first].second.insert(second).second;
+-      if (inserted)
+-         interferences[second].second.insert(first);
++      if (interferences.insert(first, second))
++         interferences.insert(second, first);
+    }
+ 
+    uint32_t allocate_spill_id(RegClass rc)
+    {
+-      interferences.emplace_back(rc, std::unordered_set<uint32_t>());
++      interferences.add_node(rc);
++      affinity_of.push_back(0);
+       is_reloaded.push_back(false);
+       return next_spill_id++;
+    }
+@@ -1177,7 +1278,7 @@
+    uint32_t loop_header_idx = ctx.loop.back().index;
+ 
+    /* preserve original renames at end of loop header block */
+-   aco::map<Temp, Temp> renames = std::move(ctx.renames[loop_header_idx]);
++   rename_map renames = std::move(ctx.renames[loop_header_idx]);
+ 
+    /* add coupling code to all loop header predecessors */
+    for (unsigned t : ctx.loop.back().live_in)
+@@ -1193,8 +1294,10 @@
+    /* Add the new renames to each block */
+    for (std::pair<Temp, Temp> rename : renames) {
+       /* If there is already a rename, don't overwrite it. */
+-      for (unsigned idx = loop_header_idx; idx <= block_idx; idx++)
+-         ctx.renames[idx].insert(rename);
++      for (unsigned idx = loop_header_idx; idx <= block_idx; idx++) {
++         if (!ctx.released[idx])
++            ctx.renames[idx].insert(rename);
++      }
+    }
+ 
+    /* propagate new renames through loop: i.e. repair the SSA */
+@@ -1500,14 +1603,14 @@
+ add_interferences(spill_ctx& ctx, std::vector<bool>& is_assigned, std::vector<uint32_t>& slots,
+                   std::vector<bool>& slots_used, unsigned id)
+ {
+-   for (unsigned other : ctx.interferences[id].second) {
++   ctx.interferences.for_each(id, [&](uint32_t other) {
+       if (!is_assigned[other])
+-         continue;
++         return;
+ 
+-      RegClass other_rc = ctx.interferences[other].first;
++      RegClass other_rc = ctx.interferences.rc[other];
+       unsigned slot = slots[other];
+       std::fill(slots_used.begin() + slot, slots_used.begin() + slot + other_rc.size(), true);
+-   }
++   });
+ }
+ 
+ unsigned
+@@ -1551,7 +1654,7 @@
+ 
+    /* assign slots for ids with affinities first */
+    for (std::vector<uint32_t>& vec : ctx.affinities) {
+-      if (ctx.interferences[vec[0]].first.type() != type)
++      if (ctx.interferences.rc[vec[0]].type() != type)
+          continue;
+ 
+       for (unsigned id : vec) {
+@@ -1562,7 +1665,7 @@
+       }
+ 
+       unsigned slot = find_available_slot(
+-         slots_used, ctx.wave_size, ctx.interferences[vec[0]].first.size(), type == RegType::sgpr);
++         slots_used, ctx.wave_size, ctx.interferences.rc[vec[0]].size(), type == RegType::sgpr);
+ 
+       for (unsigned id : vec) {
+          assert(!is_assigned[id]);
+@@ -1576,13 +1679,13 @@
+ 
+    /* assign slots for ids without affinities */
+    for (unsigned id = 0; id < ctx.interferences.size(); id++) {
+-      if (is_assigned[id] || !ctx.is_reloaded[id] || ctx.interferences[id].first.type() != type)
++      if (is_assigned[id] || !ctx.is_reloaded[id] || ctx.interferences.rc[id].type() != type)
+          continue;
+ 
+       add_interferences(ctx, is_assigned, slots, slots_used, id);
+ 
+       unsigned slot = find_available_slot(
+-         slots_used, ctx.wave_size, ctx.interferences[id].first.size(), type == RegType::sgpr);
++         slots_used, ctx.wave_size, ctx.interferences.rc[id].size(), type == RegType::sgpr);
+ 
+       slots[id] = slot;
+       is_assigned[id] = true;
+@@ -1594,7 +1697,7 @@
+ void
+ end_unused_spill_vgprs(spill_ctx& ctx, Block& block, std::vector<Temp>& vgpr_spill_temps,
+                        const std::vector<uint32_t>& slots,
+-                       const aco::unordered_map<Temp, uint32_t>& spills)
++                       const spill_map& spills)
+ {
+    std::vector<bool> is_used(vgpr_spill_temps.size());
+    for (std::pair<Temp, uint32_t> pair : spills) {
+@@ -1629,20 +1732,19 @@
+    std::vector<uint32_t> slots(ctx.interferences.size());
+    std::vector<bool> is_assigned(ctx.interferences.size());
+ 
++   ctx.affinities.erase(std::remove_if(ctx.affinities.begin(), ctx.affinities.end(),
++                                       [](const auto& vec) { return vec.empty(); }),
++                        ctx.affinities.end());
++
+    /* first, handle affinities: just merge all interferences into both spill ids */
+    for (std::vector<uint32_t>& vec : ctx.affinities) {
+-      for (unsigned i = 0; i < vec.size(); i++) {
+-         for (unsigned j = i + 1; j < vec.size(); j++) {
+-            assert(vec[i] != vec[j]);
+-            bool reloaded = ctx.is_reloaded[vec[i]] || ctx.is_reloaded[vec[j]];
+-            ctx.is_reloaded[vec[i]] = reloaded;
+-            ctx.is_reloaded[vec[j]] = reloaded;
+-         }
+-      }
++      const bool reloaded = std::any_of(vec.begin(), vec.end(),
++                                        [&](uint32_t id) { return ctx.is_reloaded[id]; });
++      for (uint32_t id : vec)
++         ctx.is_reloaded[id] = reloaded;
+    }
+    for (ASSERTED uint32_t i = 0; i < ctx.interferences.size(); i++)
+-      for (ASSERTED uint32_t id : ctx.interferences[i].second)
+-         assert(i != id);
++      ctx.interferences.for_each(i, [&](ASSERTED uint32_t id) { assert(i != id); });
+ 
+    /* for each spill slot, assign as many spill ids as possible */
+    assign_spill_slots_helper(ctx, RegType::sgpr, is_assigned, slots, &ctx.sgpr_spill_slots);
+@@ -1658,8 +1760,8 @@
+             if (!is_assigned[vec[i]])
+                continue;
+             assert(ctx.is_reloaded[vec[i]] == ctx.is_reloaded[vec[j]]);
+-            assert(ctx.interferences[vec[i]].first.type() ==
+-                   ctx.interferences[vec[j]].first.type());
++            assert(ctx.interferences.rc[vec[i]].type() ==
++                   ctx.interferences.rc[vec[j]].type());
+             assert(slots[vec[i]] == slots[vec[j]]);
+          }
+       }
+@@ -1719,7 +1821,7 @@
+                /* never reloaded, so don't spill */
+             } else if (!is_assigned[spill_id]) {
+                UNREACHABLE("No spill slot assigned for spill id");
+-            } else if (ctx.interferences[spill_id].first.type() == RegType::vgpr) {
++            } else if (ctx.interferences.rc[spill_id].type() == RegType::vgpr) {
+                spill_vgpr(ctx, block, instructions, *it, slots);
+             } else {
+                ctx.program->config->spilled_sgprs += (*it)->operands[0].size();
+@@ -1765,7 +1867,7 @@
+ 
+             if (!is_assigned[spill_id]) {
+                UNREACHABLE("No spill slot assigned for spill id");
+-            } else if (ctx.interferences[spill_id].first.type() == RegType::vgpr) {
++            } else if (ctx.interferences.rc[spill_id].type() == RegType::vgpr) {
+                reload_vgpr(ctx, block, instructions, *it, slots);
+             } else {
+                uint32_t spill_slot = slots[spill_id];
+@@ -1949,8 +2051,10 @@
+    get_rematerialize_info(ctx);
+ 
+    /* create spills and reloads */
+-   for (unsigned i = 0; i < program->blocks.size(); i++)
++   for (unsigned i = 0; i < program->blocks.size(); i++) {
+       spill_block(ctx, i);
++      ctx.release_blocks(i);
++   }
+ 
+    /* assign spill slots and DCE rematerialized code */
+    assign_spill_slots(ctx, extra_vgprs);
+--- a/src/amd/compiler/aco_util.h
++++ b/src/amd/compiler/aco_util.h
+@@ -267,7 +267,7 @@
+ 
+    void* allocate(size_t size, size_t alignment)
+    {
+-      buffer->current_idx = align(buffer->current_idx, alignment);
++      buffer->current_idx = align64(buffer->current_idx, alignment); /* align() has 32 bits */
+       if (buffer->current_idx + size <= buffer->data_size) {
+          uint8_t* ptr = &buffer->data[buffer->current_idx];
+          buffer->current_idx += size;

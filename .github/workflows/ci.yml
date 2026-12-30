@@ -120,6 +120,8 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/handles.sh
       - name: Spilled registers
         run: LLVM_CONFIG=llvm-config-21 aco/test/spills.sh
+      - name: Private arrays in scratch memory
+        run: LLVM_CONFIG=llvm-config-21 aco/test/scratch.sh
       - name: How much memory a large kernel takes to compile
         run: LLVM_CONFIG=llvm-config-21 aco/test/large.sh
       - name: How Nvidia shaders read memory
@@ -132,6 +134,8 @@ jobs:
         run: LLVM_CONFIG=llvm-config-21 aco/test/wide.sh
       - name: Where a kernel's stores can end
         run: LLVM_CONFIG=llvm-config-21 aco/test/ends.sh
+      - name: Built-in values declared outside a kernel
+        run: LLVM_CONFIG=llvm-config-21 aco/test/builtins.sh
       - name: Several kernels at once, and the cache on disk
         run: LLVM_CONFIG=llvm-config-21 aco/test/parallel.sh
       - uses: actions/cache@v4
@@ -222,6 +226,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: clang -O2 -Wall -Wextra -Wno-missing-field-initializers -Werror -fno-objc-arc -framework Metal -framework Foundation -framework CoreGraphics metal/test_arguments.m -o /tmp/arguments && /tmp/arguments
+      - name: The test of barycentric coordinates, against Apple's
+        run: clang -O2 -Wall -Wextra -Wno-missing-field-initializers -Werror -fobjc-arc -framework Metal -framework Foundation renderer/test/test_app_barycentric.m -o /tmp/barycentric && /tmp/barycentric
 
   radeonsi:
     # Mesa's radeonsi for macOS over Windfall's kernel interface, cross-built like the malum job

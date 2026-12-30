@@ -10,7 +10,7 @@
 ;   fragment float4 tint(Shaded in [[stage_in]]) { return in.color; }
 ;   fragment float4 plain(constant float4 &c [[buffer(0)]]) { return c; }
 ;   struct Set { constant float4 *a [[id(0)]], *b [[id(1)]]; };
-;   fragment float4 member(constant Set &s [[buffer(25)]]) { return *s.b; }
+;   fragment float4 member(constant Set &s [[buffer(at)]]) { return *s.b; } with at 25, known only from the static initializer
 ;   struct In { float4 p [[attribute(0)]]; };
 ;   vertex float4 fetch(In v [[stage_in]]) { return v.p; }
 ;   struct Node { device Node *next; uint value, seen; };
@@ -109,7 +109,8 @@ target triple = "air64_v29-apple-macosx27.2.0"
 ;   fragment void ordered(float4 p [[position]], constant Sums &s [[buffer(25)]]) { uint i = uint(p.y) * 64 + uint(p.x); s.b[i] = s.b[i] * 3 + 1; }
 ;   matrices: arrays of simdgroup matrices in a thread's memory, of which it has two elements each: stored and loaded at an index,
 ;   cleared and copied, by byte offsets, and one of them walked by a pointer (o[i] is an element of each)
-;   walk: kernel void walk(device uint *b [[buffer(0)]], constant uint4 &c [[buffer(1)]], uint i [[thread_position_in_grid]]) { b[i] = (&c)[i].x; }
+;   fetched: b[i] = list[i & 1][i & 1] plus the red of a texel, with constant uint *list[2] = {c, d} and the texture and its sampler in locals beside it
+;   walk: kernel void walk(device uint *b [[buffer(0)]], constant uint4 &c [[buffer(at)]], uint i [[thread_position_in_grid]]) { b[i] = (&c)[i].x; } with at 1, the same way
 ;;; add
 define void @add(ptr addrspace(1) %b, ptr addrspace(2) %c, i32 %i) {
   %x = getelementptr inbounds i32, ptr addrspace(1) %b, i32 %i
@@ -158,6 +159,12 @@ define <4 x float> @plain(ptr addrspace(2) %c) {
 !24 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"c"}
 
 ;;; member
+@_ZL2at = internal unnamed_addr addrspace(2) global i32 undef, align 4
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @_GLOBAL__sub_I_member.metal, ptr null }]
+define internal void @_GLOBAL__sub_I_member.metal() section "air.static_init" {
+  store i32 25, ptr addrspace(2) @_ZL2at, align 4
+  ret void
+}
 %struct.Set = type { ptr addrspace(2), ptr addrspace(2) }
 define <4 x float> @member(ptr addrspace(2) %s) {
   %at = getelementptr inbounds %struct.Set, ptr addrspace(2) %s, i32 0, i32 1
@@ -170,7 +177,7 @@ define <4 x float> @member(ptr addrspace(2) %s) {
 !41 = !{!42}
 !42 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
 !43 = !{!44}
-!44 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 25, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !45, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Set", !"air.arg_name", !"s"}
+!44 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", ptr addrspace(2) @_ZL2at, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !45, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Set", !"air.arg_name", !"s"}
 !45 = !{i32 0, i32 8, i32 0, !"float4", !"a", !"air.indirect_argument", !46, i32 8, i32 8, i32 0, !"float4", !"b", !"air.indirect_argument", !47}
 !46 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"a"}
 !47 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"b"}
@@ -2053,6 +2060,12 @@ out:
 !13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"b"}
 !14 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 ;;; walk
+@_ZL2at = internal unnamed_addr addrspace(2) global i32 undef, align 4
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @_GLOBAL__sub_I_walk.metal, ptr null }]
+define internal void @_GLOBAL__sub_I_walk.metal() section "air.static_init" {
+  store i32 1, ptr addrspace(2) @_ZL2at, align 4
+  ret void
+}
 define void @walk(ptr addrspace(1) %b, ptr addrspace(2) %c, i32 %i) {
   %l = zext i32 %i to i64
   %p = getelementptr inbounds <4 x i32>, ptr addrspace(2) %c, i64 %l, i64 0
@@ -2066,7 +2079,7 @@ define void @walk(ptr addrspace(1) %b, ptr addrspace(2) %c, i32 %i) {
 !1 = !{}
 !2 = !{!3, !4, !5}
 !3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
-!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"c"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", ptr addrspace(2) @_ZL2at, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"c"}
 !5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 ;;; exact
 declare <4 x float> @air.unpack.unorm4x8.v4f32(i32)
@@ -2098,6 +2111,57 @@ define void @exact(ptr addrspace(1) %b, i32 %i) {
 !12 = !{!13, !14}
 !13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"b"}
 !14 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+;;; fetched
+%struct.Px = type { ptr, ptr addrspace(1), ptr addrspace(2) }
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+define internal i32 @one(ptr %self, i32 %i) noinline {
+  %odd = and i32 %i, 1
+  %l = zext i32 %odd to i64
+  %held = load ptr, ptr %self, align 8
+  %at = getelementptr inbounds [2 x ptr addrspace(2)], ptr %held, i64 0, i64 %l
+  %from = load ptr addrspace(2), ptr %at, align 8
+  %word = getelementptr inbounds i32, ptr addrspace(2) %from, i64 %l
+  %v = load i32, ptr addrspace(2) %word, align 4
+  %pt = getelementptr inbounds %struct.Px, ptr %self, i64 0, i32 1
+  %ps = getelementptr inbounds %struct.Px, ptr %self, i64 0, i32 2
+  %t = load ptr addrspace(1), ptr %pt, align 8
+  %s = load ptr addrspace(2), ptr %ps, align 8
+  %r = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> <float 0.375, float 0.375>, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %rgba = extractvalue { <4 x float>, i8 } %r, 0
+  %red = extractelement <4 x float> %rgba, i64 0
+  %hundred = fmul float %red, 2.550000e+02
+  %near = fadd float %hundred, 5.000000e-01
+  %whole = fptoui float %near to i32
+  %sum = add i32 %v, %whole
+  ret i32 %sum
+}
+define void @fetched(ptr addrspace(1) %b, ptr addrspace(2) %c, ptr addrspace(2) %d, ptr addrspace(1) %t, ptr addrspace(2) %s, i32 %i) {
+  %list = alloca [2 x ptr addrspace(2)], align 8
+  %self = alloca %struct.Px, align 8
+  store ptr addrspace(2) %c, ptr %list, align 8
+  %second = getelementptr inbounds [2 x ptr addrspace(2)], ptr %list, i64 0, i64 1
+  store ptr addrspace(2) %d, ptr %second, align 8
+  store ptr %list, ptr %self, align 8
+  %pt = getelementptr inbounds %struct.Px, ptr %self, i64 0, i32 1
+  store ptr addrspace(1) %t, ptr %pt, align 8
+  %ps = getelementptr inbounds %struct.Px, ptr %self, i64 0, i32 2
+  store ptr addrspace(2) %s, ptr %ps, align 8
+  %sum = call i32 @one(ptr %self, i32 %i)
+  %n = zext i32 %i to i64
+  %x = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %n
+  store i32 %sum, ptr addrspace(1) %x, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @fetched, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7, !8}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"d"}
+!6 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+!7 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!8 = !{i32 5, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
 ;;; left
 declare float @air.simd_sum.f32(float) #0
 declare void @air.discard_fragment() #1

@@ -14,6 +14,8 @@
  *   s[8:9]  GFX12: this part's first threadgroup (y, z). The hardware counts those in 16 bits, so a grid with more
  *           than PACO_GFX12_MAX_GROUPS goes in parts. Unused before GFX12
  *   s10..12 threadgroup id (x, y, z), loaded by the hardware (TGID_*_EN); on GFX12 in ttmp9 and ttmp7 instead
+ *           On GFX8 and 10, a kernel that needs scratch memory (user_sgprs 12) has its address in s[10:11], the
+ *           threadgroup id in s12..14 and the wave's offset, from the hardware, in s15
  *   v0..v2  thread position in the threadgroup (TIDIG_COMP_CNT 2)
  *
  * On an Nvidia card (PACO_SM86, PACO_SM120) constant buffer 0 starts with a struct paco_nv_args, and the binding table follows it.
@@ -34,6 +36,9 @@
 #define PACO_SM86 86u   /* Nvidia GA10x, shader model 8.6 */
 #define PACO_SM120 120u /* Nvidia GB20x (Blackwell), shader model 12.0 */
 #define PACO_USER_SGPRS 10u
+/* GFX8 and 10, kernels that need scratch memory only (paco_header.user_sgprs says so): behind those, two more with its
+ * address, as the start of a buffer descriptor */
+#define PACO_SCRATCH_SGPRS 2u
 #define PACO_GFX12_MAX_GROUPS 65536u
 #define PACO_TABLE_SLOTS 32u
 #define PACO_TABLE_ENTRY_BYTES 16u

@@ -1,0 +1,76 @@
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -1730,6 +1730,8 @@
+    return i >= 0 && md_int(node, i + 1, out);
+ }
+ 
++static bool md_int_or_eval(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_t *out);
++
+ /* the operand after the key, when it is a nested node: the shape Apple uses for
+  * a key whose value is itself a list, as `air.function_constant` is
+  * (`!{ptr @__metal_implicit_fc_pred_6, !"bool", !"vtx_attr_has_texcoords"}`)
+@@ -3627,10 +3629,10 @@
+ 
+    int li = md_key(node, "air.location_index");
+    uint64_t set_index = 0, span = 1, size = 0;
+-   if (li < 0 || !md_int(node, li + 1, &set_index))
++   if (li < 0 || !md_int_or_eval(c, node, li + 1, &set_index))
+       return air_error(c, "interface: an argument buffer (%s) with no air.location_index",
+                        name ? name : "unnamed");
+-   if (md_int(node, li + 2, &span) && span != 1)
++   if (md_int_or_eval(c, node, li + 2, &span) && span != 1)
+       return air_error(c, "interface: an argument buffer (%s) spanning %u buffer indices",
+                        name ? name : "unnamed", (unsigned)span);
+    /* the set's length; a pointer to an array of sets (`device curve_data_t *`) has no
+@@ -5073,6 +5075,15 @@
+    return true;
+ }
+ 
++/* an argument's index, which may be an expression too: `[[buffer(some_function_constant + 1)]]` (Blender) */
++static void
++md_location(struct air_ctx *c, const struct air_md *node, uint64_t *index)
++{
++   int li = md_key(node, "air.location_index");
++   if (li >= 0)
++      md_int_or_eval(c, node, li + 1, index);
++}
++
+ /* Whether `node` -- an entry point's argument or result -- is one its function-constant
+  * predicate leaves out: `[[function_constant(p)]]`, metadata
+  * `!"air.function_constant", !{ptr @pred, !"bool", !"name"}`, with p false for the constants
+@@ -5263,7 +5274,7 @@
+       /* the OpenGL layer's functions name no address space: their parameter's type has it */
+       uint64_t as = t->kind == AIR_TYPE_POINTER ? t->addrspace : 0, index = 0, size = 0;
+       md_key_int(node, "air.address_space", &as);
+-      md_key_int(node, "air.location_index", &index);
++      md_location(c, node, &index);
+       md_key_int(node, "air.buffer_size", &size);
+       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
+       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+@@ -5316,7 +5327,7 @@
+     * function out of it (air.get_function_pointer_visible_function_table) */
+    if (md_key(node, "air.visible_function_table") >= 0) {
+       uint64_t index = 0;
+-      md_key_int(node, "air.location_index", &index);
++      md_location(c, node, &index);
+       if (index >= 32)
+          return air_error(c, "interface: a visible function table at index %u", (unsigned)index);
+       add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, index, 0, true, false, param, node);
+@@ -5327,7 +5338,7 @@
+ 
+    if (is_ray_resource(node)) {
+       uint64_t index = 0;
+-      md_key_int(node, "air.location_index", &index);
++      md_location(c, node, &index);
+       add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, index, 0, true, false, param, node);
+       if (md_key(node, "air.intersection_function_table") >= 0 && table_buffers(c, param, (unsigned)index)) {
+          c->params[param] = air_val_ptr(c, (struct air_ptr){ .class = AIR_PTR_ARGBUF, .binding = c->num_argbufs - 1 });
+@@ -5377,7 +5388,7 @@
+ 
+    if (md_key(node, "air.sampler") >= 0) {
+       uint64_t index = 0;
+-      md_key_int(node, "air.location_index", &index);
++      md_location(c, node, &index);
+       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
+       add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
+       c->params[param] = air_val_ptr(c, p);

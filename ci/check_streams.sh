@@ -5,7 +5,7 @@
 set -eu
 fw=$1
 if command -v ffmpeg >/dev/null; then
-    for s in baseline service7 service11; do
+    for s in baseline service7 service11 service23; do
         ffmpeg -v error -xerror -i "$fw/$s.h264" -f rawvideo -pix_fmt nv12 -y "$fw/decoded.nv12"
         cmp "$fw/decoded.nv12" "$fw/$s.nv12"
     done

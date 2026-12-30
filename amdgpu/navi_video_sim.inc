@@ -125,6 +125,13 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
         m = {Card::kRam + at, bytes, reinterpret_cast<volatile uint8_t *>(c.ram.data()) + at};
         return true;
     };
+    host.copy = [&](const std::vector<windfall::amdgpu::HostMemory> &from, uint64_t bytes, uint64_t to) {
+        for (const auto &m : from) {
+            const uint64_t n = std::min(bytes, m.bytes);
+            memcpy(const_cast<uint8_t *>(bus.vram) + to, const_cast<const uint8_t *>(m.cpu), n), to += n, bytes -= n;
+        }
+        return !bytes;
+    };
     host.release = [&](uint64_t offset) { if (!taken.erase(offset)) c.bad("VRAM is given back twice", offset); };
     std::thread server([&] { result = serve_video(host, path.c_str()); });
     const auto wait = [](const std::function<bool()> &what) {
@@ -135,7 +142,9 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
     const auto program = [&](uint32_t seed, unsigned frames, bool leaves) {
         vcn::Format f;
         f.width = 330, f.height = 242, f.profile = 66;
-        video::Client client(bus.vram, kBar);
+        volatile uint8_t *const vram = host.everything ? nullptr : bus.vram; // a program that maps none
+        const uint64_t reach = host.everything ? 0 : kBar;
+        video::Client client(vram, reach);
         if (!client.open(f, path.c_str())) return false;
         std::vector<uint8_t> stream = vcn::headers(f), one, shown, last;
         std::vector<uint8_t> luma(340 * 242), chroma(336 * 121);
@@ -157,7 +166,7 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
         if (leaves) return true;
         // And back
         video::AvcStream reader;
-        video::DecoderClient decoder(bus.vram, kBar);
+        video::DecoderClient decoder(vram, reach);
         std::vector<uint8_t> slices, seen;
         uint32_t n = 0;
         for (const auto &units : video::pictures(stream, false)) {
@@ -199,6 +208,31 @@ bool check_video_server(Card &c, const windfall::amdgpu::Bus &bus, const std::st
     if (std::all_of(c.ram.begin(), c.ram.end(), [](uint32_t v) { return !v; })) return fail("no picture came through RAM");
     if (c.gart((32u << 20) >> 12) & 2) return fail("the block keeps its way to RAM");
     if (!off || !strict || !again || starts != 2 || result || c.video.powered || !taken.empty()) return fail("it does not clean up");
+    // Everything through RAM. Two programs at once share it
+    host.everything = true;
+    server = std::thread([&] { result = serve_video(host, path.c_str()); });
+    const auto serves = [&] { return wait([&] { const int fd = video::connect_to(path.c_str()); return fd >= 0 && !close(fd); }); };
+    const std::string door = dir + video::kDoor;
+    mkdir((dir + "/tmp").c_str(), 0700);
+    const auto more = [&] { // as `video-door` does, and then a sandboxed program with the directory as its HOME
+        video::Request q;
+        q.what = video::DOOR;
+        char name[video::kDoorBytes] = {};
+        strncpy(name, door.c_str(), sizeof name - 1);
+        video::Reply r;
+        const int fd = video::connect_to(path.c_str());
+        const bool there = video::send_all(fd, &q, sizeof q) && video::send_all(fd, name, sizeof name) && video::receive_all(fd, &r, sizeof r) && r.ok;
+        close(fd);
+        const int through = there ? video::connect_to(door.c_str()) : -1;
+        return through >= 0 && !close(through);
+    };
+    if ((ok[0] = ok[1] = serves() && more() && more())) {
+        std::thread a([&] { ok[0] = program(23, 8, false); }), b([&] { ok[1] = program(29, 8, false); });
+        a.join(), b.join();
+    }
+    kill(getpid(), SIGTERM), server.join();
+    if (!ok[0] || !ok[1] || result || !taken.empty()) return fail("a stream through RAM alone fails");
+    host.everything = false;
     host.memory = nullptr; // now they stay in VRAM
     server = std::thread([&] { result = serve_video(host, path.c_str()); });
     if (!wait([&] { const int fd = video::connect_to(path.c_str()); return fd >= 0 && !close(fd); }) || !program(19, 8, false)) return fail("a stream without shared RAM fails");

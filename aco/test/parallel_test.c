@@ -175,6 +175,43 @@ test_cache(const char *dir)
    check(ok && kept, "a full cache drops the kernels used longest ago, and no one else's files");
 }
 
+static const char *g_dir;
+static atomic_uint g_compiles;
+
+static void *
+want_one(void *arg)
+{
+   const struct job *j = arg;
+   struct paco_cache_claim claim = {.key = key_of(j, "once")};
+   struct paco_kernel k;
+   if (!paco_cache_load_or_claim(g_dir, &claim, &k)) {
+      const unsigned before = atomic_fetch_add(&g_compiles, 1);
+      const bool ok = compile(j, &k);
+      usleep(100000); /* as long as a large kernel, for the others to come */
+      if (ok && before) /* the first one fails, so another thread has to do it */
+         paco_cache_store(g_dir, &claim.key, &k, 1u << 30);
+      paco_cache_release(&claim);
+   }
+   if (!same(&k, &j->first))
+      atomic_fetch_add(&g_bad, 1);
+   paco_kernel_free(&k);
+   return NULL;
+}
+
+static void
+test_claims(const char *dir)
+{
+   pthread_t t[THREADS];
+   g_dir = dir;
+   const unsigned bad = atomic_load(&g_bad);
+   for (unsigned i = 0; i < THREADS; i++)
+      pthread_create(&t[i], NULL, want_one, &g_job[0]);
+   for (unsigned i = 0; i < THREADS; i++)
+      pthread_join(t[i], NULL);
+   check(atomic_load(&g_bad) == bad && atomic_load(&g_compiles) == 2,
+         "threads that want one kernel wait for the one that compiles it, or do it if that one stored nothing");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -204,5 +241,6 @@ main(int argc, char **argv)
    snprintf(what, sizeof(what), "%u compiles on %d threads give the code of one after the other", g_jobs * ROUNDS, THREADS);
    check(!atomic_load(&g_bad), what);
    test_cache(argv[2]);
+   test_claims(argv[2]);
    return atomic_load(&g_bad) != 0;
 }

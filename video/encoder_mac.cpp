@@ -439,7 +439,7 @@ OSStatus create(FourCharCode codec, CFAllocatorRef allocator, CMBaseObjectRef *o
 }
 
 __attribute__((constructor)) void add_encoders() {
-    const int fd = video::connect_to(video::kSocket);
+    const int fd = video::connect_to_service();
     if (fd < 0) return LOG("no service for the card runs");
     close(fd);
     const struct { FourCharCode codec; CFStringRef id, name; } all[] = {

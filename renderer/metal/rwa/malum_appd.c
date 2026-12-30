@@ -3468,6 +3468,7 @@ static int serve(char **argv, uint32_t id, const char *record, int opened) {
         return 1;
     }
     ctl->server = (uint32_t)getpid();
+    ctl->card = on_card;
     if (__atomic_exchange_n(&ctl->claimed, 2, __ATOMIC_ACQ_REL) == MA_NO_RENDERER) return 0; /* the app gave up */
     wake_word(&ctl->claimed);
     printf("app %d: ready on %s\n", (int)app, rwa_device_name(dev));

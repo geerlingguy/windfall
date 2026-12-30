@@ -1414,7 +1414,7 @@ static int batch_reserve_dispatch(const struct paco_header *h, const WfImages *i
     }
     return batch_reserve_commands(arena, dwords);
 }
-/* Scratch memory (register spills, private arrays) on GFX12 and Nvidia: this process's own, for the largest need
+/* Scratch memory (register spills, private arrays): this process's own, for the largest need
  * so far. The hardware gives each running wave a part of it, waves per shader engine or processor pair at a time. */
 static struct {
     uint64_t offset, bytes;
@@ -1435,17 +1435,19 @@ static uint32_t nvidia_pairs(void) {
 }
 /* Room for kernels that need waveBytes per wave. Not under gpuLock. */
 static int scratch_reserve(uint32_t waveBytes) {
-    enum { kMinWaves = 32, kMaxWaves = 512 };
-    /* Navi 48 has 4 shader engines with 512 waves each, an Nvidia processor pair has 96 warps */
+    const uint32_t kMinWaves = gPol.gfx12 || gPol.gfx11 ? 32 : 256, kMaxWaves = gPol.gfx12 || gPol.gfx11 ? 512 : 2048;
+    const uint32_t unit = gPol.gfx12 || gPol.gfx11 ? 256 : 1024; /* of the hardware's WAVESIZE */
     static const uint64_t kBudget = 256u << 20;
     if (waveBytes <= gScratch.waveBytes) return 1;
     /* The hardware goes further. Blender's kernels need up to 743 KiB: 975 MiB of VRAM on an RTX 3060. */
     if (gPol.nvidia && waveBytes > 1024u << 10) return 0;
-    const uint32_t kEngines = gPol.nvidia ? nvidia_pairs() : 4;
+    /* An Nvidia processor pair has 96 warps, Navi 48 four shader engines with 512 waves each, GFX11 up to six engines.
+     * Before GFX11 all of them share the waves. */
+    const uint32_t kEngines = gPol.nvidia ? nvidia_pairs() : gPol.gfx12 ? 4 : gPol.gfx11 ? 6 : 1;
     if (gPol.nvidia) waveBytes = (waveBytes + 1023u) & ~1023u; /* 96 of them are then a multiple of WF_NV_SCRATCH_STEP */
-    else waveBytes = ((waveBytes + 255u) & ~255u) | 256u; /* an odd number of the hardware's 256-byte units, as Mesa has it */
+    else waveBytes = ((waveBytes + unit - 1) & ~(unit - 1)) | unit; /* an odd number of the hardware's units, as Mesa has it */
     uint64_t waves = kBudget / kEngines / waveBytes;
-    waves = waves < kMinWaves ? kMinWaves : waves > kMaxWaves ? kMaxWaves : waves;
+    waves = waves < kMinWaves ? kMinWaves : waves > kMaxWaves ? kMaxWaves : waves & ~(uint64_t)31;
     if (gPol.nvidia) waves = 96;
     const uint64_t bytes = waves * kEngines * waveBytes + (gPol.nvidia ? WF_NV_SCRATCH_ALIGN : 0), old = gScratch.offset, oldBytes = gScratch.bytes;
     uint64_t offset;
@@ -1565,7 +1567,7 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     const uint32_t pgmLo[2] = {(uint32_t)(pgm >> 8), (uint32_t)(pgm >> 40) & 0xff};
     const uint32_t rsrc[2] = {h->rsrc1, h->rsrc2};
     const uint32_t limits[6] = {0, 0xffffffff, 0xffffffff, 0, 0xffffffff, 0xffffffff};
-    uint32_t user[PACO_USER_SGPRS] = {(uint32_t)tableMc, (uint32_t)(tableMc >> 32), groups[0], groups[1], groups[2]};
+    uint32_t user[PACO_USER_SGPRS + PACO_SCRATCH_SGPRS] = {(uint32_t)tableMc, (uint32_t)(tableMc >> 32), groups[0], groups[1], groups[2]};
     for (int i = 0; i < 3; ++i) /* the grid in threads */
         user[5 + i] = partial[i] ? (groups[i] - 1) * h->local[i] + partial[i] : groups[i] * h->local[i];
     ib_sh_regs(mmCOMPUTE_PGM_LO, pgmLo, 2);
@@ -1580,9 +1582,17 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
     if (newScratch || (h->scratch_bytes_per_wave && limitsEvery)) {
         const uint64_t base = vram_mc(gScratch.offset);
         const uint32_t at[2] = {(uint32_t)(base >> 8), (uint32_t)(base >> 40)};
-        ib_sh_regs(mmCOMPUTE_DISPATCH_SCRATCH_BASE_LO, at, 2);
-        ib_sh_regs(mmCOMPUTE_TMPRING_SIZE, &(uint32_t){gScratch.waves | gScratch.waveBytes >> 8 << 12}, 1);
+        const int later = gPol.gfx11 || gPol.gfx12;
+        if (later) ib_sh_regs(mmCOMPUTE_DISPATCH_SCRATCH_BASE_LO, at, 2);
+        ib_sh_regs(mmCOMPUTE_TMPRING_SIZE, &(uint32_t){gScratch.waves | gScratch.waveBytes >> (later ? 8 : 10) << 12}, 1);
         scratchSet = gScratch.offset + 1;
+    }
+    if (h->user_sgprs > PACO_USER_SGPRS) {
+        /* what ACO expects (hw_init_scratch, load_scratch_resource): the start of a buffer descriptor with
+         * SWIZZLE_ENABLE. On GFX10 it adds 0xffff0000 to the upper half, for Linux's addresses; 0x10000 undoes that. */
+        const uint64_t base = vram_mc(gScratch.offset);
+        user[PACO_USER_SGPRS] = (uint32_t)base;
+        user[PACO_USER_SGPRS + 1] = ((uint32_t)(base >> 32) + (gPol.gfx10 ? 0x10000u : 0)) | 1u << 31;
     }
     const uint32_t partsY = group_parts(groups[1]), partsZ = group_parts(groups[2]);
     for (uint32_t part = 0; part < partsY * partsZ; ++part) {
@@ -1597,7 +1607,7 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
         user[8] = at[1] * PACO_GFX12_MAX_GROUPS;
         user[9] = at[2] * PACO_GFX12_MAX_GROUPS;
         ib_sh_regs(mmCOMPUTE_START_X, start, 6);
-        ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, PACO_USER_SGPRS);
+        ib_sh_regs(mmCOMPUTE_USER_DATA_0, user, h->user_sgprs);
         ib_emit(pm4_compute(PM4_DISPATCH_DIRECT, 3));
         for (int i = 0; i < 3; ++i) ib_emit(n[i]);
         /* COMPUTE_SHADER_EN, PARTIAL_TG_EN, FORCE_START_AT_000 */
@@ -3800,10 +3810,7 @@ static const WfVariant *install_variant(WindfallComputePipeline *p, const struct
                    .textureHandles = k->texture_handles, .codeBytes = ((uint64_t)k->h.code_dw * 4 + kAlign - 1) & ~(uint64_t)(kAlign - 1)};
     if (tgLen) memcpy(v.tgLen, tgLen, sizeof v.tgLen);
     p->_tgMask = k->tg_mask;
-    if (k->h.scratch_bytes_per_wave && !gPol.gfx12 && !gPol.nvidia) {
-        snprintf(err, errlen, "%s needs %u bytes of scratch per wave (register spills or a private array); "
-                 "scratch memory is supported on RDNA4 and Nvidia only", p->_name, k->h.scratch_bytes_per_wave);
-    } else if (k->h.scratch_bytes_per_wave && !scratch_reserve(k->h.scratch_bytes_per_wave)) {
+    if (k->h.scratch_bytes_per_wave && !scratch_reserve(k->h.scratch_bytes_per_wave)) {
         snprintf(err, errlen, "%s: no room for %u bytes of scratch per wave (VRAM, or more than 1 MiB on an Nvidia card)", p->_name, k->h.scratch_bytes_per_wave);
     } else if (k->h.lds_bytes > kMaxLds) {
         snprintf(err, errlen, "%s uses %u bytes of threadgroup memory, more than %d", p->_name, k->h.lds_bytes,
@@ -3839,6 +3846,7 @@ static void dump_file(const char *path, const void *bytes, size_t n) {
  * wide: one has more than 4 GiB from where it is bound. */
 static const WfVariant *pipeline_variant(WindfallComputePipeline *p, const uint32_t local[3],
                                               const uint32_t *tgLenIn, uint32_t odd, uint32_t odd64, BOOL wide, char *err, size_t errlen) {
+    if (!gPol.nvidia) odd = odd64 = 0; /* AMD's code is the same for any offset */
     os_unfair_lock_lock(&p->_lock);
     /* only the kernel's own threadgroup buffers matter, rounded as laid out */
     uint32_t tgLen[PACO_MAX_TG_BUFFERS] = {0};
@@ -3884,9 +3892,9 @@ static const WfVariant *pipeline_variant(WindfallComputePipeline *p, const uint3
         }
     }
     const char *cache = kernel_cache();
-    struct paco_cache_key key;
-    if (cache) paco_cache_key(&key, gBuildId, sizeof gBuildId, gPacoGfx, [p->_air bytes], [p->_air length], p->_name, p->_linked, p->_linkedCount, l, tgLen, &k);
-    BOOL ok = cache && paco_cache_load(cache, &key, &k);
+    struct paco_cache_claim claim; /* two pipelines of one kernel (Blender's window and its render) compile it once */
+    if (cache) paco_cache_key(&claim.key, gBuildId, sizeof gBuildId, gPacoGfx, [p->_air bytes], [p->_air length], p->_name, p->_linked, p->_linkedCount, l, tgLen, &k);
+    BOOL ok = cache && paco_cache_load_or_claim(cache, &claim, &k);
     if (ok) {
         wf_log("%s comes from the cache", p->_name);
     } else {
@@ -3895,7 +3903,9 @@ static const WfVariant *pipeline_variant(WindfallComputePipeline *p, const uint3
         ok = paco_compile_linked([p->_air bytes], [p->_air length], p->_name, p->_linked, p->_linkedCount, l, tgLen, ir, ir, &k, err, errlen);
         const BOOL keep = ok && cache && (CFAbsoluteTimeGetCurrent() - t1) * 1e3 >= kCacheLeastMs;
         compile_end();
-        if (keep && !paco_cache_store(cache, &key, &k, kCacheBytes)) wf_log("%s: not written to the cache", p->_name);
+        if (ok) wf_log("%s: the compiler took %.1f ms", p->_name, (CFAbsoluteTimeGetCurrent() - t1) * 1e3);
+        if (keep && !paco_cache_store(cache, &claim.key, &k, kCacheBytes)) wf_log("%s: not written to the cache", p->_name);
+        if (cache) paco_cache_release(&claim);
     }
     if (ok) {
         if (dump && strstr(p->_name, dump)) {
@@ -3985,7 +3995,8 @@ static void copy_linked_functions(WindfallComputePipeline *p, id linked) {
 
 /* A pipeline for an AIR kernel function, compiled for 64x1x1 to check it
  * (and to size maxTotalThreadsPerThreadgroup); other sizes compile when
- * dispatched. linked: the descriptor's linkedFunctions, or nil. descMax: its maxTotalThreadsPerThreadgroup, or 0. */
+ * dispatched. A program that gives a maximum of its own most likely dispatches threadgroups of that size (Blender: 128), so
+ * then it is compiled for that one: Blender's largest kernels take a minute for each size. linked: the descriptor's linkedFunctions, or nil. descMax: its maxTotalThreadsPerThreadgroup, or 0. */
 static WindfallComputePipeline *new_compute_pipeline(id device, id fn, id linked, NSString *label,
                                                           NSUInteger descMax, NSError **error) {
     char err[400] = "";
@@ -4003,8 +4014,8 @@ static WindfallComputePipeline *new_compute_pipeline(id device, id fn, id linked
     p->_air = [[NSData alloc] initWithBytes:[bc bytes] length:[bc length]];
     p->_name = strdup([nm UTF8String]);
     copy_linked_functions(p, linked);
-    static const uint32_t kProbe[3] = {64, 1, 1};
-    const WfVariant *v = pipeline_variant(p, kProbe, NULL, 0, 0, NO, err, sizeof err);
+    const uint32_t probe[3] = {descMax > 64 && descMax <= 256 ? (uint32_t)descMax : 64, 1, 1};
+    const WfVariant *v = pipeline_variant(p, probe, NULL, 0, 0, NO, err, sizeof err);
     if (!v) {
         fprintf(stderr, "WindfallMetal: %s\n", err);
         for (uint32_t i = 0; i < p->_linkedCount; ++i)

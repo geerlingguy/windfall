@@ -11,7 +11,7 @@
 #include "app_side.h"
 #include "malum_app_rates.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, LEGACY, LEGACY_ALPHA, LAPS = 880, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT, MOVED, UNSEEN, HIGH, COPY, CALLS, NARROW, NARROW_ALPHA, ALPHAS, FADE, FADES, FADED, FADED_TWO, FADED_THREE, TRADE, TRADED, TRADED_TWO, UNORDERED, PICK, DEEP, PUNNED, FACES, FACES_FLAT, FACES_CUBE, PAIRS, PAIRED, ARRAYS, WIDE, MATRICES, ARRAY_TEX, LATER_MEM = ARRAY_TEX + 9, LATER_TEX = LATER_MEM + 2, PRIVATE_ARGS = LATER_TEX + 4, OVER_PRIVATE, OVER_PRIVATE_TEX, WALK, DEPTH_FOUR, EXACT, LEFT, LEVELED, BOUNDS, BOUND_LOW, BOUND_OVER };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, LEGACY, LEGACY_ALPHA, LAPS = 880, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT, MOVED, UNSEEN, HIGH, COPY, CALLS, NARROW, NARROW_ALPHA, ALPHAS, FADE, FADES, FADED, FADED_TWO, FADED_THREE, TRADE, TRADED, TRADED_TWO, UNORDERED, PICK, DEEP, PUNNED, FACES, FACES_FLAT, FACES_CUBE, PAIRS, PAIRED, ARRAYS, WIDE, MATRICES, ARRAY_TEX, LATER_MEM = ARRAY_TEX + 9, LATER_TEX = LATER_MEM + 2, PRIVATE_ARGS = LATER_TEX + 4, OVER_PRIVATE, OVER_PRIVATE_TEX, WALK, FETCHED, DEPTH_FOUR, EXACT, LEFT, LEVELED, BOUNDS, BOUND_LOW, BOUND_OVER };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -259,7 +259,7 @@ static int kindred(struct side *s) {
         for (uint32_t k = 0; k < 3; k++) {
             struct ma_copy *m = add(k == 0 ? MA_COPY_BT : k == 1 ? MA_COPY_TT : MA_COPY_TB, sizeof *m);
             m->src = k ? KINDRED + 2 * i + k - 1 : BUF0 + BIG, m->dst = k == 2 ? BUF0 + BIG : KINDRED + 2 * i + k;
-            m->dst_offset = k == 2 ? 256 : 0, m->row = m->image = 4 * bytes[i];
+            m->dst_offset = k == 2 ? 256 : 0, m->row = m->image = i & 1 ? 0 : 4 * bytes[i]; /* 0 for one row, as for a 1D texture */
             m->size[0] = 4, m->size[1] = m->size[2] = 1;
         }
         add(MA_END, sizeof(struct ma_cmd));
@@ -2650,6 +2650,28 @@ static int extents(struct side *s, const uint8_t *air, uint32_t n) {
     }
     return 0;
 }
+/* one of two constant buffers out of a local array, read in a function that has a texture and its sampler in locals too: Blender's
+ * shaders that fetch their own vertices. The texel is 1 (cubics), 255 here */
+static int fetched(struct side *s, const uint8_t *air, uint32_t n) {
+    uint32_t *b = (void *)(s->mem + at[SMALL]);
+    memset(b, 0, 32);
+    memcpy(b + 8, (uint32_t[4]){1000, 2000, 3000, 4000}, 16);
+    len = 0;
+    struct ma_compute_pipe *k = add(MA_COMPUTE_PIPE, sizeof *k + n);
+    k->id = FETCHED;
+    code(&k->code, "fetched", n, NULL, 0);
+    memcpy(k + 1, air, n);
+    add(MA_BEGIN, sizeof(struct ma_cmd));
+    struct ma_dispatch *d = add(MA_DISPATCH, sizeof *d);
+    d->pipe = FETCHED, d->s.tex[0] = IMPULSE, d->s.smp[0] = TRILINEAR;
+    for (uint32_t i = 0; i < 3; i++) d->s.buf[i] = (struct ma_bind){BUF0 + SMALL, 0, i ? 24 + 8 * i : 0};
+    for (int i = 0; i < 3; i++) d->size[i] = 1, d->groups[i] = i ? 1 : 8;
+    add(MA_END, sizeof(struct ma_cmd));
+    if (post(s)) return 1;
+    for (uint32_t i = 0; i < 8; i++)
+        if (b[i] != (i & 1 ? 4255 : 1255)) return printf("value %u from a buffer in a local array is %u\n", i, b[i]), 1;
+    return 0;
+}
 static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const uint32_t *n) {
     int rc = 0;
 #define CHECK(f, ...) \
@@ -2722,6 +2744,7 @@ static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const
     CHECK(arrays, air[54], n[54])
     CHECK(matrices, air[56], n[56])
     CHECK(extents, air[57], n[57])
+    CHECK(fetched, air[60], n[60])
     if (alone) { /* llvmpipe by itself has the same limit, and its renderer no way around it */
         CHECK(wide, air[55], n[55])
     }
@@ -2731,10 +2754,10 @@ static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less", "turns", "slots", "far", "chain", "kept", "laps", "moved", "high", "copy", "calls", "halves", "narrow", "narrower", "fade", "fades", "unordered", "pick", "trade", "deep", "punned", "faces", "pairs", "arrays", "wide", "matrices", "walk", "exact", "left"};
-    static uint8_t air[60][65536];
-    uint32_t n[60];
-    for (int i = 0; i < 60; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less", "turns", "slots", "far", "chain", "kept", "laps", "moved", "high", "copy", "calls", "halves", "narrow", "narrower", "fade", "fades", "unordered", "pick", "trade", "deep", "punned", "faces", "pairs", "arrays", "wide", "matrices", "walk", "exact", "left", "fetched"};
+    static uint8_t air[61][65536];
+    uint32_t n[61];
+    for (int i = 0; i < 61; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");

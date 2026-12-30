@@ -1124,7 +1124,7 @@ static void narrow_load_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     }
 }
 
-/* Private arrays too large for registers: spills to threadgroup memory, with the whole GPU busy. */
+/* Private arrays, most of them too large for registers, with the whole GPU busy. */
 static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
         "template <int N> static uint walk(uint i) {\n"
@@ -1141,15 +1141,10 @@ static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
     id<MTLComputePipelineState> p[4] = {nil, nil, nil, nil};
     static NSString *const names[] = {@"small", @"medium", @"large", @"huge"};
-    static const uint32_t words[] = {96, 256, 700, 2560}; /* in registers, spilled to threadgroup memory, to scratch too, and 320 KiB of it per wave */
-    const BOOL nvidia = strstr(dev.name.UTF8String ?: "", "NVIDIA") != NULL;
-    const int all = nvidia ? 4 : 3; /* the AMD cards' compiler makes branches over the whole array instead */
+    static const uint32_t words[] = {96, 256, 700, 2560}; /* in registers, the others in scratch memory: up to 640 KiB per wave of 64 threads */
     int count = 0;
-    while (count < all && lib && (p[count] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[count]] error:&err])) ++count;
-    const char *const why = count < all ? err.description.UTF8String ?: "" : "";
-    if ((count && strstr(why, "scratch memory is supported on")) || (nvidia && strstr(why, "scratch"))) {
-        printf("  %u words: skipped, no scratch memory on this card yet\n", words[count]);
-    } else if (count < all) {
+    while (count < 4 && lib && (p[count] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[count]] error:&err])) ++count;
+    if (count < 4) {
         check(NO, [NSString stringWithFormat:@"kernels with private arrays: %s", err.description.UTF8String]);
         return;
     }

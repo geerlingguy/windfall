@@ -1,0 +1,66 @@
+ACO: the nodes of lower_to_cssa in a vector instead of a hash table, which
+took most of the time of kernels with many phis. The result is the same.
+
+--- a/src/amd/compiler/aco_lower_to_cssa.cpp
++++ b/src/amd/compiler/aco_lower_to_cssa.cpp
+@@ -50,7 +50,7 @@
+    Program* program;
+    std::vector<std::vector<copy>> parallelcopies; /* copies per block */
+    std::vector<merge_set> merge_sets;             /* each vector is one (ordered) merge set */
+-   std::unordered_map<uint32_t, merge_node> merge_node_table; /* tempid -> merge node */
++   std::vector<merge_node> merge_node_table;      /* tempid -> merge node */
+ };
+ 
+ /* create (virtual) parallelcopies for each phi instruction and
+@@ -59,6 +59,7 @@
+ collect_parallelcopies(cssa_ctx& ctx)
+ {
+    ctx.parallelcopies.resize(ctx.program->blocks.size());
++   ctx.merge_node_table.resize(ctx.program->peekAllocationId());
+    Builder bld(ctx.program);
+    for (Block& block : ctx.program->blocks) {
+       for (aco_ptr<Instruction>& phi : block.instructions) {
+@@ -106,7 +107,8 @@
+ 
+             /* place the new operands in the same merge set */
+             set.emplace_back(tmp);
+-            ctx.merge_node_table[tmp.id()] = {op, index, preds[i]};
++            assert(tmp.id() == ctx.merge_node_table.size());
++            ctx.merge_node_table.push_back({op, index, preds[i]});
+ 
+             has_preheader_copy |= i == 0 && block.kind & block_kind_loop_header;
+          }
+@@ -267,11 +269,11 @@
+ bool
+ try_merge_merge_set(cssa_ctx& ctx, Temp dst, merge_set& set_b)
+ {
+-   auto def_node_it = ctx.merge_node_table.find(dst.id());
+-   uint32_t index = def_node_it->second.index;
++   uint32_t index = ctx.merge_node_table[dst.id()].index;
+    merge_set& set_a = ctx.merge_sets[index];
+    std::vector<Temp> dom; /* stack of the traversal */
+    merge_set union_set;   /* the new merged merge-set */
++   union_set.reserve(set_a.size() + set_b.size());
+    uint32_t i_a = 0;
+    uint32_t i_b = 0;
+ 
+@@ -315,8 +317,8 @@
+       node.index = index;
+    }
+    set_b = merge_set(); /* free the old set_b */
+-   ctx.merge_sets[index] = union_set;
+-   ctx.merge_node_table.erase(dst.id()); /* remove the temporary */
++   ctx.merge_sets[index] = std::move(union_set);
++   ctx.merge_node_table[dst.id()] = merge_node(); /* remove the temporary */
+ 
+    return true;
+ }
+@@ -352,7 +354,7 @@
+    }
+ 
+    /* check if this operand has been coalesced into the same set */
+-   assert(ctx.merge_node_table.count(copy.def.tempId()));
++   assert(ctx.merge_node_table[copy.def.tempId()].index != -1u);
+    if (op_node.index == ctx.merge_node_table[copy.def.tempId()].index)
+       return true;
+ 

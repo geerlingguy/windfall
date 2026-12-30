@@ -35,14 +35,16 @@ Not yet: compressed and multisample textures, texture buffers, IOSurface
 textures, `generateMipmapsForTexture:`, reading a cube texture without a
 sampler or writing one, rendering, threadgroup buffer arguments
 (`setThreadgroupMemoryLength:atIndex:`; static `threadgroup` arrays work),
-scratch memory except on RDNA4 and Nvidia (kernels that spill more registers
-than fit in threadgroup memory, or any on GFX8),
 samplers in argument buffers, and writing a texture from one. A kernel that needs one of these
 fails at pipeline creation with an error.
 
+Kernels that need scratch memory (more registers than there are, or a large
+private array) work on RDNA4 and Nvidia cards. On GFX8 and RDNA1 to 3 that is
+written but hasn't run on a card yet.
+
 Argument buffers with buffers and values work: a kernel follows a buffer's
 address from memory, reads, writes and does atomics through it, and passes it
-around. Not run on a card yet. The app has to name such buffers with
+around (tested on an RTX A4000). The app has to name such buffers with
 `useResource:usage:`, as Metal demands: that is how the plug-in knows which host
 copies to upload before the kernel and, with `MTLResourceUsageWrite`, to read
 back after it. `useHeap:` does this for private heaps only, whose memory needs
@@ -112,8 +114,9 @@ threadgroup counts.
   `maximumConcurrentCompilationTaskCount`; `WINDFALL_COMPILE_JOBS=n` sets it.
 - **Compiled kernels stay on disk** for the program's next start (`aco/paco_cache.h`), if they took 50 ms or more: in
   `WindfallMetal` in the user's cache directory (`getconf DARWIN_USER_CACHE_DIR`), at most 1 GiB, and those used longest ago go
-  first. A new build of the plug-in compiles everything again. `WINDFALL_KERNEL_CACHE=0` turns this off, and a path there
-  names another directory. It is safe to delete.
+  first. Pipelines of one kernel that are made at the same time wait for the first one's code. A new build of the plug-in
+  compiles everything again. `WINDFALL_KERNEL_CACHE=0` turns this off, and a path there names another directory. It is safe
+  to delete.
 - **Textures are linear on AMD cards** (tiled on Nvidia's, see `nvidia/README.md`). `aco/paco_texture.c` lays a texture out as rows of
   texels, so the copy kernel can fill and read it, and makes the descriptor the
   GPU's image instructions use. The pixel format is in the descriptor, so a
