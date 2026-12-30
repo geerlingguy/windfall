@@ -3737,9 +3737,9 @@ static const WfVariant *install_variant(WindfallComputePipeline *p, const struct
         if (v.ends) *v.ends = k->ends;
         p->_variants[p->_variantCount] = v;
         if (nv_check_on()) nv_check_add_code(v.codeOffset, (uint64_t)k->h.code_dw * 4u, k->code, p->_name);
-        wf_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
+        wf_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %u bytes scratch, %.1f ms", p->_name,
                     l[0], l[1], l[2], k->h.code_dw, k->h.num_sgprs, k->h.num_vgprs, k->h.lds_bytes,
-                    (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
+                    k->h.scratch_bytes_per_wave, (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
         return &p->_variants[p->_variantCount++];
     }
     return NULL;
