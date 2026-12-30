@@ -21,15 +21,12 @@ kill %1 2>/dev/null; pkill -f MacOS/Windfall
 sudo plutil -convert xml1 -o /tmp/db.plist $DB; sudo sed -i '' 's/activated_waiting_for_user/activated_enabled/' /tmp/db.plist
 sudo plutil -convert binary1 /tmp/db.plist; sudo killall -9 sysextd; sudo cp /tmp/db.plist $DB; sudo plutil -p $DB | grep state; sleep 1
 systemextensionsctl list
-/Applications/GpuList.app/Contents/MacOS/Windfall install >install2.log 2>&1 &
-sleep 8; cat install2.log; systemextensionsctl list; sudo plutil -p $DB | grep state
-kmutil showloaded --list-only 2>/dev/null | grep -c . ; kmutil inspect -h >/dev/null 2>&1
 found() { ioreg -r -n GpuListDriver -w0 -d1 | grep -c GpuListDriver; }
+sudo rm -rf /Applications/GpuList.app; sudo cp -R GpuList2.app /Applications/GpuList.app
+/Applications/GpuList.app/Contents/MacOS/Windfall install >install2.log 2>&1 &
+for _ in $(seq 15); do sleep 1; [ "$(found)" != 0 ] && break; done; cat install2.log; systemextensionsctl list; sudo plutil -p $DB | grep state
 echo "running: $(found)"
-sudo killall -9 kernelmanagerd; sleep 1; sudo kmutil load -b org.windfall.gpulist.driver; echo "load by name: $?"; sleep 4; echo "running: $(found)"
-D=$(ls -d /Library/SystemExtensions/*/org.windfall.gpulist.driver.dext); echo "$D"
-sudo kmutil load -p "$D"; echo "load by path: $?"; sleep 4; echo "running: $(found)"
-log show --last 1m --info --style compact --predicate 'process == "kernelmanagerd" OR (process == "kernel" AND (eventMessage CONTAINS "gpulist" OR eventMessage CONTAINS "GpuList" OR eventMessage BEGINSWITH "DK"))' | grep -v "System Policy" | cut -c1-260 | tail -60
+log show --last 1m --info --style compact --predicate 'process == "sysextd" OR (process == "kernelmanagerd" AND subsystem != "com.apple.BootPolicy") OR (process == "kernel" AND (eventMessage CONTAINS "gpulist" OR eventMessage CONTAINS "GpuList" OR eventMessage BEGINSWITH "DK"))' | grep -v "System Policy\|xpc:conn\|Img4\|policy" | cut -c1-240 | tail -70
 ioreg -r -n GpuListDriver -l -w0 | head -60
 echo "== after"; all
 echo "IOAccelerator matching:"; ioreg -r -c IOAccelerator -w0 -d1 | grep class

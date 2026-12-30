@@ -21,6 +21,12 @@ sed 's/0x00001002/0x00001af4/' "$MAC/dext/driver.entitlements" >"$O/driver.entit
 codesign -fs - --entitlements "$O/driver.entitlements" "$DEXT"
 codesign -fs - --entitlements "$MAC/app/app.entitlements" "$APP"
 
+# a second version, which macOS takes in place of the first without asking again
+cp -R "$APP" "$OUT/GpuList2.app"; D2="$OUT/GpuList2.app/Contents/Library/SystemExtensions/$ID.dext"
+plutil -replace CFBundleVersion -string 2 "$D2/Info.plist"; plutil -replace CFBundleVersion -string 2 "$OUT/GpuList2.app/Contents/Info.plist"
+codesign -fs - --entitlements "$O/driver.entitlements" "$D2"
+codesign -fs - --entitlements "$MAC/app/app.entitlements" "$OUT/GpuList2.app"
+
 B="$OUT/GpuListMetal.bundle"; mkdir -p "$B/Contents/MacOS"
 xcrun clang -arch arm64 -arch arm64e -mmacosx-version-min=26.0 -fno-objc-arc -bundle -Wl,-undefined,dynamic_lookup "$HERE/plugin.m" \
     -framework Foundation -framework IOKit -framework Metal -o "$B/Contents/MacOS/GpuListMetal"
