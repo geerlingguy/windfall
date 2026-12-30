@@ -4,16 +4,27 @@ name: GPU list probe
 on:
   push:
     branches: [claude/gpu-list-probe]
+concurrency: { group: gpu-list, cancel-in-progress: true }
 permissions:
   contents: read
 jobs:
   try:
     strategy:
       fail-fast: false
-      matrix: { os: [macos-26, macos-27] }
+      matrix: { os: [macos-26] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: hosts/mac/gpu-list/build.sh
       - run: hosts/mac/gpu-list/try.sh 2>&1
+      - if: always()
+        run: |
+          cat >cmds <<'M'
+          b main
+          run
+          image lookup -r -s gpu_bundle_
+          disassemble -n gpu_bundle_find_trusted
+          M
+          xcrun lldb -b -s cmds build/gpu-list/list 2>&1 | cut -c1-200 | head -500
+          man -k gpu_bundle; ls -la /System/Library/Extensions | grep -i metal | wc -l

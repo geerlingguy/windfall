@@ -2,6 +2,7 @@
 /* A Metal device that is only a name: does Metal load it, and in which programs? */
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
+#include <objc/runtime.h>
 #include <os/log.h>
 @interface _MTLDevice : NSObject
 @end
