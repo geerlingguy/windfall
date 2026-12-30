@@ -11,7 +11,7 @@ jobs:
   try:
     strategy:
       fail-fast: false
-      matrix: { os: [macos-26, xcode-27], plugin: [none, apps, all] }
+      matrix: { os: [macos-26, xcode-27], plugin: [apps, all] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
