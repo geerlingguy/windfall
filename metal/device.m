@@ -2174,6 +2174,9 @@ static int wf_open(io_service_t service) {
     if (model && CFGetTypeID(model) == CFStringGetTypeID())
         CFStringGetCString(model, gPol.model, sizeof gPol.model, kCFStringEncodingUTF8);
     if (model) CFRelease(model);
+    /* Some programs choose devices by name: Blender's Cycles takes only names with "Apple", "AMD" or "Intel" in them. */
+    const char *name = getenv("WINDFALL_NAME");
+    if (name && *name) snprintf(gPol.model, sizeof gPol.model, "%s", name);
     IORegistryEntryGetRegistryEntryID(service, &gPol.registryID);
     gPol.ready = 1;
     wf_trace_crashes();
