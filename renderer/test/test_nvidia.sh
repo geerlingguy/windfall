@@ -70,6 +70,10 @@ windfall)
 *) echo "cpu, zink, nvc0 or windfall, not $on" >&2; exit 2 ;;
 esac
 ./test_app_copies "$gpud" . 1 parts > parts.log 2>&1 || true
+if [ "$on" = cpu ]; then # and stencil values bit by bit, as for the cards that can't write them
+    WINDFALL_STENCIL_BITS=1 ./test_app_copies "$gpud" . 1 parts > bits.log 2>&1 || true
+    grep -q '^marks: ok$' bits.log || { grep -B5 '^marks: ' bits.log; exit 1; }
+fi
 if [ "$on" = windfall ] && [ -z "${WINDFALL_NVIDIA_CARD:-}" ]; then
     if ! grep -q 'ready on zink.*NVK' parts.log || ! grep -q '^high: ' parts.log; then tail -5 parts.log; exit 1; fi
     if grep -m10 'NVIDIA KERNEL: [^n]' parts.log; then exit 1; fi # "no card" is all it should say

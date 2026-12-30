@@ -11,7 +11,7 @@
 #include "app_side.h"
 #include "malum_app_rates.h"
 
-enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, LEGACY, LEGACY_ALPHA, LAPS = 880, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT, MOVED, UNSEEN, HIGH, COPY, CALLS, NARROW, NARROW_ALPHA, ALPHAS, FADE, FADES, FADED, FADED_TWO, FADED_THREE, TRADE, TRADED, TRADED_TWO, UNORDERED, PICK, DEEP, PUNNED, FACES, FACES_FLAT, FACES_CUBE, PAIRS, PAIRED, ARRAYS, WIDE, MATRICES, ARRAY_TEX, LATER_MEM = ARRAY_TEX + 9, LATER_TEX = LATER_MEM + 2, PRIVATE_ARGS = LATER_TEX + 4, OVER_PRIVATE, OVER_PRIVATE_TEX, WALK, DEPTH_FOUR, EXACT, LEFT, LEVELED, BOUNDS, BOUND_LOW, BOUND_OVER };
+enum { ARENA = 1, BUF0 = 10, BUFS = 5, LINEAR = 20, CARD = 21, KERNEL = 30, DRAWS, BLENDS, SETS, ANSWERS, DETAIL, TRILINEAR, DEPTH, DEPTH_SMALL, TEXEL, PEEK = 60, STAGED, TINT, ORDERED, CUBIC, IMPULSE, ROW, ROW_IN, ROW_OUT, TILE, ALIAS, TILED, TILED_RAW, PRODUCT, GAPS, GAP_TEXELS, GAP_BLOCK, SAMPLES, LAYERS, CELLS, PATCHES, ENCODE, COMMANDS, MESHES, MESH_COMMANDS, SPREAD, SPREAD_COLOR, SPREAD_DEPTH, SPREAD_STENCIL, COUNT_UP, HANDLES, HANDLE_A, HANDLE_B, NUMBERS, CHOSEN, TABLE, TURNS, RATED, CHAIN, KEPT, LEGACY, LEGACY_ALPHA, LAPS = 880, SLOTS = 900, FAR, SLOT_IN, SLOT_OUT, MOVED, UNSEEN, HIGH, COPY, CALLS, NARROW, NARROW_ALPHA, ALPHAS, FADE, FADES, FADED, FADED_TWO, FADED_THREE, TRADE, TRADED, TRADED_TWO, UNORDERED, PICK, DEEP, PUNNED, FACES, FACES_FLAT, FACES_CUBE, PAIRS, PAIRED, ARRAYS, WIDE, MATRICES, ARRAY_TEX, LATER_MEM = ARRAY_TEX + 9, LATER_TEX = LATER_MEM + 2, PRIVATE_ARGS = LATER_TEX + 4, OVER_PRIVATE, OVER_PRIVATE_TEX, WALK, DEPTH_FOUR, EXACT, LEFT, LEVELED, BOUNDS, BOUND_LOW, BOUND_OVER, MARKED, MARKED_COLOR = MARKED + 2, MARKED_DEPTH = MARKED + 4, MARKED_STENCIL = MARKED + 6, MARK = MARKED + 8 };
 #define W 64u
 #define H 48u
 #define STRIDE 512u /* wider than a row: the padding is the app's */
@@ -1674,6 +1674,75 @@ static int stencils(struct side *s, const uint8_t *air, uint32_t n) {
         }
     return 0;
 }
+/* a stencil value from the fragment function, each of the 256 in a pixel of its own, with one sample and with four, and with the
+ * depth that it writes too: some cards' shaders can't write stencils, and the renderer sets them bit by bit there */
+static int marks(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
+    enum { REPLACE = 2, ADD = 3, KEEP = 0, NOTHING = 0xa5 };
+    static const struct { uint32_t compare, write, mask, depth_fail, pass; } way[] = {
+        {7, 1, 0xff, KEEP, REPLACE},  /* every pixel */
+        {1, 1, 0x5a, KEEP, REPLACE},  /* the nearer half, and some bits */
+        {3, 1, 0xff, REPLACE, KEEP},  /* the farther half */
+        {1, 0, 0xff, KEEP, REPLACE},  /* the nearer half, whose depth stays */
+        {3, 1, 0xff, REPLACE, ADD},
+        {4, 1, 0xff, REPLACE, REPLACE},
+    };
+    static const float corners[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    static const uint32_t formats[3] = {70, 252, 253}; /* RGBA8Unorm, Depth32Float, Stencil8 */
+    memcpy(s->mem + at[POINTS], corners, sizeof corners);
+    len = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        for (uint32_t k = 0; k < 3; k++) {
+            struct ma_texture *t = add(MA_TEXTURE, sizeof *t);
+            *t = (struct ma_texture){t->h, MARKED_COLOR + 2 * k + i, formats[k], i ? 4 : 2, 16, 16, 1, 1, 1, i ? 4 : 1, 5, 0, 0, 0};
+        }
+        struct ma_render_pipe *r = add(MA_RENDER_PIPE, sizeof *r + n[1] + n[60]);
+        r->id = MARKED + i, r->colors = 1, r->samples = i ? 4 : 1, r->depth = 252, r->stencil = 253;
+        r->color[0] = (struct ma_blend){.format = 70, .mask = 15, .on = 1, .rgb_op = 0, .src_rgb = 1, .dst_rgb = 1, .a_op = 0, .src_a = 1, .dst_a = 1};
+        code(&r->code, "corner", n[1], "marked", n[60]);
+        memcpy(r + 1, air[1], n[1]);
+        memcpy((uint8_t *)(r + 1) + n[1], air[60], n[60]);
+    }
+    for (uint32_t w = 0; w < sizeof way / sizeof *way; w++) {
+        struct ma_depth *z = add(MA_DEPTH, sizeof *z);
+        z->id = MARK + w, z->compare = way[w].compare, z->write = way[w].write, z->stencil = 1;
+        z->front = z->back = (struct ma_stencil){7, 0, way[w].depth_fail, way[w].pass, 255, way[w].mask};
+    }
+    if (post(s)) return 1;
+    for (uint32_t i = 0; i < 2; i++)
+        for (uint32_t w = 0; w < sizeof way / sizeof *way; w++) {
+            len = 0;
+            add(MA_BEGIN, sizeof(struct ma_cmd));
+            struct ma_pass *p = add(MA_PASS, sizeof *p);
+            p->colors = 1, p->color[0].tex = MARKED_COLOR + i, p->color[0].clear = 1;
+            p->depth = MARKED_DEPTH + i, p->clear_depth = 1, p->depth_value = 0.25f;
+            p->stencil_tex = MARKED_STENCIL + i, p->clear_stencil = 1, p->stencil = NOTHING;
+            struct ma_draw *d = add(MA_DRAW, sizeof *d);
+            d->pipe = MARKED + i, d->depth_state = MARK + w, d->prim = 3, d->instances = 1, d->index_type = ~0u, d->count = 3;
+            d->v.buf[0].id = BUF0 + POINTS;
+            add(MA_END, sizeof(struct ma_cmd));
+            if (post(s)) return 1;
+            for (uint32_t k = 0; k < 3; k++) {
+                const uint32_t across = i ? 4 : 1, size = k == 2 ? 1 : 4, stride = 16 * across * size;
+                len = 0;
+                struct ma_tex_io *m = add(MA_TEX_READ, sizeof *m);
+                m->tex = MARKED_COLOR + 2 * k + i, m->stride = stride, m->size[0] = m->size[1] = 16, m->size[2] = 1;
+                if (post(s)) return 1;
+                for (uint32_t j = 0; j < 256 * across; j++) {
+                    const uint32_t v = j / across, near = v < 128, op = way[w].compare == 7 || (way[w].compare == 4) != near ? way[w].pass : way[w].depth_fail,
+                                   wrote = op == REPLACE ? v : op == ADD ? NOTHING + 1 : NOTHING,
+                                   passed = way[w].compare == 7 || (way[w].compare == 4) != near;
+                    const uint32_t stencil = (wrote & way[w].mask) | (NOTHING & ~way[w].mask), rgba = passed ? v | 0xff000000 : 0;
+                    const float depth = passed && way[w].write ? ((float)v + 0.5f) / 512 : 0.25f;
+                    const uint8_t *is = (const uint8_t *)s->data + j * size;
+                    if (k == 2 ? *is != stencil : memcmp(is, k ? (const void *)&depth : &rgba, 4) != 0) {
+                        printf("%u samples, way %u, value %u: wrong %s (%02x)\n", across, w, v, k == 2 ? "stencil" : k ? "depth" : "color", *is);
+                        return 1;
+                    }
+                }
+            }
+        }
+    return 0;
+}
 /* swizzled textures, a view of a swizzled one, and a vertex shader whose buffer names no address space. In a swizzle,
  * red's comes last, and 0 to 5 are zero, one, red, green, blue and alpha */
 static int swizzles(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
@@ -2722,6 +2791,7 @@ static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const
     CHECK(arrays, air[54], n[54])
     CHECK(matrices, air[56], n[56])
     CHECK(extents, air[57], n[57])
+    CHECK(marks, air, n)
     if (alone) { /* llvmpipe by itself has the same limit, and its renderer no way around it */
         CHECK(wide, air[55], n[55])
     }
@@ -2731,10 +2801,10 @@ static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const
 
 int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: %s GPUD DIR SEED ROUNDS\n", argv[0]), 2;
-    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less", "turns", "slots", "far", "chain", "kept", "laps", "moved", "high", "copy", "calls", "halves", "narrow", "narrower", "fade", "fades", "unordered", "pick", "trade", "deep", "punned", "faces", "pairs", "arrays", "wide", "matrices", "walk", "exact", "left"};
-    static uint8_t air[60][65536];
-    uint32_t n[60];
-    for (int i = 0; i < 60; i++) {
+    static const char *const names[] = {"add", "corner", "plain", "member", "answers", "detail", "texel", "bare", "stencil", "staged", "shade", "tint", "ordered", "cubic", "row", "tile", "alias", "product", "gaps", "samples", "cells", "patch", "band", "encode", "herd", "leaf", "spread", "handles", "numbers", "chosen", "twice", "less", "turns", "slots", "far", "chain", "kept", "laps", "moved", "high", "copy", "calls", "halves", "narrow", "narrower", "fade", "fades", "unordered", "pick", "trade", "deep", "punned", "faces", "pairs", "arrays", "wide", "matrices", "walk", "exact", "left", "marked"};
+    static uint8_t air[61][65536];
+    uint32_t n[61];
+    for (int i = 0; i < 61; i++) {
         char path[600];
         snprintf(path, sizeof path, "%s/%s.air", argv[2], names[i]);
         FILE *f = fopen(path, "rb");

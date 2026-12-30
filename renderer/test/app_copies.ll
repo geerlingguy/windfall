@@ -2127,3 +2127,31 @@ attributes #1 = { nounwind }
 !62 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
 !63 = !{!64}
 !64 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+;;; marked
+; struct Marked { float4 c [[color(0)]]; float z [[depth(any)]]; uint s [[stencil]]; };
+; fragment Marked marked(float4 p [[position]]) { uint v = uint(p.y) * 16 + uint(p.x); return {float4(v / 255.0, 0, 0, 1), (v + 0.5) / 512, v}; }
+define { <4 x float>, float, i32 } @marked(<4 x float> %p) {
+  %x = extractelement <4 x float> %p, i64 0
+  %y = extractelement <4 x float> %p, i64 1
+  %xi = fptoui float %x to i32
+  %yi = fptoui float %y to i32
+  %row = shl i32 %yi, 4
+  %v = add i32 %row, %xi
+  %f = uitofp i32 %v to float
+  %r = fdiv float %f, 255.0
+  %h = fadd float %f, 0.5
+  %z = fmul float %h, 0.001953125
+  %c = insertelement <4 x float> <float undef, float 0.0, float 0.0, float 1.0>, float %r, i64 0
+  %a = insertvalue { <4 x float>, float, i32 } undef, <4 x float> %c, 0
+  %b = insertvalue { <4 x float>, float, i32 } %a, float %z, 1
+  %d = insertvalue { <4 x float>, float, i32 } %b, i32 %v, 2
+  ret { <4 x float>, float, i32 } %d
+}
+!air.fragment = !{!60}
+!60 = !{ptr @marked, !61, !65}
+!61 = !{!62, !63, !64}
+!62 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"c"}
+!63 = !{!"air.depth", !"air.depth_qualifier", !"air.any", !"air.arg_type_name", !"float", !"air.arg_name", !"z"}
+!64 = !{!"air.stencil", !"air.arg_type_name", !"uint", !"air.arg_name", !"s"}
+!65 = !{!66}
+!66 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
