@@ -1,0 +1,21 @@
+NAK: for a try, not for master: the registers of kernels that spill
+
+--- a/src/nouveau/compiler/nak/assign_regs.rs
++++ b/src/nouveau/compiler/nak/assign_regs.rs
+@@ -1507,7 +1507,15 @@
+                     .iter()
+                     .any(|i| matches!(i.op, Op::TtuOpBundle(_)))
+             });
+-            let enough = if rays { 64 } else { 32 };
++            // For a try: WINDFALL_NV_GPRS=N, WINDFALL_NV_RAY_GPRS=N
++            let set = |name: &str, or: u32| {
++                std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or)
++            };
++            let enough = if rays {
++                set("WINDFALL_NV_RAY_GPRS", 64)
++            } else {
++                set("WINDFALL_NV_GPRS", 32)
++            };
+             max_gprs = min(max_gprs, enough - hw_reserved_gprs);
+         }
+ 

@@ -568,6 +568,16 @@ read_whole_vectors(nir_shader *s)
 #define SLOW_THREAD_BYTES 4096
 #define ROOM_REGISTERS 192
 
+/* For a try, not for master. WINDFALL_NV_VECTORS=1: arrays start at multiples of 16 bytes, so that accesses to neighbouring
+ * words merge */
+static void
+array_size_align(const struct glsl_type *type, unsigned *size, unsigned *align)
+{
+   glsl_get_natural_size_align_bytes(type, size, align);
+   if (*size >= 16)
+      *align = 16;
+}
+
 /* A private array that is indexed at run time goes to scratch memory. NAK makes a tree of branches over registers instead,
  * which is only worth it for a few elements. */
 static void
@@ -636,7 +646,8 @@ paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm,
    NIR_PASS(_, s, nir_shader_intrinsics_pass, set_matmul_flags, nir_metadata_all, NULL);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, swap_barrier_modes, nir_metadata_all, NULL);
    nak_preprocess_nir(s, g_nak);
-   NIR_PASS(_, s, nir_lower_vars_to_scratch_global, glsl_get_natural_size_align_bytes, pick_arrays, NULL);
+   const char *vectors = getenv("WINDFALL_NV_VECTORS");
+   NIR_PASS(_, s, nir_lower_vars_to_scratch_global, vectors && atoi(vectors) ? array_size_align : glsl_get_natural_size_align_bytes, pick_arrays, NULL);
    out->private_bytes = align(s->scratch_size, 16) * NAK_SUBGROUP_SIZE;
    NIR_PASS(_, s, nir_shader_intrinsics_pass, swap_barrier_modes, nir_metadata_all, s);
    const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
@@ -694,8 +705,13 @@ paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm,
     * threadgroup still has to fit into the 64 Ki registers of a processor. */
    if (bin->info.num_spills_to_mem && bin->info.slm_size >= SLOW_THREAD_BYTES) {
       const unsigned room = MIN2(ROOM_REGISTERS, 65536 / MAX2(align(threads, 128), 128) & ~7u); /* as NAK's own limit */
-      h->num_vgprs = MAX2(h->num_vgprs, room);
+      const char *set = getenv("WINDFALL_NV_ROOM");
+      h->num_vgprs = MAX2(h->num_vgprs, set && atoi(set) ? MIN2((unsigned)atoi(set), room > 192 ? 255u : room) : room);
    }
+   if (getenv("WINDFALL_SIZES"))
+      fprintf(stderr, "SIZES %s: %u instructions, %u registers, launched as %u, %u spills and %u fills, %u bytes of thread memory, %u of them arrays\n",
+              kernel, bin->info.num_instrs, bin->info.num_gprs, h->num_vgprs, bin->info.num_spills_to_mem,
+              bin->info.num_fills_from_mem, bin->info.slm_size, out->private_bytes / NAK_SUBGROUP_SIZE);
    h->rsrc1 = bin->info.num_control_barriers;
    h->rsrc2 = constants.used;
    h->lds_bytes = bin->info.cs.smem_size;

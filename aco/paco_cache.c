@@ -52,7 +52,7 @@ paco_cache_key(struct paco_cache_key *key, const void *build, size_t build_size,
    add(&h, rest, sizeof(rest));
    add(&h, tg_len, tg_len ? PACO_MAX_TG_BUFFERS * sizeof(*tg_len) : 0);
    /* what changes the compilers' output for debugging */
-   static const char *const env[] = {"MFCS_NO_SPLIT", "WINDFALL_WAVE", "WINDFALL_PASSES", "WINDFALL_CODE_PREFETCH", "WINDFALL_MIN_WAVES", "MFCS_NO_UNALIGNED", "MFCS_NO_MATRIX_UNROLL", "MFCS_NO_SGMAT_LAZY",
+   static const char *const env[] = {"MFCS_NO_SPLIT", "WINDFALL_NO_REUSE", "WINDFALL_NV_VECTORS", "WINDFALL_NV_ROOM", "WINDFALL_NV_GPRS", "WINDFALL_NV_RAY_GPRS", "WINDFALL_WAVE", "WINDFALL_PASSES", "WINDFALL_CODE_PREFETCH", "WINDFALL_MIN_WAVES", "MFCS_NO_UNALIGNED", "MFCS_NO_MATRIX_UNROLL", "MFCS_NO_SGMAT_LAZY",
                                      "NAK_DEBUG",         "ACO_DEBUG",             "NIR_DEBUG"};
    for (unsigned i = 0; i < sizeof(env) / sizeof(*env); i++)
       add_string(&h, getenv(env[i]));
