@@ -20,7 +20,7 @@ Turning the view takes 32 ms a frame in material preview, 38 in EEVEE, 23 in sol
 
 ## Times
 
-All cards and CPUs are compared in the [README](../README.md#blender), measured with [`blender-bench.sh`](charts/blender-bench.sh). The
+All cards and CPUs are compared in the [benchmark charts](https://windfall.jeffgeerling.com/), measured with [`blender-bench.sh`](charts/blender-bench.sh). The
 RTX A4000 takes 27.4 s for one frame, 1920x1080 with 128 samples. Before #426 it took about twice as long, before #420 about four times.
 
 The first render compiles the kernels and takes longer: 83.5 s on the RTX A4000, 16.8 s on the RX 9070 XT. Later starts find them on
