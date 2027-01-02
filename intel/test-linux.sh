@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
-# Usage: intel/test-linux.sh record|details|restore OUTDIR
+# Usage: intel/test-linux.sh record|details|start|restore OUTDIR
 #   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
 #   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
+#   start    the same, then starts the card's GuC firmware twice, with the file from Linux's own firmware folder (or GUC=FILE)
 #   restore  gives it back to Linux's driver
 # It never resets the card or a bus: on the Altra a bus reset can lose other devices until the power is cut.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-}
-[[ "$command" =~ ^(record|details|restore)$ && -n "$out" ]] || { sed -n 4,8p "$0" >&2; exit 2; }
+[[ "$command" =~ ^(record|details|start|restore)$ && -n "$out" ]] || { sed -n 4,9p "$0" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -48,8 +49,24 @@ case $command in
     if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
     else "$out/windfall-intel" identify || say "identify ended with $?"; fi
     ;;
-  details)
+  details | start)
+    arguments=("$command")
+    if [[ $command = start ]]; then
+      file=${GUC:-}
+      for f in /lib/firmware/updates/xe/bmg_guc_70.bin{,.zst,.xz} /lib/firmware/xe/bmg_guc_70.bin{,.zst,.xz}; do
+        if [[ -z "$file" && -e "$f" ]]; then file=$f; fi
+      done
+      [[ -n "$file" ]] || { echo "no xe/bmg_guc_70.bin in /lib/firmware: set GUC=FILE"; exit 1; }
+      case $file in
+        *.zst) zstd -dcq "$file" >"$out/guc.bin" ;;
+        *.xz) xz -dc "$file" >"$out/guc.bin" ;;
+        *) cp "$file" "$out/guc.bin" ;;
+      esac
+      say "firmware $file"
+      arguments+=("$out/guc.bin")
+    fi
     "$here/build.sh" "$out/windfall-intel"
+    if [[ $command = start ]]; then "$out/windfall-intel" check "$out/guc.bin"; fi
     if [[ -e "$dev/driver" ]]; then
       say "unbinding the card from $(driver "$dev")"
       echo "$gpu" >"$dev/driver/unbind"
@@ -59,9 +76,9 @@ case $command in
     was=$(cat "$dev/enable")
     if [[ "$was" = 0 ]]; then echo 1 >"$dev/enable"; fi
     rc=0
-    "$out/windfall-intel" details || rc=$?
+    timeout 60 "$out/windfall-intel" "${arguments[@]}" || rc=$?
     if [[ "$was" = 0 ]]; then echo 0 >"$dev/enable"; fi
-    say "details ended with $rc"
+    say "$command ended with $rc"
     exit "$rc"
     ;;
   restore)

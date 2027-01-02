@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+// What a caller has to hold while it uses the graphics part's registers. Names and steps are those of Linux 6.18's xe driver (MIT).
+#pragma once
+#include "xe2.hpp"
+
+namespace windfall::intel {
+
+inline constexpr uint32_t FORCEWAKE_ACK_GT_MTL = 0xdfc, FORCEWAKE_GT = 0xa188;
+inline constexpr uint32_t kWake = 1, kWakeMask = 1 << 16;
+inline constexpr uint32_t STEER_SEMAPHORE = 0xfd0, MTL_MCR_SELECTOR = 0xfd4, MCR_MULTICAST = 1u << 31;
+
+template <class F> inline bool wait(Bus &bus, uint32_t us, F done) {
+    const uint64_t end = bus.now_us() + us;
+    while (!done()) {
+        if (bus.now_us() >= end) return done();
+        bus.delay_us(10);
+    }
+    return true;
+}
+
+// The graphics part's registers answer only while it's awake (xe_force_wake.c)
+class Awake {
+public:
+    explicit Awake(Bus &bus) : bus_(bus) {
+        bus_.wr32(FORCEWAKE_GT, kWakeMask | kWake);
+        uint32_t ack = 0;
+        const bool woken = wait(bus_, 50000, [&] { return (ack = bus_.rd32(FORCEWAKE_ACK_GT_MTL)) & kWake; });
+        if (woken && ack != ~0u) return;
+        sleep();
+        fail("the graphics part doesn't wake up (0x%08x)", ack);
+    }
+    ~Awake() { sleep(); }
+    Awake(const Awake &) = delete;
+
+private:
+    void sleep() {
+        bus_.wr32(FORCEWAKE_GT, kWakeMask);
+        wait(bus_, 50000, [&] { return !(bus_.rd32(FORCEWAKE_ACK_GT_MTL) & kWake); });
+    }
+    Bus &bus_;
+};
+
+// Registers that exist once per unit: instance 0 is there for all that are read here (xe2lpg_instance0_steering_table). The
+// card's firmware uses the same selector, hence the semaphore (xe_gt_mcr.c).
+class Steered {
+public:
+    explicit Steered(Bus &bus) : bus_(bus) {
+        if (!wait(bus_, 1000, [&] { return bus_.rd32(STEER_SEMAPHORE) == 1; })) fail("the steering semaphore isn't free");
+        bus_.wr32(MTL_MCR_SELECTOR, MCR_MULTICAST);
+    }
+    ~Steered() { bus_.wr32(STEER_SEMAPHORE, 1); }
+    Steered(const Steered &) = delete;
+    uint32_t rd32(uint32_t reg) { return bus_.rd32(reg); }             // instance 0
+    void wr32(uint32_t reg, uint32_t value) { bus_.wr32(reg, value); } // all instances
+
+private:
+    Bus &bus_;
+};
+
+} // namespace windfall::intel

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "xe2.hpp"
 
+#include "awake.hpp"
+
 #include <bit>
 #include <cinttypes>
 #include <cstdarg>
@@ -22,9 +24,6 @@ namespace {
 // regs/xe_gt_regs.h
 constexpr uint32_t kMediaOffset = 0x380000; // MEDIA_GT_GSI_OFFSET
 constexpr uint32_t GMD_ID = 0xd8c;
-constexpr uint32_t FORCEWAKE_ACK_GT_MTL = 0xdfc, FORCEWAKE_GT = 0xa188;
-constexpr uint32_t kWake = 1, kWakeMask = 1 << 16;
-constexpr uint32_t STEER_SEMAPHORE = 0xfd0, MTL_MCR_SELECTOR = 0xfd4, MCR_MULTICAST = 1u << 31;
 constexpr uint32_t XEHP_TILE_ADDR_RANGE = 0x4900;
 constexpr uint32_t XE2_FLAT_CCS_BASE_RANGE_LOWER = 0x8800, XE2_FLAT_CCS_BASE_RANGE_UPPER = 0x8804;
 constexpr uint32_t MIRROR_FUSE3 = 0x9118, XELP_EU_ENABLE = 0x9134;
@@ -37,53 +36,6 @@ constexpr uint32_t GUC_STATUS = 0xc000;
 constexpr uint32_t BMG_VRAM_TEMPERATURE = 0x1382c0, BMG_PACKAGE_TEMPERATURE = 0x138434;
 constexpr uint32_t PCODE_SCRATCH0 = 0x138320;
 constexpr uint32_t kCriticalFailure = 4, kNonCriticalFailure = 7;
-
-template <class F> bool wait(Bus &bus, uint32_t us, F done) {
-    const uint64_t end = bus.now_us() + us;
-    while (!done()) {
-        if (bus.now_us() >= end) return done();
-        bus.delay_us(10);
-    }
-    return true;
-}
-
-// The graphics part's registers answer only while it's awake (xe_force_wake.c)
-class Awake {
-public:
-    explicit Awake(Bus &bus) : bus_(bus) {
-        bus_.wr32(FORCEWAKE_GT, kWakeMask | kWake);
-        uint32_t ack = 0;
-        const bool woken = wait(bus_, 50000, [&] { return (ack = bus_.rd32(FORCEWAKE_ACK_GT_MTL)) & kWake; });
-        if (woken && ack != ~0u) return;
-        sleep();
-        fail("the graphics part doesn't wake up (0x%08x)", ack);
-    }
-    ~Awake() { sleep(); }
-    Awake(const Awake &) = delete;
-
-private:
-    void sleep() {
-        bus_.wr32(FORCEWAKE_GT, kWakeMask);
-        wait(bus_, 50000, [&] { return !(bus_.rd32(FORCEWAKE_ACK_GT_MTL) & kWake); });
-    }
-    Bus &bus_;
-};
-
-// Registers that exist once per unit: instance 0 is there for all that are read here (xe2lpg_instance0_steering_table). The
-// card's firmware uses the same selector, hence the semaphore (xe_gt_mcr.c).
-class Steered {
-public:
-    explicit Steered(Bus &bus) : bus_(bus) {
-        if (!wait(bus_, 1000, [&] { return bus_.rd32(STEER_SEMAPHORE) == 1; })) fail("the steering semaphore isn't free");
-        bus_.wr32(MTL_MCR_SELECTOR, MCR_MULTICAST);
-    }
-    ~Steered() { bus_.wr32(STEER_SEMAPHORE, 1); }
-    Steered(const Steered &) = delete;
-    uint32_t rd32(uint32_t reg) { return bus_.rd32(reg); }
-
-private:
-    Bus &bus_;
-};
 
 void version(uint32_t gmd, uint32_t &number, uint32_t &step) {
     number = (gmd >> 22) * 100 + (gmd >> 14 & 0xff);

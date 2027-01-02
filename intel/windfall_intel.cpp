@@ -4,8 +4,11 @@
 //   identify        the chip, and whether the card's own firmware started it well; only reads
 //   details         the same, and wakes the graphics part up for a moment to read its VRAM, its cores and the state of its GuC.
 //                   The card must have no driver, because that uses the same registers
+//   start GUC.bin   starts the GuC with that file, prints the card's own table of its features, stops it, and does it all again.
+//                   Writes to VRAM and registers; no driver, like details. Until the card's next reset the size of the GuC's
+//                   protected memory stays set, to the same numbers as Linux's
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
-#include "xe2.hpp"
+#include "guc.hpp"
 
 #include <cerrno>
 #include <cinttypes>
@@ -58,11 +61,28 @@ public:
         if (p == MAP_FAILED) fail("%sresource0: %s", dir_.c_str(), strerror(error));
         regs_ = static_cast<volatile uint32_t *>(p);
     }
+    void open_vram(uint64_t end) {
+        if (bar2Size < end) fail("the CPU sees only %" PRIu64 " MiB of the VRAM", bar2Size >> 20);
+        const int fd = open((dir_ + "resource2").c_str(), O_RDWR | O_SYNC | O_CLOEXEC);
+        void *p = fd < 0 ? MAP_FAILED : mmap(nullptr, end, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        const int error = errno;
+        if (fd >= 0) close(fd);
+        if (p == MAP_FAILED) fail("%sresource2: %s", dir_.c_str(), strerror(error));
+        vram_ = static_cast<volatile uint32_t *>(p);
+        vramSize_ = end;
+    }
     ~SysfsBus() override {
+        if (vram_) munmap(const_cast<uint32_t *>(vram_), vramSize_);
         if (regs_) munmap(const_cast<uint32_t *>(regs_), size_);
     }
     uint32_t rd32(uint32_t reg) override { return regs_[check(reg) / 4]; }
     void wr32(uint32_t reg, uint32_t value) override { regs_[check(reg) / 4] = value; }
+    void wr64(uint32_t reg, uint64_t value) override {
+        if (reg & 7) fail("register 0x%x isn't aligned", reg);
+        *reinterpret_cast<volatile uint64_t *>(regs_ + check(reg) / 4) = value;
+    }
+    uint32_t vram32(uint64_t at) override { return vram_[check_vram(at) / 4]; }
+    void set_vram32(uint64_t at, uint32_t value) override { vram_[check_vram(at) / 4] = value; }
     uint64_t now_us() override {
         timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);
@@ -89,7 +109,13 @@ private:
         if (reg & 3 || reg >= size_) fail("register 0x%x is outside of BAR0", reg);
         return reg;
     }
+    uint64_t check_vram(uint64_t at) const {
+        if (at & 3 || at >= vramSize_) fail("VRAM address 0x%" PRIx64 " isn't mapped", at);
+        return at;
+    }
     std::string dir_;
+    volatile uint32_t *vram_ = nullptr;
+    uint64_t vramSize_ = 0;
     volatile uint32_t *regs_ = nullptr;
     uint64_t size_ = 0;
 };
@@ -114,14 +140,52 @@ int show(bool more) {
     return 0;
 }
 
-int check(const char *path) {
+std::vector<uint8_t> load(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) fail("%s: %s", path, strerror(errno));
     std::vector<uint8_t> b;
     uint8_t buffer[65536];
     for (size_t n; (n = fread(buffer, 1, sizeof buffer, f)) > 0;) b.insert(b.end(), buffer, buffer + n);
     fclose(f);
-    const GucFile g = parse_guc(b);
+    return b;
+}
+
+int start(const char *path) {
+    const auto file = load(path);
+    SysfsBus bus(true);
+    const Identity id = identify(bus);
+    const Details d = details(bus, id);
+    Guc guc(bus, id, d, file, bus.id, bus.revision);
+    bus.open_vram(Guc::kVram + guc.size());
+    std::vector<uint32_t> first;
+    for (int run = 1; run <= 2; run++) {
+        printf("start %d...\n", run);
+        fflush(stdout);
+        guc.start();
+        printf("the GuC is ready after %" PRIu64 " us, status 0x%08x\n", guc.startedIn, guc.status);
+        fflush(stdout);
+        const auto words = guc.hardware();
+        if (run == 1) {
+            first = words;
+            printf("the card's own table, %zu words:\n", words.size());
+            for (size_t i = 0; i + 2 <= words.size(); i += 2 + words[i + 1]) {
+                printf("  [%u]", words[i]);
+                for (uint32_t k = 0; k < words[i + 1]; k++) printf(" %u", words[i + 2 + k]);
+                printf("\n");
+            }
+        } else if (words != first) {
+            fail("the second start gives another table");
+        }
+        guc.stop();
+        printf("stopped\n");
+        fflush(stdout);
+    }
+    printf("PASS: the GuC starts, answers and stops, twice\n");
+    return 0;
+}
+
+int check(const char *path) {
+    const GucFile g = parse_guc(load(path));
     printf("GuC %u.%u.%u, submission interface %u.%u.%u\n", g.major, g.minor, g.patch, g.submitMajor, g.submitMinor, g.submitPatch);
     printf("code 0x%x bytes at 0x%x, key 0x%x at 0x%x, %u KiB of VRAM for itself\n", g.codeSize, g.codeAt, g.keySize, g.keyAt, g.privateSize >> 10);
     return 0;
@@ -134,8 +198,9 @@ int main(int argc, char **argv) {
         const std::string command = argc > 1 ? argv[1] : "";
         if (argc == 2 && command == "identify") return show(false);
         if (argc == 2 && command == "details") return show(true);
+        if (argc == 3 && command == "start") return start(argv[2]);
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details, or windfall-intel check GUC.bin\n");
+        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details|start GUC.bin, or windfall-intel check GUC.bin\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);

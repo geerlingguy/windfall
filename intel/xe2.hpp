@@ -19,6 +19,9 @@ struct Bus {
     virtual ~Bus() = default;
     virtual uint32_t rd32(uint32_t reg) = 0; // BAR0: registers, and from 8 MiB on the GGTT
     virtual void wr32(uint32_t reg, uint32_t value) = 0;
+    virtual void wr64(uint32_t reg, uint64_t value) = 0; // the GGTT's entries, in one piece
+    virtual uint32_t vram32(uint64_t at) = 0;            // VRAM, through BAR2
+    virtual void set_vram32(uint64_t at, uint32_t value) = 0;
     virtual uint64_t now_us() = 0;
     virtual void delay_us(uint32_t us) = 0;
 };
