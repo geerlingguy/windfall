@@ -22,12 +22,20 @@ c++ -o "$OUT/texture_test" "$OUT/texture_test.o" -Wl,--start-group "$ROOT/libpac
 "$OUT/texture_test" 10.1
 "$OUT/texture_test" 12
 
+# Intel
+cc -std=gnu11 -O1 -Wall -Wextra -I"$HERE/.." -I"$HERE/../../amdgpu" -c "$HERE/xe_texture_test.c" -o "$OUT/xe_texture_test.o"
+# shellcheck disable=SC2046
+c++ -o "$OUT/xe_texture_test" "$OUT/xe_texture_test.o" -Wl,--start-group "$ROOT/libpaco.a" "${LIBS[@]}" -Wl,--end-group \
+    -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
+"$OUT/xe_texture_test"
+
 "$BIN/llvm-as" "$HERE/textures.ll" -o "$OUT/textures.air"
 "$ROOT/windfall-aco" --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx 10 --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx 10.1 --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx 11 --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx 12 --air "$OUT/textures.air" --all
+"$ROOT/windfall-aco" --gfx xe2 --air "$OUT/textures.air" --all
 if grep -q /libnak.a "$ROOT/mesa.libs"; then # Nvidia
     cc -std=gnu11 -O1 -Wall -Wextra -I"$HERE/.." -I"$HERE/../../amdgpu" -isystem "$ROOT/mesa/include" -isystem "$ROOT/mesa/src" -isystem "$ROOT/mesa-build/src" \
         -isystem "$ROOT/mesa-build/src/nouveau/nil" -DHAVE_ENDIAN_H -c "$HERE/nv_texture_test.c" -o "$OUT/nv_texture_test.o"

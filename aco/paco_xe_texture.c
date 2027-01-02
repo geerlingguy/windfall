@@ -103,7 +103,14 @@ make_surface(const struct paco_texture_layout *t, uint32_t pitch, struct isl_sur
       .usage = ISL_SURF_USAGE_TEXTURE_BIT | ISL_SURF_USAGE_STORAGE_BIT | (is_cube(t->type) ? ISL_SURF_USAGE_CUBE_BIT : 0),
       .tiling_flags = ISL_TILING_LINEAR_BIT,
    };
-   return isl_surf_init_s(&g_isl, surf, &info);
+   if (!isl_surf_init_s(&g_isl, surf, &info))
+      return false;
+   if (pitch || surf->row_pitch_B % 64 == 0)
+      return true;
+   /* ISL would pack the rows; whole cache lines are better for copies */
+   struct isl_surf_init_info wide = info;
+   wide.row_pitch_B = align(surf->row_pitch_B, 64);
+   return isl_surf_init_s(&g_isl, surf, &wide);
 }
 
 static uint64_t
