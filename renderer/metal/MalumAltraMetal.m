@@ -3968,28 +3968,31 @@ static int malum_gpu_own(RavynV3DMTLTexture *t) {
 
 #if TARGET_ALTRA
 extern int os_sync_wait_on_address_with_timeout(void *a, uint64_t value, size_t size, uint32_t flags, uint32_t clock, uint64_t ns);
-/* Until an OpenGL window's surface has its picture (malum_pending.h); 1 if it was still on its way */
-static int malum_gpu_wait_pending(void *io) {
-    static struct malum_patience patience;
-    static struct { unsigned n, lost; double sum, most; } told;
+/* the program that still writes to this surface, or 0 (malum_pending.h) */
+static int32_t malum_gpu_pends(void *io) {
     static id key;
-    const double t0 = (double)malum_gpu_now() / 1e6;
-    if (!malum_patience_waits(&patience, t0)) return 0;
     if (!key) key = [[NSString stringWithUTF8String:MALUM_PENDING_KEY] retain];
     id v = (id)IOSurfaceCopyValue(io, key);
     if (!v) return 0;
     int32_t pid = 0;
     if ([v isKindOfClass:objc_getClass("NSData")] && [v length] == sizeof pid) memcpy(&pid, [v bytes], sizeof pid);
     CFRelease(v);
+    return pid;
+}
+/* Until such a surface has its picture; 1 if it was still on its way */
+static int malum_gpu_wait_pending(void *io) {
+    static struct malum_patience patience;
+    static struct { unsigned n, lost; double sum, most; } told;
+    const double t0 = (double)malum_gpu_now() / 1e6;
+    if (!malum_patience_waits(&patience, t0)) return 0;
+    const int32_t pid = malum_gpu_pends(io);
     if (pid <= 0 || (kill(pid, 0) && *__error() == 3 /* ESRCH */)) return 0;
     double took = 0;
     int came = 0;
     while (!came && took < MALUM_PENDING_MS) {
         uint32_t nothing = 0;
         os_sync_wait_on_address_with_timeout(&nothing, 0, 4, 0, 32, 200000); /* nobody wakes it: 0.2 ms */
-        v = (id)IOSurfaceCopyValue(io, key);
-        came = !v;
-        if (v) CFRelease(v);
+        came = !malum_gpu_pends(io);
         took = (double)malum_gpu_now() / 1e6 - t0;
     }
     malum_patience_after(&patience, t0 + took, came);
@@ -4017,6 +4020,8 @@ static int malum_gpu_frame(RavynV3DMTLTexture *t) {
     CFRelease(v);
     /* its renderer has gone, and its memory with it: the old texels are all there is */
     if (!f.at || (kill((int)f.pid, 0) && *__error() == 3 /* ESRCH */)) return 0;
+    /* written to since, maybe as another page's picture. Smaller: the app is about to say that it changed (app_shown) */
+    if (f.seed && f.seed - IOSurfaceGetSeed(t->_iosurface) > 4 && !malum_gpu_pends(t->_iosurface)) return 0;
     struct mg_frame m;
     memset(&m, 0, sizeof m);
     m.id = malum_gpu_id(t);

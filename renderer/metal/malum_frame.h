@@ -13,7 +13,8 @@
 #define MALUM_FRAME_KEY "WindfallFrame" /* the value on the IOSurface: struct malum_frame in an NSData */
 struct malum_frame {
     uint64_t at; /* the card's address */
-    uint32_t w, h, pitch, format, pid, pad;
+    uint32_t w, h, pitch, format, pid;
+    uint32_t seed; /* the surface's own then, or 0: another one, and its texels are newer */
 };
 
 /* There with MALUM_FRAMES_MAGIC while the desktop's renderer takes frames so; apps look every MALUM_FRAMES_MS */
