@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
+# Usage: intel/test-linux.sh record|details|restore OUTDIR
+#   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
+#   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
+#   restore  gives it back to Linux's driver
+# It never resets the card or a bus: on the Altra a bus reset can lose other devices until the power is cut.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+command=${1:-} out=${2:-}
+[[ "$command" =~ ^(record|details|restore)$ && -n "$out" ]] || { sed -n 4,8p "$0" >&2; exit 2; }
+[[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
+mkdir -p "$out"
+exec > >(tee -a "$out/$command.log") 2>&1
+say() { echo "== $* ($(date +%T))"; }
+
+cards=()
+for d in /sys/bus/pci/devices/*; do
+  [[ "$(cat "$d/vendor")" = 0x8086 && "$(cat "$d/class")" = 0x03* && "$(cat "$d/device")" = 0xe2* ]] && cards+=("$(basename "$d")")
+done
+[[ ${#cards[@]} = 1 ]] || { echo "found ${#cards[@]} Arc B-series cards, want 1"; exit 1; }
+gpu=${cards[0]}
+dev=/sys/bus/pci/devices/$gpu
+driver() { basename "$(readlink "$1/driver" 2>/dev/null || echo none)"; }
+export WINDFALL_PCI=$gpu
+say "card $gpu, ID $(cat "$dev/device"), driver $(driver "$dev"), Linux $(uname -rm)"
+
+case $command in
+  record)
+    lspci -Dvvv -s "$gpu"
+    say "the path to it"
+    path=$(readlink -f "$dev")
+    while [[ "$(basename "$path")" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; do
+      echo "$(basename "$path") $(cat "$path/vendor"):$(cat "$path/device") driver $(driver "$path")," \
+        "link $(cat "$path/current_link_speed" 2>/dev/null || echo ?) x$(cat "$path/current_link_width" 2>/dev/null || echo ?)"
+      path=$(dirname "$path")
+    done
+    say "BARs"
+    head -7 "$dev/resource"
+    say "IOMMU: $(cat "$dev/iommu_group/type" 2>/dev/null || echo none), page size $(getconf PAGESIZE)"
+    say "reset methods: $(cat "$dev/reset_method" 2>/dev/null || echo none)"
+    say "kernel: $(grep -E '^CONFIG_DRM_XE(=|_FORCE)' "/boot/config-$(uname -r)" 2>/dev/null | tr '\n' ' ' || true)"
+    say "kernel log"
+    dmesg | grep -iE "\bxe\b|i915|${gpu%.*}" || true
+    for h in "$dev"/hwmon/hwmon*/*_{input,label,max,cap}; do [[ -r "$h" ]] && echo "$(basename "$h") $(cat "$h" 2>/dev/null || echo ?)"; done
+    "$here/build.sh" "$out/windfall-intel"
+    if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
+    else "$out/windfall-intel" identify || say "identify ended with $?"; fi
+    ;;
+  details)
+    "$here/build.sh" "$out/windfall-intel"
+    if [[ -e "$dev/driver" ]]; then
+      say "unbinding the card from $(driver "$dev")"
+      echo "$gpu" >"$dev/driver/unbind"
+      sleep 1
+    fi
+    echo on >"$dev/power/control" # without a driver Linux may put it to sleep
+    was=$(cat "$dev/enable")
+    if [[ "$was" = 0 ]]; then echo 1 >"$dev/enable"; fi
+    rc=0
+    "$out/windfall-intel" details || rc=$?
+    if [[ "$was" = 0 ]]; then echo 0 >"$dev/enable"; fi
+    say "details ended with $rc"
+    exit "$rc"
+    ;;
+  restore)
+    echo "$gpu" >/sys/bus/pci/drivers_probe
+    sleep 3
+    say "driver now $(driver "$dev")"
+    ;;
+esac

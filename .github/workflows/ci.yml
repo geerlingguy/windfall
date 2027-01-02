@@ -53,6 +53,8 @@ jobs:
         run: shellcheck -S error $(git ls-files '*.sh' package/windfall renderer/desktop/windfall-desktop | grep -v pi-round.sh)
       - name: Kernel module (every host configuration)
         run: ci/kernel/build.sh
+      - name: Intel Battlemage, first look at a simulated card
+        run: intel/build.sh && ci/intel_sim.sh
       - name: Clients taking turns on a simulated ring
         run: ci/kernel/turns_test.sh
       - name: Pi 5 package tools (stand-in kernel image, emulated module)

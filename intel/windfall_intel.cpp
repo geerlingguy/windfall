@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT
+// windfall-intel: the start of bring-up for Intel Arc B-series cards (Battlemage), on Linux.
+// Usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel COMMAND
+//   identify        the chip, and whether the card's own firmware started it well; only reads
+//   details         the same, and wakes the graphics part up for a moment to read its VRAM, its cores and the state of its GuC.
+//                   The card must have no driver, because that uses the same registers
+//   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
+#include "xe2.hpp"
+
+#include <cerrno>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+using namespace windfall::intel;
+
+namespace {
+
+class SysfsBus final : public Bus {
+public:
+    explicit SysfsBus(bool write) {
+        const char *pci = getenv("WINDFALL_PCI");
+        unsigned domain, bus, device, function;
+        int used = 0;
+        if (!pci || sscanf(pci, "%4x:%2x:%2x.%1u%n", &domain, &bus, &device, &function, &used) != 4 || pci[used])
+            fail("set WINDFALL_PCI to the card's address, such as 0004:03:00.0");
+        dir_ = std::string("/sys/bus/pci/devices/") + pci + "/";
+        const uint64_t vendor = number("vendor");
+        id = uint16_t(number("device"));
+        revision = uint8_t(number("revision"));
+        if (vendor != 0x8086 || !is_battlemage(id)) fail("%s is not a Battlemage card (%04x:%04x)", pci, unsigned(vendor), id);
+        char link[256];
+        const ssize_t n = readlink((dir_ + "driver").c_str(), link, sizeof link - 1);
+        if (write && n > 0) fail("%s has a driver (%s). Unbind it first", pci, std::string(link, size_t(n)).c_str());
+        FILE *f = fopen((dir_ + "resource").c_str(), "r");
+        uint64_t bars[3][3] = {};
+        for (auto &b : bars)
+            if (!f || fscanf(f, "%" SCNx64 " %" SCNx64 " %" SCNx64, &b[0], &b[1], &b[2]) != 3) fail("could not read %sresource", dir_.c_str());
+        fclose(f);
+        bar0 = bars[0][0], bar2 = bars[2][0];
+        size_ = bar0 ? bars[0][1] - bar0 + 1 : 0;
+        bar2Size = bar2 ? bars[2][1] - bar2 + 1 : 0;
+        if (size_ < 0x1000000) fail("BAR0 has 0x%" PRIx64 " bytes, want 16 MiB", size_);
+        uint8_t command = 0;
+        const int config = open((dir_ + "config").c_str(), O_RDONLY | O_CLOEXEC);
+        const bool read = config >= 0 && pread(config, &command, 1, 4) == 1;
+        if (config >= 0) close(config);
+        if (!read || !(command & 2)) fail("memory access is off (echo 1 > %senable)", dir_.c_str());
+        const int fd = open((dir_ + "resource0").c_str(), (write ? O_RDWR : O_RDONLY) | O_SYNC | O_CLOEXEC);
+        void *p = fd < 0 ? MAP_FAILED : mmap(nullptr, size_, write ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0);
+        const int error = errno;
+        if (fd >= 0) close(fd);
+        if (p == MAP_FAILED) fail("%sresource0: %s", dir_.c_str(), strerror(error));
+        regs_ = static_cast<volatile uint32_t *>(p);
+    }
+    ~SysfsBus() override {
+        if (regs_) munmap(const_cast<uint32_t *>(regs_), size_);
+    }
+    uint32_t rd32(uint32_t reg) override { return regs_[check(reg) / 4]; }
+    void wr32(uint32_t reg, uint32_t value) override { regs_[check(reg) / 4] = value; }
+    uint64_t now_us() override {
+        timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return uint64_t(t.tv_sec) * 1000000 + uint64_t(t.tv_nsec) / 1000;
+    }
+    void delay_us(uint32_t us) override {
+        const timespec t{time_t(us / 1000000), long(us % 1000000) * 1000};
+        nanosleep(&t, nullptr);
+    }
+    uint16_t id = 0;
+    uint8_t revision = 0;
+    uint64_t bar0 = 0, bar2 = 0, bar2Size = 0;
+
+private:
+    uint64_t number(const char *name) const {
+        FILE *f = fopen((dir_ + name).c_str(), "r");
+        uint64_t v = 0;
+        const bool read = f && fscanf(f, "%" SCNx64, &v) == 1;
+        if (f) fclose(f);
+        if (!read) fail("could not read %s%s", dir_.c_str(), name);
+        return v;
+    }
+    uint32_t check(uint32_t reg) const {
+        if (reg & 3 || reg >= size_) fail("register 0x%x is outside of BAR0", reg);
+        return reg;
+    }
+    std::string dir_;
+    volatile uint32_t *regs_ = nullptr;
+    uint64_t size_ = 0;
+};
+
+int show(bool more) {
+    SysfsBus bus(more);
+    const char *name = model(bus.id);
+    printf("%s, PCI ID 8086:%04x rev %02x\n", name ? name : "a Battlemage card", bus.id, bus.revision);
+    printf("BAR0 0x%" PRIx64 ", BAR2 0x%" PRIx64 " with %" PRIu64 " MiB\n", bus.bar0, bus.bar2, bus.bar2Size >> 20);
+    const Identity id = identify(bus);
+    printf("graphics %u.%02u step %u, media %u.%02u step %u%s\n", id.graphics / 100, id.graphics % 100, id.graphicsStep, id.media / 100,
+           id.media % 100, id.mediaStep, id.known ? "" : ": NOT a Battlemage's");
+    printf("the card's own firmware: start %s (%u), VRAM %s\n", id.bootFailed ? "FAILED" : "without a failure", id.bootStatus, id.vramReady ? "ready" : "NOT ready");
+    printf("temperature: %u C, VRAM %u C\n", id.packageTemperature, id.vramTemperature);
+    fflush(stdout);
+    if (!more) return id.known && !id.bootFailed && id.vramReady ? 0 : 1;
+    const Details d = details(bus, id);
+    printf("VRAM %" PRIu64 " MiB, %" PRIu64 " MiB of it usable, GGTT at 0x%" PRIx64 "\n", d.vram >> 20, d.usable >> 20, d.ggtt);
+    printf("Xe cores: %u for graphics, %u for compute, with %u vector engines each; %u L3 nodes\n", d.geometryCores, d.computeCores, d.unitsPerCore, d.l3Nodes);
+    printf("GuC status 0x%08x: %s\n", d.guc, d.gucInReset ? "in reset" : "NOT in reset");
+    if (bus.bar2Size < d.vram) printf("the CPU sees only %" PRIu64 " MiB of the VRAM at a time\n", bus.bar2Size >> 20);
+    return 0;
+}
+
+int check(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) fail("%s: %s", path, strerror(errno));
+    std::vector<uint8_t> b;
+    uint8_t buffer[65536];
+    for (size_t n; (n = fread(buffer, 1, sizeof buffer, f)) > 0;) b.insert(b.end(), buffer, buffer + n);
+    fclose(f);
+    const GucFile g = parse_guc(b);
+    printf("GuC %u.%u.%u, submission interface %u.%u.%u\n", g.major, g.minor, g.patch, g.submitMajor, g.submitMinor, g.submitPatch);
+    printf("code 0x%x bytes at 0x%x, key 0x%x at 0x%x, %u KiB of VRAM for itself\n", g.codeSize, g.codeAt, g.keySize, g.keyAt, g.privateSize >> 10);
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        const std::string command = argc > 1 ? argv[1] : "";
+        if (argc == 2 && command == "identify") return show(false);
+        if (argc == 2 && command == "details") return show(true);
+        if (argc == 3 && command == "check") return check(argv[2]);
+        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details, or windfall-intel check GUC.bin\n");
+        return 2;
+    } catch (const Error &e) {
+        fflush(stdout);
+        fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+}
