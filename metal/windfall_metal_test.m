@@ -1504,29 +1504,30 @@ static void counter_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 
 /* Private arrays, most of them too large for registers, with the whole GPU busy. */
 static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
-    static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    const uint32_t most = [dev.name containsString:@"Intel"] ? 1900 : 2560; /* Intel's cards have 2048 words for each thread */
+    NSString *const src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "template <int N> static uint walk(uint i) {\n"
         "    uint a[N];\n"
         "    for (int k = 0; k < N; ++k) a[k] = i * 31u + uint(k);\n"
-        "    for (int r = 0; r < 200; ++r) { const uint at = (i + uint(r) * 7u) % N; a[at] += a[(at + 13u) % N] ^ uint(r); }\n"
+        "    for (int r = 0; r < 200; ++r) { const uint at = (i + uint(r) * 7u) %% N; a[at] += a[(at + 13u) %% N] ^ uint(r); }\n"
         "    uint s = 0; for (int k = 0; k < N; ++k) s = s * 33u + a[k]; return s; }\n"
         "kernel void small(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = walk<96>(i); }\n"
         "kernel void medium(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = walk<256>(i); }\n"
         "kernel void large(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = walk<700>(i); }\n"
-        "kernel void huge(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = walk<2560>(i); }\n"
+        "kernel void huge(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = walk<%u>(i); }\n"
         "struct record { uint w[20]; };\n" /* each thread at another place */
         "kernel void records(device uint *b [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
         "    record a[64];\n"
         "    for (uint k = 0; k < 64; ++k) for (uint w = 0; w < 20; ++w) a[k].w[w] = (i + 3 * k) * (w + 1);\n"
         "    uint s = 0;\n"
         "    for (uint r = 0; r < 40; ++r) {\n"
-        "        thread record &x = a[(i * 5 + r * 11) % 64];\n"
+        "        thread record &x = a[(i * 5 + r * 11) %% 64];\n"
         "        s = s * 31 + (x.w[1] ^ x.w[2] ^ x.w[3]) + x.w[6] * x.w[7] + x.w[17];\n"
-        "        thread record &y = a[(i + r * 7) % 64];\n"
+        "        thread record &y = a[(i + r * 7) %% 64];\n"
         "        y.w[2] += s; y.w[3] ^= r; y.w[4] = s >> 3; y.w[9] = r; y.w[10] = s; y.w[19] += 1;\n"
         "    }\n"
         "    for (uint k = 0; k < 64; ++k) for (uint w = 0; w < 20; ++w) s = s * 33 + a[k].w[w];\n"
-        "    b[i] = s; }\n";
+        "    b[i] = s; }\n", most];
     printf("Private arrays:\n");
     NSError *err = nil;
     /* First a small array alone, while there is scratch memory for the most waves: that hung a Radeon Pro W5500 */
@@ -1567,7 +1568,7 @@ static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLLibrary> lib = [dev newLibraryWithSource:all options:nil error:&err];
     id<MTLComputePipelineState> p[4] = {nil, nil, nil, nil};
     static NSString *const names[] = {@"small", @"medium", @"large", @"huge"};
-    static const uint32_t words[] = {96, 256, 700, 2560}; /* in registers, the others in scratch memory: up to 640 KiB per wave of 64 threads */
+    const uint32_t words[] = {96, 256, 700, most}; /* in registers, the others in scratch memory: up to 640 KiB per wave of 64 threads */
     int count = 0;
     while (count < 4 && lib && (p[count] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:names[count]] error:&err])) ++count;
     if (count < 4) {
