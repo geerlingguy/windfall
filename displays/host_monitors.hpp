@@ -25,6 +25,7 @@ public:
     HostMonitors(std::vector<std::unique_ptr<Copier>> copiers, Host host); // one for each display
     // about once a millisecond. pictures: where the renderer's buffers are, so far apart
     void tick(uint64_t pictures, uint64_t step);
+    bool monitor() const; // a port has one
     uint64_t copies() const { return copies_; }
 
 private:
@@ -34,6 +35,7 @@ private:
         uint32_t index = 0, next = 0, shown = 0; // slots, from 1; 0: none
         uint32_t rest = 0;                     // ticks until it is asked again
         bool said = false;
+        bool there = false; // a monitor
     };
     void tick(uint32_t display, uint64_t pictures, uint64_t step);
 

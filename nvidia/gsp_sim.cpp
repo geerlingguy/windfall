@@ -2136,6 +2136,23 @@ void run_screens(const char *name, const Files &files, bool events) {
         ticks(soon);
         CHECK(screens.lit() == 1 && card.picture && card.sorOf == 0x200 && mac[0].offered == 3 && card.dp.receives());
         draws(0, "from HDMI to DisplayPort");
+        dp(false), screens.elsewhere(true); // the last one again, but the host's own port has a monitor
+        ticks(soon);
+        CHECK(!screens.lit() && !card.picture && mac[0].gone == 2 && !mac[0].there);
+        dp(true);
+        ticks(soon);
+        CHECK(screens.lit() == 1 && card.picture && mac[0].offered == 4 && mac[0].there);
+        draws(0, "back from the host's port");
+        dp(false), screens.elsewhere(false);
+        ticks(soon);
+        CHECK(screens.lit() == 1 && mac[0].gone == 2 && mac[0].there);
+        screens.elsewhere(true); // plugged into the host's port only now
+        ticks(soon);
+        CHECK(!screens.lit() && mac[0].gone == 3 && !mac[0].there);
+        dp(true), screens.elsewhere(false);
+        ticks(soon);
+        CHECK(screens.lit() == 1 && card.picture && mac[0].offered == 5);
+        draws(0, "on the card again");
         card.otherMonitor = true; // a smaller one, for the second display
         card.second.pictureWidth = 640, card.second.pictureHeight = 480;
         mac[1].view.width = 640, mac[1].view.height = 480, mac[1].view.pitch = 2560;
@@ -2355,10 +2372,13 @@ void run_host_monitors(const Files &files) {
         CHECK(port[1].flips == 40);
         port[1].height = 720, port[1].plugged = false;
         ticks(8);
-        CHECK(!frames.shown[WF_DISPLAYS + 1]);
+        CHECK(!frames.shown[WF_DISPLAYS + 1] && monitors.monitor());
+        port[0].plugged = false;
+        ticks(8);
+        CHECK(!monitors.monitor());
         port[1].plugged = true;
         ticks(1100);
-        CHECK(shows(1, 78 << 16) && port[1].flips == 41);
+        CHECK(monitors.monitor() && shows(1, 78 << 16) && port[1].flips == 41);
         compute.stop();
     } catch (const Error &e) {
         bad("%s", e.what());

@@ -139,6 +139,7 @@ void Desktop::open(const Copiers &make, const SecondScreen::Host *second) {
     second_ = std::make_unique<SecondScreen>(make(true), host);
 }
 void Desktop::tick() {
+    screens_->elsewhere(hostMonitors_ && frames_.file && hostMonitors_->monitor());
     screens_->tick();
     if (hostMonitors_ && frames_.file) hostMonitors_->tick(uint64_t(screens_->vram_mib()) << 20, uint64_t(screens_->buffer_mib()) << 20);
     if (second_ && frames_.file) second_->tick(uint64_t(screens_->vram_mib()) << 20, uint64_t(screens_->buffer_mib()) << 20);

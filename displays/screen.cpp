@@ -43,7 +43,7 @@ void Screen::hold(uint32_t slots) {
 void Screen::withdraw() {
     withdrawn_ = true;
     memory_->taken[head_] = 0;
-    for (const auto f : {+[](Screen &s) { s.d_.hide(s.head_); }, +[](Screen &s) { s.hold(0); }, +[](Screen &s) { if (s.host_.gone && s.memory_->others(s.head_)) s.host_.gone(); }})
+    for (const auto f : {+[](Screen &s) { s.d_.hide(s.head_); }, +[](Screen &s) { s.hold(0); }, +[](Screen &s) { if (s.host_.gone && !s.memory_->last(s.head_)) s.host_.gone(); }})
         try {
             f(*this);
         } catch (const std::runtime_error &e) {
@@ -193,7 +193,7 @@ void Screen::tick() {
     const bool told = ask && changed_ & output_.id;
     if (ask) changed_ = 0;
     if (ask && (gone_ || told || !d_.tells())) look_for_monitor(told);
-    if (gone_ && ticks_ - goneAt_ >= kPatience && (!wokeAt_ || ticks_ - wokeAt_ >= kWaking) && memory_->others(head_)) {
+    if (gone_ && ticks_ - goneAt_ >= kPatience && (!wokeAt_ || ticks_ - wokeAt_ >= kWaking) && !memory_->last(head_)) {
         printf("the display of %s goes away\n", output_.monitor.name), fflush(stdout);
         return withdraw();
     }

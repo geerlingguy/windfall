@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "host_monitors.hpp"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace windfall::displays {
@@ -11,6 +12,10 @@ uint32_t bit(uint32_t slot) { return slot ? 1u << (slot - 1) : 0; }
 
 HostMonitors::HostMonitors(std::vector<std::unique_ptr<Copier>> copiers, Host host) : host_(std::move(host)) {
     for (auto &c : copiers) all_.push_back({std::move(c)});
+}
+
+bool HostMonitors::monitor() const {
+    return std::any_of(all_.begin(), all_.end(), [](const One &o) { return o.there; });
 }
 
 void HostMonitors::tick(uint64_t pictures, uint64_t step) {
@@ -32,6 +37,7 @@ void HostMonitors::tick(uint32_t display, uint64_t pictures, uint64_t step) {
     o.rest = kBusy - 1;
     Target t;
     const Answer answer = host_.target(display, t);
+    if (answer != Answer::Wait) o.there = answer == Answer::Yes;
     if (answer != Answer::Yes) {
         if (answer == Answer::NoMonitor) {
             if (o.shown) printf("no monitor on the host's port %u any more\n", display + 1), fflush(stdout), host_.holds(display, 0);
