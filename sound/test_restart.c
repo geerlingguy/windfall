@@ -47,8 +47,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "serve")) return serve();
-    const AudioServerPlugInHostInterface *ours = &host;
-    initialize(NULL, &ours);
+    initialize(NULL, &host);
     sleep(3); // some tries without a program
     expect(false, 0, "no output without the program");
     launchctl("bootstrap", argv[1]);
