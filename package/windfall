@@ -19,6 +19,8 @@ set -euo pipefail
 DEST=${WINDFALL_DESTDIR:-} # for tests: everything goes below this folder
 ROOT=$DEST/usr/local/windfall
 BUNDLES=$DEST/Library/GPUBundles
+# WebKit's GPU process may not load code from /Library, but from here. Pectin keeps its own driver in the same folder
+TYPES=$DEST/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
 DAEMONS=$DEST/Library/LaunchDaemons
 AGENTS=$DEST/Library/LaunchAgents
 APP=$DEST/Applications/Windfall.app
@@ -140,6 +142,17 @@ fetch_firmware() { # DIR CHECKSUMS URL: from linux-firmware; only what is missin
     done <"$2"
 }
 
+put_desktop() { # the plug-in that draws: its binary is a link to a copy that Safari may load
+    local code=AddonDesktop.bundle/Contents/MacOS/AddonDesktop
+    put "$ROOT/AddonDesktop.bundle" "$BUNDLES/AddonDesktop.bundle"
+    if [ -d "$TYPES" ] && put "$ROOT/AddonDesktop.bundle" "$TYPES/AddonDesktop.bundle"; then
+        ln -s "/${TYPES#"$DEST"/}/$code" "$BUNDLES/$code.new"
+        mv -f "$BUNDLES/$code.new" "$BUNDLES/$code"
+    else
+        echo "windfall: cannot write to $TYPES: the Pi's GPU goes on drawing Safari" >&2
+    fi
+}
+
 launchd_job() { # LABEL ARGUMENTS [MORE KEYS]: runs from the next start on
     cat >"$DAEMONS/$1.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -195,7 +208,8 @@ install_all() {
     put "$ROOT/$LOAD.plist" "$DAEMONS/$LOAD.plist"
     put "$ROOT/$MENU.plist" "$AGENTS/$MENU.plist"
     ln -sf /usr/local/windfall/windfall "$COMMAND"
-    for f in WindfallMetal AddonDesktop; do put "$ROOT/$f.bundle" "$BUNDLES/$f.bundle"; done
+    put "$ROOT/WindfallMetal.bundle" "$BUNDLES/WindfallMetal.bundle"
+    put_desktop
     put "$ROOT/WindfallSound.driver" "$HAL/WindfallSound.driver"
     put "$ROOT/Windfall.app" "$APP"
     switch_kernel
@@ -224,7 +238,7 @@ uninstall_all() {
     rm -f "${DAEMONS:?}/${LABEL:?}.plist" "${DAEMONS:?}/org.windfall.desktop.plist" "${DAEMONS:?}/${SOUND:?}.plist" \
         "${DAEMONS:?}/${VIDEO:?}.plist" "${DAEMONS:?}/${APPS:?}.plist" "${DAEMONS:?}/${NVIDIA:?}.plist" "${DAEMONS:?}/${LOAD:?}.plist" \
         "${AGENTS:?}/${MENU:?}.plist" "${APPLIST:?}"
-    rm -rf "${BUNDLES:?}/WindfallMetal.bundle" "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${APP:?}" "${ROOT:?}"
+    rm -rf "${BUNDLES:?}/WindfallMetal.bundle" "${BUNDLES:?}/PectinPolaris.bundle" "${BUNDLES:?}/AddonDesktop.bundle" "${TYPES:?}/AddonDesktop.bundle" "${HAL:?}/WindfallSound.driver" "${APP:?}" "${ROOT:?}"
     echo "Removed. Restart to finish."
 }
 
@@ -360,6 +374,11 @@ desktop() {
 }
 
 apps() { # NAME...|all|off
+    local name names=()
+    for name in "$@"; do # Safari's pages are drawn by a process of WebKit's, as are those of other apps that show web pages
+        [ "$name" != Safari ] || name=com.apple.WebKit.GPU
+        names+=("$name")
+    done
     [ -x "$ROOT/windfall" ] || die "install Windfall first"
     if [ "$*" = off ]; then # the job keeps running until the restart: apps that are open need it
         rm -f "${APPLIST:?}" "${DAEMONS:?}/${APPS:?}.plist"
@@ -374,7 +393,7 @@ apps() { # NAME...|all|off
     fi
     mkdir -p "$ROOT/appcache"
     chown nobody "$ROOT/appcache"
-    if [ "$*" = all ]; then echo "*"; else printf '%s\n' "$@"; fi >"$APPLIST.new"
+    if [ "$*" = all ]; then echo "*"; else printf '%s\n' "${names[@]}"; fi >"$APPLIST.new"
     chmod 644 "$APPLIST.new"
     launchd_job "$APPS" "<string>/usr/local/windfall/windfall</string><string>serve-apps</string>" \
         "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

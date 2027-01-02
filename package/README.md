@@ -144,12 +144,13 @@ The Pi's own GPU draws apps' Metal graphics unless you name them. Maps works thi
 cards are untested, and apps that use OpenGL, such as Chess, stay as they are.
 
 ```sh
-sudo windfall apps Maps               # or several names, or all
+sudo windfall apps Maps Safari        # one or several names, or all
 sudo windfall apps off
 ```
 
 It takes effect when an app is next opened, with the desktop drawn by either GPU. Names are those of the programs, as Activity
-Monitor shows them. It needs a host that asks the add-on for apps too (`addon_app_device` in
+Monitor shows them. `Safari` stands for `com.apple.WebKit.GPU`, the process that draws its pages and WebGL. It does so for
+other apps with web pages too. It needs a host that asks the add-on for apps too (`addon_app_device` in
 [include/addon_slot.h](../include/addon_slot.h)); with an older one nothing changes. A program named here sees the card
 once, as the device that draws. With `all`, or without its name, it also sees Windfall's compute-only device, unless its
 bundle says that it is a game: games that went looking for the fastest card picked that one and failed. Another app that

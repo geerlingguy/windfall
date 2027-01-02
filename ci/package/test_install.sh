@@ -7,7 +7,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 t=$(mktemp -d)
 trap 'rm -rf "${t:?}"' EXIT
-mkdir -p "$t/bin" "$t/boot" "$t/dest/var/run" "$t/pkg/WindfallMetal.bundle/Contents/MacOS" "$t/pkg/AddonDesktop.bundle/Contents/MacOS" \
+types=$t/dest/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
+mkdir -p "$t/bin" "$t/boot" "$types" "$t/dest/var/run" "$t/pkg/WindfallMetal.bundle/Contents/MacOS" "$t/pkg/AddonDesktop.bundle/Contents/MacOS" \
     "$t/pkg/WindfallSound.driver/Contents/MacOS" "$t/pkg/Windfall.app/Contents/MacOS"
 fail() { echo "FAIL $*" >&2; exit 1; }
 # id: root; the rest: only note that they ran
@@ -49,7 +50,9 @@ says() { grep -q "$1" <<<"$("$inst/windfall" status)"; }
 
 "$t/pkg/windfall" install --gfx-init "--power-limit 110" >/dev/null || fail install
 cmp -s "$t/boot/kernel_2712.img" "$t/host.img" && fail "the kernel did not change"
-[ -f "$t/dest/Library/GPUBundles/AddonDesktop.bundle/Contents/MacOS/AddonDesktop" ] || fail "no bundle"
+code=AddonDesktop.bundle/Contents/MacOS/AddonDesktop
+cmp -s "$types/$code" "$t/pkg/$code" || fail "no plug-in where Safari may load it"
+[ "$t/dest$(readlink "$t/dest/Library/GPUBundles/$code")" = "$types/$code" ] || fail "the bundle's link"
 [ -f "$t/dest/Library/Audio/Plug-Ins/HAL/WindfallSound.driver/Contents/MacOS/WindfallSound" ] || fail "no sound plug-in"
 [ -f "$t/dest/Applications/Windfall.app/Contents/MacOS/Windfall" ] || fail "no icon for the menu bar"
 for n in Daemons/org.windfall.{card,audio,video,nvidia,load} Agents/org.windfall.menu; do
@@ -154,6 +157,8 @@ python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' \
     "$t/dest/Library/LaunchDaemons/org.windfall.apps.plist" || fail apps.plist
 "$inst/windfall" serve-apps >/dev/null || fail serve-apps
 [ "$(tail -1 "$t/calls")" = "renderer --apps 256" ] || fail "the apps' renderer: $(tail -1 "$t/calls")"
+"$inst/windfall" apps Maps Safari >/dev/null || fail "apps with Safari"
+[ "$(tail -1 "$list")" = com.apple.WebKit.GPU ] || fail "Safari's own process isn't on the list"
 "$inst/windfall" apps all >/dev/null || fail "apps all"
 [ "$(cat "$list")" = "*" ] || fail "the list of all apps"
 "$inst/windfall" apps off >/dev/null || fail "apps off"
