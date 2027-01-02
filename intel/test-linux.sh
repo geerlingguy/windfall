@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
-# Usage: intel/test-linux.sh record|details|start|jobs|restore OUTDIR
+# Usage: intel/test-linux.sh record|details|start|jobs|shaders|restore OUTDIR
 #   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
 #   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
 #   start    the same, then starts the card's GuC firmware twice, with the file from Linux's own firmware folder (or GUC=FILE)
 #   jobs     the same start, and small jobs on every engine
+#   shaders  the same jobs, and small compute shaders
 #   restore  gives it back to Linux's driver
 # It never resets the card or a bus: on the Altra a bus reset can lose other devices until the power is cut.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-}
-[[ "$command" =~ ^(record|details|start|jobs|restore)$ && -n "$out" ]] || { sed -n 4,10p "$0" >&2; exit 2; }
+[[ "$command" =~ ^(record|details|start|jobs|shaders|restore)$ && -n "$out" ]] || { sed -n 4,11p "$0" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -50,7 +51,7 @@ case $command in
     if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
     else "$out/windfall-intel" identify || say "identify ended with $?"; fi
     ;;
-  details | start | jobs)
+  details | start | jobs | shaders)
     arguments=("$command")
     if [[ $command != details ]]; then
       file=${GUC:-}

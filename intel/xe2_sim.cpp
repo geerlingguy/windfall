@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Runs xe2.cpp, guc.cpp and work.cpp against a simulated Arc B580 and made-up GuC files. Offsets are written out here again. The card
+// Runs xe2.cpp, guc.cpp, work.cpp and shaders.cpp against a simulated Arc B580 and made-up GuC files. Offsets are written out here again. The card
 // answers the graphics part's registers only while it's awake, and takes writes only where the tool may write. Its GuC reads
 // everything through the GGTT and checks what it's given. It can't tell whether a real card agrees: the fuses, the VRAM's
-// layout and how the GuC behaves are made up.
+// layout and how the GuC behaves are made up. It can't run shaders either: it knows what the ones of first.ll should do, and
+// does that for every thread that a launch asks for.
 // Usage: xe2_sim [GUC.bin]
-#include "work.hpp"
+#include "first_shaders.hpp"
+#include "shaders.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -324,7 +326,7 @@ static void guc_tests(const std::vector<uint8_t> &file) {
 // Takes jobs too: its GuC reads messages from the queue in VRAM, and its engines run the few commands that the jobs are made of,
 // through the page table. They run at once, so nothing here is about timing.
 struct WorkCard final : GucCard {
-    enum Trouble { Fine, Hang, NotMapped, Refusal, WrongNumber, LostEvent, StuckFullReset };
+    enum Trouble { Fine, Hang, NotMapped, Refusal, WrongNumber, LostEvent, StuckFullReset, LostThreads };
     Trouble trouble;
     struct Context {
         uint32_t kind, mask, at;
@@ -333,7 +335,7 @@ struct WorkCard final : GucCard {
     std::map<uint32_t, Context> contexts;
     std::map<uint32_t, uint64_t> queue; // settings by key
     bool open = false, render = false, ccs = false;
-    int resets = 0, jobs = 0, copies = 0, wraps = 0;
+    int resets = 0, jobs = 0, copies = 0, wraps = 0, launches = 0;
     uint32_t sendHead = 0, receiveTail = 0;
     explicit WorkCard(const std::vector<uint8_t> &f, Trouble t = Fine) : GucCard(f), trouble(t) { regs[0x9114] = 0xfu << 16; }
     bool works() const override { return true; }
@@ -488,7 +490,7 @@ struct WorkCard final : GucCard {
             const uint64_t v = uint64_t(word(at + 4)) << 32 | word(at);
             if (!v) return nullptr;
             if (level == 0 || (level == 1 && v & 128)) {
-                check((v & 0x803) == 0x803 && (v & 0x18) == 0x18, "a page");
+                check((v & 0x803) == 0x803 && ((v & 0x18) == 0x18 || !(v & 0x18)), "a page");
                 const uint64_t mask = level ? 0x1fffff : 0xfff;
                 return &word((v & 0xffffffffff000ull & ~mask) + (address & mask & ~3ull));
             }
@@ -548,11 +550,118 @@ struct WorkCard final : GucCard {
             }
         }
     }
+    template <size_t N> bool is(uint64_t code, const uint32_t (&file)[N]) {
+        for (size_t i = 19; i < N; i++) {
+            const uint32_t *v = job(code + (i - 19) * 4);
+            if (!v || *v != file[i]) return false;
+        }
+        return true;
+    }
+    void launch(const uint32_t (&w)[40], uint64_t heap, uint32_t mocs) {
+        check(heap && (w[0] & ~(1u << 14)) == 0x72080026 && !w[1] && !w[2] && !w[3] && !w[13] && !w[14] && !w[18] && !w[20] && !w[21] && !w[22] && !w[23] && !w[25], "a launch");
+        check(w[27] == mocs << 5 && (w[4] & 0xc206007f) == 0x82040000, "a launch's settings");
+        const uint64_t code = heap + w[19], block = uint64_t(w[33]) << 32 | w[32];
+        check(!(w[19] & 63) && !(block & 63), "a launch's addresses");
+        uint32_t a[24];
+        for (uint32_t i = 0; i < 24; i++) {
+            const uint32_t *v = job(block + i * 4);
+            check(v, "a launch's block isn't mapped");
+            a[i] = *v;
+        }
+        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), speed = is(code, kSpeed);
+        check(places || shared || loops || count || speed || is(code, kNumbers), "a launch's code");
+        const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
+        check(full[0] == (places ? 8u : loops ? 32u : 64u) && full[1] == (places ? 4u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
+        uint32_t local[3];
+        for (int d = 0; d < 3; d++) {
+            const uint32_t left = a[4 + d] - w[10 + d] * full[d];
+            check(w[7 + d] && w[10 + d] == a[8 + d] && a[d] == (a[4 + d] + full[d] - 1) / full[d] && w[10 + d] + w[7 + d] <= a[d], "a launch's threadgroups");
+            local[d] = left < full[d] ? left : full[d];
+            check(local[d] == full[d] ? left >= w[7 + d] * full[d] : w[7 + d] == 1, "a partial threadgroup");
+        }
+        const uint32_t threads = local[0] * local[1] * local[2];
+        const bool partial = threads != full[0] * full[1] * full[2];
+        check(a[11] == partial && (w[24] & 1023) == (threads + 31) / 32 && w[5] == (threads % 32 ? (1u << threads % 32) - 1 : ~0u), "a launch's threads");
+        check((w[24] >> 16) == (shared ? 0x1001u : 0u) && w[26] == (shared ? 1u : 0u), "a launch's threadgroup memory and barrier");
+        check((w[4] >> 26 & 15) == (places ? 15u : 9u) && !(w[4] & 0x01f80000), "a launch's numbers of threads");
+        const auto cell = [&](int slot, uint32_t i) -> uint32_t & {
+            uint32_t *v = job((uint64_t(a[17 + slot * 4]) << 32 | a[16 + slot * 4]) + i * 4);
+            check(i * 4 < a[18 + slot * 4] && v, "a shader wrote outside of its buffer");
+            return *v;
+        };
+        const auto number = [](float f) { uint32_t v; memcpy(&v, &f, 4); return v; };
+        launches++;
+        for (uint32_t g2 = 0; g2 < w[9]; g2++) for (uint32_t g1 = 0; g1 < w[8]; g1++) for (uint32_t g0 = 0; g0 < w[7]; g0++)
+            for (uint32_t t = 0; t < threads; t++) {
+                if (trouble == LostThreads && t == 40) continue;
+                const uint32_t g[] = {w[10] + g0, w[11] + g1, w[12] + g2}, l[] = {t % local[0], t / local[0] % local[1], t / local[0] / local[1]};
+                const uint32_t x = g[0] * full[0] + l[0], y = g[1] * full[1] + l[1], z = g[2] * full[2] + l[2];
+                if (places) {
+                    cell(0, (z * a[5] + y) * a[4] + x) = l[0] | l[1] << 5 | l[2] << 10 | g[0] << 15 | g[1] << 20 | g[2] << 25;
+                } else if (shared) {
+                    cell(0, x) = (g[0] * 64 + 63 - l[0]) * 5 + 1;
+                } else if (loops) {
+                    static const int32_t table[] = {3, 1415926, -5, 35897, 932384, -6264, 33832, 795};
+                    uint32_t k = 0;
+                    for (uint32_t n = x + 1; n != 1; k++) n = n % 2 ? 3 * n + 1 : n / 2;
+                    cell(0, x) = k + uint32_t(table[x % 8]);
+                } else if (count) {
+                    cell(0, 0)++;
+                    cell(0, x + 1) = number(float(x) * 0.5f + 1.25f);
+                } else if (speed) {
+                    check(cell(1, 0) == number(1) && cell(1, 1) == number(1), "the speed test's numbers");
+                    cell(0, x) = number(131100);
+                } else {
+                    cell(0, x) = x * 3 + 7;
+                }
+            }
+    }
     bool commands(uint64_t at, const Context &c) {
+        bool waited = true, mode = false;
+        uint64_t heap = 0;
+        uint32_t cores = 0, mocs = 0;
         for (;;) {
             const auto next = [&] { const uint32_t *v = job(at); check(v, "commands that aren't mapped"); at += 4; return *v; };
             const uint32_t w = next();
-            if (w == 0x05000000) return true;
+            if (w == 0x05000000) {
+                check(waited, "the end doesn't wait for the shaders");
+                return true;
+            }
+            if (w == 0x7a000a04) {
+                check(c.kind != 3 && next() == 1u << 20 && !next() && !next() && !next() && !next(), "a wait");
+                waited = true;
+                continue;
+            }
+            if (w == 0x61050001) {
+                check(waited && next() == 0x039f0000 && next() == 0xffff0040, "the compute mode");
+                mode = true;
+                continue;
+            }
+            if (w == 0x61010014) {
+                uint32_t v[22] = {w};
+                for (int i = 1; i < 22; i++) v[i] = next();
+                mocs = v[3] >> 17 & 63;
+                check((mocs == 3 && v[3] == (3u << 17 | 1u << 23)) || (mocs == 1 && v[3] == (1u << 17 | 2u << 23)), "the memory's cache settings");
+                for (const int i : {1, 4, 6, 8, 16, 19}) check(v[i] == (mocs << 5 | 1) && !v[i + 1], "a base address");
+                for (const int i : {12, 13, 14, 15}) check(v[i] == 0xfffff001, "a base address' size");
+                check((v[10] & 4095) == (mocs << 5 | 1) && !v[18] && !v[21], "the shaders' base address");
+                heap = uint64_t(v[11]) << 32 | (v[10] & ~4095u);
+                continue;
+            }
+            if (w == 0x72000004) {
+                const uint32_t v[] = {next(), next(), next(), next(), next()};
+                check(!v[0] && !v[1] && !v[3] && !v[4] && v[2] == ((larger ? 2048u : 1280u) << 16 | 0x8000), "the number of threads");
+                cores = v[2] >> 16;
+                continue;
+            }
+            if ((w & 0xffff0000) == 0x72080000) {
+                check(c.kind != 3 && mode && cores, "a launch before the setup");
+                uint32_t v[40] = {w};
+                for (int i = 1; i < 40; i++) v[i] = next();
+                launch(v, heap, mocs);
+                waited = false;
+                continue;
+            }
             if (w == 0x10000002) {
                 const uint64_t low = next(), to = uint64_t(next()) << 32 | low;
                 const uint32_t v = next();
@@ -592,7 +701,8 @@ static void work_tests(const std::vector<uint8_t> &file) {
                 guc.start();
                 check(guc.engines().size() == 7, "the engines");
                 check(first_jobs(guc).size() == 7 && card.contexts.empty(), "the first jobs");
-                check(card.jobs == i * 142 && card.copies == i * 2, "the number of jobs");
+                check(card.jobs == i * 142 + (i - 1) * 90 && card.copies == i * 2, "the number of jobs");
+                check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches == i * 10 * 17, "the first shaders");
             }
             Space space(guc); // large pages, and mistakes
             space.map(4 << 20, 4ull << 30, 4 << 20, Space::kCached);
@@ -621,7 +731,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
         WorkCard::Trouble trouble;
         const char *text;
     } faults[] = {{WorkCard::Hang, "job 1 of 1 isn't done"}, {WorkCard::NotMapped, "isn't mapped (0x6000, 1). Started 1, done 0 of 1. render engine"}, {WorkCard::Refusal, "refuses a message: error 0x30, hint 0x7"},
-                  {WorkCard::WrongNumber, "render engine wrote"}, {WorkCard::LostEvent, "doesn't send 0x1002"}, {WorkCard::StuckFullReset, "graphics part doesn't end"}};
+                  {WorkCard::WrongNumber, "render engine wrote"}, {WorkCard::LostEvent, "doesn't send 0x1002"}, {WorkCard::StuckFullReset, "graphics part doesn't end"}, {WorkCard::LostThreads, "one threadgroup on the render engine, uncached: word 40 is 0xdeadbeef instead of 0x0000007f (never written), 1 of 64 wrong"}};
     for (const auto &f : faults) {
         WorkCard card(file, f.trouble);
         const Identity id = identify(card);
@@ -630,6 +740,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
             Guc guc(card, id, d, file, 0xe20b, 0, Guc::Mode::Work);
             guc.start();
             first_jobs(guc);
+            first_shaders(guc, d);
         });
         check(!card.awake && !card.render && !card.locked && !card.running, "left in use after an error");
     }

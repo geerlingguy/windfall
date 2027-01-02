@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+#include "shaders.hpp"
+
+#include "first_shaders.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+
+namespace windfall::intel {
+
+namespace {
+
+constexpr uint64_t kHeap = 0x1000000000, kBlocks = 0x2000000000, kBatch = 0x3000000000, kData = 0x4000000000; // any will do
+constexpr uint32_t kHeapBytes = 64 << 10, kBlocksBytes = 64 << 10, kBatchBytes = 4096, kDataBytes = 1 << 20;
+constexpr uint32_t kInput = kDataBytes - 4096; // of the second buffer
+constexpr uint32_t kThreadsPerUnit = 8, kUntouched = 0xdeadbeef;
+
+// One address space with everything in it, read and written with one setting of the caches
+class Shaders {
+public:
+    Shaders(Guc &guc, const Details &details, uint32_t mocs)
+        : guc_(guc), space_(guc), perCore_(details.unitsPerCore * kThreadsPerUnit), threads_(perCore_ * details.computeCores), mocs_(mocs), heap_(guc.take(kHeapBytes)),
+          blocks_(guc.take(kBlocksBytes)), batch_(guc.take(kBatchBytes)), data_(guc.take(kDataBytes)) {
+        const uint32_t cache = mocs == PACO_XE2_UNCACHED ? Space::kUncached : Space::kCached;
+        space_.map(kHeap, Guc::kVram + heap_, kHeapBytes, cache);
+        space_.map(kBlocks, Guc::kVram + blocks_, kBlocksBytes, cache);
+        space_.map(kBatch, Guc::kVram + batch_, kBatchBytes);
+        space_.map(kData, Guc::kVram + data_, kDataBytes, cache);
+    }
+    const Space &space() const { return space_; }
+    uint32_t data(uint32_t at) { return guc_.word(data_ + at * 4); }
+    void set_data(uint32_t at, uint32_t value) { guc_.set_word(data_ + at * 4, value); }
+
+    // Microseconds from the submission to the end
+    template <size_t N> uint64_t run(Queue &queue, const uint32_t (&file)[N], const uint32_t (&grid)[3]) {
+        paco_header h;
+        memcpy(&h, file, sizeof h);
+        constexpr uint32_t header = sizeof h / 4;
+        if (h.magic != PACO_MAGIC || h.version != PACO_VERSION || h.gfx != PACO_XE2 || N != header + h.code_dw || N * 4 > kHeapBytes) fail("not a kernel for this card");
+        if (h.scratch_bytes_per_wave) fail("the kernel needs scratch memory");
+        for (uint32_t i = 0; i < h.code_dw; i++) guc_.set_word(heap_ + i * 4, file[header + i]);
+        paco_xe2_grid g{};
+        for (int d = 0; d < 3; d++) g.groups[d] = (grid[d] + h.local[d] - 1) / h.local[d], g.partial[d] = grid[d] % h.local[d];
+        uint32_t w[PACO_XE2_SETUP_DWORDS], at = batch_, block = 0;
+        const auto add = [&](const uint32_t *words, uint32_t n) {
+            if (at + n * 4 > batch_ + kBatchBytes) fail("too many commands");
+            for (uint32_t i = 0; i < n; i++) guc_.set_word(at, words[i]), at += 4;
+        };
+        paco_xe2_setup(w, kHeap, threads_, mocs_);
+        add(w, PACO_XE2_SETUP_DWORDS);
+        for (uint32_t i = 0; i < paco_xe2_launches(&g); i++) {
+            const paco_xe2_launch l = paco_xe2_part(&g, &h, i);
+            const paco_nv_args a = paco_xe2_args(&g, &l, &h, kHeap);
+            uint32_t words[sizeof a / 4 + 8], walker[PACO_XE2_WALKER_DWORDS];
+            memcpy(words, &a, sizeof a);
+            const uint32_t table[] = {uint32_t(kData), uint32_t(kData >> 32), kInput, 0, uint32_t(kData + kInput), uint32_t((kData + kInput) >> 32), kDataBytes - kInput, 0};
+            memcpy(words + sizeof a / 4, table, sizeof table);
+            for (uint32_t k = 0; k < std::size(words); k++) guc_.set_word(blocks_ + block + k * 4, words[k]);
+            paco_xe2_walker(walker, &h, &l, 0, kBlocks + block, perCore_, mocs_);
+            add(walker, PACO_XE2_WALKER_DWORDS);
+            block += 256;
+        }
+        paco_xe2_wait(w);
+        add(w, PACO_XE2_WAIT_DWORDS);
+        const uint32_t end[] = {0xau << 23, 0}; // MI_BATCH_BUFFER_END
+        add(end, 2);
+        guc_.word(at - 4); // all of it has arrived
+        const uint64_t begin = guc_.bus().now_us();
+        queue.submit(kBatch);
+        queue.wait(5000000);
+        return guc_.bus().now_us() - begin;
+    }
+
+private:
+    Guc &guc_;
+    Space space_;
+    const uint32_t perCore_, threads_, mocs_, heap_, blocks_, batch_, data_;
+};
+
+uint32_t steps(uint32_t i) {
+    constexpr int32_t table[] = {3, 1415926, -5, 35897, 932384, -6264, 33832, 795};
+    uint32_t k = 0;
+    for (uint32_t n = i + 1; n != 1; k++) n = n & 1 ? 3 * n + 1 : n >> 1;
+    return k + uint32_t(table[i & 7]);
+}
+
+} // namespace
+
+std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
+    std::vector<std::string> lines;
+    uint32_t id = 1;
+    for (const uint32_t mocs : {PACO_XE2_UNCACHED, PACO_XE2_CACHED}) {
+        Shaders shaders(guc, details, mocs);
+        for (const Engine &e : guc.engines()) {
+            if (e.kind != 0 && e.kind != 4) continue;
+            Queue queue(guc, e, id++, shaders.space());
+            uint32_t ran = 0;
+            // want(i): what the i-th of the n words should be. The ones behind them must stay as they were
+            const auto test = [&](const char *name, const auto &kernel, const uint32_t(&grid)[3], uint32_t n, const auto &want) {
+                for (uint32_t i = 0; i < n + 64; i++) shaders.set_data(i, i < n ? kUntouched : ~kUntouched);
+                shaders.run(queue, kernel, grid);
+                for (uint32_t i = 0; i < n + 64; i++) {
+                    const uint32_t is = shaders.data(i), should = i < n ? want(i) : ~kUntouched;
+                    if (is == should) continue;
+                    uint32_t wrong = 0;
+                    for (uint32_t k = i; k < n + 64; k++) wrong += shaders.data(k) != (k < n ? want(k) : ~kUntouched);
+                    fail("%s on the %s engine, %s: word %u is 0x%08x instead of 0x%08x%s, %u of %u wrong", name, e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", i, is, should,
+                         is == kUntouched ? " (never written)" : "", wrong, n);
+                }
+                ran++;
+            };
+            test("one threadgroup", kNumbers, {64, 1, 1}, 64, [](uint32_t i) { return i * 3 + 7; });
+            test("numbers", kNumbers, {8192, 1, 1}, 8192, [](uint32_t i) { return i * 3 + 7; });
+            test("a partial threadgroup", kNumbers, {8192 + 37, 1, 1}, 8192 + 37, [](uint32_t i) { return i * 3 + 7; });
+            const auto places = [](uint32_t x, uint32_t y) {
+                return [=](uint32_t i) {
+                    const uint32_t at[] = {i % x, i / x % y, i / x / y};
+                    return at[0] % 8 | (at[1] % 4) << 5 | (at[2] % 2) << 10 | at[0] / 8 << 15 | at[1] / 4 << 20 | at[2] / 2 << 25;
+                };
+            };
+            test("places", kPlaces, {32, 16, 8}, 32 * 16 * 8, places(32, 16));
+            test("places with partial threadgroups", kPlaces, {37, 23, 11}, 37 * 23 * 11, places(37, 23)); // eight launches
+            test("threadgroup memory", kShared, {8192, 1, 1}, 8192, [](uint32_t i) { return (i / 64 * 64 + 63 - i % 64) * 5 + 1; });
+            test("loops", kSteps, {8192, 1, 1}, 8192, steps);
+            test("counting", kCount, {4096, 1, 1}, 4097, [](uint32_t i) { return i ? std::bit_cast<uint32_t>(float(i - 1) * 0.5f + 1.25f) : kUntouched + 4096; });
+            // For the speed
+            shaders.set_data(kInput / 4, std::bit_cast<uint32_t>(1.0f));
+            shaders.set_data(kInput / 4 + 1, std::bit_cast<uint32_t>(1.0f));
+            constexpr uint32_t kThreads = 65536;
+            const uint64_t us = std::max<uint64_t>(shaders.run(queue, kSpeed, {kThreads, 1, 1}), 1);
+            for (uint32_t i = 0; i < kThreads; i++)
+                if (shaders.data(i) != std::bit_cast<uint32_t>(8 * 16384.0f + 28)) fail("speed on the %s engine: word %u is 0x%08x", e.name, i, shaders.data(i));
+            char line[160];
+            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran + 1, kThreads * 8.0 * 2 * 16384 / double(us) / 1e6);
+            lines.push_back(line);
+        }
+    }
+    return lines;
+}
+
+} // namespace windfall::intel

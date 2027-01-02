@@ -9,8 +9,9 @@
 //                   protected memory stays set, to the same numbers as Linux's
 //   jobs GUC.bin    the same, but gives every engine jobs that write numbers, and the copy engines one that copies. Resets the
 //                   graphics part (not the card) before and after
+//   shaders GUC.bin the same, then runs small compute shaders on the render and compute engines and checks what they write
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
-#include "work.hpp"
+#include "shaders.hpp"
 
 #include <cerrno>
 #include <cinttypes>
@@ -186,7 +187,7 @@ int start(const char *path) {
     return 0;
 }
 
-int jobs(const char *path) {
+int jobs(const char *path, bool shaders) {
     const auto file = load(path);
     SysfsBus bus(true);
     const Identity id = identify(bus);
@@ -200,11 +201,14 @@ int jobs(const char *path) {
         printf("the GuC is ready after %" PRIu64 " us, status 0x%08x, and has its queues\n", guc.startedIn, guc.status);
         fflush(stdout);
         for (const auto &line : first_jobs(guc)) printf("  %s\n", line.c_str());
+        fflush(stdout);
+        if (shaders)
+            for (const auto &line : first_shaders(guc, d)) printf("  %s\n", line.c_str());
         guc.stop();
         printf("stopped\n");
         fflush(stdout);
     }
-    printf("PASS: every engine runs jobs, twice\n");
+    printf("PASS: every engine runs jobs%s, twice\n", shaders ? ", and shaders run" : "");
     return 0;
 }
 
@@ -223,9 +227,10 @@ int main(int argc, char **argv) {
         if (argc == 2 && command == "identify") return show(false);
         if (argc == 2 && command == "details") return show(true);
         if (argc == 3 && command == "start") return start(argv[2]);
-        if (argc == 3 && command == "jobs") return jobs(argv[2]);
+        if (argc == 3 && command == "jobs") return jobs(argv[2], false);
+        if (argc == 3 && command == "shaders") return jobs(argv[2], true);
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details|start GUC.bin|jobs GUC.bin, or windfall-intel check GUC.bin\n");
+        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details|start GUC.bin|jobs GUC.bin|shaders GUC.bin, or windfall-intel check GUC.bin\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);
