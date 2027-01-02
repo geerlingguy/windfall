@@ -1393,7 +1393,7 @@ static void app_region(uint32_t *to, MTLRegion r) {
     uint64_t _sent; /* never less: what it will be once work that the renderer already has is done */
     AppLock _lock;
     struct { uint64_t at; id queue, block; } _wait[32];
-    int _shared, _free;
+    int _shared, _free, _heard; /* _heard: has had a listener */
     uint32_t _until; /* command buffers committed before this number may find memory that the app wrote after their commit */
 }
 - (void)setSignaledValue:(uint64_t)v;
@@ -1458,6 +1458,7 @@ static void app_invoke_listener(id blk, id ev, uint64_t v) {
 }
 - (void)notifyListener:(id)l atValue:(uint64_t)v block:(id)b {
     id q = app_o(l, "dispatchQueue"), c = [b copy];
+    __atomic_store_n(&_heard, 1, __ATOMIC_RELAXED);
     int i;
     os_unfair_lock_lock(&_lock);
     for (i = 0; i < 32; i++)
@@ -1502,6 +1503,8 @@ static AppLock gOrderLock;
     uint32_t _stalled;
     uint32_t _shows; /* committed and not scheduled yet: writes a surface whose readers don't wait for it */
     AppLock _commit;
+    MalumAppTexture *_canvas; /* the last canvas of a committed command buffer, until ANGLE asks whether all is scheduled */
+    int _told, _asked; /* a listener will hear of it, so it is for the page; ANGLE has asked since, once for each of its contexts */
     int _off, _skip; /* !executionEnabled, skipRender */
     uint32_t _until, _waited; /* of the last command buffer that ran */
     id _back;        /* finishes, in order, command buffers whose results are still on their way (ma_ctl.later) */
@@ -2308,6 +2311,8 @@ APP_EXECUTE
 }
 - (void)keep:(MalumAppObject *)o wrote:(int)w {
     if (!o) return;
+    if (w & 1 && _queue->_asked && [o respondsToSelector:@selector(iosurfacePlane)] && [(MalumAppTexture *)o root]->_canvas)
+        _queue->_asked = _queue->_told = 0;
     const unsigned at = __atomic_load_n(&o->_keptAt, __ATOMIC_RELAXED);
     if (at < _nrefs && _refs[at] == o) {
         _wrote[at] |= (uint8_t)w;
@@ -2487,7 +2492,10 @@ APP_EXECUTE
 }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v { [self act:0 event:e value:v]; }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
-- (void)encodeSignalEvent:(id)e value:(uint64_t)v { [self act:1 event:e value:v]; }
+- (void)encodeSignalEvent:(id)e value:(uint64_t)v {
+    if (e && __atomic_load_n(&((MalumAppEvent *)e)->_heard, __ATOMIC_RELAXED)) _queue->_told = 1;
+    [self act:1 event:e value:v];
+}
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v agentMask:(uint64_t)m { (void)m; [self act:1 event:e value:v]; } /* MetalFX */
 - (void)encodeSignalEventScheduled:(id)e value:(uint64_t)v { [self act:2 event:e value:v]; }
 /* one that comes after the others ran, as from Swift's `await completed()`, runs at once */
@@ -3142,6 +3150,18 @@ static void app_hook_present(void) {
     }
     os_unfair_lock_unlock(&lock);
 }
+/* with the queue's _commit held */
+- (void)noteCanvas {
+    for (unsigned i = _nrefs; i--;) {
+        if (!(_wrote[i] & 1) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+        MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
+        if (!t->_canvas) continue;
+        [t retain];
+        [_queue->_canvas release];
+        _queue->_canvas = t;
+        break;
+    }
+}
 - (void)commitAndHold { [self commit]; }
 - (void)commit {
     __atomic_add_fetch(&gAppCommits, 1, __ATOMIC_ACQ_REL);
@@ -3156,6 +3176,7 @@ static void app_hook_present(void) {
     for (unsigned i = 0; i < _listed && !_shows && !_ofCanvas; i++) _shows = _uses[i].surface && _uses[i].wrote;
     if (_shows) __atomic_add_fetch(&_queue->_shows, 1, __ATOMIC_ACQ_REL);
     os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */
+    if (__atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE)) [self noteCanvas];
     if (!_queue->_lined) [self start];
     else { /* behind one that was enqueued before it, or this one was enqueued itself */
         if (!_lines) [self lineUp];
@@ -3194,7 +3215,21 @@ static void app_hook_present(void) {
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
 /* ANGLE asks before it hands over a canvas, whose readers wait for it (malum_pending.h): only if this or an earlier command buffer
  * writes another surface does anyone see the difference */
-- (void)waitUntilScheduled { while (__atomic_load_n(&_queue->_shows, __ATOMIC_ACQUIRE) && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
+- (void)waitUntilScheduled {
+    os_unfair_lock_lock(&_queue->_commit);
+    MalumAppTexture *copy = _queue->_canvas;
+    const int told = _queue->_told;
+    _queue->_canvas = nil, _queue->_asked = 1;
+    os_unfair_lock_unlock(&_queue->_commit);
+    /* WebKit has an event tell it when a canvas for the page is done. Without one it is a copy for the processor: a 2D canvas that
+     * the page draws it into, a picture of it, a video. Its texels have to be in the surface */
+    if (copy && !told) {
+        [self waitUntilCompleted];
+        app_canvas_back(copy->_surface);
+    }
+    [copy release];
+    while (__atomic_load_n(&_queue->_shows, __ATOMIC_ACQUIRE) && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000);
+}
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from a block of the app's that its own work called */
     if (_queue->_on[1] == pthread_self() || _queue->_on[3] == pthread_self()) { /* in a handler of its queue: _done comes only after that */
@@ -3226,7 +3261,7 @@ static void app_hook_present(void) {
 
 @implementation MalumAppQueue
 - (const char *)protocols { return "MTLCommandQueue"; }
-- (void)dealloc { [_work release]; [_back release]; [_out release]; [_hear release]; [_tell release]; free(_line); [super dealloc]; }
+- (void)dealloc { [_canvas release]; [_work release]; [_back release]; [_out release]; [_hear release]; [_tell release]; free(_line); [super dealloc]; }
 /* waits while as many as the queue may have are not finished; not in a handler, which would wait for itself */
 - (void)open {
     void *const me = pthread_self();
