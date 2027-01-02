@@ -1573,6 +1573,9 @@ void ac_drm_query_has_vm_always_valid(ac_drm_device *dev, struct radeon_info *in
 /* The Pi 5 has little GTT, and command buffers in VRAM cost the most: stores there that aren't aligned fault and are
  * done again one by one. So the last of it is theirs. mesa-ib.patch says which buffers they are. */
 #define COMMANDS_KEEP (2ull << 20)
+/* ... and some before that is for what the CPU reads: from VRAM that is a PCIe request for every few bytes, 0.2 s and more for a
+ * frame of 4 MB. What it only writes (GTT_USWC) is hardly slower in VRAM. */
+#define READS_KEEP (2ull << 20)
 /* Where the CPU's caches are snooped GTT is larger, but copies that wait to be submitted can fill it, and the first of
  * them needs its shader sent through it: without room for that none ever ends. So some is kept for both. */
 #define CODE_KEEP (4ull << 20)
@@ -1589,7 +1592,7 @@ void ac_windfall_left_out(void)
    LOG_FULL("no memory for a draw or a dispatch: left out\n");
 }
 unsigned ac_windfall_left_outs(void) { return __atomic_load_n(&left_out, __ATOMIC_RELAXED); }
-static bool gtt_left(struct ac_drm_device *d, uint64_t size)
+static bool gtt_left(struct ac_drm_device *d, uint64_t size, bool written)
 {
    if ((d->caps & CAP_COHERENT) && !for_commands && d->gtt_size >= 4 * CODE_KEEP) {
       reclaim(d, false);
@@ -1599,7 +1602,7 @@ static bool gtt_left(struct ac_drm_device *d, uint64_t size)
       return true;
    }
    return for_commands || (d->caps & CAP_COHERENT) || d->gtt_size < 4 * COMMANDS_KEEP ||
-          free_bytes(d, &gtt_free_list) >= size + COMMANDS_KEEP;
+          free_bytes(d, &gtt_free_list) >= size + COMMANDS_KEEP + (written ? READS_KEEP : 0);
 }
 
 /* Whether size bytes leave an eighth of GTT, with what it can still grow by */
@@ -1623,7 +1626,7 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    const bool high = dev->high_size && !(req->preferred_heap & AMDGPU_GEM_DOMAIN_GTT) &&
                      ((req->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) ||
                       (!(req->flags & AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) && req->alloc_size >= (4u << 20)));
-   const bool in_gtt = gtt && gtt_left(dev, req->alloc_size) && vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset);
+   const bool in_gtt = gtt && gtt_left(dev, req->alloc_size, req->flags & AMDGPU_GEM_CREATE_CPU_GTT_USWC) && vram_alloc(dev, HEAP_GTT, req->alloc_size, req->phys_alignment, &offset);
    bool in_vram = !gtt && ((high && vram_alloc(dev, HEAP_HIGH, req->alloc_size, req->phys_alignment, &offset)) ||
                            vram_alloc(dev, HEAP_VRAM, req->alloc_size, req->phys_alignment, &offset));
    static uint64_t emptied[2], asked[2];
