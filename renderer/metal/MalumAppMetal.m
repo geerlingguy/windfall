@@ -1503,7 +1503,7 @@ static AppLock gOrderLock;
     uint32_t _stalled;
     uint32_t _shows; /* committed and not scheduled yet: writes a surface whose readers don't wait for it */
     AppLock _commit;
-    MalumAppTexture *_canvas; /* one that the last command buffer with a canvas drew to, if it used another one too: a copy */
+    MalumAppTexture *_canvas; /* the last canvas of a committed command buffer, until WebKit asks whether all is scheduled */
     int _told, _asked; /* a listener will hear of it, so it is for the page; ANGLE has asked since, once for each of its contexts */
     int _off, _skip; /* !executionEnabled, skipRender */
     uint32_t _until, _waited; /* of the last command buffer that ran */
@@ -3152,19 +3152,15 @@ static void app_hook_present(void) {
 }
 /* with the queue's _commit held */
 - (void)noteCanvas {
-    MalumAppTexture *to = nil;
-    int others = 0;
-    for (int writes = 1; writes >= 0; writes--)
-        for (unsigned i = _nrefs; i--;) {
-            if ((writes && (to || !(_wrote[i] & 1))) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
-            MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
-            if (!t->_canvas) continue;
-            if (writes) to = t;
-            else others |= t != to;
-        }
-    if (!to) return;
-    [_queue->_canvas release];
-    _queue->_canvas = others ? [to retain] : nil;
+    for (unsigned i = _nrefs; i--;) {
+        if (!(_wrote[i] & 1) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+        MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
+        if (!t->_canvas) continue;
+        [t retain];
+        [_queue->_canvas release];
+        _queue->_canvas = t;
+        return;
+    }
 }
 - (void)commitAndHold { [self commit]; }
 - (void)commit {
@@ -3219,15 +3215,44 @@ static void app_hook_present(void) {
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
 /* ANGLE asks before it hands over a canvas, whose readers wait for it (malum_pending.h): only if this or an earlier command buffer
  * writes another surface does anyone see the difference */
+/* whether WebKit itself asks. ANGLE does so, too, whenever it turns to another page's context */
+static int app_webkit_asks(void) {
+    static struct { uintptr_t at; int is; } known[32]; /* return addresses */
+    static AppLock lock;
+    static unsigned next;
+    int is = 0;
+    uintptr_t *frame = __builtin_frame_address(0);
+    os_unfair_lock_lock(&lock);
+    for (int depth = 0; depth < 16 && !is && frame; depth++) {
+        const uintptr_t at = frame[1] & 0x7fffffffffff; /* without its signature */
+        uintptr_t *const up = (uintptr_t *)frame[0];
+        unsigned i = 0;
+        if (!at) break;
+        while (i < 32 && known[i].at != at) i++;
+        if (i == 32) {
+            RavynDlInfo in = {0};
+            known[i = next++ % 32].at = at;
+            known[i].is = dladdr((void *)at, &in) && in.dli_sname && app_within(in.dli_sname, "WaitUntilWorkScheduled");
+            if (known[i].is) app_log("app: canvases that the page copies come back by %s", in.dli_sname);
+        }
+        is = known[i].is;
+        if (up <= frame) break;
+        frame = up;
+    }
+    os_unfair_lock_unlock(&lock);
+    return is;
+}
 - (void)waitUntilScheduled {
-    os_unfair_lock_lock(&_queue->_commit);
-    MalumAppTexture *copy = _queue->_canvas;
-    const int told = _queue->_told;
-    _queue->_canvas = nil, _queue->_asked = 1;
-    os_unfair_lock_unlock(&_queue->_commit);
-    /* WebKit has an event tell it when a canvas for the page is done. Without one a copy is for the processor: a 2D canvas that the
-     * page draws it into, a picture of it, a video. Its texels have to be in the surface. ANGLE asks also when it turns to another
-     * page's context: that is no copy */
+    MalumAppTexture *copy = nil;
+    int told = 0;
+    if (__atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE) && app_webkit_asks()) {
+        os_unfair_lock_lock(&_queue->_commit);
+        copy = _queue->_canvas, told = _queue->_told;
+        _queue->_canvas = nil, _queue->_asked = 1;
+        os_unfair_lock_unlock(&_queue->_commit);
+    }
+    /* WebKit has an event tell it when a canvas for the page is done. Without one it is for the processor: a 2D canvas that the page
+     * draws it into, a picture of it, a video. Its texels have to be in the surface */
     if (copy && !told) {
         [self waitUntilCompleted];
         app_canvas_back(copy->_surface);
