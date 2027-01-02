@@ -401,6 +401,13 @@ Queue::~Queue() {
     } catch (const Error &) {} // after an error only a new start of the GuC helps
 }
 
+void Queue::set_registers(const std::vector<std::array<uint32_t, 2>> &all) {
+    std::vector<uint32_t> w = {MI_LOAD_REGISTER_IMM | uint32_t(all.size() * 2 - 1)};
+    for (const auto &[at, value] : all) w.push_back(at), w.push_back(value);
+    if (w.size() & 1) w.push_back(0);
+    emit(w);
+}
+
 void Queue::emit(const std::vector<uint32_t> &words) {
     const uint32_t bytes = uint32_t(words.size()) * 4;
     if (tail_ + bytes > kRing) { // no commands, which are zeros, to the end

@@ -581,6 +581,13 @@ struct WorkCard final : GucCard {
                 check(flushed, "a job before the old addresses were dropped");
                 if (!commands(batch, c)) return send({0x6000, id});
                 drained = true, jobs++;
+            } else if (w >> 23 == 0x22) { // MI_LOAD_REGISTER_IMM: a context's own settings for drawing
+                const uint32_t pairs = ((w & 255) + 1) / 2;
+                check(c.kind == 0 && !(w & 1 << 19), "settings of a context that doesn't draw");
+                for (uint32_t i = 0; i < pairs; i++) {
+                    const uint32_t at = next(), v = next();
+                    check((at == 0x6208 || at == 0x83a8 || at == 0x6204 || at == 0x7300 || (!larger && (at == 0x5588 || at == 0x62a8 || at == 0x7010))) && v >> 16 == (v & 0xffff) && v, "a setting for drawing");
+                }
             } else {
                 check(false, "a command in the ring");
             }

@@ -83,12 +83,18 @@ void Shared::open_contexts(uint32_t count, const wf_xe_facts &facts) {
     if (!count || count >= WF_XE_MAX_CONTEXTS || !own_.empty()) fail("can't have %u contexts", count);
     contexts_ = guc_.take((count + 1) * WF_XE_CONTEXT_BYTES, WF_XE_CONTEXT_BYTES);
     const uint32_t nothing = guc_.take(4096 + Queue::kAhead, 4096);
+    const auto on = [](uint32_t bits) { return bits << 16 | bits; };
+    // lrc_was of Linux's xe_wa.c that Mesa doesn't know of: CHICKEN_RASTER_2, VF_SCRATCHPAD, CHICKEN_RASTER_1, COMMON_SLICE_CHICKEN4
+    std::vector<std::array<uint32_t, 2>> drawing = {{0x6208, on(1 << 5)}, {0x83a8, on(1 << 13)}, {0x6204, on(1 << 6)}, {0x7300, on(1 << 12)}};
+    if (facts.graphics == 2001) // CHICKEN_RASTER_1, WM_CHICKEN3, VFLSKPD, COMMON_SLICE_CHICKEN1. Without FF_MODE, for mesh shaders
+        drawing.insert(drawing.end(), {{0x6204, on(1 << 8)}, {0x5588, on(1 << 10)}, {0x62a8, on(1 << 9 | 1 << 6)}, {0x7010, on(1 << 14)}});
     guc_.set_word(nothing, 0xau << 23); // MI_BATCH_BUFFER_END
     for (uint32_t i = 1; i <= count; i++) {
         const uint32_t at = contexts_ + i * WF_XE_CONTEXT_BYTES;
         Space space(guc_, at + WF_XE_CONTEXT_ROOT);
         space.map(kAddress, Guc::kVram + nothing, 4096 + Queue::kAhead);
         own_.push_back(std::make_unique<Queue>(guc_, queue_.engine(), kFirstContext + i, space, at, at + WF_XE_CONTEXT_IMAGE));
+        own_.back()->set_registers(drawing);
         own_.back()->submit(kAddress); // the GuC takes it up with a first job
         own_.back()->wait(1000000);
         const Queue::Place p = own_.back()->hand_over();

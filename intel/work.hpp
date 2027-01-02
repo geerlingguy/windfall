@@ -5,6 +5,7 @@
 #pragma once
 #include "guc.hpp"
 
+#include <array>
 #include <functional>
 
 namespace windfall::intel {
@@ -37,6 +38,7 @@ public:
     Queue(const Queue &) = delete;
     void submit(uint64_t batch); // commands in the space, which end with MI_BATCH_BUFFER_END. kAhead bytes after them must be mapped
     static constexpr uint32_t kAhead = 4096; // the render engine reads that far ahead, others less (Mesa's engine_class_prefetch)
+    void set_registers(const std::vector<std::array<uint32_t, 2>> &all); // of its context: register and value. From the ring, as commands in a batch may not
     void wait(uint32_t us);      // for everything submitted. Throws Error with what the GuC and the engine say
     bool done(); // all of it
     // While another program talks to the GuC: what has it say that the queue with this id got longer. After the first job. Empty: this one does again
