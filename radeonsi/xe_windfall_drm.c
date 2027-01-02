@@ -84,6 +84,7 @@ struct table {
    uint32_t used;
    uint32_t released; /* after this job of its context, once it's on the list of free ones */
    struct table *next;
+   uint64_t none; /* what the card sees where entry[] is 0 */
    uint64_t entry[512];
    struct table *below[512];
 };
@@ -95,6 +96,9 @@ struct vm {
    const volatile uint32_t *fence; /* in VRAM, with the numbers from before this program had the context */
    uint32_t before;
    struct table root, *spare;
+   uint64_t none[4]; /* struct table's, by level. With a scratch page, which anv wants: there the card reads past the ends of
+                      * buffers. All of it reads as 0 */
+   uint64_t scratch; /* two tables, or 0 */
 };
 
 struct place { /* of a buffer, in a VM */
@@ -351,10 +355,16 @@ static void set_entry(struct table *t, unsigned i, uint64_t v)
 {
    t->used += !!v - !!t->entry[i];
    t->entry[i] = v;
-   ((volatile uint64_t *)(card.vram + t->at))[i] = v;
+   ((volatile uint64_t *)(card.vram + t->at))[i] = v ? v : t->none;
 }
 
-static struct table *table_new(struct vm *vm)
+static void fill(uint64_t at, uint64_t v)
+{
+   for (unsigned i = 0; i < 512; i++)
+      ((volatile uint64_t *)(card.vram + at))[i] = v;
+}
+
+static struct table *table_new(struct vm *vm, int level)
 {
    struct table *t = vm->spare;
    if (t) {
@@ -363,7 +373,9 @@ static struct table *table_new(struct vm *vm)
       if (reached(vm, t->released)) {
          vm->spare = t->next;
          t->used = 0;
-         return t; /* all of it is 0 again */
+         if (t->none != vm->none[level])
+            fill(t->at, t->none = vm->none[level]);
+         return t; /* nothing is in it any more */
       }
    }
    t = calloc(1, sizeof(*t));
@@ -372,7 +384,7 @@ static struct table *table_new(struct vm *vm)
       return NULL;
    }
    if (t)
-      clear(t->at, PAGE);
+      fill(t->at, t->none = vm->none[level]);
    return t;
 }
 
@@ -433,7 +445,7 @@ static int change(struct vm *vm, struct table *t, int level, uint64_t at, uint64
       } else {
          struct table *below = t->below[i];
          if (!below) {
-            if (!(below = table_new(vm)))
+            if (!(below = table_new(vm, level - 1)))
                return fail(ENOMEM);
             if (old) { /* the same as smaller ones */
                const uint64_t small = span >> 9;
@@ -486,6 +498,16 @@ static int vm_create(struct drm_xe_vm_create *c)
       card.conn_used = true;
       clear(vm->root.at, PAGE); /* an earlier VM's */
    }
+   if (c->flags & DRM_XE_VM_CREATE_FLAG_SCRATCH_PAGE && (vm->scratch = memory_alloc(false, 2 * PAGE, PAGE))) {
+      const uint64_t large = PTE_PRESENT | PTE_NULL | PTE_LARGE;
+      vm->none[0] = PTE_PRESENT | PTE_NULL;
+      vm->none[1] = vm->none[2] = large; /* a large entry can't be higher than that */
+      vm->none[3] = vm->scratch | PTE_TABLE;
+      vm->root.none = (vm->scratch + PAGE) | PTE_TABLE;
+      fill(vm->scratch, large);
+      fill(vm->scratch + PAGE, vm->none[3]);
+      fill(vm->root.at, vm->root.none);
+   }
    vm->fence = (const volatile uint32_t *)(card.vram + vm->root.at - WF_XE_CONTEXT_ROOT + WF_XE_CONTEXT_FENCE);
    if (!first)
       vm->before = vm->fence[0];
@@ -517,6 +539,9 @@ static int vm_destroy(uint32_t id)
    wait_for(vm, vm->sent, UINT64_MAX);
    vm->there = false;
    tables_free(&vm->root);
+   clear(vm->root.at, PAGE);
+   if (vm->scratch)
+      memory_free(vm->scratch, 2 * PAGE);
    for (struct table *t = vm->spare, *next; t; t = next) {
       next = t->next;
       memory_free(t->at, PAGE);
@@ -839,7 +864,8 @@ static int query(struct drm_xe_device_query *q)
       struct drm_xe_query_mem_regions *m = (void *)data;
       m->num_mem_regions = 2;
       m->mem_regions[0] = (struct drm_xe_mem_region){
-         .mem_class = DRM_XE_MEM_REGION_CLASS_SYSMEM, .instance = 0, .min_page_size = PAGE, .total_size = card.host_bytes, .used = card.used_host};
+         .mem_class = DRM_XE_MEM_REGION_CLASS_SYSMEM, .instance = 0, .min_page_size = PAGE, .used = card.used_host,
+         .total_size = card.host_bytes ? card.host_bytes : card.vram_bytes / 4}; /* without a window, as on Linux, it's VRAM: programs refuse a heap of 0 bytes */
       m->mem_regions[1] = (struct drm_xe_mem_region){
          .mem_class = DRM_XE_MEM_REGION_CLASS_VRAM, .instance = 1, .min_page_size = PAGE, .total_size = card.vram_bytes, .used = card.used_vram,
          .cpu_visible_size = card.vram_bytes, .cpu_visible_used = card.used_vram};
