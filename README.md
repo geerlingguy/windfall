@@ -326,7 +326,7 @@ All cards, tested or not: [AMD](amdgpu/README.md#compatibility), [Nvidia](nvidia
       <td>Untested</td>
       <td>Untested</td>
       <td>Untested</td>
-      <td>Untested</td>
+      <td>✅</td>
       <td>✅</td>
       <td>✅</td>
       <td>Untested</td>
@@ -412,7 +412,7 @@ All cards, tested or not: [AMD](amdgpu/README.md#compatibility), [Nvidia](nvidia
 <sup>6</sup> Intersectors and ray queries over triangles, bounding boxes and instances, computed in the shader. Not supported: motion and curves.<br>
 <sup>7</sup> In compute kernels, such as those of Blender's Cycles. Curves and motion work, ray queries don't ([details](metal/README.md#ray-tracing)).<br>
 <sup>8</sup> Blender 4.2, with the settings and the changed kernel source that [`blender-bench.sh`](docs/charts/blender-bench.sh) applies. Blender's own window works on the RX 9070 XT and the RTX A4000, EEVEE on the RTX A4000.<br>
-<sup>9</sup> On the Ampere Altra. On the Raspberry Pi 5, the Pi's own GPU draws Safari.<br>
+<sup>9</sup> On the Ampere Altra, and with the RX 7600 on the Raspberry Pi 5 after [`windfall apps Safari`](package/README.md#apps-drawn-by-the-card).<br>
 <sup>10</sup> H.264 and HEVC, in programs started with [`windfall video`](package/README.md#video-encoding-and-decoding), or [`windfall-mac video`](hosts/mac/README.md#video-encoding-and-decoding) on a Mac.<br>
 <sup>11</sup> Windfall raises the lowest engine voltage to 750 mV, which one card needs ([details](amdgpu/README.md#navi-14-radeon-pro-w5500)).<br>
 <sup>12</sup> Tested only on an M5 MacBook Air, where HDMI gave no picture.<br>

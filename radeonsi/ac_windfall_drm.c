@@ -1601,8 +1601,14 @@ static bool gtt_left(struct ac_drm_device *d, uint64_t size, bool written)
             return false;
       return true;
    }
-   return for_commands || (d->caps & CAP_COHERENT) || d->gtt_size < 4 * COMMANDS_KEEP ||
-          free_bytes(d, &gtt_free_list) >= size + COMMANDS_KEEP + (written ? READS_KEEP : 0);
+   if (for_commands || (d->caps & CAP_COHERENT) || d->gtt_size < 4 * COMMANDS_KEEP)
+      return true;
+   const uint64_t need = size + COMMANDS_KEEP + (written ? READS_KEEP : 0);
+   reclaim(d, false); /* what the card has finished with still counted as taken */
+   while (free_bytes(d, &gtt_free_list) < need)
+      if (written || !reclaim(d, true)) /* the CPU waits for the card before it reads, anyway */
+         return false;
+   return true;
 }
 
 /* Whether size bytes leave an eighth of GTT, with what it can still grow by */
@@ -1681,6 +1687,12 @@ int ac_drm_bo_alloc(ac_drm_device *dev, struct amdgpu_bo_alloc_request *req, ac_
    if (gtt && offset < HOST_OFFSET && !spilled) {
       spilled = true;
       LOG("GTT is full: some buffers of host RAM go to VRAM, slow to read back (told once)\n");
+   }
+   static bool read_spilled;
+   if (gtt && offset < HOST_OFFSET && !(req->flags & AMDGPU_GEM_CREATE_CPU_GTT_USWC) && !read_spilled) {
+      read_spilled = true;
+      LOG("GTT has no %llu KiB for what the CPU reads, %llu KiB are free: slow in VRAM (told once)\n",
+          (unsigned long long)(req->alloc_size >> 10), (unsigned long long)(free_bytes(dev, &gtt_free_list) >> 10));
    }
    static bool overflowed;
    if (!gtt && offset >= HOST_OFFSET && !overflowed) {

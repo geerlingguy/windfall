@@ -140,13 +140,16 @@ such line without `pipelines.bin`).
 
 ## Apps drawn by the card
 
-The Pi's own GPU draws apps' Metal graphics unless you name them. Maps works this way on the PRO W7700; other apps and
-cards are untested, and apps that use OpenGL, such as Chess, stay as they are.
+The Pi's own GPU draws apps' Metal graphics unless you name them. Maps works this way on the PRO W7700, and Maps,
+Safari with WebGL and Chess on the RX 7600. Apps that draw with OpenGL are mostly untested.
 
 ```sh
 sudo windfall apps Maps Safari        # one or several names, or all
 sudo windfall apps off
 ```
+
+Each command replaces the whole list. Limits in Safari on the Pi 5: a page that copies a WebGL canvas into a 2D canvas in every frame is
+slow, and a WebGL canvas of 16384x16384 doesn't fit into the 2 GB of the card's memory that an app gets.
 
 It takes effect when an app is next opened, with the desktop drawn by either GPU. Names are those of the programs, as Activity
 Monitor shows them. `Safari` stands for `com.apple.WebKit.GPU`, the process that draws its pages and WebGL. It does so for
