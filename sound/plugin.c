@@ -17,6 +17,10 @@
 
 enum { kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kStream = 3 };
 #define kUid "org.windfall.sound"
+#ifndef WF_SOUND_RETRY // sound/test_restart.c has its own
+#define WF_SOUND_RETRY 3 /* seconds */
+#define WF_SOUND_DOMAIN XPC_CONNECTION_MACH_SERVICE_PRIVILEGED
+#endif
 
 static AudioServerPlugInHostRef g_host;
 static dispatch_queue_t g_queue; // the connection, and changes of what follows
@@ -57,11 +61,28 @@ static void monitor(xpc_object_t message) {
 }
 
 static void hello(void);
-static void later(void) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * (int64_t)NSEC_PER_SEC), g_queue, ^{ hello(); }); }
+static void connect_program(void);
+static bool g_waiting, g_over; // on g_queue: a try is on its way; the connection can't be used again
+// At the Mac's start, launchd may offer the program only after coreaudiod has loaded this plug-in. XPC then gives the
+// connection up for good (XPC_ERROR_CONNECTION_INVALID), so the next try needs a new one.
+static void later(void) {
+    if (g_waiting) return; // the connection's own event and a reply can both report the same end
+    g_waiting = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, WF_SOUND_RETRY * (int64_t)NSEC_PER_SEC), g_queue, ^{
+      g_waiting = false;
+      if (!g_over) return hello();
+      xpc_connection_cancel(g_program);
+      xpc_release(g_program);
+      connect_program();
+    });
+}
 static void hello(void) {
     xpc_object_t ask = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_string(ask, "do", "hello");
-    xpc_connection_send_message_with_reply(g_program, ask, g_queue, ^(xpc_object_t reply) {
+    const xpc_connection_t asked = g_program;
+    xpc_connection_send_message_with_reply(asked, ask, g_queue, ^(xpc_object_t reply) {
+      if (asked != g_program) return; // from before the last connect_program()
+      if (reply == XPC_ERROR_CONNECTION_INVALID) g_over = true;
       if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY) return later(); // not running yet
       xpc_object_t memory = xpc_dictionary_get_value(reply, "memory");
       void *at = NULL;
@@ -73,13 +94,16 @@ static void hello(void) {
     xpc_release(ask);
 }
 static void connect_program(void) {
-    g_program = xpc_connection_create_mach_service(WF_SOUND_SERVICE, g_queue, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
-    xpc_connection_set_event_handler(g_program, ^(xpc_object_t event) {
+    const xpc_connection_t c = xpc_connection_create_mach_service(WF_SOUND_SERVICE, g_queue, WF_SOUND_DOMAIN);
+    g_program = c, g_over = false;
+    xpc_connection_set_event_handler(c, ^(xpc_object_t event) {
+      if (c != g_program) return; // the end of one that later() replaced
       if (xpc_get_type(event) == XPC_TYPE_DICTIONARY) return monitor(event);
       monitor(NULL); // it went away, and hello() starts it again
-      if (event == XPC_ERROR_CONNECTION_INTERRUPTED) later();
+      if (event == XPC_ERROR_CONNECTION_INVALID) g_over = true;
+      later();
     });
-    xpc_connection_resume(g_program);
+    xpc_connection_resume(c);
     hello();
 }
 static bool ask(const char *what) {
