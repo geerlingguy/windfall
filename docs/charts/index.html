@@ -205,7 +205,7 @@
 
   // Every card's vendor, in the order of "By card".
   var CARDS = {
-    'RX 9070 XT': 'amd', 'RX 7700 XT': 'amd', 'PRO W7700': 'amd', 'RX 6700 XT': 'amd', 'Pro W5500': 'amd', 'RX 580': 'amd', 'RX 460': 'amd',
+    'RX 9070 XT': 'amd', 'RX 7700 XT': 'amd', 'PRO W7700': 'amd', 'RX 7600': 'amd', 'RX 6700 XT': 'amd', 'Pro W5500': 'amd', 'RX 580': 'amd', 'RX 460': 'amd',
     'RTX PRO 6000 Max-Q': 'nvidia', 'RTX 4080 SUPER': 'nvidia', 'RTX 3080 Ti': 'nvidia', 'RTX A4000': 'nvidia', 'RTX 3060': 'nvidia', 'RTX A2000': 'nvidia',
     'Built-in GPU': 'builtin', 'Built-in CPU': 'builtin'
   };
@@ -359,6 +359,10 @@
       llama3b_pp: 424.86, llama3b_tg: 63.89, llama1b_pp: 1236.53, llama1b_tg: 126.41,
       qwen4q4_pp: 81.17, qwen4q4_tg: 14.37, godot: [15, 'older test'], vkquake: [117.5, '120 fps limit, older test'],
       source: '8 GB card, 2026-12-29, Windfall master with PR 340 (2a0942b); Geekbench with the memory clock held high, 37221 (558358) on automatic. Godot (14 to 16 fps) and vkQuake ran once, on a 60 Hz monitor on the card. Qwen4 is from 2026-12-22, Windfall 9a44558.' },
+    { card: 'RX 7600', system: 'pi5', geekbench: 73781, gb: 570574,
+      llama3b_pp: 1623.7, llama3b_tg: 95.9, llama1b_pp: 4715.5, llama1b_tg: 125.6, godot: 20.5, vkquake: 95.3, blender: [762, '10.1 s'],
+      h264_enc: 26.5, hevc_enc: 26.4, h264_dec: 31.6, hevc_dec: 31.2,
+      source: '8 GB card, 2027-01-02, PCIe Gen 3 x1, Windfall PR 518 (56cc668), clocks on automatic, desktop drawn by the card. Geekbench with the memory clock held high, 53633 (570561) on automatic. Llama with GGML_METAL_MUL_MM_WMMA=1 and GGML_METAL_ADD_NORM=1. Under a long load the card ran at about 2300 MHz, at its limit of 135 W. Qwen4 doesn\'t fit in its memory.' },
     { card: 'Pro W5500', system: 'pi5', geekbench: 46351, gb: 566404,
       llama3b_pp: 499.2, llama3b_tg: 65.0, llama1b_pp: 1336, llama1b_tg: 98.9, godot: 8.5, vkquake: 91, blender: [462, '16.6 s'],
       h264_enc: 26.7, hevc_enc: 26.4, h264_dec: 31.8, hevc_dec: 31.3,

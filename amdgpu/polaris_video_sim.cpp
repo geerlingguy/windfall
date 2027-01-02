@@ -8,6 +8,7 @@
 #include "polaris_codec.hpp"
 #include "video_server.hpp"
 
+#include <atomic>
 #include <csignal>
 #include <map>
 #include <mutex>
@@ -302,10 +303,16 @@ int main(int argc, char **argv) {
         return offset + bytes <= kBar && taken.emplace(offset, bytes).second;
     };
     host.clear = [&](uint64_t offset, uint64_t bytes) { return memset(&c.vram[offset / 4], 0, bytes), true; };
-    host.memory = [&, given = uint64_t(0)](uint64_t bytes, amdgpu::HostMemory &m) mutable {
+    uint64_t given = 0;
+    std::atomic<unsigned> pieces{0};
+    host.memory = [&](uint64_t bytes, amdgpu::HostMemory &m) {
         if (given + bytes > ram.size()) return false;
-        m = {(1ull << 36) + given, bytes, &ram[given]}, given += bytes;
+        m = {(1ull << 36) + given, bytes, &ram[given]}, given += bytes, ++pieces;
         return true;
+    };
+    host.forget = [&](const amdgpu::HostMemory &) {
+        if (c.uvd || c.vce) bad("RAM is given back while a block runs", 0);
+        if (!--pieces) given = 0;
     };
     const auto move = [&](const std::vector<amdgpu::HostMemory> &pieces, uint64_t bytes, uint64_t offset, bool back) {
         auto *v = reinterpret_cast<uint8_t *>(c.vram.data()) + offset;
@@ -377,6 +384,7 @@ int main(int argc, char **argv) {
     }
     if (!ok[0] || !ok[1] || !ok[2]) g_bad += fail("a stream fails");
     if (!wait([&] { return !c.uvd && !c.vce; }) || !c.messages.count(0x155) || !c.messages.count(0x15b)) g_bad += fail("the blocks go on without streams");
+    if (!wait([&] { return !pieces; })) g_bad += fail("the service keeps its RAM without streams");
     if (c.ended != 5 || c.avc != 148 || c.hevc != 8 || c.decoded != 148) g_bad += fail("the counts are wrong");
     for (const uint32_t width : {4096u, 7680u}) { // larger than the blocks take
         vcn::Format f;

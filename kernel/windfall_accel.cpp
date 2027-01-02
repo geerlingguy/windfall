@@ -209,24 +209,23 @@ void host_free(Host &h) { h.owner = nullptr; }
 IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out) {
     if (!a->hosts || !bytes || bytes > kHostMax) return kIOReturnBadArgument;
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
-    unsigned pick = kMaxHosts, large = kMaxHosts;
+    unsigned fresh = kMaxHosts, kept = kMaxHosts; // an empty slot, and the smallest kept region that fits
     for (unsigned i = 0; i < kMaxHosts; ++i) {
         const Host &h = a->hosts[i];
         if (h.owner) continue;
-        if (h.dma.size_bytes >= size) { // a kept region that fits
-            large = i; // the 16 MiB one is for the Metal driver: a much smaller request takes it last
-            if (h.dma.size_bytes >> 6 > size) continue;
-            pick = i;
-            break;
+        if (!h.dma.desc) {
+            if (fresh == kMaxHosts) fresh = i;
+        } else if (h.dma.size_bytes >= size && (kept == kMaxHosts || h.dma.size_bytes < a->hosts[kept].dma.size_bytes)) {
+            kept = i;
         }
-        if (!h.dma.desc && pick == kMaxHosts) pick = i;
     }
-    if (pick == kMaxHosts) pick = large;
+    // The 16 MiB one is for the Metal driver: a much smaller request takes it last
+    const bool wasteful = kept == kMaxHosts || a->hosts[kept].dma.size_bytes >> 2 >= size;
+    unsigned pick = kept;
+    if (wasteful && fresh != kMaxHosts && a->hosts[fresh].dma.alloc(size, 0x10000)) pick = fresh; // zeroed
     if (pick == kMaxHosts) return kIOReturnNoMemory;
     Host &h = a->hosts[pick];
-    if (!h.dma.desc) {
-        if (!h.dma.alloc(size, 0x10000)) return kIOReturnNoMemory; // zeroed
-    } else {
+    if (pick != fresh) {
         void *p = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(h.dma.desc);
         mem_zero(p, h.dma.size_bytes);
         host::clean_inv(p, h.dma.size_bytes);

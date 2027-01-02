@@ -737,8 +737,9 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
     };
     host.clear = [&](uint64_t offset, uint64_t bytes) { return fill_vram(nullptr, offset, bytes); };
     host.copy = [&](const std::vector<windfall::amdgpu::HostMemory> &from, uint64_t bytes, uint64_t to) { return fill_vram(&from, to, bytes); };
-    if (kernel_caps() & WF_CAP_HOSTALLOC)
-        host.memory = [](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
+    std::map<uint64_t, uint64_t> regions; // bus address to index
+    if (kernel_caps() & WF_CAP_HOSTALLOC) {
+        host.memory = [&regions](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
             uint64_t out[2] = {};
             uint32_t n = 2;
             if (IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTALLOC, &bytes, 1, out, &n) != KERN_SUCCESS) return false;
@@ -748,14 +749,23 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
                                                  kIOMapAnywhere) == KERN_SUCCESS && size >= bytes;
             if (!ok) return IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTFREE, &out[1], 1, nullptr, nullptr), false;
             m = {out[0], bytes, reinterpret_cast<volatile uint8_t *>(at)};
+            regions[out[0]] = out[1];
             return true;
         };
+        host.forget = [&regions](const windfall::amdgpu::HostMemory &m) {
+            const auto r = regions.find(m.bus);
+            if (r == regions.end()) return;
+            IOConnectUnmapMemory64(g_accel, uint32_t(WF_MAP_HOSTALLOC + r->second) | WF_MAP_CACHED, mach_task_self(), mach_vm_address_t(m.cpu));
+            IOConnectCallScalarMethod(g_accel, WF_SEL_HOSTFREE, &r->second, 1, nullptr, nullptr);
+            regions.erase(r);
+        };
+    }
     windfall::amdgpu::Bus window{}; // or a piece of the host window, which PCIe keeps coherent
     if ((kernel_caps() & (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT)) == (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT)) host_window(window);
     mach_vm_address_t windowAt = 0;
     mach_vm_size_t windowBytes = 0;
     if (window.hostBytes && IOConnectMapMemory64(g_accel, WF_MAP_HOST_WINDOW | WF_MAP_CACHED, mach_task_self(), &windowAt, &windowBytes,
-                                                 kIOMapAnywhere) == KERN_SUCCESS)
+                                                 kIOMapAnywhere) == KERN_SUCCESS) {
         host.memory = [&](uint64_t bytes, windfall::amdgpu::HostMemory &m) {
             const uint64_t in[2] = {bytes, WF_ALLOC_HOST};
             uint64_t offset = 0;
@@ -766,6 +776,11 @@ int video_service(const windfall::amdgpu::Bus &bus, const char *fwDir) {
             m = {window.hostBus + at, bytes, reinterpret_cast<volatile uint8_t *>(windowAt + at)};
             return true;
         };
+        host.forget = [&](const windfall::amdgpu::HostMemory &m) {
+            const uint64_t offset = WF_HOST_OFFSET + (m.bus - window.hostBus);
+            IOConnectCallScalarMethod(g_accel, WF_SEL_FREE, &offset, 1, nullptr, nullptr);
+        };
+    }
 #ifdef WINDFALL_MAC
     host.everything = true; // the CPU reaches 256 MiB of a card in a dock, and clients get 32 of them
 #endif
