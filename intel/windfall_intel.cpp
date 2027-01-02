@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// windfall-intel: the start of bring-up for Intel Arc B-series cards (Battlemage), on Linux.
+// windfall-intel: the start of bring-up for Intel Arc B-series cards (Battlemage), on Linux and on macOS (Malum), where the kernel knows the card's address.
 // Usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel COMMAND
 //   identify        the chip, and whether the card's own firmware started it well; only reads
 //   details         the same, and wakes the graphics part up for a moment to read its VRAM, its cores and the state of its GuC.
@@ -11,6 +11,7 @@
 //                   the render engine some as macOS's kernel will. Resets the
 //                   graphics part (not the card) before and after
 //   shaders GUC.bin the same, then runs small compute shaders on the render and compute engines and checks what they write
+//   serve GUC.bin   macOS: starts the GuC and gives the card to the kernel, for Metal, until Ctrl-C or SIGTERM
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
 #include "share.hpp"
 #include "shaders.hpp"
@@ -20,15 +21,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
+#include <time.h>
+#ifdef WINDFALL_MALUM
+#include "malum_iokit.h"
+#include "kext_bus.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 using namespace windfall::intel;
 
 namespace {
 
+#ifndef WINDFALL_MALUM
 class SysfsBus final : public Bus {
 public:
     explicit SysfsBus(bool write) {
@@ -125,8 +133,20 @@ private:
     uint64_t size_ = 0;
 };
 
+using CardBus = SysfsBus;
+#else
+class CardBus : public KextBus {
+public:
+    explicit CardBus(bool) : bar2Size(vram_size()) {}
+    void open_vram(uint64_t end) const {
+        if (bar2Size < end) fail("the CPU sees only %" PRIu64 " MiB of the VRAM", bar2Size >> 20);
+    }
+    const uint64_t bar0 = 0, bar2 = 0, bar2Size; // the kernel doesn't tell where they are
+};
+#endif
+
 int show(bool more) {
-    SysfsBus bus(more);
+    CardBus bus(more);
     const char *name = model(bus.id);
     printf("%s, PCI ID 8086:%04x rev %02x\n", name ? name : "a Battlemage card", bus.id, bus.revision);
     printf("BAR0 0x%" PRIx64 ", BAR2 0x%" PRIx64 " with %" PRIu64 " MiB\n", bus.bar0, bus.bar2, bus.bar2Size >> 20);
@@ -158,7 +178,7 @@ std::vector<uint8_t> load(const char *path) {
 
 int start(const char *path) {
     const auto file = load(path);
-    SysfsBus bus(true);
+    CardBus bus(true);
     const Identity id = identify(bus);
     const Details d = details(bus, id);
     Guc guc(bus, id, d, file, bus.id, bus.revision);
@@ -192,7 +212,7 @@ int start(const char *path) {
 
 int jobs(const char *path, bool shaders) {
     const auto file = load(path);
-    SysfsBus bus(true);
+    CardBus bus(true);
     const Identity id = identify(bus);
     const Details d = details(bus, id);
     Guc guc(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work);
@@ -222,6 +242,49 @@ int jobs(const char *path, bool shaders) {
     return 0;
 }
 
+#ifdef WINDFALL_MALUM
+volatile sig_atomic_t interrupted = 0;
+
+int serve(const char *path) {
+    const auto file = load(path);
+    CardBus bus(true);
+    if (bus.runs()) fail("the kernel has the card already: is another windfall-intel running?");
+    const Identity id = identify(bus);
+    const Details d = details(bus, id);
+    struct sigaction action {};
+    action.sa_handler = [](int) { interrupted = 1; };
+    for (const int s : {SIGINT, SIGTERM, SIGHUP}) sigaction(s, &action, nullptr);
+    Guc guc(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work);
+    bus.open_vram(Guc::kVram + guc.size());
+    guc.start();
+    const Clocks clocks(guc);
+    std::string error;
+    {
+        Shared shared(guc, d);
+        const Shared::Handoff h = shared.handoff();
+        bus.hand_off(h);
+        const char *name = model(bus.id);
+        printf("macOS has the %s: %" PRIu64 " MiB of VRAM for programs, %u to %u MHz\n", name ? name : "card", h[7] >> 20, clocks.lowest, clocks.highest);
+        fflush(stdout);
+        try {
+            while (!interrupted) {
+                guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
+                bus.delay_us(100000);
+            }
+        } catch (const Error &e) {
+            error = std::string(e.what()) + ". " + guc.describe(shared.engine());
+        }
+        bus.take_back();
+        shared.returned();
+        if (error.empty()) bus.delay_us(100000); // for the last job. If that isn't enough, the stop below resets the graphics part
+    }
+    guc.stop();
+    if (!error.empty()) fail("%s", error.c_str());
+    printf("stopped\n");
+    return 0;
+}
+#endif
+
 int check(const char *path) {
     const GucFile g = parse_guc(load(path));
     printf("GuC %u.%u.%u, submission interface %u.%u.%u\n", g.major, g.minor, g.patch, g.submitMajor, g.submitMinor, g.submitPatch);
@@ -239,8 +302,11 @@ int main(int argc, char **argv) {
         if (argc == 3 && command == "start") return start(argv[2]);
         if (argc == 3 && command == "jobs") return jobs(argv[2], false);
         if (argc == 3 && command == "shaders") return jobs(argv[2], true);
+#ifdef WINDFALL_MALUM
+        if (argc == 3 && command == "serve") return serve(argv[2]);
+#endif
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details|start GUC.bin|jobs GUC.bin|shaders GUC.bin, or windfall-intel check GUC.bin\n");
+        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details, or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address and has no serve\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);
