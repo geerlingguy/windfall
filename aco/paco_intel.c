@@ -281,15 +281,17 @@ out:
 }
 
 extern _Thread_local unsigned jay_stride_percent[2]; /* mesa/patches/jay-partitions.patch */
+extern _Thread_local unsigned jay_spare_gprs[2];
 extern _Thread_local float jay_work;
 
 /* Jay keeps registers for 64-bit and 16-bit values apart from the others, and moves values between them when one kind is full.
  * For our own kernels, which run for most of a language model's time, this tries a few ways to divide them: the matrix product
- * of Q4_K has 20% fewer instructions with the best of them. */
+ * of Q4_K has half the instructions with the best of them. */
 static uint32_t
 compile_best(nir_shader *s, const char *kernel, bool print_nir, struct paco_kernel *out, char *err, size_t errlen)
 {
-   static const unsigned ways[][2] = {{50, 50}, {20, 50}, {0, 50}, {10, 20}};
+   /* percent of 64-bit and 16-bit registers, and how many the scheduler leaves free without and with matrix products */
+   static const unsigned ways[][4] = {{50, 50, 0, 0}, {20, 50, 0, 0}, {20, 50, 12, 0}, {0, 50, 0, 0}, {0, 50, 12, 0}, {20, 50, 8, 8}, {0, 50, 8, 8}};
    nir_shader *again[ARRAY_SIZE(ways)];
    const unsigned n = strstr(kernel, "_windfall") || getenv("WINDFALL_TRY") ? ARRAY_SIZE(ways) : 0;
    const struct paco_kernel in = *out;
@@ -300,9 +302,9 @@ compile_best(nir_shader *s, const char *kernel, bool print_nir, struct paco_kern
    for (unsigned i = 0; i < n; i++) {
       struct paco_kernel other = in;
       char why[200];
-      memcpy(jay_stride_percent, ways[i], sizeof(ways[i]));
+      jay_stride_percent[0] = ways[i][0], jay_stride_percent[1] = ways[i][1], jay_spare_gprs[0] = ways[i][2], jay_spare_gprs[1] = ways[i][3];
       const uint32_t b = compile(&g_jay, again[i], kernel, false, &other, why, sizeof why);
-      jay_stride_percent[0] = jay_stride_percent[1] = 100;
+      jay_stride_percent[0] = jay_stride_percent[1] = 100, jay_spare_gprs[0] = jay_spare_gprs[1] = 0;
       if (b && (!bytes || other.h.scratch_bytes_per_wave < out->h.scratch_bytes_per_wave ||
                 (other.h.scratch_bytes_per_wave == out->h.scratch_bytes_per_wave && jay_work < work))) {
          free(out->code);
