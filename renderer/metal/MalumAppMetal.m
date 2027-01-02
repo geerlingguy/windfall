@@ -1503,7 +1503,7 @@ static AppLock gOrderLock;
     uint32_t _stalled;
     uint32_t _shows; /* committed and not scheduled yet: writes a surface whose readers don't wait for it */
     AppLock _commit;
-    MalumAppTexture *_canvas; /* the last canvas of a committed command buffer, until ANGLE asks whether all is scheduled */
+    MalumAppTexture *_canvas; /* one that the last command buffer with a canvas drew to, if it used another one too: a copy */
     int _told, _asked; /* a listener will hear of it, so it is for the page; ANGLE has asked since, once for each of its contexts */
     int _off, _skip; /* !executionEnabled, skipRender */
     uint32_t _until, _waited; /* of the last command buffer that ran */
@@ -3152,15 +3152,19 @@ static void app_hook_present(void) {
 }
 /* with the queue's _commit held */
 - (void)noteCanvas {
-    for (unsigned i = _nrefs; i--;) {
-        if (!(_wrote[i] & 1) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
-        MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
-        if (!t->_canvas) continue;
-        [t retain];
-        [_queue->_canvas release];
-        _queue->_canvas = t;
-        break;
-    }
+    MalumAppTexture *to = nil;
+    int others = 0;
+    for (int writes = 1; writes >= 0; writes--)
+        for (unsigned i = _nrefs; i--;) {
+            if ((writes && (to || !(_wrote[i] & 1))) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+            MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
+            if (!t->_canvas) continue;
+            if (writes) to = t;
+            else others |= t != to;
+        }
+    if (!to) return;
+    [_queue->_canvas release];
+    _queue->_canvas = others ? [to retain] : nil;
 }
 - (void)commitAndHold { [self commit]; }
 - (void)commit {
@@ -3221,8 +3225,9 @@ static void app_hook_present(void) {
     const int told = _queue->_told;
     _queue->_canvas = nil, _queue->_asked = 1;
     os_unfair_lock_unlock(&_queue->_commit);
-    /* WebKit has an event tell it when a canvas for the page is done. Without one it is a copy for the processor: a 2D canvas that
-     * the page draws it into, a picture of it, a video. Its texels have to be in the surface */
+    /* WebKit has an event tell it when a canvas for the page is done. Without one a copy is for the processor: a 2D canvas that the
+     * page draws it into, a picture of it, a video. Its texels have to be in the surface. ANGLE asks also when it turns to another
+     * page's context: that is no copy */
     if (copy && !told) {
         [self waitUntilCompleted];
         app_canvas_back(copy->_surface);
