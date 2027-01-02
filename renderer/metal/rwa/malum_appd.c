@@ -3418,6 +3418,19 @@ static void times_see(const struct ma_cmd *c) {
     }
 }
 
+/* The command, or for MA_DRAW_NEXT the draw that it stands for */
+static const struct ma_cmd *whole(const struct ma_cmd *c) {
+    static struct ma_draw last; /* of this pass; without its type: none */
+    if (c->type == MA_PASS) last.h.type = 0;
+    if (c->type == MA_DRAW) {
+        if (c->len >= sizeof last) memcpy(&last, c, sizeof last), last.h.len = sizeof last;
+        else last.h.type = 0;
+    }
+    if (c->type != MA_DRAW_NEXT) return c;
+    if (last.h.type != MA_DRAW) return c; /* run() refuses it */
+    if (ma_draw_more(&last, (const void *)c)) return last.h.type = 0, c;
+    return &last.h;
+}
 static int run(const struct ma_cmd *c, const uint8_t *end) {
     static const size_t least[] = {
         [MA_ARENA] = sizeof(struct ma_arena), [MA_BUFFER] = sizeof(struct ma_buffer), [MA_TEXTURE] = sizeof(struct ma_texture),
@@ -3439,7 +3452,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
         [MA_RATES] = sizeof(struct ma_rates),
         [MA_FAR_TEXTURE] = sizeof(struct ma_far_texture), [MA_SHOW] = sizeof(struct ma_show),
         [MA_MAPPED] = sizeof(struct ma_mapped), [MA_BARRIER] = sizeof *c, [MA_BRING] = sizeof(struct ma_bring),
-        [MA_CRASH] = sizeof *c};
+        [MA_CRASH] = sizeof *c, [MA_DRAW_NEXT] = sizeof(struct ma_draw_next)};
     name_no("command ", c->type);
     commands++;
     if (c->type > MA_LAST || !c->type || (size_t)(end - (const uint8_t *)c) < least[c->type]) return bad("a malformed command");
@@ -3549,6 +3562,7 @@ static int run(const struct ma_cmd *c, const uint8_t *end) {
     case MA_SHOW: return show(v);
     case MA_BRING: return bring(v);
     case MA_CRASH: return raise(SIGKILL);
+    case MA_DRAW_NEXT: return bad("a draw without the one before it");
     case MA_BARRIER: return 0;
     case MA_MAPPED: {
         const struct ma_mapped *m = v;
@@ -3638,6 +3652,7 @@ static int serve(char **argv, uint32_t id, const char *record, int opened) {
     }
     ctl->server = (uint32_t)getpid();
     ctl->card = on_card;
+    ctl->nexts = !warm_on(); /* warm_scan() knows a draw by its place in the request */
     if (__atomic_exchange_n(&ctl->claimed, 2, __ATOMIC_ACQ_REL) == MA_NO_RENDERER) return 0; /* the app gave up */
     wake_word(&ctl->claimed);
     printf("app %d: ready on %s\n", (int)app, rwa_device_name(dev));
@@ -3676,11 +3691,15 @@ static int serve(char **argv, uint32_t id, const char *record, int opened) {
             }
             why[0] = 0;
             int failed;
+            const uint32_t bytes = c->len;
             if (c->type == MA_USE && c->len >= sizeof(struct ma_use)) /* most of a game's, and shorter than reading the clock */
                 failed = use((const void *)c);
             else {
+                const struct ma_cmd *w = whole(c);
+                const uint8_t *end = w == c ? in + at + bytes : (const uint8_t *)w + w->len;
+                c = w;
                 times_see(c);
-                failed = run(c, in + at + c->len);
+                failed = run(c, end);
                 const double t1 = now_ms(), took = t1 - t0;
                 t0 = t1;
                 if (took > longest) {
@@ -3694,7 +3713,7 @@ static int serve(char **argv, uint32_t id, const char *record, int opened) {
                 if (!refused++) snprintf(ctl->err, sizeof ctl->err, "%s: %s", named, why);
                 if (logged++ < 300) printf("app %d: %s: %s\n", (int)app, named, why);
             }
-            at += (c->len + 7) & ~7u;
+            at += (bytes + 7) & ~7u;
             cmds++;
         }
         warm_end();

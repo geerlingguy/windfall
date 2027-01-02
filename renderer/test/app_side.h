@@ -26,7 +26,7 @@ struct side {
     struct ma_ctl *ctl;
     uint8_t *data, *mem;
     pid_t pid;
-    int id;
+    int id, copies;
 };
 static uint8_t req[1 << 20];
 static uint32_t len;
@@ -51,7 +51,7 @@ static void unshare(int id) {
     unlink(path);
 }
 static void start(struct side *s, const char *gpud, int id, int copies) {
-    s->id = id;
+    s->id = id, s->copies = copies;
     s->ctl = (void *)shared(id, MA_DATA + (size_t)MA_DATA_SIZE);
     s->mem = shared(id + 1, ARENA_BYTES);
     s->data = (uint8_t *)s->ctl + MA_DATA;
@@ -80,9 +80,33 @@ static int stuck(struct side *s) {
     usleep(500000);
     return 2;
 }
+/* The request as the plug-in sends it to a renderer that takes MA_DRAW_NEXT; the bytes of it */
+static uint32_t shortened(uint8_t *to) {
+    struct ma_draw last;
+    uint32_t n = 0;
+    last.h.type = 0;
+    for (uint32_t at = 0; at < len;) {
+        const struct ma_cmd *c = (const void *)(req + at);
+        const uint32_t bytes = (c->len + 7) & ~7u;
+        if (c->type == MA_PASS) last.h.type = 0;
+        if (c->type == MA_DRAW && c->len == sizeof last && last.h.type) {
+            uint64_t b[MA_DRAW_NEXT_MOST / 8];
+            const uint32_t l = ma_draw_less((void *)b, &last, (const void *)c);
+            memcpy(to + n, b, l);
+            n += l;
+        } else {
+            memcpy(to + n, c, bytes);
+            n += bytes;
+            if (c->type == MA_DRAW && c->len == sizeof last) memcpy(&last, c, sizeof last);
+        }
+        at += bytes;
+    }
+    return n;
+}
 static int post(struct side *s) {
-    memcpy(s->data, req, len);
-    s->ctl->len = len;
+    if (s->copies && __atomic_load_n(&s->ctl->nexts, __ATOMIC_ACQUIRE)) /* the other one gets whole draws, and has to draw the same */
+        s->ctl->len = shortened(s->data);
+    else memcpy(s->data, req, len), s->ctl->len = len;
     uint32_t was = __atomic_load_n(&s->ctl->rep, __ATOMIC_ACQUIRE), want = s->ctl->req + 1;
     __atomic_store_n(&s->ctl->req, want, __ATOMIC_RELEASE);
     syscall(SYS_futex, &s->ctl->req, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);

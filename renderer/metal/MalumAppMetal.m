@@ -1854,7 +1854,8 @@ APP_EXECUTE
 
 @interface MalumAppRender : MalumAppEncoder {
 @public
-    struct ma_draw _d;
+    struct ma_draw _d, _before; /* _before: the draw that went out last, if _befores */
+    int _befores;
     struct ma_viewports _more;
     struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[8]; /* the color attachments' */
     struct ma_resolve _far[2]; /* the depth's and the stencil's, one command where they are of one texture */
@@ -2029,7 +2030,14 @@ APP_STAGE(Mesh, _m.d.v, 1)
 }
 - (void)send {
     _d.h = (struct ma_cmd){MA_DRAW, sizeof _d};
-    [_cb put:&_d size:sizeof _d];
+    if (_befores) {
+        uint64_t b[(MA_DRAW_NEXT_MOST + 7) / 8];
+        const uint32_t n = ma_draw_less((struct ma_draw_next *)b, &_before, &_d);
+        [_cb put:b size:n];
+    } else {
+        [_cb put:&_d size:sizeof _d];
+        if (gApp.ctl && gApp.ctl->nexts) _before = _d, _befores = 1;
+    }
     _d.indirect = _d.index = 0;
 }
 - (void)drawPrimitives:(NSUInteger)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)ic

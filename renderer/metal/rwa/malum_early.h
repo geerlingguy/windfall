@@ -50,7 +50,9 @@ static void early_stage(const struct ma_stage *s, uint32_t commit) {
         if (s->buf[i].id) early_list(s->buf[i].id, commit);
 }
 static void early_scan(void) {
+    static struct ma_draw last; /* one helper scans at a time */
     uint32_t commit = 0;
+    last.h.type = 0;
     for (unsigned i = 0; i < EARLY_MEMBERS; i++) early_list(early.members[i], 0);
     for (uint32_t at = 0; at + sizeof(struct ma_cmd) <= early.len && !early_stopped();) {
         const struct ma_cmd *c = (const void *)(early.in + at);
@@ -60,6 +62,14 @@ static void early_scan(void) {
             const struct ma_draw *m = (const void *)c;
             if (m->index_type != ~0u) early_list(m->index, commit);
             early_stage(&m->v, commit), early_stage(&m->f, commit);
+            if (c->len >= sizeof last) last = *m;
+            else last.h.type = 0;
+        }
+        if (c->type == MA_DRAW_NEXT && last.h.type && c->len >= sizeof(struct ma_draw_next)) {
+            const struct ma_draw_next *m = (const void *)c;
+            if (ma_draw_more(&last, m)) break;
+            if (last.index_type != ~0u) early_list(last.index, commit);
+            early_stage(&last.v, commit), early_stage(&last.f, commit);
         }
         if (c->type == MA_DISPATCH && c->len >= sizeof(struct ma_dispatch)) early_stage(&((const struct ma_dispatch *)c)->s, commit);
         at += (c->len + 7) & ~7u;
