@@ -29,7 +29,7 @@ public:
     void returned(); // the kernel has stopped
     void open_contexts(uint32_t count, const wf_xe_facts &facts); // for programs that want a space of their own (WF_XE_CONTEXTS). Before handoff()
     // While the kernel has the card, now and then: what the programs' job does that takes longer than `us`, once for each, else empty.
-    // Names the kernels in front of where the engine waits by address, as Metal's log does (WINDFALL_LOG), and a hash of their code
+    // Names the kernels in front of where the engine waits by address, as Metal's log does (WINDFALL_TRACE), and a hash of their code
     std::string watch(uint32_t us = 400000);
     const Engine &engine() const { return queue_.engine(); }
     static constexpr uint64_t kAddress = 1ull << 40;    // of VRAM's first byte
