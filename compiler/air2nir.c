@@ -666,8 +666,8 @@ get(struct ctx *c, LLVMValueRef v)
          a->res = ~0u;
          return a;
       }
-      char *ts = LLVMPrintTypeToString(LLVMTypeOf(v));
-      fail(c, "unsupported constant of type %.80s", ts);
+      char *ts = LLVMPrintValueToString(v);
+      fail(c, "unsupported constant %.200s", ts);
       LLVMDisposeMessage(ts);
       return NULL;
    }

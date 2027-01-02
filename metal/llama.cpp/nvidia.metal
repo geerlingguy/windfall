@@ -816,6 +816,8 @@ struct nv_values {
             sum += f4.x + f4.y + f4.z + f4.w; }
         NV_EACH4(NV_GETV)
     }
+    static bool can_load() { return false; }
+    void load(threadgroup const uint4 *, threadgroup const float2 *, int) {} // nv_bytes only
 };
 
 // Blocks of 210 and 34 bytes start at any even address, and 8 bytes from there would be 4 loads. So a thread reads the one or
@@ -974,12 +976,12 @@ struct nv_row_q8_0 { // 34 bytes for 32 weights. 8 of them, 32 threads for 8 blo
 
 // For Intel's cards, whose dot product of 4 pairs of bytes is one instruction: as llama.cpp does on CPUs, the vector is rounded to
 // 8 bits. Each thread's 16 or 8 values have their own scale, the largest becomes 127. Weights stay the integers that they are.
-// windfall_dot4(): sum plus a's unsigned bytes times b's signed ones. windfall_dot4s(): a's are signed too
-__attribute__((noinline)) int windfall_dot4(int sum, uint a, uint b) {
+// used: else the compiler drops an argument that is always the same. windfall_dot4(): sum plus a's unsigned bytes times b's signed ones. windfall_dot4s(): a's are signed too
+__attribute__((noinline, used)) int windfall_dot4(int sum, uint a, uint b) {
     const int4 p = int4(as_type<uchar4>(a))*int4(as_type<char4>(b));
     return sum + p.x + p.y + p.z + p.w;
 }
-__attribute__((noinline)) int windfall_dot4s(int sum, uint a, uint b) {
+__attribute__((noinline, used)) int windfall_dot4s(int sum, uint a, uint b) {
     const int4 p = int4(as_type<char4>(a))*int4(as_type<char4>(b));
     return sum + p.x + p.y + p.z + p.w;
 }
@@ -1008,6 +1010,22 @@ struct nv_bytes {
             v[i%n] = ((b.x & 255) | ((b.y & 255) << 8)) | (((b.z & 255) | (b.w << 8)) << 16); \
             sum = windfall_dot4(sum, 0x01010101, v[i%n]); }
         NV_EACH4(NV_GETB)
+    }
+    static bool can_load() { return true; }
+    // from threadgroup memory, where the SIMD-groups have put them for each other. at: the first value's place, in float4s
+    void load(threadgroup const uint4 * words, threadgroup const float2 * sums, int at) {
+        const float2 s = sums[at/4];
+        unit = s.x;
+        if (n == 4) {
+            const uint4 w = words[at/4];
+#define NV_LOADB(i) if (i < n) { v[i%n] = w[i]; }
+            NV_EACH4(NV_LOADB)
+            sum = as_type<int>(s.y);
+        } else {
+            const uint2 w = ((threadgroup const uint2 *) words)[at/2];
+            v[0] = w.x, v[1%n] = w.y;
+            sum = windfall_dot4(windfall_dot4(0, 0x01010101, w.x), 0x01010101, w.y);
+        }
     }
 };
 // The scales and offsets of a part's two times 32 weights (h: a block's first 16 bytes), applied to their sums with the vector
@@ -1062,7 +1080,7 @@ struct nv_row8_q5_K { // 176 bytes for 256 weights: as q4_K, with a fifth bit of
 };
 
 struct nv_row8_q6_K { // as nv_row_q6_K
-    enum { rows = 4, bytes = 210, weights = 256, vectors = 4, apart = 8, blocks = 4, together = 2 };
+    enum { rows = 4, bytes = 210, weights = 256, vectors = 4, apart = 8, blocks = 4, together = 1 };
     typedef nv_bytes<2> values;
     static int first(int part) { return 32*(part/4) + 2*(part%4); }
     static uint skip(int block, int part) { return (210*block)%8; }
@@ -1090,7 +1108,7 @@ struct nv_row8_q6_K { // as nv_row_q6_K
 };
 
 struct nv_row8_q8_0 { // as nv_row_q8_0
-    enum { rows = 8, bytes = 34, weights = 32, vectors = 1, apart = 0, blocks = 8, together = 4 };
+    enum { rows = 4, bytes = 34, weights = 32, vectors = 1, apart = 0, blocks = 8, together = 4 };
     typedef nv_bytes<2> values;
     static int first(int part) { return 2*part; }
     static uint skip(int block, int part) { return (34*block + 2)%8; }
@@ -1108,7 +1126,7 @@ struct nv_row8_q8_0 { // as nv_row_q8_0
 
 // Adds up each row over the threads, of which those with the same l%n end up with row l%n. n: rows, 4 or 8
 template<int n>
-static inline void nv_store(thread float * sum, int l, int first_row, int rows, device float * dst) {
+static inline float nv_reduce(thread float * sum, int l) {
 #define NV_HALVE(i, m) sum[i] = (l & m ? sum[(i + m)%n] : sum[i]) + simd_shuffle_xor(l & m ? sum[i] : sum[(i + m)%n], m);
 #define NV_HALVE4(i) NV_HALVE(i, 4)
 #define NV_HALVE2(i) NV_HALVE(i, 2)
@@ -1122,7 +1140,11 @@ static inline void nv_store(thread float * sum, int l, int first_row, int rows, 
         s += simd_shuffle_xor(s, 4);
     }
     s += simd_shuffle_xor(s, 8);
-    s += simd_shuffle_xor(s, 16);
+    return s + simd_shuffle_xor(s, 16);
+}
+template<int n>
+static inline void nv_store(thread float * sum, int l, int first_row, int rows, device float * dst) {
+    const float s = nv_reduce<n>(sum, l);
     if (l < n && first_row + l < rows) {
         dst[first_row + l] = s;
     }
@@ -1132,18 +1154,22 @@ constant short FC_nv_nsg  [[function_constant(FC_MUL_MV + 0)]];
 constant short FC_nv_ne12 [[function_constant(FC_MUL_MV + 2)]];
 constant short FC_nv_r2   [[function_constant(FC_MUL_MV + 3)]];
 constant short FC_nv_r3   [[function_constant(FC_MUL_MV + 4)]];
+constant bool  FC_nv_split [[function_constant(FC_MUL_MV + 5)]]; // a threadgroup's SIMD-groups share the columns of the same rows
 
-// steps: 0 is for Intel's cards, where a thread has room for 64 words: the vector first, then a few rows at a time
+// steps: 0 is for Intel's cards, whose kernels can also split the columns, so that a matrix with few rows still fills the card: there where a thread has room for 64 words: the vector first, then a few rows at a time
+#define NV_SPLIT 16 // the most SIMD-groups
 template<typename row_t, int steps>
 kernel void kernel_mul_mv_windfall(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    const int l = tiisg, r1 = tgpig.y, im = tgpig.z, first_row = (tgpig.x*FC_nv_nsg + sgitg)*row_t::rows;
+    const bool split = steps == 0 && FC_nv_split;
+    const int l = tiisg, r1 = tgpig.y, im = tgpig.z, first_row = (split ? tgpig.x : tgpig.x*FC_nv_nsg + sgitg)*row_t::rows;
     const uint i12 = im%FC_nv_ne12, i13 = im/FC_nv_ne12;
     const int parts = 32/row_t::blocks, part = l%parts, ib = l/parts, nb = args.ne00/row_t::weights;
     device const char * x0 = src0 + (ulong) first_row*args.nb01 + (i12/FC_nv_r2)*args.nb02 + (i13/FC_nv_r3)*args.nb03 + row_t::bytes*ib;
@@ -1157,19 +1183,58 @@ kernel void kernel_mul_mv_windfall(
     NV_ALLROWS(NV_SUM0)
 
     if (steps == 0) {
+#define NV_SHARED(i) if (i < row_t::vectors) { yc[i%row_t::vectors].load(words, sums, row_t::weights/4*(ib + at) + row_t::first(part) + row_t::apart*i); }
 #define NV_VALUES(i) if (i < row_t::vectors) { yc[i%row_t::vectors].fetch(y + row_t::apart*i); yc[i%row_t::vectors].get(l >> 5); }
 #define NV_GETROW(r, i) if (i < row_t::together) { xc[i%row_t::together].fetch(x + (r + i)*row, part, skip); }
 #define NV_DOTROW(r, i) if (i < row_t::together) { sum[(r + i)%row_t::rows] += xc[i%row_t::together].dot(part, skip, yc); }
 #define NV_EACH4R(X, r) X(r, 0) X(r, 1) X(r, 2) X(r, 3)
 #define NV_TOGETHER(r) if (r < row_t::rows && r%row_t::together == 0) { row_t xc[row_t::together]; NV_EACH4R(NV_GETROW, r) NV_EACH4R(NV_DOTROW, r) }
-        for (int at = 0; ib + at < nb; at += row_t::blocks) {
+        // More than 2 SIMD-groups round the vector together, 16 values in each thread, into threadgroup memory: 3/2 of its size in bytes
+        const bool shared = !split && FC_nv_nsg > 2 && row_t::values::can_load();
+        threadgroup uint4 * words = (threadgroup uint4 *) shmem;
+        threadgroup float2 * sums = (threadgroup float2 *) (shmem + args.ne00);
+        if (shared) {
+            device const float4 * y = (device const float4 *) (src1 + r1*args.nb11 + i12*args.nb12 + i13*args.nb13);
+            for (int i = sgitg*32 + l; i < args.ne00/16; i += FC_nv_nsg*32) {
+                nv_bytes<4> b;
+                b.fetch(y + 4*i);
+                b.get(0);
+                words[i] = uint4(b.v[0], b.v[1], b.v[2], b.v[3]);
+                sums[i] = float2(b.unit, as_type<float>(b.sum));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const int each = (nb + row_t::blocks*FC_nv_nsg - 1)/(row_t::blocks*FC_nv_nsg)*row_t::blocks;
+        const int end = split ? min(nb, (sgitg + 1)*each) : nb;
+        for (int at = split ? sgitg*each : 0; ib + at < end; at += row_t::blocks) {
             device const char * x = x0 + row_t::bytes*at;
             device const float4 * y = y0 + row_t::weights/4*at;
             typename row_t::values yc[row_t::vectors];
-            NV_EACH4(NV_VALUES)
+            if (shared) {
+                NV_EACH4(NV_SHARED)
+            } else {
+                NV_EACH4(NV_VALUES)
+            }
             NV_EACH8(NV_TOGETHER)
         }
-        nv_store<row_t::rows>(sum, l, first_row, args.ne01, (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0);
+        device float * d = (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0;
+        if (split) {
+            threadgroup float parts[NV_SPLIT*row_t::rows];
+            const float s = nv_reduce<row_t::rows>(sum, l);
+            if (l < row_t::rows) {
+                parts[sgitg*row_t::rows + l] = s;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgitg == 0 && l < row_t::rows && first_row + l < args.ne01) {
+                float t = 0.0f;
+                for (int i = 0; i < FC_nv_nsg; i++) {
+                    t += parts[i*row_t::rows + l];
+                }
+                d[first_row + l] = t;
+            }
+        } else {
+            nv_store<row_t::rows>(sum, l, first_row, args.ne01, d);
+        }
         return;
     }
     constexpr int ahead = steps ? steps : 1;
