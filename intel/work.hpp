@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Runs jobs on the card through the GuC: an address space for them, and a queue for each engine that is used. Steps and names are
-// those of Linux 6.18's xe driver (MIT): xe_guc_ct.c, xe_guc_submit.c, xe_lrc.c, xe_pt.c, xe_ring_ops.c, xe_hw_engine.c, xe_wa.c.
+// those of Linux 6.18's xe driver (MIT): xe_guc_ct.c, xe_guc_submit.c, xe_lrc.c, xe_pt.c, xe_ring_ops.c, xe_hw_engine.c, xe_wa.c, xe_guc_pc.c.
 // All of it is in VRAM.
 #pragma once
 #include "guc.hpp"
@@ -28,6 +28,7 @@ public:
     Queue(const Queue &) = delete;
     void submit(uint64_t batch); // commands in the space, which end with MI_BATCH_BUFFER_END
     void wait(uint32_t us);      // for everything submitted. Throws Error with what the GuC and the engine say
+    bool done(); // all of it
     const Engine &engine() const { return engine_; }
 
 private:
@@ -38,6 +39,14 @@ private:
     uint32_t ring_ = 0, context_ = 0; // offsets in the GuC's memory
     uint32_t tail_ = 0, count_ = 0;   // bytes, jobs
     bool enabled_ = false;
+};
+
+// Lets the GuC choose the graphics clock, by how much there is to do (SLPC). Without it the card stays at the clock that it started with
+class Clocks {
+public:
+    explicit Clocks(Guc &guc); // once after each start of the GuC
+    static uint32_t now(Bus &bus); // MHz
+    uint32_t lowest = 0, highest = 0; // MHz
 };
 
 // Gives every engine jobs that write numbers, and the copy engines one that copies 1 MiB. Checks the results in VRAM, and throws

@@ -113,7 +113,7 @@ struct GucCard : Card {
     explicit GucCard(const std::vector<uint8_t> &f, Fault x = None) : fault(x), file(f) {
         if (x == WopcmFixed) regs[0xc050] = 0x100000 | 1, regs[0xc340] = 0x4000 | 1;
         else regs[0xc050] = regs[0xc340] = 0;
-        regs[0x138000] = 171; // 2850 MHz
+        regs[0x138000] = 24u << 16 | 171; // 2850 MHz
         regs[0xa168] = ~0u;
         regs[0xc014] = 0;
     }
@@ -326,7 +326,7 @@ static void guc_tests(const std::vector<uint8_t> &file) {
 // Takes jobs too: its GuC reads messages from the queue in VRAM, and its engines run the few commands that the jobs are made of,
 // through the page table. They run at once, so nothing here is about timing.
 struct WorkCard final : GucCard {
-    enum Trouble { Fine, Hang, NotMapped, Refusal, WrongNumber, LostEvent, StuckFullReset, LostThreads };
+    enum Trouble { Fine, Hang, NotMapped, Refusal, WrongNumber, LostEvent, StuckFullReset, LostThreads, NoClocks };
     Trouble trouble;
     struct Context {
         uint32_t kind, mask, at;
@@ -334,7 +334,8 @@ struct WorkCard final : GucCard {
     };
     std::map<uint32_t, Context> contexts;
     std::map<uint32_t, uint64_t> queue; // settings by key
-    bool open = false, render = false, ccs = false;
+    bool open = false, render = false, ccs = false, controlled = false;
+    std::map<uint32_t, uint32_t> clocks; // settings by number
     int resets = 0, jobs = 0, copies = 0, wraps = 0, launches = 0;
     uint32_t sendHead = 0, receiveTail = 0;
     explicit WorkCard(const std::vector<uint8_t> &f, Trouble t = Fine) : GucCard(f), trouble(t) { regs[0x9114] = 0xfu << 16; }
@@ -348,6 +349,7 @@ struct WorkCard final : GucCard {
     static bool tuning(uint32_t r) { return r == 0xb158 || r == 0x8828 || r == 0xb108 || r == 0xb104 || r == 0x4148 || r == 0xb0c8; }
     uint32_t rd32(uint32_t r) override {
         if (r == 0xd84) return render;
+        if (r == 0xc60) return controlled ? 168 : 24;
         if (engine(r)) {
             check(awake && render, "an engine's register was read while it sleeps");
             return set[r];
@@ -364,7 +366,7 @@ struct WorkCard final : GucCard {
             render = v & 1;
         } else if (r == 0x941c && v == 1) {
             check(awake && render, "a reset while the card sleeps");
-            resets++, running = copied = open = ccs = false, polls = 0;
+            resets++, running = copied = open = ccs = controlled = false, polls = 0, clocks.clear();
             contexts.clear(), queue.clear();
             for (auto i = set.begin(); i != set.end();) i = engine(i->first) || cores(i->first) || tuning(i->first) ? set.erase(i) : std::next(i);
             set[r] = trouble == StuckFullReset;
@@ -457,6 +459,19 @@ struct WorkCard final : GucCard {
     }
     void handle(uint32_t action, const std::vector<uint32_t> &m) {
         if (trouble == Refusal) return send({0x30 | 7 << 16}, 6);
+        if (action == 0x3003) {
+            check(m.size() == 4 && (m[1] & 255) == 2, "a message about clocks");
+            const uint32_t event = m[1] >> 8;
+            if (event == 6) {
+                check(controlled, "a clock's setting before they are controlled");
+                clocks[m[2]] = m[3];
+                return;
+            }
+            check((event == 0 || event == 5) && !m[3] && cell(m[2]) == 8192, "the clocks' memory");
+            if (event == 0) cell(m[2] + 4) = trouble == NoClocks ? 5 : 3, controlled = true;
+            else cell(m[2] + 132) = 24u << 8 | 180;
+            return;
+        }
         if (action == 0x4502) {
             check(m.size() == 12 && m[1] == 1 && !contexts.contains(m[2]) && (m[3] == 0 || m[3] == 3 || m[3] == 4) && m[11] == 0, "a context");
             check((m[10] & 0xfff) == 0x119, "a context's descriptor");
@@ -601,6 +616,7 @@ struct WorkCard final : GucCard {
         };
         const auto number = [](float f) { uint32_t v; memcpy(&v, &f, 4); return v; };
         launches++;
+        if (speed || products) time += 50000;
         for (uint32_t g2 = 0; g2 < w[9]; g2++) for (uint32_t g1 = 0; g1 < w[8]; g1++) for (uint32_t g0 = 0; g0 < w[7]; g0++)
             for (uint32_t t = 0; t < threads; t++) {
                 if (trouble == LostThreads && t == 40) continue;
@@ -723,11 +739,16 @@ static void work_tests(const std::vector<uint8_t> &file) {
         {
             Guc guc(card, id, d, file, 0xe20b, 0, Guc::Mode::Work);
             for (int i = 1; i <= 2; i++) {
+                const int before = card.jobs;
                 guc.start();
                 check(guc.engines().size() == 7, "the engines");
                 check(first_jobs(guc).size() == 7 && card.contexts.empty(), "the first jobs");
-                check(card.jobs == i * 142 + (i - 1) * 120 && card.copies == i * 2, "the number of jobs");
-                check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches == i * 10 * 20, "the first shaders");
+                check(card.jobs - before == 142 && card.copies == i * 2, "the number of jobs");
+                const Clocks clocks(guc);
+                check(clocks.highest == 2850 && clocks.lowest == (larger ? 400u : 1200u) && Clocks::now(card) == 2800, "the clocks");
+                check(card.clocks[7] == 2850 && card.clocks[26] == 1 && (larger ? card.clocks.size() == 2 : card.clocks.size() == 4 && card.clocks[6] == 1200 && card.clocks[28] == 1), "the clocks' settings");
+                const int launches = card.launches;
+                check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches - launches >= 200, "the first shaders");
             }
             Space space(guc); // large pages, and mistakes
             space.map(4 << 20, 4ull << 30, 4 << 20, Space::kCached);
@@ -756,7 +777,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
         WorkCard::Trouble trouble;
         const char *text;
     } faults[] = {{WorkCard::Hang, "job 1 of 1 isn't done"}, {WorkCard::NotMapped, "isn't mapped (0x6000, 1). Started 1, done 0 of 1. render engine"}, {WorkCard::Refusal, "refuses a message: error 0x30, hint 0x7"},
-                  {WorkCard::WrongNumber, "render engine wrote"}, {WorkCard::LostEvent, "doesn't send 0x1002"}, {WorkCard::StuckFullReset, "graphics part doesn't end"}, {WorkCard::LostThreads, "one threadgroup on the render engine, uncached: word 40 is 0xdeadbeef instead of 0x0000007f (never written), 1 of 64 wrong"}};
+                  {WorkCard::WrongNumber, "render engine wrote"}, {WorkCard::LostEvent, "doesn't send 0x1002"}, {WorkCard::StuckFullReset, "graphics part doesn't end"}, {WorkCard::LostThreads, "one threadgroup on the render engine, uncached: word 40 is 0xdeadbeef instead of 0x0000007f (never written), 1 of 64 wrong"}, {WorkCard::NoClocks, "doesn't control the clocks (state 5)"}};
     for (const auto &f : faults) {
         WorkCard card(file, f.trouble);
         const Identity id = identify(card);
@@ -765,6 +786,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
             Guc guc(card, id, d, file, 0xe20b, 0, Guc::Mode::Work);
             guc.start();
             first_jobs(guc);
+            const Clocks clocks(guc);
             first_shaders(guc, d);
         });
         check(!card.awake && !card.render && !card.locked && !card.running, "left in use after an error");

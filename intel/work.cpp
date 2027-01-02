@@ -444,17 +444,56 @@ void Queue::submit(uint64_t batch) {
     }
 }
 
+bool Queue::done() {
+    guc_.listen();
+    return guc_.word(context_ + kDone) == count_;
+}
+
 void Queue::wait(uint32_t us) {
     try {
-        if (intel::wait(guc_.bus(), us, [&] {
-                guc_.listen();
-                return guc_.word(context_ + kDone) == count_;
-            }))
-            return;
+        if (intel::wait(guc_.bus(), us, [&] { return done(); })) return;
         fail("job %u of %u isn't done", guc_.word(context_ + kDone) + 1, count_);
     } catch (const Error &e) {
         fail("%s. Started %u, done %u of %u. %s", e.what(), guc_.word(context_ + kStarted), guc_.word(context_ + kDone), count_, guc_.describe(engine_).c_str());
     }
+}
+
+// ---- clocks ----
+
+constexpr uint32_t MTL_RP_STATE_CAP = 0x138000, MTL_MIRROR_TARGET_WP1 = 0xc60;
+static uint32_t megahertz(uint32_t ratio) { return (ratio * 50 + 1) / 3; } // decode_freq
+
+uint32_t Clocks::now(Bus &bus) { return megahertz(bus.rd32(MTL_MIRROR_TARGET_WP1) & 0x1ff); }
+
+Clocks::Clocks(Guc &guc) { // xe_guc_pc_start
+    constexpr uint32_t kBytes = 8192, kState = 4, kFrequencies = 132; // slpc_shared_data
+    constexpr uint32_t kReset = 0, kQuery = 5, kSet = 6, kMinimum = 6, kMaximum = 7, kStrategies = 26, kIgnoreEfficient = 28;
+    const uint32_t fused = guc.bus().rd32(MTL_RP_STATE_CAP), shared = guc.take(kBytes);
+    const uint32_t most = megahertz(fused & 0x1ff), least = megahertz(fused >> 16 & 0x1ff);
+    if (!least || least > most) fail("the card's clocks make no sense: %u to %u MHz", least, most);
+    const auto event = [&](uint32_t id, uint32_t a, uint32_t b) { guc.tell({0x3003, id << 8 | 2, a, b}); };
+    const auto until = [&](const char *what, const auto &ready) {
+        if (!intel::wait(guc.bus(), 1000000, [&] {
+                guc.listen();
+                return ready();
+            }))
+            fail("the GuC doesn't %s (state %u)", what, guc.word(shared + kState));
+    };
+    guc.set_word(shared, kBytes);
+    guc.word(shared);
+    event(kReset, Guc::kGgtt + shared, 0);
+    until("control the clocks", [&] { return guc.word(shared + kState) == 3; });
+    event(kQuery, Guc::kGgtt + shared, 0);
+    until("say its clocks", [&] { return guc.word(shared + kFrequencies) & 0xff; });
+    const uint32_t is = guc.word(shared + kFrequencies);
+    lowest = megahertz(is >> 8 & 0xff), highest = megahertz(is & 0xff);
+    if (highest > most) event(kSet, kMaximum, highest = most); // more would be overclocking
+    const uint32_t low = guc.first() ? std::min(std::max(lowest, 1200u), most) : lowest; // Wa_14022085890
+    if (low != lowest) {
+        event(kSet, kIgnoreEfficient, 1);
+        event(kSet, kMinimum, lowest = low);
+    }
+    event(kSet, kStrategies, 1); // SLPC_OPTIMIZED_STRATEGY_COMPUTE
 }
 
 std::vector<std::string> first_jobs(Guc &guc) {

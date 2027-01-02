@@ -200,6 +200,11 @@ int jobs(const char *path, bool shaders) {
         guc.start();
         printf("the GuC is ready after %" PRIu64 " us, status 0x%08x, and has its queues\n", guc.startedIn, guc.status);
         fflush(stdout);
+        if (shaders && run == 2) { // the first time at the clock that the card starts with
+            const Clocks clocks(guc);
+            printf("the GuC chooses a clock from %u to %u MHz now\n", clocks.lowest, clocks.highest);
+            fflush(stdout);
+        }
         for (const auto &line : first_jobs(guc)) printf("  %s\n", line.c_str());
         fflush(stdout);
         if (shaders)

@@ -38,6 +38,7 @@ public:
     uint32_t data(uint32_t at) { return guc_.word(data_ + at * 4); }
     void set_data(uint32_t at, uint32_t value) { guc_.set_word(data_ + at * 4, value); }
 
+    uint32_t clock = 0; // the highest that was seen during a run, in MHz
     // Microseconds from the submission to the end
     template <size_t N> uint64_t run(Queue &queue, const uint32_t (&file)[N], const uint32_t (&grid)[3]) {
         paco_header h;
@@ -79,6 +80,7 @@ public:
         guc_.word(at - 4); // all of it has arrived
         const uint64_t begin = guc_.bus().now_us();
         queue.submit(kBatch);
+        while (!queue.done() && guc_.bus().now_us() - begin < 100000) clock = std::max(clock, Clocks::now(guc_.bus()));
         queue.wait(5000000);
         return guc_.bus().now_us() - begin;
     }
@@ -154,7 +156,11 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
             shaders.set_data(kInput / 4 + 1, std::bit_cast<uint32_t>(1.0f));
             constexpr uint32_t kThreads = 65536;
             const auto speed = [&](const char *name, const auto &kernel, float want, double operations) { // of each thread. Returns 10^12 a second
-                const uint64_t us = std::max<uint64_t>(shaders.run(queue, kernel, {kThreads, 1, 1}), 1);
+                uint64_t us = ~0ull, all = 0;
+                for (int i = 0; i < 50 && all < 100000; i++) { // the clock takes a while to go up
+                    const uint64_t took = std::max<uint64_t>(shaders.run(queue, kernel, {kThreads, 1, 1}), 1);
+                    us = std::min(us, took), all += took;
+                }
                 for (uint32_t i = 0; i < kThreads; i++)
                     if (shaders.data(i) != std::bit_cast<uint32_t>(want))
                         fail("%s on the %s engine: word %u is 0x%08x instead of 0x%08x", name, e.name, i, shaders.data(i), std::bit_cast<uint32_t>(want));
@@ -164,7 +170,7 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
             const double plain = speed("speed", kSpeed, 8 * 16384.0f + 28, 8.0 * 2 * 16384);
             const double matrix = speed("speed of the matrix unit", kProducts, 2 * 16384.0f + 1, 2.0 * 1024 * 8 * 16 * 16 * 2 / 32);
             char line[200];
-            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix);
+            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, shaders.clock);
             lines.push_back(line);
         }
     }
