@@ -69,6 +69,13 @@ static inline void paco_xe2_wait(uint32_t w[PACO_XE2_WAIT_DWORDS]) {
     w[1] = 1u << 20;                                                /* Command Streamer Stall Enable */
     w[2] = w[3] = w[4] = w[5] = 0;
 }
+/* The same between two launches, with the command that Battlemage has for it. Not before writes by the command streamer */
+static inline void paco_xe2_next(uint32_t w[PACO_XE2_WAIT_DWORDS]) {
+    w[0] = 5u << 29 | 3u << 26 | 3;  /* RESOURCE_BARRIER */
+    w[1] = 4u << 12 | 1;             /* Immediate; Signal Stage: Gpgpu; Wait Stage: TOP */
+    w[2] = 1u << 24 | 1u << 21;      /* L1 Dataport UAV Flush, L1 Dataport Cache Invalidate */
+    w[3] = w[4] = w[5] = 0;
+}
 /* The border colors, at PACO_XE2_BORDERS: transparent black, opaque black, opaque white (MTLSamplerBorderColor) */
 static inline void paco_xe2_borders(uint32_t c[48]) {
     for (unsigned i = 0; i < 48; i++) c[i] = (i % 16 == 3 && i > 16) || (i >= 32 && i < 35) ? 0x3f800000u : 0;

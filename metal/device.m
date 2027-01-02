@@ -1734,7 +1734,9 @@ static uint64_t intel_launch(uint64_t code, const struct paco_header *h, const u
         gBatch.n += PACO_XE2_SETUP_DWORDS;
         texturesStale = 0;
     } else if (!gDispatchConcurrent || full_sync()) {
-        paco_xe2_wait(w + gBatch.n);
+        static int next = -1; /* WINDFALL_XE_BARRIER=1: RESOURCE_BARRIER (A/B) */
+        if (next < 0) next = getenv("WINDFALL_XE_BARRIER") && atoi(getenv("WINDFALL_XE_BARRIER"));
+        (next ? paco_xe2_next : paco_xe2_wait)(w + gBatch.n);
         gBatch.n += PACO_XE2_WAIT_DWORDS;
         texturesStale = 1;
     }
