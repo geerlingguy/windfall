@@ -3,8 +3,8 @@
  * clients share, and the message that tells the GuC about them. For the kernel module and windfall-intel.
  *
  * Clients share one GPU address space, in which VRAM offset 0 is at INFO's out[3] and the host window at its bus address. A client's
- * buffer holds commands for the render engine and ends with MI_BATCH_BUFFER_END. 4 KiB behind it have to be mapped: the engine
- * reads ahead.
+ * buffer for SUBMIT holds commands for a compute engine, one for PUSH those for the render engine. Each ends with
+ * MI_BATCH_BUFFER_END. 4 KiB behind it have to be mapped: the engine reads ahead.
  *
  * Commands from Linux's xe driver (xe_ring_ops.c, MIT). */
 #ifndef WINDFALL_INTEL_H

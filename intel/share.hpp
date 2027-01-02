@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Gives a card that runs to macOS's kernel, for the jobs of every program (include/windfall_intel.h): one address space with all
-// of the VRAM in it, and one queue on the render engine.
+// of the VRAM in it, and one queue on a compute engine.
 #pragma once
 #include "../include/windfall_intel.h"
 #include "work.hpp"

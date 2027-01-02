@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace windfall::intel {
@@ -14,10 +15,16 @@ namespace {
 constexpr uint64_t kLarge = 2 << 20;
 constexpr uint32_t kFirstContext = 64; // after those of windfall-intel's own
 constexpr uint64_t kTop = 128 << 10, kFence = (64 << 10) + 192; // behind the clients' part, and where they look for the fence there (gFenceOff in metal/device.m)
-const Engine &render(Guc &guc) {
+const Engine &engine_of(Guc &guc, uint32_t kind) {
     for (const Engine &e : guc.engines())
-        if (e.kind == 0) return e;
-    fail("the card has no render engine");
+        if (e.kind == kind) return e;
+    fail("the card has no %s engine", kind ? "compute" : "render");
+}
+// The programs' jobs only compute, so they leave the render engine to those that draw: they needn't take turns, and a compute
+// engine has no drawing state. WINDFALL_XE_ENGINE=render puts them there, to compare
+const Engine &for_jobs(Guc &guc) {
+    const char *e = getenv("WINDFALL_XE_ENGINE");
+    return engine_of(guc, e && !strcmp(e, "render") ? 0 : 4);
 }
 Space all_of(Guc &guc, uint64_t bytes, const HostWindow &host) {
     Space s(guc);
@@ -29,7 +36,7 @@ Space all_of(Guc &guc, uint64_t bytes, const HostWindow &host) {
 } // namespace
 
 Shared::Shared(Guc &guc, const Details &details, const HostWindow &host)
-    : guc_(guc), usable_(details.usable & ~(kLarge - 1)), space_(all_of(guc, usable_, host)), queue_(guc, render(guc), 1, space_) {
+    : guc_(guc), usable_(details.usable & ~(kLarge - 1)), space_(all_of(guc, usable_, host)), queue_(guc, for_jobs(guc), 1, space_) {
     if (Guc::kVram + guc.size() > kClients || usable_ <= kClients + kTop) fail("no room for programs in VRAM");
     for (uint32_t i = 0; i < 4096; i += 4) guc.bus().set_vram32(usable_ - kTop + (64 << 10) + i, 0);
     constexpr uint32_t kRead = 2048, kWritten = 64, kFromCpu = 0x5ca1ab1e, kFromCard = 0xb0a710ad;
@@ -125,7 +132,8 @@ wf_xe_facts facts(Guc &guc, const Identity &id, const Details &d, const GucFile 
 
 void Shared::open_contexts(uint32_t count, const wf_xe_facts &facts) {
     static_assert(sizeof facts == 4096);
-    if (WF_XE_CONTEXT_IMAGE + queue_.engine().pages * 4096 > WF_XE_CONTEXT_FACTS) fail("a context's registers take %u pages", queue_.engine().pages);
+    const Engine &render = engine_of(guc_, 0);
+    if (WF_XE_CONTEXT_IMAGE + render.pages * 4096 > WF_XE_CONTEXT_FACTS) fail("a context's registers take %u pages", render.pages);
     uint32_t words[1024];
     memcpy(words, &facts, sizeof words);
     if (!count || count >= WF_XE_MAX_CONTEXTS || !own_.empty()) fail("can't have %u contexts", count);
@@ -141,7 +149,7 @@ void Shared::open_contexts(uint32_t count, const wf_xe_facts &facts) {
         const uint32_t at = contexts_ + i * WF_XE_CONTEXT_BYTES;
         Space space(guc_, at + WF_XE_CONTEXT_ROOT);
         space.map(kAddress, Guc::kVram + nothing, 4096 + Queue::kAhead);
-        own_.push_back(std::make_unique<Queue>(guc_, queue_.engine(), kFirstContext + i, space, at, at + WF_XE_CONTEXT_IMAGE));
+        own_.push_back(std::make_unique<Queue>(guc_, render, kFirstContext + i, space, at, at + WF_XE_CONTEXT_IMAGE));
         own_.back()->set_registers(drawing);
         own_.back()->submit(kAddress); // the GuC takes it up with a first job
         own_.back()->wait(1000000);
@@ -170,7 +178,7 @@ double test_shared(Guc &guc, const Details &details) {
         const uint32_t commands[] = {0x20u << 23 | 2, uint32_t(address + kNumber), uint32_t((address + kNumber) >> 32), n * 3, 0xau << 23}; // MI_STORE_DATA_IMM
         for (uint32_t i = 0; i < std::size(commands); i++) guc.set_word(batch + i * 4, commands[i]);
         uint32_t job[WF_XE_JOB_DWORDS] = {}, m[WF_XE_SCHEDULE_DWORDS];
-        wf_xe_job(job, 0, 0, address, 0, h[5] + h[3], n);
+        wf_xe_job(job, 1, 0, address, 0, h[5] + h[3], n);
         for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; i++) bus.set_vram32(h[0] + (position % h[1] + i) * 4, job[i]);
         bus.vram32(h[0]);
         position += WF_XE_JOB_DWORDS;

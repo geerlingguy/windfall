@@ -8,7 +8,7 @@
 //                   Writes to VRAM and registers; no driver, like details. Until the card's next reset the size of the GuC's
 //                   protected memory stays set, to the same numbers as Linux's
 //   jobs GUC.bin    the same, but gives every engine jobs that write numbers, and the copy engines one that copies, and then
-//                   the render engine some as macOS's kernel will. Resets the
+//                   a compute engine some as macOS's kernel will. Resets the
 //                   graphics part (not the card) before and after
 //   video GUC.bin   the same on the video engines, which are a part of their own with a GuC of their own
 //   shaders GUC.bin the same, then runs small compute shaders on the render and compute engines and checks what they write

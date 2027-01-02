@@ -756,7 +756,7 @@ IOReturn emit_intel(Accel *a, uint64_t batch, uint64_t at, uint32_t value) {
     if (const IOReturn r = message_place(a, place)) return r; // before the card can see the job
     const uint32_t slot = uint32_t(a->wptr & a->ringMask);
     uint32_t job[WF_XE_JOB_DWORDS];
-    const uint32_t n = wf_xe_job(job, 0, 0, batch, 0, a->fbMc + at, value);
+    const uint32_t n = wf_xe_job(job, 1, 0, batch, 0, a->fbMc + at, value); // these never draw
     for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; ++i) a->ring.wr32((slot + i) * 4, i < n ? job[i] : 0); // 0 does nothing
     (void)a->ring.rd32(slot * 4); // reads push writes ahead of them into VRAM, also the client's
     a->wptr += WF_XE_JOB_DWORDS;
