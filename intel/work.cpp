@@ -502,6 +502,10 @@ Clocks::Clocks(Guc &guc) { // xe_guc_pc_start
         event(kSet, kIgnoreEfficient, 1);
         event(kSet, kMinimum, lowest = low);
     }
+    if (const char *floor = getenv("WINDFALL_CLOCK_FLOOR")) { // MHz, to measure with
+        event(kSet, kIgnoreEfficient, 1);
+        event(kSet, kMinimum, lowest = std::min(std::max<uint32_t>(strtoul(floor, nullptr, 10), lowest), highest));
+    }
     event(kSet, kStrategies, 1); // SLPC_OPTIMIZED_STRATEGY_COMPUTE
 }
 

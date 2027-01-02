@@ -471,11 +471,20 @@ int serve(const char *path, bool monitors, const char *want) {
         const char *name = model(bus.id);
         printf("macOS has the %s: %" PRIu64 " MiB of VRAM for programs, %u to %u MHz\n", name ? name : "card", h[7] >> 20, clocks.lowest, clocks.highest);
         fflush(stdout);
+        const bool printClock = getenv("WINDFALL_CLOCK");
+        uint64_t sum = 0;
+        uint32_t seen = 0, most = 0, least = ~0u;
         try {
             for (uint32_t i = 0; !interrupted; i++) {
-                const bool shows = screens && screens->tick();
-                if (!shows || i % 100 == 0) guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
-                bus.delay_us(shows ? 1000 : 100000);
+                const bool shows = screens && screens->tick(), often = shows || printClock;
+                if (!often || i % 100 == 0) guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
+                bus.delay_us(often ? 1000 : 100000);
+                if (!printClock) continue; // WINDFALL_CLOCK=1: its clock, each second
+                const uint32_t is = Clocks::now(bus);
+                sum += is, most = std::max(most, is), least = std::min(least, is);
+                if (++seen < 1000) continue;
+                printf("%u to %u MHz, %u on average\n", least, most, uint32_t(sum / seen)), fflush(stdout);
+                seen = most = 0, sum = 0, least = ~0u;
             }
             if (screens) screens->end();
         } catch (const Error &e) {
