@@ -700,7 +700,8 @@ void Display::show(const Output &o, const Mode &m, const Picture &p, uint32_t he
                     static constexpr uint8_t kFirst[] = {0, 4, 7, 9};
                     levels(o.port, h.link.lanes, kDpLevels[std::min(kFirst[set & 3] + (set >> 3 & 3), 9)]);
                     return true;
-                }};
+                },
+                1}; // with swing 0 a 4K monitor passed the training on the Arc Pro B70, but one link in five didn't hold
             if (!dp_train(c, o.sink, transmitter, m.clock, h.link)) {
                 transmitter.off();
                 h.port = -1, h.link = {};

@@ -111,6 +111,7 @@ struct DpPhy {
     std::function<void()> off;
     std::function<void(uint8_t pattern)> send; // a training pattern, 1 to 4, or 0: idle
     std::function<bool(uint8_t set)> drive;    // swing (bits 0, 1) and pre-emphasis (3, 4), all lanes the same
+    uint8_t least = 0;                         // the lowest swing to use, 0 to 2, whatever the monitor asks for
 };
 struct DpLink { uint8_t rate = 0, lanes = 0; };
 
@@ -132,13 +133,13 @@ inline bool dp_train_once(const DpChannel &c, const DpSink &s, const DpPhy &phy,
     const uint8_t spread[] = {uint8_t(s.spread ? 0x10 : 0), 1}; // DOWNSPREAD_CTRL; 8b/10b
     const uint8_t link[] = {rate, uint8_t(lanes | 0x80)}; // enhanced framing, as the cards send it
     if (!dp_write(c, 0x107, spread, 2) || !dp_write(c, 0x100, link, 2)) return false;
-    uint8_t set = 0, status[6]; // 0x202 to 0x207
+    uint8_t set = phy.least, status[6]; // 0x202 to 0x207
     const auto tell = [&](uint8_t first) { // the pattern (0: only the drive), then each lane's drive
         const uint8_t b[] = {first, set, set, set, set};
         return first ? dp_write(c, 0x102, b, 1u + lanes) : dp_write(c, 0x103, b + 1, lanes);
     };
     const auto asked = [&] { // the strongest of what the lanes ask for
-        uint32_t swing = 0, pre = 0;
+        uint32_t swing = phy.least, pre = 0;
         for (unsigned i = 0; i < lanes; ++i) {
             const uint32_t v = status[4 + i / 2] >> (i % 2 * 4) & 0xf;
             swing = std::max(swing, v & 3), pre = std::max(pre, v >> 2);

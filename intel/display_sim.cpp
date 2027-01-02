@@ -174,6 +174,7 @@ void display_tests() {
     const Display::Picture big{512 << 20, 3840, 2160, 15360}, small{600 << 20, 1280, 720, 5120};
     d.show(all[0], dp, big, 0);
     check(d.link(0).lanes == 4 && d.link(0).rate == 0x14 && d.settled(0), "the DisplayPort link");
+    check((card.dpcd[0x103] & 3) >= 1, "the weakest swing isn't used");
     const auto share = [&](uint32_t m, uint32_t n) { return double(card.regs[m] & 0xffffff) / (card.regs[n] & 0xffffff); }; // the registers hold 24 bits
     check(card.regs[0x60030] >> 25 == 63 && std::abs(share(0x60030, 0x60034) * 4 * 540000 * 8 - dp.clock * 24.0) < 50 && std::abs(share(0x60040, 0x60044) * 540000 - dp.clock) < 5, "how full the link is");
     d.show(all[1], hdmi, small, 1); // on a larger screen
