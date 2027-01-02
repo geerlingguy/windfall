@@ -1485,6 +1485,7 @@ static AppLock gOrderLock;
     id _hear;        /* scheduled handlers, and presents behind them. A completed handler may wait for one of a later command buffer */
     NSUInteger _max, _priority, _behind; /* _behind: its priority in the background */
     uint32_t _stalled;
+    uint32_t _shows; /* committed and not scheduled yet: writes a surface whose readers don't wait for it */
     AppLock _commit;
     int _off, _skip; /* !executionEnabled, skipRender */
     uint32_t _until, _waited; /* of the last command buffer that ran */
@@ -1543,6 +1544,7 @@ struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 1
     unsigned _listed;    /* of _uses */
     int _lines, _ready;  /* in its queue's _line; and committed */
     int _ofCanvas; /* the surfaces that it writes are canvases that the desktop takes from VRAM */
+    int _shows; /* counted in its queue's */
     int _pends; /* its surfaces say that their pictures are on their way */
     int _slot, _loose; /* counted in its queue's _open; made with unretained references, which it retains all the same */
 }
@@ -2856,6 +2858,7 @@ static void app_hook_present(void) {
     for (unsigned i = 0; i < _nacts; i++) if (_acts[i].kind == 2) [_acts[i].event raise:_acts[i].value until:_until];
     _start = app_now();
     __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
+    if (_shows) _shows = 0, __atomic_sub_fetch(&_queue->_shows, 1, __ATOMIC_ACQ_REL);
     os_unfair_lock_lock(&_handlers);
     const int none = !_scheduled.n;
     if (none) _scheduled.ran = 1;
@@ -3135,6 +3138,8 @@ static void app_hook_present(void) {
     [self busy:1];
     _listed = [self surfaces];
     if (_listed && !_idle && (gOpenGL || [self canvasOnly])) _pends = 1, [self pending:1];
+    for (unsigned i = 0; i < _listed && !_shows && !_ofCanvas; i++) _shows = _uses[i].surface && _uses[i].wrote;
+    if (_shows) __atomic_add_fetch(&_queue->_shows, 1, __ATOMIC_ACQ_REL);
     os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */
     if (!_queue->_lined) [self start];
     else { /* behind one that was enqueued before it, or this one was enqueued itself */
@@ -3172,8 +3177,9 @@ static void app_hook_present(void) {
 }
 - (BOOL)commitAndWaitUntilSubmitted { [self commit]; return YES; }
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
-/* ANGLE asks before it hands over a canvas, whose readers wait for it (malum_pending.h): not for the frames before it, too */
-- (void)waitUntilScheduled { while (!_ofCanvas && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
+/* ANGLE asks before it hands over a canvas, whose readers wait for it (malum_pending.h): only if this or an earlier command buffer
+ * writes another surface does anyone see the difference */
+- (void)waitUntilScheduled { while (__atomic_load_n(&_queue->_shows, __ATOMIC_ACQUIRE) && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from a block of the app's that its own work called */
     if (_queue->_on[1] == pthread_self() || _queue->_on[3] == pthread_self()) { /* in a handler of its queue: _done comes only after that */

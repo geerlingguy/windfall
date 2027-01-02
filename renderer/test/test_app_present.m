@@ -120,7 +120,7 @@ typedef IMP MalumIMP;
 #define app_compose(d) ((void)0)
 #include "direct.inc"
 
-@interface MalumAppQueue : Object { @public uint32_t _stalled, _until, _waited, _coming, _outs, _ahead, _telling; id _tell, _hear, _back, _out; pthread_t _on[4]; int _slots; }
+@interface MalumAppQueue : Object { @public uint32_t _stalled, _until, _waited, _coming, _outs, _ahead, _telling, _shows; id _tell, _hear, _back, _out; pthread_t _on[4]; int _slots; }
 - (void)close;
 @end
 @implementation MalumAppQueue
@@ -132,7 +132,7 @@ struct app_act { size_t at; int kind; Event *event; uint64_t value; };
 @public
     pthread_t _thread;
     double _start, _end, _ran;
-    int _ofCanvas, _pends, _status, _npresent, _done, _freed, _slot, _gone;
+    int _ofCanvas, _pends, _shows, _status, _npresent, _done, _freed, _slot, _gone;
     uint32_t _commitNo, _waited, _until;
     unsigned _nacts;
     size_t _n;
