@@ -7,12 +7,12 @@ Windfall's driver for Intel's Arc B-series (Battlemage, Xe2), made on an Arc Pro
 | The GuC firmware starts, every engine runs jobs | Works | Works |
 | Metal compute (`windfall-metal-test`), llama.cpp | Not made for it | Works |
 | A picture over DisplayPort and HDMI | Right over HDMI; over DisplayPort only the link is checked | Not run yet |
-| A context with its own address space for each program | Not run yet | Not run yet |
-| 3D: Mesa's anv and Zink over Windfall's kernel part | Not run yet | Builds, not run yet |
-| Sound | Not run yet | Not run yet |
-| Video engines: their own GuC, and jobs | Not run yet | Not written |
-| Video decode | H.264 and HEVC with 8 or 10 bits, in Linux: 7 small films, every pixel as ffmpeg has it | Not for macOS's programs yet |
-| Video encode | H.264 | Not run on a card yet |
+| A context with its own address space for each program | Works, with the 3D checks | Not run yet |
+| 3D: Mesa's anv and Zink over Windfall's kernel part | 72 of the renderer's 74 checks were right; one has a fix since, one is refused on purpose | Builds, not run yet |
+| Sound | The codec plays a tone over DisplayPort; nobody has listened | Not run yet |
+| Video engines: their own GuC, and jobs | Works | Not run yet |
+| Video decode | H.264 and HEVC with 8 or 10 bits: 7 small films, every pixel as ffmpeg has it | Not written |
+| Video encode | H.264, not run yet | Not written |
 
 What has "not run yet" passes against the simulated card (`ci/intel_sim.sh`, `ci/hda_sim.sh`), which can't tell whether a register's number is right.
 
