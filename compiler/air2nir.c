@@ -4862,15 +4862,36 @@ emit_wave_matmul(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
                                         .src_base_type = GLSL_TYPE_FLOAT16, .src_base_type2 = GLSL_TYPE_FLOAT16));
 }
 
+/* int windfall_dot4(int sum, uint a, uint b): sum plus a's unsigned bytes times b's signed ones. windfall_dot4s(): a's are signed too */
+static void
+emit_dot4(struct ctx *c, LLVMValueRef inst, const char *name)
+{
+   nir_builder *b = &c->b;
+   nir_def *v[3];
+   for (unsigned i = 0; i < 3; i++) {
+      v[i] = getd(c, LLVMGetOperand(inst, i));
+      if (c->failed)
+         return;
+   }
+   set_def(c, inst, strstr(name, "dot4s") ? nir_sdot_4x8_iadd(b, v[1], v[2], v[0]) : nir_sudot_4x8_iadd(b, v[2], v[1], v[0]));
+}
+
 /* Metal's compiler refuses __asm("air. ...") in shaders compiled from source, so they define a noinline
  * windfall_matmul16(), windfall_matmul16x8() or windfall_matmul8x16() with any body: here its calls become calls of
- * air.windfall_matmul16 or air.windfall_matmul8x16. */
+ * air.windfall_matmul16 or air.windfall_matmul8x16. The same for windfall_dot4() and windfall_dot4s(), whose bodies work too. */
 static void
 declare_wave_matmul(LLVMModuleRef mod, LLVMContextRef lctx)
 {
    for (LLVMValueRef f = LLVMGetFirstFunction(mod), next; f; f = next) {
       next = LLVMGetNextFunction(f);
       size_t len;
+      const char *dot = LLVMCountBasicBlocks(f) ? strstr(LLVMGetValueName2(f, &len), "windfall_dot4") : NULL;
+      if (dot && g_keep_subgroup_ops) {
+         const bool is_signed = starts(dot, "windfall_dot4s");
+         LLVMReplaceAllUsesWith(f, LLVMAddFunction(mod, is_signed ? "air.windfall_dot4s" : "air.windfall_dot4", LLVMGlobalGetValueType(f)));
+         LLVMDeleteFunction(f);
+         continue;
+      }
       if (LLVMCountBasicBlocks(f) == 0 || !strstr(LLVMGetValueName2(f, &len), "windfall_matmul"))
          continue;
       const bool xe2 = strstr(LLVMGetValueName2(f, &len), "windfall_matmul8x16") != NULL;
@@ -5225,6 +5246,10 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    }
    if (starts(name, "air.get_") && emit_builtin_call(c, inst, name, nargs))
       return;
+   if (starts(name, "air.windfall_dot4")) {
+      emit_dot4(c, inst, name);
+      return;
+   }
    if (starts(name, "air.windfall_matmul")) {
       emit_wave_matmul(c, inst, name, nargs);
       return;

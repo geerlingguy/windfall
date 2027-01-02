@@ -733,7 +733,7 @@ index 6d50985..d55c4f7 100644
          }
  
 +        // GGML_METAL_NVIDIA=1: kernels/nvidia.metal has a kernel for the usual case that needs no second dispatch
-+        static const bool use_nvidia = getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"));
++        static const bool use_nvidia = (getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"))) || (getenv("GGML_METAL_INTEL") != NULL && atoi(getenv("GGML_METAL_INTEL")));
 +        if (props_dev->is_card && use_nvidia && kv_type == GGML_TYPE_F16 && !use_sparse && !has_rows && !has_sinks && !has_bias && !has_scap && !has_kvpad &&
 +            ne00 == ne20 && (ne00 == 64 || ne00 == 128) &&
 +            (bid_src0.offs | bid_k.offs | bid_v.offs | bid_dst.offs | nb01 | nb02 | nb03 | nb11_attn | nb12_attn | nb13_attn |

@@ -841,7 +841,7 @@ struct nv_8bytes {
 static inline float nv_total(half2 r) { return float(r.x) + float(r.y); }
 
 struct nv_row_q4_K { // 144 bytes for 256 weights, each 32 have their own scale and offset. 64 of them, 32 threads for 4 blocks.
-    enum { rows = 4, bytes = 144, weights = 256, vectors = 2, apart = 8, blocks = 4 };
+    enum { rows = 4, bytes = 144, weights = 256, vectors = 2, apart = 8, blocks = 4, together = 1 };
     typedef nv_values<4> values;
     static int first(int part) { return 16*(part/2) + 4*(part%2); } // float4 of the vector
     static uint skip(int block, int part) { return 0; }
@@ -872,46 +872,13 @@ struct nv_row_q4_K { // 144 bytes for 256 weights, each 32 have their own scale 
     }
 };
 
-struct nv_row_q5_K { // 176 bytes for 256 weights: as q4_K, with a fifth bit of each weight elsewhere
-    enum { rows = 4, bytes = 176, weights = 256, vectors = 2, apart = 8, blocks = 4 };
-    typedef nv_values<4> values;
-    static int first(int part) { return 16*(part/2) + 4*(part%2); }
-    static uint skip(int block, int part) { return 0; }
-    uint4 w, t, h;
-    void fetch(device const char * x, int part, uint skip) {
-        device const uint4 * p = (device const uint4 *) x;
-        w = p[3 + part], t = p[1 + part%2] >> (part & 6), h = p[0];
-    }
-    float dot(int part, uint skip, thread const values * y2) const {
-        half2 r0 = 0.0f, r1 = 0.0f;
-        // 32 + q, and minus 32, which is exact
-#define NV_DOT5(r, i, q, b) r = fma(as_type<half2>(((q) & 0x01e001e0u) | ((b) & 0x02000200u) | 0x50005000u) - NV_HALF2(32.0f), y.v[i], r);
-        {
-            thread const values & y = y2[0];
-#define NV_LOW5(i)  NV_DOT5(r0, (2*i), w[i] << 5, t[i] << 9) NV_DOT5(r0, (2*i + 1), w[i] >> 3, t[i] << 1)
-            NV_EACH4(NV_LOW5)
-        }
-        {
-            thread const values & y = y2[1];
-#define NV_HIGH5(i) NV_DOT5(r1, (2*i), w[i] << 1, t[i] << 8) NV_DOT5(r1, (2*i + 1), w[i] >> 7, t[i])
-            NV_EACH4(NV_HIGH5)
-        }
-        const uint shift = part & 2 ? 16 : 0, high = part < 4 ? 0 : 2, mask = part < 4 ? 0x3f3f : 0x3030, low = part < 4 ? 0 : 0x0f0f;
-        const uint c = h.w >> shift;
-        const uint sc = ((h.y >> shift >> high) & mask) | (c & low), mn = ((h.z >> shift >> high) & mask) | ((c >> 4) & low);
-        const float2 dm = float2(as_type<half2>(h.x));
-        return dm.x*NV_SHRINK*(float(sc & 0xff)*nv_total(r0) + float((sc >> 8) & 0xff)*nv_total(r1))
-             - dm.y*(float(mn & 0xff)*y2[0].sum + float((mn >> 8) & 0xff)*y2[1].sum);
-    }
-};
-
 // n words with 4 bits of weights i and i + 16 in byte i
 #define NV_DOTIQ4(r, i, x) r = fma(nv_iq4(x), y.v[i], r);
 #define NV_LOWIQ4(i)  NV_DOTIQ4(r, (2*i), w[i] << 6) NV_DOTIQ4(r, (2*i + 1), w[i] >> 2)
 #define NV_HIGHIQ4(i) NV_DOTIQ4(r, (2*i), w[i] << 2) NV_DOTIQ4(r, (2*i + 1), w[i] >> 6)
 
 struct nv_row_iq4_xs { // 136 bytes for 256 weights, each 32 have their own scale. 32 of them, 32 threads for 4 blocks.
-    enum { rows = 4, bytes = 136, weights = 256, vectors = 2, apart = 4, blocks = 4 };
+    enum { rows = 4, bytes = 136, weights = 256, vectors = 2, apart = 4, blocks = 4, together = 2 };
     typedef nv_values<4> values;
     static int first(int part) { return 8*part; }
     static uint skip(int block, int part) { return 0; }
@@ -930,7 +897,7 @@ struct nv_row_iq4_xs { // 136 bytes for 256 weights, each 32 have their own scal
 };
 
 struct nv_row_iq4_nl { // 18 bytes for 32 weights. 16 of them, 32 threads for 16 blocks.
-    enum { rows = 4, bytes = 18, weights = 32, vectors = 2, apart = 4, blocks = 16 };
+    enum { rows = 4, bytes = 18, weights = 32, vectors = 2, apart = 4, blocks = 16, together = 2 };
     typedef nv_values<2> values;
     static int first(int part) { return 2*part; }
     static uint skip(int block, int part) { return (18*block + 2)%8; }
@@ -950,7 +917,7 @@ struct nv_row_iq4_nl { // 18 bytes for 32 weights. 16 of them, 32 threads for 16
 };
 
 struct nv_row_q6_K { // 210 bytes for 256 weights, each 16 have their own scale. 32 of them, 32 threads for 4 blocks.
-    enum { rows = 4, bytes = 210, weights = 256, vectors = 4, apart = 8, blocks = 4 };
+    enum { rows = 4, bytes = 210, weights = 256, vectors = 4, apart = 8, blocks = 4, together = 1 };
     typedef nv_values<2> values;
     static int first(int part) { return 32*(part/4) + 2*(part%4); }
     static uint skip(int block, int part) { return (210*block)%8; }
@@ -983,7 +950,7 @@ struct nv_row_q6_K { // 210 bytes for 256 weights, each 16 have their own scale.
 };
 
 struct nv_row_q8_0 { // 34 bytes for 32 weights. 8 of them, 32 threads for 8 blocks.
-    enum { rows = 8, bytes = 34, weights = 32, vectors = 1, apart = 0, blocks = 8 };
+    enum { rows = 8, bytes = 34, weights = 32, vectors = 1, apart = 0, blocks = 8, together = 1 };
     typedef nv_values<2> values;
     static int first(int part) { return 2*part; }
     static uint skip(int block, int part) { return (34*block + 2)%8; }
@@ -1002,6 +969,140 @@ struct nv_row_q8_0 { // 34 bytes for 32 weights. 8 of them, 32 threads for 8 blo
 #define NV_WORD8(i) NV_DOT8((2*i), v[i] << 2) NV_DOT8((2*i + 1), v[i] >> 6)
         NV_EACH2(NV_WORD8)
         return float(d)*NV_SHRINK*nv_total(r);
+    }
+};
+
+// For Intel's cards, whose dot product of 4 pairs of bytes is one instruction: as llama.cpp does on CPUs, the vector is rounded to
+// 8 bits. Each thread's 16 or 8 values have their own scale, the largest becomes 127. Weights stay the integers that they are.
+// windfall_dot4(): sum plus a's unsigned bytes times b's signed ones. windfall_dot4s(): a's are signed too
+__attribute__((noinline)) int windfall_dot4(int sum, uint a, uint b) {
+    const int4 p = int4(as_type<uchar4>(a))*int4(as_type<char4>(b));
+    return sum + p.x + p.y + p.z + p.w;
+}
+__attribute__((noinline)) int windfall_dot4s(int sum, uint a, uint b) {
+    const int4 p = int4(as_type<char4>(a))*int4(as_type<char4>(b));
+    return sum + p.x + p.y + p.z + p.w;
+}
+
+// As nv_values: 4*n values of the vector, in their own order
+template<int n>
+struct nv_bytes {
+    float4 f[n];
+    uint v[n];
+    float unit;
+    int sum;
+    void fetch(device const float4 * p) {
+        NV_EACH4(NV_FETCHV)
+    }
+    void get(uint) {
+        float4 most = 0.0f;
+#define NV_MOST(i) if (i < n) { most = max(most, abs(f[i%n])); }
+        NV_EACH4(NV_MOST)
+        const float2 m2 = max(most.xy, most.zw);
+        const float m = max(m2.x, m2.y), scale = m > 0.0f ? 127.0f/m : 0.0f;
+        unit = m*(1.0f/127.0f);
+        sum = 0;
+        // added to 1.5*2^23, a float's last 8 bits are the rounded value
+#define NV_GETB(i) if (i < n) { \
+            const uint4 b = as_type<uint4>(fma(f[i%n], float4(scale), float4(12582912.0f))); \
+            v[i%n] = ((b.x & 255) | ((b.y & 255) << 8)) | (((b.z & 255) | (b.w << 8)) << 16); \
+            sum = windfall_dot4(sum, 0x01010101, v[i%n]); }
+        NV_EACH4(NV_GETB)
+    }
+};
+// The scales and offsets of a part's two times 32 weights (h: a block's first 16 bytes), applied to their sums with the vector
+static inline float nv_total_K(uint4 h, int part, int r0, int r1, thread const nv_bytes<4> * y2) {
+    const uint shift = part & 2 ? 16 : 0, high = part < 4 ? 0 : 2, mask = part < 4 ? 0x3f3f : 0x3030, low = part < 4 ? 0 : 0x0f0f;
+    const uint c = h.w >> shift;
+    const uint sc = ((h.y >> shift >> high) & mask) | (c & low), mn = ((h.z >> shift >> high) & mask) | ((c >> 4) & low);
+    const float2 dm = float2(as_type<half2>(h.x));
+    const float2 d = float2(y2[0].unit, y2[1].unit)*float2(int2(sc & 0xff, sc >> 8)*int2(r0, r1));
+    const float2 m = float2(y2[0].unit, y2[1].unit)*float2(int2(mn & 0xff, mn >> 8)*int2(y2[0].sum, y2[1].sum));
+    return dm.x*(d.x + d.y) - dm.y*(m.x + m.y);
+}
+
+struct nv_row8_q4_K { // as nv_row_q4_K
+    enum { rows = 4, bytes = 144, weights = 256, vectors = 2, apart = 8, blocks = 4, together = 4 };
+    typedef nv_bytes<4> values;
+    static int first(int part) { return 16*(part/2) + 4*(part%2); }
+    static uint skip(int block, int part) { return 0; }
+    uint4 w, h;
+    void fetch(device const char * x, int part, uint skip) {
+        device const uint4 * p = (device const uint4 *) x;
+        w = p[1 + part], h = p[0];
+    }
+    float dot(int part, uint skip, thread const values * y2) const {
+        int r0 = 0, r1 = 0;
+#define NV_BYTES4 0x0f0f0f0fu
+#define NV_ROW4(i) r0 = windfall_dot4(r0, w[i] & NV_BYTES4, y2[0].v[i]), r1 = windfall_dot4(r1, (w[i] >> 4) & NV_BYTES4, y2[1].v[i]);
+        NV_EACH4(NV_ROW4)
+        return nv_total_K(h, part, r0, r1, y2);
+    }
+};
+
+struct nv_row8_q5_K { // 176 bytes for 256 weights: as q4_K, with a fifth bit of each weight elsewhere
+    enum { rows = 4, bytes = 176, weights = 256, vectors = 2, apart = 8, blocks = 4, together = 2 };
+    typedef nv_bytes<4> values;
+    static int first(int part) { return 16*(part/2) + 4*(part%2); }
+    static uint skip(int block, int part) { return 0; }
+    uint4 w, t, h;
+    void fetch(device const char * x, int part, uint skip) {
+        device const uint4 * p = (device const uint4 *) x;
+        w = p[3 + part], t = p[1 + part%2], h = p[0];
+    }
+    float dot(int part, uint skip, thread const values * y2) const {
+        int r0 = 0, r1 = 0;
+        const uint down = part & 6;
+#define NV_ROW5(i) { const uint b = (t[i] >> down) << 4; \
+            r0 = windfall_dot4(r0, (w[i] & NV_BYTES4) | (b & 0x10101010u), y2[0].v[i]); \
+            r1 = windfall_dot4(r1, ((w[i] >> 4) & NV_BYTES4) | ((b >> 1) & 0x10101010u), y2[1].v[i]); }
+        NV_EACH4(NV_ROW5)
+        return nv_total_K(h, part, r0, r1, y2);
+    }
+};
+
+struct nv_row8_q6_K { // as nv_row_q6_K
+    enum { rows = 4, bytes = 210, weights = 256, vectors = 4, apart = 8, blocks = 4, together = 2 };
+    typedef nv_bytes<2> values;
+    static int first(int part) { return 32*(part/4) + 2*(part%4); }
+    static uint skip(int block, int part) { return (210*block)%8; }
+    nv_8bytes l, m, h, s;
+    half d;
+    void fetch(device const char * x, int part, uint skip) {
+        device const char * p = x - skip, * q = p + 64*(part/4) + 8*(part%4);
+        l.fetch(q, skip);
+        m.fetch(q + 32, skip);
+        h.fetch(q + 128 - 32*(part/4), skip);
+        s.fetch(p + 192 + 8*(part/4), skip);
+        d = *(device const half *) (x + 208);
+    }
+    float dot(int part, uint skip, thread const values * y4) const {
+        const uint2 lw = l.get(skip), mw = m.get(skip), hw = h.get(skip);
+        const uint2 sc = s.get(skip) >> 8*(part%4/2); // its bytes 0 and 2
+        int4 r = 0; // of 32 + q
+#define NV_ROW6(i) r.x = windfall_dot4(r.x, NV_T0(i), y4[0].v[i]), r.y = windfall_dot4(r.y, NV_T1(i), y4[1].v[i]), \
+                   r.z = windfall_dot4(r.z, NV_T2(i), y4[2].v[i]), r.w = windfall_dot4(r.w, NV_T3(i), y4[3].v[i]);
+        NV_EACH2(NV_ROW6)
+        const int4 k = int4(int2(sc << 24) >> 24, int2(sc << 8) >> 24).xzyw;
+        const float4 f = float4(k*(r - 32*int4(y4[0].sum, y4[1].sum, y4[2].sum, y4[3].sum)))*float4(y4[0].unit, y4[1].unit, y4[2].unit, y4[3].unit);
+        return float(d)*(f.x + f.y + f.z + f.w);
+    }
+};
+
+struct nv_row8_q8_0 { // as nv_row_q8_0
+    enum { rows = 8, bytes = 34, weights = 32, vectors = 1, apart = 0, blocks = 8, together = 4 };
+    typedef nv_bytes<2> values;
+    static int first(int part) { return 2*part; }
+    static uint skip(int block, int part) { return (34*block + 2)%8; }
+    nv_8bytes w;
+    half d;
+    void fetch(device const char * x, int part, uint skip) {
+        w.fetch(x + 2 - skip + 8*part, skip);
+        d = *(device const half *) x;
+    }
+    float dot(int part, uint skip, thread const values * y1) const {
+        const uint2 v = w.get(skip);
+        return float(d)*y1[0].unit*float(windfall_dot4s(windfall_dot4s(0, v.x, y1[0].v[0]), v.y, y1[0].v[1]));
     }
 };
 
@@ -1032,7 +1133,7 @@ constant short FC_nv_ne12 [[function_constant(FC_MUL_MV + 2)]];
 constant short FC_nv_r2   [[function_constant(FC_MUL_MV + 3)]];
 constant short FC_nv_r3   [[function_constant(FC_MUL_MV + 4)]];
 
-// steps: 0 is for Intel's cards, where a thread has room for 64 words: the vector first, then one or two rows at a time
+// steps: 0 is for Intel's cards, where a thread has room for 64 words: the vector first, then a few rows at a time
 template<typename row_t, int steps>
 kernel void kernel_mul_mv_windfall(
         constant ggml_metal_kargs_mul_mv & args,
@@ -1057,23 +1158,16 @@ kernel void kernel_mul_mv_windfall(
 
     if (steps == 0) {
 #define NV_VALUES(i) if (i < row_t::vectors) { yc[i%row_t::vectors].fetch(y + row_t::apart*i); yc[i%row_t::vectors].get(l >> 5); }
-#define NV_TWOROWS(r) if (r < row_t::rows) { \
-            row_t xc[2]; \
-            xc[0].fetch(x + (r)*row, part, skip); \
-            xc[1].fetch(x + (r + 1)*row, part, skip); \
-            sum[(r)%row_t::rows]     += xc[0].dot(part, skip, yc); \
-            sum[(r + 1)%row_t::rows] += xc[1].dot(part, skip, yc); }
-#define NV_ONEROW(r) if (r < row_t::rows) { row_t xc; xc.fetch(x + (r)*row, part, skip); sum[(r)%row_t::rows] += xc.dot(part, skip, yc); }
+#define NV_GETROW(r, i) if (i < row_t::together) { xc[i%row_t::together].fetch(x + (r + i)*row, part, skip); }
+#define NV_DOTROW(r, i) if (i < row_t::together) { sum[(r + i)%row_t::rows] += xc[i%row_t::together].dot(part, skip, yc); }
+#define NV_EACH4R(X, r) X(r, 0) X(r, 1) X(r, 2) X(r, 3)
+#define NV_TOGETHER(r) if (r < row_t::rows && r%row_t::together == 0) { row_t xc[row_t::together]; NV_EACH4R(NV_GETROW, r) NV_EACH4R(NV_DOTROW, r) }
         for (int at = 0; ib + at < nb; at += row_t::blocks) {
             device const char * x = x0 + row_t::bytes*at;
             device const float4 * y = y0 + row_t::weights/4*at;
             typename row_t::values yc[row_t::vectors];
             NV_EACH4(NV_VALUES)
-            if (row_t::vectors > 2) {
-                NV_EACH8(NV_ONEROW)
-            } else {
-                NV_TWOROWS(0) NV_TWOROWS(2) NV_TWOROWS(4) NV_TWOROWS(6)
-            }
+            NV_EACH8(NV_TOGETHER)
         }
         nv_store<row_t::rows>(sum, l, first_row, args.ne01, (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0);
         return;
@@ -1120,10 +1214,12 @@ NV_KERNEL(q6_K, "", 1)
 NV_KERNEL(q8_0, "", 1)
 NV_KERNEL(q8_0, "_x2", 2)
 NV_KERNEL(q8_0, "_x4", 4)
-NV_KERNEL(q4_K, "_xe", 0)
-NV_KERNEL(q6_K, "_xe", 0)
-NV_KERNEL(q8_0, "_xe", 0)
-NV_KERNEL(q5_K, "_xe", 0)
+#define NV_KERNEL8(type) \
+template [[host_name("kernel_mul_mv_" #type "_f32_windfall_xe")]] kernel mul_mv_windfall_t kernel_mul_mv_windfall<nv_row8_##type, 0>;
+NV_KERNEL8(q4_K)
+NV_KERNEL8(q5_K)
+NV_KERNEL8(q6_K)
+NV_KERNEL8(q8_0)
 NV_KERNEL(iq4_xs, "_xe", 0)
 NV_KERNEL(iq4_nl, "_xe", 0)
 #endif // GGML_METAL_NVIDIA
