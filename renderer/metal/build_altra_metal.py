@@ -130,7 +130,9 @@ exports:
       - _notify_post
       - _os_sync_wait_on_address_with_timeout
       - _os_sync_wake_by_address_all
+      - _dispatch_after
       - _dispatch_async
+      - _dispatch_time
       - __dispatch_main_q
       - _dispatch_sync
       - _dispatch_apply
