@@ -295,6 +295,7 @@ std::vector<uint32_t> Guc::message() { // g2h_read. Empty: there is none
 void Guc::judge(const std::vector<uint32_t> &m) {
     const uint32_t type = m[0] >> 28 & 7, action = m[0] & 0xffff;
     if (type == 6) fail("the GuC refuses a message: error 0x%x, hint 0x%x", action, m[0] >> 16 & 0xfff);
+    if (type == 1 && (action == 0x1008 || action == 0x6000) && m.size() > 1 && lost && lost(m[1], name(action))) return;
     if (type == 1 && name(action)) {
         std::string data;
         for (size_t i = 1; i < m.size(); i++) data += " " + std::to_string(m[i]);
@@ -368,9 +369,9 @@ void Space::write(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cach
 
 // ---- jobs ----
 
-Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space) : guc_(guc), engine_(engine), id_(id) { // xe_lrc_init, register_exec_queue
-    ring_ = guc_.take(kRing);
-    context_ = guc_.take(engine_.pages * kPage);
+Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space) : Queue(guc, engine, id, space, guc.take(kRing), guc.take(engine.pages * kPage)) {}
+Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space, uint32_t ring, uint32_t context)
+    : guc_(guc), engine_(engine), id_(id), ring_(ring), context_(context) { // xe_lrc_init, register_exec_queue
     std::vector<uint32_t> image(kPage / 4);
     registers(image, engine_);
     image[CTX_CONTEXT_CONTROL] = 9 << 16 | 9; // INHIBIT_SYN_CTX_SWITCH, and ENGINE_CTX_RESTORE_INHIBIT as the rest of the context is empty

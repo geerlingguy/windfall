@@ -119,6 +119,9 @@ struct Accel {
     MmioRegion tail, sender; // the ring's in its context, and the queue for the GuC
     uint64_t tailOffset, senderOffset;
     uint32_t context, messages;
+    MmioRegion contexts; // those of programs, as `channels`
+    uint64_t contextsOffset;
+    uint32_t contextsFirst, contextsGgtt, contextsMapped;
 #endif
 #if WF_HOST_CAPS & WF_CAP_VGA
     const void *vgaClient; // whose frames the host's second screen shows
@@ -261,12 +264,17 @@ constexpr uint32_t kFenceBytes = kTurnFence + 4;
 constexpr uint32_t kFenceBytes = 4;
 #endif
 
+#if WF_INTEL
+uint32_t context_word(Accel *a, const Channel &c, uint32_t at) { return a->contexts.rd32(uint32_t(&c - a->channels->channel) * WF_XE_CONTEXT_BYTES + at); }
+#endif
 #if WF_NVIDIA
 // The firmware took it off the card after a fault. The first channel's loss ends everything instead.
 bool channel_lost(Accel *a, const Channel &c) {
+    if (intel(a)) return context_word(a, c, WF_XE_CONTEXT_FENCE + WF_XE_LOST) == 1;
     return a->ring.rd32(uint32_t(a->fenceOffset - a->ringOffset) + uint32_t(&c - a->channels->channel) * a->channels->stride + WF_NV_LOST) == 1; // and nothing else: channel_seen()
 }
 uint32_t channel_word(Accel *a, const Channel &c) {
+    if (intel(a)) return context_word(a, c, WF_XE_CONTEXT_FENCE);
     return a->ring.rd32(uint32_t(a->fenceOffset - a->ringOffset) + uint32_t(&c - a->channels->channel) * a->channels->stride);
 }
 uint32_t channel_fence(Accel *a, Channel &c) {
@@ -463,12 +471,27 @@ void begin_channels(Accel *a) {
 #endif
 
 #if WF_INTEL
-bool map_intel(Accel *a, const uint64_t *in) {
+bool map_intel(Accel *a, const uint64_t *in, uint32_t inputs) {
     const uint64_t bytes = in[13] << 20;
     if (!in[13] || in[13] > (1u << 20) || in[1] != WF_XE_RING_BYTES / 4 || in[2] % WF_XE_JOB_DWORDS || in[11] > a->hostBytes || a->regsBytes <= WF_XE_NOTIFY)
         return false;
     if (a->vramBytes > bytes) a->vramBytes = bytes;
     if (in[6] > a->vramBytes || in[7] > a->vramBytes - in[6]) return false;
+    mem_zero(a->channels, sizeof(Channels));
+    const uint32_t count = inputs >= 16 ? uint32_t(in[15] & 0xff) : 0, all = count * WF_XE_CONTEXT_BYTES;
+    if (count) {
+        if (count > WF_XE_MAX_CONTEXTS) return false;
+        if (all > a->contextsMapped) a->contextsOffset = ~0ull; // map() goes by the offset alone
+        if (!map(a, a->contexts, a->contextsOffset, in[14], all)) return false;
+        if (all > a->contextsMapped) a->contextsMapped = all;
+        a->contextsFirst = uint32_t(in[15] >> 8 & 0xffff), a->contextsGgtt = uint32_t(in[15] >> 32);
+        a->channels->count = count;
+        for (uint32_t i = 1; i < count; ++i) {
+            Channel &c = a->channels->channel[i];
+            c.put = a->contexts.rd32(i * WF_XE_CONTEXT_BYTES + WF_XE_CONTEXT_TAIL) / (WF_XE_JOB_DWORDS * 4) % WF_XE_JOBS;
+            c.seq = c.base = c.seen = context_word(a, c, WF_XE_CONTEXT_FENCE);
+        }
+    }
     return map(a, a->tail, a->tailOffset, in[9], 4) && map(a, a->sender, a->senderOffset, in[10], WF_XE_SEND_QUEUE + WF_XE_SEND_DWORDS * 4);
 }
 #endif
@@ -508,7 +531,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     if (nv && !map_nvidia(a, in, ringBytes)) return kIOReturnBadArgument;
 #endif
 #if WF_INTEL
-    if (xe && !map_intel(a, in)) return kIOReturnBadArgument;
+    if (xe && !map_intel(a, in, inputs)) return kIOReturnBadArgument;
     if (ringBytes > a->ringMapped) a->ringOffset = ~0ull; // map() goes by the offset alone
 #endif
     if (!map(a, a->ring, a->ringOffset, in[0], uint32_t(ringBytes)) || !map(a, a->fence, a->fenceOffset, in[3], kFenceBytes))
@@ -547,7 +570,11 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->gfx10 = gfx10;
 #if WF_NVIDIA
     a->caps = (a->caps & ~(WF_CAP_NVIDIA | WF_CAP_NVIDIA_BLACKWELL | WF_CAP_CHANNELS)) | (nv ? WF_CAP_NVIDIA : 0u);
+#if WF_INTEL
+    if (!nv && !xe) a->channels->count = 0;
+#else
     if (!nv) a->channels->count = 0;
+#endif
     a->hostTaken = nv ? in[11] : 0;
     a->stopped = false;
     if (nv) { // the firmware set up everything else
@@ -572,6 +599,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
         a->caps &= ~kNaviCaps;
         a->hostTaken = in[11];
         a->context = uint32_t(in[12]);
+        if (a->channels->count > 1) a->caps |= WF_CAP_CHANNELS;
         a->messages = 0;
         a->hdpFlushReg = a->hdpInvalidateReg = 0;
         set_vram_size(a, uint32_t(in[13]));
@@ -735,6 +763,40 @@ IOReturn emit_intel(Accel *a, uint64_t batch, uint64_t at, uint32_t value) {
     a->tail.wr32(0, uint32_t(a->wptr & a->ringMask) * 4);
     (void)a->tail.rd32(0);
     schedule(a, place, a->context);
+    return kIOReturnSuccess;
+}
+
+// PUSH: a client's commands in a context of its own, which it gets here the first time; or only that context's page table
+IOReturn push_context(Accel *a, const void *client, const uint64_t *batch, uint64_t *out) {
+    Channels &all = *a->channels;
+    if (!(a->caps & WF_CAP_CHANNELS)) return kIOReturnBadArgument;
+    Channel *c = channel_of(all, client);
+    if (!c) {
+        const bool busy = look_at_queues(a); // one may be free once what is left there has run
+        for (uint32_t i = 1; !c && i < all.count; ++i)
+            if (!all.channel[i].client && all.channel[i].base == all.channel[i].seq && !channel_lost(a, all.channel[i])) c = &all.channel[i];
+        if (!c) return busy ? kIOReturnBusy : kIOReturnNoResources;
+        const uint32_t root = uint32_t(c - all.channel) * WF_XE_CONTEXT_BYTES + WF_XE_CONTEXT_ROOT;
+        for (uint32_t i = 0; i < 4096; i += 4) a->contexts.wr32(root + i, 0); // the last client's memory is out of reach
+        c->client = client;
+        c->base = c->seq; // it counts its own
+    }
+    const uint32_t index = uint32_t(c - all.channel), at = index * WF_XE_CONTEXT_BYTES;
+    if (!batch) return *out = a->contextsOffset + at + WF_XE_CONTEXT_ROOT, kIOReturnSuccess;
+    if (*batch & 3 || *batch >> 48) return kIOReturnBadArgument;
+    if (channel_lost(a, *c)) return kIOReturnNotReady;
+    if (c->seq - channel_fence(a, *c) >= WF_XE_JOBS - 1) return kIOReturnBusy; // one slot stays free
+    uint32_t place;
+    if (const IOReturn r = message_place(a, place)) return r;
+    uint32_t job[WF_XE_JOB_DWORDS];
+    const uint32_t slot = at + c->put * WF_XE_JOB_DWORDS * 4, n = wf_xe_job(job, 0, 1, *batch, 0, a->contextsGgtt + at + WF_XE_CONTEXT_FENCE, ++c->seq);
+    for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; ++i) a->contexts.wr32(slot + i * 4, i < n ? job[i] : 0);
+    (void)a->contexts.rd32(slot); // reads push writes ahead of them into VRAM, also the client's
+    c->put = (c->put + 1) % WF_XE_JOBS;
+    a->contexts.wr32(at + WF_XE_CONTEXT_TAIL, c->put * WF_XE_JOB_DWORDS * 4);
+    (void)a->contexts.rd32(at + WF_XE_CONTEXT_TAIL);
+    schedule(a, place, a->contextsFirst + index);
+    *out = c->seq - c->base;
     return kIOReturnSuccess;
 }
 
@@ -1184,7 +1246,8 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     } else if (selector == WF_SEL_PUSH) {
         const uint32_t bytes = args->structureInputSize;
 #if WF_INTEL
-        if (intel(a)) out[0] = 0, r = is_root(self) ? push_intel(a, in[0]) : kIOReturnNotPrivileged;
+        if (intel(a) && in[0]) out[0] = 0, r = is_root(self) ? push_intel(a, in[0]) : kIOReturnNotPrivileged;
+        else if (intel(a)) r = bytes && bytes != 8 ? kIOReturnBadArgument : push_context(a, self, bytes ? static_cast<const uint64_t *>(args->structureInput) : nullptr, out);
         else
 #endif
         r = in[0] || bytes % 8 || bytes > WF_PUSH_MAX * 8 ? kIOReturnBadArgument

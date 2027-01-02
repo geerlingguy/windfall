@@ -13,6 +13,7 @@ namespace windfall::intel {
 class Space {
 public:
     explicit Space(Guc &guc);
+    Space(Guc &guc, uint32_t root) : guc_(guc), root_(root) {} // with its first table there: 4 KiB of the GuC's memory, zeros
     // VRAM at `vram` appears at `address`. All three in whole 4 KiB; 2 MiB pages where they fit. Don't change a mapping in use
     void map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache = kUncached);
     // The same in 4 KiB pages, for addresses that may have been mapped this way before. Jobs sent after it see the change
@@ -31,6 +32,7 @@ private:
 class Queue {
 public:
     Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space); // id: one that no other queue has
+    Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space, uint32_t ring, uint32_t context); // its memory is there already, zeros
     ~Queue();
     Queue(const Queue &) = delete;
     void submit(uint64_t batch); // commands in the space, which end with MI_BATCH_BUFFER_END. kAhead bytes after them must be mapped

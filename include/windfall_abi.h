@@ -119,9 +119,9 @@
  *               the first and counts for itself. Optional in[1]: a sequence
  *               of the client's other channel that has to be done before
  *               these commands start. WAIT takes WF_PUSH_COPY as in[2]
- *               With WF_CAP_INTEL it is root's: in[0] the number of a
- *               context of windfall-intel's own, whose ring got longer. The
- *               kernel tells the card's GuC. out[0] 0. No structure
+ *               With WF_CAP_INTEL see windfall_intel.h. There root can also
+ *               give in[0] the number of a context of windfall-intel's own,
+ *               whose ring got longer: the kernel tells the card's GuC
  *  16 SCREEN    (WF_CAP_NVIDIA, on a host with CURSOR_FLIP) root: what
  *               windfall-nvidia is to show on the card's monitor. in[0] the
  *               aperture offset of WF_GLYPH_SIDE x WF_GLYPH_SIDE BGRA8

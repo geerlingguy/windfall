@@ -5,6 +5,8 @@
 #include "work.hpp"
 
 #include <array>
+#include <memory>
+#include <vector>
 
 namespace windfall::intel {
 
@@ -18,10 +20,11 @@ public:
     // Runs a first job, so that the GuC has the queue on the card. With a window it writes there and reads from there, and throws if
     // either doesn't arrive: the card may have to start again then
     Shared(Guc &guc, const Details &details, const HostWindow &host = {});
-    using Handoff = std::array<uint64_t, 14>;          // windfall_intel.h. From then on only the kernel talks to the GuC
+    using Handoff = std::array<uint64_t, 16>;          // windfall_intel.h. From then on only the kernel talks to the GuC
     // kept: bytes of VRAM from kClients on that programs don't get, such as pictures on monitors. Whole 2 MiB
     Handoff handoff(uint64_t kept = 0);
     void returned(); // the kernel has stopped
+    void open_contexts(uint32_t count); // for programs that want a space of their own (WF_XE_CONTEXTS). Before handoff()
     const Engine &engine() const { return queue_.engine(); }
     static constexpr uint64_t kAddress = 1ull << 40;    // of VRAM's first byte
     static constexpr uint64_t kClients = 128ull << 20;  // the programs' part of VRAM starts there, behind the GuC's
@@ -31,9 +34,13 @@ private:
     const uint64_t usable_;
     Space space_;
     Queue queue_;
+    uint32_t contexts_ = 0; // in the GuC's memory
+    std::vector<std::unique_ptr<Queue>> own_; // from context 1 on
 };
 
 // Gives the card jobs as kernel/windfall_accel.cpp does, 700 one after the other, so that both rings go around. Returns microseconds for each
 double test_shared(Guc &guc, const Details &details);
+// The same in three programs' own contexts, each with its own page table
+void test_contexts(Guc &guc, const Details &details);
 
 } // namespace windfall::intel

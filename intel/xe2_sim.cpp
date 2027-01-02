@@ -841,6 +841,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
             const int before = card.jobs;
             test_shared(guc, d);
             check(card.jobs - before == 701, "the kernel's jobs");
+            test_contexts(guc, d);
             test_copier(guc, Shared::kClients);
             { // from the machine's memory, which moves
                 Copier copier(guc, 3, Shared::kClients, 2 << 20);

@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "share.hpp"
 
+#include <cstdio>
+
 #include "../include/windfall_intel.h"
 
 namespace windfall::intel {
 
 namespace {
 constexpr uint64_t kLarge = 2 << 20;
+constexpr uint32_t kFirstContext = 64; // after those of windfall-intel's own
 constexpr uint64_t kTop = 128 << 10, kFence = (64 << 10) + 192; // behind the clients' part, and where they look for the fence there (gFenceOff in metal/device.m)
 const Engine &render(Guc &guc) {
     for (const Engine &e : guc.engines())
@@ -51,12 +54,37 @@ Shared::Handoff Shared::handoff(uint64_t kept) {
     const Queue::Place p = queue_.hand_over();
     // The fence counts from 0
     return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, usable_ - kTop + kFence, 0, kAddress, kClients + kept, usable_ - kClients - kept - kTop, WF_XE_CARD,
-            Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20};
+            Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20,
+            Guc::kVram + contexts_, own_.empty() ? 0 : WF_XE_CONTEXTS(own_.size() + 1, kFirstContext, Guc::kGgtt + contexts_)};
 }
 
 void Shared::returned() {
     guc_.take_back();
     queue_.take_back();
+    guc_.lost = {};
+}
+
+void Shared::open_contexts(uint32_t count) {
+    if (!count || count >= WF_XE_MAX_CONTEXTS || !own_.empty()) fail("can't have %u contexts", count);
+    contexts_ = guc_.take((count + 1) * WF_XE_CONTEXT_BYTES, WF_XE_CONTEXT_BYTES);
+    const uint32_t nothing = guc_.take(4096 + Queue::kAhead, 4096);
+    guc_.set_word(nothing, 0xau << 23); // MI_BATCH_BUFFER_END
+    for (uint32_t i = 1; i <= count; i++) {
+        const uint32_t at = contexts_ + i * WF_XE_CONTEXT_BYTES;
+        Space space(guc_, at + WF_XE_CONTEXT_ROOT);
+        space.map(kAddress, Guc::kVram + nothing, 4096 + Queue::kAhead);
+        own_.push_back(std::make_unique<Queue>(guc_, queue_.engine(), kFirstContext + i, space, at, at + WF_XE_CONTEXT_IMAGE));
+        own_.back()->submit(kAddress); // the GuC takes it up with a first job
+        own_.back()->wait(1000000);
+        const Queue::Place p = own_.back()->hand_over();
+        guc_.set_word(p.tail, p.next * 4); // the kernel goes on from what the registers say
+    }
+    guc_.lost = [this](uint32_t id, const char *what) {
+        if (id <= kFirstContext || id > kFirstContext + own_.size()) return false;
+        printf("a program's context %u is off the card: %s\n", id - kFirstContext, what), fflush(stdout);
+        guc_.set_word(contexts_ + (id - kFirstContext) * WF_XE_CONTEXT_BYTES + WF_XE_CONTEXT_FENCE + WF_XE_LOST, 1);
+        return true;
+    };
 }
 
 double test_shared(Guc &guc, const Details &details) {
@@ -101,6 +129,50 @@ double test_shared(Guc &guc, const Details &details) {
     guc.listen();
     shared.returned();
     return each;
+}
+
+void test_contexts(Guc &guc, const Details &details) {
+    constexpr uint32_t kPrograms = 3, kJobs = 150, kNumber = 2048;
+    constexpr uint64_t kHere = 0x7f0012345000; // the same address in each space
+    Bus &bus = guc.bus();
+    Shared shared(guc, details);
+    shared.open_contexts(kPrograms);
+    const Shared::Handoff h = shared.handoff();
+    const uint32_t first = uint32_t(h[15] >> 8 & 0xffff), ggtt = uint32_t(h[15] >> 32);
+    struct Program { uint32_t at, batch, slot, start; };
+    std::vector<Program> programs;
+    for (uint32_t i = 1; i <= kPrograms; i++) {
+        const uint32_t at = uint32_t(h[14] - Guc::kVram) + i * WF_XE_CONTEXT_BYTES, batch = guc.take(4096 + Queue::kAhead, 4096);
+        for (uint32_t k = 0; k < 4096; k += 4) guc.set_word(at + WF_XE_CONTEXT_ROOT + k, 0);
+        Space(guc, at + WF_XE_CONTEXT_ROOT).map(kHere, Guc::kVram + batch, 4096 + Queue::kAhead);
+        programs.push_back({at, batch, guc.word(at + WF_XE_CONTEXT_TAIL) / (WF_XE_JOB_DWORDS * 4), guc.word(at + WF_XE_CONTEXT_FENCE)});
+    }
+    for (uint32_t n = 1; n <= kJobs; n++) {
+        for (uint32_t i = 0; i < kPrograms; i++) {
+            Program &p = programs[i];
+            const uint32_t commands[] = {0x20u << 23 | 2, uint32_t(kHere + kNumber), uint32_t((kHere + kNumber) >> 32), n * 8 + i, 0xau << 23};
+            for (uint32_t k = 0; k < std::size(commands); k++) guc.set_word(p.batch + k * 4, commands[k]);
+            uint32_t job[WF_XE_JOB_DWORDS] = {};
+            wf_xe_job(job, 0, 1, kHere, 0, ggtt + (i + 1) * WF_XE_CONTEXT_BYTES + WF_XE_CONTEXT_FENCE, p.start + n);
+            for (uint32_t k = 0; k < WF_XE_JOB_DWORDS; k++) guc.set_word(p.at + (p.slot * WF_XE_JOB_DWORDS + k) * 4, job[k]);
+            p.slot = (p.slot + 1) % WF_XE_JOBS;
+            guc.word(p.at);
+            guc.set_word(p.at + WF_XE_CONTEXT_TAIL, p.slot * WF_XE_JOB_DWORDS * 4);
+            guc.word(p.at + WF_XE_CONTEXT_TAIL);
+            guc.tell({WF_XE_SCHEDULE, first + i + 1});
+        }
+        for (uint32_t i = 0; i < kPrograms; i++) {
+            const Program &p = programs[i];
+            for (const uint64_t sent = bus.now_us(); guc.word(p.at + WF_XE_CONTEXT_FENCE) != p.start + n;)
+                if (bus.now_us() - sent > 1000000) {
+                    guc.listen();
+                    fail("job %u of program %u isn't done: %s", n, i, guc.describe(shared.engine()).c_str());
+                }
+            if (guc.word(p.batch + kNumber) != n * 8 + i) fail("job %u of program %u wrote %u", n, i, guc.word(p.batch + kNumber));
+        }
+    }
+    guc.listen();
+    shared.returned();
 }
 
 } // namespace windfall::intel

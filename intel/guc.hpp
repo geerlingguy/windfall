@@ -7,6 +7,8 @@
 #pragma once
 #include "xe2.hpp"
 
+#include <functional>
+
 #include <memory>
 
 namespace windfall::intel {
@@ -45,6 +47,7 @@ public:
     const std::vector<Engine> &engines() const { return engines_; }
     void tell(const std::vector<uint32_t> &action);                      // puts a message in its queue
     std::vector<uint32_t> hear(uint32_t action, uint32_t id, uint32_t us); // waits for that event. Throws when it reports an error
+    std::function<bool(uint32_t context, const char *what)> lost; // of a context that the GuC took off the card: true if its owner knows now
     void listen();                                                       // takes what is there. Throws the same
     uint32_t take(uint32_t bytes, uint32_t alignment = 4096);            // memory until the next start, zeroed. An offset for these:
     uint32_t word(uint32_t at) { return bus_.vram32(kVram + at); }

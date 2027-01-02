@@ -16,7 +16,8 @@
  * offset (64 KiB + 192 behind the client area, where clients read it themselves), [4] last sequence, [5] VRAM's GPU address, [6] client area offset, [7] its bytes, [8] WF_XE_CARD, [9] offset of the ring's
  * tail in the context's registers, [10] offset of the queue for the GuC: its state, and WF_XE_SEND_QUEUE behind it WF_XE_SEND_DWORDS,
  * [11] bytes at the start of the host window that are windfall-intel's, [12] the context's number, which the GuC runs already, [13]
- * VRAM MiB. windfall-intel can have other contexts of its own, whose jobs PUSH announces. With [1] 0 the card stops taking work, and windfall-intel writes to the GuC again. */
+ * VRAM MiB. windfall-intel can have other contexts of its own, whose jobs PUSH
+ * announces. Optional [14] the offset of contexts for programs that want an address space of their own, [15] WF_XE_CONTEXTS(). With [1] 0 the card stops taking work, and windfall-intel writes to the GuC again. */
 #define WF_XE_CARD 20u
 #define WF_XE_RING_BYTES 0x4000u
 #define WF_XE_JOB_DWORDS 64u /* each job has as many, so that the ring holds 64 */
@@ -26,6 +27,20 @@
 #define WF_XE_SEND_HEAD 0u /* in its state, in bytes: what the GuC has read */
 #define WF_XE_SEND_TAIL 4u
 #define WF_XE_SEND_STATE 8u /* not 0: broken */
+
+/* Such a context has WF_XE_CONTEXT_BYTES of VRAM: its ring first, as above, its fence, where windfall-intel writes 1 WF_XE_LOST
+ * bytes behind once the GuC has taken it off the card, the root of its page table (five levels; the program writes all of it, in
+ * the format of Linux's xe_pt.c), and its registers. A program gets one with its first PUSH and keeps it until it closes the connection:
+ *   without a structure: the card's nothing to do with it yet. out[0] the aperture offset of the root, 4 KiB of zeros
+ *   with one 64-bit word: the address of commands in that space, which end as those for SUBMIT. out[0] the sequence */
+#define WF_XE_CONTEXTS(count, first, ggtt) ((uint64_t)(count) | (uint64_t)(first) << 8 | (uint64_t)(ggtt) << 32) /* first: the number of context 0, which nobody gets; ggtt: where the GuC has them */
+#define WF_XE_MAX_CONTEXTS 32u
+#define WF_XE_CONTEXT_BYTES 0x10000u
+#define WF_XE_CONTEXT_FENCE 0x4000u
+#define WF_XE_LOST 128u
+#define WF_XE_CONTEXT_ROOT 0x5000u
+#define WF_XE_CONTEXT_IMAGE 0x6000u
+#define WF_XE_CONTEXT_TAIL (WF_XE_CONTEXT_IMAGE + 0x1000u + 7u * 4u)
 #define WF_XE_NOTIFY 0x1901f0u /* GUC_HOST_INTERRUPT: 0 makes the GuC look */
 
 #define WF_XE_PIPE_CONTROL (3u << 29 | 3u << 27 | 2u << 24 | 4u)
