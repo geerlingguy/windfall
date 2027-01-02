@@ -95,11 +95,15 @@ static BOOL app_apple_family(NSInteger f) {
     last = f == 1009 || (f == 1008 && last == 1009) ? f : 0;
     return godot && f <= 1007;
 }
-/* Chess on a stock Mac draws with Metal only for an Apple2 GPU, and else with OpenGL on the Mac's own; Apple's image filters that
- * it blurs its reflections with want an Apple1 */
+/* Chess draws with Metal only for an Apple2 GPU, and else with OpenGL: on a stock Mac with the Mac's own GPU, and on the Pi 5 its
+ * window stays white. Apple's image filters that it blurs its reflections with want an Apple1 */
 static BOOL app_chess_family(NSInteger f) {
+#ifdef WINDFALL_ADDON
     const char *prog = getprogname();
-    return (f == 1001 || f == 1002) && prog && !strcmp(prog, "Chess") && getenv("WINDFALL_3D");
+    return (f == 1001 || f == 1002) && prog && !strcmp(prog, "Chess");
+#else
+    return (void)f, NO;
+#endif
 }
 /* Blender's window opens only on a Mac2 device. Mac1 has it use more than 31 textures at a time */
 static BOOL app_blender_family(NSInteger f) {
@@ -1504,7 +1508,8 @@ static AppLock gOrderLock;
     uint32_t _shows; /* committed and not scheduled yet: writes a surface whose readers don't wait for it */
     AppLock _commit;
     MalumAppTexture *_canvas; /* the last canvas of a committed command buffer, until WebKit asks whether all is scheduled */
-    int _told, _asked; /* a listener will hear of it, so it is for the page; ANGLE has asked since, once for each of its contexts */
+    int _told, _asked; /* a listener will hear of it, so it is for the page; WebKit has asked since, once for each of ANGLE's contexts */
+    uint32_t _tells;   /* how often a listener would */
     int _off, _skip; /* !executionEnabled, skipRender */
     uint32_t _until, _waited; /* of the last command buffer that ran */
     id _back;        /* finishes, in order, command buffers whose results are still on their way (ma_ctl.later) */
@@ -1561,6 +1566,7 @@ struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 1
     NSUInteger _errorOptions;
     unsigned _listed;    /* of _uses */
     int _lines, _ready;  /* in its queue's _line; and committed */
+    uint32_t _excused; /* the queue's _tells when WebKit asked about it */
     int _ofCanvas; /* the surfaces that it writes are canvases that the desktop takes from VRAM */
     int _shows; /* counted in its queue's */
     int _pends; /* its surfaces say that their pictures are on their way */
@@ -2311,8 +2317,6 @@ APP_EXECUTE
 }
 - (void)keep:(MalumAppObject *)o wrote:(int)w {
     if (!o) return;
-    if (w & 1 && _queue->_asked && [o respondsToSelector:@selector(iosurfacePlane)] && [(MalumAppTexture *)o root]->_canvas)
-        _queue->_asked = _queue->_told = 0;
     const unsigned at = __atomic_load_n(&o->_keptAt, __ATOMIC_RELAXED);
     if (at < _nrefs && _refs[at] == o) {
         _wrote[at] |= (uint8_t)w;
@@ -2493,7 +2497,7 @@ APP_EXECUTE
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v { [self act:0 event:e value:v]; }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v {
-    if (e && __atomic_load_n(&((MalumAppEvent *)e)->_heard, __ATOMIC_RELAXED)) _queue->_told = 1;
+    if (e && __atomic_load_n(&((MalumAppEvent *)e)->_heard, __ATOMIC_RELAXED)) _queue->_told = 1, _queue->_asked = 0, _queue->_tells++;
     [self act:1 event:e value:v];
 }
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v agentMask:(uint64_t)m { (void)m; [self act:1 event:e value:v]; } /* MetalFX */
@@ -2642,6 +2646,16 @@ static void app_canvas_back(void *surface) {
     app_canvas_bring(t);
     app_canvas_unlock(t, mine);
     [t release];
+}
+/* all that the desktop shows: which one the page copies isn't known */
+static void app_canvases_back(void) {
+    void *all[APP_CANVAS_MOST];
+    unsigned n = 0;
+    os_unfair_lock_lock(&gCanvases.lock);
+    for (MalumAppTexture *t = gCanvases.first; t && n < APP_CANVAS_MOST; t = t->_nextCanvas)
+        if (t->_kept && !app_canvas_left(t)) all[n++] = (void *)CFRetain(t->_surface);
+    os_unfair_lock_unlock(&gCanvases.lock);
+    while (n--) app_canvas_back(all[n]), CFRelease(all[n]);
 }
 static void app_canvas_look(void) {
     static id queue;
@@ -3244,18 +3258,20 @@ static int app_webkit_asks(void) {
 }
 - (void)waitUntilScheduled {
     MalumAppTexture *copy = nil;
-    int told = 0;
+    int copies = 0;
     if (__atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE) && app_webkit_asks()) {
         os_unfair_lock_lock(&_queue->_commit);
-        copy = _queue->_canvas, told = _queue->_told;
-        _queue->_canvas = nil, _queue->_asked = 1;
+        copies = !_queue->_told || _excused == _queue->_tells; /* the second time, without anything new: the page copies what it shows */
+        copy = _queue->_canvas;
+        _queue->_canvas = nil, _queue->_asked = 1, _excused = _queue->_tells;
         os_unfair_lock_unlock(&_queue->_commit);
     }
     /* WebKit has an event tell it when a canvas for the page is done. Without one it is for the processor: a 2D canvas that the page
      * draws it into, a picture of it, a video. Its texels have to be in the surface */
-    if (copy && !told) {
+    if (copies) {
         [self waitUntilCompleted];
-        app_canvas_back(copy->_surface);
+        if (copy) app_canvas_back(copy->_surface);
+        else app_canvases_back();
     }
     [copy release];
     while (__atomic_load_n(&_queue->_shows, __ATOMIC_ACQUIRE) && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000);
@@ -3321,6 +3337,7 @@ static int app_webkit_asks(void) {
     c->_queue = [self retain];
     c->_idle = _skip;
     c->_slot = 1;
+    if (_asked) _asked = _told = 0; /* new work: what was told of is over */
     return [c autorelease];
 }
 - (id)commandBufferWithUnretainedReferences {
