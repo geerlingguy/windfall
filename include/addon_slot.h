@@ -54,6 +54,25 @@ struct addon_mode {
     uint32_t negative; /* sync pulses: 1 horizontal, 2 vertical */
 };
 
+struct addon_range {
+    uint64_t address, bytes; /* 0: none */
+};
+
+/* A PCI Express graphics card that the host found, checked and leaves to the driver. Every address is the same for the
+ * processor and the card. */
+struct addon_card {
+    uint32_t bytes; /* sizeof(struct addon_card) in the host's build; new members go at the end here, too */
+    uint32_t reserved;
+    /* The configuration space of the card's first function; the next ones follow, 4 KiB each. The first one decodes
+     * memory. No function masters the bus before the driver allows it, and none raises a wired interrupt. */
+    uint64_t config;
+    /* As the firmware left them, without I/O. A 64-bit BAR counts for the first of its two numbers. */
+    struct addon_range bars[6];
+    struct addon_range rom; /* its decoding is off */
+    /* Set aside for the card and the driver: cached, and not cleared. The card snoops the caches. */
+    struct addon_range ram;
+};
+
 /* What the host offers, in static storage: the driver keeps the pointer. New members go at the end; read one only if bytes covers it. */
 struct addon_host {
     uint32_t bytes; /* sizeof(struct addon_host) in the host's build */
@@ -90,6 +109,9 @@ struct addon_host {
                                * driver's card, and only it draws them */
     /* Whether macOS has turned a display off, to save power or for sleep: its monitor on the card gets no signal then. May be null */
     int (*display_off)(uint32_t display);
+
+    /* The card, for a host that finds it. null: the host has none, or the driver looks for it itself, as on a Pi 5 */
+    const struct addon_card *card;
 };
 
 typedef void (*addon_entry_t)(const struct addon_host *host);

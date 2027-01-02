@@ -81,7 +81,7 @@ Each of these refuses or misnames a card that it doesn't know:
 | `model` in [hosts/mac/dext/WindfallDriver.cpp](../hosts/mac/dext/WindfallDriver.cpp) | The name on a Mac |
 | `run_navi...` in [amdgpu/windfall_amdgpu.cpp](../amdgpu/windfall_amdgpu.cpp) | The name of its display in macOS |
 | `cards` and `get_marketing_name` in [radeonsi/ac_windfall_drm.c](../radeonsi/ac_windfall_drm.c) | The name that 3D programs see. Without a change it is that of the card that came first |
-| `navi` in [hosts/pi5/pcie1.cpp](../hosts/pi5/pcie1.cpp) | Which Navi cards the Pi's kernel module leaves to the tool |
+| `navi` in [hosts/pi5/pci_nub.hpp](../hosts/pi5/pci_nub.hpp) | Which Navi cards the kernel modules for the Pi and the Altra leave to the tool |
 | `model_name` in [kernel/windfall_accel.cpp](../kernel/windfall_accel.cpp) | The name on the Pi and the Altra |
 
 Cards of one chip can share a PCI ID and differ only in the revision. [amdgpu.ids](https://gitlab.freedesktop.org/mesa/drm/-/blob/main/data/amdgpu.ids) has the names.

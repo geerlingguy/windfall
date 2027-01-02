@@ -76,6 +76,7 @@ struct Accel {
     uint32_t blockCount, caps;
     const void *hostCtx;
     void (*startDma)();
+    void (*startDmaFor)(const void *);
     wf_block *blocks; // WF_MAX_BLOCKS, sorted by offset
 #if WF_HOST_CAPS & WF_CAP_TURNS
     Turns *turns;
@@ -545,6 +546,7 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
         set_vram_size(a, uint32_t(in[13]));
 #if WF_HOST_CAPS & WF_CAP_HOST_WINDOW
         if (a->startDma) a->startDma();
+        if (a->startDmaFor) a->startDmaFor(a->hostCtx);
 #endif
         a->ready = true;
         return kIOReturnSuccess;
@@ -1458,6 +1460,7 @@ void publish(const Card &card) noexcept {
     a->hostPieceCount = card.hostPieceCount;
 #endif
     a->startDma = card.startDma;
+    a->startDmaFor = card.startDmaFor;
 #endif
 #if WF_HOST_LATE_POST
     a->nub = card.nub;

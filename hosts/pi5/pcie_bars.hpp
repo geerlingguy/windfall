@@ -5,6 +5,11 @@
 
 // Base address register sizing and assignment for endpoints behind the
 // external PCIe1 root port (PCI Local Bus 3.0 section 6.2.5.1).
+namespace windfall {
+// Whether a function answers, by the first register of its configuration space
+constexpr bool present(uint32_t id) noexcept { return id && (id & 0xFFFFu) != 0xFFFFu; }
+} // namespace windfall
+
 namespace windfall::pcie1 {
 
 struct Bar {
