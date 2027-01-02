@@ -3231,30 +3231,29 @@ static void app_hook_present(void) {
  * writes another surface does anyone see the difference */
 /* whether WebKit itself asks. ANGLE does so, too, whenever it turns to another page's context */
 static int app_webkit_asks(void) {
-    static struct { uintptr_t at; int is; } known[32]; /* return addresses */
+    static struct { uintptr_t at; int is; } known[1024]; /* return addresses: 1 in a function of ANGLE's that programs call, 2 in this one */
     static AppLock lock;
-    static unsigned next;
     int is = 0;
     uintptr_t *frame = __builtin_frame_address(0);
     os_unfair_lock_lock(&lock);
     for (int depth = 0; depth < 16 && !is && frame; depth++) {
         const uintptr_t at = frame[1] & 0x7fffffffffff; /* without its signature */
         uintptr_t *const up = (uintptr_t *)frame[0];
-        unsigned i = 0;
         if (!at) break;
-        while (i < 32 && known[i].at != at) i++;
-        if (i == 32) {
+        const unsigned i = (unsigned)(at >> 2 ^ at >> 12) % 1024;
+        if (known[i].at != at) { /* dladdr looks through all of a library's names */
             RavynDlInfo in = {0};
-            known[i = next++ % 32].at = at;
-            known[i].is = dladdr((void *)at, &in) && in.dli_sname && app_within(in.dli_sname, "WaitUntilWorkScheduled");
-            if (known[i].is) app_log("app: canvases that the page copies come back by %s", in.dli_sname);
+            const int named = dladdr((void *)at, &in) && in.dli_sname;
+            known[i].at = at;
+            known[i].is = !named ? 0 : app_within(in.dli_sname, "WaitUntilWorkScheduled") ? 2 : ravyn_has_prefix(in.dli_sname, "EGL_");
+            if (known[i].is == 2) app_log("app: canvases that the page copies come back by %s", in.dli_sname);
         }
         is = known[i].is;
         if (up <= frame) break;
         frame = up;
     }
     os_unfair_lock_unlock(&lock);
-    return is;
+    return is == 2;
 }
 - (void)waitUntilScheduled {
     MalumAppTexture *copy = nil;
