@@ -167,25 +167,26 @@ index 23dc505a..1661a14c 100644
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
      GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
  
-@@ -1313,6 +1386,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1313,6 +1386,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      const int16_t r2 = (int16_t) (ne12 / ne02);
      const int16_t r3 = (int16_t) (ne13 / ne03);
  
-+    // GGML_METAL_NVIDIA=1: kernels/nvidia.metal has these three
-+    static const bool use_nvidia = getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"));
++    // GGML_METAL_NVIDIA=1: kernels/nvidia.metal has these three; GGML_METAL_INTEL=1: for Intel's cards
++    static const bool use_xmx = getenv("GGML_METAL_INTEL") != NULL && atoi(getenv("GGML_METAL_INTEL"));
++    static const bool use_nvidia = use_xmx || (getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA")));
 +    if (ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->is_card && use_nvidia && tsrc1 == GGML_TYPE_F32 && (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_Q8_0) &&
 +        ((uintptr_t) op->src[0]->data | (uintptr_t) op->src[1]->data | op->src[1]->nb[1] | op->src[1]->nb[2] | op->src[1]->nb[3]) % 16 == 0 && op->src[0]->nb[1] % 8 == 0) {
 +        nsg = 2;
 +        nr0 = tsrc0 == GGML_TYPE_Q8_0 ? 8*nsg : 4; // rows in nvidia.metal; ggml_metal_op_mul_mat takes q8_0's per threadgroup
 +        // GGML_METAL_NVIDIA_AHEAD=<n>: q8_0's kernel can ask for the weights of 2 or 4 steps before it waits for the first
 +        static const int ahead = getenv("GGML_METAL_NVIDIA_AHEAD") != NULL ? atoi(getenv("GGML_METAL_NVIDIA_AHEAD")) : 1;
-+        suffix = tsrc0 != GGML_TYPE_Q8_0 || ahead < 2 ? "_windfall" : ahead < 4 ? "_windfall_x2" : "_windfall_x4";
++        suffix = use_xmx ? "_xe" : tsrc0 != GGML_TYPE_Q8_0 || ahead < 2 ? "_windfall" : ahead < 4 ? "_windfall_x2" : "_windfall_x4";
 +    }
 +
      snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
      snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
  
-@@ -1339,6 +1423,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1339,6 +1424,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      return res;
  }
  
@@ -202,7 +203,7 @@ index 23dc505a..1661a14c 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
      char base[256];
      char name[256];
-@@ -2073,6 +2167,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
+@@ -2073,6 +2168,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
              dk,
              dv);
  
@@ -215,7 +216,7 @@ index 23dc505a..1661a14c 100644
      snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
              base,
              has_mask,
-@@ -2151,7 +2251,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+@@ -2151,7 +2252,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
      return res;
  }
  
@@ -224,7 +225,7 @@ index 23dc505a..1661a14c 100644
          ggml_metal_library_t lib,
          const ggml_tensor * op,
          bool    has_mask,
-@@ -2190,6 +2290,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+@@ -2190,6 +2291,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
              dv,
              qne_suffix);
  
@@ -236,7 +237,7 @@ index 23dc505a..1661a14c 100644
      snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
              base,
              has_mask,
-@@ -2228,6 +2333,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+@@ -2228,6 +2334,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
      return res;
  }
  
@@ -266,7 +267,7 @@ index 23dc505a..1661a14c 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(
          ggml_metal_library_t lib,
          const ggml_tensor * op,
-@@ -2258,7 +2386,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+@@ -2258,7 +2387,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
      GGML_UNUSED(op);
  }
  
@@ -275,7 +276,7 @@ index 23dc505a..1661a14c 100644
      char base[256];
      char name[256];
  
-@@ -2305,6 +2433,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
+@@ -2305,6 +2434,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
      return res;
  }
  
@@ -289,7 +290,7 @@ index 23dc505a..1661a14c 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one(ggml_metal_library_t lib, ggml_op op) {
      char base[256];
      char name[256];
-@@ -2459,6 +2594,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
+@@ -2459,6 +2595,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
      return res;
  }
  

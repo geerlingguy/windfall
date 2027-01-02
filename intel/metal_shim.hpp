@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// For first.sh: enough of Metal for clang++ to compile the matrix kernel of metal/llama.cpp/nvidia.metal on Linux, as Metal's compiler would on a Mac.
+// For first.sh: enough of Metal for clang++ to compile the matrix kernels of metal/llama.cpp/nvidia.metal on Linux, as Metal's compiler would on a Mac.
 typedef unsigned char uchar; typedef unsigned short ushort; typedef unsigned int uint; typedef unsigned long ulong; typedef _Float16 half;
 typedef unsigned long uint64_t; typedef int int32_t; typedef short int16_t;
 #define V(T) typedef T T##2 __attribute__((ext_vector_type(2))); typedef T T##3 __attribute__((ext_vector_type(3))); typedef T T##4 __attribute__((ext_vector_type(4)));
@@ -22,13 +22,18 @@ template<class R, class A, class B, class C, class D> inline R mk(A a, B b, C c,
 #define half2(...) mk<half2>(__VA_ARGS__)
 #define float4(...) mk<float4>(__VA_ARGS__)
 #define ushort4(...) mk<ushort4>(__VA_ARGS__)
+#define float2(...) mk<float2>(__VA_ARGS__)
 template<class R, class A> inline R as_type(A a) { return __builtin_bit_cast(R, a); }
 struct half4x4 { half4 c[4]; half4 & operator[](int i) { return c[i]; } const half4 & operator[](int i) const { return c[i]; } };
 inline int min(int a, int b) { return a < b ? a : b; }
-extern "C" { float4 air_simd_sum(float4) __asm("air.simd_sum.v4f32") __attribute__((convergent)); half2 air_fma(half2, half2, half2) __asm("air.fma.v2f16"); void air_barrier(int, int) __asm("air.wg.barrier") __attribute__((convergent)); 
+extern "C" { float4 air_simd_sum(float4) __asm("air.simd_sum.v4f32") __attribute__((convergent)); half2 air_fma(half2, half2, half2) __asm("air.fma.v2f16"); void air_barrier(int, int) __asm("air.wg.barrier") __attribute__((convergent)); void air_simdgroup_barrier(int, int) __asm("air.simdgroup.barrier") __attribute__((convergent));
 float4 windfall_matmul8x16(float4, half4, half4, half4) __asm("air.windfall_matmul8x16") __attribute__((convergent)); }
 inline half2 fma(half2 a, half2 b, half2 c) { return air_fma(a, b, c); }
+extern "C" float air_shuffle_xor(float, ushort) __asm("air.simd_shuffle_xor.f32") __attribute__((convergent));
+inline float simd_shuffle_xor(float a, ushort n) { return air_shuffle_xor(a, n); }
 inline float4 simd_sum(float4 a) { return air_simd_sum(a); }
-namespace mem_flags { enum { mem_threadgroup = 2 }; }
+namespace mem_flags { enum { mem_none = 0, mem_threadgroup = 2 }; }
 inline void threadgroup_barrier(int f) { air_barrier(f, 1); }
+inline void simdgroup_barrier(int f) { air_simdgroup_barrier(f, 1); }
 struct ggml_metal_kargs_mul_mm { int32_t ne00; int32_t ne02; uint64_t nb01; uint64_t nb02; uint64_t nb03; int32_t ne12; uint64_t nb10; uint64_t nb11; uint64_t nb12; uint64_t nb13; int32_t ne0; int32_t ne1; int16_t r2; int16_t r3; };
+struct ggml_metal_kargs_mul_mv { int32_t ne00; int32_t ne01; int32_t ne02; uint64_t nb00; uint64_t nb01; uint64_t nb02; uint64_t nb03; int32_t ne10; int32_t ne11; int32_t ne12; uint64_t nb10; uint64_t nb11; uint64_t nb12; uint64_t nb13; int32_t ne0; int32_t ne1; int32_t nr0; int16_t r2; int16_t r3; };

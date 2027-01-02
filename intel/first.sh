@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Compiles first.ll and a matrix kernel of llama.cpp's into first_shaders.hpp, after aco/build.sh. The card's tests need neither LLVM nor Mesa that way.
-# It needs clang++ for the matrix kernel (CLANG).
+# Compiles first.ll and matrix kernels of llama.cpp's into first_shaders.hpp, after aco/build.sh. The card's tests need neither LLVM nor Mesa that way.
+# It needs clang++ for the matrix kernels (CLANG).
 # Usage: LLVM_CONFIG=llvm-config-21 intel/first.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -15,7 +15,7 @@ python3 -I "$here/multiply.py" source >"$out/multiply.cpp"
 "$("${LLVM_CONFIG:-llvm-config}" --bindir)/llvm-as" "$out/multiply.ll" -o "$out/multiply.air"
 while read -r name size more; do
     file=$out/first.air
-    [ "$name" != multiply ] || file=$out/multiply.air
+    case $name in multiply|vector|stream*) file=$out/multiply.air ;; esac
     # shellcheck disable=SC2086
     "$root/windfall-aco" --gfx xe2 --air "$file" --kernel "$name" --local "$size" $more -o "$out/$name.paco" >"$out/log" || { cat "$out/log"; exit 1; }
     echo "$name" >>"$out/names"
@@ -32,6 +32,10 @@ paint 8,8,1
 look 8,8,1
 speed 64,1,1
 multiply 128,1,1
+vector 64,1,1
+streamq4 64,1,1
+streamq6 64,1,1
+streamq8 64,1,1
 KERNELS
 mapfile -t libs <"$root/mesa.libs"
 llvm=$("${LLVM_CONFIG:-llvm-config}" --libdir)

@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: MIT
  * paco_intel: compiles for Intel's Battlemage cards with Jay, Mesa's compiler for them, which takes its options and many passes
  * from the older one, brw. What runs before it is as in ANV, Mesa's Vulkan driver (anv_shader_compile.c).
- * WINDFALL_BRW=1 compiles with brw instead, to find out whose fault something is.
+ * A kernel for which Jay runs out of registers is also compiled with brw, and the better one is taken. WINDFALL_BRW=1 compiles all
+ * with brw, WINDFALL_BRW=0 none, to find out whose fault something is.
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -19,8 +20,11 @@
 #include "dev/intel_debug.h"
 #include "dev/intel_device_info.h"
 
-static struct intel_device_info g_dev;
-static struct brw_compiler *g_brw;
+/* One for each of the two compilers, as their options and passes ask the device which one it is */
+static struct compiler {
+   struct intel_device_info dev;
+   struct brw_compiler *brw;
+} g_jay, g_old;
 
 static void
 debug_log(void *data, unsigned *id, const char *fmt, ...)
@@ -28,26 +32,40 @@ debug_log(void *data, unsigned *id, const char *fmt, ...)
    (void)data, (void)id, (void)fmt;
 }
 
+static bool
+start(struct compiler *c, bool no_jay)
+{
+   /* An Arc Pro B70. The code is the same for every Battlemage; only the counts of cores differ. */
+   if (!intel_get_device_info_from_pci_id(0xe223, &c->dev) || c->dev.verx10 != 200)
+      return false;
+   c->dev.no_jay = no_jay;
+   c->brw = brw_compiler_create(NULL, &c->dev);
+   if (c->brw)
+      c->brw->shader_debug_log = c->brw->shader_perf_log = debug_log;
+   return c->brw != NULL;
+}
+
+static int
+wanted(void) /* -1: not said */
+{
+   const char *e = getenv("WINDFALL_BRW");
+   return e ? atoi(e) != 0 : -1;
+}
+
 const struct nir_shader_compiler_options *
 paco_intel_options(void)
 {
-   if (!g_brw) {
-      /* An Arc Pro B70. The code is the same for every Battlemage; only the counts of cores differ. */
-      if (!intel_get_device_info_from_pci_id(0xe223, &g_dev) || g_dev.verx10 != 200)
-         return NULL;
-      g_dev.no_jay = getenv("WINDFALL_BRW") != NULL;
-      g_brw = brw_compiler_create(NULL, &g_dev);
-      if (!g_brw)
-         return NULL;
-      g_brw->shader_debug_log = g_brw->shader_perf_log = debug_log;
-   }
-   return &g_brw->nir_options[MESA_SHADER_COMPUTE];
+   if (!g_jay.brw && !start(&g_jay, false))
+      return NULL;
+   if (!g_old.brw && !start(&g_old, true))
+      return NULL;
+   return &(wanted() == 1 ? &g_old : &g_jay)->brw->nir_options[MESA_SHADER_COMPUTE];
 }
 
 const struct intel_device_info *
 paco_intel_device(void)
 {
-   return &g_dev;
+   return &g_jay.dev;
 }
 
 nir_def *
@@ -121,9 +139,9 @@ number_threads(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
-bool
-paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
-                   size_t errlen)
+/* The bytes of the code without its tables, 0 if it failed */
+static uint32_t
+compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_nir, struct paco_kernel *out, char *err, size_t errlen)
 {
    const uint32_t tables = align(s->constant_data_size, 64);
    union brw_any_prog_data prog_any = {0};
@@ -134,7 +152,7 @@ paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disas
    if (tables)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, read_tables, nir_metadata_control_flow, (void *)&tables);
    s->info.min_subgroup_size = s->info.max_subgroup_size = s->info.api_subgroup_size = 32;
-   brw_preprocess_nir(g_brw, s, &(struct brw_nir_compiler_opts){0});
+   brw_preprocess_nir(c->brw, s, &(struct brw_nir_compiler_opts){0});
    const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);
    paco_lower_simd(s); /* again, for what came of the passes above */
@@ -156,7 +174,7 @@ paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disas
    if (!table) {
       snprintf(err, errlen, "%s: out of memory", kernel);
       ralloc_free(s);
-      return false;
+      return 0;
    }
    if (tables)
       memcpy(table, s->constant_data, s->constant_data_size);
@@ -164,9 +182,9 @@ paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disas
    void *mem = ralloc_context(NULL);
    const uint32_t *code = NULL;
    uint32_t code_bytes = 0;
-   if (intel_use_jay(&g_dev, s)) {
+   if (!c->dev.no_jay) {
       const struct jay_compile_params params = {.mem_ctx = mem, .nir = s, .key = &key, .prog_data = &prog_any};
-      const struct jay_shader_bin *bin = jay_compile(&g_dev, &params);
+      const struct jay_shader_bin *bin = jay_compile(&c->dev, &params);
       if (bin) {
          code = bin->kernel;
          code_bytes = bin->size;
@@ -175,7 +193,7 @@ paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disas
          snprintf(err, errlen, "%s: Jay did not compile it", kernel);
    } else {
       struct brw_compile_params params = {.mem_ctx = mem, .nir = s, .key = &key.base, .prog_data = &prog->base};
-      code = brw_compile(g_brw, &params);
+      code = brw_compile(c->brw, &params);
       code_bytes = prog->base.program_size;
       if (!code)
          snprintf(err, errlen, "%s: %s", kernel, params.error_str ? params.error_str : "brw did not compile it");
@@ -188,8 +206,6 @@ paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disas
                prog->base.num_relocs);
       goto out;
    }
-   if (disasm)
-      gen_print(&(gen_print_params){.devinfo = &g_dev, .fp = stdout, .raw_bytes = code, .raw_bytes_size = code_bytes});
    const uint32_t bytes = align(code_bytes, 64);
    struct paco_header *h = &out->h;
    h->code_dw = (bytes + tables) / 4;
@@ -210,5 +226,33 @@ out:
    free(table);
    ralloc_free(mem);
    ralloc_free(s);
-   return out->code != NULL;
+   return out->code ? code_bytes : 0;
+}
+
+bool
+paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
+                   size_t errlen)
+{
+   const int old = wanted();
+   nir_shader *again = old < 0 ? nir_shader_clone(NULL, s) : NULL;
+   struct paco_kernel second = *out;
+   uint32_t bytes = compile(old == 1 ? &g_old : &g_jay, s, kernel, print_nir, out, err, errlen);
+   if (again && (!bytes || out->h.scratch_bytes_per_wave > out->private_bytes)) {
+      char why[200];
+      again->options = &g_old.brw->nir_options[MESA_SHADER_COMPUTE];
+      const uint32_t other = compile(&g_old, again, kernel, print_nir, &second, why, sizeof why);
+      const uint32_t a = out->h.scratch_bytes_per_wave, b = second.h.scratch_bytes_per_wave;
+      if (other && (!bytes || b < a || (b == a && second.h.code_dw < out->h.code_dw))) {
+         free(out->code);
+         *out = second;
+         bytes = other;
+      } else {
+         free(second.code);
+      }
+      again = NULL;
+   }
+   ralloc_free(again);
+   if (bytes && disasm)
+      gen_print(&(gen_print_params){.devinfo = &g_jay.dev, .fp = stdout, .raw_bytes = out->code, .raw_bytes_size = bytes});
+   return bytes != 0;
 }

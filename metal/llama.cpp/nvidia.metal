@@ -736,6 +736,7 @@ constant short FC_nv_ne12 [[function_constant(FC_MUL_MV + 2)]];
 constant short FC_nv_r2   [[function_constant(FC_MUL_MV + 3)]];
 constant short FC_nv_r3   [[function_constant(FC_MUL_MV + 4)]];
 
+// steps: 0 is for Intel's cards, where a thread has room for 64 words: the vector first, then one or two rows at a time
 template<typename row_t, int steps>
 kernel void kernel_mul_mv_windfall(
         constant ggml_metal_kargs_mul_mv & args,
@@ -758,29 +759,54 @@ kernel void kernel_mul_mv_windfall(
 #define NV_SUM0(r) sum[r] = 0.0f;
     NV_ALLROWS(NV_SUM0)
 
+    if (steps == 0) {
+#define NV_VALUES(i) if (i < row_t::vectors) { yc[i%row_t::vectors].fetch(y + row_t::apart*i); yc[i%row_t::vectors].get(l >> 5); }
+#define NV_TWOROWS(r) if (r < row_t::rows) { \
+            row_t xc[2]; \
+            xc[0].fetch(x + (r)*row, part, skip); \
+            xc[1].fetch(x + (r + 1)*row, part, skip); \
+            sum[(r)%row_t::rows]     += xc[0].dot(part, skip, yc); \
+            sum[(r + 1)%row_t::rows] += xc[1].dot(part, skip, yc); }
+#define NV_ONEROW(r) if (r < row_t::rows) { row_t xc; xc.fetch(x + (r)*row, part, skip); sum[(r)%row_t::rows] += xc.dot(part, skip, yc); }
+        for (int at = 0; ib + at < nb; at += row_t::blocks) {
+            device const char * x = x0 + row_t::bytes*at;
+            device const float4 * y = y0 + row_t::weights/4*at;
+            typename row_t::values yc[row_t::vectors];
+            NV_EACH4(NV_VALUES)
+            if (row_t::vectors > 2) {
+                NV_EACH8(NV_ONEROW)
+            } else {
+                NV_TWOROWS(0) NV_TWOROWS(2) NV_TWOROWS(4) NV_TWOROWS(6)
+            }
+        }
+        nv_store<row_t::rows>(sum, l, first_row, args.ne01, (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0);
+        return;
+    }
+    constexpr int ahead = steps ? steps : 1;
+
     // steps at once: the data of all of them is asked for before the first waits. A step beyond the row's end reads the first's.
-#define NV_FETCHX(s, r) if (r < row_t::rows) { xc[s%steps][r%row_t::rows].fetch(x + r*row, part, skip); }
-#define NV_FETCHY(s, i) if (i < row_t::vectors) { yc[s%steps][i%row_t::vectors].fetch(y + row_t::apart*i); }
+#define NV_FETCHX(s, r) if (r < row_t::rows) { xc[s%ahead][r%row_t::rows].fetch(x + r*row, part, skip); }
+#define NV_FETCHY(s, i) if (i < row_t::vectors) { yc[s%ahead][i%row_t::vectors].fetch(y + row_t::apart*i); }
 #define NV_EACH4S(X, s) X(s, 0) X(s, 1) X(s, 2) X(s, 3)
 #define NV_EACH8S(X, s) NV_EACH4S(X, s) X(s, 4) X(s, 5) X(s, 6) X(s, 7)
 #define NV_FETCHSTEP(s) if (s < steps) { \
             const int more = row_t::blocks*s; \
             const bool in = s == 0 || ib + at + more < nb; \
             const int from = in ? at + more : at; \
-            ok[s%steps] = in; \
+            ok[s%ahead] = in; \
             device const char * x = x0 + row_t::bytes*from; \
             device const float4 * y = y0 + row_t::weights/4*from; \
             NV_EACH8S(NV_FETCHX, s) \
             NV_EACH4S(NV_FETCHY, s) }
-#define NV_GETY(s, i) if (i < row_t::vectors) { yc[s%steps][i%row_t::vectors].get(l >> 5); }
+#define NV_GETY(s, i) if (i < row_t::vectors) { yc[s%ahead][i%row_t::vectors].get(l >> 5); }
 #define NV_ADDROW(s, r) if (r < row_t::rows) { \
-            const float d = xc[s%steps][r%row_t::rows].dot(part, skip, yc[s%steps]); \
-            sum[r%row_t::rows] += ok[s%steps] ? d : 0.0f; }
+            const float d = xc[s%ahead][r%row_t::rows].dot(part, skip, yc[s%ahead]); \
+            sum[r%row_t::rows] += ok[s%ahead] ? d : 0.0f; }
 #define NV_ADDSTEP(s) if (s < steps) { NV_EACH4S(NV_GETY, s) NV_EACH8S(NV_ADDROW, s) }
-    for (int at = 0; ib + at < nb; at += row_t::blocks*steps) {
-        row_t xc[steps][row_t::rows];
-        typename row_t::values yc[steps][row_t::vectors];
-        bool ok[steps];
+    for (int at = 0; ib + at < nb; at += row_t::blocks*ahead) {
+        row_t xc[ahead][row_t::rows];
+        typename row_t::values yc[ahead][row_t::vectors];
+        bool ok[ahead];
         NV_EACH4(NV_FETCHSTEP)
         if (steps > 1) { // the compiler moves nothing across it
             simdgroup_barrier(mem_flags::mem_none);
@@ -798,4 +824,7 @@ NV_KERNEL(q6_K, "", 1)
 NV_KERNEL(q8_0, "", 1)
 NV_KERNEL(q8_0, "_x2", 2)
 NV_KERNEL(q8_0, "_x4", 4)
+NV_KERNEL(q4_K, "_xe", 0)
+NV_KERNEL(q6_K, "_xe", 0)
+NV_KERNEL(q8_0, "_xe", 0)
 #endif // GGML_METAL_NVIDIA

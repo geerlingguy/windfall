@@ -601,7 +601,8 @@ struct WorkCard final : GucCard {
             a[i] = *v;
         }
         const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed), paint = is(code, kPaint), look = is(code, kLook), multiply = is(code, kMultiply);
-        check(paint || look || places || shared || loops || count || priv || matrix || products || speed || multiply || is(code, kNumbers), "a launch's code");
+        const bool vector = is(code, kVector), stream = is(code, kStreamq4) || is(code, kStreamq6) || is(code, kStreamq8);
+        check(paint || look || places || shared || loops || count || priv || matrix || products || speed || multiply || vector || stream || is(code, kNumbers), "a launch's code");
         const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
         check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : multiply ? 128u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
         uint32_t local[3];
@@ -631,8 +632,21 @@ struct WorkCard final : GucCard {
             return *v;
         };
         const auto number = [](float f) { uint32_t v; memcpy(&v, &f, 4); return v; };
+        const auto product = [&](uint32_t row, uint32_t column) { // of shaders.cpp's weights and numbers
+            float sum = 0;
+            for (uint32_t k = 0; k < 1024; k++) {
+                const auto byte = [&](uint32_t n) { const uint32_t o = (2 << 20) + row * 576 + k / 256 * 144 + n; return cell(0, o / 4) >> (o % 4 * 8) & 255; };
+                const uint32_t j = k % 256 / 32, low = j % 4, n = byte(16 + k % 256 / 64 * 32 + k % 32);
+                const uint32_t s6 = j < 4 ? byte(4 + j) & 63 : (byte(8 + j) & 15) | byte(4 + low) >> 6 << 4, m6 = j < 4 ? byte(8 + j) & 63 : byte(8 + j) >> 4 | byte(8 + low) >> 6 << 4;
+                float y;
+                memcpy(&y, &cell(0, (3 << 18) + column * 1024 + k), 4);
+                sum += float(int(s6 * (k % 64 < 32 ? n & 15 : n >> 4)) - int(m6)) / 64 * y;
+            }
+            return number(sum);
+        };
         launches++;
-        if (speed || products || multiply) time += 50000;
+        if (speed || products || multiply || stream) time += 50000;
+        if (stream) return;
         for (uint32_t g2 = w[12]; g2 < w[9]; g2++) for (uint32_t g1 = w[11]; g1 < w[8]; g1++) for (uint32_t g0 = w[10]; g0 < w[7]; g0++)
             for (uint32_t t = 0; t < threads; t++) {
                 if (trouble == LostThreads && t == 40) continue;
@@ -644,17 +658,10 @@ struct WorkCard final : GucCard {
                     for (uint32_t column = g0 * 64; column < g0 * 64 + 64; column++) {
                         const uint32_t at = column * 1024 + row;
                         if (at % 997) continue;
-                        float sum = 0;
-                        for (uint32_t k = 0; k < 1024; k++) {
-                            const auto byte = [&](uint32_t n) { const uint32_t o = (2 << 20) + row * 576 + k / 256 * 144 + n; return cell(0, o / 4) >> (o % 4 * 8) & 255; };
-                            const uint32_t j = k % 256 / 32, low = j % 4, n = byte(16 + k % 256 / 64 * 32 + k % 32);
-                            const uint32_t s6 = j < 4 ? byte(4 + j) & 63 : (byte(8 + j) & 15) | byte(4 + low) >> 6 << 4, m6 = j < 4 ? byte(8 + j) & 63 : byte(8 + j) >> 4 | byte(8 + low) >> 6 << 4;
-                            float y;
-                            memcpy(&y, &cell(0, (3 << 18) + column * 1024 + k), 4);
-                            sum += float(int(s6 * (k % 64 < 32 ? n & 15 : n >> 4)) - int(m6)) / 64 * y;
-                        }
-                        cell(0, at) = number(sum);
+                        cell(0, at) = product(row, column);
                     }
+                } else if (vector) { // a SIMD-group has 4 rows
+                    if (t % 32 < 4) cell(0, g0 * 8 + t / 32 * 4 + t % 32) = product(g0 * 8 + t / 32 * 4 + t % 32, 0);
                 } else if (paint || look) {
                     const int entry = look ? 24 : 16; // behind the table's buffers
                     const uint32_t first = uint32_t(*job(block + entry * 4)), levels = *job(block + entry * 4 + 4);

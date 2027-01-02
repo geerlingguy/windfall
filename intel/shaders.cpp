@@ -53,6 +53,7 @@ public:
     void set_texel(uint32_t x, uint32_t y, uint32_t layer, uint32_t level, uint32_t value) { guc_.set_word(data_ + texel(x, y, layer, level), value); }
     uint32_t get_texel(uint32_t x, uint32_t y, uint32_t layer, uint32_t level) { return guc_.word(data_ + texel(x, y, layer, level)); }
 
+    uint64_t second = kData + kInput; // where the second buffer is
     uint32_t clock = 0; // the highest that was seen during a run, in MHz
     // Microseconds from the submission to the end
     template <size_t N> uint64_t run(Queue &queue, const uint32_t (&file)[N], const uint32_t (&grid)[3]) {
@@ -80,7 +81,7 @@ public:
             const paco_xe2_launch l = paco_xe2_part(&g, &h, i);
             const paco_nv_args a = paco_xe2_args(&g, &l, &h, kHeap);
             uint32_t words[64], walker[PACO_XE2_WALKER_DWORDS];
-            const uint32_t table[] = {uint32_t(kData), uint32_t(kData >> 32), kInput, 0, uint32_t(kData + kInput), uint32_t((kData + kInput) >> 32), kDataBytes - kInput, 0};
+            const uint32_t table[] = {uint32_t(kData), uint32_t(kData >> 32), kInput, 0, uint32_t(second), uint32_t(second >> 32), kDataBytes - kInput, 0};
             memset(words, 0, sizeof words);
             memcpy(words, &a, sizeof a);
             if (!h.texture_mask) {
@@ -268,9 +269,24 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
                 if (is != should) fail("llama.cpp's matrix product on the %s engine: row %u, column %u is %g instead of %g", e.name, i % kRows, i / kRows, double(is), double(should));
             }
             ran++;
+            test("llama.cpp's product with a vector", kVector, {kRows / 8 * 64, 1, 1}, kRows, [](uint32_t i) { return std::bit_cast<uint32_t>(product(i, 0)); });
+            // The same with rows of 4096 weights, for the speed: whatever is in the memory for scratch
+            const auto stream = [&](const auto &kernel, uint32_t row, uint32_t rows) { // GB/s
+                constexpr uint32_t kTimes = 8;
+                const uint32_t groups = kScratchBytes / (row * rows);
+                shaders.second = kScratch;
+                uint64_t us = ~0ull, all = 0;
+                for (int i = 0; i < 50 && all < 100000; i++) {
+                    const uint64_t took = std::max<uint64_t>(shaders.run(queue, kernel, {groups * 64, kTimes, 1}), 1);
+                    us = std::min(us, took), all += took;
+                }
+                shaders.second = kData + kInput;
+                return double(groups) * row * rows * kTimes / double(us) / 1e3;
+            };
+            const double q4 = stream(kStreamq4, 2304, 8), q6 = stream(kStreamq6, 3360, 8), q8 = stream(kStreamq8, 4352, 16);
             const double llama = 2.0 * kRows * kColumns * kLength * kLayers / double(fastest) / 1e6;
-            char line[240];
-            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, llama.cpp's matrix product %.2f TFLOPS, at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, llama, shaders.clock);
+            char line[320];
+            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, llama.cpp's matrix product %.2f TFLOPS, its products with a vector %.0f, %.0f and %.0f GB/s (q4_K, q6_K, q8_0), at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, llama, q4, q6, q8, shaders.clock);
             lines.push_back(line);
         }
     }
