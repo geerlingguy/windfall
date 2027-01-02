@@ -55,7 +55,7 @@ Shared::Handoff Shared::handoff(uint64_t kept) {
     // The fence counts from 0
     return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, usable_ - kTop + kFence, 0, kAddress, kClients + kept, usable_ - kClients - kept - kTop, WF_XE_CARD,
             Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20,
-            Guc::kVram + contexts_, own_.empty() ? 0 : WF_XE_CONTEXTS(own_.size() + 1, kFirstContext, Guc::kGgtt + contexts_)};
+            Guc::kVram + contexts_, own_.empty() ? 0 : WF_XE_CONTEXTS(own_.size() + 1, kFirstContext, guc_.ggtt() + contexts_)};
 }
 
 void Shared::returned() {

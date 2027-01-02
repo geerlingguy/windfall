@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
-# Usage: intel/test-linux.sh record|details|outputs|picture|sound|start|jobs|shaders|lend|restore OUTDIR
+# Usage: intel/test-linux.sh record|details|outputs|picture|sound|start|jobs|video|shaders|lend|restore OUTDIR
 #   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
 #   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
 #   outputs  the same, but the monitors that the display engine finds
@@ -9,6 +9,7 @@
 #   sound    the same, and a quiet tone for the first of them that plays sound. Takes the card's HD Audio function off its driver too
 #   start    the same, then starts the card's GuC firmware twice, with the file from Linux's own firmware folder (or GUC=FILE)
 #   jobs     the same start, and small jobs on every engine
+#   video    the same jobs on the video engines
 #   shaders  the same jobs, and small compute shaders
 #   lend     lends the card to programs that draw, for LEND=600 seconds or until Ctrl-C: renderer/test/test_intel.sh with
 #            WINDFALL_INTEL_CARD=OUTDIR/card
@@ -17,7 +18,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-}
-[[ "$command" =~ ^(record|details|outputs|picture|sound|start|jobs|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,17p "$0" >&2; exit 2; }
+[[ "$command" =~ ^(record|details|outputs|picture|sound|start|jobs|video|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,18p "$0" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -56,10 +57,10 @@ case $command in
     if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
     else "$out/windfall-intel" identify || say "identify ended with $?"; fi
     ;;
-  details | outputs | picture | sound | start | jobs | shaders | lend)
+  details | outputs | picture | sound | start | jobs | video | shaders | lend)
     arguments=("$command")
     if [[ $command =~ ^(picture|sound)$ ]]; then read -ra arguments <<<"$command ${PICTURE:-20}"; fi
-    firmware=$([[ $command =~ ^(start|jobs|shaders|lend)$ ]] && echo 1 || true)
+    firmware=$([[ $command =~ ^(start|jobs|video|shaders|lend)$ ]] && echo 1 || true)
     if [[ -n $firmware ]]; then
       file=${GUC:-}
       for f in /lib/firmware/updates/xe/bmg_guc_70.bin{,.zst,.xz} /lib/firmware/xe/bmg_guc_70.bin{,.zst,.xz}; do

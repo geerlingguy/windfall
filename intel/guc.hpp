@@ -18,16 +18,34 @@ struct Tables;
 
 struct Engine {
     const char *name;
-    uint32_t kind;              // GuC class: 0 render, 3 copy, 4 compute
+    uint32_t kind;              // GuC class: 0 render, 1 video, 2 video enhancement, 3 copy, 4 compute
     uint32_t instance, logical; // its number in the hardware, and among those that are there
     uint32_t base;              // of its registers
     uint32_t pages;             // of 4 KiB in its context, with the page in front (xe_gt_lrc_size)
 };
 
+// The video part is a second one of everything on the card: its registers are those of the graphics part, 0x380000 further, and it
+// has its own GuC, which runs the same file (xe_gt_types.h, MEDIA_GT_GSI_OFFSET)
+class VideoBus final : public Bus {
+public:
+    explicit VideoBus(Bus &card) : card_(card) {}
+    uint32_t rd32(uint32_t reg) override { return card_.rd32(at(reg)); }
+    void wr32(uint32_t reg, uint32_t value) override { card_.wr32(at(reg), value); }
+    void wr64(uint32_t reg, uint64_t value) override { card_.wr64(at(reg), value); }
+    uint32_t vram32(uint64_t at) override { return card_.vram32(at); }
+    void set_vram32(uint64_t at, uint32_t value) override { card_.set_vram32(at, value); }
+    uint64_t now_us() override { return card_.now_us(); }
+    void delay_us(uint32_t us) override { card_.delay_us(us); }
+
+private:
+    static uint32_t at(uint32_t reg) { return reg < 0x40000 ? reg + 0x380000 : reg; }
+    Bus &card_;
+};
+
 class Guc {
 public:
     // Keeps the graphics part awake until it's destroyed, which also stops the GuC
-    enum class Mode { Ask, Work };
+    enum class Mode { Ask, Work, Video }; // Video: the one of the video part, on a VideoBus, to work too
     Guc(Bus &bus, const Identity &id, const Details &details, const std::vector<uint8_t> &file, uint16_t device, uint8_t revision, Mode mode = Mode::Ask);
     ~Guc();
     Guc(const Guc &) = delete;
@@ -39,8 +57,10 @@ public:
     uint32_t status = 0;    // GUC_STATUS after the start
     uint64_t startedIn = 0; // microseconds
 
-    static constexpr uint64_t kVram = 64ull << 20; // where its memory is in VRAM, and
-    static constexpr uint32_t kGgtt = 16u << 20;   // where the GuC sees it
+    static constexpr uint64_t kVram = 64ull << 20, kVideoVram = 96ull << 20;
+    bool video() const { return video_; }
+    uint64_t vram() const { return video_ ? kVideoVram : kVram; } // where its memory is in VRAM, and
+    uint32_t ggtt() const { return video_ ? 64u << 20 : 16u << 20; } // where the GuC sees it
     uint32_t size() const { return size_; }        // bytes
 
     // Mode::Work, in work.cpp
@@ -50,8 +70,8 @@ public:
     std::function<bool(uint32_t context, const char *what)> lost; // of a context that the GuC took off the card: true if its owner knows now
     void listen();                                                       // takes what is there. Throws the same
     uint32_t take(uint32_t bytes, uint32_t alignment = 4096);            // memory until the next start, zeroed. An offset for these:
-    uint32_t word(uint32_t at) { return bus_.vram32(kVram + at); }
-    void set_word(uint32_t at, uint32_t value) { bus_.set_vram32(kVram + at, value); }
+    uint32_t word(uint32_t at) { return bus_.vram32(vram() + at); }
+    void set_word(uint32_t at, uint32_t value) { bus_.set_vram32(vram() + at, value); }
     uint32_t sender() const;                                             // where its queue is, for the kernel (windfall_intel.h)
     void take_back();                                                    // the kernel wrote to that
     std::string describe(const Engine &engine); // its registers, for an error message
@@ -85,6 +105,7 @@ private:
     bool mapped_ = false;
 
     bool work_;
+    const bool video_;
     std::vector<Engine> engines_;
     uint32_t computeMask_ = 0;
     uint32_t extra_ = 0, pool_ = 0, taken_ = 0; // offsets

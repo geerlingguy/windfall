@@ -10,6 +10,7 @@
 //   jobs GUC.bin    the same, but gives every engine jobs that write numbers, and the copy engines one that copies, and then
 //                   the render engine some as macOS's kernel will. Resets the
 //                   graphics part (not the card) before and after
+//   video GUC.bin   the same on the video engines, which are a part of their own with a GuC of their own
 //   shaders GUC.bin the same, then runs small compute shaders on the render and compute engines and checks what they write
 //   outputs         starts the display engine, not the GuC, and prints the monitors with their modes. All pictures go off.
 //                   Writes to registers; no driver, like details
@@ -264,6 +265,39 @@ int jobs(const char *path, bool shaders) {
         fflush(stdout);
     }
     printf("PASS: every engine runs jobs%s, twice\n", shaders ? ", and shaders run" : "");
+    return 0;
+}
+
+int video(const char *path) {
+    const auto file = load(path);
+    CardBus bus(true);
+    const Identity id = identify(bus);
+    const Details d = details(bus, id);
+    VideoBus part(bus);
+    Guc graphics(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work), guc(part, id, d, file, bus.id, bus.revision, Guc::Mode::Video);
+    bus.open_vram(d.usable);
+    for (int run = 1; run <= 2; run++) {
+        printf("start %d...\n", run);
+        fflush(stdout);
+        if (run == 2) graphics.start(); // as in macOS. The first time alone
+        guc.start();
+        printf("the video part's GuC is ready after %" PRIu64 " us, status 0x%08x, and has its queues\n", guc.startedIn, guc.status);
+        fflush(stdout);
+        if (run == 2) {
+            const Clocks clocks(guc);
+            printf("it chooses a clock from %u to %u MHz now\n", clocks.lowest, clocks.highest);
+            fflush(stdout);
+        }
+        for (const auto &line : first_jobs(guc)) printf("  %s\n", line.c_str());
+        guc.stop();
+        if (run == 2) {
+            for (const auto &line : first_jobs(graphics)) printf("  %s\n", line.c_str());
+            graphics.stop();
+        }
+        printf("stopped\n");
+        fflush(stdout);
+    }
+    printf("PASS: every video engine runs jobs, twice\n");
     return 0;
 }
 
@@ -596,6 +630,7 @@ int main(int argc, char **argv) {
         if ((argc == 3 || argc == 4) && command == "picture") return pictures(atof(argv[2]), argc == 4 ? argv[3] : nullptr);
         if (argc == 3 && command == "start") return start(argv[2]);
         if (argc == 3 && command == "jobs") return jobs(argv[2], false);
+        if (argc == 3 && command == "video") return video(argv[2]);
         if (argc == 3 && command == "shaders") return jobs(argv[2], true);
 #ifdef WINDFALL_MALUM
         if (argc >= 3 && argc <= 5 && command == "serve" && (argc == 3 || !strcmp(argv[3], "any"))) return serve(argv[2], argc > 3, argc > 4 ? argv[4] : nullptr);
@@ -604,7 +639,7 @@ int main(int argc, char **argv) {
         if (argc == 4 && command == "lend") return lend(argv[2], argv[3]);
 #endif
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address, and has sound SECONDS [MODE], and lend GUC.bin FILE for serve\n");
+        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|video|shaders|serve|check GUC.bin. Linux needs the address, and has sound SECONDS [MODE], and lend GUC.bin FILE for serve\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);

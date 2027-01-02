@@ -31,9 +31,10 @@ constexpr uint32_t DMA_COPY_SIZE = 0xc310, DMA_CTRL = 0xc314, START_DMA = 1, UOS
 constexpr uint32_t DMA_ADDRESS_SPACE_WOPCM = 7 << 16, DMA_ADDRESS_SPACE_GGTT = 8 << 16;
 constexpr uint32_t PVC_GUC_TLB_INV_DESC0 = 0xcf7c, PVC_GUC_TLB_INV_DESC1 = 0xcf80;
 constexpr uint32_t GT_PM_CONFIG = 0x13816c, GT_DOORBELL_ENABLE = 1;
-constexpr uint32_t GUC_HOST_INTERRUPT = 0x1901f0, VF_CAP_REG = 0x1901f8, VF_SW_FLAG = 0x190240;
+constexpr uint32_t VF_CAP_REG = 0x1901f8, VF_SW_FLAG = 0x190240, MED_VF_SW_FLAG = 0x190310;
 // regs/xe_regs.h, regs/xe_gtt_defs.h
-constexpr uint32_t MTL_RP_STATE_CAP = 0x138000;
+constexpr uint32_t MTL_RP_STATE_CAP = 0x138000, MTL_MEDIAP_STATE_CAP = 0x138020;
+constexpr uint32_t GT_VEBOX_VDBOX_DISABLE = 0x9140;
 constexpr uint32_t kGgttEntries = 8 << 20; // in BAR0
 constexpr uint64_t XE_PAGE_PRESENT = 1, XE_GGTT_PTE_DM = 2, XELPG_GGTT_PTE_PAT1 = 1ull << 53;
 
@@ -96,7 +97,7 @@ const char *firmware_error(uint32_t code) { // xe_guc_load_status
 
 Guc::Guc(Bus &bus, const Identity &id, const Details &details, const std::vector<uint8_t> &file, uint16_t device, uint8_t revision, Mode mode)
     : bus_(bus), file_(parse_guc(file)), bytes_(file), device_(uint32_t(device) << 16 | revision), first_(id.graphics == 2001),
-      work_(mode == Mode::Work) {
+      work_(mode != Mode::Ask), video_(mode == Mode::Video) {
     if (!first_ && id.graphics != 2002) fail("graphics %u.%02u: only 20.01 and 20.02 are prepared here", id.graphics / 100, id.graphics % 100);
     constexpr uint32_t k64 = 64 << 10;
     tables_ = align(uint32_t(bytes_.size()), k64);
@@ -109,8 +110,14 @@ Guc::Guc(Bus &bus, const Identity &id, const Details &details, const std::vector
         pool_ = extra_ + kExtra;
         size_ = pool_ + kPool;
     }
-    if (kVram + size_ > details.usable) fail("the VRAM is too small for the GuC");
-    awake_ = std::make_unique<Awake>(bus_, work_);
+    if (vram() + size_ > details.usable) fail("the VRAM is too small for the GuC");
+    awake_ = std::make_unique<Awake>(bus_, work_ && !video_);
+    if (!video_) return;
+    const uint32_t there = bus_.rd32(GT_VEBOX_VDBOX_DISABLE); // read_media_fuses: a bit for each that is there
+    for (uint32_t i = 0; i < 8; i++)
+        if (there >> i & 1) awake_->wake(0xa540 + i * 4, 0xd50 + i * 4); // FORCEWAKE_MEDIA_VDBOX
+    for (uint32_t i = 0; i < 4; i++)
+        if (there >> (16 + i) & 1) awake_->wake(0xa560 + i * 4, 0xd70 + i * 4); // FORCEWAKE_MEDIA_VEBOX
 }
 Guc::~Guc() {
     try {
@@ -126,15 +133,19 @@ void Guc::reset() { // xe_guc_reset
 }
 
 void Guc::caches() { // xe_pat_init, xe_gt_enable_host_l2_vram, xe_mocs_init
+    const auto write = [&](auto &all) {
+        for (uint32_t i = 0; i < (first_ ? 28 : std::size(kPat)); i++) all.wr32(pat_register(i), kPat[i]);
+        all.wr32(PAT_ATS, pat(0, 0, 0, 0, 3, 3));
+        all.wr32(PAT_PTA, pat(0, 0, 0, 0, 3, 0));
+        for (uint32_t i = 0; i < 16; i++) all.wr32(XEHP_GLOBAL_MOCS + i * 4, kMocs[std::min(i, 4u)]);
+    };
+    if (video_) return write(bus_); // it has each only once
     Steered all(bus_);
-    for (uint32_t i = 0; i < (first_ ? 28 : std::size(kPat)); i++) all.wr32(pat_register(i), kPat[i]);
-    all.wr32(PAT_ATS, pat(0, 0, 0, 0, 3, 3));
-    all.wr32(PAT_PTA, pat(0, 0, 0, 0, 3, 0));
+    write(all);
     if (first_) { // Wa_16023588340. It also leaves L3 class 3 out of the table above
         all.wr32(XE2_GAMREQSTRM_CTRL, all.rd32(XE2_GAMREQSTRM_CTRL) | CG_DIS_CNTLBUS);
         all.wr32(XEHPC_L3CLOS_MASK_3, 0xf);
     }
-    for (uint32_t i = 0; i < 16; i++) all.wr32(XEHP_GLOBAL_MOCS + i * 4, kMocs[std::min(i, 4u)]);
 }
 
 // xe_wopcm_init: the part of the card's protected memory that the GuC runs from. It stays as it is until the card's next reset,
@@ -157,7 +168,7 @@ void Guc::reserve() {
 
 void Guc::map(bool on) { // xelpg_ggtt_pte_flags with index 2, xe_ggtt_set_pte_and_flush, xe_ggtt_invalidate
     for (uint32_t at = 0; at < size_; at += kPage) {
-        bus_.wr64(kGgttEntries + (kGgtt + at) / kPage * 8, on ? (kVram + at) | XE_PAGE_PRESENT | XE_GGTT_PTE_DM | XELPG_GGTT_PTE_PAT1 : 0);
+        bus_.wr64(kGgttEntries + (ggtt() + at) / kPage * 8, on ? (vram() + at) | XE_PAGE_PRESENT | XE_GGTT_PTE_DM | XELPG_GGTT_PTE_PAT1 : 0);
         if (first_ && at / kPage % 1000 == 999) bus_.wr32(GMD_ID, 0); // Wa_22019338487: waits for the writes before it
     }
     if (first_) bus_.wr32(GMD_ID, 0);
@@ -171,28 +182,28 @@ void Guc::put(uint32_t at, const void *data, size_t bytes) {
     for (size_t i = 0; i < bytes; i += 4) {
         uint32_t v = 0;
         memcpy(&v, static_cast<const uint8_t *>(data) + i, std::min<size_t>(4, bytes - i));
-        bus_.set_vram32(kVram + at + i, v);
+        bus_.set_vram32(vram() + at + i, v);
     }
 }
 
 void Guc::fill() { // xe_guc_ads_populate_minimal
     put(0, bytes_.data(), bytes_.size());
-    for (uint32_t at = tables_; at < (work_ ? pool_ : size_); at += 4) bus_.set_vram32(kVram + at, 0);
+    for (uint32_t at = tables_; at < (work_ ? pool_ : size_); at += 4) bus_.set_vram32(vram() + at, 0);
     Tables t{};
     t.policies.promoteTime = 500000; // GLOBAL_POLICY_DEFAULT_DPC_PROMOTE_TIME_US
     t.policies.workItems = 15;       // GLOBAL_POLICY_MAX_NUM_WI
     t.policies.valid = 1;
     memset(t.system.engines, 32, sizeof t.system.engines); // none
-    t.ads.policies = kGgtt + tables_ + uint32_t(offsetof(Tables, policies));
-    t.ads.system = kGgtt + tables_ + uint32_t(offsetof(Tables, system));
-    t.ads.privateData = kGgtt + private_;
+    t.ads.policies = ggtt() + tables_ + uint32_t(offsetof(Tables, policies));
+    t.ads.system = ggtt() + tables_ + uint32_t(offsetof(Tables, system));
+    t.ads.privateData = ggtt() + private_;
     if (work_) work_tables(t);
     put(tables_, &t, sizeof t);
     for (size_t i = 0; i + 4 <= bytes_.size(); i += 4) {
         uint32_t want;
         memcpy(&want, &bytes_[i], 4);
-        const uint32_t got = bus_.vram32(kVram + i);
-        if (got != want) fail("the VRAM doesn't keep what is written: 0x%08x instead of 0x%08x at 0x%llx", got, want, (unsigned long long)(kVram + i));
+        const uint32_t got = bus_.vram32(vram() + i);
+        if (got != want) fail("the VRAM doesn't keep what is written: 0x%08x instead of 0x%08x at 0x%llx", got, want, (unsigned long long)(vram() + i));
     }
 }
 
@@ -207,7 +218,7 @@ void Guc::start() {
     if (work_) work_engines();
 
     // xe_guc_pc_raise_unslice: at its slowest the start takes much longer. 128 * 50 / 3 MHz is BMG_MERT_FREQ_CAP (Wa_22019338487)
-    const uint32_t fastest = std::min(bus_.rd32(MTL_RP_STATE_CAP) & 0x1ff, first_ ? 128u : 0x1ffu);
+    const uint32_t fastest = std::min(bus_.rd32(video_ ? MTL_MEDIAP_STATE_CAP : MTL_RP_STATE_CAP) & 0x1ff, first_ ? 128u : 0x1ffu);
     bus_.wr32(RP_CONTROL, RPSWCTL_ENABLE);
     bus_.wr32(RPNSWREQ, fastest << 23);
     bus_.delay_us(200);
@@ -215,13 +226,13 @@ void Guc::start() {
 
     // guc_init_params, guc_write_params
     uint32_t params[15] = {}; // the first stays 0
-    params[1] = 1 | 1 << 1 | 1 << 2 | (kCrashLog / kPage - 1) << 4 | (kDebugLog / kPage - 1) << 6 | (kCaptureLog / (1 << 20) - 1) << 10 | (kGgtt + log_);
+    params[1] = 1 | 1 << 1 | 1 << 2 | (kCrashLog / kPage - 1) << 4 | (kDebugLog / kPage - 1) << 6 | (kCaptureLog / (1 << 20) - 1) << 10 | (ggtt() + log_);
     if (work_) {
         params[2] = computeMask_ ? 1 << 11 : 0; // GUC_WA_DUAL_QUEUE
         params[3] = 1 << 2 | 1 << 4;            // GUC_CTL_ENABLE_SLPC (without it, it refuses Clocks' messages), GUC_CTL_ENABLE_LITE_RESTORE
     }
     params[4] = 1 << 6; // GUC_LOG_DISABLED
-    params[5] = (kGgtt + tables_) / kPage << 1;
+    params[5] = (ggtt() + tables_) / kPage << 1;
     params[6] = device_;
     for (uint32_t i = 0; i < std::size(params); i++) bus_.wr32(SOFT_SCRATCH + i * 4, params[i]);
 
@@ -232,9 +243,9 @@ void Guc::start() {
 
     // guc_xfer_rsa, uc_fw_xfer
     if (file_.keySize <= 256) fail("the GuC file's key has only %u bytes", file_.keySize);
-    bus_.wr32(UOS_RSA_SCRATCH, kGgtt + file_.keyAt);
+    bus_.wr32(UOS_RSA_SCRATCH, ggtt() + file_.keyAt);
     const uint64_t begin = bus_.now_us();
-    bus_.wr32(DMA_ADDR_0_LOW, kGgtt);
+    bus_.wr32(DMA_ADDR_0_LOW, ggtt());
     bus_.wr32(DMA_ADDR_0_HIGH, DMA_ADDRESS_SPACE_GGTT);
     bus_.wr32(DMA_ADDR_1_LOW, 0x2000);
     bus_.wr32(DMA_ADDR_1_HIGH, DMA_ADDRESS_SPACE_WOPCM);
@@ -272,15 +283,16 @@ void Guc::stop() {
 }
 
 uint32_t Guc::ask(const std::vector<uint32_t> &request) { // xe_guc_mmio_send_recv
+    const uint32_t flag = video_ ? MED_VF_SW_FLAG : VF_SW_FLAG;
     for (int tries = 0; tries < 10; tries++) {
-        for (uint32_t i = 0; i < request.size(); i++) bus_.wr32(VF_SW_FLAG + i * 4, request[i]);
-        bus_.rd32(VF_SW_FLAG + 3 * 4);
-        bus_.wr32(GUC_HOST_INTERRUPT, 0);
+        for (uint32_t i = 0; i < request.size(); i++) bus_.wr32(flag + i * 4, request[i]);
+        bus_.rd32(flag + 3 * 4);
+        bus_.wr32(video_ ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT, 0);
         uint32_t a = 0;
         const auto type = [&] { return a >> 28 & 7; };
-        if (!wait(bus_, 50000, [&] { return (a = bus_.rd32(VF_SW_FLAG)) >> 31; })) fail("the GuC doesn't answer request 0x%x (0x%08x)", request[0], a);
+        if (!wait(bus_, 50000, [&] { return (a = bus_.rd32(flag)) >> 31; })) fail("the GuC doesn't answer request 0x%x (0x%08x)", request[0], a);
         if (type() == 3) // busy
-            wait(bus_, 1000000, [&] { a = bus_.rd32(VF_SW_FLAG); return type() != 3; });
+            wait(bus_, 1000000, [&] { a = bus_.rd32(flag); return type() != 3; });
         if (!(a >> 31)) fail("the GuC's answer to request 0x%x makes no sense (0x%08x)", request[0], a);
         if (type() == 7) return a & 0xfffffff;
         if (type() == 6) fail("the GuC refuses request 0x%x: error 0x%x, hint 0x%x", request[0], a & 0xffff, a >> 16 & 0xfff);
@@ -293,9 +305,9 @@ std::vector<uint32_t> Guc::ask_hardware() { // xe_guc_hwconfig_init
     constexpr uint32_t kGetHwconfig = 0x4100;
     const uint32_t bytes = ask({kGetHwconfig, 0, 0, 0});
     if (!bytes || bytes > kAnswer || bytes % 4) fail("the GuC's table has %u bytes", bytes);
-    ask({kGetHwconfig, kGgtt + answer_, 0, bytes});
+    ask({kGetHwconfig, ggtt() + answer_, 0, bytes});
     std::vector<uint32_t> words(bytes / 4);
-    for (size_t i = 0; i < words.size(); i++) words[i] = bus_.vram32(kVram + answer_ + i * 4);
+    for (size_t i = 0; i < words.size(); i++) words[i] = bus_.vram32(vram() + answer_ + i * 4);
     for (size_t i = 0; i < words.size();) { // whole entries only
         if (i + 2 > words.size() || words[i + 1] > words.size() - i - 2) fail("the GuC's table is cut short or wasn't written");
         i += 2 + words[i + 1];

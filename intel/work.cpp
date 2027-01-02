@@ -23,8 +23,7 @@ constexpr uint32_t kFaults = 0x40000, kFaultBytes = 64 << 10;
 constexpr uint32_t kHead = 0, kTail = 4, kState = 8; // guc_ct_buffer_desc
 
 constexpr uint32_t GDRST = 0x941c, GRDOM_FULL = 1;
-constexpr uint32_t GUC_HOST_INTERRUPT = 0x1901f0;
-constexpr uint32_t XEHP_FUSE4 = 0x9114;
+constexpr uint32_t XEHP_FUSE4 = 0x9114, GT_VEBOX_VDBOX_DISABLE = 0x9140;
 constexpr uint32_t RCU_MODE = 0x14800, CCS_MODE = 0x14804;
 // of an engine
 constexpr uint32_t RING_TAIL = 0x30, RING_HEAD = 0x34, RING_PSMI_CTL = 0x50, RING_IPEHR = 0x68, RING_ACTHD = 0x74, RING_HWS_PGA = 0x80;
@@ -32,7 +31,7 @@ constexpr uint32_t RING_HWSTAM = 0x98, RING_MI_MODE = 0x9c, RING_IMR = 0xa8, RIN
 constexpr uint32_t CSFE_CHICKEN1 = 0xd4, RING_MODE = 0x29c, STOP_RING = 1 << 8;
 
 // GuC classes
-constexpr uint32_t kRender = 0, kCopy = 3, kCompute = 4;
+constexpr uint32_t kRender = 0, kVideo = 1, kEnhance = 2, kCopy = 3, kCompute = 4;
 
 // xe_wa.c and xe_tuning.c. A masked register takes the bits that change in its upper half; others are read first. The steered
 // ones exist once per Xe core or L3 bank.
@@ -46,6 +45,10 @@ constexpr Setting kGraphics[] = { // gt_tunings
     {0xb108, 1 << 28, 1 << 28, false, true},         // L3SQCREG3
     {0xb104, 1 << 20, 1 << 20, false, true},         // L3SQCREG2
     {0x4148, 0, 0xf, false, true},                   // STATELESS_COMPRESSION_CTRL
+};
+constexpr Setting kVideoPart[] = { // and gt_was: 14020316580
+    {0x4148, 0, 0xf, false, false},
+    {0xa210, 0, 3u << 3 | 3u << 7, false, false}, // POWERGATE_ENABLE: video engines 0 and 2 keep their power
 };
 constexpr Setting kGraphicsFirst = {0xb0c8, 0x11111 << 12, 0xfffffu << 12, false, true}; // LSN_VC_REG2, Wa_16025250150
 constexpr Setting kCores[] = { // engine_was for the first render or compute engine, engine_tunings
@@ -63,6 +66,15 @@ constexpr Setting kCoresFirst = {0xe7c8, 1 << 26, 1 << 26, false, true}; // Wa_1
 
 std::vector<Setting> settings(const Engine &e, bool first, uint32_t computeEngines) {
     const uint32_t reads = e.kind == kCompute ? 4 : 3; // MOCS: compute may read through the cache
+    if (e.kind == kVideo || e.kind == kEnhance) { // 16021639441, 16023105232, 16021867713, 14019449301
+        std::vector<Setting> list = {
+            {e.base + RING_CMD_CCTL, 3 << 8 | reads << 1, 0x3f7e, true, false},
+            {e.base + CSFE_CHICKEN1, 1 << 15 | 1 << 14, 1 << 15 | 1 << 14, true, false},
+            {e.base + RING_PSMI_CTL, 1 << 12, 1 << 12, true, false},
+        };
+        if (e.kind == kVideo) list.push_back({e.base + 0x3f1c, 1 << 3, 1 << 3, false, false}), list.push_back({e.base + 0x3f08, 1 << 5, 1 << 5, false, false});
+        return list;
+    }
     std::vector<Setting> list = {
         {e.base + RING_CMD_CCTL, 3 << 8 | reads << 1, 0x3f7e, true, false},
         {e.base + CSFE_CHICKEN1, 1 << 15 | 1 << 14 | 1 << 7, 1 << 15 | 1 << 14 | 1 << 7, true, false},
@@ -140,15 +152,25 @@ void Guc::reset_all() { // do_gt_reset: all engines and the GuC, not the card
 
 void Guc::work_tables(Tables &t) { // xe_guc_ads_populate
     // engine_infos, read_compute_fuses_from_reg
-    computeMask_ = bus_.rd32(XEHP_FUSE4) >> 16 & 0xf;
-    engines_ = {{"render", kRender, 0, 0, 0x2000, 4}, {"copy 0", kCopy, 0, 0, 0x22000, 2}, {"copy 8", kCopy, 8, 1, 0x3ee000, 2}};
+    engines_.clear();
+    computeMask_ = video_ ? 0 : bus_.rd32(XEHP_FUSE4) >> 16 & 0xf;
+    if (video_) {
+        static constexpr const char *decode[] = {"video 0", "video 1", "video 2", "video 3", "video 4", "video 5", "video 6", "video 7"};
+        static constexpr const char *enhance[] = {"video enhancement 0", "video enhancement 1", "video enhancement 2", "video enhancement 3"};
+        const uint32_t there = bus_.rd32(GT_VEBOX_VDBOX_DISABLE);
+        for (uint32_t i = 0, n = 0; i < 8; i++)
+            if (there >> i & 1) engines_.push_back({decode[i], kVideo, i, n++, 0x1c0000 + i / 2 * 0x10000 + i % 2 * 0x4000, 2});
+        for (uint32_t i = 0, n = 0; i < 4; i++)
+            if (there >> (16 + i) & 1) engines_.push_back({enhance[i], kEnhance, i, n++, 0x1c8000 + i * 0x10000, 2});
+        if (engines_.empty() || engines_[0].kind != kVideo) fail("the card has no video engine (0x%08x)", there);
+    } else engines_ = {{"render", kRender, 0, 0, 0x2000, 4}, {"copy 0", kCopy, 0, 0, 0x22000, 2}, {"copy 8", kCopy, 8, 1, 0x3ee000, 2}};
     constexpr uint32_t bases[] = {0x1a000, 0x1c000, 0x1e000, 0x26000};
     static constexpr const char *names[] = {"compute 0", "compute 1", "compute 2", "compute 3"};
     uint32_t logical = 0;
     for (uint32_t i = 0; i < 4; i++)
         if (computeMask_ >> i & 1) engines_.push_back({names[i], kCompute, i, logical++, bases[i], 3});
 
-    const uint32_t extra = kGgtt + extra_;
+    const uint32_t extra = ggtt() + extra_;
     uint32_t at = extra_ + kRegisters, golden = extra + kGolden;
     for (const Engine &e : engines_) {
         t.system.enabled[e.kind] |= 1u << e.instance;
@@ -165,7 +187,7 @@ void Guc::work_tables(Tables &t) { // xe_guc_ads_populate
             list.push_back({RCU_MODE, 0, 0, true, false});
             if (logical > 1) list.push_back({CCS_MODE, 0, 0, true, false});
         }
-        t.ads.registers[e.kind][e.instance] = {kGgtt + at, uint16_t(list.size()), 0};
+        t.ads.registers[e.kind][e.instance] = {ggtt() + at, uint16_t(list.size()), 0};
         for (const Setting &s : list) { // guc_mmio_reg. Core 0 stands for all: group and instance are 0
             const uint32_t entry[4] = {s.reg, 0, uint32_t(s.masked) | uint32_t(s.steered) << 1, 0};
             put(at, entry, sizeof entry);
@@ -178,8 +200,8 @@ void Guc::work_tables(Tables &t) { // xe_guc_ads_populate
     for (uint32_t &g : t.ads.captureGlobal) g = extra + kNoCapture;
 
     std::vector<uint32_t> keys; // guc_waklv_init
-    if (first_) keys = {0x9005u << 16, 0x9007u << 16};
-    keys.push_back(0x9009u << 16); // GUC_WORKAROUND_KLV_ID_BACK_TO_BACK_RCS_ENGINE_RESET
+    if (first_ && !video_) keys = {0x9005u << 16, 0x9007u << 16};
+    if (!video_) keys.push_back(0x9009u << 16); // GUC_WORKAROUND_KLV_ID_BACK_TO_BACK_RCS_ENGINE_RESET
     keys.push_back(0x900bu << 16); // GUC_WA_KLV_RESET_BB_STACK_PTR_ON_VF_SWITCH
     put(extra_ + kWorkarounds, keys.data(), keys.size() * 4);
     t.ads.workaroundsLow = extra + kWorkarounds;
@@ -187,21 +209,24 @@ void Guc::work_tables(Tables &t) { // xe_guc_ads_populate
 
     t.faults.timeout = ~0ull; // guc_um_init_params
     for (uint32_t i = 0; i < 3; i++) {
-        t.faults.queues[i].vram = kVram + extra_ + kFaults + i * kFaultBytes;
+        t.faults.queues[i].vram = vram() + extra_ + kFaults + i * kFaultBytes;
         t.faults.queues[i].ggtt = extra + kFaults + i * kFaultBytes;
         t.faults.queues[i].size = kFaultBytes;
     }
-    t.ads.faultQueues = kGgtt + tables_ + uint32_t(offsetof(Tables, faults));
+    t.ads.faultQueues = ggtt() + tables_ + uint32_t(offsetof(Tables, faults));
     taken_ = pool_;
 }
 
 void Guc::work_engines() { // xe_reg_sr_apply_mmio, xe_hw_engine_enable_ring
-    for (const Setting &s : kGraphics) apply(bus_, s);
-    if (first_) apply(bus_, kGraphicsFirst);
+    if (video_)
+        for (const Setting &s : kVideoPart) apply(bus_, s);
+    else
+        for (const Setting &s : kGraphics) apply(bus_, s);
+    if (first_ && !video_) apply(bus_, kGraphicsFirst);
     for (const Engine &e : engines_) {
         if (e.kind == kCompute) bus_.wr32(RCU_MODE, 1 << 16 | 1); // RCU_MODE_CCS_ENABLE
         bus_.wr32(e.base + RING_HWSTAM, ~0u);
-        bus_.wr32(e.base + RING_HWS_PGA, kGgtt + take(kPage));
+        bus_.wr32(e.base + RING_HWS_PGA, ggtt() + take(kPage));
         bus_.wr32(e.base + RING_MODE, 1 << 19 | 1 << 3); // GFX_DISABLE_LEGACY_MODE
         bus_.wr32(e.base + RING_MI_MODE, STOP_RING << 16);
         bus_.rd32(e.base + RING_MI_MODE);
@@ -221,7 +246,7 @@ void Guc::work_settings() { // do_gt_restart, __xe_gt_apply_ccs_mode
 
 void Guc::work_connect() { // xe_guc_ct_enable, xe_guc_self_cfg
     sendTail_ = receiveHead_ = fence_ = 0;
-    const uint32_t extra = kGgtt + extra_;
+    const uint32_t extra = ggtt() + extra_;
     const auto tell = [&](uint32_t key, uint32_t words, uint32_t value) {
         if (ask({0x508, key << 16 | words, value, 0}) != 1) fail("the GuC doesn't take setting 0x%x", key);
     };
@@ -275,7 +300,7 @@ void Guc::tell(const std::vector<uint32_t> &action) { // h2g_write
     sendTail_ = (sendTail_ + words) % room;
     set_word(state + kTail, sendTail_);
     word(state + kTail);
-    bus_.wr32(GUC_HOST_INTERRUPT, 0);
+    bus_.wr32(video_ ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT, 0);
 }
 
 std::vector<uint32_t> Guc::message() { // g2h_read. Empty: there is none
@@ -335,7 +360,7 @@ constexpr uint64_t kPresent = 1 | 1 << 1, kTable = kPresent | 1 << 3 | 1 << 4; /
 constexpr uint64_t kInVram = 1 << 11, kAtomics = 1 << 10 /* XE_USM_PPGTT_PTE_AE */, kLarge = 1 << 7, kAddress = 0xffffffffff000;
 }
 Space::Space(Guc &guc) : guc_(guc), root_(guc.take(kPage)) {}
-uint64_t Space::root() const { return (Guc::kVram + root_) | kTable; }
+uint64_t Space::root() const { return (guc_.vram() + root_) | kTable; }
 
 void Space::map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache) { write(address, vram, bytes, cache, false); }
 void Space::write(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache, bool again) { // xe_pt.c, xelp_pte_encode_addr
@@ -350,11 +375,11 @@ void Space::write(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cach
             uint64_t v = uint64_t(guc_.word(at + 4)) << 32 | guc_.word(at);
             if (v && v & kLarge && level == 1) fail("0x%llx is mapped already", (unsigned long long)address);
             if (!v) {
-                v = (Guc::kVram + guc_.take(kPage)) | kTable;
+                v = (guc_.vram() + guc_.take(kPage)) | kTable;
                 guc_.set_word(at + 4, uint32_t(v >> 32));
                 guc_.set_word(at, uint32_t(v));
             }
-            table = uint32_t((v & kAddress) - Guc::kVram);
+            table = uint32_t((v & kAddress) - guc_.vram());
         }
         const uint32_t at = entry(table, address >> (large ? 21 : 12));
         if (!again && guc_.word(at)) fail("0x%llx is mapped already", (unsigned long long)address);
@@ -375,7 +400,7 @@ Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space, ui
     std::vector<uint32_t> image(kPage / 4);
     registers(image, engine_);
     image[CTX_CONTEXT_CONTROL] = 9 << 16 | 9; // INHIBIT_SYN_CTX_SWITCH, and ENGINE_CTX_RESTORE_INHIBIT as the rest of the context is empty
-    image[CTX_RING_START] = Guc::kGgtt + ring_;
+    image[CTX_RING_START] = guc.ggtt() + ring_;
     image[CTX_RING_CTL] = (kRing - kPage) | 1;
     image[CTX_ASID] = space.number();
     image[CTX_PDP0_UDW] = uint32_t(space.root() >> 32);
@@ -384,7 +409,7 @@ Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space, ui
     for (uint32_t i = 0; i < image.size(); i++) guc_.set_word(context_ + kPage + i * 4, image[i]);
     emit({MI_ARB_ON_OFF | 1, 0});
 
-    const uint32_t descriptor = (Guc::kGgtt + context_) | 1 | 3 << 3 | 1 << 8; // LRC_VALID, LRC_LEGACY_64B_CONTEXT, LRC_PRIVILEGE: uses the space
+    const uint32_t descriptor = (guc.ggtt() + context_) | 1 | 3 << 3 | 1 << 8; // LRC_VALID, LRC_LEGACY_64B_CONTEXT, LRC_PRIVILEGE: uses the space
     guc_.tell({0x4502, 1, id_, engine_.kind, 1u << engine_.logical, 0, 0, 0, 0, 0, descriptor, 0});
     // init_policies: priority normal, 1 ms at a time, 640 ms to give way, the high clock for short jobs (SLPC_CTX_FREQ_REQ_IS_COMPUTE)
     guc_.tell({0x100b, id_, 0x2003u << 16 | 1, 2, 0x2001u << 16 | 1, 1000, 0x2002u << 16 | 1, 640000, 0x2005u << 16 | 1, 1u << 28});
@@ -420,11 +445,11 @@ void Queue::emit(const std::vector<uint32_t> &words) {
 
 void Queue::submit(uint64_t batch) {
     if (count_ - guc_.word(context_ + kDone) >= 64) fail("too many jobs at once"); // of at most 256 bytes each
-    const uint32_t done = Guc::kGgtt + context_ + kDone, started = Guc::kGgtt + context_ + kStarted, n = ++count_;
+    const uint32_t done = guc_.ggtt() + context_ + kDone, started = guc_.ggtt() + context_ + kStarted, n = ++count_;
     std::vector<uint32_t> w;
     const auto add = [&](std::initializer_list<uint32_t> more) { w.insert(w.end(), more); };
     const uint32_t low = uint32_t(batch), high = uint32_t(batch >> 32);
-    if (engine_.kind == kCopy) { // __emit_job_gen12_copy
+    if (engine_.kind != kRender && engine_.kind != kCompute) { // __emit_job_gen12_copy, _video
         add({MI_ARB_CHECK | 1 << 8 | 1});
         add({MI_FLUSH_DW | 1 << 18 | 1 << 14 | 2, started | 1 << 2, 0, n}); // MI_INVALIDATE_TLB
         add({MI_ARB_CHECK | 1 << 8});
@@ -476,7 +501,7 @@ void Queue::wait(uint32_t us) {
 
 // ---- clocks ----
 
-constexpr uint32_t MTL_RP_STATE_CAP = 0x138000, MTL_MIRROR_TARGET_WP1 = 0xc60;
+constexpr uint32_t MTL_RP_STATE_CAP = 0x138000, MTL_MEDIAP_STATE_CAP = 0x138020, MTL_MIRROR_TARGET_WP1 = 0xc60;
 static uint32_t megahertz(uint32_t ratio) { return (ratio * 50 + 1) / 3; } // decode_freq
 
 uint32_t Clocks::now(Bus &bus) { return megahertz(bus.rd32(MTL_MIRROR_TARGET_WP1) & 0x1ff); }
@@ -484,7 +509,7 @@ uint32_t Clocks::now(Bus &bus) { return megahertz(bus.rd32(MTL_MIRROR_TARGET_WP1
 Clocks::Clocks(Guc &guc) { // xe_guc_pc_start
     constexpr uint32_t kBytes = 8192, kState = 4, kFrequencies = 132; // slpc_shared_data
     constexpr uint32_t kReset = 0, kQuery = 5, kSet = 6, kMinimum = 6, kMaximum = 7, kStrategies = 26, kIgnoreEfficient = 28;
-    const uint32_t fused = guc.bus().rd32(MTL_RP_STATE_CAP), shared = guc.take(kBytes);
+    const uint32_t fused = guc.bus().rd32(guc.video() ? MTL_MEDIAP_STATE_CAP : MTL_RP_STATE_CAP), shared = guc.take(kBytes);
     const uint32_t most = megahertz(fused & 0x1ff), least = megahertz(fused >> 16 & 0x1ff);
     if (!least || least > most) fail("the card's clocks make no sense: %u to %u MHz", least, most);
     const auto event = [&](uint32_t id, uint32_t a, uint32_t b) { guc.tell({0x3003, id << 8 | 2, a, b}); };
@@ -497,13 +522,14 @@ Clocks::Clocks(Guc &guc) { // xe_guc_pc_start
     };
     guc.set_word(shared, kBytes);
     guc.word(shared);
-    event(kReset, Guc::kGgtt + shared, 0);
+    event(kReset, guc.ggtt() + shared, 0);
     until("control the clocks", [&] { return guc.word(shared + kState) == 3; });
-    event(kQuery, Guc::kGgtt + shared, 0);
+    event(kQuery, guc.ggtt() + shared, 0);
     until("say its clocks", [&] { return guc.word(shared + kFrequencies) & 0xff; });
     const uint32_t is = guc.word(shared + kFrequencies);
     lowest = megahertz(is >> 8 & 0xff), highest = megahertz(is & 0xff);
     if (highest > most) event(kSet, kMaximum, highest = most); // more would be overclocking
+    if (guc.video()) return;
     const uint32_t low = std::min(std::max(lowest, 1200u), most); // Wa_14022085890. Linux 7.0 does it on the B70 too
     if (low != lowest) {
         event(kSet, kIgnoreEfficient, 1);
@@ -522,10 +548,10 @@ std::vector<std::string> first_jobs(Guc &guc) {
     constexpr uint32_t XY_FAST_COPY_BLT = 2u << 29 | 0x42 << 22, kLinear32 = 3 << 24, kTile4 = 3u << 30, kMocs = 3 << 20;
     Space space(guc);
     const uint32_t commands = guc.take(kPage + Queue::kAhead), numbers = guc.take(kPage), from = guc.take(kBytes), to = guc.take(kBytes);
-    space.map(kCommands, Guc::kVram + commands, kPage + Queue::kAhead);
-    space.map(kNumbers, Guc::kVram + numbers, kPage);
-    space.map(kFrom, Guc::kVram + from, kBytes);
-    space.map(kTo, Guc::kVram + to, kBytes);
+    space.map(kCommands, guc.vram() + commands, kPage + Queue::kAhead);
+    space.map(kNumbers, guc.vram() + numbers, kPage);
+    space.map(kFrom, guc.vram() + from, kBytes);
+    space.map(kTo, guc.vram() + to, kBytes);
     const auto pattern = [](uint32_t i, uint32_t salt) { return (i + salt) * 0x9e3779b1u; };
     std::vector<std::string> lines;
     for (uint32_t k = 0; k < guc.engines().size(); k++) {

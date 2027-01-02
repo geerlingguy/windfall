@@ -112,6 +112,7 @@ struct GucCard : Card {
     std::map<uint32_t, uint32_t> set;  // steered and GuC registers that were written
     std::vector<uint32_t> table{1, 1, 5, 2, 1, 20, 70, 2, 7, 8};
     bool larger = false; // graphics 20.02, 32 GiB
+    bool video = false;  // this is the video part, behind a VideoCard
     bool flushed = false, running = false, copied = false;
     int starts = 0, polls = 0, busy = 0, unflushed = 0;
     explicit GucCard(const std::vector<uint8_t> &f, Fault x = None) : fault(x), file(f) {
@@ -141,8 +142,9 @@ struct GucCard : Card {
     uint32_t &word(uint64_t at) {
         if (at >= details() - (4ull << 20) && at < 32ull << 30 && !(at & 3)) return top[at];
         if (at >= 128ull << 20 && at < 130ull << 20 && !(at & 3)) return top[at]; // pictures
-        check(at >= 64ull << 20 && at < 96ull << 20 && !(at & 3), "a VRAM address");
-        return vram[(at - (64ull << 20)) / 4];
+        const uint64_t from = (video ? 96ull : 64ull) << 20;
+        check(at >= from && at < from + (32ull << 20) && !(at & 3), "a VRAM address");
+        return vram[(at - from) / 4];
     }
     uint64_t details() const { return (12ull << 30) - (88ull << 20); }
     uint32_t file32(uint32_t at) const {
@@ -177,7 +179,7 @@ struct GucCard : Card {
         if (r == 0xa188 || r == 0xfd0 || r == 0xfd4) return Card::wr32(r, v);
         check(awake, "a write while the card sleeps");
         if (steeredRegister(r)) {
-            check(locked && steered, "a steered register was written without the selector");
+            check(video || (locked && steered), "a steered register was written without the selector");
             set[r] = v;
         } else if (r == 0xd8c) {
             check(v == 0, "GMD_ID");
@@ -240,7 +242,7 @@ struct GucCard : Card {
         for (uint32_t at = 0; at < 384; at += 4) check(guc32(set[0xc200] + at) == file32(128 + code + at), "the key as the GuC sees it");
         check((regs[0xc050] & ~0xfffu) >= 128 + code + 0x6000, "the protected memory is too small");
         // the parameters
-        check(set[0xc180] == 0 && set[0xc188] == (works() ? 0x800u : 0) && set[0xc18c] == (works() ? 20u : 0) && set[0xc190] == 64 && set[0xc198] == 0xe20b0000, "parameters");
+        check(set[0xc180] == 0 && set[0xc188] == (works() && !video ? 0x800u : 0) && set[0xc18c] == (works() ? 20u : 0) && set[0xc190] == 64 && set[0xc198] == 0xe20b0000, "parameters");
         const uint32_t log = set[0xc184];
         check((log & 0xfff) == (7 | 3 << 4 | 15 << 6), "the log's sizes");
         for (uint32_t at = 0; at < 4096 + (16 << 10) + (64 << 10) + (1 << 20); at += 4096) check(guc32((log & ~0xfffu) + at) == 0, "the log");
@@ -348,7 +350,7 @@ struct WorkCard final : GucCard {
     explicit WorkCard(const std::vector<uint8_t> &f, Trouble t = Fine) : GucCard(f), trouble(t) { regs[0x9114] = 0xfu << 16; }
     bool works() const override { return true; }
     static bool engine(uint32_t r) {
-        for (const uint32_t base : {0x2000u, 0x1a000u, 0x1c000u, 0x1e000u, 0x26000u, 0x22000u, 0x3ee000u})
+        for (const uint32_t base : {0x2000u, 0x1a000u, 0x1c000u, 0x1e000u, 0x26000u, 0x22000u, 0x3ee000u, 0x1c0000u, 0x1d0000u, 0x1c8000u})
             if (r >= base && r < base + 0x400) return true;
         return r == 0x14800 || r == 0x14804;
     }
@@ -356,6 +358,12 @@ struct WorkCard final : GucCard {
     static bool tuning(uint32_t r) { return r == 0xb158 || r == 0x8828 || r == 0xb108 || r == 0xb104 || r == 0x4148 || r == 0xb0c8; }
     uint32_t rd32(uint32_t r) override {
         if (r == 0xd84) return render;
+        if (video) {
+            if (r == 0x9140) return 1u << 16 | 5;
+            if (r == 0xd50 || r == 0xd58) return set[r - 0xd50 + 0xa540];
+            if (r == 0xd70) return set[0xa560];
+            if (r == 0x4148 || r == 0xa210 || (r >= 0x1c0000 && (r & 0x3fff) >= 0x3f00)) return r == 0xa210 && !set.contains(r) ? 0xffff : set[r];
+        }
         if (r == 0xc60) return controlled ? 168 : 24;
         if (engine(r)) {
             check(awake && render, "an engine's register was read while it sleeps");
@@ -368,7 +376,14 @@ struct WorkCard final : GucCard {
         return GucCard::rd32(r);
     }
     void wr32(uint32_t r, uint32_t v) override {
-        if (r == 0xa278) {
+        if (video && (r == 0xa540 || r == 0xa548 || r == 0xa560)) {
+            check(awake && (v == 0x10001 || v == 0x10000), "FORCEWAKE_MEDIA");
+            set[r] = v & 1;
+            render = set[0xa540] && set[0xa548] && set[0xa560];
+        } else if (video && (r == 0x4148 || r == 0xa210 || (r >= 0x1c0000 && (r & 0x3fff) >= 0x3f00))) {
+            set[r] = v;
+        } else if (r == 0xa278) {
+            check(!video, "the render engine of the video part");
             check(awake && (v == 0x10001 || v == 0x10000), "FORCEWAKE_RENDER");
             render = v & 1;
         } else if (r == 0x941c && v == 1) {
@@ -392,6 +407,12 @@ struct WorkCard final : GucCard {
         }
     }
     void check_engines(uint32_t ads, uint32_t system) override {
+        if (video) {
+            check(guc32(system) == 0x20202020 && guc32(system + 32) == 0x20200200 && guc32(system + 64) == 0x20202000 && guc32(system + 516) == 5 && guc32(system + 520) == 1 && !guc32(system + 512), "the video engines");
+            check(set[0xa210] == (0xffffu & ~0x198u) && set[0x1c3f1c] == 0 && set[0x1d029c] == 8, "the video engines' settings");
+            check(guc32(ads + 32 * 8 + 4) == 8 && guc32(ads + 34 * 8 + 4) == 8 && guc32(ads + 64 * 8 + 4) == 6, "the video engines' registers");
+            return;
+        }
         check(guc32(system) == 0x20202000 && guc32(system + 96) == 0x20200800 && guc32(system + 128) == 0x03020100, "the engines' numbers");
         check(guc32(system + 512) == 1 && guc32(system + 524) == 0x101 && guc32(system + 528) == 15 && guc32(system + 516) == 0, "the engines that are there");
         check(guc32(ads + 4116 + 64) == 4 * 4096 - 4096 - 384 && guc32(ads + 4116 + 64 + 12) == 2 * 4096 - 4096 - 384 && guc32(ads + 4116 + 64 + 16) == 3 * 4096 - 4096 - 384, "the contexts' sizes");
@@ -481,7 +502,7 @@ struct WorkCard final : GucCard {
             return;
         }
         if (action == 0x4502) {
-            check(m.size() == 12 && m[1] == 1 && !contexts.contains(m[2]) && (m[3] == 0 || m[3] == 3 || m[3] == 4) && m[11] == 0, "a context");
+            check(m.size() == 12 && m[1] == 1 && !contexts.contains(m[2]) && (m[3] == 0 || (video && m[3] < 3) || m[3] == 3 || m[3] == 4) && m[11] == 0, "a context");
             check((m[10] & 0xfff) == 0x119, "a context's descriptor");
             contexts[m[2]] = {m[3], m[4], m[10] & ~0xfffu, false, false};
             return;
@@ -531,14 +552,14 @@ struct WorkCard final : GucCard {
     }
     void run(uint32_t id, const Context &c) {
         const uint32_t image = c.at + 4096;
-        const uint32_t base = c.kind == 0 ? 0x2000 : c.kind == 3 ? (c.mask == 1 ? 0x22000 : 0x3ee000) : std::map<uint32_t, uint32_t>{{1, 0x1a000}, {2, 0x1c000}, {4, 0x1e000}, {8, 0x26000}}[c.mask];
+        const uint32_t base = c.kind == 1 ? (c.mask == 1 ? 0x1c0000 : 0x1d0000) : c.kind == 2 ? 0x1c8000 : c.kind == 0 ? 0x2000 : c.kind == 3 ? (c.mask == 1 ? 0x22000 : 0x3ee000) : std::map<uint32_t, uint32_t>{{1, 0x1a000}, {2, 0x1c000}, {4, 0x1e000}, {8, 0x26000}}[c.mask];
         check(base && cell(image + 4) == (0x11081000u | 29) && cell(image + 0x84) == (0x11081000u | 17), "a context's lists");
         check(cell(image + 8) == base + 0x244 && cell(image + 0xc) == 0x90009 && cell(image + 0x10) == base + 0x34 && cell(image + 0xc8) == base + 0x270, "a context's registers");
         check(cell(image + (c.kind == 0 ? 68 : c.kind == 3 ? 70 : 52) * 4) == 0x05000001, "the end of a context's list");
         if (c.kind == 3) check(cell(image + 65 * 4) == (0x11081000u | 3) && cell(image + 66 * 4) == base + 0x200, "a copy engine's list");
         if (c.kind == 0) check(cell(image + 54 * 4) == (0x11081000u | 3), "a render engine's list");
         check(cell(image + 0x71 * 4) == 1u << 24 && cell(image + 11 * 4) == 0x3001, "a context's settings");
-        check(set[base + 0xc4] == (c.kind == 4 ? 0x308u : 0x306u) && set[base + 0xd4] == 0xc080 && set[base + 0x50] == 0x1000, "an engine's settings");
+        check(set[base + 0xc4] == (c.kind == 4 ? 0x308u : 0x306u) && set[base + 0xd4] == (video ? 0xc000 : 0xc080) && set[base + 0x50] == 0x1000, "an engine's settings");
         check(set[0xe4f0] == 2 && set[0xe7cc] == 0x00049000 && set[0xe7c8] == (larger ? 0x00042000u : 0x04042000u) && set[0x14800] == 3 && set[0x14804] == 0, "the cores' settings");
         root = uint64_t(cell(image + 49 * 4)) << 32 | cell(image + 51 * 4);
         const uint32_t ring = cell(image + 9 * 4), tail = cell(image + 7 * 4);
@@ -552,7 +573,7 @@ struct WorkCard final : GucCard {
             if (w == 0 || w == 0x04000001) continue;
             if ((w & ~1u) == 0x02800100) continue; // parsing ahead
             if ((w & 0xff800000) == 0x13000000) {
-                check(c.kind == 3 && (w & 0x4003) == 0x4002, "a flush");
+                check(c.kind != 0 && c.kind != 4 && (w & 0x4003) == 0x4002, "a flush");
                 const uint32_t at = next();
                 check(at & 4 && next() == 0, "a flush's address");
                 if (w & 1 << 18) flushed = true;
@@ -810,6 +831,45 @@ struct WorkCard final : GucCard {
     }
 };
 
+// The video part as the card shows it: in front of a WorkCard, which knows the registers by their usual numbers
+struct VideoCard final : Bus {
+    explicit VideoCard(WorkCard &part) : part_(part) { part.video = true; }
+    static uint32_t at(uint32_t r) {
+        if (r >= 0x380000 && r < 0x3c0000) return r - 0x380000;
+        if (r >= 0x190310 && r < 0x190320) return r - 0x190310 + 0x190240;
+        if (r == 0x190304) return 0x1901f0;
+        if (r == 0x138020) return 0x138000;
+        check(r == 0x1901f8 || r == 0x13816c || (r >= 0x1c0000 && r < 0x200000), "a register that isn't the video part's");
+        return r;
+    }
+    uint32_t rd32(uint32_t r) override { return part_.rd32(at(r)); }
+    void wr32(uint32_t r, uint32_t v) override { part_.wr32(at(r), v); }
+    void wr64(uint32_t r, uint64_t v) override { part_.wr64(r, v); }
+    uint32_t vram32(uint64_t a) override { return part_.vram32(a); }
+    void set_vram32(uint64_t a, uint32_t v) override { part_.set_vram32(a, v); }
+    uint64_t now_us() override { return part_.now_us(); }
+    void delay_us(uint32_t us) override { part_.delay_us(us); }
+
+private:
+    WorkCard &part_;
+};
+static void video_tests(const std::vector<uint8_t> &file) {
+    WorkCard card(file);
+    card.enlarge();
+    const Identity id = identify(card);
+    const Details d = details(card, id);
+    VideoCard whole(card);
+    VideoBus part(whole);
+    Guc guc(part, id, d, file, 0xe20b, 0, Guc::Mode::Video);
+    for (int i = 1; i <= 2; i++) {
+        guc.start();
+        check(guc.engines().size() == 3 && first_jobs(guc).size() == 3 && card.jobs == i * 60, "the video engines' jobs");
+        const Clocks clocks(guc);
+        check(clocks.lowest < clocks.highest, "the video part's clocks");
+        guc.stop();
+    }
+}
+
 static void work_tests(const std::vector<uint8_t> &file) {
     for (const bool larger : {false, true}) {
         WorkCard card(file);
@@ -985,6 +1045,7 @@ int main(int argc, char **argv) {
         const GucFile real = parse_guc(b);
         guc_tests(b);
         work_tests(b);
+    video_tests(b);
         printf("%s: GuC %u.%u.%u\n", argv[1], real.major, real.minor, real.patch);
     }
     printf("PASS: simulated B580\n");
