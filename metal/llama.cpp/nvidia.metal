@@ -790,15 +790,47 @@ struct xmx_weights_iq3_s { // 110 bytes for 256
     }
 };
 
-// A threadgroup of 16 SIMD-groups multiplies XMX_M rows of src0 by XMX_N of src1, 32 values at a time. Here the weights are b, so
+// What a thread reads for 64 values of a row: 16 weights from k on and 16 from k + 32 on. k is a multiple of 64, or 16 more
+template<typename weights>
+struct xmx_twice {
+    weights w[2];
+    void fetch(device const char * row, int k) {
+        w[0].fetch(row, k);
+        w[1].fetch(row, k + 32);
+    }
+    uint4 get(int n, int h) const { return n ? w[1].get(h) : w[0].get(h); }
+};
+template<>
+struct xmx_twice<xmx_weights_q4_K> { // both are in the same words, and each block's head is read once
+    uint4 head, w;
+    short j;
+    void fetch(device const char * row, int k) {
+        device const uint4 * x = (device const uint4 *) (row + k/256*144);
+        j = k/32%8;
+        if (j == 0) {
+            head = x[0];
+        }
+        w = x[1 + j + k/16%2];
+    }
+    uint4 get(int n, int h) const {
+        xmx_weights_q4_K r;
+        r.w = w;
+        r.scales(head, j + n);
+        return r.get(h);
+    }
+};
+
+// A threadgroup of 32 SIMD-groups multiplies XMX_M rows of src0 by XMX_N of src1, 64 values at a time. Here the weights are b, so
 // that a sum's threads have neighbors in dst. Half of the SIMD-groups put weights into threadgroup memory as their readers want
-// them, 16 of a row in each thread, the others activations, 8 of two rows: each value is read four times. Each SIMD-group then
-// has 32 rows of each. Half of a thread's registers hold sums, so that there is no room for more at once.
-#define XMX_M 128
+// them, 2 times 16 of a row in each thread, the others activations, 4 of each of 4 rows: each value is read four times or eight.
+// A core looks up about one cache line per clock, so neighboring threads read neighboring bytes. Each SIMD-group then has 32 rows
+// of each. Half of a thread's registers hold sums, so that there is no room for more at once.
+#define XMX_M 256
 #define XMX_N 128
 #define XMX_ALL(X) X(0, 0) X(1, 0) X(2, 0) X(3, 0) X(0, 1) X(1, 1) X(2, 1) X(3, 1)
 #define XMX_ZERO(i, j) sum[j][i] = 0.0f;
 #define XMX_MADD(i, j) sum[j][i] = windfall_matmul8x16(sum[j][i], a[i], as_type<half4>(b[j].xy), as_type<half4>(b[j].zw));
+#define XMX_PAIR(v, a, b) as_type<uint>(half2(v.a, v.b))
 
 template<typename weights>
 kernel void kernel_mul_mm_xmx(
@@ -810,51 +842,49 @@ kernel void kernel_mul_mm_xmx(
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]]) {
-    // For each row two times 16 values, as pairs
-    threadgroup uint4 sb[XMX_M*4];
-    threadgroup uint4 sa[XMX_N*4];
+    // For each row four times 16 values, as pairs
+    threadgroup uint4 sb[XMX_M*8];
+    threadgroup uint2 sa[XMX_N*16];
 
-    const int l = tiisg, t = sgitg/2*32 + l;
+    const int l = tiisg, s = sgitg/2;
     const int im = tgpig.z, r0 = tgpig.y*XMX_M, r1 = tgpig.x*XMX_N;
     const int i12 = im%args.ne12, i13 = im/args.ne12;
     const bool weigh = sgitg%2 == 0;
-    const int tb = t%XMX_M, kb = t/XMX_M;                // which row of src0 and which 16 of each 32 values
-    const int ta = t%64, ka = t/64%2, ha = t/128;        // which row of src1, the other is 4 behind it, and which 8 of which 16
-    const int ya = ta/4*8 + ta%4;
+    const int tb = s*16 + l/2, kb = l%2;  // which row of src0 and which 16 of each 32 values
+    const int ta = s/2*16 + s%2*8 + l/16; // which row of src1. The others are 2, 4 and 6 behind it
 
     device const char * x = src0 + args.nb01*min(r0 + tb, args.ne0 - 1) + args.nb02*(i12/args.r2) + args.nb03*(i13/args.r3);
-    device const char * y = src1 + args.nb12*i12 + args.nb13*i13;
-    device const float4 * y0 = (device const float4 *) (y + args.nb11*min(r1 + ya,     args.ne1 - 1)) + 4*ka + ha;
-    device const float4 * y1 = (device const float4 *) (y + args.nb11*min(r1 + ya + 4, args.ne1 - 1)) + 4*ka + ha;
+    device const char * y = src1 + args.nb11*r1 + args.nb12*i12 + args.nb13*i13 + 16*(l%16);
+    const uint first = args.nb11*ta, next = 2*args.nb11, last = args.nb11*(args.ne1 - 1 - r1);
 
     // where this thread's values go, and where its pieces are
-    threadgroup uint4 * wb = sb + 4*tb + 2*kb, * wa = sa + 32*(ta/4) + 16*ka + 4*(ta%4) + 2*ha;
-    threadgroup const uint4 * pb = sb + 4*(sgitg%4*32 + l%16) + l/16;
-    threadgroup const uint2 * pa = (threadgroup const uint2 *) (sa + 32*(sgitg/4*4)) + l;
+    threadgroup uint4 * wb = sb + 8*tb + 2*kb;
+    threadgroup uint2 * wa = sa + 256*(s/2) + 128*(s%2) + l%16/4*32 + l/16*4 + l%4;
+    threadgroup const uint4 * pb = sb + 8*(sgitg%8*32 + l%16) + l/16;
+    threadgroup const uint  * pa = (threadgroup const uint *) sa + 1024*(sgitg/8) + l;
 
     float4 sum[2][4];
     XMX_ALL(XMX_ZERO)
 
-    for (int k = 0; k < args.ne00; k += 32) {
+    xmx_twice<weights> wn;
+    for (int k = 0; k < args.ne00; k += 64) {
         if (weigh) {
-            weights wn;
             wn.fetch(x, k + 16*kb);
-            wb[0] = wn.get(0);
-            wb[1] = wn.get(1);
+#define XMX_PUTB(n) { const uint4 g0 = wn.get(n, 0), g1 = wn.get(n, 1); \
+                wb[4*n] = uint4(g0.x, g0.z, g1.x, g1.z); wb[4*n + 1] = uint4(g0.y, g0.w, g1.y, g1.w); }
+            NV_EACH2(XMX_PUTB)
         } else {
-            const half4 a0 = half4(y0[k/4]), a1 = half4(y1[k/4]), a2 = half4(y0[k/4 + 2]), a3 = half4(y1[k/4 + 2]);
-#define XMX_PAIR(v, a, b) as_type<uint>(half2(v.a, v.b))
-            wa[0] = uint4(XMX_PAIR(a0, x, z), XMX_PAIR(a1, x, z), XMX_PAIR(a2, x, z), XMX_PAIR(a3, x, z));
-            wa[1] = uint4(XMX_PAIR(a0, y, w), XMX_PAIR(a1, y, w), XMX_PAIR(a2, y, w), XMX_PAIR(a3, y, w));
+#define XMX_PUTA(q) { const half4 h = half4(*(device const float4 *) (y + min(first + q*next, last) + 4*k)); wa[8*q] = uint2(XMX_PAIR(h, x, z), XMX_PAIR(h, y, w)); }
+            NV_EACH4(XMX_PUTA)
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-#define XMX_GETA(i) a[i] = as_type<half4>(pa[64*i + 32*u]);
-#define XMX_HALF(n) { const int u = n; half4 a[4]; const uint4 b[2] = { pb[2*u], pb[64 + 2*u] }; NV_EACH4(XMX_GETA) XMX_ALL(XMX_MADD) }
-        NV_EACH2(XMX_HALF)
+#define XMX_GETA(i) a[i] = as_type<half4>(uint2(pa[256*i + 64*u], pa[256*i + 64*u + 32]));
+#define XMX_STEP(n) { const int u = n; half4 a[4]; const uint4 b[2] = { pb[2*u], pb[128 + 2*u] }; XMX_GETA(0) XMX_GETA(1) XMX_GETA(2) XMX_GETA(3) XMX_ALL(XMX_MADD) }
+        NV_EACH4(XMX_STEP)
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const int row = r0 + sgitg%4*32 + l%16, col = r1 + sgitg/4*32 + l/16;
+    const int row = r0 + sgitg%8*32 + l%16, col = r1 + sgitg/8*32 + l/16;
     device float * d = (device float *) dst + (ulong) im*args.ne1*args.ne0 + (ulong) col*args.ne0 + row;
     const bool whole = r0 + XMX_M <= args.ne0 && r1 + XMX_N <= args.ne1; // or the matrix's edge
 #define XMX_STORE1(i, j, n) if (whole || (row + 16*j < args.ne0 && col + 8*i + 2*n < args.ne1)) { \

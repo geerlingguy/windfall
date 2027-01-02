@@ -31,7 +31,7 @@ products 32,1,1
 paint 8,8,1
 look 8,8,1
 speed 64,1,1
-multiply 512,1,1
+multiply 1024,1,1
 vector 64,1,1
 streamq4 64,1,1
 streamq6 64,1,1

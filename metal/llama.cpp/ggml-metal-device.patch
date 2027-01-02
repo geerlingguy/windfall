@@ -172,16 +172,16 @@ index e5d2a85..d3dbf71 100644
 +    // GGML_METAL_NVIDIA=1: kernels/nvidia.metal, for the matrix instruction of Nvidia's cards; GGML_METAL_INTEL=1: of Intel's
 +    static const bool use_xmx = getenv("GGML_METAL_INTEL") != NULL && atoi(getenv("GGML_METAL_INTEL"));
 +    static const bool use_nvidia = use_xmx || (getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA")));
-+    if (is_card && use_nvidia && tsrc1 == GGML_TYPE_F32 && ggml_is_quantized(tsrc0) && tsrc0 != GGML_TYPE_NVFP4 && ggml_prec_get_src(op, 1) != GGML_PREC_F32 &&
++    if (is_card && use_nvidia && tsrc1 == GGML_TYPE_F32 && ggml_is_quantized(tsrc0) && tsrc0 != GGML_TYPE_NVFP4 && ggml_prec_get_src(op, 1) != GGML_PREC_F32 && (!use_xmx || op->src[0]->ne[0] % 64 == 0) &&
 +        ((uintptr_t) op->src[0]->data | (uintptr_t) op->src[1]->data | op->src[1]->nb[1] | op->src[1]->nb[2] | op->src[1]->nb[3]) % 16 == 0) {
 +        snprintf(name, 256, "kernel_mul_mm_windfall_%s%s_f32", use_xmx ? "xmx_" : "", ggml_type_name(tsrc0));
 +        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
 +        if (!res.pipeline) {
 +            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
 +        }
-+        res.nr0  = 128;                // XMX_M, HMMA_M
-+        res.nr1  = use_xmx ? 128 : 64; // XMX_N, HMMA_N
-+        res.nsg  = use_xmx ? 16 : 4;
++        res.nr0  = use_xmx ? 256 : 128; // XMX_M, HMMA_M
++        res.nr1  = use_xmx ? 128 : 64;  // XMX_N, HMMA_N
++        res.nsg  = use_xmx ? 32 : 4;
 +        res.smem = 16;     // its threadgroup memory is its own
 +        return res;
 +    }
