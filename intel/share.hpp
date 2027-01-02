@@ -23,7 +23,6 @@ private:
     const uint64_t usable_;
     Space space_;
     Queue queue_;
-    uint32_t fence_;
 };
 
 // Gives the card jobs as kernel/windfall_accel.cpp does, 700 one after the other, so that both rings go around. Returns microseconds for each

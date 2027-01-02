@@ -12,8 +12,6 @@
 #include "paco_intel.h"
 #include "util/ralloc.h"
 
-#ifndef PACO_NO_BRW
-
 #include "brw/brw_compiler.h"
 #include "brw/brw_nir.h"
 #include "gen/gen.h"
@@ -214,34 +212,3 @@ out:
    ralloc_free(s);
    return out->code != NULL;
 }
-
-#else /* built without brw (aco/build.sh) */
-
-const struct nir_shader_compiler_options *
-paco_intel_options(void)
-{
-   return NULL;
-}
-nir_def *
-paco_intel_state(nir_builder *b, nir_def *offset, bool sampler)
-{
-   (void)b, (void)sampler;
-   return offset;
-}
-nir_def *
-paco_intel_argument(nir_builder *b, unsigned components, unsigned bits, nir_def *offset)
-{
-   (void)offset;
-   return nir_undef(b, components, bits);
-}
-bool
-paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
-                   size_t errlen)
-{
-   (void)print_nir, (void)disasm, (void)out;
-   snprintf(err, errlen, "%s: this build has no compiler for Intel cards", kernel);
-   ralloc_free(s);
-   return false;
-}
-
-#endif

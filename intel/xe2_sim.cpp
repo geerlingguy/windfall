@@ -106,6 +106,7 @@ struct GucCard : Card {
     Fault fault = None;
     std::vector<uint8_t> file;
     std::vector<uint32_t> vram = std::vector<uint32_t>(32 << 18); // 32 MiB from 64 MiB on
+    std::map<uint64_t, uint32_t> top; // the end of VRAM, where the clients' fence is
     std::map<uint32_t, uint64_t> ggtt; // by page
     std::map<uint32_t, uint32_t> set;  // steered and GuC registers that were written
     std::vector<uint32_t> table{1, 1, 5, 2, 1, 20, 70, 2, 7, 8};
@@ -137,6 +138,7 @@ struct GucCard : Card {
         return word(v);
     }
     uint32_t &word(uint64_t at) {
+        if (at >= details() - (4ull << 20) && at < 32ull << 30 && !(at & 3)) return top[at];
         check(at >= 64ull << 20 && at < 96ull << 20 && !(at & 3), "a VRAM address");
         return vram[(at - (64ull << 20)) / 4];
     }

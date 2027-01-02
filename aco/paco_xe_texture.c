@@ -15,8 +15,6 @@
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 
-#ifndef PACO_NO_BRW
-
 #include <pthread.h>
 
 #include "dev/intel_device_info.h"
@@ -241,38 +239,3 @@ paco_xe_sampler_state(const struct paco_sampler *s, uint32_t state[4])
    };
    GENX(SAMPLER_STATE_pack)(NULL, state, &st);
 }
-
-#else /* built without brw (aco/build.sh) */
-
-bool
-paco_xe_format(enum pipe_format format)
-{
-   (void)format;
-   return false;
-}
-bool
-paco_xe_layout(struct paco_texture_layout *t, uint32_t pitch)
-{
-   (void)t, (void)pitch;
-   return false;
-}
-void
-paco_xe_null_state(uint32_t state[PACO_XE2_SURFACE_DWORDS])
-{
-   memset(state, 0, PACO_XE2_SURFACE_DWORDS * sizeof(*state));
-}
-unsigned
-paco_xe_texture_states(const struct paco_texture_layout *t, const struct paco_texture_view *v, uint64_t va,
-                       uint32_t states[PACO_XE_MAX_STATES][PACO_XE2_SURFACE_DWORDS])
-{
-   (void)t, (void)v, (void)va, (void)states;
-   return 0;
-}
-void
-paco_xe_sampler_state(const struct paco_sampler *s, uint32_t state[4])
-{
-   (void)s;
-   memset(state, 0, 4 * sizeof(*state));
-}
-
-#endif

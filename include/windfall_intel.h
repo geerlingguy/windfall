@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 /* HANDOFF for such a card: in[0] ring offset, [1] WF_XE_RING_BYTES / 4, [2] the next dword, at a multiple of WF_XE_JOB_DWORDS, [3] fence
- * offset, [4] last sequence, [5] VRAM's GPU address, [6] client area offset, [7] its bytes, [8] WF_XE_CARD, [9] offset of the ring's
+ * offset (64 KiB + 192 behind the client area, where clients read it themselves), [4] last sequence, [5] VRAM's GPU address, [6] client area offset, [7] its bytes, [8] WF_XE_CARD, [9] offset of the ring's
  * tail in the context's registers, [10] offset of the queue for the GuC: its state, and WF_XE_SEND_QUEUE behind it WF_XE_SEND_DWORDS,
  * [11] bytes at the start of the host window that are windfall-intel's, [12] the context's number, which the GuC runs already, [13]
  * VRAM MiB. With [1] 0 the card stops taking work, and windfall-intel writes to the GuC again. */

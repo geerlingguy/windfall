@@ -7,6 +7,7 @@ namespace windfall::intel {
 
 namespace {
 constexpr uint64_t kLarge = 2 << 20;
+constexpr uint64_t kTop = 128 << 10, kFence = (64 << 10) + 192; // behind the clients' part, and where they look for the fence there (gFenceOff in metal/device.m)
 const Engine &render(Guc &guc) {
     for (const Engine &e : guc.engines())
         if (e.kind == 0) return e;
@@ -20,8 +21,9 @@ Space all_of(Guc &guc, uint64_t bytes) {
 } // namespace
 
 Shared::Shared(Guc &guc, const Details &details)
-    : guc_(guc), usable_(details.usable & ~(kLarge - 1)), space_(all_of(guc, usable_)), queue_(guc, render(guc), 1, space_), fence_(guc.take(4096)) {
-    if (Guc::kVram + guc.size() > kClients || usable_ <= kClients) fail("no room for programs in VRAM");
+    : guc_(guc), usable_(details.usable & ~(kLarge - 1)), space_(all_of(guc, usable_)), queue_(guc, render(guc), 1, space_) {
+    if (Guc::kVram + guc.size() > kClients || usable_ <= kClients + kTop) fail("no room for programs in VRAM");
+    for (uint32_t i = 0; i < 4096; i += 4) guc.bus().set_vram32(usable_ - kTop + (64 << 10) + i, 0);
     const uint32_t empty = guc.take(4096);
     guc.set_word(empty, 0xau << 23); // MI_BATCH_BUFFER_END
     queue_.submit(kAddress + Guc::kVram + empty);
@@ -30,8 +32,8 @@ Shared::Shared(Guc &guc, const Details &details)
 
 Shared::Handoff Shared::handoff() {
     const Queue::Place p = queue_.hand_over();
-    // The fence counts from 0, in memory that take() cleared
-    return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, Guc::kVram + fence_, 0, kAddress, kClients, usable_ - kClients, WF_XE_CARD,
+    // The fence counts from 0
+    return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, usable_ - kTop + kFence, 0, kAddress, kClients, usable_ - kClients - kTop, WF_XE_CARD,
             Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20};
 }
 
