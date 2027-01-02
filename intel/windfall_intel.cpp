@@ -633,12 +633,13 @@ int serve(const char *path, bool monitors, const char *want) {
         printf("macOS has the %s: %" PRIu64 " MiB of VRAM for programs, %u to %u MHz\n", name ? name : "card", h[7] >> 20, clocks.lowest, clocks.highest);
         fflush(stdout);
         const bool printClock = getenv("WINDFALL_CLOCK");
-        uint64_t sum = 0;
+        uint64_t sum = 0, looked = 0;
         uint32_t seen = 0, most = 0, least = ~0u;
         try {
             for (uint32_t i = 0; !interrupted; i++) {
                 const bool shows = screens && screens->tick(), often = shows || printClock;
-                if (!often || i % 100 == 0) {
+                if (bus.now_us() - looked >= 50000) { // by the clock, as ticks take longer with monitors. The GuC gives a job that doesn't give way 640 ms
+                    looked = bus.now_us();
                     if (const std::string slow = shared.watch(); !slow.empty()) printf("%s\n", slow.c_str()), fflush(stdout);
                     guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
                 }
@@ -653,6 +654,7 @@ int serve(const char *path, bool monitors, const char *want) {
             if (screens) screens->end();
         } catch (const Error &e) {
             error = std::string(e.what()) + ". " + guc.describe(shared.engine());
+            if (const std::string job = shared.watch(0); !job.empty()) printf("%s\n", job.c_str()), fflush(stdout); // if it wasn't named yet
         }
         video.end();
         bus.take_back();
