@@ -1,0 +1,2969 @@
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index 587ff56..b55d267 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -58,6 +58,11 @@ set(METALLIB_KERNEL_SOURCES
+     kernels/mul_mv.metal
+     kernels/mul_mv_mma.metal
+     kernels/mul_mm.metal
++    kernels/mul_mm_gcn.metal
++    kernels/mul_mm_wmma.metal
++    kernels/fa_gcn.metal
++    kernels/nvidia.metal
++    kernels/fuse_small.metal
+     kernels/mul_mm_tensor.metal
+     kernels/quantize.metal
+     kernels/softmax.metal
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index b350677..00b0f82 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -424,6 +424,11 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+             return false;
+         }
+ 
++        // one GPU can't use another one's buffers: the caller copies through host memory
++        if (ggml_metal_device_get_obj(ctx_src->dev) != ggml_metal_device_get_obj(ctx_dst->dev)) {
++            return false;
++        }
++
+         id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
+         id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
+ 
+@@ -567,7 +572,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
+         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+-            const int n_nodes_chunk = 256;
++            // GGML_METAL_CHUNK: smaller chunks reach a fast card sooner, but each costs a submission
++            const char * chunk = ggml_metal_device_get_props(ctx->dev)->is_card ? getenv("GGML_METAL_CHUNK") : NULL;
++            // GGML_METAL_CHUNK_GROW: each chunk has this many percent of the nodes of the one before, up to 256
++            const char * grow = getenv("GGML_METAL_CHUNK_GROW");
++            const int n_grow = grow && atoi(grow) > 100 ? atoi(grow) : 100;
++            int n_nodes_chunk = chunk && atoi(chunk) > 0 ? atoi(chunk) : 256;
+ 
+             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+@@ -603,6 +613,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 ctx->cmd_buf_last = cmd_buf;
+ 
+                 i0 = i1;
++                n_nodes_chunk = MAX(n_nodes_chunk, MIN(256, n_nodes_chunk * n_grow / 100));
+             }
+ 
+             return GGML_STATUS_SUCCESS;
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index e5d2a85..7156b70 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "ggml-impl.h"
+ 
++#include <array>
+ #include <cassert>
+ #include <memory>
+ #include <string>
+@@ -174,7 +175,26 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows(ggml_me
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_set_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
++// The kernels that a model needs for every token. Making a kernel's name and looking it up by it took 8% of the time per token with
++// a fast card, so the last 16 of each function are kept with all that the function looks at (key)
++template <int function, typename F>
++static ggml_metal_pipeline_with_params ggml_metal_known(ggml_metal_library_t lib, const std::array<int64_t, 13> & key, F make) {
++    struct entry { ggml_metal_library_t lib; std::array<int64_t, 13> key; ggml_metal_pipeline_with_params res; };
++    static thread_local std::array<entry, 16> known = {};
++    static thread_local size_t next = 0;
++
++    for (const auto & e : known) {
++        if (e.res.pipeline && e.lib == lib && e.key == key) {
++            return e.res;
++        }
++    }
++
++    const ggml_metal_pipeline_with_params res = make();
++    known[next++ % known.size()] = { lib, key, res };
++    return res;
++}
++
++static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_set_rows_by_name(ggml_metal_library_t lib, const ggml_tensor * op) {
+     char base[256];
+     char name[256];
+ 
+@@ -193,6 +213,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_set_rows(ggml_me
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_set_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
++    return ggml_metal_known<__COUNTER__>(lib, {  op->src[0]->type, op->src[1]->type, op->type  }, [&]() { return ggml_metal_library_get_pipeline_set_rows_by_name(lib, op); });
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_diag(ggml_metal_library_t lib, const ggml_tensor * op) {
+     char base[256];
+     char name[256];
+@@ -987,6 +1011,54 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+     const ggml_type tsrc0 = op->src[0]->type;
+     const ggml_type tsrc1 = op->src[1]->type;
+ 
++    // GGML_METAL_MUL_MM_WMMA=1: kernels/mul_mm_wmma.metal, for the matrix instruction of AMD's RDNA3 cards
++    static const bool use_wmma = getenv("GGML_METAL_MUL_MM_WMMA") != NULL && atoi(getenv("GGML_METAL_MUL_MM_WMMA"));
++    const bool is_card = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->is_card;
++    if (is_card && use_wmma && tsrc1 == GGML_TYPE_F32 && ggml_is_quantized(tsrc0) && tsrc0 != GGML_TYPE_NVFP4 && ggml_prec_get_src(op, 1) != GGML_PREC_F32) {
++        snprintf(name, 256, "kernel_mul_mm_wmma_%s_f32", ggml_type_name(tsrc0));
++        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++        if (!res.pipeline) {
++            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++        }
++        res.nr0  = 64;
++        res.nr1  = 64;
++        res.nsg  = 2;
++        res.smem = 16;     // it uses none
++        return res;
++    }
++
++    // GGML_METAL_NVIDIA=1: kernels/nvidia.metal, for the matrix instruction of Nvidia's cards
++    static const bool use_nvidia = getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"));
++    if (is_card && use_nvidia && tsrc1 == GGML_TYPE_F32 && ggml_is_quantized(tsrc0) && tsrc0 != GGML_TYPE_NVFP4 && ggml_prec_get_src(op, 1) != GGML_PREC_F32 &&
++        ((uintptr_t) op->src[0]->data | (uintptr_t) op->src[1]->data | op->src[1]->nb[1] | op->src[1]->nb[2] | op->src[1]->nb[3]) % 16 == 0) {
++        snprintf(name, 256, "kernel_mul_mm_windfall_%s_f32", ggml_type_name(tsrc0));
++        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++        if (!res.pipeline) {
++            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++        }
++        res.nr0  = 128;    // HMMA_M
++        res.nr1  = 64;     // HMMA_N
++        res.nsg  = 4;
++        res.smem = 16;     // its threadgroup memory is its own
++        return res;
++    }
++
++    // GGML_METAL_MUL_MM_GCN=1: kernels/mul_mm_gcn.metal, written for AMD GCN's 64-lane waves; 2: with 256 rows at a time
++    static const int use_gcn = getenv("GGML_METAL_MUL_MM_GCN") != NULL ? atoi(getenv("GGML_METAL_MUL_MM_GCN")) : 0;
++    if (is_card && use_gcn && tsrc1 == GGML_TYPE_F32 && op->src[0]->ne[0] % 256 == 0 &&
++        (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_Q8_0)) {
++        snprintf(name, 256, "kernel_mul_mm_gcn_%s_f32", ggml_type_name(tsrc0));
++        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++        if (!res.pipeline) {
++            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++        }
++        res.nr0  = use_gcn == 2 ? 256 : 128; // BM
++        res.nr1  = 64;                       // BN
++        res.nsg  = res.nr0/32;               // NT = BM
++        res.smem = 16;     // its threadgroup memory is its own
++        return res;
++    }
++
+     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+ 
+     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
+@@ -1067,7 +1139,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
++static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_by_name(ggml_metal_library_t lib, const ggml_tensor * op) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+ 
+@@ -1293,6 +1365,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     const int16_t r2 = (int16_t) (ne12 / ne02);
+     const int16_t r3 = (int16_t) (ne13 / ne03);
+ 
++    // GGML_METAL_NVIDIA=1: kernels/nvidia.metal has these three
++    static const bool use_nvidia = getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"));
++    if (ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->is_card && use_nvidia && tsrc1 == GGML_TYPE_F32 && (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_Q8_0) &&
++        ((uintptr_t) op->src[0]->data | (uintptr_t) op->src[1]->data | op->src[1]->nb[1] | op->src[1]->nb[2] | op->src[1]->nb[3]) % 16 == 0 && op->src[0]->nb[1] % 8 == 0) {
++        nsg = 2;
++        nr0 = tsrc0 == GGML_TYPE_Q8_0 ? 8*nsg : 4; // rows in nvidia.metal; ggml_metal_op_mul_mat takes q8_0's per threadgroup
++        // GGML_METAL_NVIDIA_AHEAD=<n>: q8_0's kernel can ask for the weights of 2 or 4 steps before it waits for the first
++        static const int ahead = getenv("GGML_METAL_NVIDIA_AHEAD") != NULL ? atoi(getenv("GGML_METAL_NVIDIA_AHEAD")) : 1;
++        suffix = tsrc0 != GGML_TYPE_Q8_0 || ahead < 2 ? "_windfall" : ahead < 4 ? "_windfall_x2" : "_windfall_x4";
++    }
++
+     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
+ 
+@@ -1319,6 +1402,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
++    return ggml_metal_known<__COUNTER__>(lib, { 
++        op->src[0]->type, op->src[1]->type,
++        op->src[0]->ne[0], op->src[0]->ne[1], op->src[0]->ne[2], op->src[0]->ne[3],
++        op->src[1]->ne[0], op->src[1]->ne[1], op->src[1]->ne[2], op->src[1]->ne[3],
++        (int64_t) (((uintptr_t) op->src[0]->data | (uintptr_t) op->src[1]->data | op->src[1]->nb[1] | op->src[1]->nb[2] | op->src[1]->nb[3]) % 16),
++        (int64_t) (op->src[0]->nb[1] % 8),
++    }, [&]() { return ggml_metal_library_get_pipeline_mul_mv_by_name(lib, op); });
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
+     char base[256];
+     char name[256];
+@@ -2048,6 +2141,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
+             dk,
+             dv);
+ 
++    // 2 simdgroups only with GGML_METAL_MUL_MM_WMMA=1 (ggml_metal_op_flash_attn_ext): the kernel in mul_mm_wmma.metal;
++    // 1 only with GGML_METAL_NVIDIA=1: the one in nvidia.metal; 3 only with GGML_METAL_MUL_MM_GCN=1: the one in fa_gcn.metal
++    if (nsg <= 3) {
++        snprintf(base, 256, "kernel_flash_attn_ext_%s_%s_dk%d_dv%d", nsg == 1 ? "windfall" : nsg == 2 ? "wmma" : "gcn", type, dk, dv);
++    }
++
+     snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d",
+             base,
+             has_mask,
+@@ -2126,7 +2225,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
++static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_by_name(
+         ggml_metal_library_t lib,
+         const ggml_tensor * op,
+         bool    has_mask,
+@@ -2165,6 +2264,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+             dv,
+             qne_suffix);
+ 
++    // 8 simdgroups only with GGML_METAL_NVIDIA=1 (ggml_metal_op_flash_attn_ext): the kernel in nvidia.metal
++    if (nsg == 8) {
++        snprintf(base, 256, "kernel_flash_attn_ext_vec_windfall_%s_dk%d_dv%d", type, dk, dv);
++    }
++
+     snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
+             base,
+             has_mask,
+@@ -2203,6 +2307,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
++        ggml_metal_library_t lib,
++        const ggml_tensor * op,
++        bool    has_mask,
++        bool    has_sinks,
++        bool    has_bias,
++        bool    has_scap,
++        bool    has_kvpad,
++        bool    has_sparse,
++        bool    has_rows,
++        int32_t nqpsg,
++        int32_t ne,
++        int32_t nsg,
++        int32_t nwg,
++        enum ggml_type kv_type,
++        int32_t ns10,
++        int32_t ns20) {
++    return ggml_metal_known<__COUNTER__>(lib, { 
++        op->src[1]->ne[0], op->src[2]->ne[0], has_mask | has_sinks << 1 | has_bias << 2 | has_scap << 3 | has_kvpad << 4 | has_sparse << 5 | has_rows << 6,
++        nqpsg, ne, nsg, nwg, kv_type, ns10, ns20,
++    }, [&]() { return ggml_metal_library_get_pipeline_flash_attn_ext_vec_by_name(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, has_sparse, has_rows, nqpsg, ne, nsg, nwg, kv_type, ns10, ns20); });
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(
+         ggml_metal_library_t lib,
+         const ggml_tensor * op,
+@@ -2233,7 +2360,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+     GGML_UNUSED(op);
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_fuse) {
++static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_by_name(ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_fuse) {
+     char base[256];
+     char name[256];
+ 
+@@ -2280,6 +2407,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_fuse) {
++    return ggml_metal_known<__COUNTER__>(lib, { 
++        op->op, n_fuse, op->src[0]->type, op->src[1]->type, op->type,
++        op->src[0]->ne[0], op->src[1]->ne[0], ggml_is_contiguous(op->src[0]), ggml_is_contiguous(op->src[1]), ggml_nrows(op->src[1]) == 1, ggml_nelements(op) < 65536,
++    }, [&]() { return ggml_metal_library_get_pipeline_bin_by_name(lib, op, n_fuse); });
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one(ggml_metal_library_t lib, ggml_op op) {
+     char base[256];
+     char name[256];
+@@ -2434,6 +2568,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name(ggml_metal_library_t lib, const char * name) {
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_norm_mul(ggml_metal_library_t lib) {
++    const char * name = "kernel_add_rms_norm_mul_f32_4";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    res.smem = 32*sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale(ggml_metal_library_t lib, const ggml_tensor * op) {
+     assert(op->op == GGML_OP_NORM || op->op == GGML_OP_RMS_NORM);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index f7a6afa..8d1d59a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -162,6 +162,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm              (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse, enum ggml_type add_type);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name          (ggml_metal_library_t lib, const char * name);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_add_norm_mul      (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope              (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+@@ -317,6 +319,10 @@ struct ggml_metal_device_props {
+     bool use_residency_sets;
+     bool use_shared_buffers;
+ 
++    // not an Apple GPU: the settings for Windfall's cards (GGML_METAL_NVIDIA, _SIMDGROUP_MM, ...) are for this device only,
++    // because the Mac's own GPU can be in the same process
++    bool is_card;
++
+     enum ggml_metal_device_id device_id;
+     int gpu_family;
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 33cc74e..3f0e2e2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -134,6 +134,11 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+     X(MUL_MV,          mul_mv)         \
+     X(MUL_MV_MMA,      mul_mv_mma)     \
+     X(MUL_MM,          mul_mm)         \
++    X(MUL_MM_GCN,      mul_mm_gcn)     \
++    X(MUL_MM_WMMA,     mul_mm_wmma)    \
++    X(FA_GCN,          fa_gcn)         \
++    X(NVIDIA,          nvidia)         \
++    X(FUSE_SMALL,      fuse_small)     \
+     X(MUL_MM_TENSOR,   mul_mm_tensor)  \
+     X(QUANTIZE,        quantize)       \
+     X(SOFTMAX,         softmax)        \
+@@ -461,12 +466,28 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
+ 
+     // shared MTLCompileOptions preprocessor macros (matches the build-time defines)
+     NSMutableDictionary * prep = [NSMutableDictionary dictionary];
++    const bool is_card = ggml_metal_device_get_props(dev)->is_card;
+     if (ggml_metal_device_get_props(dev)->has_bfloat) {
+         [prep setObject:@"1" forKey:@"GGML_METAL_HAS_BF16"];
+     }
+     if (ggml_metal_device_get_props(dev)->has_tensor) {
+         [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
+     }
++    if (is_card && getenv("GGML_METAL_MUL_MM_GCN") != NULL && atoi(getenv("GGML_METAL_MUL_MM_GCN")) == 2) {
++        [prep setObject:@"256" forKey:@"MUL_MM_GCN_BM"]; // ggml_metal_library_get_pipeline_mul_mm knows it too
++    }
++    if (is_card && getenv("GGML_METAL_MUL_MM_GCN") != NULL && atoi(getenv("GGML_METAL_MUL_MM_GCN"))) {
++        [prep setObject:@"1" forKey:@"GGML_METAL_MUL_MM_GCN"]; // without it, fa_gcn.metal is empty
++    }
++    if (is_card && getenv("GGML_METAL_MUL_MM_WMMA") != NULL && atoi(getenv("GGML_METAL_MUL_MM_WMMA"))) {
++        [prep setObject:@"1" forKey:@"GGML_METAL_MUL_MM_WMMA"]; // without it, mul_mm_wmma.metal is empty
++    }
++    if (is_card && getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"))) {
++        [prep setObject:@"1" forKey:@"GGML_METAL_NVIDIA"]; // the same for nvidia.metal
++    }
++    if ([[(id<MTLDevice>) ggml_metal_device_get_obj(dev) name] containsString:@"NVIDIA"]) {
++        [prep setObject:@"1" forKey:@"MUL_MM_GCN_ALIGNED"]; // these cards stop at a word that isn't at a multiple of 4
++    }
+ #if GGML_METAL_EMBED_LIBRARY
+     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
+ #endif
+@@ -1150,6 +1171,38 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+         if (dev->mtl_device == nil) {
+             dev->mtl_device = MTLCreateSystemDefaultDevice();
+ 
++            // GGML_METAL_DEVICE_NAME: use the first Metal device whose name contains this text
++            // (e.g. a second GPU that is not the system default). several, separated by commas: one device each, in this order
++            const char * want_env = getenv("GGML_METAL_DEVICE_NAME");
++            if (want_env != NULL) {
++                NSArray<NSString *> * names = [[NSString stringWithUTF8String:want_env] componentsSeparatedByString:@","];
++                const int i_name = device % (int) [names count];
++                NSString * want_name = names[i_name];
++
++                bool found = false;
++                NSArray<id<MTLDevice>> * all = MTLCopyAllDevices();
++                for (id<MTLDevice> d in all) {
++                    if ([want_name length] > 0 && [[d name] containsString:want_name]) {
++                        dev->mtl_device = d;
++                        found = true;
++                        break;
++                    }
++                }
++                if (!found && [names count] > 1) {
++                    GGML_ABORT("%s: no Metal device named '%s'\n", __func__, [want_name UTF8String]);
++                }
++                if (!found) {
++                    GGML_LOG_WARN("%s: no Metal device named '%s'; using the default device\n", __func__, [want_name UTF8String]);
++                }
++                dev->props.device_phys = i_name;
++                dev->props.device_virt = device / (int) [names count];
++            } else {
++                // the Metal backend uses the system default device as the single physical device;
++                // additional (virtual) devices are emulated on top of it via GGML_METAL_DEVICES
++                dev->props.device_phys = 0;
++                dev->props.device_virt = device;
++            }
++
+             if (dev->mtl_device) {
+                 dev->mtl_queue = [dev->mtl_device newCommandQueue];
+                 if (dev->mtl_queue == nil) {
+@@ -1160,19 +1213,31 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+ 
+                 dev->props.device = device;
+ 
+-                // the Metal backend uses the system default device as the single physical device;
+-                // additional (virtual) devices are emulated on top of it via GGML_METAL_DEVICES
+-                dev->props.device_phys = 0;
+-                dev->props.device_virt = device;
++                dev->props.is_card = ![dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+ 
+                 dev->props.has_simdgroup_reduction  = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+                 dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
+ 
+                 dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
++
++                // GGML_METAL_SIMDGROUP_REDUCTION=1: the device has 32-wide simd_* operations
++                // although it is not in the Apple7 or Metal3 family
++                if (dev->props.is_card && getenv("GGML_METAL_SIMDGROUP_REDUCTION") != NULL) {
++                    dev->props.has_simdgroup_reduction = atoi(getenv("GGML_METAL_SIMDGROUP_REDUCTION")) != 0;
++                }
++
++                // GGML_METAL_SIMDGROUP_MM=1: the device has 8x8 simdgroup_matrix operations
++                if (dev->props.is_card && getenv("GGML_METAL_SIMDGROUP_MM") != NULL) {
++                    dev->props.has_simdgroup_mm = atoi(getenv("GGML_METAL_SIMDGROUP_MM")) != 0;
++                }
+                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
+ 
+                 dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
+                 dev->props.has_bfloat |= [dev->mtl_device supportsFamily:MTLGPUFamilyApple6];
++                // GGML_METAL_BF16=1: the device has bfloat although it is not in the Apple6 or Metal3 family
++                if (dev->props.is_card && getenv("GGML_METAL_BF16") != NULL) {
++                    dev->props.has_bfloat = atoi(getenv("GGML_METAL_BF16")) != 0;
++                }
+                 if (getenv("GGML_METAL_BF16_DISABLE") != NULL) {
+                     dev->props.has_bfloat = false;
+                 }
+@@ -1281,7 +1346,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+ 
+                 dev->props.use_residency_sets = true;
+ #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+-                dev->props.use_residency_sets = getenv("GGML_METAL_NO_RESIDENCY") == nil;
++                dev->props.use_residency_sets = !dev->props.is_card || getenv("GGML_METAL_NO_RESIDENCY") == nil;
+ #endif
+ 
+                 dev->props.use_shared_buffers = dev->props.has_unified_memory;
+@@ -1289,10 +1354,10 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+                 // In case of eGPU, shared memory may be preferable.
+                 dev->props.use_shared_buffers |= [dev->mtl_device location] == MTLDeviceLocationExternal;
+ #endif
+-                if (getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") != NULL) {
++                if (dev->props.is_card && getenv("GGML_METAL_SHARED_BUFFERS_DISABLE") != NULL) {
+                     dev->props.use_shared_buffers = false;
+                 }
+-                if (getenv("GGML_METAL_SHARED_BUFFERS_ENABLE") != NULL) {
++                if (dev->props.is_card && getenv("GGML_METAL_SHARED_BUFFERS_ENABLE") != NULL) {
+                     dev->props.use_shared_buffers = true;
+                 }
+ 
+@@ -2762,6 +2827,11 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
+         return true;
+     }
+ 
++    // one GPU can't use another one's buffers: the caller copies through host memory
++    if (buf_src->dev->mtl_device != buf_dst->dev->mtl_device) {
++        return false;
++    }
++
+     // for private buffers, we need to use Metal blit commands
+     @autoreleasepool {
+         struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(buf_src, src);
+@@ -2827,7 +2897,7 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
+             bid_srcs[i] = ggml_metal_buffer_get_id(buf_src, srcs[i]);
+             bid_dsts[i] = ggml_metal_buffer_get_id(buf_dst_i, dsts[i]);
+ 
+-            if (bid_srcs[i].metal == nil || bid_dsts[i].metal == nil) {
++            if (buf_src->dev->mtl_device != buf_dst->dev->mtl_device || bid_srcs[i].metal == nil || bid_dsts[i].metal == nil) {
+                 free(bid_srcs);
+                 free(bid_dsts);
+                 return false;
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index d66b8b6..9e3293c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -843,6 +843,265 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
++// GGML_METAL_ADD_NORM=1: a transformer's residual sum and the norm that follows it in one dispatch
++static bool ggml_metal_fusion_use_add_norm() {
++    static const bool use = getenv("GGML_METAL_ADD_NORM") != NULL && atoi(getenv("GGML_METAL_ADD_NORM"));
++    return use;
++}
++
++// ADD + RMS_NORM + MUL: the kernel stores the sum as well, which the next residual reads. so this is no elision chain, and
++// the checks are all here (unsafe = true)
++static bool ggml_metal_fusion_check_add_norm_mul(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++
++    const ggml_tensor * add  = nodes[0];
++    const ggml_tensor * norm = nodes[1];
++    const ggml_tensor * mul  = nodes[2];
++
++    if (!ggml_metal_fusion_use_add_norm() || norm->src[0] != add || (mul->src[0] != norm && mul->src[1] != norm)) {
++        return false;
++    }
++
++    // only the norm isn't stored
++    if (ggml_node_get_use_count(gf, node_idxs[idx + 1]) != 1 || (norm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return false;
++    }
++
++    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++
++    for (const ggml_tensor * t : { (const ggml_tensor *) add->src[0], (const ggml_tensor *) add->src[1], add, norm, mul }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, add) || !ggml_is_contiguous(t)) {
++            return false;
++        }
++    }
++
++    if (add->ne[0] % 4 != 0 || w->type != GGML_TYPE_F32 || w->ne[0] != add->ne[0] || ggml_nrows(w) != 1) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    // a thread group writes its row while others still read theirs: outputs may be in an input's place, but not beside it
++    auto apart = [](const ggml_tensor * a, const ggml_tensor * b) { return a->data == b->data || !ggml_metal_fusion_overlap(a, b); };
++
++    for (const ggml_tensor * out : { add, mul }) {
++        if (!apart(out, add->src[0]) || !apart(out, add->src[1]) || ggml_metal_fusion_overlap(out, w)) {
++            return false;
++        }
++    }
++
++    return apart(mul, add);
++}
++
++// GGML_METAL_FUSE_SMALL=1: the chains of small operations around a hyper-connection in one dispatch (kernels/fuse_small.metal)
++static bool ggml_metal_fusion_use_small() {
++    static const bool use = getenv("GGML_METAL_FUSE_SMALL") != NULL && atoi(getenv("GGML_METAL_FUSE_SMALL"));
++    return use;
++}
++
++// all nodes but the last one are read once, by the next one, maybe through a view that is read once
++static bool ggml_metal_fusion_is_chain(const ggml_tensor * const * nodes, const ggml_cgraph * gf, const int * node_idxs, int idx, int n) {
++    for (int j = 0; j < n - 1; ++j) {
++        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1 || (nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return false;
++        }
++
++        bool found = false;
++        for (int s = 0; s < GGML_MAX_SRC && !found; ++s) {
++            const ggml_tensor * src = nodes[j + 1]->src[s];
++            found = src == nodes[j];
++            if (!found && src && src->op == GGML_OP_RESHAPE && src->src[0] == nodes[j]) {
++                for (int i = node_idxs[idx + j] + 1; i < node_idxs[idx + j + 1] && !found; ++i) {
++                    found = gf->nodes[i] == src && ggml_node_get_use_count(gf, i) == 1;
++                }
++            }
++        }
++        if (!found) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool ggml_metal_fusion_is_plain_scale(const ggml_tensor * t) {
++    return t->op == GGML_OP_SCALE && ggml_get_op_params_f32(t, 1) == 0.0f;
++}
++
++static bool ggml_metal_fusion_check_hc_up_pre(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    const int n = (int) fusion->ops.size();
++    const ggml_tensor * un  = nodes[n - 3];
++    const ggml_tensor * mm  = nodes[n - 2];
++    const ggml_tensor * pre = nodes[n - 1];
++    const ggml_tensor * w   = mm->src[0];
++    const ggml_tensor * lo  = nodes[0]->src[0];
++    const ggml_tensor * x   = pre->src[0];
++
++    if (!ggml_metal_fusion_use_small() || !ggml_metal_fusion_is_chain(nodes, gf, node_idxs, idx, n)) {
++        return false;
++    }
++
++    if ((n == 4 && !ggml_metal_fusion_is_plain_scale(nodes[0])) || ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || mm->src[1] != un ||
++        ggml_get_op_params_i32(pre, 1) == 0 || x == pre->src[1] || ggml_get_src_scale(mm, 0) != nullptr) {
++        return false;
++    }
++
++    switch (w->type) {
++        case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q4_0: case GGML_TYPE_Q5_0: case GGML_TYPE_Q8_0:
++        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
++        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
++        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: break;
++        default: return false;
++    }
++
++    if (lo->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 ||
++        x->ne[1] != 4 || w->ne[0] % 16 != 0 || w->ne[1] != 4*x->ne[0] || w->ne[2] != 1 || w->ne[3] != 1 || lo->ne[2] != 1 || lo->ne[3] != 1 ||
++        !ggml_is_contiguous_rows(w) || !ggml_is_contiguous_rows(lo) || !ggml_is_contiguous_rows(x)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    // for a prompt, the matrix-matrix kernels are faster. other threads still read lo and x when the first ones store
++    return lo->ne[1] <= 4 && ((uintptr_t) lo->data | lo->nb[1]) % 16 == 0 &&
++        !ggml_metal_fusion_overlap(lo, pre) && !ggml_metal_fusion_overlap(x, pre) && !ggml_metal_fusion_overlap(w, pre);
++}
++
++static bool ggml_metal_fusion_check_hc_inject_post(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    const int n = (int) fusion->ops.size();
++    const ggml_tensor * un     = nodes[n - 3];
++    const ggml_tensor * post   = nodes[n - 1];
++    const ggml_tensor * inject = nodes[0]->src[0];
++    const ggml_tensor * x      = post->src[0];
++    const ggml_tensor * res    = post->src[1];
++
++    if (!ggml_metal_fusion_use_small() || !ggml_metal_fusion_is_chain(nodes, gf, node_idxs, idx, n)) {
++        return false;
++    }
++
++    if ((n == 4 && !ggml_metal_fusion_is_plain_scale(nodes[0])) || !ggml_metal_fusion_is_plain_scale(nodes[n - 2]) ||
++        ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID || post->src[2] != nodes[n - 2] || post->src[3] != nullptr) {
++        return false;
++    }
++
++    if (inject->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
++        inject->ne[0] != 4 || res->ne[1] != 4 || inject->ne[2] != 1 || inject->ne[3] != 1 ||
++        !ggml_is_contiguous_rows(inject) || !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(res)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    // the sum may be stored in the residual's place, as each thread reads what it stores first
++    return !ggml_metal_fusion_overlap(inject, post) && !ggml_metal_fusion_overlap(x, post) &&
++        (res->data == post->data ? res->nb[1] == post->nb[1] && res->nb[2] == post->nb[2] : !ggml_metal_fusion_overlap(res, post));
++}
++
++// a + b * sigmoid(gate): the shared expert's part of a mixture of experts
++static bool ggml_metal_fusion_check_gated_add(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++
++    const ggml_tensor * un   = nodes[0];
++    const ggml_tensor * mul  = nodes[1];
++    const ggml_tensor * add  = nodes[2];
++    const ggml_tensor * gate = un->src[0];
++
++    if (!ggml_metal_fusion_use_small() || !ggml_metal_fusion_is_chain(nodes, gf, node_idxs, idx, 3) ||
++        ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID || mul->src[1] != un || (add->src[0] != mul && add->src[1] != mul)) {
++        return false;
++    }
++
++    const ggml_tensor * b = mul->src[0];
++    const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
++
++    for (const ggml_tensor * t : { a, b, mul, add }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, add) || !ggml_is_contiguous_rows(t)) {
++            return false;
++        }
++    }
++
++    if (gate->type != GGML_TYPE_F32 || gate->ne[0] != 1 || gate->ne[1] != add->ne[1] || add->ne[2] != 1 || add->ne[3] != 1) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    auto apart = [&](const ggml_tensor * t) { return (t->data == add->data && t->nb[1] == add->nb[1]) || !ggml_metal_fusion_overlap(t, add); };
++
++    return apart(a) && apart(b) && !ggml_metal_fusion_overlap(gate, add);
++}
++
++// softplus(a + bias) * scale: the gate of a linear attention layer
++static bool ggml_metal_fusion_check_softplus_gate(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    GGML_UNUSED(fusion);
++
++    const ggml_tensor * add = nodes[0];
++    const ggml_tensor * un  = nodes[1];
++    const ggml_tensor * mul = nodes[2];
++
++    if (!ggml_metal_fusion_use_small() || !ggml_metal_fusion_is_chain(nodes, gf, node_idxs, idx, 3) ||
++        ggml_get_unary_op(un) != GGML_UNARY_OP_SOFTPLUS || mul->src[0] != un) {
++        return false;
++    }
++
++    const ggml_tensor * a = add->src[0];
++
++    for (const ggml_tensor * t : { a, add, un, mul }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, add) || !ggml_is_contiguous_rows(t) || t->ne[2] != 1 || t->ne[3] != 1) {
++            return false;
++        }
++    }
++    for (const ggml_tensor * t : { (const ggml_tensor *) add->src[1], (const ggml_tensor *) mul->src[1] }) {
++        if (t->type != GGML_TYPE_F32 || t->ne[0] != add->ne[0] || ggml_nrows(t) != 1 || !ggml_is_contiguous(t)) {
++            return false;
++        }
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    return ((a->data == mul->data && a->nb[1] == mul->nb[1]) || !ggml_metal_fusion_overlap(a, mul)) &&
++        !ggml_metal_fusion_overlap(add->src[1], mul) && !ggml_metal_fusion_overlap(mul->src[1], mul);
++}
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -892,8 +1151,17 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
+     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
+ };
+ 
++static const std::vector<ggml_op> ops_add_norm_mul = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
++
+ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+ 
++static const std::vector<ggml_op> ops_hc_scale_up_pre      = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
++static const std::vector<ggml_op> ops_hc_up_pre            = { GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
++static const std::vector<ggml_op> ops_hc_scale_inject_post = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++static const std::vector<ggml_op> ops_gated_add            = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++static const std::vector<ggml_op> ops_softplus_gate        = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_hc_inject_post       = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++
+ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
+@@ -942,7 +1210,16 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+ 
+     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
+ 
++    { GGML_METAL_FUSION_ADD_NORM_MUL, ops_add_norm_mul, {0}, true, ggml_metal_fusion_check_add_norm_mul },
++
+     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
++
++    { GGML_METAL_FUSION_HC_UP_PRE,      ops_hc_scale_up_pre,      {}, true, ggml_metal_fusion_check_hc_up_pre },
++    { GGML_METAL_FUSION_HC_UP_PRE,      ops_hc_up_pre,            {}, true, ggml_metal_fusion_check_hc_up_pre },
++    { GGML_METAL_FUSION_HC_INJECT_POST, ops_hc_scale_inject_post, {}, true, ggml_metal_fusion_check_hc_inject_post },
++    { GGML_METAL_FUSION_HC_INJECT_POST, ops_hc_inject_post,       {}, true, ggml_metal_fusion_check_hc_inject_post },
++    { GGML_METAL_FUSION_GATED_ADD,      ops_gated_add,            {}, true, ggml_metal_fusion_check_gated_add },
++    { GGML_METAL_FUSION_SOFTPLUS_GATE,  ops_softplus_gate,        {}, true, ggml_metal_fusion_check_softplus_gate },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+@@ -988,6 +1265,51 @@ void ggml_metal_fusion_add_alloc_deps(
+         void * user_data,
+         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+         ggml_cgraph * gf) {
++    for (int i = 0; i < gf->n_nodes && ggml_metal_fusion_use_small(); ++i) {
++        for (const auto * ops : { &ops_gated_add, &ops_softplus_gate }) {
++            if (ggml_metal_fusion_match_raw_pattern(gf, i, *ops)) {
++                for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
++                    if (&fusion.ops_all != ops && fusion.ops_all == *ops) {
++                        ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, &fusion, i);
++                    }
++                }
++            }
++        }
++    }
++
++    // what the fused kernels of a hyper-connection read has to stay until they have run
++    for (int i = 0; i < gf->n_nodes && ggml_metal_fusion_use_small(); ++i) {
++        ggml_tensor * node = gf->nodes[i];
++        if (node->op != GGML_OP_DSV4_HC_PRE && node->op != GGML_OP_DSV4_HC_POST) {
++            continue;
++        }
++
++        ggml_tensor * t = node->src[node->op == GGML_OP_DSV4_HC_PRE ? 1 : 2];
++        for (int j = 0; j < 5 && t; ++j) {
++            if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_SCALE || t->op == GGML_OP_UNARY) {
++                t = t->src[0];
++            } else if (t->op == GGML_OP_MUL_MAT && j < 2) {
++                t = t->src[1];
++            } else {
++                break;
++            }
++            if (t) {
++                add_alloc_dep(user_data, t, node);
++            }
++        }
++    }
++
++    for (int i = 0; i < gf->n_nodes; ++i) {
++        // the ADD may end another pattern, which the loop would step over
++        if (ggml_metal_fusion_use_add_norm() && ggml_metal_fusion_match_raw_pattern(gf, i, ops_add_norm_mul)) {
++            for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
++                if (fusion.id == GGML_METAL_FUSION_ADD_NORM_MUL) {
++                    ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, &fusion, i);
++                }
++            }
++        }
++    }
++
+     for (int i = 0; i < gf->n_nodes; ++i) {
+         const ggml_metal_fusion * best = nullptr;
+         int best_raw = 0;
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 5d994c2..1e31dd1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -42,7 +42,12 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_TOPK_MOE,     // SOFT_MAX + ARGSORT + GET_ROWS + norm/scale (MoE routing)
+     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
++    GGML_METAL_FUSION_ADD_NORM_MUL, // ADD + RMS_NORM + MUL (the sum is stored too, GGML_METAL_ADD_NORM=1)
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
++    GGML_METAL_FUSION_HC_UP_PRE,    // (SCALE +) UNARY (silu) + MUL_MAT + DSV4_HC_PRE (GGML_METAL_FUSE_SMALL=1)
++    GGML_METAL_FUSION_HC_INJECT_POST, // (SCALE +) UNARY (sigmoid) + SCALE + DSV4_HC_POST (the same)
++    GGML_METAL_FUSION_GATED_ADD,    // UNARY (sigmoid) + MUL + ADD (the same)
++    GGML_METAL_FUSION_SOFTPLUS_GATE, // ADD + UNARY (softplus) + MUL (the same)
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index f6ab2f1..217018c 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1438,6 +1438,44 @@ typedef struct {
+     uint64_t nb_d2;
+ } ggml_metal_kargs_dsv4_hc_post;
+ 
++typedef struct {
++    int32_t  n_embd;
++    int32_t  n_lo;
++    uint64_t nb_w1;
++    uint64_t nb_lo1;
++    uint64_t nb_x1;
++    uint64_t nb_x2;
++    uint64_t nb_d1;
++    float    scale_lo;
++    float    scale;
++} ggml_metal_kargs_hc_up_pre;
++
++typedef struct {
++    int32_t  n_embd;
++    float    scale_in;
++    uint64_t nb_x1;
++    uint64_t nb_r1;
++    uint64_t nb_r2;
++    uint64_t nb_i1;
++    uint64_t nb_d1;
++    uint64_t nb_d2;
++    float    scale;
++} ggml_metal_kargs_hc_inject_post;
++
++typedef struct {
++    int32_t  ne0;
++    uint64_t nb_a1;
++    uint64_t nb_b1;
++    uint64_t nb_g1;
++    uint64_t nb_d1;
++} ggml_metal_kargs_gated_add;
++
++typedef struct {
++    int32_t  ne0;
++    uint64_t nb_a1;
++    uint64_t nb_d1;
++} ggml_metal_kargs_softplus_gate;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 6d50985..fbeffe4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -823,9 +823,144 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++static int ggml_metal_op_hc_up_pre(ggml_metal_op_t ctx, int idx, int n) {
++    const ggml_tensor * mm  = ctx->node(idx + n - 2);
++    const ggml_tensor * pre = ctx->node(idx + n - 1);
++    const ggml_tensor * w   = mm->src[0];
++    const ggml_tensor * lo  = ctx->node(idx)->src[0];
++    const ggml_tensor * x   = pre->src[0];
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_kargs_hc_up_pre args = {
++        /*.n_embd   =*/ (int32_t) x->ne[0],
++        /*.n_lo     =*/ (int32_t) w->ne[0],
++        /*.nb_w1    =*/ w->nb[1],
++        /*.nb_lo1   =*/ lo->nb[1],
++        /*.nb_x1    =*/ x->nb[1],
++        /*.nb_x2    =*/ x->nb[2],
++        /*.nb_d1    =*/ pre->nb[1],
++        /*.scale_lo =*/ n == 4 ? ggml_get_op_params_f32(ctx->node(idx), 0) : 1.0f,
++        /*.scale    =*/ ggml_get_op_params_f32(pre, 0),
++    };
++
++    char name[64];
++    snprintf(name, sizeof(name), "kernel_hc_up_pre_%s", ggml_type_name(w->type));
++
++    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(ctx->lib, name));
++    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),   1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lo),  2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),   3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pre), 4);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_embd + 3)/4, lo->ne[1], 1, 32, 4, 1);
++
++    return n;
++}
++
++static int ggml_metal_op_hc_inject_post(ggml_metal_op_t ctx, int idx, int n) {
++    const ggml_tensor * post   = ctx->node(idx + n - 1);
++    const ggml_tensor * inject = ctx->node(idx)->src[0];
++    const ggml_tensor * x      = post->src[0];
++    const ggml_tensor * res    = post->src[1];
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_kargs_hc_inject_post args = {
++        /*.n_embd   =*/ (int32_t) x->ne[0],
++        /*.scale_in =*/ n == 4 ? ggml_get_op_params_f32(ctx->node(idx), 0) : 1.0f,
++        /*.nb_x1    =*/ x->nb[1],
++        /*.nb_r1    =*/ res->nb[1],
++        /*.nb_r2    =*/ res->nb[2],
++        /*.nb_i1    =*/ inject->nb[1],
++        /*.nb_d1    =*/ post->nb[1],
++        /*.nb_d2    =*/ post->nb[2],
++        /*.scale    =*/ ggml_get_op_params_f32(ctx->node(idx + n - 2), 0),
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_hc_inject_post"));
++    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),      1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(res),    2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(inject), 3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(post),   4);
++
++    const int n_tiles = (args.n_embd + 31)/32;
++    const int nsg = std::min(4, n_tiles);
++    ggml_metal_encoder_dispatch_threadgroups(enc, (n_tiles + nsg - 1)/nsg, x->ne[1], 1, 32, nsg, 1);
++
++    return n;
++}
++
++static int ggml_metal_op_gated_add(ggml_metal_op_t ctx, int idx) {
++    const ggml_tensor * gate = ctx->node(idx)->src[0];
++    const ggml_tensor * mul  = ctx->node(idx + 1);
++    const ggml_tensor * add  = ctx->node(idx + 2);
++    const ggml_tensor * b    = mul->src[0];
++    const ggml_tensor * a    = add->src[0] == mul ? add->src[1] : add->src[0];
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_kargs_gated_add args = {
++        /*.ne0   =*/ (int32_t) add->ne[0],
++        /*.nb_a1 =*/ a->nb[1],
++        /*.nb_b1 =*/ b->nb[1],
++        /*.nb_g1 =*/ gate->nb[1],
++        /*.nb_d1 =*/ add->nb[1],
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_gated_add"));
++    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(a),    1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(b),    2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(gate), 3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(add),  4);
++
++    const int nth = std::min(256, args.ne0);
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne0 + nth - 1)/nth, add->ne[1], 1, nth, 1, 1);
++
++    return 3;
++}
++
++static int ggml_metal_op_softplus_gate(ggml_metal_op_t ctx, int idx) {
++    const ggml_tensor * add = ctx->node(idx);
++    const ggml_tensor * mul = ctx->node(idx + 2);
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_kargs_softplus_gate args = {
++        /*.ne0   =*/ (int32_t) add->ne[0],
++        /*.nb_a1 =*/ add->src[0]->nb[1],
++        /*.nb_d1 =*/ mul->nb[1],
++    };
++
++    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_softplus_gate"));
++    ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(add->src[0]), 1);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(add->src[1]), 2);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mul->src[1]), 3);
++    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mul),         4);
++
++    const int nth = std::min(256, args.ne0);
++    ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne0 + nth - 1)/nth, add->ne[1], 1, nth, 1, 1);
++
++    return 3;
++}
++
+ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if ((op->op == GGML_OP_SCALE || op->op == GGML_OP_UNARY) && ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        const ggml_metal_fusion_id id = fusion ? ggml_metal_fusion_get_id(fusion) : GGML_METAL_FUSION_NONE;
++        if (id == GGML_METAL_FUSION_HC_UP_PRE || id == GGML_METAL_FUSION_HC_INJECT_POST || id == GGML_METAL_FUSION_GATED_ADD) {
++            ctx->count_fusions(fusion);
++            return id == GGML_METAL_FUSION_GATED_ADD ? ggml_metal_op_gated_add(ctx, idx) : id == GGML_METAL_FUSION_HC_UP_PRE ? ggml_metal_op_hc_up_pre(ctx, idx, n) : ggml_metal_op_hc_inject_post(ctx, idx, n);
++        }
++    }
++
+     // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
+     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
+         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
+@@ -4099,7 +4234,20 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
+     } else if (!use_sparse && !ggml_metal_op_flash_attn_ext_use_vec(op)) {
+         // 8x8 simdgroup kernel
+-        const int nqptg = OP_FLASH_ATTN_EXT_NQPSG; // queries per threadgroup
++        // GGML_METAL_MUL_MM_WMMA=1: kernels/mul_mm_wmma.metal has a kernel for the usual case, 32 queries at a time.
++        // GGML_METAL_NVIDIA=1: so has kernels/nvidia.metal
++        static const bool use_wmma = getenv("GGML_METAL_MUL_MM_WMMA") != NULL && atoi(getenv("GGML_METAL_MUL_MM_WMMA"));
++        static const bool use_nvidia = getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"));
++        const bool wmma = props_dev->is_card && (use_wmma || use_nvidia) && kv_type == GGML_TYPE_F16 && !has_sinks && !has_bias && !has_scap &&
++            ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0 && ne00 == ne20 && ne00 >= 64 && ne00 <= 128 && ne00 % 16 == 0;
++
++        // GGML_METAL_MUL_MM_GCN=1: kernels/fa_gcn.metal has one for heads of 64 and 128. GGML_METAL_FA_GCN=0: not that one
++        static const bool use_gcn = getenv("GGML_METAL_MUL_MM_GCN") != NULL && atoi(getenv("GGML_METAL_MUL_MM_GCN")) &&
++            (getenv("GGML_METAL_FA_GCN") == NULL || atoi(getenv("GGML_METAL_FA_GCN")));
++        const bool gcn = props_dev->is_card && use_gcn && !wmma && kv_type == GGML_TYPE_F16 && !has_sinks && !has_bias && !has_scap &&
++            ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0 && ne00 == ne20 && (ne00 == 64 || ne00 == 128);
++
++        const int nqptg = wmma || gcn ? 32 : OP_FLASH_ATTN_EXT_NQPSG; // queries per threadgroup
+         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
+ 
+         GGML_ASSERT(nqptg <= 32);
+@@ -4195,14 +4343,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         };
+ 
+         // simdgroups per threadgroup (a.k.a. warps)
+-        int32_t nsg = ne00 >= 512 ? 8 : 4;
++        int32_t nsg = wmma ? (use_nvidia ? 1 : 2) : ne00 >= 512 ? 8 : 4;
+ 
+         // the quantized KV scratch can exceed the threadgroup limit for large heads
+-        if (fa_smem(nsg) > props_dev->max_theadgroup_memory_size) {
++        if (!wmma && !gcn && fa_smem(nsg) > props_dev->max_theadgroup_memory_size) {
+             nsg = 4;
+         }
+ 
+-        const size_t smem = fa_smem(nsg);
++        const size_t smem = wmma ? (32*ne00 + 32*ncpsg)*sizeof(ggml_fp16_t) : gcn ? 16 : fa_smem(nsg); // fa_gcn.metal's is its own
+ 
+         const int32_t ns10 = nb11_attn/nb10_attn;
+         const int32_t ns20 = nb21_attn/nb20_attn;
+@@ -4242,7 +4390,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             /*.logit_softcap =*/ logit_softcap,
+         };
+ 
+-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, kv_type, ns10, ns20);
++        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, gcn ? 3 : nsg, kv_type, ns10, ns20);
+ 
+         ggml_metal_encoder_set_pipeline(enc, pipeline);
+         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+@@ -4413,8 +4561,19 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             }
+         }
+ 
++        // GGML_METAL_NVIDIA=1: kernels/nvidia.metal has a kernel for the usual case that needs no second dispatch
++        static const bool use_nvidia = getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA"));
++        if (props_dev->is_card && use_nvidia && kv_type == GGML_TYPE_F16 && !use_sparse && !has_rows && !has_sinks && !has_bias && !has_scap && !has_kvpad &&
++            ne00 == ne20 && (ne00 == 64 || ne00 == 128) &&
++            (bid_src0.offs | bid_k.offs | bid_v.offs | bid_dst.offs | nb01 | nb02 | nb03 | nb11_attn | nb12_attn | nb13_attn |
++             nb21_attn | nb22_attn | nb23_attn) % 16 == 0) {
++            nqptg = 1;
++            nsg   = 8; // FA_VEC_NSG
++            nwg   = 1;
++        }
++
+         // fall back to baseline (Q=1) if the tuned config exceeds threadgroup memory
+-        if (fa_vec_smem(nsg, nqptg) > props_dev->max_theadgroup_memory_size) {
++        if (nsg != 8 && fa_vec_smem(nsg, nqptg) > props_dev->max_theadgroup_memory_size) {
+             cfg   = ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20);
+             nqptg = cfg.Q;  // = 1
+         }
+@@ -4471,7 +4630,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+         ggml_metal_encoder_set_buffer  (enc, use_sparse ? bid_idx : (has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0), 8);
+ 
+-        const size_t smem = fa_vec_smem(nsg, nqptg);
++        const size_t smem = nsg == 8 ? 16 : fa_vec_smem(nsg, nqptg); // nvidia.metal's threadgroup memory is its own
+ 
+         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+ 
+@@ -4523,6 +4682,42 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// c = add(a, b), d = mul(rms_norm(c), w)
++static int ggml_metal_op_add_norm_mul(ggml_metal_op_t ctx, int idx) {
++    const ggml_tensor * add  = ctx->node(idx);
++    const ggml_tensor * norm = ctx->node(idx + 1);
++    const ggml_tensor * mul  = ctx->node(idx + 2);
++    const ggml_tensor * w    = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    ggml_metal_kargs_norm args = {};
++    args.ne00   = add->ne[0];
++    args.ne00_t = add->ne[0]/4;
++    args.nb1    = add->nb[1];
++    args.nb2    = add->nb[2];
++    args.nb3    = add->nb[3];
++    memcpy(&args.eps, norm->op_params, sizeof(float));
++
++    auto pipeline = ggml_metal_library_get_pipeline_add_norm_mul(ctx->lib);
++
++    const int nth = std::min((args.ne00_t + 31)/32*32, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)/32*32);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add->src[0]), 1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add->src[1]), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),   3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(add), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul), 5);
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, add->ne[1], add->ne[2], add->ne[3], nth, 1, 1);
++
++    return 3;
++}
++
+ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+     int n_fuse = 1;
+     const ggml_metal_fusion * fusion = nullptr;
+@@ -4545,6 +4740,17 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+             ctx->count_fusions(fusion);
+             return ggml_metal_op_moe_reduce(ctx, idx);
+         }
++
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_NORM_MUL) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_add_norm_mul(ctx, idx);
++        }
++
++        // softplus(a + bias) * scale
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SOFTPLUS_GATE) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_softplus_gate(ctx, idx);
++        }
+     }
+ 
+     ggml_tensor * op = ctx->node(idx);
+diff --git a/ggml/src/ggml-metal/ggml-metal-tuning.cpp b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+index 0fe5027..8ef34ab 100644
+--- a/ggml/src/ggml-metal/ggml-metal-tuning.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-metal-tuning.h"
+ 
++#include <array>
+ #include <cstddef>
+ #include <cstring>
+ #include <iterator>
+@@ -1137,11 +1138,7 @@ static const fa_vec_cfg_t * find_cfg(const fa_vec_entry_t * tbl, size_t n, const
+     return nullptr;
+ }
+ 
+-fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01) {
+-    if (g_override_set) {
+-        return g_override_cfg;
+-    }
+-
++static fa_vec_cfg_t fa_vec_search(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01) {
+     const fa_vec_cfg_t baseline = fa_vec_baseline_cfg(dk, dv);
+ 
+     const int ne11_b = fa_vec_ne11_bucket(ne11);
+@@ -1172,4 +1169,22 @@ fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11
+     return baseline;
+ }
+ 
++fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01) {
++    if (g_override_set) {
++        return g_override_cfg;
++    }
++
++    // every layer asks the same, and the table is long
++    static thread_local std::array<int64_t, 6> last = { -1 };
++    static thread_local fa_vec_cfg_t cfg;
++
++    const std::array<int64_t, 6> key = { gpu_family, dtype, dk, dv, ne11, ne01 };
++    if (last != key) {
++        cfg  = fa_vec_search(gpu_family, dtype, dk, dv, ne11, ne01);
++        last = key;
++    }
++
++    return cfg;
++}
++
+ }  // namespace ggml_metal_tuning
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index bcd70c7..55ca056 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -9,6 +9,8 @@
+ #include "ggml-metal-ops.h"
+ #include "ggml-metal-tuning.h"
+ 
++#include <algorithm>
++#include <cstring>
+ #include <mutex>
+ #include <string>
+ 
+@@ -346,10 +348,19 @@ static size_t ggml_backend_metal_buffer_type_shared_get_alignment(ggml_backend_b
+     GGML_UNUSED(buft);
+ }
+ 
++// weights go to a card in blocks of up to 4 GiB: kernels that reach further need 64-bit offsets, which are slower there.
++// A larger tensor still gets a block of its own
++static size_t ggml_backend_metal_block_size(ggml_metal_device_t dev) {
++    const ggml_metal_device_props * props = ggml_metal_device_get_props(dev);
++    const size_t most = (size_t) 4 << 30;
++
++    return props->is_card && props->max_buffer_size > most ? most : props->max_buffer_size;
++}
++
+ static size_t ggml_backend_metal_buffer_type_shared_get_max_size(ggml_backend_buffer_type_t buft) {
+     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)buft->device->context;
+ 
+-    return ggml_metal_device_get_props(ctx_dev)->max_buffer_size;
++    return ggml_backend_metal_block_size(ctx_dev);
+ }
+ 
+ static size_t ggml_backend_metal_buffer_type_shared_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+@@ -427,7 +438,7 @@ static size_t ggml_backend_metal_buffer_type_private_get_alignment(ggml_backend_
+ static size_t ggml_backend_metal_buffer_type_private_get_max_size(ggml_backend_buffer_type_t buft) {
+     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)buft->device->context;
+ 
+-    return ggml_metal_device_get_props(ctx_dev)->max_buffer_size;
++    return ggml_backend_metal_block_size(ctx_dev);
+ }
+ 
+ static size_t ggml_backend_metal_buffer_type_private_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+@@ -775,7 +786,8 @@ static void ggml_backend_metal_device_get_props(ggml_backend_dev_t dev, ggml_bac
+     props->caps = {
+         /* .async                 = */ true,
+         /* .host_buffer           = */ false,
+-        /* .buffer_from_host_ptr  = */ true,
++        // a card would read a mapped model's weights from the Mac's memory in every pass, so it gets a copy
++        /* .buffer_from_host_ptr  = */ !ggml_metal_device_get_props((ggml_metal_device_t)dev->context)->is_card,
+         /* .events                = */ true,
+         /* .mmap_support          = */ true,
+         /* .fast_async_host_input = */ false,
+@@ -1100,6 +1112,8 @@ ggml_backend_reg_t ggml_backend_metal_reg(void) {
+         const char * env = getenv("GGML_METAL_DEVICES");
+         if (env) {
+             g_devices = atoi(env);
++        } else if (const char * names = getenv("GGML_METAL_DEVICE_NAME")) {
++            g_devices = 1 + (int) std::count(names, names + strlen(names), ',');
+         }
+ 
+         static std::vector<ggml_backend_device_ptr> devs;
+diff --git a/ggml/src/ggml-metal/kernels/dequantize.h b/ggml/src/ggml-metal/kernels/dequantize.h
+index a617981..abccaf7 100644
+--- a/ggml/src/ggml-metal/kernels/dequantize.h
++++ b/ggml/src/ggml-metal/kernels/dequantize.h
+@@ -238,7 +238,9 @@ void dequantize_q5_0(device const block_q5_0 * xb, short il, thread type4x4 & re
+     const float md = -16.h * xb->d;
+     const ushort mask = il ? 0x00F0 : 0x000F;
+ 
+-    const uint32_t qh = *((device const uint32_t *)xb->qh);
++    // qh is 2 bytes into a block of 22: Nvidia's cards refuse to read 4 bytes at once there
++    device const uint16_t * qh2 = (device const uint16_t *)xb->qh;
++    const uint32_t qh = qh2[0] | (uint32_t) qh2[1] << 16;
+ 
+     const int x_mv = il ? 4 : 0;
+ 
+@@ -270,7 +272,8 @@ void dequantize_q5_0_t4(device const block_q5_0 * xb, short il, thread type4 & r
+     const float md = -16.h * xb->d;
+     const ushort mask = (il/4) ? 0x00F0 : 0x000F;
+ 
+-    const uint32_t qh = *((device const uint32_t *)xb->qh);
++    device const uint16_t * qh2 = (device const uint16_t *)xb->qh;
++    const uint32_t qh = qh2[0] | (uint32_t) qh2[1] << 16;
+ 
+     const int x_mv = (il/4) ? 4 : 0;
+ 
+diff --git a/ggml/src/ggml-metal/kernels/fa_gcn.metal b/ggml/src/ggml-metal/kernels/fa_gcn.metal
+new file mode 100644
+index 0000000..7f4e949
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/fa_gcn.metal
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: MIT
++// ggml's flash attention with F16 keys and values for GCN's 64-lane waves, in place of the simdgroup_matrix kernel Apple's
++// GPUs want: one head's 32 queries, 64 keys at a time, for 128 threads. Neither bias, softcap, sinks nor a padded cache.
++// As in mul_mm_gcn.metal, tiles of both factors go to threadgroup memory as 32-bit floats and each thread keeps its own
++// sums: thread t has the 4 queries from 4*(t/16) on, of the 4 keys (or DK/16 columns) that t%16 picks.
++#include "common.h"
++
++#ifdef GGML_METAL_MUL_MM_GCN
++
++constant bool FC_fa_gcn_has_mask [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
++static_assert(OP_FLASH_ATTN_EXT_NCPSG == 64, "the pass over the mask's blocks counts in 64 keys");
++
++// Written out where it matters: Metal's compiler leaves such loops rolled whatever the pragma says
++#define FA_4(X) X(0) X(1) X(2) X(3)
++#define FA_16(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
++
++// The sum or maximum over the 16 threads that share queries
++static inline float4 gcn_sum16(float4 x) {
++    x = quad_sum(x);
++    x += simd_shuffle_xor(x, ushort(4));
++    return x + simd_shuffle_xor(x, ushort(8));
++}
++static inline float4 gcn_max16(float4 x) {
++    x = quad_max(x);
++    x = max(x, simd_shuffle_xor(x, ushort(4)));
++    return max(x, simd_shuffle_xor(x, ushort(8)));
++}
++
++template<short DK> // head size of keys and values, 64 or 128
++kernel void kernel_flash_attn_ext_gcn(
++        constant ggml_metal_kargs_flash_attn_ext & args,
++        device const char * q,
++        device const char * k,
++        device const char * v,
++        device const char * mask,
++        device const char * sinks,
++        device const char * pad,
++        device const char * blk,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]]) {
++    constexpr short DC = DK/64; // float4s of a row of values per thread
++    // first queries (16 values of 32) and keys (16 of 64), later the probabilities (64 keys of 32) and values (16 keys)
++    threadgroup float tg[64*32 + 16*DK];
++    threadgroup float * sq = tg, * sk = tg + 16*32, * sp = tg, * sv = tg + 64*32;
++
++    const int t = tiitg, t16 = t%16, tq = t/16*4, tk = t16*4;
++    const int iq1 = tgpig.x*32, iq2 = tgpig.y, iq3 = tgpig.z;
++
++    q += iq2*args.nb02 + iq3*args.nb03;
++    const uint64_t ikv2 = iq2/(args.ne02/args.ne_12_2), ikv3 = iq3/(args.ne03/args.ne_12_3);
++    k += ikv2*args.nb12 + ikv3*args.nb13;
++    v += ikv2*args.nb22 + ikv3*args.nb23;
++    mask += (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33;
++    blk += (((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*((args.ne01 + 31)/32) + iq1/32)*((args.ne11 + 63)/64);
++
++    // what this thread copies: 4 values of a query, 8 of a key, DK/8 of a row of values
++    const int lq = t%32, pq = t/32*4, lk = t%64, pk = t/64*8, lv = t16, pv = t/16*(DK/8);
++    device const float4 * qt = (device const float4 *) (q + min(iq1 + lq, args.ne01 - 1)*args.nb01 + pq*4);
++
++    float4 o[4*DC]; // sums of values, up to the factor 1/S; o[c]: this thread's 4 queries of column c
++#define FA_COLS(X) FA_4(X) if (DC > 1) { X(4) X(5) X(6) X(7) }
++#define FA_O0(c) o[c] = 0.0f;
++    FA_COLS(FA_O0)
++    float4 S = 0.0f, M = -FLT_MAX/2;
++
++    for (int ic = 0; ic < args.ne11; ic += 64) {
++        const char blk_cur = FC_fa_gcn_has_mask ? blk[ic/64] : char(2); // 0: all masked, 2: nothing masked
++        if (blk_cur == 0) {
++            continue;
++        }
++
++        // s = Q*K^T; s[i]: this thread's 4 queries for key tk + i
++        float4 s[4];
++#define FA_S0(i) s[i] = 0.0f;
++        FA_4(FA_S0)
++        device const half4 * kt = (device const half4 *) (k + (ic + lk)*args.nb11 + pk*2);
++        // each step's values are fetched while the step before is worked out
++        float4 qn = qt[0], k0 = float4(kt[0]), k1 = float4(kt[1]);
++        for (int i = 0; i < DK; i += 16) {
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++#define FA_PUTQ(n) sq[(pq + n)*32 + lq] = qn[n];
++#define FA_PUTK(n) sk[(pk + n)*64 + lk] = k0[n]; sk[(pk + 4 + n)*64 + lk] = k1[n];
++            FA_4(FA_PUTQ)
++            FA_4(FA_PUTK)
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (i + 16 < DK) {
++                qn = qt[i/4 + 4];
++                k0 = float4(kt[i/4 + 4]);
++                k1 = float4(kt[i/4 + 5]);
++            }
++#define FA_QK(n) { \
++                const float4 a = *(threadgroup const float4 *) (sq + (n)*32 + tq), b = *(threadgroup const float4 *) (sk + (n)*64 + tk); \
++                s[0] += a*b.x; s[1] += a*b.y; s[2] += a*b.z; s[3] += a*b.w; }
++            FA_16(FA_QK)
++        }
++
++#define FA_SCALE(i) s[i] *= args.scale;
++        FA_4(FA_SCALE)
++        if (blk_cur != 2) {
++#define FA_MASK(n) { \
++                const half4 m = *(device const packed_half4 *) (mask + min(iq1 + tq + n, args.ne01 - 1)*args.nb31 + (ic + tk)*2); \
++                s[0][n] += m.x; s[1][n] += m.y; s[2][n] += m.z; s[3][n] += m.w; }
++            FA_4(FA_MASK)
++        }
++
++        // softmax so far: each new maximum scales what is there down
++        const float4 m = max(M, gcn_max16(max(max(s[0], s[1]), max(s[2], s[3])))), ms = exp(M - m);
++        M = m;
++#define FA_EXP(i) s[i] = exp(s[i] - m);
++        FA_4(FA_EXP)
++        S = S*ms + gcn_sum16(s[0] + s[1] + s[2] + s[3]);
++#define FA_RESCALE(c) o[c] *= ms;
++        FA_COLS(FA_RESCALE)
++
++        // o += s*V
++        device const half4 * vt = (device const half4 *) (v + (ic + lv)*args.nb21 + pv*2);
++        const uint64_t vs = 16*args.nb21/8;
++        float4 vn[2*DC];
++#define FA_FETCHV(n) if (n < 2*DC) vn[n] = float4(vt[n]);
++        FA_4(FA_FETCHV)
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++#define FA_PUTP(i) *(threadgroup float4 *) (sp + (tk + i)*32 + tq) = s[i];
++        FA_4(FA_PUTP)
++        for (int i = 0; i < 64; i += 16) {
++#define FA_PUTV(n) if (n < 2*DC) *(threadgroup float4 *) (sv + lv*DK + pv + 4*n) = vn[n];
++            FA_4(FA_PUTV)
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (i + 16 < 64) {
++                vt += vs;
++                FA_4(FA_FETCHV)
++            }
++#define FA_PV4(c, val) o[c] += p*val.x; o[c + 1] += p*val.y; o[c + 2] += p*val.z; o[c + 3] += p*val.w;
++#define FA_PV(n) { \
++                const float4 p = *(threadgroup const float4 *) (sp + (i + n)*32 + tq); \
++                threadgroup const float4 * r = (threadgroup const float4 *) (sv + (n)*DK + t16*4*DC); \
++                const float4 x = r[0]; \
++                FA_PV4(0, x) \
++                if (DC > 1) { const float4 y = r[1]; FA_PV4(4, y) } }
++            FA_16(FA_PV)
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    S = select(1.0f/S, float4(0.0f), S == 0.0f);
++    device float * d = (device float *) dst + ((uint64_t) iq3*args.ne2*args.ne1 + iq2)*DK + t16*4*DC;
++#define FA_STORE1(c, n) d[(uint64_t) (iq1 + tq + n)*args.ne1*DK + c] = o[c][n]*S[n];
++#define FA_STORE(n) if (iq1 + tq + n < args.ne01) { \
++        FA_STORE1(0, n) FA_STORE1(1, n) FA_STORE1(2, n) FA_STORE1(3, n) \
++        if (DC > 1) { FA_STORE1(4, n) FA_STORE1(5, n) FA_STORE1(6, n) FA_STORE1(7, n) } }
++    FA_4(FA_STORE)
++}
++
++typedef decltype(kernel_flash_attn_ext_gcn<64>) flash_attn_ext_gcn_t;
++template [[host_name("kernel_flash_attn_ext_gcn_f16_dk64_dv64")]]   kernel flash_attn_ext_gcn_t kernel_flash_attn_ext_gcn<64>;
++template [[host_name("kernel_flash_attn_ext_gcn_f16_dk128_dv128")]] kernel flash_attn_ext_gcn_t kernel_flash_attn_ext_gcn<128>;
++
++#endif // GGML_METAL_MUL_MM_GCN
+diff --git a/ggml/src/ggml-metal/kernels/fuse_small.metal b/ggml/src/ggml-metal/kernels/fuse_small.metal
+new file mode 100644
+index 0000000..f7ca912
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/fuse_small.metal
+@@ -0,0 +1,143 @@
++// SPDX-License-Identifier: MIT
++// Chains of small operations in one kernel each, for models that make thousands of them per token, such as Qwen4
++// (GGML_METAL_FUSE_SMALL=1). Alone, each costs a card more to start than to run.
++#include "common.h"
++#include "dequantize.h"
++
++// mixed = scale * sum over the streams h of x[h] * sigmoid(W[h] * silu(s * lo)). W has n_lo values in each of 4*n_embd rows. A
++// SIMD-group works out one value of mixed, from 4 rows of W, in pieces of 16 values.
++template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
++kernel void kernel_hc_up_pre(
++        constant ggml_metal_kargs_hc_up_pre & args,
++        device const char * w,
++        device const char * lo,
++        device const char * x,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3  ntg[[threads_per_threadgroup]]) {
++    const int i  = (int) tgpig.x*ntg.y + sgitg;
++    const int it = tgpig.y;
++    if (i >= args.n_embd) {
++        return;
++    }
++
++    const int n = args.n_lo/16;
++    device const float4x4 * y = (device const float4x4 *) (lo + it*args.nb_lo1);
++
++    float4 g = 0.0f;
++    for (int j = tiisg; j < 4*n; j += 32) {
++        const int h = j/n, m = j%n;
++
++        float4x4 a;
++        dequantize_func((device const block_q *) (w + (i + h*args.n_embd)*args.nb_w1) + m/nl, short(m%nl), a);
++
++        const float4x4 b = y[m];
++        float sum = 0.0f;
++        FOR_UNROLL (short c = 0; c < 4; ++c) {
++            const float4 v = args.scale_lo*b[c];
++            sum += dot(a[c], v/(1.0f + exp(-v)));
++        }
++        g += select(float4(0.0f), float4(sum), int4(h) == int4(0, 1, 2, 3));
++    }
++    g = simd_sum(g);
++
++    // one stream in each of 4 threads
++    float r = 0.0f;
++    if (tiisg < 4) {
++        r = *((device const float *) (x + it*args.nb_x2 + tiisg*args.nb_x1) + i)/(1.0f + exp(-g[tiisg]));
++    }
++    r = simd_sum(r);
++    if (tiisg == 0) {
++        *((device float *) (dst + it*args.nb_d1) + i) = args.scale*r;
++    }
++}
++
++typedef decltype(kernel_hc_up_pre<float4x4, 1, dequantize_f32>) hc_up_pre_t;
++#define HC_UP_PRE(type, block, nl) template [[host_name("kernel_hc_up_pre_" #type)]] kernel hc_up_pre_t kernel_hc_up_pre<block, nl, dequantize_##type>;
++HC_UP_PRE(f32,     float4x4,      1)
++HC_UP_PRE(f16,     half4x4,       1)
++#if defined(GGML_METAL_HAS_BF16)
++HC_UP_PRE(bf16,    bfloat4x4,     1)
++#endif
++HC_UP_PRE(q4_0,    block_q4_0,    2)
++HC_UP_PRE(q5_0,    block_q5_0,    2)
++HC_UP_PRE(q8_0,    block_q8_0,    2)
++HC_UP_PRE(q2_K,    block_q2_K,    QK_NL)
++HC_UP_PRE(q3_K,    block_q3_K,    QK_NL)
++HC_UP_PRE(q4_K,    block_q4_K,    QK_NL)
++HC_UP_PRE(q5_K,    block_q5_K,    QK_NL)
++HC_UP_PRE(q6_K,    block_q6_K,    QK_NL)
++HC_UP_PRE(iq2_xxs, block_iq2_xxs, QK_NL)
++HC_UP_PRE(iq2_xs,  block_iq2_xs,  QK_NL)
++HC_UP_PRE(iq2_s,   block_iq2_s,   QK_NL)
++HC_UP_PRE(iq3_xxs, block_iq3_xxs, QK_NL)
++HC_UP_PRE(iq3_s,   block_iq3_s,   QK_NL)
++HC_UP_PRE(iq4_nl,  block_iq4_nl,  2)
++HC_UP_PRE(iq4_xs,  block_iq4_xs,  QK_NL)
++
++// dst[h] = x * scale * sigmoid(scale_in * inject[h]) + residual[h]
++kernel void kernel_hc_inject_post(
++        constant ggml_metal_kargs_hc_inject_post & args,
++        device const char * x,
++        device const char * residual,
++        device const char * inject,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3  ntg[[threads_per_threadgroup]]) {
++    const int it = tgpig.y;
++    const int i  = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
++    if (i >= args.n_embd) {
++        return;
++    }
++
++    const float4 p = args.scale/(1.0f + exp(-args.scale_in*(*(device const packed_float4 *) (inject + it*args.nb_i1))));
++    const float xv = *((device const float *) (x + it*args.nb_x1) + i);
++    FOR_UNROLL (short h = 0; h < 4; ++h) {
++        *((device float *) (dst + it*args.nb_d2 + h*args.nb_d1) + i) = xv*p[h] + *((device const float *) (residual + it*args.nb_r2 + h*args.nb_r1) + i);
++    }
++}
++
++// dst = a + b * sigmoid(gate), with one gate for each row
++kernel void kernel_gated_add(
++        constant ggml_metal_kargs_gated_add & args,
++        device const char * a,
++        device const char * b,
++        device const char * gate,
++        device       char * dst,
++        uint3 tgpig[[threadgroup_position_in_grid]],
++        uint3 tpitg[[thread_position_in_threadgroup]],
++        uint3   ntg[[threads_per_threadgroup]]) {
++    const int i = tgpig.x*ntg.x + tpitg.x, it = tgpig.y;
++    if (i >= args.ne0) {
++        return;
++    }
++
++    const float g = 1.0f/(1.0f + exp(-*(device const float *) (gate + it*args.nb_g1)));
++    *((device float *) (dst + it*args.nb_d1) + i) = *((device const float *) (a + it*args.nb_a1) + i) + *((device const float *) (b + it*args.nb_b1) + i)*g;
++}
++
++// dst = softplus(a + bias) * scale, where bias and scale are one row for all
++kernel void kernel_softplus_gate(
++        constant ggml_metal_kargs_softplus_gate & args,
++        device const char  * a,
++        device const float * bias,
++        device const float * scale,
++        device       char  * dst,
++        uint3 tgpig[[threadgroup_position_in_grid]],
++        uint3 tpitg[[thread_position_in_threadgroup]],
++        uint3   ntg[[threads_per_threadgroup]]) {
++    const int i = tgpig.x*ntg.x + tpitg.x, it = tgpig.y;
++    if (i >= args.ne0) {
++        return;
++    }
++
++    const float x = *((device const float *) (a + it*args.nb_a1) + i) + bias[i];
++    // log(1 + e) loses small values of e, so take its series there
++    const float e = exp(x);
++    const float y = x > 20.0f ? x : e < 1e-3f ? e*(1.0f - e*(0.5f - e/3.0f)) : log(1.0f + e);
++    *((device float *) (dst + it*args.nb_d1) + i) = y*scale[i];
++}
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_gcn.metal b/ggml/src/ggml-metal/kernels/mul_mm_gcn.metal
+new file mode 100644
+index 0000000..c59d90f
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/mul_mm_gcn.metal
+@@ -0,0 +1,231 @@
++// SPDX-License-Identifier: MIT
++// mul_mm_gcn: ggml's matrix multiplication (src0 quantized, src1 float) for GCN's 64-lane waves, in place of the
++// simdgroup_matrix kernels Apple's GPUs want. The threadgroup unpacks a BM x BK tile of src0 and a BN x BK tile of src1
++// into threadgroup memory as floats, k first, so that each thread's TM rows and TN columns are neighbours there; each
++// thread then keeps its own TM x TN sums in registers, one multiply-add per sum and k. BM * BN = NT * TM * TN.
++#include <metal_stdlib>
++using namespace metal;
++
++#ifndef BM // ggml_metal_library_get_pipeline_mul_mm has BM, BN and NT too
++#ifndef MUL_MM_GCN_BM
++#define MUL_MM_GCN_BM 128
++#endif
++#define BM MUL_MM_GCN_BM
++#define BN 64
++#define BK 16
++#define NT BM
++#define TM 8
++#define TN 8
++#endif
++#define UNROLL _Pragma("clang loop unroll(full)") for
++
++struct mm_args { // ggml_metal_kargs_mul_mm
++    int ne00, ne02;
++    ulong nb01, nb02, nb03;
++    int ne12;
++    ulong nb10, nb11, nb12, nb13;
++    int ne0, ne1;
++    short r2, r3;
++};
++
++// Blocks of q6_K and q8_0 can start 2 bytes off a multiple of 4. AMD's cards read words from there, Nvidia's stop.
++#ifdef MUL_MM_GCN_ALIGNED
++static inline uint word(device const uint *q, int i) {
++    device const ushort *h = (device const ushort *)q + 2 * i;
++    return h[0] | uint(h[1]) << 16;
++}
++#else
++static inline uint word(device const uint *q, int i) { return q[i]; }
++#endif
++
++// One thread's share of a row's BK values: VA of them from k0 on, in the block at p
++#define VA (BM * BK / NT)
++#define VB (BN * BK / NT)
++
++struct q4_K {
++    enum { BYTES = 144 };
++    uint w0, s0, s1, s2;
++    void head(device const uchar *p) {
++        device const uint *w = (device const uint *)p;
++        w0 = w[0], s0 = w[1], s1 = w[2], s2 = w[3];
++    }
++    void fetch(device const uchar *p, uint k, thread uint *x) { // k: 0..255, a multiple of VA
++        device const uint *q = (device const uint *)(p + 16 + 32 * (k / 64) + k % 32);
++        UNROLL (int i = 0; i < VA / 4; i++) x[i] = q[i];
++    }
++    void unpack(thread const uint *w, uint k, thread float *v) {
++        const uint j = k / 32, b = 8 * (j & 3);
++        const uint lo = (j < 4 ? s0 : s1) >> b, hi = s2 >> b; // scales[j], scales[j + 4 if j >= 4]
++        const uint mn = s1 >> b;
++        const uint sc = j < 4 ? lo & 63 : (hi & 15) | ((s0 >> b & 0xc0) >> 2);
++        const uint ml = j < 4 ? mn & 63 : (hi >> 4 & 15) | ((s1 >> b & 0xc0) >> 2);
++        const float2 d = float2(as_type<half2>(w0));
++        const float dl = d.x * float(sc), m = d.y * float(ml);
++        UNROLL (int i = 0; i < VA / 4; i++) {
++            const uint x = (w[i] >> (j & 1 ? 4 : 0)) & 0x0f0f0f0f;
++            UNROLL (int n = 0; n < 4; n++) v[4 * i + n] = dl * float((x >> 8 * n) & 0xff) - m;
++        }
++    }
++};
++
++struct q6_K {
++    enum { BYTES = 210 };
++    float d;
++    void head(device const uchar *p) { d = float(*(device const half *)(p + 208)); }
++    // ql[128], qh[64], scales[16]: 128 values share 64 bytes of ql (32 low nibbles, then high) and 32 of qh
++    void fetch(device const uchar *p, uint k, thread uint *x) {
++        const uint g = k / 128, r = k % 128, col = r % 32, row = r / 32;
++        device const uint *l = (device const uint *)(p + 64 * g + 32 * (row & 1) + col);
++        device const uint *h = (device const uint *)(p + 128 + 32 * g + col);
++        UNROLL (int i = 0; i < VA / 4; i++)
++            x[i] = ((word(l, i) >> (row & 2 ? 4 : 0)) & 0x0f0f0f0f) | (((word(h, i) >> 2 * row) & 0x03030303) << 4);
++        x[VA / 4] = uint(int(*(device const char *)(p + 192 + k / 16)));
++    }
++    void unpack(thread const uint *x, uint k, thread float *v) {
++        const float s = d * float(int(x[VA / 4])), m = 32.0f * s;
++        UNROLL (int i = 0; i < VA / 4; i++) UNROLL (int n = 0; n < 4; n++) v[4 * i + n] = s * float((x[i] >> 8 * n) & 0xff) - m;
++    }
++};
++
++struct q8_0 {
++    enum { BYTES = 272 }; // 8 blocks of 32 values, 34 bytes each
++    void head(device const uchar *) {}
++    void fetch(device const uchar *p, uint k, thread uint *x) {
++        p += 34 * (k / 32);
++        device const uint *q = (device const uint *)(p + 2 + k % 32);
++        UNROLL (int i = 0; i < VA / 4; i++) x[i] = word(q, i) ^ 0x80808080;
++        x[VA / 4] = uint(*(device const ushort *)p);
++    }
++    void unpack(thread const uint *x, uint k, thread float *v) {
++        const float d = as_type<half2>(x[VA / 4]).x, m = 128.0f * d;
++        UNROLL (int i = 0; i < VA / 4; i++) UNROLL (int n = 0; n < 4; n++) v[4 * i + n] = d * float((x[i] >> 8 * n) & 0xff) - m;
++    }
++};
++
++// The sums, and all that touches them, are written out: Metal's compiler leaves some of these loops rolled whatever the
++// pragma says, and an array indexed at run time costs the card a branch per access.
++#if TM == 4
++#define ROWS(X, j) X(j, 0)
++#elif TM == 8
++#define ROWS(X, j) X(j, 0) X(j, 1)
++#elif TM == 16
++#define ROWS(X, j) X(j, 0) X(j, 1) X(j, 2) X(j, 3)
++#endif
++#define SUMS4(X, j) ROWS(X, j) ROWS(X, j + 1) ROWS(X, j + 2) ROWS(X, j + 3)
++#if TN == 4
++#define SUMS(X) SUMS4(X, 0)
++#elif TN == 8
++#define SUMS(X) SUMS4(X, 0) SUMS4(X, 4)
++#endif
++typedef float4 acc_t[TN][TM / 4];
++
++// One value of k: adds src0's TM rows times src1's TN columns to the thread's sums
++static inline __attribute__((always_inline)) void step1(thread acc_t &acc, threadgroup const float *a, threadgroup const float *b) {
++    float4 va[4], vb[2];
++#define LOADA(j, i) va[i] = *(threadgroup const float4 *)(a + 4 * (i));
++    ROWS(LOADA, 0)
++    vb[0] = *(threadgroup const float4 *)b;
++#if TN == 8
++    vb[1] = *(threadgroup const float4 *)(b + 4);
++#endif
++#define MADD(j, i) acc[j][i] += va[i] * vb[(j) / 4][(j) % 4];
++    SUMS(MADD)
++}
++
++static inline __attribute__((always_inline)) void step(thread acc_t &acc, threadgroup const float *a, threadgroup const float *b) {
++    step1(acc, a, b);
++    step1(acc, a + BM, b + BN);
++    step1(acc, a + 2 * BM, b + 2 * BN);
++    step1(acc, a + 3 * BM, b + 3 * BN);
++}
++
++// This thread's VB values of src1, 4 at a time
++#define FETCH1(i) nb[i] = float4(*(device const packed_float4 *)(y + 4 * (i)));
++#define PUT4(i) sb[(kb + 4 * (i)) * BN + lb] = vb[i].x; sb[(kb + 4 * (i) + 1) * BN + lb] = vb[i].y; \
++    sb[(kb + 4 * (i) + 2) * BN + lb] = vb[i].z; sb[(kb + 4 * (i) + 3) * BN + lb] = vb[i].w;
++#if VB == 4
++#define FETCHB FETCH1(0)
++#define PUTB PUT4(0)
++#elif VB == 8
++#define FETCHB FETCH1(0) FETCH1(1)
++#define PUTB PUT4(0) PUT4(1)
++#elif VB == 16
++#define FETCHB FETCH1(0) FETCH1(1) FETCH1(2) FETCH1(3)
++#define PUTB PUT4(0) PUT4(1) PUT4(2) PUT4(3)
++#endif
++
++template <typename Q>
++kernel void kernel_mul_mm_gcn(constant mm_args &args [[buffer(0)]], device const uchar *src0 [[buffer(1)]],
++                       device const uchar *src1 [[buffer(2)]], device float *dst [[buffer(3)]],
++                       uint3 tg [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]]) {
++    threadgroup float sa[BK * BM], sb[BK * BN];
++    const uint t = ti;
++    const int im = int(tg.z), r0 = int(tg.y) * BM, r1 = int(tg.x) * BN;
++    const int i12 = im % args.ne12, i13 = im / args.ne12;
++    const uint la = t % BM, lb = t % BN;                     // the src0 row and src1 row this thread unpacks
++    const uint ka = t / BM * VA, kb = t / BN * VB;           // from which k in the tile
++    const int ra = min(r0 + int(la), args.ne0 - 1), rb = min(r1 + int(lb), args.ne1 - 1);
++    device const uchar *x = src0 + args.nb01 * ulong(ra) + args.nb02 * ulong(i12 / args.r2) + args.nb03 * ulong(i13 / args.r3);
++    device const float *y = (device const float *)(src1 + args.nb11 * ulong(rb) + args.nb12 * ulong(i12) + args.nb13 * ulong(i13)) + kb;
++    const uint ta = t % (BM / TM) * TM, tb = t / (BM / TM) * TN;
++
++    acc_t acc;
++#define ZERO(j, i) acc[j][i] = 0.0f;
++    SUMS(ZERO)
++    // Each step's data is fetched while the step before it is computed, so that its latency is hidden.
++    Q q, qn;
++    uint xa[VA / 4 + 1], na[VA / 4 + 1];
++    float4 vb[4], nb[4];
++    qn.head(x);
++    qn.fetch(x, ka, na);
++    FETCHB
++    for (int k = 0; k < args.ne00; k += BK) {
++        const uint kb256 = uint(k) % 256;
++        q = qn;
++        UNROLL (int i = 0; i < VA / 4 + 1; i++) xa[i] = na[i];
++        vb[0] = nb[0], vb[1] = nb[1], vb[2] = nb[2], vb[3] = nb[3];
++        float va[VA];
++        q.unpack(xa, kb256 + ka, va);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        UNROLL (int i = 0; i < VA; i++) sa[(ka + i) * BM + la] = va[i];
++        PUTB
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        y += BK;
++        if (k + BK < args.ne00) {
++            if (kb256 + BK == 256) {
++                x += Q::BYTES;
++                qn.head(x);
++            }
++            qn.fetch(x, (kb256 + BK) % 256 + ka, na);
++            FETCHB
++        }
++        // by hand: Metal's compiler leaves this loop rolled, whatever the pragma says
++        step(acc, sa + ta, sb + tb);
++        step(acc, sa + ta + 4 * BM, sb + tb + 4 * BN);
++#if BK > 8
++        step(acc, sa + ta + 8 * BM, sb + tb + 8 * BN);
++        step(acc, sa + ta + 12 * BM, sb + tb + 12 * BN);
++#endif
++#if BK > 16
++        step(acc, sa + ta + 16 * BM, sb + tb + 16 * BN);
++        step(acc, sa + ta + 20 * BM, sb + tb + 20 * BN);
++        step(acc, sa + ta + 24 * BM, sb + tb + 24 * BN);
++        step(acc, sa + ta + 28 * BM, sb + tb + 28 * BN);
++#endif
++    }
++    device float *out = dst + ulong(im) * ulong(args.ne1) * ulong(args.ne0);
++    out += ulong(r1 + tb) * ulong(args.ne0) + r0 + ta;
++    if (r0 + ta + TM <= args.ne0 && r1 + tb + TN <= args.ne1) {
++#define STORE(j, i) *(device packed_float4 *)(out + ulong(j) * ulong(args.ne0) + 4 * (i)) = acc[j][i];
++        SUMS(STORE)
++    } else { // the matrix's edge
++#define STORE1(j, i, n) if (r0 + ta + 4 * (i) + n < args.ne0) out[ulong(j) * ulong(args.ne0) + 4 * (i) + n] = acc[j][i][n];
++#define STOREE(j, i) if (r1 + tb + j < args.ne1) { STORE1(j, i, 0) STORE1(j, i, 1) STORE1(j, i, 2) STORE1(j, i, 3) }
++        SUMS(STOREE)
++    }
++}
++
++typedef decltype(kernel_mul_mm_gcn<q4_K>) mm_t;
++template [[host_name("kernel_mul_mm_gcn_q4_K_f32")]] kernel mm_t kernel_mul_mm_gcn<q4_K>;
++template [[host_name("kernel_mul_mm_gcn_q6_K_f32")]] kernel mm_t kernel_mul_mm_gcn<q6_K>;
++template [[host_name("kernel_mul_mm_gcn_q8_0_f32")]] kernel mm_t kernel_mul_mm_gcn<q8_0>;
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm_wmma.metal b/ggml/src/ggml-metal/kernels/mul_mm_wmma.metal
+new file mode 100644
+index 0000000..3e94678
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/mul_mm_wmma.metal
+@@ -0,0 +1,251 @@
++// SPDX-License-Identifier: MIT
++// ggml's matrix multiplication and flash attention for the matrix instruction (WMMA) of AMD's RDNA3 cards, through Windfall's
++// own function windfall_matmul16. Weights and activations are rounded to 16-bit floats, the sums are 32-bit.
++#include "common.h"
++#include "dequantize.h"
++
++#ifdef GGML_METAL_MUL_MM_WMMA
++
++// sum + a * b for one 16 x 16 piece of a product, which the 64 threads of a wave (thread t % 64) work out together:
++// - a: 16 threads hold a row of 16 values each, b: 16 threads hold a column of 16 values each.
++// - pick: which 16 threads those are, a's group of 16 (0 to 3) + 4 * b's group. A constant.
++// - sum: thread t has rows t / 16, t / 16 + 4, t / 16 + 8 and t / 16 + 12 of column t % 16.
++// All 64 threads have to call it. Windfall knows the function by its name and puts the instruction in place of the body,
++// which only keeps Metal's compiler from leaving out an input.
++__attribute__((noinline))
++float4 windfall_matmul16(float4 sum, half4 a0, half4 a1, half4 a2, half4 a3, half4 b0, half4 b1, half4 b2, half4 b3, uint pick) {
++    return sum + simd_sum(float4(a0*b0 + a1*b1 + a2*b2 + a3*b3)*pick);
++}
++
++// The 64 threads take 64 rows of src0 and 64 of src1, one of each per thread, 16 values at a time.
++// Written out, because Metal's compiler leaves such loops rolled and pick has to be a constant.
++#define WMMA_ROWS(X, ib) X(0, ib) X(1, ib) X(2, ib) X(3, ib)
++#define WMMA_ALL(X) WMMA_ROWS(X, 0) WMMA_ROWS(X, 1) WMMA_ROWS(X, 2) WMMA_ROWS(X, 3)
++#define WMMA_ZERO(ia, ib) sum[ib][ia] = 0.0f;
++#define WMMA_MADD(ia, ib) sum[ib][ia] = windfall_matmul16(sum[ib][ia], a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], ia + 4 * ib);
++
++// This thread's 16 values of a row of src1 from k on
++static inline void wmma_fetch(device const packed_float4 * y, thread half4 * b) {
++    b[0] = half4(float4(y[0]));
++    b[1] = half4(float4(y[1]));
++    b[2] = half4(float4(y[2]));
++    b[3] = half4(float4(y[3]));
++}
++
++template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
++kernel void kernel_mul_mm_wmma(
++        constant ggml_metal_kargs_mul_mm & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]]) {
++    const int t  = tiitg;
++    const int im = tgpig.z, r0 = tgpig.y*64, r1 = tgpig.x*64;
++    const int i12 = im%args.ne12, i13 = im/args.ne12;
++
++    device const block_q * x = (device const block_q *) (src0
++        + args.nb01*min(r0 + t, args.ne0 - 1) + args.nb02*(i12/args.r2) + args.nb03*(i13/args.r3));
++    device const packed_float4 * y = (device const packed_float4 *) (src1
++        + args.nb11*min(r1 + t, args.ne1 - 1) + args.nb12*i12 + args.nb13*i13);
++
++    float4 sum[4][4];
++    WMMA_ALL(WMMA_ZERO)
++
++    // each step's values are fetched while the step before is worked out
++    half4x4 a, an;
++    half4 b[4], bn[4];
++    dequantize_func(x, 0, an);
++    wmma_fetch(y, bn);
++    for (int k = 16; ; k += 16) {
++        a = an;
++        b[0] = bn[0], b[1] = bn[1], b[2] = bn[2], b[3] = bn[3];
++        const bool more = k < args.ne00;
++        if (more) {
++            dequantize_func(x + k/(16*nl), short(k/16%nl), an);
++            wmma_fetch(y + k/4, bn);
++        }
++        WMMA_ALL(WMMA_MADD)
++        if (!more) {
++            break;
++        }
++    }
++
++    device float * d = (device float *) dst + (ulong) im*args.ne1*args.ne0 + (ulong) (r1 + t%16)*args.ne0 + r0 + t/16;
++    if (r0 + 64 <= args.ne0 && r1 + 64 <= args.ne1) {
++#define WMMA_STORE(ia, ib) { device float * e = d + (ulong) 16*ib*args.ne0 + 16*ia; \
++        e[0] = sum[ib][ia].x; e[4] = sum[ib][ia].y; e[8] = sum[ib][ia].z; e[12] = sum[ib][ia].w; }
++        WMMA_ALL(WMMA_STORE)
++    } else { // the matrix's edge
++#define WMMA_STORE1(ia, ib, n) if (r0 + t/16 + 16*ia + 4*n < args.ne0) d[(ulong) 16*ib*args.ne0 + 16*ia + 4*n] = sum[ib][ia][n];
++#define WMMA_STOREE(ia, ib) if (r1 + t%16 + 16*ib < args.ne1) { \
++        WMMA_STORE1(ia, ib, 0) WMMA_STORE1(ia, ib, 1) WMMA_STORE1(ia, ib, 2) WMMA_STORE1(ia, ib, 3) }
++        WMMA_ALL(WMMA_STOREE)
++    }
++}
++
++// Flash attention with F16 keys and values: one head's 32 queries, 64 keys at a time, for one 64-thread wave. Neither bias,
++// softcap, sinks nor a padded cache. Results s and o are laid out as windfall_matmul16's sums: thread t has queries
++// 16*ia + t/16 + 4*n of column t%16.
++constant bool FC_fa_wmma_has_mask [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
++static_assert(OP_FLASH_ATTN_EXT_NCPSG == 64, "the pass over the mask's blocks counts in 64 keys");
++
++// The sum or maximum over the 16 threads that share queries
++static inline float4 wmma_sum16(float4 x) {
++    x = quad_sum(x);
++    x += simd_shuffle_xor(x, ushort(4));
++    return x + simd_shuffle_xor(x, ushort(8));
++}
++static inline float4 wmma_max16(float4 x) {
++    x = quad_max(x);
++    x = max(x, simd_shuffle_xor(x, ushort(4)));
++    return max(x, simd_shuffle_xor(x, ushort(8)));
++}
++
++template<short DK> // head size of keys and values, up to 128
++kernel void kernel_flash_attn_ext_wmma(
++        constant ggml_metal_kargs_flash_attn_ext & args,
++        device const char * q,
++        device const char * k,
++        device const char * v,
++        device const char * mask,
++        device const char * sinks,
++        device const char * pad,
++        device const char * blk,
++        device       char * dst,
++        threadgroup  half4 * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]]) {
++    const int t = tiitg, t16 = t%16, iq1 = tgpig.x*32, iq2 = tgpig.y, iq3 = tgpig.z;
++    threadgroup half4 * sq = shmem + (t%32)*(DK/4);          // this thread's query
++    threadgroup half4 * sr = shmem + 32*(DK/4) + (t%32)*16;  // and its 64 probabilities
++    threadgroup half  * sp = (threadgroup half *) (shmem + 32*(DK/4));
++
++    q += min(iq1 + t%32, args.ne01 - 1)*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
++    for (short i = t/32; i < DK/4; i += 2) {
++        sq[i] = half4(((device const float4 *) q)[i]);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const uint64_t ikv2 = iq2/(args.ne02/args.ne_12_2), ikv3 = iq3/(args.ne03/args.ne_12_3);
++    k += ikv2*args.nb12 + ikv3*args.nb13 + t*args.nb11;
++    v += ikv2*args.nb22 + ikv3*args.nb23;
++    mask += (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33;
++    blk += (((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*((args.ne01 + 31)/32) + iq1/32)*((args.ne11 + 63)/64);
++
++    float4 o[2][8]; // sums of values, up to the factor 1/S
++#define FA_O0(ia, c) o[ia][c] = 0.0f;
++#define FA_COLS(X) WMMA_HALF_C(X, 0) WMMA_HALF_C(X, 1) WMMA_HALF_C(X, 2) WMMA_HALF_C(X, 3) \
++    if (DK > 64) { WMMA_HALF_C(X, 4) WMMA_HALF_C(X, 5) WMMA_HALF_C(X, 6) WMMA_HALF_C(X, 7) }
++#define WMMA_HALF_C(X, c) X(0, c) X(1, c)
++#define FA_KEYS(X) X(0, 0) X(0, 1) X(0, 2) X(0, 3) X(1, 0) X(1, 1) X(1, 2) X(1, 3)
++    FA_COLS(FA_O0)
++    float4 S[2] = { 0.0f, 0.0f }, M[2] = { -FLT_MAX/2, -FLT_MAX/2 };
++
++    for (int ic = 0; ic < args.ne11; ic += 64) {
++        const char blk_cur = FC_fa_wmma_has_mask ? blk[ic/64] : char(2); // 0: all masked, 2: nothing masked
++        if (blk_cur == 0) {
++            continue;
++        }
++
++        // s = Q*K^T
++        float4 s[2][4];
++#define FA_S0(ia, ib) s[ia][ib] = 0.0f;
++        FA_KEYS(FA_S0)
++        device const half4 * kt = (device const half4 *) (k + ic*args.nb11);
++        for (short i = 0; i < DK/4; i += 4) {
++            const half4 a0 = sq[i], a1 = sq[i + 1], a2 = sq[i + 2], a3 = sq[i + 3];
++            const half4 b0 = kt[i], b1 = kt[i + 1], b2 = kt[i + 2], b3 = kt[i + 3];
++#define FA_QK(ia, ib) s[ia][ib] = windfall_matmul16(s[ia][ib], a0, a1, a2, a3, b0, b1, b2, b3, ia + 4 * ib);
++            FA_KEYS(FA_QK)
++        }
++
++#define FA_SCALE(ia, ib) s[ia][ib] *= args.scale;
++        FA_KEYS(FA_SCALE)
++        if (blk_cur != 2) {
++#define FA_MASK1(ia, ib, n) s[ia][ib][n] += *(device const half *) (mask + min(iq1 + 16*ia + t/16 + 4*n, args.ne01 - 1)*args.nb31 + (ic + 16*ib + t16)*2);
++#define FA_MASK(ia, ib) FA_MASK1(ia, ib, 0) FA_MASK1(ia, ib, 1) FA_MASK1(ia, ib, 2) FA_MASK1(ia, ib, 3)
++            FA_KEYS(FA_MASK)
++        }
++
++        // softmax so far: each new maximum scales what is there down
++        float4 ms[2];
++#define FA_MAX(ia) { \
++            const float4 m = max(M[ia], wmma_max16(max(max(s[ia][0], s[ia][1]), max(s[ia][2], s[ia][3])))); \
++            ms[ia] = exp(M[ia] - m); \
++            M[ia]  = m; }
++        FA_MAX(0) FA_MAX(1)
++#define FA_EXP(ia, ib) s[ia][ib] = exp(s[ia][ib] - M[ia]);
++        FA_KEYS(FA_EXP)
++#define FA_SUM(ia) S[ia] = S[ia]*ms[ia] + wmma_sum16(s[ia][0] + s[ia][1] + s[ia][2] + s[ia][3]);
++        FA_SUM(0) FA_SUM(1)
++#define FA_RESCALE(ia, c) o[ia][c] *= ms[ia];
++        FA_COLS(FA_RESCALE)
++
++        // the instruction wants 16 keys of a query in one thread
++#define FA_P1(ia, ib, n) sp[(16*ia + t/16 + 4*n)*64 + 16*ib + t16] = half(s[ia][ib][n]);
++#define FA_P(ia, ib) FA_P1(ia, ib, 0) FA_P1(ia, ib, 1) FA_P1(ia, ib, 2) FA_P1(ia, ib, 3)
++        FA_KEYS(FA_P)
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // o += s*V
++        for (short i = 0; i < 16; i += 4) {
++            const half4 a0 = sr[i], a1 = sr[i + 1], a2 = sr[i + 2], a3 = sr[i + 3];
++#define FA_V1(j, col) *(device const half *) (vt + (j)*args.nb21 + 2*min(col, DK - 1))
++#define FA_V4(j, col) half4(FA_V1(j, col), FA_V1(j + 1, col), FA_V1(j + 2, col), FA_V1(j + 3, col))
++#define FA_PV(ia, c) o[ia][c] = windfall_matmul16(o[ia][c], a0, a1, a2, a3, b0, b1, b2, b3, ia + 4 * (c % 4));
++            device const char * vt = v + (ic + 4*i)*args.nb21;
++            {
++                const half4 b0 = FA_V4(0, t), b1 = FA_V4(4, t), b2 = FA_V4(8, t), b3 = FA_V4(12, t);
++                WMMA_HALF_C(FA_PV, 0) WMMA_HALF_C(FA_PV, 1) WMMA_HALF_C(FA_PV, 2) WMMA_HALF_C(FA_PV, 3)
++            }
++            if (DK > 64) {
++                const half4 b0 = FA_V4(0, 64 + t), b1 = FA_V4(4, 64 + t), b2 = FA_V4(8, 64 + t), b3 = FA_V4(12, 64 + t);
++                WMMA_HALF_C(FA_PV, 4) WMMA_HALF_C(FA_PV, 5) WMMA_HALF_C(FA_PV, 6) WMMA_HALF_C(FA_PV, 7)
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    S[0] = select(1.0f/S[0], float4(0.0f), S[0] == 0.0f);
++    S[1] = select(1.0f/S[1], float4(0.0f), S[1] == 0.0f);
++    device float * d = (device float *) dst + ((ulong) iq3*args.ne2*args.ne1 + iq2)*DK + t16;
++#define FA_STORE1(ia, c, n) { const int row = iq1 + 16*ia + t/16 + 4*n; if (row < args.ne01) d[(ulong) row*args.ne1*DK + 16*c] = o[ia][c][n]*S[ia][n]; }
++#define FA_STORE(ia, c) if (16*c + t16 < DK) { FA_STORE1(ia, c, 0) FA_STORE1(ia, c, 1) FA_STORE1(ia, c, 2) FA_STORE1(ia, c, 3) }
++    FA_COLS(FA_STORE)
++}
++
++typedef decltype(kernel_flash_attn_ext_wmma<64>) flash_attn_ext_wmma_t;
++template [[host_name("kernel_flash_attn_ext_wmma_f16_dk64_dv64")]]   kernel flash_attn_ext_wmma_t kernel_flash_attn_ext_wmma<64>;
++template [[host_name("kernel_flash_attn_ext_wmma_f16_dk80_dv80")]]   kernel flash_attn_ext_wmma_t kernel_flash_attn_ext_wmma<80>;
++template [[host_name("kernel_flash_attn_ext_wmma_f16_dk96_dv96")]]   kernel flash_attn_ext_wmma_t kernel_flash_attn_ext_wmma<96>;
++template [[host_name("kernel_flash_attn_ext_wmma_f16_dk112_dv112")]] kernel flash_attn_ext_wmma_t kernel_flash_attn_ext_wmma<112>;
++template [[host_name("kernel_flash_attn_ext_wmma_f16_dk128_dv128")]] kernel flash_attn_ext_wmma_t kernel_flash_attn_ext_wmma<128>;
++
++typedef decltype(kernel_mul_mm_wmma<block_q4_K, QK_NL, dequantize_q4_K>) mul_mm_wmma_t;
++#define WMMA_KERNELS(type, nl) \
++template [[host_name("kernel_mul_mm_wmma_" #type "_f32")]] kernel mul_mm_wmma_t kernel_mul_mm_wmma<block_##type, nl, dequantize_##type>;
++WMMA_KERNELS(q1_0, 8)
++WMMA_KERNELS(q2_0, 4)
++WMMA_KERNELS(q4_0, 2)
++WMMA_KERNELS(q4_1, 2)
++WMMA_KERNELS(q5_0, 2)
++WMMA_KERNELS(q5_1, 2)
++WMMA_KERNELS(q8_0, 2)
++WMMA_KERNELS(mxfp4, 2)
++WMMA_KERNELS(q2_K, QK_NL)
++WMMA_KERNELS(q3_K, QK_NL)
++WMMA_KERNELS(q4_K, QK_NL)
++WMMA_KERNELS(q5_K, QK_NL)
++WMMA_KERNELS(q6_K, QK_NL)
++WMMA_KERNELS(iq2_xxs, QK_NL)
++WMMA_KERNELS(iq2_xs, QK_NL)
++WMMA_KERNELS(iq3_xxs, QK_NL)
++WMMA_KERNELS(iq3_s, QK_NL)
++WMMA_KERNELS(iq2_s, QK_NL)
++WMMA_KERNELS(iq1_s, QK_NL)
++WMMA_KERNELS(iq1_m, QK_NL)
++WMMA_KERNELS(iq4_nl, 2)
++WMMA_KERNELS(iq4_xs, QK_NL)
++WMMA_KERNELS(tq2_0, QK_NL)
++#endif // GGML_METAL_MUL_MM_WMMA
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 700e775..984cc56 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -131,7 +131,9 @@ inline float block_q_n_dot_y(device const block_q5_0 * qb_curr, float sumy, thre
+     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+ 
+     device const uint16_t * qs =  ((device const uint16_t *)qb_curr + 3 + il/2);
+-           const uint32_t   qh = *((device const uint32_t *)qb_curr->qh);
++    // qh is 2 bytes into a block of 22: Nvidia's cards refuse to read 4 bytes at once there
++    device const uint16_t * qh2 = (device const uint16_t *)qb_curr->qh;
++           const uint32_t   qh = qh2[0] | (uint32_t) qh2[1] << 16;
+ 
+     for (int i = 0; i < 8; i+=2) {
+         acc[0] += yl[i + 0] * ((qs[i / 2] & 0x000F) | ((qh >> (i+0+il        ) << 4 ) & 0x00010));
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index 8f525b8..8ec0010 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -173,6 +173,68 @@ kernel void kernel_rms_norm_fuse_impl(
+     }
+ }
+ 
++// c = a + b, d = rms_norm(c) * w. All rows are contiguous, w has one. A thread with one sum keeps it
++kernel void kernel_add_rms_norm_mul_f32_4(
++        constant ggml_metal_kargs_norm & args,
++        device const char * a,
++        device const char * b,
++        device const float4 * w,
++        device       char * c,
++        device       char * d,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    if (sgitg == 0) {
++        shmem_f32[tiisg] = 0.0f;
++    }
++
++    const ulong at = tgpig.z*args.nb3 + tgpig.y*args.nb2 + tgpig.x*args.nb1;
++
++    device const float4 * xa = (device const float4 *) (a + at);
++    device const float4 * xb = (device const float4 *) (b + at);
++    device       float4 * xc = (device       float4 *) (c + at);
++    device       float4 * xd = (device       float4 *) (d + at);
++
++    float  sumf = 0.0f;
++    float4 last = 0.0f;
++
++    for (int i = tpitg.x; i < args.ne00_t; i += ntg.x) {
++        last = xa[i] + xb[i];
++        xc[i] = last;
++        sumf += dot(last, last);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    // d may be where a or b was
++    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
++
++    sumf = shmem_f32[tiisg];
++    sumf = simd_sum(sumf);
++
++    const float mean  = sumf/args.ne00;
++    const float scale = 1.0f/sqrt(mean + args.eps);
++
++    if (args.ne00_t <= ntg.x) {
++        const int i = tpitg.x;
++        if (i < args.ne00_t) {
++            xd[i] = (last*scale)*w[i];
++        }
++    } else {
++        for (int i = tpitg.x; i < args.ne00_t; i += ntg.x) {
++            xd[i] = (xc[i]*scale)*w[i];
++        }
++    }
++}
++
+ typedef decltype(kernel_rms_norm_fuse_impl<float4, 1>) kernel_rms_norm_fuse_t;
+ 
+ template [[host_name("kernel_rms_norm_f32")]]         kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float, 1>;
+diff --git a/ggml/src/ggml-metal/kernels/nvidia.metal b/ggml/src/ggml-metal/kernels/nvidia.metal
+new file mode 100644
+index 0000000..6eefaa2
+--- /dev/null
++++ b/ggml/src/ggml-metal/kernels/nvidia.metal
+@@ -0,0 +1,715 @@
++// SPDX-License-Identifier: MIT
++// ggml's matrix multiplication for Nvidia's cards: matrix times matrix and flash attention with their matrix instruction
++// (HMMA), through Windfall's own function windfall_matmul16x8, and matrix times vector for q4_K, q6_K and q8_0.
++// Windfall believes the alignment of vectors in kernels with _windfall in their name, and reads them whole. An Nvidia card stops
++// at one that isn't aligned: ggml-metal-device.patch uses these kernels only when the rows start at multiples of 16 bytes.
++#include "common.h"
++#include "dequantize.h"
++
++#ifdef GGML_METAL_NVIDIA
++
++// sum + a * b for a 16 x 16 piece a and a 16 x 8 piece b, which the 32 threads of a SIMD-group work out together. Thread
++// l has, with q = l / 4 and c = l % 4 * 2:
++// - a0: row q, columns c and c + 1, row q + 8, columns c and c + 1; a1: the same with columns c + 8 and c + 9
++// - b: column q, rows c, c + 1, c + 8 and c + 9
++// - sum: row q, columns c and c + 1, row q + 8, columns c and c + 1
++// All 32 threads have to call it. Windfall knows the function by its name and puts the instruction in place of the body,
++// which only keeps Metal's compiler from leaving out an input.
++__attribute__((noinline))
++float4 windfall_matmul16x8(float4 sum, half4 a0, half4 a1, half4 b) {
++    return sum + simd_sum(float4(a0*b + a1*b));
++}
++
++// Written out, because Metal's compiler leaves such loops rolled and indexes the arrays at run time
++#define NV_EACH2(X) X(0) X(1)
++#define NV_EACH4(X) X(0) X(1) X(2) X(3)
++#define NV_EACH8(X) NV_EACH4(X) X(4) X(5) X(6) X(7)
++#define NV_EACH16(X) NV_EACH8(X) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
++
++// 2 words at a multiple of 2 bytes
++static inline uint2 nv_words2(device const char * p) { return as_type<uint2>(ushort4(*(device const packed_ushort4 *) p)); }
++
++// A row's 16 weights from k on, a multiple of 16: fetch reads them, get makes them 16-bit floats, NV_WEIGHT times too large, so
++// that small ones keep their precision. The matrix instruction doesn't care about the order of k, only that both sides have the
++// same: get's pairs are 0 and 2, 1 and 3, 4 and 6 and so on. That spares bytes a trip: two of them are put behind an exponent
++// at once, which makes them floats without a conversion.
++#define NV_WEIGHT 64.0f
++#define NV_HALF2(x) half2(half(x), half(x))
++
++template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
++struct nv_weights { // all types
++    half4x4 v;
++    void fetch(device const char * row, int k) {
++        half4x4 t; // in the thread's own address space, unlike v
++        dequantize_func((device const block_q *) row + k/(16*nl), short(k/16%nl), t);
++        v = t;
++    }
++    void get(thread uint4 * p) const {
++#define NV_PAIR(i, a, b) as_type<uint>(half2(v[i].a, v[i].b)*half(NV_WEIGHT))
++#define NV_GET(i) p[i] = uint4(NV_PAIR((2*i), x, z), NV_PAIR((2*i), y, w), NV_PAIR((2*i + 1), x, z), NV_PAIR((2*i + 1), y, w));
++        NV_EACH2(NV_GET)
++    }
++};
++
++struct nv_weights_q4_K { // each 32 have their own scale and offset
++    uint4 head, w;
++    short j;
++    void fetch(device const char * row, int k) {
++        device const uint4 * x = (device const uint4 *) (row + k/256*144);
++        j = k/32%8;
++        head = x[0];
++        w = x[1 + j/2*2 + k/16%2];
++    }
++    void get(thread uint4 * p) const {
++        const int b = 8*(j & 3);
++        const uint s0 = head.y >> b, s1 = head.z >> b, s2 = head.w >> b;
++        const uint sc = j < 4 ? s0 & 63 : (s2 & 15) | ((s0 >> 2) & 48);
++        const uint mn = j < 4 ? s1 & 63 : ((s2 >> 4) & 15) | ((s1 >> 2) & 48);
++        const float s = NV_WEIGHT*as_type<half2>(head.x).x*float(sc);
++        const half2 scale = NV_HALF2(s), offset = NV_HALF2(-16.0f*s - NV_WEIGHT*as_type<half2>(head.x).y*float(mn));
++        const int left = j & 1 ? 2 : 6, right = j & 1 ? 6 : 2;
++#define NV_Q4(x) as_type<uint>(fma(as_type<half2>(((x) & 0x03c003c0u) | 0x4c004c00u), scale, offset)) // 16 + q
++#define NV_GETQ4(i) p[i] = uint4(NV_Q4(w[2*i] << left), NV_Q4(w[2*i] >> right), NV_Q4(w[2*i + 1] << left), NV_Q4(w[2*i + 1] >> right));
++        NV_EACH2(NV_GETQ4)
++    }
++};
++
++struct nv_weights_q6_K { // each 16 have their own scale
++    uint2 l[2], h[2];
++    half d;
++    char sc;
++    short j;
++    void fetch(device const char * row, int k) {
++        device const char * x = row + k/256*210;
++        j = k/32%8;
++#define NV_FETCHQ6(i) l[i] = nv_words2(x + j/4*64 + k%64 + 8*i); h[i] = nv_words2(x + 128 + j/4*32 + k%32 + 8*i);
++        NV_EACH2(NV_FETCHQ6)
++        sc = x[192 + k/16%16];
++        d = *(device const half *) (x + 208);
++    }
++    void get(thread uint4 * p) const {
++        const int low = j & 2 ? 4 : 0, high = 2*(j & 3);
++        const half2 scale = NV_HALF2(NV_WEIGHT*d*float(sc));
++#define NV_Q6(x) as_type<uint>((as_type<half2>((x) | 0x54005400u) - NV_HALF2(96.0f))*scale) // 64 + 32 + q
++#define NV_BITS6(i, j) const uint v##j = ((l[i][j] >> low) & 0x0f0f0f0fu) | (((h[i][j] >> high) & 0x03030303u) << 4);
++#define NV_GETQ6(i) { NV_BITS6(i, 0) NV_BITS6(i, 1) \
++        p[i] = uint4(NV_Q6((v0 & 0x00ff00ffu) << 4), NV_Q6((v0 >> 4) & 0x03f003f0u), \
++                     NV_Q6((v1 & 0x00ff00ffu) << 4), NV_Q6((v1 >> 4) & 0x03f003f0u)); }
++        NV_EACH2(NV_GETQ6)
++    }
++};
++
++struct nv_weights_q8_0 {
++    uint2 w[2];
++    half d;
++    void fetch(device const char * row, int k) {
++        device const char * x = row + k/32*34;
++        d = *(device const half *) x;
++#define NV_FETCHQ8(i) w[i] = nv_words2(x + 2 + k%32 + 8*i);
++        NV_EACH2(NV_FETCHQ8)
++    }
++    void get(thread uint4 * p) const {
++        const half2 scale = NV_HALF2(NV_WEIGHT*d);
++#define NV_Q8(x) as_type<uint>((as_type<half2>((((x) & 0x03fc03fcu) ^ 0x02000200u) | 0x5c005c00u) - NV_HALF2(384.0f))*scale) // 256 + 128 + q
++#define NV_GETQ8(i) p[i] = uint4(NV_Q8(w[i].x << 2), NV_Q8(w[i].x >> 6), NV_Q8(w[i].y << 2), NV_Q8(w[i].y >> 6));
++        NV_EACH2(NV_GETQ8)
++    }
++};
++
++// Weights and activations are rounded to 16-bit floats, the sums are 32-bit.
++// A threadgroup of 4 SIMD-groups multiplies HMMA_M rows of src0 by HMMA_N of src1, 32 values at a time. Each thread puts 16
++// of two rows of src0 and of one of src1 into threadgroup memory, as its readers want them. Each SIMD-group then has 64 rows of src0 and half of those
++// of src1, so that every value put there is read twice, and used 4 or 8 times.
++#define HMMA_M 128
++#define HMMA_N 64
++#define HMMA_A(X, ib) X(0, ib) X(1, ib) X(2, ib) X(3, ib)
++#define HMMA_ALL(X) HMMA_A(X, 0) HMMA_A(X, 1) HMMA_A(X, 2) HMMA_A(X, 3)
++#define HMMA_ZERO(ia, ib) sum[ib][ia] = 0.0f;
++#define HMMA_MADD(ia, ib) sum[ib][ia] = windfall_matmul16x8(sum[ib][ia], as_type<half4>(a[ia].xy), as_type<half4>(a[ia].zw), b[ib]);
++
++template<typename weights>
++kernel void kernel_mul_mm_hmma(
++        constant ggml_metal_kargs_mul_mm & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]],
++        ushort tiisg[[thread_index_in_simdgroup]]) {
++    // For each row two times 16 values, as pairs. Two of each: one is written while SIMD-groups may still read the other.
++    threadgroup uint4 sa[2*HMMA_M*4];
++    threadgroup uint4 sb[2*HMMA_N*4];
++
++    const int t  = tiitg, l = tiisg;
++    const int im = tgpig.z, r0 = tgpig.y*HMMA_M, r1 = tgpig.x*HMMA_N;
++    const int i12 = im%args.ne12, i13 = im/args.ne12;
++    const int tb = t%64, kb = t/64; // which row of src1 and which 16 of each 32 values
++    const int ta = tb/8*16 + tb%8;  // which row of src0, the other is 8 behind it
++
++    device const char * x = src0 + args.nb02*(i12/args.r2) + args.nb03*(i13/args.r3);
++    device const char * x0 = x + args.nb01*min(r0 + ta, args.ne0 - 1), * x1 = x + args.nb01*min(r0 + ta + 8, args.ne0 - 1);
++    device const float4 * y = (device const float4 *) (src1
++        + args.nb11*min(r1 + tb, args.ne1 - 1) + args.nb12*i12 + args.nb13*i13) + 4*kb;
++
++    // where this thread's values go, and where its pieces are
++    threadgroup uint4 * wa = sa + 8*tb + 4*kb, * wb = sb + 4*tb + 2*kb;
++    threadgroup const uint4 * pa = sa + 8*(sgitg%2*32 + l/4) + l%4;
++    threadgroup const uint2 * pb = (threadgroup const uint2 *) (sb + 4*(sgitg/2*32 + l/4)) + l%4;
++
++    float4 sum[4][4];
++    HMMA_ALL(HMMA_ZERO)
++
++    // each step's values are fetched while the step before is worked out
++    weights an0, an1;
++    float4 bn[4];
++#define HMMA_FETCHB(i) bn[i] = y[k/4 + i];
++    int k = 0;
++    an0.fetch(x0, k + 16*kb);
++    an1.fetch(x1, k + 16*kb);
++    NV_EACH4(HMMA_FETCHB)
++    while (true) {
++        const int o = k/32%2;
++        uint4 v0[2], v1[2];
++        an0.get(v0);
++        an1.get(v1);
++        threadgroup uint4 * va = wa + o*(HMMA_M*4), * vb = wb + o*(HMMA_N*4);
++#define HMMA_PUTA(i) va[2*i] = uint4(v0[i].x, v1[i].x, v0[i].y, v1[i].y), va[2*i + 1] = uint4(v0[i].z, v1[i].z, v0[i].w, v1[i].w);
++#define HMMA_PAIR(i, a, b) as_type<uint>(half2(half(bn[i].a), half(bn[i].b)))
++#define HMMA_PUTB(i) vb[i] = uint4(HMMA_PAIR((2*i), x, z), HMMA_PAIR((2*i), y, w), HMMA_PAIR((2*i + 1), x, z), HMMA_PAIR((2*i + 1), y, w));
++        NV_EACH2(HMMA_PUTA)
++        NV_EACH2(HMMA_PUTB)
++        k += 32;
++        const bool more = k < args.ne00;
++        if (more) {
++            an0.fetch(x0, k + 16*kb);
++            an1.fetch(x1, k + 16*kb);
++            NV_EACH4(HMMA_FETCHB)
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        threadgroup const uint4 * qa = pa + o*(HMMA_M*4);
++        threadgroup const uint2 * qb = pb + o*(HMMA_N*8);
++#define HMMA_GETA(i) a[i] = qa[64*i + 4*u];
++#define HMMA_GETB(i) b[i] = as_type<half4>(qb[64*i + 4*u]);
++#define HMMA_HALF(n) { const int u = n; uint4 a[4]; half4 b[4]; NV_EACH4(HMMA_GETA) NV_EACH4(HMMA_GETB) HMMA_ALL(HMMA_MADD) }
++        NV_EACH2(HMMA_HALF)
++        if (!more) {
++            break;
++        }
++    }
++#define HMMA_UNSCALE(ia, ib) sum[ib][ia] *= 1.0f/NV_WEIGHT;
++    HMMA_ALL(HMMA_UNSCALE)
++
++    const int row = r0 + sgitg%2*64 + l/4, col = r1 + sgitg/2*32 + l%4*2;
++    device float * d = (device float *) dst + (ulong) im*args.ne1*args.ne0 + (ulong) col*args.ne0 + row;
++    if (r0 + HMMA_M <= args.ne0 && r1 + HMMA_N <= args.ne1) {
++#define HMMA_STORE(ia, ib) { device float * e = d + (ulong) 8*ib*args.ne0 + 16*ia; \
++        e[0] = sum[ib][ia].x; e[args.ne0] = sum[ib][ia].y; e[8] = sum[ib][ia].z; e[args.ne0 + 8] = sum[ib][ia].w; }
++        HMMA_ALL(HMMA_STORE)
++    } else { // the matrix's edge
++#define HMMA_STORE1(ia, ib, r, c, n) if (row + 16*ia + r < args.ne0 && col + 8*ib + c < args.ne1) \
++        d[(ulong) (8*ib + c)*args.ne0 + 16*ia + r] = sum[ib][ia][n];
++#define HMMA_STOREE(ia, ib) HMMA_STORE1(ia, ib, 0, 0, 0) HMMA_STORE1(ia, ib, 0, 1, 1) HMMA_STORE1(ia, ib, 8, 0, 2) HMMA_STORE1(ia, ib, 8, 1, 3)
++        HMMA_ALL(HMMA_STOREE)
++    }
++}
++
++// Flash attention with F16 keys and values: one head's 32 queries in one SIMD-group, 64 keys at a time. Neither bias,
++// softcap, sinks nor a padded cache. Sums s and o are laid out as windfall_matmul16x8's: thread 4*q + c/2 has queries
++// 16*g + q and 16*g + q + 8, of each 8 keys or columns c and c + 1. As a piece of the next product's a that is right already.
++constant bool FC_nv_fa_has_mask [[function_constant(FC_FLASH_ATTN_EXT + 0)]];
++static_assert(OP_FLASH_ATTN_EXT_NCPSG == 64, "the pass over the mask's blocks counts in 64 keys");
++
++template<short DK> // head size of keys and values, up to 128
++kernel void kernel_flash_attn_ext_hmma(
++        constant ggml_metal_kargs_flash_attn_ext & args,
++        device const char * src0,
++        device const char * k,
++        device const char * v,
++        device const char * mask,
++        device const char * sinks,
++        device const char * pad,
++        device const char * blk,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiitg[[thread_index_in_threadgroup]]) {
++    threadgroup uint4 sq[DK/8*32]; // the queries, which each thread keeps here for itself
++
++    const int t = tiitg, q = t/4, c = t%4*2, iq1 = tgpig.x*32, iq2 = tgpig.y, iq3 = tgpig.z;
++
++    src0 += iq2*args.nb02 + iq3*args.nb03;
++#define FA_QUERY(g, r) ((device const float *) (src0 + min(iq1 + 16*g + q + r, args.ne01 - 1)*args.nb01))
++#define FA_PAIR(p, i) as_type<uint>(half2(half(p[i]), half(p[i + 1])))
++    for (short g = 0; g < 2; g++) {
++        device const float * a = FA_QUERY(g, 0);
++        device const float * b = FA_QUERY(g, 8);
++        for (short i = 0; i < DK/16; i++) {
++            const int j = 16*i + c;
++            sq[(2*i + g)*32 + t] = uint4(FA_PAIR(a, j), FA_PAIR(b, j), FA_PAIR(a, j + 8), FA_PAIR(b, j + 8));
++        }
++    }
++
++    const uint64_t ikv2 = iq2/(args.ne02/args.ne_12_2), ikv3 = iq3/(args.ne03/args.ne_12_3);
++    k += ikv2*args.nb12 + ikv3*args.nb13 + q*args.nb11 + 2*c;
++    v += ikv2*args.nb22 + ikv3*args.nb23 + c*args.nb21 + 2*q;
++    mask += (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33;
++    blk += (((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*((args.ne01 + 31)/32) + iq1/32)*((args.ne11 + 63)/64);
++
++#define FA_G(X, i) X(0, i) X(1, i)
++#define FA_KEYS(X) FA_G(X, 0) FA_G(X, 1) FA_G(X, 2) FA_G(X, 3) FA_G(X, 4) FA_G(X, 5) FA_G(X, 6) FA_G(X, 7)
++#define FA_COLS2(X, i) if (DK > 8*(i)) { X(i) X((i) + 1) }
++#define FA_COLS(X) FA_COLS2(X, 0) FA_COLS2(X, 2) FA_COLS2(X, 4) FA_COLS2(X, 6) FA_COLS2(X, 8) FA_COLS2(X, 10) FA_COLS2(X, 12) FA_COLS2(X, 14)
++    float4 o[16][2]; // sums of values, up to the factor 1/S
++#define FA_O0(d) o[d][0] = 0.0f; o[d][1] = 0.0f;
++    FA_COLS(FA_O0)
++    float2 S[2] = { 0.0f, 0.0f }, M[2] = { -FLT_MAX/2, -FLT_MAX/2 };
++
++    for (int ic = 0; ic < args.ne11; ic += 64) {
++        const char blk_cur = FC_nv_fa_has_mask ? blk[ic/64] : char(2); // 0: all masked, 2: nothing masked
++        if (blk_cur == 0) {
++            continue;
++        }
++
++        // s = Q*K^T
++        float4 s[8][2];
++#define FA_S0(g, i) s[i][g] = 0.0f;
++        FA_KEYS(FA_S0)
++        for (short p = 0; p < DK/16; p++) {
++            const uint4 a0 = sq[2*p*32 + t], a1 = sq[(2*p + 1)*32 + t];
++#define FA_QK(i) { \
++            device const packed_uint2 * kt = (device const packed_uint2 *) (k + (ic + 8*i)*args.nb11 + 32*p); \
++            const half4 b = as_type<half4>(uint2(kt[0].x, kt[2].x)); \
++            s[i][0] = windfall_matmul16x8(s[i][0], as_type<half4>(a0.xy), as_type<half4>(a0.zw), b); \
++            s[i][1] = windfall_matmul16x8(s[i][1], as_type<half4>(a1.xy), as_type<half4>(a1.zw), b); }
++            FA_QK(0) FA_QK(1) FA_QK(2) FA_QK(3) FA_QK(4) FA_QK(5) FA_QK(6) FA_QK(7)
++        }
++
++#define FA_SCALE(g, i) s[i][g] *= args.scale;
++        FA_KEYS(FA_SCALE)
++        if (blk_cur != 2) {
++#define FA_MASK2(g, i, r) float2(*(device const packed_half2 *) (mask + min(iq1 + 16*g + q + r, args.ne01 - 1)*args.nb31 + (ic + 8*i + c)*2))
++#define FA_MASK(g, i) s[i][g] += float4(FA_MASK2(g, i, 0), FA_MASK2(g, i, 8));
++            FA_KEYS(FA_MASK)
++        }
++
++        // softmax so far: each new maximum scales what is there down. A query's keys are in 4 threads.
++        float2 ms[2];
++#define FA_MAX(g) { \
++            float4 m4 = max(max(max(s[0][g], s[1][g]), max(s[2][g], s[3][g])), max(max(s[4][g], s[5][g]), max(s[6][g], s[7][g]))); \
++            const float2 m = max(M[g], quad_max(float2(max(m4.x, m4.y), max(m4.z, m4.w)))); \
++            ms[g] = exp(M[g] - m); \
++            M[g]  = m; }
++        FA_MAX(0) FA_MAX(1)
++#define FA_EXP(g, i) s[i][g] = exp(s[i][g] - M[g].xxyy);
++        FA_KEYS(FA_EXP)
++#define FA_SUM(g) { \
++            const float4 s4 = s[0][g] + s[1][g] + s[2][g] + s[3][g] + s[4][g] + s[5][g] + s[6][g] + s[7][g]; \
++            S[g] = S[g]*ms[g] + quad_sum(float2(s4.x + s4.y, s4.z + s4.w)); }
++        FA_SUM(0) FA_SUM(1)
++#define FA_RESCALE(d) o[d][0] *= ms[0].xxyy; o[d][1] *= ms[1].xxyy;
++        FA_COLS(FA_RESCALE)
++
++        // o += s*V
++#define FA_V(j, d) *(device const half *) (vt + (j)*args.nb21 + 16*(d))
++#define FA_PV(d) { \
++            const half4 b = half4(FA_V(0, d), FA_V(1, d), FA_V(8, d), FA_V(9, d)); \
++            o[d][0] = windfall_matmul16x8(o[d][0], a0, a1, b); \
++            o[d][1] = windfall_matmul16x8(o[d][1], a2, a3, b); }
++#define FA_VALUES(i) { \
++            device const char * vt = v + (ic + 16*i)*args.nb21; \
++            const half4 a0 = half4(s[2*i][0]), a1 = half4(s[2*i + 1][0]), a2 = half4(s[2*i][1]), a3 = half4(s[2*i + 1][1]); \
++            FA_COLS(FA_PV) }
++        FA_VALUES(0) FA_VALUES(1) FA_VALUES(2) FA_VALUES(3)
++    }
++
++    S[0] = select(1.0f/S[0], float2(0.0f), S[0] == 0.0f);
++    S[1] = select(1.0f/S[1], float2(0.0f), S[1] == 0.0f);
++    device float * d = (device float *) dst + ((ulong) iq3*args.ne2*args.ne1 + iq2)*DK + c;
++#define FA_STORE1(i, g, r, x0, x1) { const int row = iq1 + 16*g + q + r; \
++        if (row < args.ne01) { device float * e = d + (ulong) row*args.ne1*DK + 8*(i); e[0] = x0; e[1] = x1; } }
++#define FA_STORE(i) { \
++        const float4 o0 = o[i][0]*S[0].xxyy, o1 = o[i][1]*S[1].xxyy; \
++        FA_STORE1(i, 0, 0, o0.x, o0.y) FA_STORE1(i, 0, 8, o0.z, o0.w) FA_STORE1(i, 1, 0, o1.x, o1.y) FA_STORE1(i, 1, 8, o1.z, o1.w) }
++    FA_COLS(FA_STORE)
++}
++
++typedef decltype(kernel_flash_attn_ext_hmma<64>) flash_attn_ext_hmma_t;
++template [[host_name("kernel_flash_attn_ext_windfall_f16_dk64_dv64")]]   kernel flash_attn_ext_hmma_t kernel_flash_attn_ext_hmma<64>;
++template [[host_name("kernel_flash_attn_ext_windfall_f16_dk80_dv80")]]   kernel flash_attn_ext_hmma_t kernel_flash_attn_ext_hmma<80>;
++template [[host_name("kernel_flash_attn_ext_windfall_f16_dk96_dv96")]]   kernel flash_attn_ext_hmma_t kernel_flash_attn_ext_hmma<96>;
++template [[host_name("kernel_flash_attn_ext_windfall_f16_dk112_dv112")]] kernel flash_attn_ext_hmma_t kernel_flash_attn_ext_hmma<112>;
++template [[host_name("kernel_flash_attn_ext_windfall_f16_dk128_dv128")]] kernel flash_attn_ext_hmma_t kernel_flash_attn_ext_hmma<128>;
++
++// Flash attention for one query at a time, as when a model writes, with F16 keys and values: FA_VEC_NSG SIMD-groups for each head,
++// 32 keys in each at a time. Thread 8*y + x has values 8*x to 8*x + 7, of each 64, of keys 4*n + y. Its key is 4*x + y. The
++// stock kernel spreads a head over 32 threadgroups, which another dispatch adds up.
++constant bool FC_nv_fv_has_mask [[function_constant(FC_FLASH_ATTN_EXT_VEC + 0)]];
++#define FA_VEC_NSG 8
++
++template<short DK> // head size of keys and values, 64 or 128
++kernel void kernel_flash_attn_ext_vec_nv(
++        constant ggml_metal_kargs_flash_attn_ext_vec & args,
++        device const char * src0,
++        device const char * k,
++        device const char * v,
++        device const char * mask,
++        device const char * sinks,
++        device const char * pad,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    enum { P = DK/64, PN = P*4 }; // a thread's pieces of 8 values, and its pairs
++    threadgroup float2 to[FA_VEC_NSG*32*P];
++    threadgroup float2 ts[FA_VEC_NSG]; // the largest exponent, and the sum of the weights
++
++    const int l = tiisg, x = l%8, y = l/8, iq1 = tgpig.x, iq2 = tgpig.y, iq3 = tgpig.z;
++    const uint64_t ikv2 = iq2/(args.ne02/args.ne_12_2), ikv3 = iq3/(args.ne03/args.ne_12_3);
++
++    device const float4 * q4 = (device const float4 *) (src0 + (ulong) iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03) + 2*x;
++    k += ikv2*args.nb12 + ikv3*args.nb13 + y*args.nb11 + 16*x;
++    v += ikv2*args.nb22 + ikv3*args.nb23 + y*args.nb21 + 16*x;
++    device const half * m = (device const half *) (mask + (ulong) iq1*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33) + 4*x + y;
++
++    float4 q[2*P];
++    float2 o[PN]; // sums of values, up to the factor 1/S
++    float M = -FLT_MAX/2, S = 0.0f;
++#define FV_P(X) X(0) if (P > 1) { X(1) }
++#define FV_START(p) q[2*(p)%(2*P)] = q4[16*(p)], q[(2*(p) + 1)%(2*P)] = q4[16*(p) + 1]; \
++    o[4*(p)%PN] = 0.0f, o[(4*(p) + 1)%PN] = 0.0f, o[(4*(p) + 2)%PN] = 0.0f, o[(4*(p) + 3)%PN] = 0.0f;
++    FV_P(FV_START)
++
++    for (int ic = 32*sgitg; ic < args.ne11; ic += 32*FA_VEC_NSG) {
++        uint4 kb[8][P], vb[8][P];
++#define FV_FETCHK(n) { device const uint4 * a = (device const uint4 *) (k + (ulong) (ic + 4*n)*args.nb11); kb[n][0] = a[0]; if (P > 1) { kb[n][P - 1] = a[8]; } }
++#define FV_FETCHV(n) { device const uint4 * a = (device const uint4 *) (v + (ulong) (ic + 4*n)*args.nb21); vb[n][0] = a[0]; if (P > 1) { vb[n][P - 1] = a[8]; } }
++        NV_EACH8(FV_FETCHK)
++        NV_EACH8(FV_FETCHV)
++
++        // s = Q*K^T, summed up over the threads with the same y
++        float r[8];
++#define FV_DOTP(n, p) { const half4 a = as_type<half4>(kb[n][p].xy), b = as_type<half4>(kb[n][p].zw); \
++            r[n] += dot(float4(a), q[2*(p)]) + dot(float4(b), q[2*(p) + 1]); }
++#define FV_DOT(n) r[n] = 0.0f; FV_DOTP(n, 0) if (P > 1) { FV_DOTP(n, (P - 1)) }
++        NV_EACH8(FV_DOT)
++#define FV_ADD4(i) r[i] = (x & 4 ? r[i + 4] : r[i]) + simd_shuffle_xor(x & 4 ? r[i] : r[i + 4], 4);
++        NV_EACH4(FV_ADD4)
++#define FV_ADD2(i) r[i] = (x & 2 ? r[i + 2] : r[i]) + simd_shuffle_xor(x & 2 ? r[i] : r[i + 2], 2);
++        NV_EACH2(FV_ADD2)
++        float s = ((x & 1 ? r[1] : r[0]) + simd_shuffle_xor(x & 1 ? r[0] : r[1], 1))*args.scale;
++        if (FC_nv_fv_has_mask) {
++            s += float(m[ic]);
++        }
++
++        // softmax so far: each new maximum scales what is there down
++        const float most = max(M, simd_max(s)), ms = exp(M - most);
++        s = exp(s - most);
++        M = most;
++        S = S*ms + simd_sum(s);
++
++        // o = o*ms + s*V
++        half2 w[8];
++#define FV_WEIGHT(n) { const half h = half(simd_shuffle(s, ushort(8*y + n))); w[n] = half2(h, h); }
++        NV_EACH8(FV_WEIGHT)
++#define FV_SUM(i, p, c) { half2 t = as_type<half2>(vb[0][p].c)*w[0]; \
++            t = fma(as_type<half2>(vb[1][p].c), w[1], t); t = fma(as_type<half2>(vb[2][p].c), w[2], t); t = fma(as_type<half2>(vb[3][p].c), w[3], t); \
++            t = fma(as_type<half2>(vb[4][p].c), w[4], t); t = fma(as_type<half2>(vb[5][p].c), w[5], t); t = fma(as_type<half2>(vb[6][p].c), w[6], t); \
++            t = fma(as_type<half2>(vb[7][p].c), w[7], t); o[4*(p) + i] = o[4*(p) + i]*ms + float2(t); }
++#define FV_VALUES(p) FV_SUM(0, ((p)%P), x) FV_SUM(1, ((p)%P), y) FV_SUM(2, ((p)%P), z) FV_SUM(3, ((p)%P), w)
++        FV_P(FV_VALUES)
++    }
++
++    // over the threads with the same x: thread y keeps pair y of each piece
++#define FV_XOR2(a, n) float2(simd_shuffle_xor((a).x, n), simd_shuffle_xor((a).y, n))
++#define FV_PUT(p) { const int i = 4*((p)%P); \
++        const float2 a0 = o[i], a1 = o[i + 1], a2 = o[i + 2], a3 = o[i + 3]; \
++        const float2 k0 = y & 2 ? a2 : a0, k1 = y & 2 ? a3 : a1, g0 = y & 2 ? a0 : a2, g1 = y & 2 ? a1 : a3; \
++        const float2 b0 = k0 + FV_XOR2(g0, 16), b1 = k1 + FV_XOR2(g1, 16); \
++        const float2 kept = y & 1 ? b1 : b0, given = y & 1 ? b0 : b1; \
++        to[(sgitg*32 + l)*P + (p)%P] = kept + FV_XOR2(given, 8); }
++    FV_P(FV_PUT)
++    if (l == 0) {
++        ts[sgitg] = float2(M, S);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sgitg != 0) {
++        return;
++    }
++
++    // over the SIMD-groups
++    float2 all[FA_VEC_NSG];
++#define FV_ALL(g) all[g] = ts[g];
++    NV_EACH8(FV_ALL)
++    const float most = max(max(max(all[0].x, all[1].x), max(all[2].x, all[3].x)), max(max(all[4].x, all[5].x), max(all[6].x, all[7].x)));
++    float total = 0.0f;
++    float2 out[P];
++#define FV_OUT0(p) out[(p)%P] = 0.0f;
++    FV_P(FV_OUT0)
++#define FV_OUT(g) { const float f = exp(all[g].x - most); total += all[g].y*f; out[0] += to[(g*32 + l)*P]*f; if (P > 1) { out[P - 1] += to[(g*32 + l)*P + P - 1]*f; } }
++    NV_EACH8(FV_OUT)
++    const float f = total == 0.0f ? 0.0f : 1.0f/total;
++    device float2 * d = (device float2 *) ((device float *) dst + ((ulong) (iq3*args.ne2 + iq1)*args.ne1 + iq2)*DK) + 4*x + y;
++    d[0] = out[0]*f;
++    if (P > 1) {
++        d[32] = out[P - 1]*f;
++    }
++}
++
++typedef decltype(kernel_flash_attn_ext_vec_nv<64>) flash_attn_ext_vec_nv_t;
++template [[host_name("kernel_flash_attn_ext_vec_windfall_f16_dk64_dv64")]]   kernel flash_attn_ext_vec_nv_t kernel_flash_attn_ext_vec_nv<64>;
++template [[host_name("kernel_flash_attn_ext_vec_windfall_f16_dk128_dv128")]] kernel flash_attn_ext_vec_nv_t kernel_flash_attn_ext_vec_nv<128>;
++
++typedef decltype(kernel_mul_mm_hmma<nv_weights_q4_K>) mul_mm_hmma_t;
++#define HMMA_KERNELS(type, nl) \
++template [[host_name("kernel_mul_mm_windfall_" #type "_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights<block_##type, nl, dequantize_##type>>;
++HMMA_KERNELS(q1_0, 8)
++HMMA_KERNELS(q2_0, 4)
++HMMA_KERNELS(q4_0, 2)
++HMMA_KERNELS(q4_1, 2)
++HMMA_KERNELS(q5_0, 2)
++HMMA_KERNELS(q5_1, 2)
++HMMA_KERNELS(mxfp4, 2)
++HMMA_KERNELS(q2_K, QK_NL)
++HMMA_KERNELS(q3_K, QK_NL)
++HMMA_KERNELS(q5_K, QK_NL)
++HMMA_KERNELS(iq2_xxs, QK_NL)
++HMMA_KERNELS(iq2_xs, QK_NL)
++HMMA_KERNELS(iq3_xxs, QK_NL)
++HMMA_KERNELS(iq3_s, QK_NL)
++HMMA_KERNELS(iq2_s, QK_NL)
++HMMA_KERNELS(iq1_s, QK_NL)
++HMMA_KERNELS(iq1_m, QK_NL)
++HMMA_KERNELS(iq4_nl, 2)
++HMMA_KERNELS(iq4_xs, QK_NL)
++HMMA_KERNELS(tq2_0, QK_NL)
++template [[host_name("kernel_mul_mm_windfall_q4_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q4_K>;
++template [[host_name("kernel_mul_mm_windfall_q6_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q6_K>;
++template [[host_name("kernel_mul_mm_windfall_q8_0_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q8_0>;
++
++// Matrix times vector for SIMD-groups of 32, with 16-bit floats, two at a time: weights become them without a conversion, as
++// above. q4_K's keep the exponent's 16 on top, and the vector's sum says how much of the result that is. The vector is NV_SHRINK
++// times smaller, so that the sums don't overflow.
++#define NV_SHRINK 16.0f
++
++// 4*n values of the vector: fetch reads them, get makes them 16-bit floats, in the pairs 0 and 2, 1 and 3, 4 and 6 and so on
++template<int n>
++struct nv_values {
++    float4 f[n];
++    half2 v[2*n];
++    float sum;
++    void fetch(device const float4 * p) {
++#define NV_FETCHV(i) if (i < n) { f[i%n] = p[i]; }
++        NV_EACH4(NV_FETCHV)
++    }
++    // zero: a 0 that the compiler doesn't know. It keeps two values together in a register, or it would work with each alone.
++    void get(uint zero) {
++        sum = 0.0f;
++#define NV_GETV(i) if (i < n) { \
++            const float4 f4 = f[i%n], a = f4*(1.0f/NV_SHRINK); \
++            v[2*(i%n)]     = as_type<half2>(as_type<uint>(half2(half(a.x), half(a.z))) | zero); \
++            v[2*(i%n) + 1] = as_type<half2>(as_type<uint>(half2(half(a.y), half(a.w))) | zero); \
++            sum += f4.x + f4.y + f4.z + f4.w; }
++        NV_EACH4(NV_GETV)
++    }
++};
++
++// Blocks of 210 and 34 bytes start at any even address, and 8 bytes from there would be 4 loads. So a thread reads the one or
++// two aligned 8 bytes that they are in: skip (0, 2, 4 or 6) is where they start, p that many bytes before them.
++// The card also spends time on every 128 bytes that a load touches, so neighboring threads should read neighboring bytes.
++struct nv_8bytes {
++    uint2 a, b;
++    void fetch(device const char * p, uint skip) {
++        a = *(device const uint2 *) p;
++        b = *(device const uint2 *) (p + (skip ? 8 : 0));
++    }
++    uint2 get(uint skip) const {
++        const bool odd = skip & 4;
++        const uint x = odd ? a.y : a.x, y = odd ? b.x : a.y, z = odd ? b.y : b.x;
++        const uint shift = 8*(skip & 2);
++        return uint2(uint(as_type<ulong>(uint2(x, y)) >> shift), uint(as_type<ulong>(uint2(y, z)) >> shift));
++    }
++};
++
++// A thread's weights of one row: fetch reads them, dot multiplies them with the vector's. A SIMD-group takes blocks blocks at a
++// time, of which each thread has vectors pieces of the vector, apart float4s from each other.
++#define NV_DOT(r, i, x) r = fma(as_type<half2>(x), y.v[i], r);
++static inline float nv_total(half2 r) { return float(r.x) + float(r.y); }
++
++struct nv_row_q4_K { // 144 bytes for 256 weights, each 32 have their own scale and offset. 64 of them, 32 threads for 4 blocks.
++    enum { rows = 4, bytes = 144, weights = 256, vectors = 2, apart = 8, blocks = 4 };
++    typedef nv_values<4> values;
++    static int first(int part) { return 16*(part/2) + 4*(part%2); } // float4 of the vector
++    static uint skip(int block, int part) { return 0; }
++    uint4 w, h;
++    void fetch(device const char * x, int part, uint skip) {
++        device const uint4 * p = (device const uint4 *) x;
++        w = p[1 + part], h = p[0];
++    }
++    float dot(int part, uint skip, thread const values * y2) const {
++        half2 r0 = 0.0f, r1 = 0.0f;
++        {
++            thread const values & y = y2[0];
++#define NV_LOW4(i)  NV_DOT(r0, (2*i), ((w[i] << 6) & 0x03c003c0u) | 0x4c004c00u) NV_DOT(r0, (2*i + 1), ((w[i] >> 2) & 0x03c003c0u) | 0x4c004c00u)
++            NV_EACH4(NV_LOW4)
++        }
++        {
++            thread const values & y = y2[1];
++#define NV_HIGH4(i) NV_DOT(r1, (2*i), ((w[i] << 2) & 0x03c003c0u) | 0x4c004c00u) NV_DOT(r1, (2*i + 1), ((w[i] >> 6) & 0x03c003c0u) | 0x4c004c00u)
++            NV_EACH4(NV_HIGH4)
++        }
++        const uint shift = part & 2 ? 16 : 0, high = part < 4 ? 0 : 2, mask = part < 4 ? 0x3f3f : 0x3030, low = part < 4 ? 0 : 0x0f0f;
++        const uint c = h.w >> shift;
++        const uint sc = ((h.y >> shift >> high) & mask) | (c & low), mn = ((h.z >> shift >> high) & mask) | ((c >> 4) & low);
++        const float2 dm = float2(as_type<half2>(h.x));
++        const float s0 = y2[0].sum, s1 = y2[1].sum;
++        return dm.x*(float(sc & 0xff)*(NV_SHRINK*nv_total(r0) - 16.0f*s0) + float((sc >> 8) & 0xff)*(NV_SHRINK*nv_total(r1) - 16.0f*s1))
++             - dm.y*(float(mn & 0xff)*s0 + float((mn >> 8) & 0xff)*s1);
++    }
++};
++
++struct nv_row_q6_K { // 210 bytes for 256 weights, each 16 have their own scale. 32 of them, 32 threads for 4 blocks.
++    enum { rows = 4, bytes = 210, weights = 256, vectors = 4, apart = 8, blocks = 4 };
++    typedef nv_values<2> values;
++    static int first(int part) { return 32*(part/4) + 2*(part%4); }
++    static uint skip(int block, int part) { return (210*block)%8; }
++    nv_8bytes l, m, h, s;
++    half d;
++    void fetch(device const char * x, int part, uint skip) {
++        device const char * p = x - skip, * q = p + 64*(part/4) + 8*(part%4);
++        l.fetch(q, skip);
++        m.fetch(q + 32, skip);
++        h.fetch(q + 128 - 32*(part/4), skip);
++        s.fetch(p + 192 + 8*(part/4), skip);
++        d = *(device const half *) (x + 208);
++    }
++    float dot(int part, uint skip, thread const values * y4) const {
++        const uint2 lw = l.get(skip), mw = m.get(skip), hw = h.get(skip), sc = s.get(skip) >> 8*(part%4/2); // its bytes 0 and 2
++        float r[4];
++        // 64 + 32 + q, and minus 96, which is exact
++#define NV_DOT6(i, b) s2 = fma(as_type<half2>(((b) & 0x03f003f0u) | 0x54005400u) - NV_HALF2(96.0f), y.v[i], s2);
++#define NV_WORD6(i, f) { const uint t = f(i); NV_DOT6((2*i), t << 4) NV_DOT6((2*i + 1), t >> 4) }
++#define NV_BITS(l, h) (((l) & 0x0f0f0f0fu) | ((h) & 0x30303030u))
++#define NV_T0(i) NV_BITS(lw[i], hw[i] << 4)
++#define NV_T1(i) NV_BITS(mw[i], hw[i] << 2)
++#define NV_T2(i) NV_BITS(lw[i] >> 4, hw[i])
++#define NV_T3(i) NV_BITS(mw[i] >> 4, hw[i] >> 2)
++#define NV_PART6(n) { thread const values & y = y4[n]; half2 s2 = 0.0f; NV_WORD6(0, NV_T##n) NV_WORD6(1, NV_T##n) r[n] = NV_SHRINK*nv_total(s2); }
++        NV_EACH4(NV_PART6)
++        return float(d)*(float((char) (sc.x & 0xff))*r[0] + float((char) ((sc.x >> 16) & 0xff))*r[1]
++             + float((char) (sc.y & 0xff))*r[2] + float((char) ((sc.y >> 16) & 0xff))*r[3]);
++    }
++};
++
++struct nv_row_q8_0 { // 34 bytes for 32 weights. 8 of them, 32 threads for 8 blocks.
++    enum { rows = 8, bytes = 34, weights = 32, vectors = 1, apart = 0, blocks = 8 };
++    typedef nv_values<2> values;
++    static int first(int part) { return 2*part; }
++    static uint skip(int block, int part) { return (34*block + 2)%8; }
++    nv_8bytes w;
++    half d;
++    void fetch(device const char * x, int part, uint skip) {
++        w.fetch(x + 2 - skip + 8*part, skip);
++        d = *(device const half *) x;
++    }
++    float dot(int part, uint skip, thread const values * y1) const {
++        thread const values & y = y1[0];
++        const uint2 v = w.get(skip);
++        half2 r = 0.0f;
++        // 256 + 128 + q, and minus 384, which is exact
++#define NV_DOT8(i, b) r = fma(as_type<half2>((((b) & 0x03fc03fcu) ^ 0x02000200u) | 0x5c005c00u) - NV_HALF2(384.0f), y.v[i], r);
++#define NV_WORD8(i) NV_DOT8((2*i), v[i] << 2) NV_DOT8((2*i + 1), v[i] >> 6)
++        NV_EACH2(NV_WORD8)
++        return float(d)*NV_SHRINK*nv_total(r);
++    }
++};
++
++// Adds up each row over the threads, of which those with the same l%n end up with row l%n. n: rows, 4 or 8
++template<int n>
++static inline void nv_store(thread float * sum, int l, int first_row, int rows, device float * dst) {
++#define NV_HALVE(i, m) sum[i] = (l & m ? sum[(i + m)%n] : sum[i]) + simd_shuffle_xor(l & m ? sum[i] : sum[(i + m)%n], m);
++#define NV_HALVE4(i) NV_HALVE(i, 4)
++#define NV_HALVE2(i) NV_HALVE(i, 2)
++    if (n == 8) {
++        NV_EACH4(NV_HALVE4)
++    }
++    NV_EACH2(NV_HALVE2)
++    NV_HALVE(0, 1)
++    float s = sum[0];
++    if (n == 4) {
++        s += simd_shuffle_xor(s, 4);
++    }
++    s += simd_shuffle_xor(s, 8);
++    s += simd_shuffle_xor(s, 16);
++    if (l < n && first_row + l < rows) {
++        dst[first_row + l] = s;
++    }
++}
++
++constant short FC_nv_nsg  [[function_constant(FC_MUL_MV + 0)]];
++constant short FC_nv_ne12 [[function_constant(FC_MUL_MV + 2)]];
++constant short FC_nv_r2   [[function_constant(FC_MUL_MV + 3)]];
++constant short FC_nv_r3   [[function_constant(FC_MUL_MV + 4)]];
++
++template<typename row_t, int steps>
++kernel void kernel_mul_mv_windfall(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    const int l = tiisg, r1 = tgpig.y, im = tgpig.z, first_row = (tgpig.x*FC_nv_nsg + sgitg)*row_t::rows;
++    const uint i12 = im%FC_nv_ne12, i13 = im/FC_nv_ne12;
++    const int parts = 32/row_t::blocks, part = l%parts, ib = l/parts, nb = args.ne00/row_t::weights;
++    device const char * x0 = src0 + (ulong) first_row*args.nb01 + (i12/FC_nv_r2)*args.nb02 + (i13/FC_nv_r3)*args.nb03 + row_t::bytes*ib;
++    device const float4 * y0 = (device const float4 *) (src1 + r1*args.nb11 + i12*args.nb12 + i13*args.nb13)
++        + row_t::weights/4*ib + row_t::first(part);
++    const uint row = args.nb01, skip = row_t::skip(ib, part); // the same for all rows and steps, as their sizes are multiples of 8
++    float sum[row_t::rows];
++#define NV_ROW(X, r) if (r < row_t::rows) { X((r%row_t::rows)) }
++#define NV_ALLROWS(X) NV_ROW(X, 0) NV_ROW(X, 1) NV_ROW(X, 2) NV_ROW(X, 3) NV_ROW(X, 4) NV_ROW(X, 5) NV_ROW(X, 6) NV_ROW(X, 7)
++#define NV_SUM0(r) sum[r] = 0.0f;
++    NV_ALLROWS(NV_SUM0)
++
++    // steps at once: the data of all of them is asked for before the first waits. A step beyond the row's end reads the first's.
++#define NV_FETCHX(s, r) if (r < row_t::rows) { xc[s%steps][r%row_t::rows].fetch(x + r*row, part, skip); }
++#define NV_FETCHY(s, i) if (i < row_t::vectors) { yc[s%steps][i%row_t::vectors].fetch(y + row_t::apart*i); }
++#define NV_EACH4S(X, s) X(s, 0) X(s, 1) X(s, 2) X(s, 3)
++#define NV_EACH8S(X, s) NV_EACH4S(X, s) X(s, 4) X(s, 5) X(s, 6) X(s, 7)
++#define NV_FETCHSTEP(s) if (s < steps) { \
++            const int more = row_t::blocks*s; \
++            const bool in = s == 0 || ib + at + more < nb; \
++            const int from = in ? at + more : at; \
++            ok[s%steps] = in; \
++            device const char * x = x0 + row_t::bytes*from; \
++            device const float4 * y = y0 + row_t::weights/4*from; \
++            NV_EACH8S(NV_FETCHX, s) \
++            NV_EACH4S(NV_FETCHY, s) }
++#define NV_GETY(s, i) if (i < row_t::vectors) { yc[s%steps][i%row_t::vectors].get(l >> 5); }
++#define NV_ADDROW(s, r) if (r < row_t::rows) { \
++            const float d = xc[s%steps][r%row_t::rows].dot(part, skip, yc[s%steps]); \
++            sum[r%row_t::rows] += ok[s%steps] ? d : 0.0f; }
++#define NV_ADDSTEP(s) if (s < steps) { NV_EACH4S(NV_GETY, s) NV_EACH8S(NV_ADDROW, s) }
++    for (int at = 0; ib + at < nb; at += row_t::blocks*steps) {
++        row_t xc[steps][row_t::rows];
++        typename row_t::values yc[steps][row_t::vectors];
++        bool ok[steps];
++        NV_EACH4(NV_FETCHSTEP)
++        if (steps > 1) { // the compiler moves nothing across it
++            simdgroup_barrier(mem_flags::mem_none);
++        }
++        NV_EACH4(NV_ADDSTEP)
++    }
++    nv_store<row_t::rows>(sum, l, first_row, args.ne01, (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0);
++}
++
++typedef decltype(kernel_mul_mv_windfall<nv_row_q4_K, 1>) mul_mv_windfall_t;
++#define NV_KERNEL(type, suffix, steps) \
++template [[host_name("kernel_mul_mv_" #type "_f32_windfall" suffix)]] kernel mul_mv_windfall_t kernel_mul_mv_windfall<nv_row_##type, steps>;
++NV_KERNEL(q4_K, "", 1)
++NV_KERNEL(q6_K, "", 1)
++NV_KERNEL(q8_0, "", 1)
++NV_KERNEL(q8_0, "_x2", 2)
++NV_KERNEL(q8_0, "_x4", 4)
++#endif // GGML_METAL_NVIDIA
