@@ -6,6 +6,7 @@
 // does that for every thread that a launch asks for.
 // Usage: xe2_sim [GUC.bin]
 #include "first_shaders.hpp"
+#include "share.hpp"
 #include "shaders.hpp"
 
 #include <cstdio>
@@ -546,12 +547,17 @@ struct WorkCard final : GucCard {
                 cell(at & ~7u) = next();
             } else if ((w & 0xffff0000) == 0x7a000000) {
                 check(c.kind != 3 && (w & 255) == 4, "a flush on a copy engine");
-                const uint32_t flags = next(), at = next();
-                check(next() == 0, "a flush's address");
+                const uint32_t flags = next(), at = next(), high = next();
+                check(!high || !(flags & 1 << 24), "a flush's address");
                 const uint32_t v = next();
                 next();
                 check(flags & 1 << 20 && (c.kind == 0 || !(flags & 0x120b3013u)), "a flush's flags");
                 if (flags & 1 << 18) flushed = true;
+                if ((flags & (1 << 14 | 1 << 21 | 1 << 24)) == 1 << 14) { // an address of the job's
+                    uint32_t *fence = job(uint64_t(high) << 32 | at);
+                    check(drained && fence, "a fence");
+                    *fence = v;
+                }
                 if (flags & 1 << 24) check(drained && flags & 1 << 14, "done before the job"), cell(at) = v;
             } else if (w == 0x10400002) {
                 const uint32_t at = next();
@@ -805,6 +811,9 @@ static void work_tests(const std::vector<uint8_t> &file) {
                 queue.wait(1000);
             }
             check(card.wraps > 0 && card.contexts.empty(), "the queue didn't go around");
+            const int before = card.jobs;
+            test_shared(guc, d);
+            check(card.jobs - before == 701, "the kernel's jobs");
             guc.stop();
             check(!card.running && card.ggtt.empty() && card.resets >= 3, "the stop");
             refuses("aren't open", [&] { guc.tell({0x1000, 1}); });

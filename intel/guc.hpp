@@ -49,6 +49,8 @@ public:
     uint32_t take(uint32_t bytes, uint32_t alignment = 4096);            // memory until the next start, zeroed. An offset for these:
     uint32_t word(uint32_t at) { return bus_.vram32(kVram + at); }
     void set_word(uint32_t at, uint32_t value) { bus_.set_vram32(kVram + at, value); }
+    uint32_t sender() const;                                             // where its queue is, for the kernel (windfall_intel.h)
+    void take_back();                                                    // the kernel wrote to that
     std::string describe(const Engine &engine); // its registers, for an error message
     Bus &bus() { return bus_; }
 

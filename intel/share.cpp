@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT
+#include "share.hpp"
+
+#include "../include/windfall_intel.h"
+
+namespace windfall::intel {
+
+namespace {
+constexpr uint64_t kLarge = 2 << 20;
+const Engine &render(Guc &guc) {
+    for (const Engine &e : guc.engines())
+        if (e.kind == 0) return e;
+    fail("the card has no render engine");
+}
+Space all_of(Guc &guc, uint64_t bytes) {
+    Space s(guc);
+    s.map(Shared::kAddress, 0, bytes, Space::kCached);
+    return s;
+}
+} // namespace
+
+Shared::Shared(Guc &guc, const Details &details)
+    : guc_(guc), usable_(details.usable & ~(kLarge - 1)), space_(all_of(guc, usable_)), queue_(guc, render(guc), 1, space_), fence_(guc.take(4096)) {
+    if (Guc::kVram + guc.size() > kClients || usable_ <= kClients) fail("no room for programs in VRAM");
+    const uint32_t empty = guc.take(4096);
+    guc.set_word(empty, 0xau << 23); // MI_BATCH_BUFFER_END
+    queue_.submit(kAddress + Guc::kVram + empty);
+    queue_.wait(1000000);
+}
+
+Shared::Handoff Shared::handoff() {
+    const Queue::Place p = queue_.hand_over();
+    // The fence counts from 0, in memory that take() cleared
+    return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, Guc::kVram + fence_, 0, kAddress, kClients, usable_ - kClients, WF_XE_CARD,
+            Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20};
+}
+
+void Shared::returned() {
+    guc_.take_back();
+    queue_.take_back();
+}
+
+double test_shared(Guc &guc, const Details &details) {
+    constexpr uint32_t kJobs = 700, kNumber = 2048;
+    Bus &bus = guc.bus();
+    const uint32_t batch = guc.take(4096 + Queue::kAhead);
+    Shared shared(guc, details);
+    const Shared::Handoff h = shared.handoff();
+    const uint64_t address = h[5] + Guc::kVram + batch;
+    uint64_t position = h[2];
+    const uint64_t begin = bus.now_us();
+    for (uint32_t n = 1; n <= kJobs; n++) {
+        const uint32_t commands[] = {0x20u << 23 | 2, uint32_t(address + kNumber), uint32_t((address + kNumber) >> 32), n * 3, 0xau << 23}; // MI_STORE_DATA_IMM
+        for (uint32_t i = 0; i < std::size(commands); i++) guc.set_word(batch + i * 4, commands[i]);
+        uint32_t job[WF_XE_JOB_DWORDS] = {}, m[WF_XE_SCHEDULE_DWORDS];
+        wf_xe_job(job, 0, 0, address, 0, h[5] + h[3], n);
+        for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; i++) bus.set_vram32(h[0] + (position % h[1] + i) * 4, job[i]);
+        bus.vram32(h[0]);
+        position += WF_XE_JOB_DWORDS;
+        bus.set_vram32(h[9], uint32_t(position % h[1] * 4));
+        const uint64_t queue = h[10] + WF_XE_SEND_QUEUE;
+        uint32_t tail = bus.vram32(h[10] + WF_XE_SEND_TAIL);
+        if (tail + WF_XE_SCHEDULE_DWORDS > WF_XE_SEND_DWORDS) {
+            for (; tail < WF_XE_SEND_DWORDS; tail++) bus.set_vram32(queue + tail * 4, 0);
+            tail = 0;
+        }
+        wf_xe_message(m, n, WF_XE_SCHEDULE, 1);
+        m[WF_XE_MESSAGE_DWORDS] = uint32_t(h[12]);
+        for (uint32_t i = 0; i < WF_XE_SCHEDULE_DWORDS; i++) bus.set_vram32(queue + (tail + i) * 4, m[i]);
+        bus.vram32(queue);
+        bus.set_vram32(h[10] + WF_XE_SEND_TAIL, (tail + WF_XE_SCHEDULE_DWORDS) % WF_XE_SEND_DWORDS);
+        bus.vram32(h[10] + WF_XE_SEND_TAIL);
+        bus.wr32(WF_XE_NOTIFY, 0);
+        for (const uint64_t sent = bus.now_us(); bus.vram32(h[3]) != n;)
+            if (bus.now_us() - sent > 1000000) {
+                guc.listen(); // throws if the GuC says why
+                fail("job %u of the kernel's kind isn't done: %s", n, guc.describe(shared.engine()).c_str());
+            }
+        if (guc.word(batch + kNumber) != n * 3) fail("job %u of the kernel's kind wrote %u instead of %u", n, guc.word(batch + kNumber), n * 3);
+    }
+    const double each = double(bus.now_us() - begin) / kJobs;
+    guc.listen();
+    shared.returned();
+    return each;
+}
+
+} // namespace windfall::intel

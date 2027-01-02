@@ -31,6 +31,14 @@ public:
     void wait(uint32_t us);      // for everything submitted. Throws Error with what the GuC and the engine say
     bool done(); // all of it
     const Engine &engine() const { return engine_; }
+    // Another program goes on with the ring, in slots of WF_XE_JOB_DWORDS (windfall_intel.h)
+    struct Place {
+        uint32_t ring, tail; // offsets in the GuC's memory: the ring, and its tail among the context's registers
+        uint32_t next;       // the dword to go on at
+        uint32_t id;
+    };
+    Place hand_over(); // once all is done
+    void take_back();
 
 private:
     void emit(const std::vector<uint32_t> &words);

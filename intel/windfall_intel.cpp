@@ -7,10 +7,12 @@
 //   start GUC.bin   starts the GuC with that file, prints the card's own table of its features, stops it, and does it all again.
 //                   Writes to VRAM and registers; no driver, like details. Until the card's next reset the size of the GuC's
 //                   protected memory stays set, to the same numbers as Linux's
-//   jobs GUC.bin    the same, but gives every engine jobs that write numbers, and the copy engines one that copies. Resets the
+//   jobs GUC.bin    the same, but gives every engine jobs that write numbers, and the copy engines one that copies, and then
+//                   the render engine some as macOS's kernel will. Resets the
 //                   graphics part (not the card) before and after
 //   shaders GUC.bin the same, then runs small compute shaders on the render and compute engines and checks what they write
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
+#include "share.hpp"
 #include "shaders.hpp"
 
 #include <cerrno>
@@ -207,6 +209,8 @@ int jobs(const char *path, bool shaders) {
             fflush(stdout);
         }
         for (const auto &line : first_jobs(guc)) printf("  %s\n", line.c_str());
+        fflush(stdout);
+        printf("  as macOS's kernel gives them: 700 jobs right, %.0f us each\n", test_shared(guc, d));
         fflush(stdout);
         if (shaders)
             for (const auto &line : first_shaders(guc, d)) printf("  %s\n", line.c_str());

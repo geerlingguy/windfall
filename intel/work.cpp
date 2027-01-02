@@ -128,7 +128,7 @@ void registers(std::vector<uint32_t> &image, const Engine &e) {
 constexpr uint32_t CTX_CONTEXT_CONTROL = 0x03, CTX_RING_TAIL = 0x07, CTX_RING_START = 0x09, CTX_RING_CTL = 0x0b, CTX_ASID = 0x2f;
 constexpr uint32_t CTX_PDP0_UDW = 0x31, CTX_PDP0_LDW = 0x33, CTX_MI_MODE = 0x71;
 
-constexpr uint32_t kRing = 16 << 10, kDone = 512, kStarted = 520; // the last two in the context's first page
+constexpr uint32_t kRing = WF_XE_RING_BYTES, kDone = 512, kStarted = 520; // the last two in the context's first page
 } // namespace
 
 // ---- the GuC ----
@@ -243,6 +243,9 @@ uint32_t Guc::take(uint32_t bytes, uint32_t alignment) {
     for (uint32_t i = 0; i < bytes; i += 4) set_word(at + i, 0);
     return at;
 }
+
+uint32_t Guc::sender() const { return extra_ + kSendState; }
+void Guc::take_back() { sendTail_ = word(extra_ + kSendState + kTail); }
 
 void Guc::tell(const std::vector<uint32_t> &action) { // h2g_write
     if (!connected_) fail("the GuC's queues aren't open");
@@ -435,6 +438,15 @@ void Queue::submit(uint64_t batch) {
         guc_.hear(0x1002, id_, 1000000);
     }
 }
+
+Queue::Place Queue::hand_over() {
+    if (!enabled_ || !done()) fail("the queue isn't ready for others");
+    constexpr uint32_t slot = WF_XE_JOB_DWORDS * 4;
+    for (; tail_ % slot; tail_ += 4) guc_.set_word(ring_ + tail_, 0); // these do nothing, and the card runs them before the next job
+    tail_ %= kRing;
+    return {ring_, context_ + kPage + CTX_RING_TAIL * 4, tail_ / 4, id_};
+}
+void Queue::take_back() { tail_ = guc_.word(context_ + kPage + CTX_RING_TAIL * 4); }
 
 bool Queue::done() {
     guc_.listen();
