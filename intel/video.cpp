@@ -175,19 +175,19 @@ bool DecodeSession::decode(const uint8_t *slices, const vcn::Picture &p, uint8_t
 // ---- encoding ----
 
 EncodeSession::EncodeSession(VideoEngines &engines, const VideoMemory &memory, uint32_t which, const vcn::Format &f)
-    : engines_(engines), memory_(memory), which_(which), f_(f), in_(f), encoder_(f, in_.bitstream, kMocs), rate_(f) {}
+    : engines_(engines), memory_(memory), which_(which), f_(f), in_(f), encoder_(f.hevc ? std::unique_ptr<const Encode>(new EncodeHevc(f, in_.bitstream, kMocs)) : std::unique_ptr<const Encode>(new EncodeAvc(f, in_.bitstream, kMocs))), rate_(f) {}
 EncodeSession::~EncodeSession() {
     for (const auto &p : {vram_, host_})
         if (p.address) memory_.release(p);
 }
 bool EncodeSession::open() {
-    return usable(f_) && engines_.decoders() && memory_.allocate(kSession + encoder_.layout().total, false, vram_) &&
+    return usable(f_) && engines_.decoders() && memory_.allocate(kSession + encoder_->layout().total, false, vram_) &&
            memory_.allocate(host_at(kInputs) + in_.bitstream + 4096, true, host_);
 }
 
 void EncodeSession::prepare(uint32_t input, const uint8_t *picture) {
     const uint64_t begin = engines_.bus().now_us();
-    const EncodeLayout &l = encoder_.layout();
+    const EncodeLayout &l = encoder_->layout();
     if (host_.cpu) memcpy(host_.cpu + host_at(input), picture, in_.input), std::atomic_thread_fence(std::memory_order_seq_cst);
     else write(engines_.bus(), host_.address + host_at(input), picture, in_.input), engines_.bus().vram32(host_.address + host_at(input));
     unprepared_[input].clear();
@@ -199,22 +199,24 @@ uint32_t EncodeSession::encode_input(uint32_t input, bool key, uint8_t *out, boo
     problem_ = unprepared_[input];
     if (!problem_.empty()) return 0;
     Bus &bus = engines_.bus();
-    const uint64_t base = vram_.address, begin = bus.now_us(), status = engines_.address(base + kStatus), stream = base + kSession + encoder_.layout().bitstream;
+    const uint64_t base = vram_.address, begin = bus.now_us(), status = engines_.address(base + kStatus), stream = base + kSession + encoder_->layout().bitstream;
     if (!keys_ || key || (f_.keyInterval && frame_ >= f_.keyInterval)) frame_ = 0;
     isKey = frame_ == 0;
     uint32_t bytes = 0, qp = rate_.qp(isKey);
     for (uint32_t attempt = 0;; attempt++) {
-        VideoCommands c{encoder_.commands(engines_.address(base + kSession), {frame_, keys_, turn_, input, qp})};
-        for (uint32_t i = 0; i < 2; i++) // MI_STORE_REGISTER_MEM, of this engine's: the size, and MFC_IMAGE_STATUS_CONTROL
-            c.raw({0x24u << 23 | 1 << 19 | 2, i ? 0x8b8 : EncodeAvc::kBytes, uint32_t(status) + i * 4, uint32_t(status >> 32)});
+        VideoCommands c{encoder_->commands(engines_.address(base + kSession), {frame_, keys_, turn_, input, qp})};
+        for (uint32_t i = 0; i < 2; i++) // MI_STORE_REGISTER_MEM, of this engine's: the size, and what it says of the picture
+            c.raw({0x24u << 23 | 1 << 19 | 2, i ? encoder_->kStatus : encoder_->kBytes, uint32_t(status) + i * 4, uint32_t(status >> 32)});
         c.raw({0xau << 23, 0});
         if (c.words.size() * 4 > kCommandBytes) return problem_ = "too many commands", 0;
         for (const uint32_t at : {0, 4}) bus.set_vram32(base + kStatus + at, ~0u);
         write(bus, base + kCommands, c.words.data(), c.words.size() * 4);
         bus.vram32(base + kCommands); // all of it has arrived
+        const uint64_t ready = bus.now_us();
         if (!engines_.run(which_, base + kCommands, problem_)) return 0;
+        const uint64_t ran = bus.now_us() - ready;
         bytes = bus.vram32(base + kStatus);
-        if (getenv("WINDFALL_VIDEO_STATUS")) printf("  %s %u: quantizer %u, %u bytes, status 0x%x, %" PRIu64 " us\n", isKey ? "key frame" : "picture", frame_, qp, bytes, bus.vram32(base + kStatus + 4), bus.now_us() - begin);
+        if (getenv("WINDFALL_VIDEO_STATUS")) printf("  %s %u: quantizer %u, %u bytes, status 0x%x, %" PRIu64 " us at %u MHz\n", isKey ? "key frame" : "picture", frame_, qp, bytes, bus.vram32(base + kStatus + 4), ran, engines_.clock());
         if (bytes < 8 || bytes > in_.bitstream) {
             char text[80];
             snprintf(text, sizeof text, "the encoder says it wrote %u bytes", bytes);
@@ -289,16 +291,19 @@ struct Decoding {
     }
 };
 
-struct Case { const char *name; uint32_t width, height, preset, bitrate, frames, profile; };
+struct Case { const char *name; uint32_t width, height, preset, bitrate, frames, profile; }; // no profile: HEVC
 constexpr Case kCases[] = {
     {"small.h264", 320, 192, 1, 0, 12, 100},        {"baseline.h264", 320, 192, 0, 0, 12, 66},       {"odd.h264", 1366, 766, 2, 0, 12, 77},
     {"720p.h264", 1280, 720, 0, 8000000, 60, 100}, {"1080p.h264", 1920, 1080, 2, 12000000, 60, 100}, {"2160p.h264", 3840, 2160, 1, 40000000, 20, 100},
+    {"small.hevc", 320, 192, 1, 0, 12, 0},          {"odd.hevc", 1366, 766, 2, 0, 12, 0},            {"720p.hevc", 1280, 720, 0, 6000000, 60, 0},
+    {"1080p.hevc", 1920, 1080, 2, 8000000, 60, 0},  {"2160p.hevc", 3840, 2160, 1, 30000000, 20, 0},
 };
 
 std::string encode_test(const Case &k, VideoEngines &engines, const VideoMemory &memory, const std::string &out) {
     vcn::Format f;
-    f.width = k.width, f.height = k.height, f.fpsNum = 60, f.fpsDen = 1, f.keyInterval = 30, f.preset = k.preset, f.profile = k.profile, f.bitrate = k.bitrate, f.qp = 22;
-    std::vector<uint8_t> stream = EncodeAvc::parameter_sets(f);
+    f.width = k.width, f.height = k.height, f.fpsNum = 60, f.fpsDen = 1, f.keyInterval = 30, f.preset = k.preset, f.bitrate = k.bitrate, f.qp = 22, f.hevc = !k.profile;
+    if (k.profile) f.profile = k.profile;
+    std::vector<uint8_t> stream = EncodeSession::parameter_sets(f);
     uint64_t us = 0;
     {
         EncodeSession e(engines, memory, 0, f);
@@ -327,7 +332,7 @@ std::string encode_test(const Case &k, VideoEngines &engines, const VideoMemory 
         if (FILE *file = fopen((out + "/" + k.name).c_str(), "wb")) fwrite(stream.data(), 1, stream.size(), file), fclose(file);
     double worst = 99;
     uint32_t shown = 0;
-    Decoding d{engines, memory, false, [&](const std::vector<uint8_t> &p) { worst = std::min(worst, video::psnr(p, video::pattern(f.width, f.height, shown++))); }};
+    Decoding d{engines, memory, !k.profile, [&](const std::vector<uint8_t> &p) { worst = std::min(worst, video::psnr(p, video::pattern(f.width, f.height, shown++))); }};
     d.all(stream);
     if (!d.error.empty()) return "decoding, " + d.error;
     const double rate = double(stream.size()) * 8 * 60 / k.frames;

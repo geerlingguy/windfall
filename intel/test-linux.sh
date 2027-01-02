@@ -11,7 +11,7 @@
 #   jobs     the same start, and small jobs on every engine
 #   video    the same jobs on the video engines
 #   decode   small test films, or VIDEO="FILE.h264 FILE.hevc ...", compared with what ffmpeg makes of them
-#   encode   a moving test picture as H.264, decoded again by the card and by ffmpeg
+#   encode   a moving test picture as H.264 and HEVC, decoded again by the card and by ffmpeg
 #   shaders  the same jobs, and small compute shaders
 #   lend     lends the card to programs that draw, for LEND=600 seconds or until Ctrl-C: renderer/test/test_intel.sh with
 #            WINDFALL_INTEL_CARD=OUTDIR/card
@@ -78,7 +78,7 @@ case $command in
       arguments+=("$out/guc.bin")
       if [[ $command = lend ]]; then arguments+=("$out/card"); fi
       if [[ $command = encode ]]; then
-        rm -f "$out"/*.h264
+        rm -f "$out"/*.{h264,hevc}
         arguments+=("$out")
       fi
       if [[ $command = decode ]]; then
@@ -133,6 +133,7 @@ case $command in
     fi
     rc=0
     seconds=120
+    if [[ $command = encode ]]; then seconds=600; fi # most of it makes and compares pictures
     if [[ $command = lend ]]; then seconds=${LEND:-600}; fi
     timeout --foreground "$seconds" "$out/windfall-intel" "${arguments[@]}" || rc=$?
     if [[ "$was" = 0 ]]; then echo 0 >"$dev/enable"; fi
@@ -147,7 +148,7 @@ case $command in
       done
     fi
     if [[ $command = encode ]] && command -v ffmpeg >/dev/null; then
-      for f in "$out"/*.h264; do
+      for f in "$out"/*.{h264,hevc}; do
         if [[ -e "$f" ]]; then ffmpeg -v error -xerror -i "$f" -f null - && echo "$(basename "$f"): ffmpeg reads it" || rc=1; fi
       done
     fi

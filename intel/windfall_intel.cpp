@@ -558,7 +558,7 @@ public:
                 return true;
             };
             memory_.release = [this](const VideoMemory::Piece &p) { bus_.release(p.handle); };
-            service_ = std::make_unique<windfall::video::Service>(windfall::video::card<EncodeSession, DecodeSession>(*engines_, memory_, EncodeAvc::parameter_sets), windfall::video::socket_path());
+            service_ = std::make_unique<windfall::video::Service>(windfall::video::card<EncodeSession, DecodeSession>(*engines_, memory_, EncodeSession::parameter_sets), windfall::video::socket_path());
             printf("%zu video engines, up to %u MHz, at %s\n", engines_->decoders(), clocks_->highest, windfall::video::socket_path()), fflush(stdout);
         });
     }

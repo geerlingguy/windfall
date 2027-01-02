@@ -3,7 +3,7 @@
 // copy engine of the graphics part brings the pictures out of their tiles.
 #pragma once
 #include "displays.hpp"
-#include "encode.hpp"
+#include "encode_hevc.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -28,6 +28,7 @@ public:
     bool copy(const Rows &from, const Surface &to, uint32_t width, uint32_t height, std::string &problem); // and back
     bool copy_bytes(uint64_t vram, uint64_t to, bool host, uint32_t bytes, std::string &problem);          // rounded up
     static uint64_t address(uint64_t vram) { return Shared::kAddress + vram; } // for the engines
+    uint32_t clock() { return Clocks::now(part_.bus()); } // MHz
     uint64_t busy_us() const { return busy_; }
 
 private:
@@ -91,7 +92,8 @@ public:
     ~EncodeSession();
     EncodeSession(const EncodeSession &) = delete;
     bool open(); // false: no memory, or not such a stream
-    static bool usable(const vcn::Format &f) { return vcn::usable(f) && !f.hevc && f.height <= 4080; }
+    static std::vector<uint8_t> parameter_sets(const vcn::Format &f) { return f.hevc ? EncodeHevc::parameter_sets(f) : EncodeAvc::parameter_sets(f); }
+    static bool usable(const vcn::Format &f) { return vcn::usable(f) && (f.hevc || f.height <= 4080); }
     // `picture`: NV12 as vcn::Layout has it. The slices land in `out`, which has room for vcn::Layout::bitstream bytes; 0: no picture
     uint32_t encode(const uint8_t *picture, bool key, uint8_t *out, bool &isKey) { return prepare(0, picture), encode_input(0, key, out, isKey); }
     // The same in two steps: one thread may prepare the next picture while another one has an earlier one encoded, from another input
@@ -111,7 +113,7 @@ private:
     const uint32_t which_;
     const vcn::Format f_;
     const vcn::Layout in_;
-    const EncodeAvc encoder_;
+    const std::unique_ptr<const Encode> encoder_;
     RateControl rate_;
     VideoMemory::Piece vram_, host_;
     std::string unprepared_[kInputs], problem_;

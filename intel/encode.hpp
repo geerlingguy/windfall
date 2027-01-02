@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // What the video engines of a Xe2 card are told, to encode one H.264 stream of 8-bit NV12 pictures: key frames, and pictures that refer
-// to the one before. Portable, without any access to a card.
+// to the one before. HEVC is in encode_hevc.hpp. Portable, without any access to a card.
 // The commands follow Mesa's genX_cmd_video_enc.c and h264_vdenc_tables.h (MIT) for the generation before. Battlemage's own lengths
 // and values are from Intel's media-driver (MIT): mhw_vdbox_vdenc_hwcmd_xe2_hpm.h, encode_avc_vdenc_const_settings_xe2_hpm_open.h,
 // encode_avc_basic_feature.cpp, encode_avc_vdenc_packet.cpp, encode_avc_vdenc_const_settings.cpp.
@@ -8,6 +8,7 @@
 #include "decode.hpp"
 
 #include <cmath>
+#include <functional>
 
 namespace windfall::intel {
 
@@ -60,33 +61,62 @@ private:
 // Sizes in bytes, and offsets in the session's VRAM. Surfaces are NV12 in tiles of 4 KiB
 struct EncodeLayout {
     uint32_t pitch, rows, surface;        // of the inputs and the encoder's own pictures
-    uint32_t smallWidth, smallRows, smallPitch, small; // those a quarter as wide and high, which the search for motion starts with
+    struct Small { uint32_t width, rows, pitch, bytes; };
+    Small quarter, eighth;                // those a quarter and an eighth as wide and high, which the search for motion starts with
     uint32_t vectors;
     uint32_t scratch[5], notes[3];        // rows that the engines keep; statistics that nobody reads
-    uint64_t input[2], own[2], smaller[2], motion[2], bitstream, total;
+    uint64_t input[2], own[2], quarters[2], motion[2], bitstream, total;
+    uint64_t eighths[2] = {}, lines = 0, more[9] = {}; // HEVC: and what encode_hevc.hpp says
     explicit EncodeLayout(const vcn::Format &f, uint32_t stream) {
         using vcn::align;
         const uint32_t width = align(f.width, 16), height = align(f.height, 16);
         pitch = align(width, 128), rows = align(height, 64), surface = align(pitch * rows / 2 * 3, 0x10000);
-        smallWidth = (width + 63) / 64 * 16, smallRows = align(((height + 63) / 64 + 1) / 2 * 16, 32) * 2;
-        smallPitch = align(smallWidth, 128), small = align(smallPitch * smallRows / 2 * 3, 0x10000);
+        const auto small = [](uint32_t w, uint32_t h) { return Small{w, h, align(w, 128), align(align(w, 128) * h / 2 * 3, 0x10000)}; };
+        quarter = small((width + 63) / 64 * 16, align(((height + 63) / 64 + 1) / 2 * 16, 32) * 2);
+        eighth = small(quarter.width / 2, align(quarter.rows / 2, 32) * 2);
         vectors = align(align(width, 32) / 16 * (align(height, 32) / 16) * 128 * 2, 0x10000);
         uint64_t at = 0;
         const auto take = [&](uint64_t bytes) { const uint64_t a = at; at = (at + bytes + 0xffff) & ~0xffffull; return a; };
         for (uint32_t &s : scratch) s = uint32_t(take(width / 16 * 64 * 16)); // four times what Mesa has, at least
         for (uint32_t &n : notes) n = uint32_t(take(0x40000));
-        for (uint32_t i = 0; i < 2; ++i) input[i] = take(surface), own[i] = take(surface), smaller[i] = take(small), motion[i] = take(vectors);
+        for (uint32_t i = 0; i < 2; ++i) input[i] = take(surface), own[i] = take(surface), quarters[i] = take(quarter.bytes), motion[i] = take(vectors);
+        if (f.hevc) hevc(f, take);
         bitstream = take(uint64_t(stream) + 0x10000);
         total = at;
     }
+
+private:
+    void hevc(const vcn::Format &f, const std::function<uint64_t(uint64_t)> &take); // in encode_hevc.hpp
 };
 
-class EncodeAvc {
+class Encode {
 public:
-    EncodeAvc(const vcn::Format &f, uint32_t stream, uint32_t mocs) : f_(f), l_(f, stream), mocs_(mocs << 1), wide_(vcn::align(f.width, 16) / 16), high_(vcn::align(f.height, 16) / 16) {}
+    // kBytes: the register with the picture's size. kStatus: the one with how it went
+    Encode(const vcn::Format &f, uint32_t stream, uint32_t mocs, uint32_t bytes, uint32_t status) : kBytes(bytes), kStatus(status), f_(f), l_(f, stream), mocs_(mocs << 1) {}
+    virtual ~Encode() = default;
     const EncodeLayout &layout() const { return l_; }
+    const uint32_t kBytes, kStatus;
+    // frame: pictures since the key frame. turn: 0 or 1, in turns; the other one is the picture before
+    struct Frame { uint32_t frame, key, turn, input, qp; };
+    // Without an end. session: EncodeLayout::total bytes, as the engine sees them
+    virtual std::vector<uint32_t> commands(uint64_t session, const Frame &p) const = 0;
+
+protected:
+    static constexpr uint32_t kWait = 0x68000100; // MFX_WAIT, and it stalls
+    uint32_t use() const { return f_.preset == 0 ? 7 : f_.preset == 1 ? 4 : f_.preset == 2 ? 2 : 1; } // Intel's target usage: 1 is the best, 7 the fastest
+    static void surface(VideoCommands &c, uint32_t i, uint32_t width, uint32_t height, uint32_t pitch, uint32_t rows) { // VDENC_SURFACE_STATE_FIELDS
+        c[i] = (width - 1) << 4 | (height - 1) << 18, c[i + 1] = 3 | (pitch - 1) << 3 | 4 << 27, c[i + 2] = c[i + 3] = rows;
+    }
+    const vcn::Format f_;
+    const EncodeLayout l_;
+    const uint32_t mocs_;
+};
+
+class EncodeAvc final : public Encode {
+public:
+    // MFC_BITSTREAM_BYTECOUNT_FRAME, MFC_IMAGE_STATUS_CONTROL
+    EncodeAvc(const vcn::Format &f, uint32_t stream, uint32_t mocs) : Encode(f, stream, mocs, 0x8a0, 0x8b8), wide_(vcn::align(f.width, 16) / 16), high_(vcn::align(f.height, 16) / 16) {}
     static constexpr uint32_t kFrameNumBits = 8;
-    static constexpr uint32_t kBytes = 0x8a0; // the register with the picture's size: MFC_BITSTREAM_BYTECOUNT_FRAME
 
     // The parameter sets, each with a start code. The program puts them in front of the stream
     static std::vector<uint8_t> parameter_sets(const vcn::Format &f) {
@@ -114,10 +144,7 @@ public:
         return out;
     }
 
-    // frame: pictures since the key frame. turn: 0 or 1, in turns; the other one is the picture before
-    struct Frame { uint32_t frame, key, turn, input, qp; };
-    // Without an end. session: EncodeLayout::total bytes, as the engine sees them
-    std::vector<uint32_t> commands(uint64_t session, const Frame &p) const {
+    std::vector<uint32_t> commands(uint64_t session, const Frame &p) const override {
         const bool inter = p.frame != 0, cabac = f_.profile != 66, large = f_.profile == 100;
         const uint32_t last = p.turn ^ 1, qp = std::clamp(p.qp, RateControl::kLeast, RateControl::kMost), before = (p.frame - 1) * 2;
         const uint64_t input = session + l_.input[p.input], own = session + l_.own[p.turn], other = session + l_.own[inter ? last : p.turn];
@@ -133,7 +160,7 @@ public:
             c.begin(0x7001, 6);
             c[1] = id, c[2] = (width - 1) << 4 | (height - 1) << 18, c[3] = 3 | (pitch - 1) << 3 | 1 << 27 | 4u << 28, c[4] = c[5] = rows;
         };
-        mfx(0, wide_ * 16, high_ * 16, l_.pitch, l_.rows), mfx(4, wide_ * 16, high_ * 16, l_.pitch, l_.rows), mfx(5, l_.smallWidth, l_.smallRows, l_.smallPitch, l_.smallRows);
+        mfx(0, wide_ * 16, high_ * 16, l_.pitch, l_.rows), mfx(4, wide_ * 16, high_ * 16, l_.pitch, l_.rows), mfx(5, l_.quarter.width, l_.quarter.rows, l_.quarter.pitch, l_.quarter.rows);
         c.begin(0x7002, 68); // MFX_PIPE_BUF_ADDR_STATE
         for (const uint32_t i : {3u, 51u, 57u, 60u, 64u}) c[i] = mocs_;
         c.buffer(4, own, mocs_), c.buffer(7, input, mocs_);
@@ -146,22 +173,19 @@ public:
         c.begin(0x7004, 10); // MFX_BSP_BUF_BASE_ADDR_STATE
         c.buffer(1, session + l_.scratch[2], mocs_), c[6] = c[9] = mocs_;
 
-        const uint32_t use = f_.preset == 0 ? 7 : f_.preset == 1 ? 4 : f_.preset == 2 ? 2 : 1; // Intel's target usage: 1 is the best, 7 the fastest
+        const uint32_t use = Encode::use();
         c.begin(0x7080, 7); // VDENC_PIPE_MODE_SELECT
         c[1] = 2 | 1 << 15, c[2] = 1 | 1 << 3 | 15 << 8 | 5 << 16, c[3] = 3 | 3 << 8 | 4 << 24, c[5] = 1 << 17 | uint32_t(use > 2) << 8;
-        const auto vdenc = [&](uint32_t width, uint32_t height, uint32_t pitch, uint32_t rows, uint32_t i) { // VDENC_SURFACE_STATE_FIELDS
-            c[i] = (width - 1) << 4 | (height - 1) << 18, c[i + 1] = 3 | (pitch - 1) << 3 | 4 << 27, c[i + 2] = c[i + 3] = rows;
-        };
-        c.begin(0x7081, 6), vdenc(wide_ * 16, high_ * 16, l_.pitch, l_.rows, 2), c[2] |= 1 << 3; // VDENC_SRC_SURFACE_STATE
-        c.begin(0x7082, 6), vdenc(wide_ * 16, high_ * 16, l_.pitch, l_.rows, 2);                 // VDENC_REF_SURFACE_STATE
-        c.begin(0x7083, 10), vdenc(l_.smallWidth, l_.smallRows, l_.smallPitch, l_.smallRows, 2); // VDENC_DS_REF_SURFACE_STATE
+        c.begin(0x7081, 6), surface(c, 2, wide_ * 16, high_ * 16, l_.pitch, l_.rows), c[2] |= 1 << 3; // VDENC_SRC_SURFACE_STATE
+        c.begin(0x7082, 6), surface(c, 2, wide_ * 16, high_ * 16, l_.pitch, l_.rows);                 // VDENC_REF_SURFACE_STATE
+        c.begin(0x7083, 10), surface(c, 2, l_.quarter.width, l_.quarter.rows, l_.quarter.pitch, l_.quarter.rows); // VDENC_DS_REF_SURFACE_STATE
         c.begin(0x7084, 89);                                                                    // VDENC_PIPE_BUF_ADDR_STATE
         for (uint32_t i = 1; i <= 58; i += 3) c[i + 2] = mocs_;
         for (const uint32_t i : {62u, 65u, 68u, 86u}) c[i + 2] = mocs_;
-        if (inter) c.buffer(1, session + l_.smaller[last], mocs_), c.buffer(22, other, mocs_), c.buffer(83, session + l_.motion[p.turn], mocs_);
+        if (inter) c.buffer(1, session + l_.quarters[last], mocs_), c.buffer(22, other, mocs_), c.buffer(83, session + l_.motion[p.turn], mocs_);
         c[85] = mocs_;
         c.buffer(10, input, mocs_), c.buffer(16, session + l_.scratch[3], mocs_), c.buffer(34, session + l_.notes[2], mocs_);
-        c.buffer(49, session + l_.smaller[p.turn], mocs_), c.buffer(77, session + l_.scratch[0], mocs_);
+        c.buffer(49, session + l_.quarters[p.turn], mocs_), c.buffer(77, session + l_.scratch[0], mocs_);
 
         c.begin(0x7100, 21); // MFX_AVC_IMG_STATE
         c[1] = std::min(wide_ * high_, 0xffffu), c[2] = (wide_ - 1) | (high_ - 1) << 16;
@@ -230,7 +254,6 @@ public:
     }
 
 private:
-    static constexpr uint32_t kWait = 0x68000100; // MFX_WAIT, and it stalls
     // VDENC_CMD3: what the choices of the encoder cost. Words 1 to 22 of h264_vdenc_cmd3_table, for streams without B pictures
     static void cost(uint32_t *w, bool inter, uint32_t qp) {
         static constexpr uint8_t kIntra[] = {28, 28, 28, 32, 36, 44, 48, 26, 30, 32, 36, 26, 30, 30, 24, 28, 24, 24, 20, 20, 22, 20, 20, 20, 18, 18, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 14, 14, 14, 14, 14};
@@ -252,9 +275,7 @@ private:
         w[13] = 0x0c240400, w[15] = uint32_t(!inter ? kIntra[i] : i < sizeof kInter ? kInter[i] : 14) << 16, w[16] = inter ? 0x20103506 : 0x0c0e2406;
         w[21] = kLambdas[inter][i];
     }
-    const vcn::Format f_;
-    const EncodeLayout l_;
-    const uint32_t mocs_, wide_, high_;
+    const uint32_t wide_, high_;
 };
 
 } // namespace windfall::intel
