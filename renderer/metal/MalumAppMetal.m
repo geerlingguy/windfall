@@ -4077,6 +4077,14 @@ static void app_hook_layer(void) {
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l options:(NSUInteger)o { (void)l; (void)o; return [self newTextureWithDescriptor:d iosurface:s plane:p by:__builtin_return_address(0)]; }
 /* a window's buffers for the OpenGL layer, or nil */
 - (id)newGLDrawable { return app_drawable(_port); }
+#ifdef WINDFALL_ADDON
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)w height:(uint32_t *)h forId:(uint32_t)surface {
+    struct app_pi_window now;
+    if (!app_pi_windows(_port) || app_pi_window(surface, PI_WINDOW_BUFFERS, 0, 0, &now)) return (int)0xe00002bc;
+    *mode = now.mode, *w = now.w, *h = now.h;
+    return 0;
+}
+#endif
 - (id)newSharedTextureWithDescriptor:(id)d {
     MalumAppTexture *t = app_texture(self, d, nil, 0, 0, NULL);
     if (t) t->_shared = 1;
