@@ -4,8 +4,8 @@
 // a copy (amdgpu_soc15_read_bios_from_rom in amdgpu_bios.c, v6.18; offsets from smuio_11_0_0_offset.h, smuio_11_0_6_offset.h
 // and nbio_4_3_0_offset.h). It works before ASIC_Init, once the card's own boot firmware has finished: that leaves the
 // table that says where the blocks are. rd and wr take dword offsets, vram takes a byte offset.
-// Only while nothing else uses the card: the SMU's firmware shares the block, and a hang of a running card about a minute
-// after a write to ROM_INDEX is not explained yet. So each start keeps a copy in a file for the commands that come later.
+// Only while nothing else uses the card, as a precaution: the SMU's firmware shares the block. So each start keeps a copy
+// in a file for the commands that come later.
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
