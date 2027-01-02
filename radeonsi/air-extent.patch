@@ -1,5 +1,14 @@
 --- a/air_metal.c
 +++ b/air_metal.c
+@@ -8400,7 +8400,7 @@
+          } else {
+             /* (and where the metadata has no size, at most RWA_UNSIZED_UPLOAD: the rest of the window server's
+              * megabyte of uniforms, uploaded for every draw, was 60% of its processor time on Adreno 830) */
+-            size_t want = r->size && r->size <= left ? r->size : MIN2(left, RWA_UNSIZED_UPLOAD);
++            size_t want = r->size && r->size <= left && !(info->walked >> r->index & 1) ? r->size : MIN2(left, RWA_UNSIZED_UPLOAD);
+ 
+             struct pipe_resource *copy = card_part(b, boffset, want, PIPE_BIND_CONSTANT_BUFFER);
+             if (copy)
 @@ -13380,12 +13380,9 @@
     return render->generated_vertex ? AIR_TESS_NONE : render->vinfo.tess_domain;
  }
