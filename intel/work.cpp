@@ -384,8 +384,8 @@ Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space) : 
 
     const uint32_t descriptor = (Guc::kGgtt + context_) | 1 | 3 << 3 | 1 << 8; // LRC_VALID, LRC_LEGACY_64B_CONTEXT, LRC_PRIVILEGE: uses the space
     guc_.tell({0x4502, 1, id_, engine_.kind, 1u << engine_.logical, 0, 0, 0, 0, 0, descriptor, 0});
-    // init_policies: priority normal, 1 ms at a time, 640 ms to give way
-    guc_.tell({0x100b, id_, 0x2003u << 16 | 1, 2, 0x2001u << 16 | 1, 1000, 0x2002u << 16 | 1, 640000, 0x2005u << 16 | 1, 0});
+    // init_policies: priority normal, 1 ms at a time, 640 ms to give way, the high clock for short jobs (SLPC_CTX_FREQ_REQ_IS_COMPUTE)
+    guc_.tell({0x100b, id_, 0x2003u << 16 | 1, 2, 0x2001u << 16 | 1, 1000, 0x2002u << 16 | 1, 640000, 0x2005u << 16 | 1, 1u << 28});
 }
 
 Queue::~Queue() {
