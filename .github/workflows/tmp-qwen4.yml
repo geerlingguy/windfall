@@ -21,7 +21,7 @@ jobs:
           git apply ../tmp-qwen4/llama.diff
           sed -i '' 's/LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(8)/LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(256)/' tests/test-llama-archs.cpp
           for k in fuse_small; do xcrun metal -std=metal3.1 -DGGML_METAL_HAS_BF16=1 -I ggml/src/ggml-metal -I ggml/src/ggml-metal/kernels -I ggml/src -I ggml/include -c ggml/src/ggml-metal/kernels/$k.metal -o /tmp/$k.air || true; done
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DBUILD_SHARED_LIBS=OFF > /dev/null
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF > /dev/null
           cmake --build build -j4 --target test-llama-archs llama-quantize 2>&1 | grep -v '^\[' | tail -40
           clang++ -std=c++17 -O1 -w -Iinclude -Iggml/include ../tmp-qwen4/logits.cpp -o /tmp/logits -Lbuild/bin -lllama -lggml -lggml-base -Wl,-rpath,$PWD/build/bin
       - name: Compare
