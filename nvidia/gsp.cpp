@@ -646,14 +646,22 @@ void Gsp::queue_first_messages() {
     info.pciSubsystem = pci_.subsystem;
     info.pciRevision = pci_.revision;
     send(abi::kSetSystemInfo, &info, sizeof info, false);
-    const char *const names[] = {"RMSecBusResetEnable", "RMForcePcieConfigSave", "RMDevidCheckIgnore"};
-    std::vector<uint8_t> registry(8 + 3 * sizeof(abi::RegistryEntry));
-    for (uint32_t i = 0; i < 3; i++) {
-        const abi::RegistryEntry e{uint32_t(registry.size()), 1, {}, 1, 4};
-        memcpy(registry.data() + 8 + i * sizeof e, &e, sizeof e);
-        registry.insert(registry.end(), names[i], names[i] + strlen(names[i]) + 1);
+    std::vector<std::pair<const char *, uint32_t>> settings{{"RMSecBusResetEnable", 1}, {"RMForcePcieConfigSave", 1}, {"RMDevidCheckIgnore", 1}};
+    if (pci_.pcieGen) {
+        // Two bits for each generation from the second on, 1: allowed, 2: not (Nvidia's nvrm_registry.h). The top bit: also while it starts
+        uint32_t speeds = 1u << 31;
+        for (uint32_t gen = 2; gen <= (generation_ == Generation::Blackwell ? 5u : 4u); gen++) speeds |= (gen <= pci_.pcieGen ? 1u : 2u) << (gen - 2) * 2;
+        settings.emplace_back("RMPcieLinkSpeed", speeds);
+        say("PCIe up to gen %u (RMPcieLinkSpeed=0x%x)", pci_.pcieGen, speeds);
     }
-    const uint32_t head[] = {uint32_t(registry.size()), 3};
+    std::vector<uint8_t> registry(8 + settings.size() * sizeof(abi::RegistryEntry));
+    for (size_t i = 0; i < settings.size(); i++) {
+        const auto &[name, value] = settings[i];
+        const abi::RegistryEntry e{uint32_t(registry.size()), 1, {}, value, 4};
+        memcpy(registry.data() + 8 + i * sizeof e, &e, sizeof e);
+        registry.insert(registry.end(), name, name + strlen(name) + 1);
+    }
+    const uint32_t head[] = {uint32_t(registry.size()), uint32_t(settings.size())};
     memcpy(registry.data(), head, sizeof head);
     send(abi::kSetRegistry, registry.data(), registry.size(), false);
 }
