@@ -87,14 +87,13 @@ static struct { int state; struct ma_ctl *ctl; } gApp = {1, &control};
 @end
 static uint32_t gAppFramed;
 static id app_frame_key(void) { return nil; }
-static uint32_t IOSurfaceGetSeed(void *s) { (void)s; return 0; }
 static int IOSurfaceLock(void *s, uint32_t how, uint32_t *seed) { return 0; }
 static int IOSurfaceUnlock(void *s, uint32_t how, uint32_t *seed) { return note("changed"), 0; }
 static void IOSurfaceSetValue(void *s, id key, id v) {
     const struct malum_frame *f = &((NSData *)v)->_frame;
     note(f->at == 77 && f->w == 3 && f->h == 2 && f->pitch == 256 && f->format == 80 && f->pid == 5 ? "placed" : "misplaced");
 }
-@interface MalumAppTexture : Object { @public uint32_t _id, _sent, _kept, _canvas, _seed; void *_surface; NSUInteger _w, _h, _pf; } @end
+@interface MalumAppTexture : Object { @public uint32_t _id, _sent, _kept; void *_surface; NSUInteger _w, _h, _pf; } @end
 @implementation MalumAppTexture
 - (void)copySurface:(int)in { note(in ? "in" : "back"); }
 - (id)root { return self; }

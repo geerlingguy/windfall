@@ -683,7 +683,7 @@ static NSUInteger app_purge(int *state, NSUInteger s, int keeps) {
     AppLock _drawLock; /* of a canvas: from before its memory is read to when its surface says where the frame is, and while it comes back */
     void *_drawer;     /* the thread that has it */
     double _shownAt;
-    uint32_t _seed, _inList, _asked; /* the surface's seed then; in gCanvases, which keeps it; the descriptor's swizzle */
+    uint32_t _inList, _asked; /* in gCanvases, which keeps it; the descriptor's swizzle */
     MalumAppTexture *_nextCanvas;
     MalumAppTexture *_parent;
     MalumAppBuffer *_linear; /* the texels: of a buffer, or a copy of the surface */
@@ -702,10 +702,10 @@ static uint32_t app_show(MalumAppTexture *t, uint32_t how);
 static uint32_t gAppFramed; /* a surface has had a frame's place on it */
 /* WebGL's canvases that the card has the newest texels of. No other lock is taken with its lock */
 static struct { AppLock lock; MalumAppTexture *first; uint32_t n, looks; double last; } gCanvases;
-static uint32_t gCanvasMade; /* there has been one */
+static uint32_t gCanvasMade; /* so many textures for them */
 static void app_canvas_back(void *surface);
 static MalumAppTexture *app_canvas_find(void *surface, NSUInteger plane, id desc);
-static void app_canvas_new(MalumAppTexture *t, id desc, const void *by);
+static void app_canvas_new(MalumAppTexture *t, void *surface, id desc, const void *by);
 static id app_frame_key(void) {
     static id key; /* two threads at once: one string too many */
     if (!key) key = [app_str(MALUM_FRAME_KEY) retain];
@@ -2572,6 +2572,7 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
 #define APP_CANVAS_LOOK 150000000ll  /* ns */
 #define APP_CANVAS_STILL 0.4         /* s without a new frame of any canvas ... */
 #define APP_CANVAS_LEFT 2.0          /* ... or of this one */
+#define APP_CANVAS_MOST 24           /* and no more than that: each has a frame in VRAM */
 #define APP_CANVAS_BYTES (512u << 10) /* at once: the Pi has little memory that the card reaches */
 static int app_canvas_lock(MalumAppTexture *t) { /* 1: this thread has the lock now; 0: it had it */
     if (__atomic_load_n(&t->_drawer, __ATOMIC_RELAXED) == pthread_self()) return 0;
@@ -2587,12 +2588,6 @@ static void app_canvas_unlock(MalumAppTexture *t, int mine) {
 /* with its lock */
 static void app_canvas_bring(MalumAppTexture *t) {
     if (!t->_kept) return;
-    if (IOSurfaceGetSeed(t->_surface) != t->_seed) { /* WebKit uses the surface for something else now: those texels are newer */
-        t->_kept = 0;
-        IOSurfaceRemoveValue(t->_surface, app_frame_key());
-        app_show(t, MA_SHOW_BACK);
-        return;
-    }
     const uint32_t h = (uint32_t)t->_h, some = (uint32_t)(APP_CANVAS_BYTES / (t->_stride + 1) + 1);
     char err[400];
     for (uint32_t y = 0; y < h; y += some) {
@@ -2624,7 +2619,7 @@ static void app_canvas_look(void) {
             os_unfair_lock_lock(&gCanvases.lock);
             const int still = now - gCanvases.last > APP_CANVAS_STILL;
             MalumAppTexture **at = &gCanvases.first, *t;
-            while ((t = *at) && t->_kept && !still && now - t->_shownAt <= APP_CANVAS_LEFT) at = &t->_nextCanvas;
+            for (unsigned n = 0; (t = *at) && t->_kept && !still && now - t->_shownAt <= APP_CANVAS_LEFT && n < APP_CANVAS_MOST; n++) at = &t->_nextCanvas;
             if (t) *at = t->_nextCanvas, t->_inList = 0, __atomic_sub_fetch(&gCanvases.n, 1, __ATOMIC_ACQ_REL);
             const int more = gCanvases.first != NULL;
             if (!t) gCanvases.looks = more;
@@ -2663,8 +2658,7 @@ static MalumAppTexture *app_canvas_find(void *surface, NSUInteger plane, id desc
     const NSUInteger pf = app_u(desc, "pixelFormat", 0), w = app_u(desc, "width", 0), h = app_u(desc, "height", 0), usage = app_u(desc, "usage", 1);
     os_unfair_lock_lock(&gCanvases.lock);
     MalumAppTexture *t = gCanvases.first;
-    while (t && !(IOSurfaceGetID(t->_surface) == id && t->_plane == plane && t->_pf == pf && t->_w == w && t->_h == h && t->_usage == usage &&
-                  t->_asked == sw && IOSurfaceGetSeed(surface) == t->_seed)) t = t->_nextCanvas;
+    while (t && !(IOSurfaceGetID(t->_surface) == id && t->_plane == plane && t->_pf == pf && t->_w == w && t->_h == h && t->_usage == usage && t->_asked == sw)) t = t->_nextCanvas;
     [t retain];
     os_unfair_lock_unlock(&gCanvases.lock);
     return t;
@@ -2683,13 +2677,13 @@ static int app_within(const char *s, const char *what) {
     return 0;
 }
 /* `by`: who asked for the texture. ANGLE makes them for WebGL only */
-static void app_canvas_new(MalumAppTexture *t, id desc, const void *by) {
+static void app_canvas_new(MalumAppTexture *t, void *surface, id desc, const void *by) {
     RavynDlInfo in = {0};
     if (!(t->_usage & 4) || t->_type != 2 || t->_samples > 1 || t->_stride2 || !malum_frame_texel((uint32_t)t->_pf)) return;
     if (!getenv("WINDFALL_APP_CANVASES") && (!dladdr(__builtin_extract_return_addr((void *)by), &in) || !in.dli_fname || !app_within(in.dli_fname, "ANGLE"))) return;
     t->_asked = (uint32_t)app_u(desc, "swizzle", 0);
     t->_canvas = 1;
-    if (!__atomic_exchange_n(&gCanvasMade, 1, __ATOMIC_ACQ_REL)) app_log("app: canvases of %lux%lu go to the desktop from VRAM", t->_w, t->_h);
+    if (__atomic_fetch_add(&gCanvasMade, 1, __ATOMIC_ACQ_REL) < 12) app_log("app: canvas of %lux%lu over surface %u", t->_w, t->_h, IOSurfaceGetID(surface));
 }
 /* The texture that a stock Mac's `windfall-mac draw --direct` shows without WindowServer: the drawable's */
 static int app_direct(void) {
@@ -2742,22 +2736,14 @@ static MalumAppTexture *app_drawn(id drawable) {
 typedef void (*AppPresent)(id, SEL);
 static AppPresent gAppPresent;
 /* what the renderer said of a frame: the surface tells the desktop where it is, or gets its texels back */
-static void app_place(void *surface, const struct malum_frame *f) {
-    id data = [[objc_getClass("NSData") alloc] initWithBytes:f length:sizeof *f];
-    IOSurfaceSetValue(surface, app_frame_key(), data);
-    [data release];
-}
 static void app_shown(MalumAppTexture *t, const struct ma_shown *s) {
     if (t->_surface && s->at) {
-        static uint32_t step = 1; /* what such a lock adds to the seed */
-        struct malum_frame f = {s->at, (uint32_t)t->_w, (uint32_t)t->_h, s->pitch, (uint32_t)t->_pf, gApp.ctl->server, 0};
+        const struct malum_frame f = {s->at, (uint32_t)t->_w, (uint32_t)t->_h, s->pitch, (uint32_t)t->_pf, gApp.ctl->server, 0};
         __atomic_store_n(&gAppFramed, 1, __ATOMIC_RELEASE);
-        const uint32_t seed = IOSurfaceGetSeed(t->_surface);
-        if (t->_canvas) f.seed = seed + step;
-        app_place(t->_surface, &f);
+        id data = [[objc_getClass("NSData") alloc] initWithBytes:&f length:sizeof f];
+        IOSurfaceSetValue(t->_surface, app_frame_key(), data);
+        [data release];
         if (!IOSurfaceLock(t->_surface, 0, NULL)) IOSurfaceUnlock(t->_surface, 0, NULL); /* new contents, for its readers */
-        t->_seed = IOSurfaceGetSeed(t->_surface);
-        if (t->_canvas && f.seed != t->_seed) step = t->_seed - seed, f.seed = t->_seed, app_place(t->_surface, &f);
     } else if (t->_surface && t->_kept && !(s->how & MA_SHOWN)) [t copySurface:0];
     t->_kept = s->how & MA_SHOWN_KEEPS;
 }
@@ -3107,10 +3093,7 @@ static void app_hook_present(void) {
         if (by < 0) IOSurfaceRemoveValue(s, key);
         else {
             IOSurfaceSetValue(s, key, us);
-            MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
-            const uint32_t seed = t->_canvas ? IOSurfaceGetSeed(s) : 0;
             if (!IOSurfaceLock(s, 0, NULL)) IOSurfaceUnlock(s, 0, NULL); /* a reader looks only at a surface that changed */
-            if (t->_canvas && seed == t->_seed) t->_seed = IOSurfaceGetSeed(s); /* that was us */
         }
     }
     os_unfair_lock_unlock(&lock);
@@ -3956,7 +3939,7 @@ static void app_hook_layer(void) {
     [copy release];
     t->_surface = CFRetain(s);
     t->_plane = plane;
-    app_canvas_new(t, d, by);
+    app_canvas_new(t, s, d, by);
     return t;
 }
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p { return [self newTextureWithDescriptor:d iosurface:s plane:p by:__builtin_return_address(0)]; }
