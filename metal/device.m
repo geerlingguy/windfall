@@ -873,10 +873,10 @@ static void ib_end_of_pipe(uint32_t event, uint32_t gfx8Actions, uint32_t dataSe
         gBatch.n += wf_nv_fence(gBatch.dw + gBatch.n, mc, value);
         return;
     }
-    if (gPol.intel) { /* as above; the 32 bits behind value become 0 */
+    if (gPol.intel) { /* as above; the 32 bits behind value become 0. dataSel 3: Write Timestamp */
         uint32_t *w = gBatch.dw + gBatch.n;
         paco_xe2_wait(w);
-        w[1] |= 1u << 14 | 1u << 7; /* Post Sync Operation: Write Immediate Data, Pipe Control Flush */
+        w[1] |= (dataSel == 3 ? 3u : 1u) << 14 | 1u << 7; /* Post Sync Operation: Write Immediate Data, Pipe Control Flush */
         w[2] = (uint32_t)mc, w[3] = (uint32_t)(mc >> 32), w[4] = value;
         gBatch.n += PACO_XE2_WAIT_DWORDS;
         return;
@@ -1032,8 +1032,9 @@ static void print_prof(void) {
 }
 /* WINDFALL_PROFILE=gpu (gpu-sizes: each size of grid by itself): GPU timestamps (EVENT_WRITE_EOP, BOTTOM_OF_PIPE_TS, 64-bit GPU
  * clock) after every dispatch of a batch, so a kernel's time is measured inside the batch it
- * normally runs in, without a submission per operation. The clock is the reference: 27 MHz, Navi 100 MHz. */
-enum { kTsMax = 512, kTsHz = 27000000, kTsHzGfx10 = 100000000 };
+ * normally runs in, without a submission per operation. The clock is the reference: 27 MHz, Navi 100 MHz, Battlemage 19.2 MHz. */
+enum { kTsMax = 512, kTsHz = 27000000, kTsHzGfx10 = 100000000, kTsHzIntel = 19200000 };
+static double ts_hz(void) { return gPol.intel ? kTsHzIntel : gPol.gfx10 ? kTsHzGfx10 : kTsHz; }
 static int gTsMode = -1;
 static struct {
     uint32_t n;
@@ -1047,7 +1048,7 @@ static int ts_mode(void) {
     if (gTsMode < 0) {
         const char *e = getenv("WINDFALL_PROFILE");
         gTsSizes = e && !strcmp(e, "gpu-sizes");
-        gTsMode = e && (gTsSizes || !strcmp(e, "gpu")) && !gPol.nvidia && !gPol.intel; /* not written for those yet */
+        gTsMode = e && (gTsSizes || !strcmp(e, "gpu")) && !gPol.nvidia; /* not written for those yet */
     }
     return gTsMode;
 }
@@ -1151,7 +1152,7 @@ static void log_submit(void) { /* right before gpu_submit */
 }
 static void print_log(void) {
     gpu_wait_idle();
-    const double hz = gPol.gfx10 ? kTsHzGfx10 : kTsHz;
+    const double hz = ts_hz();
     for (int i = 0; i < gSlots; ++i) log_read(i);
     const uint32_t n = gLogCount < kLogMax ? gLogCount : kLogMax, from = gLogCount - n;
     double lag = 1e300, busy = 0, idle = 0;
@@ -1191,7 +1192,7 @@ static void ts_batch_done(void) {
             char name[200];
             const uint32_t *g = gTs.groups[i];
             if (gTsSizes) snprintf(name, sizeof name, "%.150s %ux%ux%u", gTs.name[i], g[0], g[1], g[2]);
-            prof_add(gTsSizes ? name : gTs.name[i], (double)(t[i + 1] - t[i]) / (gPol.gfx10 ? kTsHzGfx10 : kTsHz));
+            prof_add(gTsSizes ? name : gTs.name[i], (double)(t[i + 1] - t[i]) / ts_hz());
         }
     gTs.n = 0;
 }
