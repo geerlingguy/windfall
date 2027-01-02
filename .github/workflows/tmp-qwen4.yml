@@ -14,7 +14,13 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: llama
+          key: llama-${{ hashFiles('tmp-qwen4/llama.diff') }}
+        id: c
       - name: Build
+        if: steps.c.outputs.cache-hit != 'true'
         run: |
           git init -q llama; cd llama
           git fetch -q --depth 1 https://github.com/ggml-org/llama.cpp 3e09b6332076c062356d4fd3201247cb2d2b8d7d; git checkout -q FETCH_HEAD
@@ -23,14 +29,16 @@ jobs:
           for k in fuse_small; do xcrun metal -std=metal3.1 -DGGML_METAL_HAS_BF16=1 -I ggml/src/ggml-metal -I ggml/src/ggml-metal/kernels -I ggml/src -I ggml/include -c ggml/src/ggml-metal/kernels/$k.metal -o /tmp/$k.air || true; done
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF > /dev/null
           cmake --build build -j4 --target test-llama-archs llama-quantize 2>&1 | grep -v '^\[' | tail -40
-          clang++ -std=c++17 -O1 -w -Iinclude -Iggml/include ../tmp-qwen4/logits.cpp -o /tmp/logits -Lbuild/bin -lllama -lggml -lggml-base -Wl,-rpath,$PWD/build/bin
       - name: Compare
         env:
           GGML_METAL_SIMDGROUP_REDUCTION: 1
           GGML_METAL_SIMDGROUP_MM: 1
           GGML_METAL_BF16: 1
         run: |
-          python3 -m venv /tmp/v; . /tmp/v/bin/activate; pip install -q numpy
+          cd llama
+          clang++ -std=c++17 -O1 -w -Iinclude -Iggml/include ../tmp-qwen4/logits.cpp -o /tmp/logits -Lbuild/bin -lllama -lggml -lggml-base -Wl,-rpath,$PWD/build/bin
+          cd ..
+          python3 -m venv /tmp/v; . /tmp/v/bin/activate; pip install -q numpy pyyaml tqdm requests
           bash tmp-qwen4/run.sh $PWD/llama /tmp/logits 99
       - uses: actions/upload-artifact@v4
         if: always()
