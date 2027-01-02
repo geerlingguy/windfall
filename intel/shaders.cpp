@@ -294,15 +294,20 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
                 printf("  %-52s %7.2f TFLOPS\n", what, 2.0 * kRows * kColumns * kLength * kLayers * 8 / double(fastest) / 1e6), fflush(stdout);
             };
             printf("%s, %s:\n", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached");
-            attempt("0 as now, with the buffers' addresses read once", kTry_multiply);
-            attempt("1 weights not unpacked", kTry_try1);
+            attempt("0 as now", kTry_multiply);
             attempt("2 nothing read from VRAM", kTry_try2);
-            attempt("3 nothing written to threadgroup memory", kTry_try3);
-            attempt("4 ... and no barriers", kTry_try4);
-            attempt("5 ... and nothing read from there", kTry_try5);
-            attempt("6 without the matrix unit", kTry_try6);
-            attempt("7 two buffers in threadgroup memory, one barrier", kTry_try7);
-            attempt("8 as 7 but one buffer, two barriers", kTry_try8);
+            attempt("2b only src1 read", kTry_try12);
+            attempt("2c only the weights read", kTry_try13);
+            attempt("9 64 values a step, rows of src1 read in one piece", kTry_try9);
+            attempt("10 as 9, only src1 read", kTry_try10);
+            attempt("11 as 9, only the weights read", kTry_try11);
+            if (mocs == PACO_XE2_CACHED) { // is it the same product?
+                for (uint32_t i = 0; i < kRows * kColumns; i += kSample) shaders.set_data(i, kUntouched);
+                shaders.run(queue, kTry_try9, {kColumns / 128 * 512, kRows / 128, 1});
+                uint32_t wrong = 0;
+                for (uint32_t i = 0; i < kRows * kColumns; i += kSample) wrong += std::bit_cast<float>(shaders.data(i)) != product(i % kRows, i / kRows);
+                printf("  9: %u results wrong\n", wrong), fflush(stdout);
+            }
             const double llama = 2.0 * kRows * kColumns * kLength * kLayers / double(fastest) / 1e6;
             char line[320];
             snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, llama.cpp's matrix product %.2f TFLOPS, its products with a vector %.0f, %.0f and %.0f GB/s (q4_K, q6_K, q8_0), at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, llama, q4, q6, q8, shaders.clock);
