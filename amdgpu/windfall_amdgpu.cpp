@@ -339,6 +339,17 @@ void card_wr(void *cookie, uint32_t reg, uint32_t value) { static_cast<Device *>
 io_connect_t open_accelerator();
 int g_romLock = -1; // held while this process may use the SMC's index register
 void load_rom(Device &dev, const char *path);
+bool gpu_running();
+// Where a start keeps the VBIOS of a Navi card for later commands (navi_rom.hpp); empty: nowhere
+std::string rom_copy_path(const Device &dev) {
+    const char *home = getenv("HOME");
+    if (!home || !*home) return {};
+    std::string path = home;
+    for (const char *part : {"/Library", "/Caches", "/Windfall", "/VBIOS"}) mkdir((path += part).c_str(), 0700);
+    char name[32];
+    snprintf(name, sizeof name, "/%04x-%04x-%04x-%02x.rom", dev.deviceId, dev.subsystemVendor, dev.subsystemId, dev.revision);
+    return path + name;
+}
 std::vector<uint8_t> read_navi_rom(Device &dev) {
     namespace amd = windfall::amdgpu;
     const amd::CardLock lock; // another tool may use the same index registers
@@ -401,9 +412,20 @@ void open_hardware(Device &dev, [[maybe_unused]] Open why = Open::Look) {
         } else if (windfall::amdgpu::is_vega10(dev.deviceId)) {
             die("this host has no copy of the card's VBIOS: set WINDFALL_ROM to a file with it");
         } else {
-            dev.rom = read_navi_rom(dev);
-            if (dev.rom.empty()) die("could not read the VBIOS from the card: set WINDFALL_ROM to a file with it");
-            printf("Read the VBIOS from the card\n");
+            const bool running = gpu_running();
+            if (running) dev.rom = windfall::load_rom_copy(rom_copy_path(dev));
+            if (dev.rom.empty()) {
+                if (running && why != Open::Start)
+                    die("there is no copy of the running card's VBIOS: './windfall-mac stop' and 'start' once, or set WINDFALL_ROM to a file with it");
+                dev.rom = read_navi_rom(dev);
+                if (dev.rom.empty()) die("could not read the VBIOS from the card: set WINDFALL_ROM to a file with it");
+                printf("Read the VBIOS from the card\n");
+            }
+        }
+        // From a file, too: later commands don't get its name
+        if (why == Open::Start && !polaris_chip(dev.deviceId, dev.revision) && dev.deviceId == ids[0]) {
+            const std::string copy = rom_copy_path(dev);
+            if (!windfall::save_rom_copy(copy, dev.rom)) printf("Could not keep a copy of the VBIOS in %s: later commands need WINDFALL_ROM\n", copy.c_str());
         }
         dev.offline = false;
         if (dev.deviceId != ids[0]) die("%s is the VBIOS of card 0x%04x, not of this one (0x%04x)", path, dev.deviceId, unsigned(ids[0]));

@@ -530,6 +530,7 @@ uninstall)
     "$APP/Contents/MacOS/Windfall" uninstall
     rm -rf "$APP"
     defaults delete org.windfall.mac 2>/dev/null || true
+    rm -rf "$HOME/Library/Caches/Windfall/VBIOS" # what each start reads from the card
     roms="$HOME/Library/Application Support/Windfall"
     [ ! -d "$roms" ] || echo "Your copies of the cards' VBIOS files stay in $roms"
     ! sip_off || echo "Now turn System Integrity Protection back on: 'csrutil enable' in Recovery's Terminal, then restart."

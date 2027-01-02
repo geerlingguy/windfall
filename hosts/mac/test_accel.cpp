@@ -6,8 +6,10 @@
 #include "navi_rom.hpp"
 #include "polaris_rom.hpp"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <unistd.h>
 #include <vector>
 
 using namespace windfall::mac;
@@ -323,7 +325,14 @@ void navi_card_rom(uint32_t version, uint32_t nbio, uint32_t index, uint32_t sta
     };
     const auto wr = [&](uint32_t reg, uint32_t v) { if (reg == index) at = v; else wrong = true; };
     check(windfall::navi_rom(rd, wr, found) == image && !wrong, "a Navi card's VBIOS from its ROM");
+    char copy[] = "/tmp/windfall-rom-XXXXXX";
+    const int fd = mkstemp(copy);
+    check(fd >= 0 && !close(fd) && windfall::load_rom_copy(copy).empty(), "no copy of the VBIOS in an empty file");
+    check(windfall::save_rom_copy(copy, image) && windfall::load_rom_copy(copy) == image, "a copy of the VBIOS for later commands");
     image[500] ^= 1;
+    check(windfall::save_rom_copy(copy, image) && windfall::load_rom_copy(copy).empty(), "not a damaged one");
+    unlink(copy);
+    check(windfall::load_rom_copy(copy).empty() && !windfall::save_rom_copy("/nowhere/rom", image), "nor without a file");
     check(windfall::navi_rom(rd, wr, found).empty(), "not with a wrong checksum");
 }
 // An Nvidia card: channels whose entries lead to commands in VRAM, and a doorbell
