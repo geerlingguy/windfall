@@ -525,10 +525,16 @@ def main():
         assert k.run(k.method(accel, n["kSlotNewUserClient4"]), accel, 1, 2, 0, out) == 0
         client = k.u64(out)
         r, _ = method(3, [1 << 20, 1024, 0, (1 << 20) + 4096, 7, 0x8000000000, 224 << 20, 800 << 20, gfx, 0x2000, 0x2001, 0x2002,
-                          0, 16368], 0)
+                          0, 16368] + ([15856 << 20, 0xA700000] if gfx != 12 else []), 0)
         r2, got = method(0, [], 9)
         assert r == 0 and r2 == 0 and got[1] == 1 << 30 and got[2] == 16368 and k.props[accel]["VRAM,totalMB"] == 16368, got
         print(f"  {name}: capabilities {got[8]:#x}")
+        if gfx != 12: # the firmware's memory, 512 MiB below the end, goes to nobody
+            r, v = method(4, [(15856 - 1024) << 20, 1], 1)
+            assert r == 0 and v[0] == 1 << 30, (hex(r), v)
+            r, v = method(4, [1 << 20, 1], 1)
+            assert r == 0 and v[0] == (15856 << 20) + 0xA700000, (hex(r), v)
+            assert method(4, [400 << 20, 1], 1)[0] != 0, "more than what is left"
 
     # An RTX 3060: the other build of the service, with a host window of its own.
     c = Kernel(image, kc, card=Nvidia())

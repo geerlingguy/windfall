@@ -181,6 +181,7 @@ struct Gpu : Card {
         return vr(off);
     }
     uint64_t tmr() const { return memBytes - kTmrFromEnd; }
+    uint32_t tmrBytes = 0;
     bool psp_runs() const { return rd(REG(MP0, MP0_SMN_C2PMSG_81)) != 0; }
 };
 
@@ -744,6 +745,7 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     if (!psp_command(g, "TOC", cmd, &tmr)) return false;
     printf("  the PSP wants %u KiB for its trusted memory\n", tmr >> 10);
     if (!tmr || tmr > kTmrMost) return false;
+    g.tmrBytes = (tmr + 0xffff) & ~0xffffu;
 
     // Before the SMU here: 13.0.10 has no pmfw_centralized_cstate_management
     cmd = {};
@@ -1431,6 +1433,9 @@ int gfx11_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const
     out = {kGfxRing, kRingBytes / 4, g.wptr, kGfxWb + 128, g.fence, g.fbMc, kWorkEnd, clientEnd - kWorkEnd,
            NAVI33 ? WF_HANDOFF_NAVI33 : 11, REG(GC, CP_RB0_RPTR), REG(GC, CP_RB0_WPTR), REG(NBIO, BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL),
            0, g.memBytes >> 20};
+    // The graphics engine's firmware is in there, and nothing stops a client's shader from writing over it: then the next
+    // occlusion query hung an RX 7600
+    out.keptOffset = g.tmr(), out.kept = g.tmrBytes;
     return 0;
 }
 

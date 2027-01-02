@@ -29,8 +29,10 @@
  *               22) also [8] 10 (WF_HANDOFF_GFX10_1 for Navi 14, WF_HANDOFF_NAVI33), [9] CP_RB0_RPTR, [10] CP_RB0_WPTR (its _HI
  *               follows), [11] the HDP flush and [12] the HDP invalidate
  *               register, as dword offsets, [13] VRAM MiB, and with compute
- *               queues [14] their offset, [15] WF_QUEUES(). For an Nvidia
- *               card see windfall_nvidia.h
+ *               queues [14] their offset, [15] WF_QUEUES(). Without them
+ *               [14] and [15] may be the offset and bytes (a multiple of 64
+ *               KiB) of VRAM that no client gets: the firmware's own. Older
+ *               kernels ignore that. For an Nvidia card see windfall_nvidia.h
  *   4 ALLOC     in[0] bytes, [1] WF_ALLOC_* flags -> out[0] offset
  *   5 FREE      in[0] offset ALLOC returned
  *   6 IDS       (WF_CAP_IDS) out[0] PCI device, [1] revision, [2] subsystem

@@ -487,6 +487,10 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->clientOffset = in[6];
     a->clientBytes = in[7];
     a->blockCount = 0; // a new GPU start: earlier allocations are gone
+    if (gfx10 && inputs >= 16 && in[15] && !(in[15] & 0xffff)) { // the firmware's memory: a block that nobody frees
+        uint64_t at;
+        if (in[14] > ~in[15] || !wf_blocks_alloc(a->blocks, &a->blockCount, a, in[15], in[14], in[14] + in[15], 0, &at)) return kIOReturnBadArgument;
+    }
 #if WF_HOST_CAPS & WF_CAP_TURNS
     const bool off = a->turns->off;
     mem_zero(a->turns, sizeof(Turns)); // and so is what waited

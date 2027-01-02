@@ -52,6 +52,7 @@ struct Handoff {
     // Navi only (windfall_abi.h, HANDOFF): registers as dword offsets, and the memory size
     uint64_t gfx = 8, rptrReg = 0, wptrReg = 0, hdpFlushReg = 0, hdpInvalidateReg = 0, vramMiB = 0;
     uint64_t queuesOffset = 0, queues = 0; // compute queues, WF_QUEUES(); 0: none
+    uint64_t keptOffset = 0, kept = 0;     // VRAM that no client may have, for a card without them; bytes
 };
 
 // Prints the GRBM, CP, RLC and memory-controller state. Reads registers only.
