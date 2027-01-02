@@ -557,7 +557,12 @@ static void finish(void) {
 }
 
 static void tex_drop(struct tex *e) {
-    if (dirty_since_finish) finish(); /* a published frame is submitted: the driver keeps its memory until its fence */
+    /* the driver keeps its memory until the fence of what was submitted. WindowServer lets go of about 18 a frame: no wait for each */
+#if TARGET_ALTRA
+    if (dirty_since_finish) rwa_flush(dev), dirty_since_finish = 0, inflight = 1;
+#else
+    if (dirty_since_finish) finish();
+#endif
     rwa_texture_destroy(e->t);
 #if TARGET_ALTRA
     const uint64_t id = e->id;
@@ -836,8 +841,13 @@ static unsigned char *bake_swizzle(const unsigned char *src, unsigned fmt, unsig
 static void on_pass(const struct mg_pass *m, const uint8_t *init) {
     char why[600] = "";
 #if TARGET_ALTRA
-    if (dirty_since_finish && !getenv("MALUM_GPU_SYNC")) rwa_flush(dev); /* serve() holds the pipe lock; the last pass
-                                                                           starts on the GPU now, not at present */
+    /* serve() holds the pipe lock; the last pass starts on the GPU now, not at present. MALUM_GPU_FLUSH_DRAWS: only after so
+     * many draws. On the Pi 5 each submission also cleans the CPU's caches of all the host memory that it uses. */
+    static int least = -1;
+    static unsigned since;
+    if (least < 0) least = getenv("MALUM_GPU_SYNC") ? 1 << 30 : getenv("MALUM_GPU_FLUSH_DRAWS") ? atoi(getenv("MALUM_GPU_FLUSH_DRAWS")) : 0;
+    if (since > n_draws) since = 0; /* counted for each present */
+    if (dirty_since_finish && n_draws - since >= (unsigned)least) rwa_flush(dev), since = n_draws;
 #endif
     struct tex *e = tex_find(m->id);
     int fresh = 0;
@@ -1037,8 +1047,13 @@ static double now_ms(void) {
 }
 
 static const struct pipe_ent *find_pipeline(const char *label) {
+    static unsigned short seen[1024]; /* 1 + the place of the last one with such a hash: asked for each draw, of hundreds */
+    uint32_t h = 2166136261u;
+    for (const char *c = label; *c; c++) h = (h ^ (unsigned char)*c) * 16777619u;
+    unsigned short *at = &seen[(h ^ h >> 10 ^ h >> 20) & 1023];
+    if (*at && *at <= npipes && !strcmp(pipes[*at - 1].label, label)) return &pipes[*at - 1];
     for (unsigned i = 0; i < npipes; i++)
-        if (!strcmp(pipes[i].label, label)) return &pipes[i];
+        if (!strcmp(pipes[i].label, label)) return *at = (unsigned short)(i + 1), &pipes[i];
     return NULL;
 }
 

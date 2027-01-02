@@ -1,0 +1,19 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -15237,11 +15237,14 @@
+    struct rwa_texture *drawn[PIPE_MAX_COLOR_BUFS] = { 0 };
+    for (unsigned i = 0; i < draw->color_count; i++) {
+       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
+-      char what[48];
++      static const char *const names[] = {
++         "colour attachment 0", "colour attachment 1", "colour attachment 2", "colour attachment 3",
++         "colour attachment 4", "colour attachment 5", "colour attachment 6", "colour attachment 7",
++      };
++      const char *what = names[i % ARRAY_SIZE(names)];
+       if (!t)
+          continue;
+       drawn[i] = i < render->shape.color_count && render->shape.color_format[i] ? t : NULL;
+-      snprintf(what, sizeof(what), "colour attachment %u", i);
+       if (!attachment_shape_fits(t, samples, what, why, why_size))
+          return -1;
+       if (!can_draw(t, PIPE_BIND_RENDER_TARGET)) {

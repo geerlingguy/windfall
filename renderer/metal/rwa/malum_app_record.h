@@ -167,7 +167,11 @@ static int replay(const char *file, const char *dir, long only) {
             const struct ma_cmd *c = (const void *)(in + at);
             if (c->len < sizeof *c || c->len > len - at) break;
             why[0] = 0;
-            if (run(c, in + at + c->len) && refused++ < 300) printf("request %u: %s: %s\n", req, named, why);
+            const uint32_t bytes = c->len;
+            const struct ma_cmd *w = whole(c);
+            const uint8_t *end = w == c ? in + at + bytes : (const uint8_t *)w + w->len;
+            c = w;
+            if (run(c, end) && refused++ < 300) printf("request %u: %s: %s\n", req, named, why);
             passes += c->type == MA_PASS;
             if (c->type == MA_PASS) last = pass.color[0];
             if (c->type == MA_COPY_TT) { /* what a multisample target is resolved into */
@@ -186,7 +190,7 @@ static int replay(const char *file, const char *dir, long only) {
                     rep_save(dir, req, draws, "target", pass.color[0].tex, pass.color[0].level, pass.color[0].slice);
                 }
             }
-            at += (c->len + 7) & ~7u;
+            at += (bytes + 7) & ~7u;
         }
         if (passes) {
             printf("request %u at %.3f s: %u passes, %u draws\n", req, (h.ms - first) / 1e3, passes, draws);

@@ -140,16 +140,21 @@ such line without `pipelines.bin`).
 
 ## Apps drawn by the card
 
-The Pi's own GPU draws apps' Metal graphics unless you name them. Maps works this way on the PRO W7700; other apps and
-cards are untested, and apps that use OpenGL, such as Chess, stay as they are.
+The Pi's own GPU draws apps' Metal graphics unless you name them. Maps works this way on the PRO W7700, and Maps,
+Safari with WebGL and Chess on the RX 7600. Apps that draw with OpenGL work
+there too, but slowly (tried with UZDoom).
 
 ```sh
-sudo windfall apps Maps               # or several names, or all
+sudo windfall apps Maps Safari        # one or several names, or all
 sudo windfall apps off
 ```
 
+Each command replaces the whole list. Limits in Safari on the Pi 5: a page that copies a WebGL canvas into a 2D canvas in every frame
+is slower than on the Pi's own GPU, and a WebGL canvas of 16384x16384 doesn't fit into the 2 GB of the card's memory that an app gets.
+
 It takes effect when an app is next opened, with the desktop drawn by either GPU. Names are those of the programs, as Activity
-Monitor shows them. It needs a host that asks the add-on for apps too (`addon_app_device` in
+Monitor shows them. `Safari` stands for `com.apple.WebKit.GPU`, the process that draws its pages and WebGL. It does so for
+other apps with web pages too. It needs a host that asks the add-on for apps too (`addon_app_device` in
 [include/addon_slot.h](../include/addon_slot.h)); with an older one nothing changes. A program named here sees the card
 once, as the device that draws. With `all`, or without its name, it also sees Windfall's compute-only device, unless its
 bundle says that it is a game: games that went looking for the fastest card picked that one and failed. Another app that

@@ -45,6 +45,7 @@ struct ma_ctl {
     uint32_t bad[8];   /* a number that went wrong, at itself modulo 8; bad_err has the last one's reason */
     char bad_err[300];
     uint32_t card;     /* set before `claimed` is 2: the renderer draws on a card, not on llvmpipe */
+    uint32_t nexts;    /* so is this: it takes MA_DRAW_NEXT */
 };
 
 /* every command starts on 8 bytes with this; len covers the whole command */
@@ -91,8 +92,10 @@ enum {
     MA_BARRIER, /* a barrier in a pass: the next draws see what the earlier ones wrote */
     MA_BRING,   /* struct ma_bring */
     MA_CRASH,   /* for tests: the renderer ends here, without a crash report */
-    MA_LAST = MA_CRASH,
+    MA_DRAW_NEXT, /* struct ma_draw_next */
+    MA_LAST = MA_DRAW_NEXT,
 };
+#define MA_NO_TEXTURE "a texture that could not be made" /* in the reason why work was refused */
 
 /* IDs are the app's, unique over all kinds, never 0 */
 struct ma_arena { struct ma_cmd h; uint32_t id, surface; uint64_t size; };
@@ -268,6 +271,38 @@ struct ma_draw {
     uint32_t restart, restart_index, provoking_last, opengl; /* opengl: the pass is in OpenGL mode */
 };
 #define MA_DRAW_LEAST offsetof(struct ma_draw, blend)
+/* A draw as what it has other than the one before it, which came in the same pass: most change a few offsets of these
+ * 1584 bytes, and each draw is copied three times on its way. A bit for each 8 bytes of struct ma_draw, and those that changed */
+enum { MA_DRAW_WORDS = sizeof(struct ma_draw) / 8 };
+struct ma_draw_next { struct ma_cmd h; uint64_t changed[4], word[]; };
+typedef uint64_t ma_draw_word __attribute__((may_alias));
+#define MA_DRAW_NEXT_MOST (sizeof(struct ma_draw_next) + sizeof(struct ma_draw))
+_Static_assert(sizeof(struct ma_draw) % 8 == 0 && MA_DRAW_WORDS <= 256, "struct ma_draw_next");
+/* to has room for MA_DRAW_NEXT_MOST bytes, and was becomes now; the bytes of the command */
+static inline uint32_t ma_draw_less(struct ma_draw_next *to, struct ma_draw *was, const struct ma_draw *now) {
+    ma_draw_word *a = (ma_draw_word *)was;
+    const ma_draw_word *b = (const ma_draw_word *)now;
+    uint32_t n = 0;
+    for (unsigned i = 0; i < 4; i++) to->changed[i] = 0;
+    for (unsigned i = 1; i < MA_DRAW_WORDS; i++) /* not the header */
+        if (a[i] != b[i]) to->changed[i / 64] |= 1ull << i % 64, to->word[n++] = a[i] = b[i];
+    to->h = (struct ma_cmd){MA_DRAW_NEXT, (uint32_t)(sizeof *to + n * 8)};
+    return to->h.len;
+}
+/* d, the draw before, becomes this one: 0, or -1 where the command is cut off or damaged */
+static inline int ma_draw_more(struct ma_draw *d, const struct ma_draw_next *m) {
+    ma_draw_word *a = (ma_draw_word *)d;
+    if (m->h.len < sizeof *m) return -1;
+    const size_t room = (m->h.len - sizeof *m) / 8;
+    size_t n = 0;
+    for (unsigned k = 0; k < 4; k++)
+        for (uint64_t left = m->changed[k]; left; left &= left - 1) {
+            const unsigned i = k * 64 + (unsigned)__builtin_ctzll(left);
+            if (!i || i >= MA_DRAW_WORDS || n == room) return -1;
+            a[i] = m->word[n++];
+        }
+    return 0;
+}
 /* A draw of patches. In d the index buffer holds the control points' indices, the indirect buffer patch counts; prim, start and
  * count say nothing. The settings are the pipeline's, in Metal's numbers. */
 struct ma_patches {

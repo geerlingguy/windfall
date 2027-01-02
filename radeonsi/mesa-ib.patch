@@ -36,6 +36,18 @@ diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdg
           goto error_va_alloc;
        }
  
+@@ -842,6 +836,11 @@
+     * size to get faster address translation.
+     */
+    slab_size = MAX2(slab_size, aws->info.pte_fragment_size);
++   /* The Pi 5 has 16 MiB of GTT: 2 MiB and more for each size of entry left no such piece for what the CPU reads, which then
++    * went to VRAM. An entry or four there. */
++   const unsigned entry_pot = util_next_power_of_two(entry_size);
++   if ((domains & RADEON_DOMAIN_GTT) && aws->info.gart_size_kb <= 65536)
++      slab_size = MAX2(entry_pot >= 512 * 1024 ? entry_pot : entry_pot * 4, 64 * 1024);
+ 
+    flags |= RADEON_FLAG_NO_INTERPROCESS_SHARING |
+             RADEON_FLAG_NO_SUBALLOC |
 diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
 --- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
 +++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h

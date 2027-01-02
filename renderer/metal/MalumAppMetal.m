@@ -29,9 +29,13 @@ extern id dispatch_queue_create(const char *label, id attr);
 extern void dispatch_async(id queue, void (^block)(void));
 extern struct dispatch_queue_s _dispatch_main_q;
 extern void dispatch_sync(id queue, void (^block)(void));
+extern uint64_t dispatch_time(uint64_t when, int64_t ns);
+extern void dispatch_after(uint64_t when, id queue, void (^block)(void));
 extern id dispatch_data_create(const void *p, size_t n, id queue, id destructor);
 extern void *IOSurfaceCreate(id properties);
 extern uint32_t IOSurfaceGetPixelFormat(void *surface);
+extern BOOL IOSurfaceIsInUse(void *surface);
+extern long CFGetRetainCount(const void *o);
 extern void *IOSurfaceCopyValue(void *surface, void *key);
 extern void IOSurfaceSetValue(void *surface, void *key, void *value);
 extern void IOSurfaceRemoveValue(void *surface, void *key);
@@ -91,11 +95,15 @@ static BOOL app_apple_family(NSInteger f) {
     last = f == 1009 || (f == 1008 && last == 1009) ? f : 0;
     return godot && f <= 1007;
 }
-/* Chess on a stock Mac draws with Metal only for an Apple2 GPU, and else with OpenGL on the Mac's own; Apple's image filters that
- * it blurs its reflections with want an Apple1 */
+/* Chess draws with Metal only for an Apple2 GPU, and else with OpenGL: on a stock Mac with the Mac's own GPU, and on the Pi 5 its
+ * window stays white. Apple's image filters that it blurs its reflections with want an Apple1 */
 static BOOL app_chess_family(NSInteger f) {
+#ifdef WINDFALL_ADDON
     const char *prog = getprogname();
-    return (f == 1001 || f == 1002) && prog && !strcmp(prog, "Chess") && getenv("WINDFALL_3D");
+    return (f == 1001 || f == 1002) && prog && !strcmp(prog, "Chess");
+#else
+    return (void)f, NO;
+#endif
 }
 /* Blender's window opens only on a Mac2 device. Mac1 has it use more than 31 textures at a time */
 static BOOL app_blender_family(NSInteger f) {
@@ -105,8 +113,10 @@ static BOOL app_blender_family(NSInteger f) {
 /* To find out what a program needs: WINDFALL_APP_FAMILIES=2002,5001 has it see these families too, and tells of each one that it asks
  * for. They promise more than works here, so it is only for tests */
 static BOOL app_test_family(NSInteger f, BOOL known) {
-    const char *p = getenv("WINDFALL_APP_FAMILIES");
-    if (!p) return known;
+    static const char *const none = "-", *families; /* read once: ANGLE asks twice for every draw */
+    if (!families) families = getenv("WINDFALL_APP_FAMILIES") ? getenv("WINDFALL_APP_FAMILIES") : none;
+    const char *p = families;
+    if (p == none) return known;
     BOOL listed = NO;
     while (*p && !listed) {
         NSInteger v = 0;
@@ -145,6 +155,12 @@ static id app_str(const char *s) { return [objc_getClass("NSString") stringWithU
 static id app_error(const char *domain, NSInteger code, const char *msg) {
     id info = [objc_getClass("NSDictionary") dictionaryWithObject:app_str(msg) forKey:app_str("NSLocalizedDescription")];
     return [objc_getClass("NSError") errorWithDomain:app_str(domain) code:code userInfo:info];
+}
+/* a command buffer's: out of memory (8) is one that ANGLE lives with */
+static id app_failed(const char *why) {
+    const char *at = why;
+    while (*at && !ravyn_has_prefix(at, MA_NO_TEXTURE)) at++;
+    return app_error("MTLCommandBufferErrorDomain", *at ? 8 : 1, why);
 }
 static uint32_t app_bpp(NSUInteger pf) {
     if (pf == 250 || pf == 240 || pf == 241 || pf == 26 || pf == 576 || pf == 577) return 2;
@@ -677,6 +693,12 @@ static NSUInteger app_purge(int *state, NSUInteger s, int keeps) {
     uint32_t _sent;    /* MA_SHOW has gone out for the frame that is about to be presented */
     uint32_t _kept;    /* the card keeps its texels until the next MA_SHOW (MA_SHOWN_KEEPS) */
     uint32_t _filled;  /* the renderer had texels for it before: the surface's, or a pass over all of it */
+    uint32_t _canvas;    /* a WebGL canvas: shown from VRAM after each command buffer that draws to it (-toShow) */
+    AppLock _drawLock; /* of a canvas: from before its memory is read to when its surface says where the frame is, and while it comes back */
+    void *_drawer;     /* the thread that has it */
+    double _shownAt;
+    uint32_t _inList, _asked; /* in gCanvases, which keeps it; the descriptor's swizzle */
+    MalumAppTexture *_nextCanvas;
     MalumAppTexture *_parent;
     MalumAppBuffer *_linear; /* the texels: of a buffer, or a copy of the surface */
     MalumAppBuffer *_buffer;
@@ -692,6 +714,12 @@ static NSUInteger app_purge(int *state, NSUInteger s, int keeps) {
 @end
 static uint32_t app_show(MalumAppTexture *t, uint32_t how);
 static uint32_t gAppFramed; /* a surface has had a frame's place on it */
+/* WebGL's canvases that the card has the newest texels of. No other lock is taken with its lock */
+static struct { AppLock lock; MalumAppTexture *first; uint32_t n, looks; double last; } gCanvases;
+static uint32_t gCanvasMade; /* so many textures for them */
+static void app_canvas_back(void *surface);
+static MalumAppTexture *app_canvas_find(void *surface, NSUInteger plane, id desc);
+static void app_canvas_new(MalumAppTexture *t, void *surface, id desc, const void *by);
 static id app_frame_key(void) {
     static id key; /* two threads at once: one string too many */
     if (!key) key = [app_str(MALUM_FRAME_KEY) retain];
@@ -758,6 +786,7 @@ static int app_unmade(id desc) {
     const NSUInteger pf = app_u(desc, "pixelFormat", 70), type = app_u(desc, "textureType", 2);
     return !pf || pf == 263 || ((pf == 550 || pf == 551) && (type == 5 || type == 6));
 }
+#define APP_LARGE (64ul << 20)
 static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size_t offset, size_t stride,
                       const struct app_planes *two) {
     MalumAppTexture *t = [[MalumAppTexture alloc] init];
@@ -793,7 +822,12 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
         m.stride2 = (uint32_t)(t->_stride2 = two->stride2);
         m.offset2 = t->_offset2 = two->offset2;
     }
-    app_setup(&m, sizeof m);
+    /* A large one is made now, and there is none if the card has no room, as in Metal. WebKit's ANGLE gives up all of WebGL after a
+     * command buffer that failed, until Safari is restarted */
+    char err[400];
+    if (t->_bytes < APP_LARGE) app_setup(&m, sizeof m);
+    else if (app_run((const uint8_t *)&m, sizeof m, err, sizeof err, NULL, 0) > 0)
+        return app_log("app: no texture of %lu MB: %s", t->_bytes >> 20, err), [t release], nil;
     [t swizzleBy:(uint32_t)app_u(desc, "swizzle", 0)];
     return t;
 }
@@ -858,6 +892,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     }
     [self map];
     MalumAppTexture *t = app_texture(_device, desc, self, off, bpr, NULL);
+    if (!t) return nil;
     t->_buffer = self;
     t->_options = _options;
     return t;
@@ -1019,6 +1054,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     }
     if (!image) image = row * rows;
     if (_surface || _buffer) { /* the memory itself is at hand */
+        if (_surface) app_canvas_back(_surface);
         if (_surface && [self root]->_kept) app_show([self root], MA_SHOW_BACK);
         uint8_t *base = _buffer ? (_buffer->_user ? _buffer->_user : _buffer->_mem) + _offset : NULL;
         if (_surface) {
@@ -1361,7 +1397,7 @@ static void app_region(uint32_t *to, MTLRegion r) {
     uint64_t _sent; /* never less: what it will be once work that the renderer already has is done */
     AppLock _lock;
     struct { uint64_t at; id queue, block; } _wait[32];
-    int _shared, _free;
+    int _shared, _free, _heard; /* _heard: has had a listener */
     uint32_t _until; /* command buffers committed before this number may find memory that the app wrote after their commit */
 }
 - (void)setSignaledValue:(uint64_t)v;
@@ -1426,6 +1462,7 @@ static void app_invoke_listener(id blk, id ev, uint64_t v) {
 }
 - (void)notifyListener:(id)l atValue:(uint64_t)v block:(id)b {
     id q = app_o(l, "dispatchQueue"), c = [b copy];
+    __atomic_store_n(&_heard, 1, __ATOMIC_RELAXED);
     int i;
     os_unfair_lock_lock(&_lock);
     for (i = 0; i < 32; i++)
@@ -1468,7 +1505,11 @@ static AppLock gOrderLock;
     id _hear;        /* scheduled handlers, and presents behind them. A completed handler may wait for one of a later command buffer */
     NSUInteger _max, _priority, _behind; /* _behind: its priority in the background */
     uint32_t _stalled;
+    uint32_t _shows; /* committed and not scheduled yet: writes a surface whose readers don't wait for it */
     AppLock _commit;
+    MalumAppTexture *_canvas; /* the last canvas of a committed command buffer, until WebKit asks whether all is scheduled */
+    int _told, _asked; /* a listener will hear of it, so it is for the page; WebKit has asked since, once for each of ANGLE's contexts */
+    uint32_t _tells;   /* how often a listener would */
     int _off, _skip; /* !executionEnabled, skipRender */
     uint32_t _until, _waited; /* of the last command buffer that ran */
     id _back;        /* finishes, in order, command buffers whose results are still on their way (ma_ctl.later) */
@@ -1486,6 +1527,7 @@ static AppLock gOrderLock;
 - (void)close;
 @end
 static int app_opengl(void); /* malum_app_gl.h */
+static int gOpenGL; /* its last answer, without asking dyld: that layer has asked for the vendor before it commits */
 struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /* kind: 0 wait, 1 signal, 2 signal when scheduled */
 struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 16 */
 @interface MalumAppCommands : MalumAppObject {
@@ -1524,6 +1566,9 @@ struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 1
     NSUInteger _errorOptions;
     unsigned _listed;    /* of _uses */
     int _lines, _ready;  /* in its queue's _line; and committed */
+    uint32_t _excused; /* the queue's _tells when WebKit asked about it */
+    int _ofCanvas; /* the surfaces that it writes are canvases that the desktop takes from VRAM */
+    int _shows; /* counted in its queue's */
     int _pends; /* its surfaces say that their pictures are on their way */
     int _slot, _loose; /* counted in its queue's _open; made with unretained references, which it retains all the same */
 }
@@ -1854,7 +1899,8 @@ APP_EXECUTE
 
 @interface MalumAppRender : MalumAppEncoder {
 @public
-    struct ma_draw _d;
+    struct ma_draw _d, _before; /* _before: the draw that went out last, if _befores */
+    int _befores;
     struct ma_viewports _more;
     struct { MalumAppTexture *from, *to; uint32_t level, slice, toLevel, toSlice; } _resolve[8]; /* the color attachments' */
     struct ma_resolve _far[2]; /* the depth's and the stencil's, one command where they are of one texture */
@@ -2029,7 +2075,14 @@ APP_STAGE(Mesh, _m.d.v, 1)
 }
 - (void)send {
     _d.h = (struct ma_cmd){MA_DRAW, sizeof _d};
-    [_cb put:&_d size:sizeof _d];
+    if (_befores) {
+        uint64_t b[(MA_DRAW_NEXT_MOST + 7) / 8];
+        const uint32_t n = ma_draw_less((struct ma_draw_next *)b, &_before, &_d);
+        [_cb put:b size:n];
+    } else {
+        [_cb put:&_d size:sizeof _d];
+        if (gApp.ctl && gApp.ctl->nexts) _before = _d, _befores = 1;
+    }
     _d.indirect = _d.index = 0;
 }
 - (void)drawPrimitives:(NSUInteger)p vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)ic
@@ -2443,7 +2496,10 @@ APP_EXECUTE
 }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v { [self act:0 event:e value:v]; }
 - (void)encodeWaitForEvent:(id)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self act:0 event:e value:v]; }
-- (void)encodeSignalEvent:(id)e value:(uint64_t)v { [self act:1 event:e value:v]; }
+- (void)encodeSignalEvent:(id)e value:(uint64_t)v {
+    if (e && __atomic_load_n(&((MalumAppEvent *)e)->_heard, __ATOMIC_RELAXED)) _queue->_told = 1, _queue->_asked = 0, _queue->_tells++;
+    [self act:1 event:e value:v];
+}
 - (void)encodeSignalEvent:(id)e value:(uint64_t)v agentMask:(uint64_t)m { (void)m; [self act:1 event:e value:v]; } /* MetalFX */
 - (void)encodeSignalEventScheduled:(id)e value:(uint64_t)v { [self act:2 event:e value:v]; }
 /* one that comes after the others ran, as from Swift's `await completed()`, runs at once */
@@ -2516,6 +2572,7 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
             MalumAppTexture *t = (MalumAppTexture *)o;
             if ((!in && ((_shown && [t root] == _shown) || (_held && [t root] == _held))) || [t root]->_kept) continue;
             if (t->_surface) {
+                if (in) app_canvas_back(t->_surface); /* another texture of a canvas: what the card has of it, first */
                 if (_whole && (_wrote[i] & 2)) {
                     if (in || _undrawn == 2) continue;
                     /* only the first time: a pass that is refused in every frame must not hide the others' pictures */
@@ -2540,6 +2597,171 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
         }
     }
 }
+/* WebGL canvases. WebKit gives a canvas's surface to WindowServer without a drawable, and bringing 4 MB of each frame back cost the
+ * Pi 5 0.2 s and more. So they stay on the card like a game's frames. ANGLE makes a new texture of the surface for each frame: it gets the
+ * one that the card has. While WindowServer still shows the last few surfaces, WebKit lets go of them and makes new ones: those get
+ * the texture of one that nobody has any more. Other readers of the surface: our own textures of it ask for the texels (app_canvas_back), and the rest
+ * find them there once the canvases have been still for a moment (app_canvas_look). */
+#define APP_CANVAS_LOOK 150000000ll  /* ns */
+#define APP_CANVAS_STILL 0.4         /* s without a new frame of any canvas ... */
+#define APP_CANVAS_LEFT 2.0          /* ... or of this one */
+#define APP_CANVAS_MOST 24           /* and no more than that: each has a frame in VRAM */
+#define APP_CANVAS_BYTES (512u << 10) /* at once: the Pi has little memory that the card reaches */
+static int app_canvas_lock(MalumAppTexture *t) { /* 1: this thread has the lock now; 0: it had it */
+    if (__atomic_load_n(&t->_drawer, __ATOMIC_RELAXED) == pthread_self()) return 0;
+    os_unfair_lock_lock(&t->_drawLock);
+    __atomic_store_n(&t->_drawer, pthread_self(), __ATOMIC_RELAXED);
+    return 1;
+}
+static void app_canvas_unlock(MalumAppTexture *t, int mine) {
+    if (!mine) return;
+    __atomic_store_n(&t->_drawer, NULL, __ATOMIC_RELAXED);
+    os_unfair_lock_unlock(&t->_drawLock);
+}
+/* with its lock */
+static void app_canvas_bring(MalumAppTexture *t) {
+    if (!t->_kept) return;
+    const uint32_t h = (uint32_t)t->_h, some = (uint32_t)(APP_CANVAS_BYTES / (t->_stride + 1) + 1);
+    char err[400];
+    for (uint32_t y = 0; y < h; y += some) {
+        const struct ma_bring m = {{MA_BRING, sizeof m}, t->_id, y, h - y < some ? h - y : some};
+        if (app_run((const uint8_t *)&m, sizeof m, err, sizeof err, NULL, 0)) { app_log("app: a canvas that did not come back: %s", err); break; }
+    }
+    app_show(t, MA_SHOW_BACK); /* they are in our memory now: into the surface, and no frame for the desktop any more */
+}
+/* WebKit has let go of its surface and no program shows it: nobody will read it. With gCanvases.lock or taken out of it */
+static int app_canvas_left(MalumAppTexture *t) {
+    return t->_kept && [t retainCount] == 1 && CFGetRetainCount(t->_surface) == 1 && !IOSurfaceIsInUse(t->_surface);
+}
+static void app_canvas_back(void *surface) {
+    if (!__atomic_load_n(&gCanvases.n, __ATOMIC_ACQUIRE)) return;
+    const uint32_t id = IOSurfaceGetID(surface);
+    os_unfair_lock_lock(&gCanvases.lock);
+    MalumAppTexture *t = gCanvases.first;
+    while (t && !(t->_kept && IOSurfaceGetID(t->_surface) == id)) t = t->_nextCanvas;
+    [t retain];
+    os_unfair_lock_unlock(&gCanvases.lock);
+    if (!t) return;
+    const int mine = app_canvas_lock(t);
+    app_canvas_bring(t);
+    app_canvas_unlock(t, mine);
+    [t release];
+}
+/* all that the desktop shows: which one the page copies isn't known */
+static void app_canvases_back(void) {
+    void *all[APP_CANVAS_MOST];
+    unsigned n = 0;
+    os_unfair_lock_lock(&gCanvases.lock);
+    for (MalumAppTexture *t = gCanvases.first; t && n < APP_CANVAS_MOST; t = t->_nextCanvas)
+        if (t->_kept && !app_canvas_left(t)) all[n++] = (void *)CFRetain(t->_surface);
+    os_unfair_lock_unlock(&gCanvases.lock);
+    while (n--) app_canvas_back(all[n]), CFRelease(all[n]);
+}
+static void app_canvas_look(void) {
+    static id queue;
+    if (!queue) queue = dispatch_queue_create("org.malum.gpu.canvas", nil); /* one at a time comes here */
+    dispatch_after(dispatch_time(0, APP_CANVAS_LOOK), queue, ^{
+        for (;;) {
+            const double now = app_now();
+            os_unfair_lock_lock(&gCanvases.lock);
+            const int still = now - gCanvases.last > APP_CANVAS_STILL;
+            MalumAppTexture **at = &gCanvases.first, *t;
+            for (unsigned n = 0; (t = *at) && t->_kept && !still && now - t->_shownAt <= APP_CANVAS_LEFT && n < APP_CANVAS_MOST; n++) at = &t->_nextCanvas;
+            if (t) *at = t->_nextCanvas, t->_inList = 0, __atomic_sub_fetch(&gCanvases.n, 1, __ATOMIC_ACQ_REL);
+            const int more = gCanvases.first != NULL;
+            if (!t) gCanvases.looks = more;
+            os_unfair_lock_unlock(&gCanvases.lock);
+            if (!t) {
+                if (more) app_canvas_look();
+                return;
+            }
+            const int mine = app_canvas_lock(t);
+            if (app_canvas_left(t)) IOSurfaceRemoveValue(t->_surface, app_frame_key()), t->_kept = 0;
+            else if (!__atomic_load_n(&t->_inList, __ATOMIC_ACQUIRE)) app_canvas_bring(t); /* not drawn to again meanwhile */
+            app_canvas_unlock(t, mine);
+            [t release];
+        }
+    });
+}
+/* with its lock, after a command buffer that drew to it */
+static void app_canvas_shown(MalumAppTexture *t) {
+    if (!t->_kept) return;
+    os_unfair_lock_lock(&gCanvases.lock);
+    gCanvases.last = t->_shownAt = app_now();
+    if (!t->_inList) {
+        t->_nextCanvas = gCanvases.first;
+        gCanvases.first = [t retain];
+        __atomic_store_n(&t->_inList, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gCanvases.n, 1, __ATOMIC_ACQ_REL);
+    }
+    const int look = !gCanvases.looks;
+    gCanvases.looks = 1;
+    os_unfair_lock_unlock(&gCanvases.lock);
+    if (look) app_canvas_look();
+}
+/* a texture that the card has already, for a canvas's surface: retained, or nil */
+static MalumAppTexture *app_canvas_find(void *surface, NSUInteger plane, id desc) {
+    if (!__atomic_load_n(&gCanvases.n, __ATOMIC_ACQUIRE)) return nil;
+    const uint32_t number = IOSurfaceGetID(surface), sw = (uint32_t)app_u(desc, "swizzle", 0);
+    const NSUInteger pf = app_u(desc, "pixelFormat", 0), w = app_u(desc, "width", 0), h = app_u(desc, "height", 0), usage = app_u(desc, "usage", 1);
+    if (plane || IOSurfaceGetPlaneCount(surface)) return nil;
+    const size_t stride = IOSurfaceGetBytesPerRow(surface);
+    MalumAppTexture *left = nil, *t;
+    os_unfair_lock_lock(&gCanvases.lock);
+    for (t = gCanvases.first; t; t = t->_nextCanvas) {
+        if (t->_pf != pf || t->_w != w || t->_h != h || t->_usage != usage || t->_asked != sw || t->_stride != stride) continue;
+        if (IOSurfaceGetID(t->_surface) == number) break;
+        if (!left && app_canvas_left(t)) left = t;
+    }
+    if (!t && left) {
+        t = left;
+        IOSurfaceRemoveValue(t->_surface, app_frame_key());
+        CFRelease(t->_surface);
+        t->_surface = CFRetain(surface);
+        /* a new surface is empty, and the old picture may be another site's */
+        struct ma_pass m = {{MA_PASS, sizeof m}};
+        for (int i = 0; i < 8; i++) m.color[i].tex = i ? 0 : t->_id;
+        m.color[0].clear = 1, m.colors = 1;
+        app_setup(&m, sizeof m);
+    }
+    [t retain];
+    os_unfair_lock_unlock(&gCanvases.lock);
+    return t;
+}
+/* drawn to, but not shown: two canvases in one command buffer, or the desktop takes no frames any more */
+- (void)unshown {
+    for (unsigned i = 0; i < _nrefs && __atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE); i++) {
+        if (!(_wrote[i] & 1) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+        MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
+        if (t->_canvas && t->_kept) app_canvas_back(t->_surface);
+    }
+}
+static int app_within(const char *s, const char *what) {
+    for (const size_t n = strlen(what); *s; s++)
+        if (!strncmp(s, what, n)) return 1;
+    return 0;
+}
+/* An OpenGL window's buffers on the Pi are shown in the same way (malum_app_window.h): the last ones' surface numbers */
+static uint32_t gWindowBuffers[32];
+static void app_window_buffer(uint32_t surface) {
+    static uint32_t n;
+    for (unsigned i = 0; i < 32; i++) if (__atomic_load_n(&gWindowBuffers[i], __ATOMIC_ACQUIRE) == surface) return;
+    __atomic_store_n(&gWindowBuffers[__atomic_fetch_add(&n, 1, __ATOMIC_ACQ_REL) % 32], surface, __ATOMIC_RELEASE);
+}
+static int app_in_window(void *surface) {
+    const uint32_t id = IOSurfaceGetID(surface);
+    for (unsigned i = 0; i < 32; i++) if (__atomic_load_n(&gWindowBuffers[i], __ATOMIC_ACQUIRE) == id) return 1;
+    return 0;
+}
+/* `by`: who asked for the texture. ANGLE makes them for WebGL only */
+static void app_canvas_new(MalumAppTexture *t, void *surface, id desc, const void *by) {
+    RavynDlInfo in = {0};
+    if (!(t->_usage & 4) || t->_type != 2 || t->_samples > 1 || t->_stride2 || !malum_frame_texel((uint32_t)t->_pf)) return;
+    if (!getenv("WINDFALL_APP_CANVASES") && !app_in_window(surface) && (!dladdr(__builtin_extract_return_addr((void *)by), &in) || !in.dli_fname || !app_within(in.dli_fname, "ANGLE"))) return;
+    t->_asked = (uint32_t)app_u(desc, "swizzle", 0);
+    t->_canvas = 1;
+    if (__atomic_fetch_add(&gCanvasMade, 1, __ATOMIC_ACQ_REL) < 12) app_log("app: canvas of %lux%lu over surface %u", t->_w, t->_h, IOSurfaceGetID(surface));
+}
 /* The texture that a stock Mac's `windfall-mac draw --direct` shows without WindowServer: the drawable's */
 static int app_direct(void) {
     static int want = -1;
@@ -2553,6 +2775,14 @@ static MalumAppTexture *app_drawn(id drawable) {
 }
 - (MalumAppTexture *)toShow {
     MalumAppTexture *t = _npresent == 1 ? app_drawn(_present[0]) : nil;
+    if (!_npresent && __atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE) && app_direct())
+        for (unsigned i = 0; i < _nrefs; i++) {
+            if (!(_wrote[i] & 1) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+            MalumAppTexture *r = [(MalumAppTexture *)_refs[i] root];
+            if (!r->_canvas || r == t) continue;
+            if (t) return nil; /* two canvases in one: back through memory */
+            t = r;
+        }
     return t && (t->_kept || app_direct()) ? t : nil;
 }
 /* A large frame for a window, 58 MB at 4K with 16-bit floats, takes 26 ms to come back over USB4. Metal calls the completed handlers
@@ -2635,7 +2865,11 @@ static void app_hook_present(void) {
     if (_idle) return;
     MalumAppTexture *show = to == _n ? [self toShow] : nil;
     MalumAppTexture *hold = to == _n && from != to && !show ? [self toHold] : nil;
-    if (from == to && !show) return;
+    if (from == to && !show) {
+        if (to == _n) [self unshown];
+        return;
+    }
+    const int locked = show && show->_canvas && app_canvas_lock(show); /* until the surface says where the frame is */
     _whole = !from && to == _n; /* else other work may come between its parts, and see or change the surface */
     [self copyIn:1];
     const int why = !later ? 1 : show ? 2 : ![self mayComeLater] ? 3 : 0;
@@ -2656,19 +2890,24 @@ static void app_hook_present(void) {
     _held = !rc && shown.how & MA_SHOWN_KEEPS ? hold : nil;
     if (rc > 0 && hold) app_show(hold, MA_SHOW_BACK); /* something was refused: as without it */
     _shown = shown.how & MA_SHOWN ? show : nil;
-    if (show) app_shown(show, &shown), __atomic_store_n(&show->_sent, 1, __ATOMIC_RELEASE);
+    if (show) app_shown(show, &shown), __atomic_store_n(&show->_sent, !show->_canvas, __ATOMIC_RELEASE);
     /* the renderer is gone, or it refused a pass or could not write the texels back */
     char end_failed[24];
     snprintf(end_failed, sizeof end_failed, "command %d:", MA_END);
     _undrawn = rc < 0 || (rc && ravyn_has_prefix(err, end_failed)) ? 2 : rc && ravyn_has_prefix(err, "pass:");
     if (!later || !*later) [self copyIn:0];
+    if (show && show->_canvas) {
+        app_canvas_shown(show);
+        app_canvas_unlock(show, locked);
+    } else if (!show && to == _n) [self unshown];
     free(b);
-    if (rc && !_error) _error = [app_error("MTLCommandBufferErrorDomain", 1, err) retain];
+    if (rc && !_error) _error = [app_failed(err) retain];
 }
 - (void)schedule {
     for (unsigned i = 0; i < _nacts; i++) if (_acts[i].kind == 2) [_acts[i].event raise:_acts[i].value until:_until];
     _start = app_now();
     __atomic_store_n(&_status, 3, __ATOMIC_RELEASE);
+    if (_shows) _shows = 0, __atomic_sub_fetch(&_queue->_shows, 1, __ATOMIC_ACQ_REL);
     os_unfair_lock_lock(&_handlers);
     const int none = !_scheduled.n;
     if (none) _scheduled.ran = 1;
@@ -2729,7 +2968,9 @@ static void app_hook_present(void) {
     /* An app may present its drawable itself once this is scheduled. Metal's window server then waits for the GPU;
      * ours reads the surface at once, so the pixels have to be there first */
     int late = 0;
-    for (unsigned i = 0; i < _order.n && !late; i++) late = _uses[i].surface && _uses[i].wrote; /* its surfaces, listed at commit */
+    /* its surfaces, listed at commit. A canvas's readers wait for it (malum_pending.h), and ANGLE, which waits until this is
+     * scheduled, goes on with the next frame */
+    for (unsigned i = 0; i < _order.n && !late && !_ofCanvas; i++) late = _uses[i].surface && _uses[i].wrote;
     int first = _nacts && !_acts[0].kind && !_acts[0].at; /* Metal schedules it once what it starts with waiting for has come */
     if (!late && !first) [self scheduleAfter:0];
     if (!ma_order_wait(&_order)) app_log("app: gave up waiting for another queue's work on a surface");
@@ -2802,7 +3043,7 @@ static void app_hook_present(void) {
     if (later) {
         if (app_came(later, err, sizeof err)) {
             _undrawn = 2;
-            if (!_error) _error = [app_error("MTLCommandBufferErrorDomain", 1, err) retain];
+            if (!_error) _error = [app_failed(err) retain];
         }
         [self copyIn:0];
     }
@@ -2903,6 +3144,15 @@ static void app_hook_present(void) {
     }
     return n;
 }
+- (int)canvasOnly {
+    if (!__atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE) || !app_direct()) return 0;
+    for (unsigned i = 0; i < _nrefs; i++) {
+        if (!(_wrote[i] & 1) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)] || !((MalumAppTexture *)_refs[i])->_surface) continue;
+        if (![(MalumAppTexture *)_refs[i] root]->_canvas) return _ofCanvas = 0;
+        _ofCanvas = 1;
+    }
+    return _ofCanvas;
+}
 /* for the surfaces that it writes, malum_pending.h */
 - (void)pending:(int)by {
     static struct malum_pendings all;
@@ -2926,6 +3176,18 @@ static void app_hook_present(void) {
     }
     os_unfair_lock_unlock(&lock);
 }
+/* with the queue's _commit held */
+- (void)noteCanvas {
+    for (unsigned i = _nrefs; i--;) {
+        if (!(_wrote[i] & 1) || ![_refs[i] respondsToSelector:@selector(iosurfacePlane)]) continue;
+        MalumAppTexture *t = [(MalumAppTexture *)_refs[i] root];
+        if (!t->_canvas) continue;
+        [t retain];
+        [_queue->_canvas release];
+        _queue->_canvas = t;
+        return;
+    }
+}
 - (void)commitAndHold { [self commit]; }
 - (void)commit {
     __atomic_add_fetch(&gAppCommits, 1, __ATOMIC_ACQ_REL);
@@ -2936,8 +3198,11 @@ static void app_hook_present(void) {
     if (_queue->_off) _idle = 1;
     [self busy:1];
     _listed = [self surfaces];
-    if (_listed && !_idle && app_opengl()) _pends = 1, [self pending:1];
+    if (_listed && !_idle && ([self canvasOnly] || gOpenGL)) _pends = 1, [self pending:1];
+    for (unsigned i = 0; i < _listed && !_shows && !_ofCanvas; i++) _shows = _uses[i].surface && _uses[i].wrote;
+    if (_shows) __atomic_add_fetch(&_queue->_shows, 1, __ATOMIC_ACQ_REL);
     os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */
+    if (__atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE)) [self noteCanvas];
     if (!_queue->_lined) [self start];
     else { /* behind one that was enqueued before it, or this one was enqueued itself */
         if (!_lines) [self lineUp];
@@ -2974,7 +3239,54 @@ static void app_hook_present(void) {
 }
 - (BOOL)commitAndWaitUntilSubmitted { [self commit]; return YES; }
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
-- (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
+/* ANGLE asks before it hands over a canvas, whose readers wait for it (malum_pending.h): only if this or an earlier command buffer
+ * writes another surface does anyone see the difference */
+/* whether WebKit itself asks. ANGLE does so, too, whenever it turns to another page's context */
+static int app_webkit_asks(void) {
+    static struct { uintptr_t at; int is; } known[1024]; /* return addresses: 1 in a function of ANGLE's that programs call, 2 in this one */
+    static AppLock lock;
+    int is = 0;
+    uintptr_t *frame = __builtin_frame_address(0);
+    os_unfair_lock_lock(&lock);
+    for (int depth = 0; depth < 16 && !is && frame; depth++) {
+        const uintptr_t at = frame[1] & 0x7fffffffffff; /* without its signature */
+        uintptr_t *const up = (uintptr_t *)frame[0];
+        if (!at) break;
+        const unsigned i = (unsigned)(at >> 2 ^ at >> 12) % 1024;
+        if (known[i].at != at) { /* dladdr looks through all of a library's names */
+            RavynDlInfo in = {0};
+            const int named = dladdr((void *)at, &in) && in.dli_sname;
+            known[i].at = at;
+            known[i].is = !named ? 0 : app_within(in.dli_sname, "WaitUntilWorkScheduled") ? 2 : ravyn_has_prefix(in.dli_sname, "EGL_");
+            if (known[i].is == 2) app_log("app: canvases that the page copies come back by %s", in.dli_sname);
+        }
+        is = known[i].is;
+        if (up <= frame) break;
+        frame = up;
+    }
+    os_unfair_lock_unlock(&lock);
+    return is == 2;
+}
+- (void)waitUntilScheduled {
+    MalumAppTexture *copy = nil;
+    int copies = 0;
+    if (__atomic_load_n(&gCanvasMade, __ATOMIC_ACQUIRE) && app_webkit_asks()) {
+        os_unfair_lock_lock(&_queue->_commit);
+        copies = !_queue->_told || _excused == _queue->_tells; /* the second time, without anything new: the page copies what it shows */
+        copy = _queue->_canvas;
+        _queue->_canvas = nil, _queue->_asked = 1, _excused = _queue->_tells;
+        os_unfair_lock_unlock(&_queue->_commit);
+    }
+    /* WebKit has an event tell it when a canvas for the page is done. Without one it is for the processor: a 2D canvas that the page
+     * draws it into, a picture of it, a video. Its texels have to be in the surface */
+    if (copies) {
+        [self waitUntilCompleted];
+        if (copy) app_canvas_back(copy->_surface);
+        else app_canvases_back();
+    }
+    [copy release];
+    while (__atomic_load_n(&_queue->_shows, __ATOMIC_ACQUIRE) && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000);
+}
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from a block of the app's that its own work called */
     if (_queue->_on[1] == pthread_self() || _queue->_on[3] == pthread_self()) { /* in a handler of its queue: _done comes only after that */
@@ -3006,7 +3318,7 @@ static void app_hook_present(void) {
 
 @implementation MalumAppQueue
 - (const char *)protocols { return "MTLCommandQueue"; }
-- (void)dealloc { [_work release]; [_back release]; [_out release]; [_hear release]; [_tell release]; free(_line); [super dealloc]; }
+- (void)dealloc { [_canvas release]; [_work release]; [_back release]; [_out release]; [_hear release]; [_tell release]; free(_line); [super dealloc]; }
 /* waits while as many as the queue may have are not finished; not in a handler, which would wait for itself */
 - (void)open {
     void *const me = pthread_self();
@@ -3036,6 +3348,7 @@ static void app_hook_present(void) {
     c->_queue = [self retain];
     c->_idle = _skip;
     c->_slot = 1;
+    if (_asked) _asked = _told = 0; /* new work: what was told of is over */
     return [c autorelease];
 }
 - (id)commandBufferWithUnretainedReferences {
@@ -3728,8 +4041,10 @@ static void app_hook_layer(void) {
     if (app_unmade(d)) return nil;
     return app_texture(self, d, nil, 0, 0, NULL);
 }
-- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)plane {
+- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)plane by:(const void *)by {
     if (!s) return nil;
+    MalumAppTexture *canvas = app_canvas_find(s, plane, d);
+    if (canvas) return canvas;
     int planes = IOSurfaceGetPlaneCount(s) != 0;
     size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
     size_t rows = planes ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s);
@@ -3763,14 +4078,25 @@ static void app_hook_layer(void) {
     if (!copy) return nil;
     MalumAppTexture *t = app_texture(self, d, copy, 0, stride, second ? &two : NULL);
     [copy release];
+    if (!t) return nil;
     t->_surface = CFRetain(s);
     t->_plane = plane;
+    app_canvas_new(t, s, d, by);
     return t;
 }
-- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l { (void)l; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
-- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l options:(NSUInteger)o { (void)l; (void)o; return [self newTextureWithDescriptor:d iosurface:s plane:p]; }
+- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p { return [self newTextureWithDescriptor:d iosurface:s plane:p by:__builtin_return_address(0)]; }
+- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l { (void)l; return [self newTextureWithDescriptor:d iosurface:s plane:p by:__builtin_return_address(0)]; }
+- (id)newTextureWithDescriptor:(id)d iosurface:(void *)s plane:(NSUInteger)p slice:(NSUInteger)l options:(NSUInteger)o { (void)l; (void)o; return [self newTextureWithDescriptor:d iosurface:s plane:p by:__builtin_return_address(0)]; }
 /* a window's buffers for the OpenGL layer, or nil */
 - (id)newGLDrawable { return app_drawable(_port); }
+#ifdef WINDFALL_ADDON
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)w height:(uint32_t *)h forId:(uint32_t)surface {
+    struct app_pi_window now;
+    if (!app_pi_windows(_port) || app_pi_window(surface, PI_WINDOW_BUFFERS, 0, 0, &now)) return (int)0xe00002bc;
+    *mode = now.mode, *w = now.w, *h = now.h;
+    return 0;
+}
+#endif
 - (id)newSharedTextureWithDescriptor:(id)d {
     MalumAppTexture *t = app_texture(self, d, nil, 0, 0, NULL);
     if (t) t->_shared = 1;

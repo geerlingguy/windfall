@@ -26,6 +26,7 @@ static int running, telling; /* a handler may wait for the queue's next work, so
 } while (0)
 #define dispatch_sync(queue, block) note("wait") /* for all in that queue: with these stand-ins it is empty */
 #define app_error(domain, code, err) make("Thing")
+#define app_failed(err) make("Thing")
 static id make(const char *class) { return class_createInstance(objc_getClass(class), 0); }
 #define os_sync_wake_by_address_all(...) ((void)0)
 /* for blocks that are called where they are written, never copied */
@@ -120,7 +121,7 @@ typedef IMP MalumIMP;
 #define app_compose(d) ((void)0)
 #include "direct.inc"
 
-@interface MalumAppQueue : Object { @public uint32_t _stalled, _until, _waited, _coming, _outs, _ahead, _telling; id _tell, _hear, _back, _out; pthread_t _on[4]; int _slots; }
+@interface MalumAppQueue : Object { @public uint32_t _stalled, _until, _waited, _coming, _outs, _ahead, _telling, _shows; id _tell, _hear, _back, _out; pthread_t _on[4]; int _slots; }
 - (void)close;
 @end
 @implementation MalumAppQueue
@@ -132,7 +133,7 @@ struct app_act { size_t at; int kind; Event *event; uint64_t value; };
 @public
     pthread_t _thread;
     double _start, _end, _ran;
-    int _pends, _status, _npresent, _done, _freed, _slot, _gone;
+    int _ofCanvas, _pends, _shows, _status, _npresent, _done, _freed, _slot, _gone;
     uint32_t _commitNo, _waited, _until;
     unsigned _nacts;
     size_t _n;
