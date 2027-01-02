@@ -25,6 +25,7 @@ sudo intel/test-linux.sh details ~/intel-out    # takes the card off that driver
 sudo intel/test-linux.sh start ~/intel-out      # starts and stops the card's GuC firmware, twice
 sudo intel/test-linux.sh jobs ~/intel-out       # the same, and runs small jobs on its render, compute and copy engines
 sudo intel/test-linux.sh video ~/intel-out      # the same on its video engines
+sudo intel/test-linux.sh decode ~/intel-out     # small H.264 and HEVC films on them, compared with ffmpeg's pictures
 sudo intel/test-linux.sh shaders ~/intel-out    # the same, and runs small compute shaders
 sudo intel/test-linux.sh outputs ~/intel-out    # the monitors
 sudo intel/test-linux.sh picture ~/intel-out    # a test picture on all of them

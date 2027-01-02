@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
-# Usage: intel/test-linux.sh record|details|outputs|picture|sound|start|jobs|video|shaders|lend|restore OUTDIR
+# Usage: intel/test-linux.sh record|details|outputs|picture|sound|start|jobs|video|decode|shaders|lend|restore OUTDIR
 #   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
 #   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
 #   outputs  the same, but the monitors that the display engine finds
@@ -10,6 +10,7 @@
 #   start    the same, then starts the card's GuC firmware twice, with the file from Linux's own firmware folder (or GUC=FILE)
 #   jobs     the same start, and small jobs on every engine
 #   video    the same jobs on the video engines
+#   decode   small test films, or VIDEO="FILE.h264 FILE.hevc ...", compared with what ffmpeg makes of them
 #   shaders  the same jobs, and small compute shaders
 #   lend     lends the card to programs that draw, for LEND=600 seconds or until Ctrl-C: renderer/test/test_intel.sh with
 #            WINDFALL_INTEL_CARD=OUTDIR/card
@@ -18,7 +19,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-}
-[[ "$command" =~ ^(record|details|outputs|picture|sound|start|jobs|video|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,18p "$0" >&2; exit 2; }
+[[ "$command" =~ ^(record|details|outputs|picture|sound|start|jobs|video|decode|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,19p "$0" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -57,10 +58,10 @@ case $command in
     if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
     else "$out/windfall-intel" identify || say "identify ended with $?"; fi
     ;;
-  details | outputs | picture | sound | start | jobs | video | shaders | lend)
+  details | outputs | picture | sound | start | jobs | video | decode | shaders | lend)
     arguments=("$command")
     if [[ $command =~ ^(picture|sound)$ ]]; then read -ra arguments <<<"$command ${PICTURE:-20}"; fi
-    firmware=$([[ $command =~ ^(start|jobs|video|shaders|lend)$ ]] && echo 1 || true)
+    firmware=$([[ $command =~ ^(start|jobs|video|decode|shaders|lend)$ ]] && echo 1 || true)
     if [[ -n $firmware ]]; then
       file=${GUC:-}
       for f in /lib/firmware/updates/xe/bmg_guc_70.bin{,.zst,.xz} /lib/firmware/xe/bmg_guc_70.bin{,.zst,.xz}; do
@@ -75,6 +76,25 @@ case $command in
       say "firmware $file"
       arguments+=("$out/guc.bin")
       if [[ $command = lend ]]; then arguments+=("$out/card"); fi
+      if [[ $command = decode ]]; then
+        command -v ffmpeg >/dev/null || { echo "install ffmpeg first"; exit 1; }
+        read -ra films <<<"${VIDEO:-}"
+        if [[ ${#films[@]} = 0 ]]; then
+          film() { # NAME SIZE PIXELS ENCODER OPTIONS...
+            ffmpeg -v error -y -f lavfi -i "testsrc2=s=$2:r=30" -frames:v 12 -pix_fmt "$3" -c:v "$4" "${@:5}" "$out/$1"
+            films+=("$out/$1")
+          }
+          film intra.h264 320x192 yuv420p libx264 -g 1
+          film small.h264 320x192 yuv420p libx264 -bf 0
+          film large.h264 1280x720 yuv420p libx264 -x264-params slices=3:weightp=2
+          film intra.hevc 320x192 yuv420p libx265 -x265-params log-level=error:keyint=2:min-keyint=1:bframes=0:wpp=0
+          film small.hevc 320x192 yuv420p libx265 -x265-params log-level=error:bframes=0:wpp=0
+          film large.hevc 1280x720 yuv420p libx265 -x265-params log-level=error:slices=3:weightp=1
+          film ten.hevc 1280x720 yuv420p10le libx265 -x265-params log-level=error
+        fi
+        for f in "${films[@]}"; do rm -f "$f.yuv"; done
+        arguments+=("${films[@]}")
+      fi
     fi
     "$here/build.sh" "$out/windfall-intel"
     if [[ -n $firmware ]]; then "$out/windfall-intel" check "$out/guc.bin"; fi
@@ -111,6 +131,16 @@ case $command in
     if [[ $command = lend ]]; then seconds=${LEND:-600}; fi
     timeout --foreground "$seconds" "$out/windfall-intel" "${arguments[@]}" || rc=$?
     if [[ "$was" = 0 ]]; then echo 0 >"$dev/enable"; fi
+    if [[ $command = decode ]]; then
+      for f in "${films[@]}"; do
+        pixels=nv12
+        if [[ "$(ffprobe -v error -show_entries stream=pix_fmt -of csv=p=0 "$f")" = *10le* ]]; then pixels=p010le; fi
+        ffmpeg -v error -y -i "$f" -fps_mode passthrough -f rawvideo -pix_fmt "$pixels" "$f.want"
+        if at=$(cmp "$f.yuv" "$f.want" 2>&1); then echo "$(basename "$f"): every pixel right"
+        else echo "$(basename "$f"): WRONG: $at, $(cmp -l "$f.yuv" "$f.want" 2>/dev/null | wc -l) of $(stat -c %s "$f.want") bytes"; rc=1; fi
+        rm -f "$f.want"
+      done
+    fi
     say "$command ended with $rc"
     exit "$rc"
     ;;

@@ -487,7 +487,7 @@ Queue::Place Queue::hand_over() {
 void Queue::take_back() { tail_ = guc_.word(context_ + kPage + CTX_RING_TAIL * 4); }
 
 bool Queue::done() {
-    guc_.listen();
+    if (!other_) guc_.listen(); // who talks to it also hears it
     return guc_.word(context_ + kDone) == count_;
 }
 

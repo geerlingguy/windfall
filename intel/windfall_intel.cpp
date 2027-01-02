@@ -28,6 +28,7 @@
 //                   Linux: the same for programs with renderer/test/intel_kernel.c, which find the card through FILE
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
 #include "displays.hpp"
+#include "video.hpp"
 #include "share.hpp"
 #include "shaders.hpp"
 
@@ -298,6 +299,38 @@ int video(const char *path) {
         fflush(stdout);
     }
     printf("PASS: every video engine runs jobs, twice\n");
+    return 0;
+}
+
+int decode(const char *path, const std::vector<std::string> &files) {
+    const auto file = load(path);
+    CardBus bus(true);
+    const Identity id = identify(bus);
+    const Details d = details(bus, id);
+    VideoBus part(bus);
+    Guc graphics(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work), guc(part, id, d, file, bus.id, bus.revision, Guc::Mode::Video);
+    bus.open_vram(d.usable);
+    graphics.start(), guc.start();
+    const Clocks clocks(guc), copies(graphics);
+    uint32_t bad;
+    {
+        constexpr uint64_t kBytes = 2ull << 30;
+        VideoEngines engines(guc, graphics, 1, Shared::kClients, kBytes);
+        uint64_t taken = 0;
+        uint32_t pieces = 0;
+        const VideoMemory memory{[&](uint64_t bytes, bool, VideoMemory::Piece &p) {
+                                     bytes = (bytes + 0xffff) & ~0xffffull;
+                                     if (bytes > kBytes - taken) return false;
+                                     p = {Shared::kClients + taken, nullptr, 0}, taken += bytes, pieces++;
+                                     return true;
+                                 },
+                                 [&](const VideoMemory::Piece &) { if (!--pieces) taken = 0; }};
+        printf("%zu decoders, up to %u MHz\n", engines.decoders(), clocks.highest), fflush(stdout);
+        bad = decode_files(engines, memory, files);
+    }
+    guc.stop(), graphics.stop();
+    if (bad) fail("%u of %zu files", bad, files.size());
+    printf("PASS: every file decoded\n");
     return 0;
 }
 
@@ -631,6 +664,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && command == "start") return start(argv[2]);
         if (argc == 3 && command == "jobs") return jobs(argv[2], false);
         if (argc == 3 && command == "video") return video(argv[2]);
+        if (argc >= 4 && command == "decode") return decode(argv[2], {argv + 3, argv + argc});
         if (argc == 3 && command == "shaders") return jobs(argv[2], true);
 #ifdef WINDFALL_MALUM
         if (argc >= 3 && argc <= 5 && command == "serve" && (argc == 3 || !strcmp(argv[3], "any"))) return serve(argv[2], argc > 3, argc > 4 ? argv[4] : nullptr);
@@ -639,7 +673,7 @@ int main(int argc, char **argv) {
         if (argc == 4 && command == "lend") return lend(argv[2], argv[3]);
 #endif
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|video|shaders|serve|check GUC.bin. Linux needs the address, and has sound SECONDS [MODE], and lend GUC.bin FILE for serve\n");
+        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|video|shaders|serve|check GUC.bin, or windfall-intel decode GUC.bin FILE.h264|FILE.hevc ... Linux needs the address, and has sound SECONDS [MODE], and lend GUC.bin FILE for serve\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);
