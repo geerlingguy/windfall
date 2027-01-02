@@ -44,6 +44,8 @@ done
 "$ACO" --builtin copy_bytes --gfx 1102 -o "$OUT/copy1102.paco"
 "$ACO" --builtin fill_buffer --gfx 12 -o "$OUT/fill12.paco"
 "$ACO" --builtin copy_bytes --gfx 12 -o "$OUT/copy12.paco"
+"$ACO" --builtin fill_buffer --gfx xe2 -o "$OUT/fillxe2.paco"
+"$ACO" --builtin copy_bytes --gfx xe2 -o "$OUT/copyxe2.paco"
 rm -f "$OUT/fill86.paco" "$OUT/copy86.paco" "$OUT/plane86.paco" "$OUT/fill120.paco" "$OUT/copy120.paco" "$OUT/plane120.paco"
 if grep -q /libnak.a "$ACOBUILD/mesa.libs"; then # else the bundle leaves Nvidia cards alone
     "$ACO" --builtin fill_buffer --gfx sm86 -o "$OUT/fill86.paco"
@@ -64,6 +66,7 @@ for name, file in [("kPolarisFillPaco", "fill.paco"), ("kPolarisCopyPaco", "copy
                    ("kNavi3FillPaco", "fill11.paco"), ("kNavi3CopyPaco", "copy11.paco"),
                    ("kNavi33FillPaco", "fill1102.paco"), ("kNavi33CopyPaco", "copy1102.paco"),
                    ("kNavi4FillPaco", "fill12.paco"), ("kNavi4CopyPaco", "copy12.paco"),
+                   ("kIntelFillPaco", "fillxe2.paco"), ("kIntelCopyPaco", "copyxe2.paco"),
                    ("kNvidiaFillPaco", "fill86.paco"), ("kNvidiaCopyPaco", "copy86.paco"),
                    ("kNvidiaPlanePaco", "plane86.paco"),
                    ("kBlackwellFillPaco", "fill120.paco"), ("kBlackwellCopyPaco", "copy120.paco"),

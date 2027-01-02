@@ -68,6 +68,9 @@ The patch adds these environment variables:
   On an RTX 4080 SUPER, Qwen4 35B A3B UD-IQ2_XXS (with `GGML_METAL_FUSE_SMALL=1`) writes 106.2 tokens per second: 93.8 without the
   kernels for the experts (`GGML_METAL_NVIDIA_EXPERTS=0`), and 87.8 if Q8_0's matrices of few but long rows aren't shared by more
   SIMD-groups either (`GGML_METAL_NVIDIA_WIDE=0`).
+- `GGML_METAL_INTEL=1`: with `GGML_METAL_SIMDGROUP_MM=1`, multiply every quantized type with the matrix units of Intel's cards from
+  Battlemage on, in `nvidia.metal` too, also the experts of a mixture, and use its matrix-vector kernels for Q4_K, Q5_K, Q6_K, Q8_0,
+  IQ4_XS and IQ4_NL, in a form that needs fewer registers.
 - `GGML_METAL_NVIDIA_AHEAD=<n>`: with `GGML_METAL_NVIDIA=1`, Q8_0's matrix-vector kernel asks for the weights of 2 or 4 steps
   before it waits for the first. With 4, Llama 3.2 1B Q8_0 on an RTX PRO 6000 writes 434 tokens per second instead of 414. The
   same made Q4_K and Q6_K slower there.

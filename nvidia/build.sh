@@ -13,7 +13,7 @@ case ${1:-} in linux | malum | pi5 | mac) mode=$1; shift ;; esac
 out=${1:-"$here/../build/windfall-nvidia"}
 mkdir -p "$(dirname "$out")"
 # Instructions that the Pi 5 and the Altra lack are emulated by their hosts, but not on the card's memory: no stlur, ldapur, eor3.
-set -- -std=c++20 -O2 -Wall -Wextra -I"$here/../include" -I"$here/../amdgpu" -I"$here/../displays" "$here/gsp.cpp" "$here/compute.cpp" "$here/display.cpp" "$here/../displays/card.cpp" "$here/../displays/screen.cpp" "$here/../displays/mirror.cpp" "$here/../displays/screens.cpp" "$here/../displays/host_monitors.cpp" "$here/../displays/second_screen.cpp" "$here/../displays/desktop.cpp" "$here/sensors.cpp" "$here/video.cpp" "$here/video_test.cpp" "$here/video_service.cpp" "$here/shared_test.cpp" "$here/windfall_nvidia.cpp" -o "$out"
+set -- -std=c++20 -O2 -Wall -Wextra -I"$here/../include" -I"$here/../amdgpu" -I"$here/../displays" "$here/gsp.cpp" "$here/compute.cpp" "$here/display.cpp" "$here/../displays/card.cpp" "$here/../displays/screen.cpp" "$here/../displays/mirror.cpp" "$here/../displays/screens.cpp" "$here/../displays/host_monitors.cpp" "$here/../displays/second_screen.cpp" "$here/../displays/desktop.cpp" "$here/sensors.cpp" "$here/video.cpp" "$here/video_test.cpp" "$here/../video/service.cpp" "$here/shared_test.cpp" "$here/windfall_nvidia.cpp" -o "$out"
 if [ "$mode" = malum ]; then
     "${ZIG:?set ZIG to zig}" c++ -target aarch64-macos.15.0 -mcpu=apple_m1-rcpc_immo-sha3 -DWINDFALL_MALUM "$@" "$here/../amdgpu/IOKit.tbd"
 elif [ "$mode" = pi5 ]; then

@@ -62,6 +62,7 @@ Boolean CFStringGetCString(CFStringRef, char *, CFIndex, CFStringEncoding);
 @property (readonly) const char *UTF8String;
 @property (readonly) NSUInteger length;
 @property (readonly) NSString *stringByDeletingLastPathComponent;
+- (NSString *)stringByAppendingString:(NSString *)s;
 - (NSString *)stringByAppendingPathComponent:(NSString *)name;
 - (BOOL)hasPrefix:(NSString *)s;
 - (BOOL)hasSuffix:(NSString *)s;

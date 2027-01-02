@@ -58,10 +58,11 @@
 #include <string.h>
 
 #include "host_changes.h"
-#include "kernels.h" /* kPolaris*Paco, kNavi*Paco, kNvidia*Paco, kBlackwell*Paco: PACO files (amdgpu/paco.h) */
+#include "kernels.h" /* kPolaris*Paco, kNavi*Paco, kNvidia*Paco, kBlackwell*Paco, kIntel*Paco: PACO files (amdgpu/paco.h) */
 #include "windfall_gfx10_pm4.h"
 #include "paco.h"
 #include "paco_nvidia.h"
+#include "paco_xe2.h"
 #include "air2nir.h"
 #include "paco_cache.h"
 #include "paco_compile.h"
@@ -220,6 +221,8 @@ static struct {
     int gfx12;                /* WF_CAP_GFX12: Navi 48 */
     int nvidia;               /* WF_CAP_NVIDIA: a GA10x or GB20x card, whose commands and launches differ (paco_nvidia.h) */
     int blackwell;            /* WF_CAP_NVIDIA_BLACKWELL: a GB20x card */
+    int intel;                /* WF_CAP_INTEL: a Battlemage card, with commands and launches of its own (paco_xe2.h) */
+    uint32_t cores;           /* its Xe cores, or more */
     int ada;                  /* an AD10x card, by its PCI ID: to the code it is a GA10x */
     uint32_t abi, caps;       /* windfall_abi.h: WF_ABI_VERSION, WF_CAP_* (0 with a kernel before ABI 1) */
     char model[64];           /* the accelerator's model property */
@@ -766,7 +769,7 @@ static int gpu_wait_inner(uint32_t fence) {
     }
     /* The kernel's WAIT polls every 50 us for 2 ms and then sleeps in 1 ms steps, which
      * oversleeps on long command buffers. The fence word lives in gfx-init's area at the top
-     * of the aperture (writeback + 192, amdgpu/gfx8.cpp), which this process
+     * of the aperture (writeback + 192, amdgpu/gfx8.cpp; intel/share.cpp), which this process
      * has mapped, so spin on it here; it is only trusted once it has matched what WAIT
      * returned. WINDFALL_POLL=0 turns this off. */
     if (gPoll < 0) {
@@ -831,7 +834,7 @@ static int gpu_idle(void) {
 static void vram_read_begin(void) {
     static int on = -1;
     if (on < 0) on = !getenv("WINDFALL_HDP") || atoi(getenv("WINDFALL_HDP"));
-    if (!on || !gSubmitted || gPol.nvidia) return; /* Nvidia's window into VRAM has no such cache */
+    if (!on || !gSubmitted || gPol.nvidia || gPol.intel) return; /* their windows into VRAM have no such cache */
     const uint64_t w[2] = {gCompleted, 1000};
     uint64_t last = 0;
     uint32_t n = 1;
@@ -855,14 +858,31 @@ static struct {
 } gBatch;
 
 static inline void ib_emit(uint32_t v) { gBatch.dw[gBatch.n++] = v; }
-/* The kernel's ring takes AMD's indirect buffers in units of 8 dwords, Nvidia's in any length */
+/* The kernel's ring takes AMD's indirect buffers in units of 8 dwords, Nvidia's in any length. Intel's end with a command. */
 static void ib_pad(void) {
+    if (gPol.intel) { /* at most kListPrefix dwords, which batch_reserve_commands keeps free */
+        paco_xe2_wait(gBatch.dw + gBatch.n);
+        gBatch.n += PACO_XE2_WAIT_DWORDS;
+        ib_emit(0xau << 23); /* MI_BATCH_BUFFER_END */
+        if (gBatch.n & 1) ib_emit(0);
+        return;
+    }
     while (gBatch.n & 7 && !gPol.nvidia) ib_emit(pm4_type3(PM4_NOP, 0x3fff));
 }
 /* End of pipe: event, then (dataSel 1) value or (3) the 64-bit GPU clock at mc. gfx8Actions: EVENT_WRITE_EOP's cache bits */
 static void ib_end_of_pipe(uint32_t event, uint32_t gfx8Actions, uint32_t dataSel, uint64_t mc, uint32_t value) {
     if (gPol.nvidia) { /* timestamps (dataSel 3) are off: see ts_mode */
         gBatch.n += wf_nv_fence(gBatch.dw + gBatch.n, mc, value);
+        return;
+    }
+    if (gPol.intel) { /* as above; the 32 bits behind value become 0. dataSel 3: Write Timestamp */
+        uint32_t *w = gBatch.dw + gBatch.n;
+        paco_xe2_wait(w); /* a write doesn't wait for a walker by itself: each kernel's time was that of the one before it */
+        gBatch.n += PACO_XE2_WAIT_DWORDS;
+        paco_xe2_wait(w += PACO_XE2_WAIT_DWORDS);
+        w[1] |= (dataSel == 3 ? 3u : 1u) << 14 | 1u << 7; /* Post Sync Operation: Write Immediate Data, Pipe Control Flush */
+        w[2] = (uint32_t)mc, w[3] = (uint32_t)(mc >> 32), w[4] = value;
+        gBatch.n += PACO_XE2_WAIT_DWORDS;
         return;
     }
     if (gPol.gfx10) {
@@ -1016,8 +1036,9 @@ static void print_prof(void) {
 }
 /* WINDFALL_PROFILE=gpu (gpu-sizes: each size of grid by itself): GPU timestamps (EVENT_WRITE_EOP, BOTTOM_OF_PIPE_TS, 64-bit GPU
  * clock) after every dispatch of a batch, so a kernel's time is measured inside the batch it
- * normally runs in, without a submission per operation. The clock is the reference: 27 MHz, Navi 100 MHz. */
-enum { kTsMax = 512, kTsHz = 27000000, kTsHzGfx10 = 100000000 };
+ * normally runs in, without a submission per operation. The clock is the reference: 27 MHz, Navi 100 MHz, Battlemage 19.2 MHz. */
+enum { kTsMax = 512, kTsHz = 27000000, kTsHzGfx10 = 100000000, kTsHzIntel = 19200000 };
+static double ts_hz(void) { return gPol.intel ? kTsHzIntel : gPol.gfx10 ? kTsHzGfx10 : kTsHz; }
 static int gTsMode = -1;
 static struct {
     uint32_t n;
@@ -1031,7 +1052,7 @@ static int ts_mode(void) {
     if (gTsMode < 0) {
         const char *e = getenv("WINDFALL_PROFILE");
         gTsSizes = e && !strcmp(e, "gpu-sizes");
-        gTsMode = e && (gTsSizes || !strcmp(e, "gpu")) && !gPol.nvidia; /* not written for Nvidia yet */
+        gTsMode = e && (gTsSizes || !strcmp(e, "gpu")) && !gPol.nvidia; /* not written for those yet */
     }
     return gTsMode;
 }
@@ -1099,7 +1120,7 @@ static int log_mode(void) {
     if (on < 0) {
         const char *e = getenv("WINDFALL_PROFILE");
         if (e && !strcmp(e, "submits") && !gHost.checked) return 0; /* not open yet */
-        on = e && !strcmp(e, "submits") && !gPol.nvidia;
+        on = e && !strcmp(e, "submits") && !gPol.nvidia && !gPol.intel;
         if (on) gLog = calloc(kLogMax, sizeof *gLog);
         on = gLog != NULL;
         if (on) {
@@ -1135,7 +1156,7 @@ static void log_submit(void) { /* right before gpu_submit */
 }
 static void print_log(void) {
     gpu_wait_idle();
-    const double hz = gPol.gfx10 ? kTsHzGfx10 : kTsHz;
+    const double hz = ts_hz();
     for (int i = 0; i < gSlots; ++i) log_read(i);
     const uint32_t n = gLogCount < kLogMax ? gLogCount : kLogMax, from = gLogCount - n;
     double lag = 1e300, busy = 0, idle = 0;
@@ -1175,7 +1196,7 @@ static void ts_batch_done(void) {
             char name[200];
             const uint32_t *g = gTs.groups[i];
             if (gTsSizes) snprintf(name, sizeof name, "%.150s %ux%ux%u", gTs.name[i], g[0], g[1], g[2]);
-            prof_add(gTsSizes ? name : gTs.name[i], (double)(t[i + 1] - t[i]) / (gPol.gfx10 ? kTsHzGfx10 : kTsHz));
+            prof_add(gTsSizes ? name : gTs.name[i], (double)(t[i + 1] - t[i]) / ts_hz());
         }
     gTs.n = 0;
 }
@@ -1274,6 +1295,7 @@ static uint32_t host_list(const uint32_t *ib, uint32_t dwords, uint64_t *mc) {
  * rounded to 256 bytes), and dwords of commands. */
 static int batch_reserve_commands(uint64_t arenaBytes, uint64_t dwords) {
     if (count_mode()) dwords += kCountDwords;
+    if (gPol.intel) dwords += 3 * PACO_XE2_WAIT_DWORDS; /* the fence at the batch's end */
     if (!gBatch.n && !gBatch.arena) {
         slot_ready(); /* a fresh batch: its slot's last submission must be done */
         log_read(gSlot);
@@ -1325,26 +1347,31 @@ static int gDispatchConcurrent;
 typedef struct {
     uint32_t texture[PACO_TEXTURE_SLOTS][PACO_TEXTURE_BYTES / 4];
     uint32_t sampler[PACO_SAMPLER_SLOTS][PACO_SAMPLER_BYTES / 4];
-    const uint16_t *inlinePlace; /* Nvidia: where the kernel's constexpr samplers are in the card's table */
+    const uint16_t *inlinePlace; /* Nvidia and Intel: where the kernel's constexpr samplers are in the card's table */
     uint32_t inlineCount;
 } WfImages;
-/* What a dispatch's binding table takes on an Nvidia card */
-static uint32_t nvidia_table_bytes(const struct paco_header *h, const WfImages *images) {
+/* What a dispatch's binding table takes on an Nvidia or Intel card */
+static uint32_t whole_table_bytes(const struct paco_header *h, const WfImages *images) {
     return images ? paco_table_bytes(h) + images->inlineCount * PACO_SAMPLER_BYTES : paco_buffer_slots(h) * PACO_TABLE_ENTRY_BYTES;
 }
 
-/* --- Nvidia: textures and samplers. Shaders find them by their places in two tables in VRAM (paco_texture.h), which this
+/* --- Nvidia and Intel: textures and samplers. Shaders find them by their places in two tables in VRAM (paco_texture.h), which this
  * process makes when it opens the card. A texture keeps its places until it is freed, which is after every command buffer
  * that uses it; samplers with the same settings share one, for good.
+ * Intel: both tables are parts of one heap of states (paco_xe2.h), which shaders find by their byte offsets. A texture's state takes
+ * two places, a sampler's half of one. The scratch memory's is there too.
  * AMD: the first table only, and only for textures in argument buffers: a place holds a texture's descriptor. --- */
-enum { kHeaders = 1u << 16, kNvSamplersAt = kHeaders * WF_NV_HEADER_BYTES, kNvTablesBytes = kNvSamplersAt + WF_NV_MAX_SAMPLERS * WF_NV_HEADER_BYTES };
+enum { kIntelHeaders = 1u << 17, kHeaders = 1u << 16, kNvSamplersAt = kHeaders * WF_NV_HEADER_BYTES, kNvTablesBytes = kNvSamplersAt + WF_NV_MAX_SAMPLERS * WF_NV_HEADER_BYTES };
 static struct {
     os_unfair_lock lock;
     uint64_t at; /* VRAM offset of the texture headers, then the samplers; 0: not made yet */
     uint32_t next, samplers;
-    uint8_t used[kHeaders];
+    uint8_t used[kIntelHeaders];
     uint32_t sampler[WF_NV_MAX_SAMPLERS][WF_NV_HEADER_BYTES / 4];
 } gTables = {.lock = OS_UNFAIR_LOCK_INIT};
+static uint32_t header_places(void) { return gPol.intel ? kIntelHeaders : kHeaders; }
+static uint64_t samplers_at(void) { return gTables.at + (uint64_t)header_places() * WF_NV_HEADER_BYTES; }
+static int own_samplers(void) { return gPol.nvidia || gPol.intel; } /* in a table, not in the kernel's binding table */
 static void nv_write(uint64_t at, const uint32_t *headers, uint32_t count) {
     for (uint32_t i = 0; i < count * WF_NV_HEADER_BYTES / 4; ++i) *vram32(at + 4u * i) = headers[i];
     vram_barrier();
@@ -1353,9 +1380,20 @@ static int tables_locked(void) {
     static const uint32_t kNone[WF_NV_HEADER_BYTES / 4];
     uint64_t at = 0;
     if (gTables.at) return 1;
-    if (!heap_alloc(gPol.nvidia ? kNvTablesBytes : kNvSamplersAt, &at)) {
+    if (!heap_alloc(gPol.nvidia ? kNvTablesBytes : gPol.intel ? kNvTablesBytes - kNvSamplersAt + kIntelHeaders * WF_NV_HEADER_BYTES : kNvSamplersAt, &at)) {
         fprintf(stderr, "WindfallMetal: out of VRAM for the texture tables\n");
         return 0;
+    }
+    if (gPol.intel) {
+        enum { kFirst = PACO_XE2_FIRST_STATE / WF_NV_HEADER_BYTES };
+        uint32_t states[PACO_XE2_FIRST_STATE / 4] = {0};
+        paco_xe_null_state(states);
+        paco_xe2_borders(states + PACO_XE2_BORDERS / 4);
+        nv_write(at, states, kFirst);
+        memset(gTables.used, 1, kFirst);
+        gTables.next = kFirst;
+        __atomic_store_n(&gTables.at, at, __ATOMIC_RELEASE);
+        return 1;
     }
     /* the first places are what shaders get where nothing is bound, and for unfiltered reads */
     nv_write(at, kNone, 1);
@@ -1368,15 +1406,16 @@ static int tables_locked(void) {
     __atomic_store_n(&gTables.at, at, __ATOMIC_RELEASE);
     return 1;
 }
-/* Places for a view's headers, which follow each other; 0 if there is no room. */
+/* Places for a view's headers, which follow each other; 0 if there is no room. On Intel count is even, and so is the first. */
 static uint32_t headers_put(const uint32_t (*headers)[WF_NV_HEADER_BYTES / 4], uint32_t count) {
     uint32_t place = 0;
     os_unfair_lock_lock(&gTables.lock);
     if (tables_locked()) {
+        const uint32_t places = header_places();
         uint32_t i = gTables.next, run = 0;
-        for (uint32_t tried = 0; tried < kHeaders + count && run < count; ++tried, ++i) {
-            if (i >= kHeaders) i = 1, run = 0;
-            run = gTables.used[i] ? 0 : run + 1;
+        for (uint32_t tried = 0; tried < places + count && run < count; ++tried, ++i) {
+            if (i >= places) i = 1, run = 0;
+            run = gTables.used[i] || (gPol.intel && !run && i & 1) ? 0 : run + 1;
         }
         if (run == count) {
             place = i - count;
@@ -1384,7 +1423,7 @@ static uint32_t headers_put(const uint32_t (*headers)[WF_NV_HEADER_BYTES / 4], u
             gTables.next = i;
             nv_write(gTables.at + (uint64_t)place * WF_NV_HEADER_BYTES, headers[0], count);
         } else {
-            fprintf(stderr, "WindfallMetal: more than %d textures and views at once\n", kHeaders);
+            fprintf(stderr, "WindfallMetal: more than %d textures and views at once\n", places / (gPol.intel ? 4 : 1));
         }
     }
     os_unfair_lock_unlock(&gTables.lock);
@@ -1395,7 +1434,7 @@ static void headers_free(uint32_t place, uint32_t count) {
     memset(gTables.used + place, 0, count);
     os_unfair_lock_unlock(&gTables.lock);
 }
-/* A sampler's place, new if no other one has the same header. */
+/* A sampler's place, new if no other one has the same header (Intel: state, with zeros behind it). */
 static uint32_t nv_sampler_place(const uint32_t header[WF_NV_HEADER_BYTES / 4]) {
     uint32_t place = 0;
     os_unfair_lock_lock(&gTables.lock);
@@ -1406,12 +1445,17 @@ static uint32_t nv_sampler_place(const uint32_t header[WF_NV_HEADER_BYTES / 4]) 
             place = 0;
         } else if (place == gTables.samplers) {
             memcpy(gTables.sampler[place], header, WF_NV_HEADER_BYTES);
-            nv_write(gTables.at + kNvSamplersAt + (uint64_t)place * WF_NV_HEADER_BYTES, header, 1);
+            nv_write(samplers_at() + (uint64_t)place * WF_NV_HEADER_BYTES, header, 1);
             ++gTables.samplers;
         }
     }
     os_unfair_lock_unlock(&gTables.lock);
     return place;
+}
+/* What a binding table holds for it */
+static void sampler_entry(uint32_t place, uint32_t entry[4]) {
+    paco_nv_sampler_entry(place, entry);
+    if (gPol.intel) entry[0] = (kIntelHeaders + place) * WF_NV_HEADER_BYTES;
 }
 /* debug: WINDFALL_FULLSYNC: L2 too, every dispatch, and none overlaps another. */
 static int full_sync(void) {
@@ -1440,6 +1484,12 @@ static struct paco_nv_grid nvidia_grid(const struct paco_header *h, const uint32
     g.spread = spread_limit();
     return g;
 }
+static struct paco_xe2_grid intel_grid(const uint32_t groups[3], const uint32_t partial[3]) {
+    struct paco_xe2_grid g;
+    memcpy(g.groups, groups, sizeof g.groups);
+    memcpy(g.partial, partial, sizeof g.partial);
+    return g;
+}
 /* How many parts a dispatch goes in: GFX12 counts threadgroups in y and z in 16 bits. */
 static uint32_t group_parts(uint32_t groups) {
     return gPol.gfx12 && groups > PACO_GFX12_MAX_GROUPS ? (groups - 1) / PACO_GFX12_MAX_GROUPS + 1 : 1;
@@ -1447,6 +1497,12 @@ static uint32_t group_parts(uint32_t groups) {
 /* batch_reserve for a batch_dispatch with these arguments and dataBytes of other arena data */
 static int batch_reserve_dispatch(const struct paco_header *h, const WfImages *images, const uint32_t groups[3],
                                   const uint32_t partial[3], uint64_t dataBytes) {
+    if (gPol.intel) {
+        const struct paco_xe2_grid g = intel_grid(groups, partial);
+        const uint32_t launches = paco_xe2_launches(&g);
+        return batch_reserve_commands(dataBytes + launches * arena_need(sizeof(struct paco_nv_args) + whole_table_bytes(h, images)),
+                                      PACO_XE2_SETUP_DWORDS + 7 * PACO_XE2_WAIT_DWORDS + launches * PACO_XE2_WALKER_DWORDS);
+    }
     if (!gPol.nvidia) {
         const uint64_t more = ((uint64_t)group_parts(groups[1]) * group_parts(groups[2]) - 1) * 32u; /* the other parts */
         if (96 + more + kListPrefix > kIbBytes / 4) {
@@ -1458,7 +1514,7 @@ static int batch_reserve_dispatch(const struct paco_header *h, const WfImages *i
     }
     const struct paco_nv_grid g = nvidia_grid(h, groups, partial);
     const uint64_t launches = paco_nv_launches(&g);
-    const uint64_t arena = dataBytes + launches * paco_nv_block_bytes(h->gfx, nvidia_table_bytes(h, images));
+    const uint64_t arena = dataBytes + launches * paco_nv_block_bytes(h->gfx, whole_table_bytes(h, images));
     const uint64_t dwords = launches * WF_NV_LAUNCH_DWORDS + WF_NV_BARRIER_DWORDS + WF_NV_TABLES_DWORDS + WF_NV_SCRATCH_DWORDS + 3 * WF_NV_FENCE_DWORDS;
     if (arena > kArenaBytes || dwords + kListPrefix > kIbBytes / 4) {
         fprintf(stderr, "[WindfallMetal] a grid of %ux%ux%u threadgroups takes too many launches\n", groups[0], groups[1], groups[2]);
@@ -1471,6 +1527,7 @@ static int batch_reserve_dispatch(const struct paco_header *h, const WfImages *i
 static struct {
     uint64_t offset, bytes;
     uint32_t waveBytes, waves;
+    uint32_t place; /* Intel: of its state */
 } gScratch;
 /* 0: the kernel doesn't say */
 static uint64_t pci_device(void) {
@@ -1507,7 +1564,9 @@ static uint32_t scratch_most_waves(void) {
  * Before GFX11 all of them share the waves. */
 static uint32_t scratch_engines(void) { return gPol.nvidia ? nvidia_pairs() : gPol.gfx12 ? 4 : gPol.gfx11 ? 6 : 1; }
 /* Room for kernels that need waveBytes per wave. Not under gpuLock. */
+static int intel_scratch_reserve(uint32_t threadBytes);
 static int scratch_reserve(uint32_t waveBytes) {
+    if (gPol.intel) return intel_scratch_reserve(waveBytes);
     const uint32_t kMinWaves = gPol.gfx12 || gPol.gfx11 ? 32 : 256, kMaxWaves = scratch_most_waves();
     static const uint64_t kBudget = 256u << 20;
     if (waveBytes <= gScratch.waveBytes) return 1;
@@ -1532,6 +1591,36 @@ static int scratch_reserve(uint32_t waveBytes) {
     if (oldBytes) {
         gpu_wait_idle(); /* kernels that still run use it */
         heap_free(old, oldBytes);
+    }
+    return 1;
+}
+/* A part for each thread that the card can have at once, of a power of two */
+static int intel_scratch_reserve(uint32_t threadBytes) {
+    if (threadBytes <= gScratch.waveBytes) return 1;
+    if (threadBytes > 256u << 10) return 0;
+    uint32_t each = 1024;
+    while (each < threadBytes) each *= 2;
+    const uint64_t bytes = (uint64_t)each * PACO_XE2_SCRATCH_THREADS, old = gScratch.offset, oldBytes = gScratch.bytes;
+    const uint32_t oldPlace = gScratch.place;
+    uint32_t state[PACO_XE2_SURFACE_DWORDS], place;
+    uint64_t offset;
+    int high;
+    if (!heap_alloc_any(bytes, 1, &offset, &high)) return 0;
+    paco_xe2_scratch(state, vram_mc(offset), each, PACO_XE2_CACHED);
+    if (!(place = headers_put((const uint32_t (*)[WF_NV_HEADER_BYTES / 4])(const void *)state, 2))) {
+        heap_free(offset, bytes);
+        return 0;
+    }
+    os_unfair_lock_lock(&gPol.gpuLock);
+    gScratch.offset = offset;
+    gScratch.bytes = bytes;
+    gScratch.waveBytes = each;
+    gScratch.place = place;
+    os_unfair_lock_unlock(&gPol.gpuLock);
+    if (oldBytes) {
+        gpu_wait_idle(); /* kernels that still run use it */
+        heap_free(old, oldBytes);
+        headers_free(oldPlace, 2);
     }
     return 1;
 }
@@ -1632,6 +1721,51 @@ static uint64_t batch_launch(uint64_t code, const struct paco_header *h, const u
     }
     return table;
 }
+/* batch_dispatch on an Intel card. Returns the first launch's binding table. */
+static uint64_t intel_launch(uint64_t code, const struct paco_header *h, const uint32_t *entries, uint32_t tableBytes, int textures,
+                             const uint32_t groups[3], const uint32_t partial[3]) {
+    enum { kThreadsPerCore = 64 };
+    static uint64_t heap;        /* where the batch's kernels are named from: 4 GiB */
+    static uint32_t scratchSet;  /* the scratch memory's state that it has set */
+    static int texturesStale;    /* what the cards' texture caches hold can be older than what launches before the last wait wrote */
+    const struct paco_xe2_grid g = intel_grid(groups, partial);
+    const int first = !gBatch.dispatches++;
+    const int setup = first || code < heap || code + h->code_dw * 4ull + kAlign > heap + (1ull << 32) ||
+                      (h->scratch_bytes_per_wave && scratchSet != gScratch.place);
+    uint32_t *const w = gBatch.dw;
+    if (setup) { /* it waits for what came before; the kernel's job has dropped all caches before the batch */
+        heap = code & ~((1ull << 31) - 1);
+        scratchSet = h->scratch_bytes_per_wave ? gScratch.place : first ? 0 : scratchSet;
+        paco_xe2_setup(w + gBatch.n, heap, vram_mc(gTables.at), scratchSet * WF_NV_HEADER_BYTES, kThreadsPerCore * gPol.cores, PACO_XE2_CACHED);
+        gBatch.n += PACO_XE2_SETUP_DWORDS;
+        texturesStale = 0;
+    } else if (!gDispatchConcurrent || full_sync()) {
+        static int next = -1; /* WINDFALL_XE_BARRIER=0: PIPE_CONTROL (A/B) */
+        if (next < 0) next = !getenv("WINDFALL_XE_BARRIER") || atoi(getenv("WINDFALL_XE_BARRIER"));
+        (next ? paco_xe2_next : paco_xe2_wait)(w + gBatch.n);
+        gBatch.n += PACO_XE2_WAIT_DWORDS;
+        texturesStale = 1;
+    }
+    if ((setup && !first) || (texturesStale && textures)) { /* after the wait, which writes back what they must read */
+        paco_xe2_wait(w + gBatch.n);
+        w[gBatch.n + 1] |= 1u << 11 | 1u << 10 | 1u << 3 | 1u << 2; /* Instruction, Texture, Constant and State Cache Invalidate */
+        gBatch.n += PACO_XE2_WAIT_DWORDS;
+        texturesStale = 0;
+    }
+    uint64_t table = 0;
+    for (uint32_t i = 0, n = paco_xe2_launches(&g); i < n; ++i) {
+        const struct paco_xe2_launch l = paco_xe2_part(&g, h, i);
+        uint8_t block[sizeof(struct paco_nv_args) + PACO_TABLE_MAX_BYTES + PACO_MAX_INLINE_SAMPLERS * PACO_SAMPLER_BYTES];
+        const struct paco_nv_args a = paco_xe2_args(&g, &l, h, code);
+        memcpy(block, &a, sizeof a);
+        memcpy(block + sizeof a, entries, tableBytes);
+        const uint64_t at = arena_put(block, sizeof a + tableBytes);
+        paco_xe2_walker(w + gBatch.n, h, &l, (uint32_t)(code - heap), at, kThreadsPerCore, PACO_XE2_CACHED);
+        gBatch.n += PACO_XE2_WALKER_DWORDS;
+        if (!table) table = at + sizeof a;
+    }
+    return table;
+}
 static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h, const WfBinding table[PACO_TABLE_SLOTS],
                                const WfImages *images, const uint32_t groups[3], const uint32_t partial[3]) {
     /* only the slots the kernel declares (up to the highest): every byte goes through the BAR */
@@ -1652,8 +1786,14 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
         if (h->sampler_mask & (1u << s))
             memcpy((uint8_t *)entries + paco_sampler_offset(h, s), images->sampler[s], PACO_SAMPLER_BYTES);
     for (uint32_t i = 0; images && i < images->inlineCount; ++i)
-        paco_nv_sampler_entry(images->inlinePlace[i], entries + (paco_table_bytes(h) + i * PACO_SAMPLER_BYTES) / 4);
-    if (gPol.nvidia) return batch_launch(codeOffset, h, entries, nvidia_table_bytes(h, images), groups, partial);
+        sampler_entry(images->inlinePlace[i], entries + (paco_table_bytes(h) + i * PACO_SAMPLER_BYTES) / 4);
+    if (gPol.intel) {
+        if (!gBatch.dispatches) ts_batch_start();
+        const uint64_t at = intel_launch(vram_mc(codeOffset), h, entries, whole_table_bytes(h, images), images != NULL, groups, partial);
+        gpu_ts_after_dispatch(groups);
+        return at;
+    }
+    if (gPol.nvidia) return batch_launch(codeOffset, h, entries, whole_table_bytes(h, images), groups, partial);
     const uint64_t tableMc = arena_put(entries, images ? paco_table_bytes(h) : slots * PACO_TABLE_ENTRY_BYTES);
     if (!gHostLists) vram_barrier();
     const int first = !gBatch.dispatches;
@@ -2007,7 +2147,7 @@ static kern_return_t host_window_open(uint64_t *in) {
  * for its writes (CP_SYNC, write confirm); the others don't. For copies
  * across PCIe, whose 4-byte shader stores make small transactions. */
 static int batch_cp_dma(uint64_t dst, uint64_t src, uint64_t length, int tcl2) {
-    if (gPol.nvidia) return batch_copy_mc(dst, dst + length, src, src + length, length); /* no such packet */
+    if (gPol.nvidia || gPol.intel) return batch_copy_mc(dst, dst + length, src, src + length, length); /* no such packet */
     const uint64_t piece = 1u << 20;
     for (uint64_t done = 0; done < length;) {
         const uint64_t n = length - done < piece ? length - done : piece;
@@ -2140,7 +2280,7 @@ static void host_open(void) {
     }
     mib = in >> 20;
     const uint64_t lists = (uint64_t)gSlots * (kIbBytes + kArenaBytes + (gPol.nvidia ? kInlineHeads : 0));
-    const int hostLists = gHost.coherent && in >= lists + 6ull * (kIbBytes + kArenaBytes) && !nv_check_on() && (!gPol.nvidia || gPol.caps & WF_CAP_CHANNELS) &&
+    const int hostLists = gHost.coherent && !gPol.intel && in >= lists + 6ull * (kIbBytes + kArenaBytes) && !nv_check_on() && (!gPol.nvidia || gPol.caps & WF_CAP_CHANNELS) &&
                           (!getenv("WINDFALL_HOST_LISTS") || atoi(getenv("WINDFALL_HOST_LISTS")));
     gHost.bytes = in - 4096 - (hostLists ? lists : 0); /* then a page with the completion marker, and the lists */
     /* the kernel keeps host regions between clients: a marker left by an
@@ -2201,7 +2341,7 @@ static void host_open(void) {
         return;
     }
     gHost.checked = 1;
-    if ((gHost.coherent || gPol.nvidia) && (!getenv("WINDFALL_HOST_FENCE") || atoi(getenv("WINDFALL_HOST_FENCE")))) {
+    if ((gHost.coherent || gPol.nvidia || gPol.intel) && (!getenv("WINDFALL_HOST_FENCE") || atoi(getenv("WINDFALL_HOST_FENCE")))) {
         const uint32_t zero[2] = {0, 0}; /* the last process's number may still be there */
         host_write(gHost.bytes + kHostFenceAt, zero, sizeof zero);
         gHostFenceOn = 1;
@@ -2233,7 +2373,7 @@ static int wf_open(io_service_t service) {
     uint64_t info[9] = {0};
     uint32_t n = 9;
     if (IOConnectCallScalarMethod(gPol.conn, WF_SEL_INFO, NULL, 0, info, &n) != KERN_SUCCESS ||
-        (!info[0] && !(n >= 9 && info[8] & WF_CAP_NVIDIA))) {
+        (!info[0] && !(n >= 9 && info[8] & (WF_CAP_NVIDIA | WF_CAP_INTEL)))) {
         wf_log("the GPU is not running; run 'sudo windfall-amdgpu gfx-init' first");
         IOServiceClose(gPol.conn);
         gPol.conn = 0;
@@ -2257,8 +2397,13 @@ static int wf_open(io_service_t service) {
     gPol.gfx12 = (gPol.caps & WF_CAP_GFX12) != 0;
     gPol.nvidia = (gPol.caps & WF_CAP_NVIDIA) != 0;
     gPol.blackwell = gPol.nvidia && gPol.caps & WF_CAP_NVIDIA_BLACKWELL;
+    gPol.intel = (gPol.caps & WF_CAP_INTEL) != 0;
+    if (gPol.intel) {
+        const uint64_t id = pci_device();
+        gPol.cores = id == 0xe20b ? 20 : id == 0xe20c ? 18 : 32; /* B580, B570, and the most that there are: the Pro B70's */
+    }
     gPol.ada = gPol.nvidia && !gPol.blackwell && pci_device() >= 0x2600 && pci_device() < 0x2900;
-    paco_set_gfx(gPacoGfx = gPol.blackwell ? PACO_SM120 : gPol.nvidia ? PACO_SM86 : gPol.gfx12 ? PACO_GFX12 : gPol.navi33 ? PACO_NAVI33 : gPol.gfx11 ? PACO_GFX11 : gPol.gfx10_1 ? PACO_GFX10_1 : gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
+    paco_set_gfx(gPacoGfx = gPol.intel ? PACO_XE2 : gPol.blackwell ? PACO_SM120 : gPol.nvidia ? PACO_SM86 : gPol.gfx12 ? PACO_GFX12 : gPol.navi33 ? PACO_NAVI33 : gPol.gfx11 ? PACO_GFX11 : gPol.gfx10_1 ? PACO_GFX10_1 : gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
     gPol.apertureBytes = size;
     gPol.vramBytes = info[1];
     gPol.fbMc = info[3];
@@ -2295,7 +2440,9 @@ static int wf_open(io_service_t service) {
         gAsyncSlots = gSlots > 1;
     }
     uint64_t code = gPol.priv + kCodeOffset;
-    if (gPol.blackwell ? !load_kernel(&gPol.fill, kBlackwellFillPaco, sizeof kBlackwellFillPaco / 4, &code) ||
+    if (gPol.intel ? !load_kernel(&gPol.fill, kIntelFillPaco, sizeof kIntelFillPaco / 4, &code) ||
+                         !load_kernel(&gPol.copy, kIntelCopyPaco, sizeof kIntelCopyPaco / 4, &code)
+        : gPol.blackwell ? !load_kernel(&gPol.fill, kBlackwellFillPaco, sizeof kBlackwellFillPaco / 4, &code) ||
                              !load_kernel(&gPol.copy, kBlackwellCopyPaco, sizeof kBlackwellCopyPaco / 4, &code) ||
                              !load_kernel(&gPol.plane, kBlackwellPlanePaco, sizeof kBlackwellPlanePaco / 4, &code)
         : gPol.nvidia ? !load_kernel(&gPol.fill, kNvidiaFillPaco, sizeof kNvidiaFillPaco / 4, &code) ||
@@ -2318,15 +2465,16 @@ static int wf_open(io_service_t service) {
     }
     vram_barrier();
     /* Nvidia: now, because an app's own buffers can fill the CPU's window into VRAM before its first texture, which is only
-     * 256 MiB in a Mac's dock. The tables can't go above it. Without them only textures fail. */
-    if (gPol.nvidia) {
+     * 256 MiB in a Mac's dock. The tables can't go above it. Without them only textures fail. Every launch on Intel names them. */
+    if (own_samplers()) {
         os_unfair_lock_lock(&gTables.lock);
-        tables_locked();
+        const int made = tables_locked();
         os_unfair_lock_unlock(&gTables.lock);
+        if (gPol.intel && !made) return 0;
     }
     gPol.service = service;
     IOObjectRetain(service);
-    snprintf(gPol.model, sizeof gPol.model, gPol.nvidia ? "NVIDIA Graphics" : "AMD Radeon Graphics");
+    snprintf(gPol.model, sizeof gPol.model, gPol.nvidia ? "NVIDIA Graphics" : gPol.intel ? "Intel Arc Graphics" : "AMD Radeon Graphics");
     CFTypeRef model = IORegistryEntryCreateCFProperty(service, CFSTR("model"), kCFAllocatorDefault, 0);
     if (model && CFGetTypeID(model) == CFStringGetTypeID())
         CFStringGetCString(model, gPol.model, sizeof gPol.model, kCFStringEncodingUTF8);
@@ -3128,7 +3276,7 @@ static WindfallBuffer *new_buffer(id device, NSUInteger length, NSUInteger optio
     struct paco_texture_layout _layout;
     struct paco_texture_view _view;
     uint32_t _desc[PACO_TEXTURE_BYTES / 4]; /* for the binding table */
-    uint32_t _place, _places;  /* Nvidia: its headers in the card's table; AMD: of _desc, once an argument buffer needs it */
+    uint32_t _place, _places;  /* Nvidia and Intel: its headers in the card's table; AMD: of _desc, once an argument buffer needs it */
     NSUInteger _options, _usage, _bytesPerRow; /* _bytesPerRow: of a texture on a buffer, else 0 */
     WindfallTexture *_parent;  /* a view's (retained) */
     NSUInteger _parentLevel, _parentSlice;
@@ -3165,6 +3313,14 @@ static BOOL texture_layout(MTLTextureDescriptor *desc, NSUInteger bytesPerRow, s
 /* Describes _view of the texture for shaders, once _buf, _base and _layout are set. */
 static BOOL texture_describe(WindfallTexture *t) {
     const uint64_t mc = vram_mc(t->_buf->_offset + t->_base);
+    if (gPol.intel) {
+        uint32_t states[PACO_XE_MAX_STATES][PACO_XE2_SURFACE_DWORDS];
+        const uint32_t places = 2 * paco_xe_texture_states(&t->_layout, &t->_view, mc, states);
+        if (!places || !(t->_place = headers_put((const uint32_t (*)[WF_NV_HEADER_BYTES / 4])(const void *)states, places))) return NO;
+        t->_places = places;
+        paco_nv_texture_entry(&t->_view, t->_place * WF_NV_HEADER_BYTES, t->_desc);
+        return YES;
+    }
     if (!gPol.nvidia) return paco_texture_descriptor(&t->_layout, &t->_view, mc, t->_desc);
     uint32_t headers[PACO_NV_MAX_HEADERS][8];
     const uint32_t n = paco_nv_texture_headers(&t->_layout, &t->_view, mc, headers);
@@ -3327,7 +3483,7 @@ static BOOL texture_cpu_copy(WindfallTexture *t, MTLRegion r, NSUInteger level, 
         return done;
     }
     /* whole rows go at once; the texels around a narrower region are read first and written back */
-    const BOOL whole = r.size.width == texture_size(t, level).width;
+    const BOOL whole = r.size.width == texture_size(t, level).width && !(gPol.intel && t->_layout.levels > 1); /* others lie beside it there */
     const NSUInteger maxRows = pitch < kStageBytes ? kStageBytes / pitch : 1;
     uint8_t *tmp = b->_host ? NULL : malloc((r.size.height < maxRows ? r.size.height : maxRows) * (uint64_t)pitch);
     if (!b->_host && !tmp) return NO;
@@ -3342,13 +3498,14 @@ static BOOL texture_cpu_copy(WindfallTexture *t, MTLRegion r, NSUInteger level, 
             const NSUInteger rows = r.size.height - y < maxRows ? r.size.height - y : maxRows;
             const uint64_t at = texture_at(t, slice + r.origin.z + z, level, 0, r.origin.y + y);
             uint8_t *texels = b->_host ? b->_host + at : tmp;
-            if (tmp && (!write || !whole)) ok = private_read(b, at, tmp, rows * (uint64_t)pitch);
+            const uint64_t span = (rows - 1) * (uint64_t)pitch + ((skip + rowBytes + 7) & ~7ull); /* the last row can be the texture's end */
+            if (tmp && (!write || !whole)) ok = private_read(b, at, tmp, span);
             for (NSUInteger i = 0; i < rows && ok; ++i) {
                 uint8_t *app = (uint8_t *)bytes + z * bytesPerImage + (y + i) * bytesPerRow, *row = texels + i * (uint64_t)pitch + skip;
                 if (write) memcpy(row, app, rowBytes);
                 else memcpy(app, row, rowBytes);
             }
-            if (tmp && write && ok) ok = private_write(b, at, tmp, rows * (uint64_t)pitch);
+            if (tmp && write && ok) ok = private_write(b, at, tmp, span);
             if (b->_managed && write) managed_dirty(b, at, at + (rows - 1) * (uint64_t)pitch + skip + rowBytes);
         }
     }
@@ -3410,6 +3567,7 @@ static BOOL texture_cpu_copy(WindfallTexture *t, MTLRegion r, NSUInteger level, 
 - (MTLResourceID)gpuResourceID {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     if (gPol.nvidia) return (MTLResourceID){_place};
+    if (gPol.intel) return (MTLResourceID){_desc[0]};
     os_unfair_lock_lock(&lock);
     if (!_place && (_place = headers_put((const uint32_t (*)[WF_NV_HEADER_BYTES / 4])_desc, 1))) _places = 1;
     const uint32_t place = _place;
@@ -3942,7 +4100,7 @@ typedef struct {
     BOOL loadsAddresses, storesAddresses; /* reads and writes buffers whose addresses it finds in memory: see WindfallUsed */
     BOOL textureHandles; /* uses textures it finds there */
     uint64_t codeOffset, codeBytes; /* heap allocation */
-    uint32_t inlineCount; /* Nvidia: constexpr samplers, and their places in the card's table */
+    uint32_t inlineCount; /* Nvidia and Intel: constexpr samplers, and their places in the card's table */
     uint16_t inlinePlace[PACO_MAX_INLINE_SAMPLERS];
 } WfVariant;
 
@@ -4121,7 +4279,7 @@ static const WfVariant *install_variant(WindfallComputePipeline *p, const struct
     if (tgLen) memcpy(v.tgLen, tgLen, sizeof v.tgLen);
     p->_tgMask = k->tg_mask;
     if (k->h.scratch_bytes_per_wave && !scratch_reserve(k->h.scratch_bytes_per_wave)) {
-        snprintf(err, errlen, "%s: no room for %u bytes of scratch per wave (VRAM, or more than 1 MiB on an Nvidia card)", p->_name, k->h.scratch_bytes_per_wave);
+        snprintf(err, errlen, "%s: no room for %u bytes of scratch per wave (VRAM, or more than 1 MiB on an Nvidia card, 256 KiB on an Intel one)", p->_name, k->h.scratch_bytes_per_wave);
     } else if (k->h.lds_bytes > kMaxLds) {
         snprintf(err, errlen, "%s uses %u bytes of threadgroup memory, more than %d", p->_name, k->h.lds_bytes,
                  kMaxLds);
@@ -4140,8 +4298,8 @@ static const WfVariant *install_variant(WindfallComputePipeline *p, const struct
         }
         p->_variants[p->_variantCount] = v;
         if (nv_check_on()) nv_check_add_code(v.codeOffset, (uint64_t)k->h.code_dw * 4u, k->code, p->_name);
-        wf_log("compiled %s for %ux%ux%u: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
-                    l[0], l[1], l[2], k->h.code_dw, k->h.num_sgprs, k->h.num_vgprs, k->h.lds_bytes,
+        wf_log("compiled %s for %ux%ux%u at 0x%llx: %u dwords, %u SGPRs, %u VGPRs, %u bytes LDS, %.1f ms", p->_name,
+                    l[0], l[1], l[2], (unsigned long long)vram_mc(v.codeOffset), k->h.code_dw, k->h.num_sgprs, k->h.num_vgprs, k->h.lds_bytes,
                     (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
         return &p->_variants[p->_variantCount++];
     }
@@ -4160,7 +4318,8 @@ static void dump_file(const char *path, const void *bytes, size_t n) {
  * wide: one has more than 4 GiB from where it is bound. */
 static const WfVariant *pipeline_variant(WindfallComputePipeline *p, const uint32_t local[3],
                                               const uint32_t *tgLenIn, uint32_t odd, uint32_t odd64, BOOL wide, char *err, size_t errlen) {
-    if (!gPol.nvidia) odd = odd64 = 0; /* AMD's code is the same for any offset */
+    if (!gPol.nvidia) odd64 = 0;
+    if (!gPol.nvidia && !gPol.intel) odd = 0; /* AMD's code is the same for any offset */
     os_unfair_lock_lock(&p->_lock);
     /* only the kernel's own threadgroup buffers matter, rounded as laid out */
     uint32_t tgLen[PACO_MAX_TG_BUFFERS] = {0};
@@ -4352,6 +4511,7 @@ static WindfallComputePipeline *new_compute_pipeline(id device, id fn, id linked
         const uint32_t fit = file / ((vgprs + step - 1) / step * step);
         max = (NSUInteger)(fit > 16 ? 16 : fit) * 2 * 32;
     }
+    if (gPol.intel) max = 1024; /* a core runs 64 threads of 32 */
     if (max > 1024) max = 1024;
     if (descMax && descMax < max) max = descMax;
     p->_maxThreads = max;
@@ -4833,18 +4993,18 @@ static int record_dispatch(const WfOp *op) {
             if (!(v->h.texture_mask & (1u << i))) continue;
             d->tex[i] = [_tex[i] retain];
             if (_tex[i]) memcpy(d->images->texture[i], _tex[i]->_desc, sizeof _tex[i]->_desc);
-            else if (gPol.nvidia) paco_nv_texture_entry(NULL, 0, d->images->texture[i]);
+            else if (own_samplers()) paco_nv_texture_entry(NULL, 0, d->images->texture[i]);
             else paco_null_texture_descriptor(d->images->texture[i]);
         }
         for (uint32_t i = 0; i < PACO_SAMPLER_SLOTS; ++i) {
             if (!(v->h.sampler_mask & (1u << i))) continue;
-            if (!gPol.nvidia) {
+            if (!own_samplers()) {
                 paco_sampler_descriptor(&_smp[i], d->images->sampler[i]);
                 continue;
             }
-            uint32_t header[8];
-            paco_nv_sampler_header(&_smp[i], header);
-            paco_nv_sampler_entry(nv_sampler_place(header), d->images->sampler[i]);
+            uint32_t header[8] = {0};
+            (gPol.intel ? paco_xe_sampler_state : paco_nv_sampler_header)(&_smp[i], header);
+            sampler_entry(nv_sampler_place(header), d->images->sampler[i]);
         }
         d->images->inlinePlace = v->inlinePlace;
         d->images->inlineCount = v->inlineCount;
@@ -6031,11 +6191,11 @@ static int wf_for_this_process(void) {
 - (id)_acceleratorService { return _wfService; }
 - (void)_purgeDevice { }
 - (NSString *)name { return [NSString stringWithUTF8String:gPol.model]; }
-- (NSString *)vendorName { return gPol.nvidia ? @"NVIDIA" : @"AMD"; }
+- (NSString *)vendorName { return gPol.nvidia ? @"NVIDIA" : gPol.intel ? @"Intel" : @"AMD"; }
 /* Metal asserts when this is nil (+[MTLLoader sliceIDForDevice:...], as RenderBox loads its binary archive); an empty
  * architecture is enough there. */
 - (id)targetDeviceArchitecture { return [[NSClassFromString(@"MTLTargetDeviceArchitecture") new] autorelease]; }
-- (NSString *)familyName { return gPol.blackwell ? @"Blackwell" : gPol.ada ? @"Ada" : gPol.nvidia ? @"Ampere" : gPol.gfx10 ? @"Navi" : @"Polaris"; }
+- (NSString *)familyName { return gPol.intel ? @"Battlemage" : gPol.blackwell ? @"Blackwell" : gPol.ada ? @"Ada" : gPol.nvidia ? @"Ampere" : gPol.gfx10 ? @"Navi" : @"Polaris"; }
 - (NSString *)productName { return [self name]; }
 - (uint64_t)registryID { return gPol.registryID; }
 /* MTLCopyDeviceForRegistryID returns this; VFX (Weather, Memoji) crashes when it is nil. */

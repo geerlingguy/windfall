@@ -32,20 +32,23 @@ objc_args = ['-I$WINDFALL/mesa/compat/include']
 I
 [ "$NAK" = 0 ] || printf '%s\n' '[binaries]' "rust = ['rustc', '--target', 'aarch64-apple-darwin']" >> "$OUT/windfall.ini"
 # No downloads: aco/build.sh has already put NAK's Rust crates into the tree.
-if [ ! -f "$BUILD/build.ninja" ] || ! grep -qx "$NAK" "$BUILD/.windfall-nak" 2>/dev/null; then
+if [ ! -f "$BUILD/build.ninja" ] || ! grep -qx "$NAK intel" "$BUILD/.windfall-nak" 2>/dev/null; then
   rm -rf "$BUILD"
   meson setup "$BUILD" "$MESA" --cross-file "$W/cross.ini" --cross-file "$OUT/windfall.ini" --wrap-mode=nodownload \
     -Dnak-compiler="$([ "$NAK" = 1 ] && echo true || echo false)" \
-    -Dbuildtype=release -Db_ndebug=true -Damd-compiler=true -Damd-use-llvm=false \
+    -Dbuildtype=release -Db_ndebug=true -Damd-compiler=true -Damd-use-llvm=false -Dbrw-compiler=true -Dintel-elk=false \
     -Dvulkan-drivers=broadcom -Dgallium-drivers= -Dllvm=disabled -Dplatforms= \
     -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
     -Dvulkan-layers= -Dtools= -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled \
     -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dbuild-tests=false \
     -Dvideo-codecs= -Dperfetto=false > "$OUT/mesa-setup.log"
-  echo "$NAK" > "$BUILD/.windfall-nak"
+  echo "$NAK intel" > "$BUILD/.windfall-nak"
 fi
-LIBS=(src/amd/compiler/libaco.a src/amd/common/libamd_common.a src/amd/addrlib/libaddrlib.a src/compiler/nir/libnir.a
-      src/compiler/libcompiler.a src/util/libmesa_util.a src/util/blake3/libblake3.a src/c11/impl/libmesa_util_c11.a)
+LIBS=(src/intel/compiler/jay/libintel_compiler_jay.a src/intel/compiler/brw/libintel_compiler.a src/intel/compiler/libintel_compiler_nir.a
+      src/intel/compiler/gen/libintel_compiler_gen.a src/intel/common/libintel_common.a src/intel/dev/libintel_dev.a src/intel/mda/libmda.a
+      src/intel/isl/libisl.a src/intel/isl/libisl_per_hw_ver{40,50,60,70,75,80,90,110,120,125,200,300,350}.a src/intel/isl/libisl_tiled_memcpy.a
+      src/amd/compiler/libaco.a src/amd/common/libamd_common.a src/amd/addrlib/libaddrlib.a src/compiler/nir/libnir.a
+      src/compiler/libcompiler.a src/util/libxmlconfig.a src/util/libmesa_util.a src/util/blake3/libblake3.a src/c11/impl/libmesa_util_c11.a)
 [ "$NAK" = 0 ] || LIBS+=(src/nouveau/compiler/{libnak,libnak_rs}.a src/nouveau/nil/{libnil,liblibnil_format_table}.a
                          src/nouveau/headers/libnvidia_headers_c.a
                          src/compiler/rust/libcompiler_{c_helpers,bindings}.a)
@@ -72,7 +75,9 @@ INC=(-I"$WINDFALL/mesa/compat/include" -I"$WINDFALL/compiler" -I"$WINDFALL/amdgp
      -I"$MESA/include" -I"$MESA/src" -I"$MESA/src/compiler" -I"$MESA/src/compiler/nir" -I"$MESA/src/gallium/include"
      -I"$MESA/src/mesa" -I"$MESA/src/amd" -I"$MESA/src/amd/common" -I"$MESA/src/amd/common/nir"
      -I"$MESA/src/amd/compiler" -I"$BUILD/src" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir"
-     -I"$BUILD/src/amd/common" -I"$BUILD/src/amd/compiler")
+     -I"$BUILD/src/amd/common" -I"$BUILD/src/amd/compiler"
+     -I"$MESA/src/intel" -I"$MESA/src/intel/genxml" -I"$MESA/src/intel/compiler" -I"$BUILD/src/intel"
+     -I"$MESA/src/intel/compiler/gen" -I"$BUILD/src/intel/compiler/gen")
 if [ "$NAK" = 1 ]; then INC+=(-I"$MESA/src/nouveau/compiler" -I"$MESA/src/nouveau/headers" -I"$BUILD/src/nouveau/nil" -I"$WINDFALL/include"); else DEFS+=(-DPACO_NO_NAK); fi
 LLVM_INC=($("$W/bin/mac-llvm-config" --cppflags))
 CFLAGS=(-O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-field-initializers "${DEFS[@]}" "${INC[@]}")
@@ -86,11 +91,13 @@ mkdir -p "$OBJ"
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
 "$CC" "${CFLAGS[@]}" -c "$WINDFALL/aco/paco_compile.c" -o "$OBJ/paco_compile.o"
 "$CC" "${CFLAGS[@]}" -c "$WINDFALL/aco/paco_nak.c" -o "$OBJ/paco_nak.o"
+"$CC" "${CFLAGS[@]}" -c "$WINDFALL/aco/paco_intel.c" -o "$OBJ/paco_intel.o"
 "$CC" "${CFLAGS[@]}" -c "$WINDFALL/aco/paco_texture.c" -o "$OBJ/paco_texture.o"
 "$CC" "${CFLAGS[@]}" -c "$WINDFALL/aco/paco_cache.c" -o "$OBJ/paco_cache.o"
 "$CC" "${CFLAGS[@]}" -c "$WINDFALL/aco/paco_nv_texture.c" -o "$OBJ/paco_nv_texture.o"
+"$CC" "${CFLAGS[@]}" -c "$WINDFALL/aco/paco_xe_texture.c" -o "$OBJ/paco_xe_texture.o"
 rm -f "$OUT/libpaco.a"
-"$W/bin/mac-ar" rcs "$OUT/libpaco.a" "$OBJ"/{paco_compile,paco_nak,paco_texture,paco_cache,paco_nv_texture,air2nir,air2nir_passes,air_rays_nv,amdgpu_devices}.o
+"$W/bin/mac-ar" rcs "$OUT/libpaco.a" "$OBJ"/{paco_compile,paco_nak,paco_intel,paco_texture,paco_cache,paco_nv_texture,paco_xe_texture,air2nir,air2nir_passes,air_rays_nv,amdgpu_devices}.o
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$OUT/mesa.libs"
 echo "built $OUT/libpaco.a"
 
@@ -109,6 +116,7 @@ for name, kernel, gfx in [("kPolarisFillPaco", "fill_buffer", "8"), ("kPolarisCo
                           ("kNavi3FillPaco", "fill_buffer", "11"), ("kNavi3CopyPaco", "copy_bytes", "11"),
                           ("kNavi33FillPaco", "fill_buffer", "1102"), ("kNavi33CopyPaco", "copy_bytes", "1102"),
                           ("kNavi4FillPaco", "fill_buffer", "12"), ("kNavi4CopyPaco", "copy_bytes", "12"),
+                          ("kIntelFillPaco", "fill_buffer", "xe2"), ("kIntelCopyPaco", "copy_bytes", "xe2"),
                           ("kNvidiaFillPaco", "fill_buffer", "sm86"), ("kNvidiaCopyPaco", "copy_bytes", "sm86"),
                           ("kNvidiaPlanePaco", "copy_plane", "sm86"),
                           ("kBlackwellFillPaco", "fill_buffer", "sm120"), ("kBlackwellCopyPaco", "copy_bytes", "sm120"),

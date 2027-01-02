@@ -233,7 +233,7 @@ void run_video(const Files &files) {
         }
         const std::string path = "/tmp/windfall-video-sim." + std::to_string(getpid());
         { // a program that goes away without waiting; the service ends with its pictures
-            VideoService service(engines, arena, path.c_str());
+            windfall::video::Service service(windfall::video::card<EncodeSession, DecodeSession>(engines, arena, windfall::nvidia::video::parameter_sets), path.c_str());
             vcn::Format f;
             f.width = 202, f.height = 134;
             const Bytes picture(f.width * f.height * 3 / 2);
@@ -246,7 +246,7 @@ void run_video(const Files &files) {
             }
         }
         { // the same through the service, as programs do it
-            VideoService service(engines, arena, path.c_str());
+            windfall::video::Service service(windfall::video::card<EncodeSession, DecodeSession>(engines, arena, windfall::nvidia::video::parameter_sets), path.c_str());
             vcn::Format f;
             f.width = 202, f.height = 134, f.keyInterval = 4, f.hevc = 1;
             windfall::video::Client c(nullptr, 0);

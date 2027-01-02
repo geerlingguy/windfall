@@ -12,6 +12,10 @@
 #if WF_NVIDIA
 #include "windfall_channels.hpp"
 #endif
+#define WF_INTEL WF_NVIDIA // the same
+#if WF_INTEL
+#include "windfall_intel.h"
+#endif
 #if WF_HOST_CAPS & WF_CAP_TURNS
 #include "windfall_queues.hpp"
 #include "windfall_turns.hpp"
@@ -111,6 +115,14 @@ struct Accel {
     uint32_t doorbell;
     bool stopped; // windfall-nvidia took the card back: nothing that waits will be done
 #endif
+#if WF_INTEL
+    MmioRegion tail, sender; // the ring's in its context, and the queue for the GuC
+    uint64_t tailOffset, senderOffset;
+    uint32_t context, messages;
+    MmioRegion contexts; // those of programs, as `channels`
+    uint64_t contextsOffset;
+    uint32_t contextsFirst, contextsGgtt, contextsMapped;
+#endif
 #if WF_HOST_CAPS & WF_CAP_VGA
     const void *vgaClient; // whose frames the host's second screen shows
 #endif
@@ -151,6 +163,11 @@ ComputeQueue *compute_queue(Accel *a, void *self) {
 bool nvidia(const Accel *a) { return a->caps & WF_CAP_NVIDIA; }
 #else
 constexpr bool nvidia(const Accel *) { return false; }
+#endif
+#if WF_INTEL
+bool intel(const Accel *a) { return a->caps & WF_CAP_INTEL; }
+#else
+constexpr bool intel(const Accel *) { return false; }
 #endif
 
 uint32_t rd(Accel *a, uint32_t reg) { return a->regs.rd32(reg * 4); }
@@ -246,12 +263,17 @@ constexpr uint32_t kFenceBytes = kTurnFence + 4;
 constexpr uint32_t kFenceBytes = 4;
 #endif
 
+#if WF_INTEL
+uint32_t context_word(Accel *a, const Channel &c, uint32_t at) { return a->contexts.rd32(uint32_t(&c - a->channels->channel) * WF_XE_CONTEXT_BYTES + at); }
+#endif
 #if WF_NVIDIA
 // The firmware took it off the card after a fault. The first channel's loss ends everything instead.
 bool channel_lost(Accel *a, const Channel &c) {
+    if (intel(a)) return context_word(a, c, WF_XE_CONTEXT_FENCE + WF_XE_LOST) == 1;
     return a->ring.rd32(uint32_t(a->fenceOffset - a->ringOffset) + uint32_t(&c - a->channels->channel) * a->channels->stride + WF_NV_LOST) == 1; // and nothing else: channel_seen()
 }
 uint32_t channel_word(Accel *a, const Channel &c) {
+    if (intel(a)) return context_word(a, c, WF_XE_CONTEXT_FENCE);
     return a->ring.rd32(uint32_t(a->fenceOffset - a->ringOffset) + uint32_t(&c - a->channels->channel) * a->channels->stride);
 }
 uint32_t channel_fence(Accel *a, Channel &c) {
@@ -447,6 +469,32 @@ void begin_channels(Accel *a) {
 }
 #endif
 
+#if WF_INTEL
+bool map_intel(Accel *a, const uint64_t *in, uint32_t inputs) {
+    const uint64_t bytes = in[13] << 20;
+    if (!in[13] || in[13] > (1u << 20) || in[1] != WF_XE_RING_BYTES / 4 || in[2] % WF_XE_JOB_DWORDS || in[11] > a->hostBytes || a->regsBytes <= WF_XE_NOTIFY)
+        return false;
+    if (a->vramBytes > bytes) a->vramBytes = bytes;
+    if (in[6] > a->vramBytes || in[7] > a->vramBytes - in[6]) return false;
+    mem_zero(a->channels, sizeof(Channels));
+    const uint32_t count = inputs >= 16 ? uint32_t(in[15] & 0xff) : 0, all = count * WF_XE_CONTEXT_BYTES;
+    if (count) {
+        if (count > WF_XE_MAX_CONTEXTS) return false;
+        if (all > a->contextsMapped) a->contextsOffset = ~0ull; // map() goes by the offset alone
+        if (!map(a, a->contexts, a->contextsOffset, in[14], all)) return false;
+        if (all > a->contextsMapped) a->contextsMapped = all;
+        a->contextsFirst = uint32_t(in[15] >> 8 & 0xffff), a->contextsGgtt = uint32_t(in[15] >> 32);
+        a->channels->count = count;
+        for (uint32_t i = 1; i < count; ++i) {
+            Channel &c = a->channels->channel[i];
+            c.put = a->contexts.rd32(i * WF_XE_CONTEXT_BYTES + WF_XE_CONTEXT_TAIL) / (WF_XE_JOB_DWORDS * 4) % WF_XE_JOBS;
+            c.seq = c.base = c.seen = context_word(a, c, WF_XE_CONTEXT_FENCE);
+        }
+    }
+    return map(a, a->tail, a->tailOffset, in[9], 4) && map(a, a->sender, a->senderOffset, in[10], WF_XE_SEND_QUEUE + WF_XE_SEND_DWORDS * 4);
+}
+#endif
+
 constexpr uint32_t kNaviCaps = WF_CAP_GFX10 | WF_CAP_GFX10_1 | WF_CAP_GFX11 | WF_CAP_NAVI33 | WF_CAP_GFX12;
 IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     const uint64_t dwords = in[1];
@@ -459,6 +507,14 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
         return kIOReturnSuccess;
     }
     if (nv) ringBytes = WF_NV_PUSH + WF_NV_RING_ENTRIES * WF_NV_PUSH_SLOT;
+#endif
+#if WF_INTEL
+    const bool xe = inputs >= 14 && in[8] == WF_XE_CARD;
+    if (xe && !dwords) { // windfall-intel stops the card, or it failed
+        a->ready = false;
+        a->stopped = true;
+        return kIOReturnSuccess;
+    }
 #endif
     const bool gfx10 = inputs >= 14 && ((in[8] >= 10 && in[8] <= 12) || in[8] == WF_HANDOFF_GFX10_1 || in[8] == WF_HANDOFF_NAVI33);
     const uint32_t newer = !gfx10 ? 0u : in[8] == 11 ? WF_CAP_GFX11 : in[8] == 12 ? WF_CAP_GFX12 :
@@ -474,11 +530,14 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
 #if WF_NVIDIA
     if (nv && !map_nvidia(a, in, ringBytes)) return kIOReturnBadArgument;
 #endif
+#if WF_INTEL
+    if (xe && !map_intel(a, in, inputs)) return kIOReturnBadArgument;
+    if (ringBytes > a->ringMapped) a->ringOffset = ~0ull; // map() goes by the offset alone
+#endif
     if (!map(a, a->ring, a->ringOffset, in[0], uint32_t(ringBytes)) || !map(a, a->fence, a->fenceOffset, in[3], kFenceBytes))
         return kIOReturnBadArgument;
 #if WF_NVIDIA
-    if (!nv) a->ringMapped = 0;
-    else if (a->ringMapped < ringBytes) a->ringMapped = uint32_t(ringBytes);
+    if (a->ringMapped < ringBytes) a->ringMapped = uint32_t(ringBytes);
 #endif
     a->ringMask = uint32_t(dwords - 1);
     a->wptr = in[2];
@@ -511,7 +570,11 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     a->gfx10 = gfx10;
 #if WF_NVIDIA
     a->caps = (a->caps & ~(WF_CAP_NVIDIA | WF_CAP_NVIDIA_BLACKWELL | WF_CAP_CHANNELS)) | (nv ? WF_CAP_NVIDIA : 0u);
+#if WF_INTEL
+    if (!nv && !xe) a->channels->count = 0;
+#else
     if (!nv) a->channels->count = 0;
+#endif
     a->hostTaken = nv ? in[11] : 0;
     a->stopped = false;
     if (nv) { // the firmware set up everything else
@@ -525,6 +588,20 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
 #endif
         begin_channels(a);
         if (a->channels->count > 1) a->caps |= WF_CAP_CHANNELS;
+        set_vram_size(a, uint32_t(in[13]));
+        a->ready = true;
+        return kIOReturnSuccess;
+    }
+#endif
+#if WF_INTEL
+    a->caps = (a->caps & ~WF_CAP_INTEL) | (xe ? WF_CAP_INTEL : 0u);
+    if (xe) {
+        a->caps &= ~kNaviCaps;
+        a->hostTaken = in[11];
+        a->context = uint32_t(in[12]);
+        if (a->channels->count > 1) a->caps |= WF_CAP_CHANNELS;
+        a->messages = 0;
+        a->hdpFlushReg = a->hdpInvalidateReg = 0;
         set_vram_size(a, uint32_t(in[13]));
         a->ready = true;
         return kIOReturnSuccess;
@@ -649,11 +726,98 @@ IOReturn push(Accel *a, const void *client, const uint64_t *entries, uint32_t co
 }
 #endif
 
+#if WF_INTEL
+// Where the next message for the GuC goes, which then has to be told of a longer ring. Busy: it doesn't read what it gets.
+IOReturn message_place(Accel *a, uint32_t &place) {
+    constexpr uint32_t n = WF_XE_SCHEDULE_DWORDS, room = WF_XE_SEND_DWORDS;
+    const uint32_t tail = a->sender.rd32(WF_XE_SEND_TAIL), head = a->sender.rd32(WF_XE_SEND_HEAD);
+    if (tail >= room || head >= room || a->sender.rd32(WF_XE_SEND_STATE)) return kIOReturnNotReady;
+    const uint32_t skip = tail + n > room ? room - tail : 0; // a message doesn't go around the end
+    if ((head + room - tail - 1) % room < n + skip) return kIOReturnBusy;
+    for (uint32_t i = 0; i < skip; ++i) a->sender.wr32(WF_XE_SEND_QUEUE + (tail + i) * 4, 0);
+    place = skip ? 0 : tail;
+    return kIOReturnSuccess;
+}
+void schedule(Accel *a, uint32_t place, uint32_t context) {
+    uint32_t m[WF_XE_SCHEDULE_DWORDS];
+    wf_xe_message(m, a->messages++, WF_XE_SCHEDULE, 1);
+    m[WF_XE_MESSAGE_DWORDS] = context;
+    for (uint32_t i = 0; i < WF_XE_SCHEDULE_DWORDS; ++i) a->sender.wr32(WF_XE_SEND_QUEUE + (place + i) * 4, m[i]);
+    (void)a->sender.rd32(WF_XE_SEND_QUEUE + place * 4); // all of it is there before the tail moves
+    a->sender.wr32(WF_XE_SEND_TAIL, (place + WF_XE_SCHEDULE_DWORDS) % WF_XE_SEND_DWORDS);
+    (void)a->sender.rd32(WF_XE_SEND_TAIL);
+    wr(a, WF_XE_NOTIFY / 4, 0);
+}
+
+// The client's commands and a fence behind them, in a slot of the ring. Busy: the ring is full.
+IOReturn emit_intel(Accel *a, uint64_t batch, uint64_t at, uint32_t value) {
+    if (value - fence_value(a, uint32_t(at - a->fenceOffset)) >= WF_XE_JOBS) return kIOReturnBusy; // one slot stays free
+    uint32_t place;
+    if (const IOReturn r = message_place(a, place)) return r; // before the card can see the job
+    const uint32_t slot = uint32_t(a->wptr & a->ringMask);
+    uint32_t job[WF_XE_JOB_DWORDS];
+    const uint32_t n = wf_xe_job(job, 1, 0, batch, 0, a->fbMc + at, value); // these never draw
+    for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; ++i) a->ring.wr32((slot + i) * 4, i < n ? job[i] : 0); // 0 does nothing
+    (void)a->ring.rd32(slot * 4); // reads push writes ahead of them into VRAM, also the client's
+    a->wptr += WF_XE_JOB_DWORDS;
+    a->tail.wr32(0, uint32_t(a->wptr & a->ringMask) * 4);
+    (void)a->tail.rd32(0);
+    schedule(a, place, a->context);
+    return kIOReturnSuccess;
+}
+
+// PUSH: a client's commands in a context of its own, which it gets here the first time; or only that context's page table
+IOReturn push_context(Accel *a, const void *client, const uint64_t *batch, uint64_t *out) {
+    Channels &all = *a->channels;
+    if (!(a->caps & WF_CAP_CHANNELS)) return kIOReturnBadArgument;
+    Channel *c = channel_of(all, client);
+    if (!c) {
+        const bool busy = look_at_queues(a); // one may be free once what is left there has run
+        for (uint32_t i = 1; !c && i < all.count; ++i)
+            if (!all.channel[i].client && all.channel[i].base == all.channel[i].seq && !channel_lost(a, all.channel[i])) c = &all.channel[i];
+        if (!c) return busy ? kIOReturnBusy : kIOReturnNoResources;
+        const uint32_t root = uint32_t(c - all.channel) * WF_XE_CONTEXT_BYTES + WF_XE_CONTEXT_ROOT;
+        for (uint32_t i = 0; i < 4096; i += 4) a->contexts.wr32(root + i, 0); // the last client's memory is out of reach
+        c->client = client;
+        c->base = c->seq; // it counts its own
+    }
+    const uint32_t index = uint32_t(c - all.channel), at = index * WF_XE_CONTEXT_BYTES;
+    if (!batch) return *out = a->contextsOffset + at + WF_XE_CONTEXT_ROOT, kIOReturnSuccess;
+    if (*batch & 3 || *batch >> 48) return kIOReturnBadArgument;
+    if (channel_lost(a, *c)) return kIOReturnNotReady;
+    if (c->seq - channel_fence(a, *c) >= WF_XE_JOBS - 1) return kIOReturnBusy; // one slot stays free
+    uint32_t place;
+    if (const IOReturn r = message_place(a, place)) return r;
+    uint32_t job[WF_XE_JOB_DWORDS];
+    const uint32_t slot = at + c->put * WF_XE_JOB_DWORDS * 4, n = wf_xe_job(job, 0, 1, *batch, 0, a->contextsGgtt + at + WF_XE_CONTEXT_FENCE, ++c->seq);
+    for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; ++i) a->contexts.wr32(slot + i * 4, i < n ? job[i] : 0);
+    (void)a->contexts.rd32(slot); // reads push writes ahead of them into VRAM, also the client's
+    c->put = (c->put + 1) % WF_XE_JOBS;
+    a->contexts.wr32(at + WF_XE_CONTEXT_TAIL, c->put * WF_XE_JOB_DWORDS * 4);
+    (void)a->contexts.rd32(at + WF_XE_CONTEXT_TAIL);
+    schedule(a, place, a->contextsFirst + index);
+    *out = c->seq - c->base;
+    return kIOReturnSuccess;
+}
+
+// PUSH: another context's ring, which windfall-intel wrote to itself
+IOReturn push_intel(Accel *a, uint64_t context) {
+    uint32_t place;
+    if (!context || context == a->context || context > 0xffff) return kIOReturnBadArgument;
+    if (const IOReturn r = message_place(a, place)) return r;
+    schedule(a, place, uint32_t(context));
+    return kIOReturnSuccess;
+}
+#endif
+
 // One INDIRECT_BUFFER and an end-of-pipe fence, padded to 8 dwords as amdgpu does. The fence stores `value` at the
 // aperture offset `at`. Busy: the ring is full.
 IOReturn emit_ib(Accel *a, uint64_t ib, uint32_t dwords, uint64_t at, uint32_t value) {
 #if WF_NVIDIA
     if (nvidia(a)) return emit_nvidia(a, ib, dwords, at, value);
+#endif
+#if WF_INTEL
+    if (intel(a)) return emit_intel(a, ib, at, value);
 #endif
     const uint32_t used = uint32_t(a->wptr - rd(a, a->rptrReg)) & a->ringMask;
     if (a->ringMask - used < 32) return kIOReturnBusy;
@@ -872,7 +1036,7 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
                                    1u << WF_SEL_VGA | 1u << WF_SEL_TURNS | 1u << WF_SEL_SCREEN;
     if (kRootOnly >> selector & 1 && !is_root(self))
         return kIOReturnNotPrivileged;
-    if (selector == WF_SEL_MIRROR && (!(a->caps & WF_CAP_MIRROR) || (nvidia(a) && in[1]))) return kIOReturnBadArgument;
+    if (selector == WF_SEL_MIRROR && (!(a->caps & WF_CAP_MIRROR) || ((nvidia(a) || intel(a)) && in[1]))) return kIOReturnBadArgument;
 #if WF_HOST_CAPS & WF_CAP_SCANOUT
     if (selector == WF_SEL_SCANOUT) { // the host's scanout, for a mirror that reads it over PCIe
         host::ScanoutView v{};
@@ -1071,8 +1235,8 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
     IOReturn r = kIOReturnSuccess;
     if (selector == WF_SEL_INFO) {
         // Clients that don't look for the flag speak only AMD's commands: to them an Nvidia card isn't running.
-        const uint64_t info[9] = {a->ready && !nvidia(a), a->vramBytes, a->vramMiB, a->fbMc, a->clientOffset, a->clientBytes,
-                                  a->ready ? last_fence(a, self) : 0, WF_ABI_VERSION, a->ready ? a->caps : a->caps & ~WF_CAP_NVIDIA};
+        const uint64_t info[9] = {a->ready && !nvidia(a) && !intel(a), a->vramBytes, a->vramMiB, a->fbMc, a->clientOffset, a->clientBytes,
+                                  a->ready ? last_fence(a, self) : 0, WF_ABI_VERSION, a->ready ? a->caps : a->caps & ~(WF_CAP_NVIDIA | WF_CAP_INTEL)};
         const unsigned n = outCapacity >= 9 ? 9 : 7;
         for (unsigned i = 0; i < n; ++i) out[i] = info[i];
         args->scalarOutputCount = n;
@@ -1081,6 +1245,11 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
 #if WF_NVIDIA
     } else if (selector == WF_SEL_PUSH) {
         const uint32_t bytes = args->structureInputSize;
+#if WF_INTEL
+        if (intel(a) && in[0]) out[0] = 0, r = is_root(self) ? push_intel(a, in[0]) : kIOReturnNotPrivileged;
+        else if (intel(a)) r = bytes && bytes != 8 ? kIOReturnBadArgument : push_context(a, self, bytes ? static_cast<const uint64_t *>(args->structureInput) : nullptr, out);
+        else
+#endif
         r = in[0] || bytes % 8 || bytes > WF_PUSH_MAX * 8 ? kIOReturnBadArgument
                                                          : push(a, self, static_cast<const uint64_t *>(args->structureInput), bytes / 8, out);
 #endif
@@ -1193,6 +1362,9 @@ void model_name(char *out, uint16_t device, uint8_t revision) {
         if (device == 0x2531 || device == 0x2571) suffix = "RTX A2000";
         if (device == 0x24b0) suffix = "RTX A4000";
     }
+    if (device == 0xe20b) prefix = "Intel ", suffix = "Arc B580";
+    if (device == 0xe20c) prefix = "Intel ", suffix = "Arc B570";
+    if (device == 0xe223) prefix = "Intel ", suffix = "Arc Pro B70";
     if (device == 0x2684) prefix = "NVIDIA GeForce ", suffix = "RTX 4090"; // AD10x
     if (device == 0x2702) prefix = "NVIDIA GeForce ", suffix = "RTX 4080 SUPER";
     if (device == 0x2782) prefix = "NVIDIA GeForce ", suffix = "RTX 4070 Ti";
@@ -1323,7 +1495,7 @@ void flip(void *ctx, uint32_t slot) noexcept {
 #if WF_NVIDIA_SCREEN
     if (nvidia(a) && a->screenOn) a->screenSlot = slot + 1u;
 #endif
-    if (nvidia(a)) return;
+    if (nvidia(a) || intel(a)) return;
     const uint64_t mc = a->fbMc + kScanoutOffset + slot * scanout_slot_bytes(a);
     if (a->gfx10) {
         if (!dcn_ready(a)) return;
@@ -1344,7 +1516,7 @@ void hw_cursor(void *ctx, const uint8_t *px, uint32_t stride, uint32_t w, uint32
 #if WF_NVIDIA_SCREEN
     if (a && a->ready && nvidia(a)) return nvidia_pointer(a, px, stride, w, h, x, y);
 #endif
-    if (!a || !a->ready || nvidia(a) || (a->gfx10 ? !dcn_ready(a) : !(rd(a, kGrphEnable) & 1u))) return; // nothing scanned out
+    if (!a || !a->ready || nvidia(a) || intel(a) || (a->gfx10 ? !dcn_ready(a) : !(rd(a, kGrphEnable) & 1u))) return; // nothing scanned out
     const uint32_t hub = a->gfx10 ? (a->dcnPipe - 1u) * kHubpStride : 0u;
     const uint32_t cnvc = a->gfx10 ? dcn(a).blend + (a->dcnPipe - 1u) * kCnvcStride : 0u;
     const Dcn &d = dcn(a);

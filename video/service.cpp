@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-#include "video_service.hpp"
-#include "../video/client.hpp"
+#include "service.hpp"
+#include "client.hpp"
 
 #include <cerrno>
 #include <condition_variable>
@@ -8,23 +8,21 @@
 #include <deque>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdexcept>
 #include <string_view>
-#include <mutex>
 #include <sys/mman.h>
 
-namespace windfall::nvidia {
+namespace windfall::video {
 namespace {
-
-namespace wire = windfall::video;
 
 // What a stream shares with its program, which can write there at any time: read everything once
 struct SharedMemory {
     uint8_t *at = nullptr;
     size_t bytes = 0;
     int file = -1;
-    wire::Reply reply;
+    Reply reply;
 
-    SharedMemory(uint64_t picture, uint64_t bitstream) : bytes((picture + bitstream) * wire::kSlots) {
+    SharedMemory(uint64_t picture, uint64_t bitstream) : bytes((picture + bitstream) * kSlots) {
         static std::atomic<uint32_t> count{0};
         const std::string name = "/windfall.video." + std::to_string(getpid()) + "." + std::to_string(count++);
         shm_unlink(name.c_str());
@@ -36,8 +34,8 @@ struct SharedMemory {
             return;
         }
         at = static_cast<uint8_t *>(map);
-        for (uint32_t i = 0; i < wire::kSlots; ++i) reply.pictures[i] = i * picture, reply.bitstream[i] = wire::kSlots * picture + i * bitstream;
-        reply.shared = wire::EVERYTHING;
+        for (uint32_t i = 0; i < kSlots; ++i) reply.pictures[i] = i * picture, reply.bitstream[i] = kSlots * picture + i * bitstream;
+        reply.shared = EVERYTHING;
     }
     ~SharedMemory() {
         if (at) munmap(at, bytes);
@@ -54,7 +52,7 @@ uint64_t now_us() {
 
 int listen_at(const char *path) { // -1: errno says why
     sockaddr_un a;
-    const int fd = wire::address_of(path, a) ? socket(AF_UNIX, SOCK_STREAM, 0) : (errno = ENAMETOOLONG, -1);
+    const int fd = address_of(path, a) ? socket(AF_UNIX, SOCK_STREAM, 0) : (errno = ENAMETOOLONG, -1);
     if (fd < 0) return -1;
     unlink(path);
     if (!bind(fd, reinterpret_cast<const sockaddr *>(&a), sizeof a) && !chmod(path, 0666) && !::listen(fd, 16)) return fd;
@@ -74,11 +72,11 @@ bool same_user(int fd) {
 
 } // namespace
 
-VideoService::VideoService(VideoEngines &engines, const VideoMemory &memory, const char *path) : engines_(engines), memory_(memory) {
-    if (!open_door(path)) fail("the video service at %s: %s", path, strerror(errno));
+Service::Service(Card card, const char *path) : card_(std::move(card)) {
+    if (!open_door(path)) throw std::runtime_error("the video service at " + std::string(path) + ": " + strerror(errno));
     thread_ = std::thread([this] { listen(); });
 }
-VideoService::~VideoService() {
+Service::~Service() {
     quit_ = true;
     thread_.join();
     for (Peer &p : peers_) {
@@ -88,11 +86,11 @@ VideoService::~VideoService() {
     for (const Door &d : doors_) unlink(d.path.c_str()), close(d.fd); // no thread is left that could open more
 }
 
-bool VideoService::open_door(const std::string &path) {
+bool Service::open_door(const std::string &path) {
     const std::lock_guard lock(doorMutex_);
     for (const Door &d : doors_)
         if (d.path == path) {
-            const int fd = wire::connect_to(path.c_str()); // still there?
+            const int fd = connect_to(path.c_str()); // still there?
             if (fd >= 0) return close(fd), true;
         }
     const int fd = doors_.size() < 32 ? listen_at(path.c_str()) : (errno = EMFILE, -1);
@@ -100,7 +98,7 @@ bool VideoService::open_door(const std::string &path) {
     return fd >= 0;
 }
 
-void VideoService::listen() {
+void Service::listen() {
     std::vector<pollfd> polled;
     while (!quit_) {
         polled.clear();
@@ -131,30 +129,35 @@ void VideoService::listen() {
     }
 }
 
-void VideoService::stream(int fd) {
-    wire::Request q;
-    if (!wire::receive_all(fd, &q, sizeof q) || q.version != wire::kVersion) return;
-    char door[wire::kDoorBytes];
-    if (q.what == wire::DOOR && same_user(fd) && wire::receive_all(fd, door, sizeof door)) { // `windfall-amdgpu video-door`
+void Service::stream(int fd) {
+    Request q;
+    if (!receive_all(fd, &q, sizeof q) || q.version != kVersion) return;
+    char door[kDoorBytes];
+    if (q.what == DOOR && same_user(fd) && receive_all(fd, door, sizeof door)) { // `windfall-amdgpu video-door`
         door[sizeof door - 1] = 0;
-        wire::Reply r;
-        r.ok = std::string_view(door).ends_with(wire::kDoor) && open_door(door); // it replaces a file of that name, and no other
-        wire::send_all(fd, &r, sizeof r);
+        Reply r;
+        r.ok = std::string_view(door).ends_with(kDoor) && open_door(door); // it replaces a file of that name, and no other
+        send_all(fd, &r, sizeof r);
     }
-    if (q.what == wire::OPEN && vcn::usable(q.format)) encode(fd, q.format);
-    if (q.what == wire::OPEN_DECODER && vcn::usable(q.coded)) decode(fd, q.coded);
+    if (q.what == OPEN && vcn::usable(q.format)) encode(fd, q.format);
+    if (q.what == OPEN_DECODER && vcn::usable(q.coded)) decode(fd, q.coded);
     fflush(stdout);
 }
 
-void VideoService::encode(int fd, const vcn::Format &f) {
-    EncodeSession session(engines_, memory_, streams_++, f);
+void Service::encode(int fd, const vcn::Format &f) {
+    const std::unique_ptr<Encoder> made = card_.encoder(streams_++, f);
+    if (!made) {
+        printf("Video: this card doesn't encode %s with %ux%u\n", f.hevc ? "HEVC" : "H.264", f.width, f.height);
+        return;
+    }
+    Encoder &session = *made;
     SharedMemory shared(session.layout().input, session.layout().bitstream);
     const bool ok = shared.at && session.open();
-    const auto head = video::parameter_sets(f);
-    wire::Reply r = shared.reply;
+    const auto head = session.parameter_sets();
+    Reply r = shared.reply;
     r.ok = ok, r.parameters = uint32_t(head.size());
     if (!ok) printf("Video: no room for %ux%u\n", f.width, f.height), r = {};
-    if (!wire::send_all(fd, &r, sizeof r) || !ok || !wire::send_file(fd, shared.file) || !wire::send_all(fd, head.data(), head.size())) return;
+    if (!send_all(fd, &r, sizeof r) || !ok || !send_file(fd, shared.file) || !send_all(fd, head.data(), head.size())) return;
     printf("Video: %s, %ux%u at %.2f fps, %u kbit/s\n", f.hevc ? "HEVC" : "H.264", f.width, f.height, double(f.fpsNum) / f.fpsDen, f.bitrate / 1000);
     fflush(stdout);
     // This thread prepares pictures, a second one has them encoded and answers: a program that asks for the next one early keeps the
@@ -177,25 +180,25 @@ void VideoService::encode(int fd, const vcn::Format &f) {
             }
             const uint64_t begin = now_us();
             bool key = false;
-            wire::Reply a;
+            Reply a;
             a.bytes = session.encode_input(j.input, j.key, shared.at + shared.reply.bitstream[j.slot], key);
             a.ok = a.bytes != 0, a.key = key;
             if (!a.ok) printf("Video: %s\n", session.problem().c_str()), fflush(stdout);
             busy += now_us() - begin, frames += a.ok, bytes += a.bytes;
-            const bool sent = wire::send_all(fd, &a, sizeof a);
+            const bool sent = send_all(fd, &a, sizeof a);
             const std::lock_guard lock(mutex);
             --inFlight, gone |= !sent;
             changed.notify_all();
         }
     });
-    for (wire::Request q; wire::receive_all(fd, &q, sizeof q) && q.version == wire::kVersion && q.what == wire::ENCODE && q.slot < wire::kSlots;) {
+    for (Request q; receive_all(fd, &q, sizeof q) && q.version == kVersion && q.what == ENCODE && q.slot < kSlots;) {
         {
             std::unique_lock lock(mutex);
-            changed.wait(lock, [&] { return gone || inFlight < EncodeSession::kInputs; });
+            changed.wait(lock, [&] { return gone || inFlight < Encoder::kInputs; });
             if (gone) break;
             ++inFlight;
         }
-        const uint32_t input = pictures++ % EncodeSession::kInputs;
+        const uint32_t input = pictures++ % Encoder::kInputs;
         const uint64_t begin = now_us();
         session.prepare(input, shared.at + shared.reply.pictures[q.slot]);
         preparing += now_us() - begin;
@@ -213,29 +216,31 @@ void VideoService::encode(int fd, const vcn::Format &f) {
     if (frames) printf("Video: %u frames, %.2f ms each to prepare, %.2f to encode, %.2f of them on the card, %llu KiB\n", frames, double(preparing) / 1e3 / frames, double(busy) / 1e3 / frames, double(session.card_us()) / 1e3 / frames, static_cast<unsigned long long>(bytes >> 10));
 }
 
-void VideoService::decode(int fd, const vcn::CodedFormat &f) {
-    DecodeSession session(engines_, memory_, streams_++, f);
+void Service::decode(int fd, const vcn::CodedFormat &f) {
+    const std::unique_ptr<Decoder> made = card_.decoder(streams_++, f);
+    if (!made) return;
+    Decoder &session = *made;
     SharedMemory shared(session.layout().output, session.layout().bitstream);
     const bool ok = shared.at && session.open();
-    wire::Reply r = shared.reply;
+    Reply r = shared.reply;
     r.ok = ok;
     if (!ok) printf("Video: no room to decode %ux%u\n", f.width, f.height), r = {};
-    if (!wire::send_all(fd, &r, sizeof r) || !ok || !wire::send_file(fd, shared.file)) return;
+    if (!send_all(fd, &r, sizeof r) || !ok || !send_file(fd, shared.file)) return;
     printf("Video: decoding %s, %ux%u, %u bits, %u surfaces\n", f.hevc ? "HEVC" : "H.264", f.width, f.height, f.bits, f.slots);
     fflush(stdout);
     uint32_t frames = 0, damaged = 0;
     uint64_t busy = 0;
     const auto picture = std::make_unique<vcn::Picture>();
-    for (wire::Request q; wire::receive_all(fd, &q, sizeof q) && q.version == wire::kVersion && q.what == wire::DECODE && q.slot < wire::kSlots &&
-                          wire::receive_all(fd, picture.get(), sizeof *picture);) {
+    for (Request q; receive_all(fd, &q, sizeof q) && q.version == kVersion && q.what == DECODE && q.slot < kSlots &&
+                          receive_all(fd, picture.get(), sizeof *picture);) {
         const uint64_t begin = now_us();
         r = {};
         r.ok = session.decode(shared.at + shared.reply.bitstream[q.slot], *picture, shared.at + shared.reply.pictures[q.slot]);
         if (!session.problem().empty() && (!r.ok || !damaged++)) printf("Video: %s\n", session.problem().c_str()), fflush(stdout);
         busy += now_us() - begin, frames += r.ok;
-        if (!wire::send_all(fd, &r, sizeof r)) break;
+        if (!send_all(fd, &r, sizeof r)) break;
     }
     if (frames) printf("Video: %u frames, %.2f ms each to decode, %.2f of them on the card, %u damaged\n", frames, double(busy) / 1e3 / frames, double(session.card_us()) / 1e3 / frames, damaged);
 }
 
-} // namespace windfall::nvidia
+} // namespace windfall::video

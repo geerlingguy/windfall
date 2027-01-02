@@ -1,0 +1,186 @@
+diff --git a/meson.build b/meson.build
+index d991098..64cc7e3 100644
+--- a/meson.build
++++ b/meson.build
+@@ -815,7 +815,8 @@ endif
+ allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
+ 
+ with_gallium_drisw_kms = false
+-if system_has_kms_drm
++# on macOS radeonsi/xe_windfall_drm.c is libdrm
++if system_has_kms_drm or (host_machine.system() == 'darwin' and with_intel_vk)
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+     required : with_dri2 or with_dri or with_gbm,
+diff --git a/src/gallium/drivers/zink/meson.build b/src/gallium/drivers/zink/meson.build
+index 47fffb2..c1309d7 100644
+--- a/src/gallium/drivers/zink/meson.build
++++ b/src/gallium/drivers/zink/meson.build
+@@ -59,9 +59,9 @@ zink_cpp_args = []
+ inc_zink_vk = []
+ zink_link_args = []
+ 
+-if host_machine.system() == 'darwin' and with_nouveau_vk
++if host_machine.system() == 'darwin' and (with_nouveau_vk or with_intel_vk)
+   zink_c_args += ['-DWINDFALL_NVK']
+-  zink_cpp_args = ['-DWINDFALL_NVK'] # NVK is in the same program
++  zink_cpp_args = ['-DWINDFALL_NVK'] # that driver is in the same program
+ elif host_machine.system() == 'darwin'
+ 
+   # MoltenVK options
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 9c8a89f..455efa4 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -52,6 +52,8 @@
+ #define ZINK_USE_DMABUF
+ #endif
+ 
++bool wf_xe_placing(void) __attribute__((weak)); /* radeonsi/xe_windfall_drm.c */
++
+ #if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
+ #include "drm-uapi/drm_fourcc.h"
+ #else
+@@ -1747,6 +1749,10 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+    }
+ 
+    alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs);
++   if (wf_xe_placing && wf_xe_placing()) { /* memory that isn't this program's: nothing else goes there */
++      alloc_info->need_dedicated = true;
++      alloc_info->aflags |= ZINK_ALLOC_NO_SUBALLOC;
++   }
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    else
+diff --git a/src/intel/common/intel_gem.h b/src/intel/common/intel_gem.h
+index 5a85ef1..245c0b0 100644
+--- a/src/intel/common/intel_gem.h
++++ b/src/intel/common/intel_gem.h
+@@ -78,11 +78,20 @@ extern int intel_virtio_ioctl(int fd, unsigned long request, void *arg);
+ /**
+  * Call ioctl, restarting if it is interrupted
+  */
++#ifdef WINDFALL_XE
++#include "windfall/xe_windfall.h"
++#endif
++
+ static inline int
+ intel_ioctl(int fd, unsigned long request, void *arg)
+ {
+     int ret;
+ 
++#ifdef WINDFALL_XE
++    if (WF_XE_THERE)
++      return wf_xe_ioctl(fd, request, arg);
++#endif
++
+     do {
+ #ifdef HAVE_INTEL_VIRTIO
+       ret = intel_virtio_ioctl(fd, request, arg);
+diff --git a/src/intel/isl/isl.c b/src/intel/isl/isl.c
+--- a/src/intel/isl/isl.c
++++ b/src/intel/isl/isl.c
+@@ -114,7 +114,11 @@
+    if (dev->info->ver >= 20) {
+       /* L3+L4=WB; BSpec: 71582 */
+       dev->mocs.internal = 1 << 1;
++#ifdef WINDFALL_XE
++      dev->mocs.external = 0; /* as the page table says: a monitor doesn't look into the card's caches */
++#else
+       dev->mocs.external = 1 << 1;
++#endif
+       dev->mocs.protected_mask = 1 << 0;
+       /* TODO: Setting to uncached
+        * WA 14018443005:
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+index fbf6216..e6c9dcd 100644
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -33,6 +33,13 @@
+ #include "common/intel_aux_map.h"
+ #include "util/anon_file.h"
+ #include "util/futex.h"
++
++#ifdef __APPLE__ /* since macOS 14.4. Mesa's own locks go without */
++int os_sync_wait_on_address(void *addr, uint64_t value, size_t size, uint32_t flags);
++int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
++#define futex_wait(addr, value, timeout) os_sync_wait_on_address(addr, (uint32_t)(value), 4, 0)
++#define futex_wake(addr, count) os_sync_wake_by_address_all(addr, 4, 0)
++#endif
+ #include "util/os_mman.h"
+ 
+ #ifdef HAVE_VALGRIND
+@@ -1659,6 +1666,11 @@
+    if (device->info->has_llc && ((alloc_flags & not_allowed_promotion) == 0))
+       alloc_flags |= ANV_BO_ALLOC_HOST_COHERENT;
+ 
++#ifdef WINDFALL_XE
++   if (WF_XE_THERE && wf_xe_placing()) /* a monitor's: for isl's MOCS */
++      alloc_flags |= ANV_BO_ALLOC_EXTERNAL;
++#endif
++
+    uint64_t ccs_offset = 0;
+    uint64_t size = base_size;
+ 
+@@ -1880,6 +1892,11 @@ anv_device_unmap_bo(struct anv_device *device,
+ {
+    assert(!bo->from_host_ptr);
+ 
++#ifdef WINDFALL_XE
++   if (WF_XE_THERE) /* the card's memory stays mapped */
++      return VK_SUCCESS;
++#endif
++
+    struct anv_bo *real = anv_bo_get_real(bo);
+    if (real != bo) {
+       const uint64_t page_size = device->physical->page_size;
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index 6cdcb25..092c1d9 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -28,8 +28,10 @@
+ #include <xf86drm.h>
+ #include <fcntl.h>
+ #ifdef MAJOR_IN_SYSMACROS
++#ifndef __APPLE__ /* there major() is in sys/types.h */
+ #include <sys/sysmacros.h>
+ #endif
++#endif
+ 
+ #include "vk_android.h"
+ 
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+index 21725fd..a8df2df 100644
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -287,6 +287,10 @@ else
+   libanv_files += files('anv_android_stubs.c')
+ endif
+ 
++if host_machine.system() == 'darwin'
++  libanv_files += files('anv_gem.c') # Windfall links the static libraries
++endif
++
+ anv_deps += idep_intel_driver_ds_headers
+ 
+ libanv_common = static_library(
+diff --git a/src/intel/vulkan/xe/anv_kmd_backend.c b/src/intel/vulkan/xe/anv_kmd_backend.c
+index 0825247..bda7fcf 100644
+--- a/src/intel/vulkan/xe/anv_kmd_backend.c
++++ b/src/intel/vulkan/xe/anv_kmd_backend.c
+@@ -155,6 +155,15 @@ xe_gem_mmap(struct anv_device *device, struct anv_bo *bo, uint64_t offset,
+    assert(anv_device_get_pat_entry(device, bo->alloc_flags)->mmap !=
+           INTEL_DEVICE_INFO_MMAP_MODE_INVALID);
+ 
++#ifdef WINDFALL_XE
++   if (WF_XE_THERE) {
++      if (placed_addr == NULL)
++         return wf_xe_map(bo->gem_handle, offset);
++      errno = ENOSYS;
++      return MAP_FAILED;
++   }
++#endif
++
+    if (intel_ioctl(device->fd, DRM_IOCTL_XE_GEM_MMAP_OFFSET, &args))
+       return MAP_FAILED;
+ 

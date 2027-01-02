@@ -53,6 +53,8 @@ jobs:
         run: shellcheck -S error $(git ls-files '*.sh' package/windfall renderer/desktop/windfall-desktop | grep -v pi-round.sh)
       - name: Kernel module (every host configuration)
         run: ci/kernel/build.sh
+      - name: Intel Battlemage, first look at a simulated card
+        run: intel/build.sh && ci/intel_sim.sh
       - name: Clients taking turns on a simulated ring
         run: ci/kernel/turns_test.sh
       - name: Pi 5 package tools (stand-in kernel image, emulated module)
@@ -322,6 +324,8 @@ jobs:
       - name: windfall-nvidia for Malum
         if: needs.changes.outputs.nvidia == 'true'
         run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" nvidia/build.sh malum
+      - name: windfall-intel for Malum
+        run: ZIG="$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" intel/build.sh malum
 
   macos:
     # macOS runner minutes cost ten times as much on private repositories: master and on request only

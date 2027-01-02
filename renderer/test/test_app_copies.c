@@ -2985,10 +2985,17 @@ static int swaps(struct side *s, uint8_t (*air)[65536], const uint32_t *n) {
     }
     return 0;
 }
+static int chosen(const char *name) { /* WINDFALL_CHECKS="moved high": only these */
+    const char *all = getenv("WINDFALL_CHECKS");
+    char spaced[1000], word[100];
+    if (!all) return 1;
+    snprintf(spaced, sizeof spaced, " %s ", all), snprintf(word, sizeof word, " %s ", name);
+    return strstr(spaced, word) != NULL;
+}
 static int checks(struct side *s, int i, int alone, uint8_t (*air)[65536], const uint32_t *n) {
     int rc = 0;
 #define CHECK(f, ...) \
-    if (!rc || (alone && !kill(s->pid, 0))) { \
+    if (chosen(#f) && (!rc || (alone && !kill(s->pid, 0)))) { \
         const int wrong = f(s, ##__VA_ARGS__) != 0; \
         rc |= wrong; \
         if (alone || wrong) printf("%s: %s\n", #f, wrong ? "WRONG" : "ok"), fflush(stdout); \

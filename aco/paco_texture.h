@@ -97,7 +97,7 @@ struct paco_texture_view {
    uint32_t first_level, levels, first_layer, layers;
    uint8_t swizzle[4];               /* MTLTextureSwizzle: 0 zero, 1 one, 2-5 red to alpha */
 };
-/* The descriptor of a view of the texture at GPU address va. Not for Nvidia. */
+/* The descriptor of a view of the texture at GPU address va. Only for AMD. */
 bool paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_texture_view *v, uint64_t va,
                              uint32_t desc[8]);
 /* Reads as zeros (alpha one), has size 0, ignores writes: for a slot with nothing bound. */
@@ -136,7 +136,16 @@ static inline void paco_nv_sampler_entry(uint32_t place, uint32_t entry[4]) {
    entry[1] = entry[2] = entry[3] = 0;
 }
 
-/* The formats Metal's bicubic filter treats apart, as the format field of a texture descriptor's second dword (Nvidia: as the third of its
+/* Intel: a shader names a texture and a sampler by where their states are in a heap (amdgpu/paco_xe2.h). As on Nvidia, a view
+ * takes a row of them: one for reading with a sampler, then one per level for access as an image. Returns how many, 0 if it
+ * can't be made. The binding table's entry is paco_nv_texture_entry's, with the first one's byte offset; a sampler's is its offset. */
+#define PACO_XE_MAX_STATES (1 + PACO_TEX_MAX_LEVELS)
+unsigned paco_xe_texture_states(const struct paco_texture_layout *t, const struct paco_texture_view *v, uint64_t va,
+                                uint32_t states[PACO_XE_MAX_STATES][16]);
+void paco_xe_null_state(uint32_t state[16]);
+void paco_xe_sampler_state(const struct paco_sampler *s, uint32_t state[4]);
+
+/* The formats Metal's bicubic filter treats apart, as the format field of a texture descriptor's second dword (Nvidia and Intel: as the third of its
  * entry in the binding table). */
 enum paco_format_class {
    PACO_FORMAT_FLOAT32, /* filtered linearly */

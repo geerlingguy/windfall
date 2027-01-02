@@ -119,6 +119,9 @@
  *               the first and counts for itself. Optional in[1]: a sequence
  *               of the client's other channel that has to be done before
  *               these commands start. WAIT takes WF_PUSH_COPY as in[2]
+ *               With WF_CAP_INTEL see windfall_intel.h. There root can also
+ *               give in[0] the number of a context of windfall-intel's own,
+ *               whose ring got longer: the kernel tells the card's GuC
  *  16 SCREEN    (WF_CAP_NVIDIA, on a host with CURSOR_FLIP) root: what
  *               windfall-nvidia is to show on the card's monitor. in[0] the
  *               aperture offset of WF_GLYPH_SIDE x WF_GLYPH_SIDE BGRA8
@@ -220,6 +223,7 @@ struct wf_display {
 #define WF_CAP_GFX10_1 (1u << 21)      /* with WF_CAP_GFX10: a GFX10.1 card (RDNA1), whose shaders and display engine differ */
 #define WF_CAP_DISPLAYS (1u << 22)     /* with WF_CAP_SCANOUT and DISPLAY: the host has a display for each of several monitors on the card */
 #define WF_CAP_NAVI33 (1u << 23)       /* with WF_CAP_GFX11: Navi 33, whose SIMDs have a third fewer registers than Navi 32's */
+#define WF_CAP_INTEL (1u << 24)        /* an Intel Battlemage card runs (windfall_intel.h). As with WF_CAP_NVIDIA, INFO out[0] is 0, and buffers hold its own commands */
 #define WF_GLYPH_SIDE 128u             /* SCREEN */
 #define WF_PUSH_MAX 128u               /* entries in one PUSH */
 #define WF_PUSH_COPY 1u                /* PUSH in[0], WAIT in[2] */

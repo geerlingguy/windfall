@@ -140,7 +140,7 @@ in 2 of 2 runs there, and llama.cpp runs on it ([benchmarks](https://windfall.je
 | `rm_abi.hpp` | The firmware's calls for all of that |
 | `nvdec.hpp`, `nvenc.hpp`, `nvenc_controls.hpp`, `video_abi.hpp` | What the video decoder and encoder are told |
 | `video.cpp`, `video.hpp` | Those engines at work: channels and sessions |
-| `video_service.cpp`, `video_service.hpp` | Shares them between programs, see [Video](#video) |
+| `../video/service.cpp`, `../video/service.hpp` | Shares them between programs, see [Video](#video) |
 | `video_test.cpp`, `video_test.hpp` | `video-test` |
 | `shaders/` | The test shader, compiled with Mesa's NAK. `generate.sh` makes `collatz.hpp`, `generate-metal.sh` the Metal kernels' and their texture; the build doesn't need Mesa |
 | `windfall_nvidia.cpp` | The command line tool, with its Linux backend |

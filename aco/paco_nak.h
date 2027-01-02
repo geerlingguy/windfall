@@ -14,18 +14,19 @@ const struct nv_device_info *paco_nak_device(void);
 
 /* Reads constant buffer 0, which holds the kernel's arguments (struct paco_nv_args, then the binding table). */
 nir_def *paco_nak_argument(nir_builder *b, unsigned components, unsigned bits, nir_def *offset);
-/* Metal's SIMD-groups are Nvidia's warps, 32 threads both: only their numbering and a few operations need work. */
-void paco_nak_lower_simd(nir_shader *s);
 /* Fills in out->h, which has all that doesn't depend on the card, and out->code. Frees s. */
 bool paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
                       size_t errlen);
 
 /* paco_texture.c's, for paco_nv_texture.c and the other way round */
 bool paco_is_nvidia(void);
+bool paco_is_intel(void);
 uint32_t paco_gfx(void);
 enum pipe_format paco_pipe_format(uint32_t mtl_format);
 bool paco_view_fits(const struct paco_texture_layout *t, const struct paco_texture_view *v);
 bool paco_nv_format(enum pipe_format format);
 bool paco_nv_layout(struct paco_texture_layout *t, enum pipe_format format);
+bool paco_xe_format(enum pipe_format format); /* paco_xe_texture.c's */
+bool paco_xe_layout(struct paco_texture_layout *t, uint32_t pitch);
 
 #endif

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Checks hda.hpp and sound_ring.hpp against a simulated HD Audio controller with an AMD-like codec and an Nvidia-like one. ci/hda_sim.sh runs it.
+// Checks hda.hpp and sound_ring.hpp against a simulated HD Audio controller with an AMD-like codec, an Nvidia-like one and an Intel-like one. ci/hda_sim.sh runs it.
 // The controller's memory is a page that every register access goes through step() for, so it runs in its own thread.
 #include "hda.hpp"
 #include "sound_ring.hpp"
@@ -34,6 +34,7 @@ struct Controller {
     uint32_t vendor = 0x1002aa01, port = 0;       // port: 1 is DisplayPort, for Nvidia's ELD
     std::vector<uint8_t> packet;                  // the infoframe
     std::map<uint32_t, uint32_t> set; // node << 16 | verb: the last payload
+    bool shown = false;
     uint32_t at_ = 0, rirb = 0, sink = 0, answers = 0;
     std::thread thread;
 
@@ -49,6 +50,13 @@ struct Controller {
         const uint32_t node = c >> 20 & 0x7f, id = (c >> 16 & 15) == 2 || (c >> 16 & 15) == 3 ? c >> 16 & 15 : c >> 8 & 0xfff;
         const uint32_t v = id < 16 ? c & 0xffff : c & 0xff;
         if (c >> 28) bad("a command for another codec", c);
+        if (vendor >> 16 == 0x8086) { // hides its outputs at first, and has no ELD
+            if (node == 2 && id == 0xf81) return 0;
+            if (node == 2 && id == 0x781) return shown = v == 3, v;
+            if (node == 1 && id == 0xf00 && v == 4 && !shown) return 2 << 16;
+            if (id == 0xf2f) return 0;
+            if (id == 0x735) return set[node << 16 | id] = v, 0;
+        }
         const bool pin = node == 3 || node == 5;
         if (id == 0xf00) {
             if (node == 0 && v == 0) return vendor;
@@ -184,6 +192,25 @@ bool check_nvidia(bool dp) {
     return p[0] == 0x84 && !c->problems;
 }
 
+// An Intel card's: whoever asks knows the connector
+bool check_intel(bool dp) {
+    auto c = std::make_unique<Controller>();
+    c->vendor = 0x8086281e;
+    windfall::Hda hda({c->regs, c->cpu, Controller::kBus, [](uint32_t us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); },
+                       [&](const volatile void *p, uint32_t n) { c->clean(p, n); }});
+    c->silent = true;
+    if (!hda.open() || hda.monitor() != 1 || hda.pin(1) != 5) return printf("it doesn't find the monitor\n"), false;
+    char name[19] = "x";
+    bool port = dp;
+    hda.name(1, name), hda.port(1, port);
+    if (name[0] || port != dp || !hda.start(1, dp)) return false;
+    const auto set = [&](uint32_t node, uint32_t verb) { return c->set[node << 16 | verb]; };
+    if (set(4, 2) != 0x11 || set(4, 0x706) != 0x10 || set(5, 0x707) != 0x40 || set(5, 0x701) || set(3, 0x701) != 1 || set(5, 0x732) != 0xc0) return printf("the output is set up wrong\n"), false;
+    const auto &p = c->packet;
+    hda.stop();
+    return p.size() == 14 && p[0] == 0x84 && (dp ? p[1] == 0x1b && p[2] == 0x44 && p[3] == 1 && !p[4] : p[1] == 1 && p[3] == 0x70 && p[4] == 1) && !c->problems;
+}
+
 // An hour is too long for CI: 60 seconds in 2 ms steps, by a controller clock 200 ppm fast that moves 64 bytes at a time.
 bool check_clock() {
     auto s = std::make_unique<wf_sound>();
@@ -254,6 +281,8 @@ int main() {
     check("the sound controller", check_controller());
     check("an Nvidia card's, on HDMI", check_nvidia(false));
     check("an Nvidia card's, on DisplayPort", check_nvidia(true));
+    check("an Intel card's, on HDMI", check_intel(false));
+    check("an Intel card's, on DisplayPort", check_intel(true));
     check("the clock and the samples", check_clock());
     return failed != 0;
 }

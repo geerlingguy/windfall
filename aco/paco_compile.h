@@ -94,6 +94,11 @@ static inline uint64_t paco_write_end(const struct paco_write_ends *e, uint32_t 
    return paco_bound_at(&e->slot[slot], groups);
 }
 
+/* For paco_nak.c and paco_intel.c. Metal's SIMD-groups are Nvidia's warps and Intel's threads of 32 channels: only their
+ * numbering and a few operations need work. */
+struct nir_shader;
+void paco_lower_simd(struct nir_shader *s);
+
 void paco_kernel_free(struct paco_kernel *k);
 
 /* Mesa's description of the GPU (for paco_texture.c); false if it has none. */

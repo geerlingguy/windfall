@@ -1,0 +1,317 @@
+Jay, for kernels with matrix products:
+- a caller says how the registers are divided between 64-bit, 32-bit and 16-bit values, and how many the scheduler leaves free,
+  and learns how much work the shader came out as (paco_intel.c, compile_best)
+- the accumulators of matrix products stay in the same registers all the way through a loop
+- a byte of a word becomes a float in one instruction, or two if it isn't the lowest
+- with WINDFALL_CHECK set, every shader goes through Mesa's check of the hardware's rules
+Mesa's license (MIT).
+--- a/src/intel/compiler/jay/jay_partition.c
++++ b/src/intel/compiler/jay/jay_partition.c
+@@ -218,6 +218,9 @@
+    return limit;
+ }
+ 
++/* Windfall: how much of the heuristic below's share the 64-bit and the 16-bit registers get, for a caller that tries several */
++_Thread_local unsigned jay_stride_percent[2] = {100, 100};
++
+ /*
+  * Partition the register file for the entire shader.
+  *
+@@ -463,6 +466,9 @@
+       }
+    }
+ 
++   counts[JAY_STRIDE_8] = counts[JAY_STRIDE_8] * jay_stride_percent[0] / 100;
++   counts[JAY_STRIDE_2] = counts[JAY_STRIDE_2] * jay_stride_percent[1] / 100;
++
+    /* As above, but for non-split stride-4 GPRs this time: if the minimum vector
+     * length can't fit in any single existing block, we will need a new block
+     * for it.
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -583,9 +583,44 @@
+    case nir_op_f2i8:
+    case nir_op_f2u8:
+    case nir_op_f2i8_sat:
+-   case nir_op_f2u8_sat:
++   case nir_op_f2u8_sat: {
++      /* Windfall: a byte of a word becomes a float without detours, from u2f32(u2u8(extract_u8(word, 2))) or parts of that */
++      const unsigned bits = nir_src_bit_size(alu->src[0].src);
++      const bool is_float32 = alu->op == nir_op_u2f32 || alu->op == nir_op_i2f32;
++      if (is_float32 && alu->def.num_components == 1 && (bits == 8 || bits == 32)) {
++         bool is_signed = alu->op == nir_op_i2f32, found = false;
++         unsigned byte = 0;
++         nir_scalar at = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
++         if (bits == 8 && nir_scalar_is_alu(at) && nir_scalar_alu_op(at) == nir_op_u2u8) {
++            at = nir_scalar_chase_alu_src(at, 0);
++            found = true;
++         }
++         if (nir_scalar_is_alu(at) && at.def->bit_size == 32 &&
++             (nir_scalar_alu_op(at) == nir_op_extract_u8 || nir_scalar_alu_op(at) == nir_op_extract_i8)) {
++            if (!found) /* then it has its own sign */
++               is_signed = nir_scalar_alu_op(at) == nir_op_extract_i8;
++            if (found || !is_signed || alu->op == nir_op_i2f32) {
++               byte = nir_scalar_as_uint(nir_scalar_chase_alu_src(at, 1));
++               at = nir_scalar_chase_alu_src(at, 0);
++               found = true;
++            }
++         }
++         if (found && at.def->bit_size == 32) {
++            jay_def word = jay_extract_range(nj_def(at.def), at.comp, 1);
++            enum jay_type from = is_signed ? JAY_TYPE_S8 : JAY_TYPE_U8;
++            if (byte) { /* a float's channels must start at the same bit as their sources, so only the lowest byte goes in one */
++               jay_def wide = jay_alloc_def(b, dst.file, 1);
++               jay_CVT(b, is_signed ? JAY_TYPE_S32 : JAY_TYPE_U32, wide, word, from, JAY_ROUND, byte);
++               word = wide, from = is_signed ? JAY_TYPE_S32 : JAY_TYPE_U32;
++            }
++            jay_CVT(b, type, dst, word, from, JAY_ROUND, 0);
++            break;
++         }
++      }
++
+       jay_CVT(b, type, dst, src[0], jay_alu_source_type(alu, 0), JAY_ROUND, 0);
+       break;
++   }
+ 
+    case nir_op_f2f16_rtne:
+    case nir_op_f2f16_rtz:
+@@ -4814,9 +4849,26 @@
+    util_dynarray_fini(&nj.converge_blocks);
+ }
+ 
++/* Windfall: how much the last shader's arithmetic is, for a caller that picks one of several. Loops count as in jay_block::weight */
++_Thread_local float jay_work;
++
+ static void
+ jay_gather_stats(const jay_shader *s, struct genisa_stats *stats)
+ {
++   jay_work = 0;
++   jay_foreach_function(s, f) {
++      jay_foreach_block(f, block) {
++         float work = 0, runs = block->weight;
++         jay_foreach_inst_in_block(block, I) {
++            if (I->op == JAY_OPCODE_DPAS)
++               runs = block->weight * 2; /* not in a branch that only half of the threads take */
++            else if (I->op != JAY_OPCODE_SYNC)
++               work += I->uniform || jay_type_size_bits(I->type) < 32 ? 1 : 2;
++         }
++         jay_work += work * runs;
++      }
++   }
++
+    jay_foreach_inst_in_shader(s, f, I) {
+       if (I->op != JAY_OPCODE_SYNC) {
+          stats->instrs++;
+--- a/src/intel/compiler/jay/jay_register_allocate.c
++++ b/src/intel/compiler/jay/jay_register_allocate.c
+@@ -101,8 +101,10 @@
+ 
+    /* If root, affinity for the whole web */
+    struct affinity affinity;
++
++   /* Windfall: if root, a register of its own, or ~0. See assign_homes */
++   uint16_t home;
+ };
+-static_assert(sizeof(struct phi_web_node) == 20, "packed");
+ 
+ static unsigned
+ phi_web_find(struct phi_web_node *web, unsigned x)
+@@ -230,6 +232,9 @@
+    BITSET_WORD *pinned[JAY_NUM_RA_FILES], *killed[JAY_NUM_RA_FILES],
+       *sources[JAY_NUM_RA_FILES];
+ 
++   /** Windfall: GPRs that are some phi web's home */
++   BITSET_WORD *homes;
++
+    /** Vector affinities for each def. */
+    struct affinity *affinities;
+ 
+@@ -624,6 +629,7 @@
+                   enum jay_stride stride,
+                   bool allow_special)
+ {
++   jay_reg home = NO_REG; /* only if there is nothing else */
+    for (unsigned b = 0; b < ra->b.shader->partition.nr_blocks[file]; ++b) {
+       struct jay_register_block B = ra->b.shader->partition.blocks[file][b];
+ 
+@@ -631,13 +637,17 @@
+                               stride, 0, false, allow_special, allow_special)) {
+          for (unsigned i = B.start_gpr; i < B.start_gpr + B.len_gpr; ++i) {
+             if (BITSET_TEST(ra->available_regs[file], i) && i != except) {
+-               return make_reg(file, i);
++               if (file != GPR || !BITSET_TEST(ra->homes, i)) {
++                  return make_reg(file, i);
++               } else if (home == NO_REG) {
++                  home = make_reg(file, i);
++               }
+             }
+          }
+       }
+    }
+ 
+-   return NO_REG;
++   return home;
+ }
+ 
+ static jay_reg
+@@ -774,9 +784,15 @@
+          /* Model the cost of shuffling for phis */
+          struct phi_web_node *phi_web =
+             &ra->phi_web[phi_web_find(ra->phi_web, jay_channel(var, c))];
+-         if (phi_web->reg != NO_REG && r_reg(phi_web->reg) != j) {
++         if (phi_web->home != NO_REG) {
++            cost += phi_web->home == make_reg(file, j) ? 0 : 6;
++         } else if (phi_web->reg != NO_REG && r_reg(phi_web->reg) != j) {
+             cost += 2;
+          }
++         if (file == GPR && phi_web->home != make_reg(file, j) &&
++             BITSET_TEST(ra->homes, j)) {
++            cost += 3;
++         }
+ 
+          /* Choosing this register will pin it, leaving it unavailable to later
+           * smaller sources which will need a move.
+@@ -1184,7 +1200,14 @@
+       } else if (I->op == JAY_OPCODE_PHI_DST) {
+          /* Phis are special as we never shuffle them */
+          unsigned index = jay_index(I->dst);
+-         jay_reg reg = ra->phi_web[phi_web_find(ra->phi_web, index)].reg;
++         struct phi_web_node *web =
++            &ra->phi_web[phi_web_find(ra->phi_web, index)];
++         jay_reg reg = web->home != NO_REG ? web->home : web->reg;
++
++         if (reg != NO_REG && web->home == NO_REG && r_file(reg) == GPR &&
++             BITSET_TEST(ra->homes, r_reg(reg))) {
++            reg = NO_REG;
++         }
+ 
+          if (reg == NO_REG || !reg_is_available(ra, reg)) {
+             reg = find_free_reg(ra, I->dst.file, ~0);
+@@ -1338,7 +1361,7 @@
+ construct_phi_webs(struct phi_web_node *web, jay_function *f)
+ {
+    for (unsigned i = 0; i < f->ssa_alloc; ++i) {
+-      web[i] = (struct phi_web_node){ .parent = i, .reg = NO_REG };
++      web[i] = (struct phi_web_node){ .parent = i, .reg = NO_REG, .home = NO_REG };
+    }
+ 
+    jay_foreach_block(f, block) {
+@@ -1398,6 +1421,55 @@
+    }
+ }
+ 
++/*
++ * Windfall: the accumulators of matrix products are vectors that go around a loop as one phi per channel, and fill half of the
++ * registers. Left to the heuristics they trade places all the time, at ten times the instructions of the products. So each such
++ * vector gets registers of its own for the whole function, which others take only if they have to.
++ */
++static void
++assign_homes(jay_ra_state *ra, jay_function *f)
++{
++   struct jay_partition *partition = &ra->b.shader->partition;
++   struct jay_register_block block = { 0 };
++   for (unsigned b = 0; b < partition->nr_blocks[GPR]; ++b) {
++      struct jay_register_block B = partition->blocks[GPR][b];
++      if (B.type == JAY_BLOCK_NORMAL && B.stride == JAY_STRIDE_4 && !B.split && B.len_gpr > block.len_gpr)
++         block = B;
++   }
++
++   /* A product adds to its accumulator in place */
++   jay_foreach_inst_in_func(f, _, I) {
++      if (I->op == JAY_OPCODE_DPAS && !jay_is_null(I->src[0]) && jay_num_values(I->src[0]) == jay_num_values(I->dst)) {
++         jay_foreach_index(I->src[0], c, index) {
++            phi_web_union(ra->phi_web, index, jay_channel(I->dst, c));
++         }
++      }
++   }
++
++   /* From the block's end, as searches start at the beginning */
++   unsigned used = 0, most = block.len_gpr * 7 / 10;
++   jay_foreach_inst_in_func(f, _, I) {
++      if (I->op != JAY_OPCODE_DPAS || jay_is_null(I->src[0]))
++         continue;
++
++      const unsigned n = jay_num_values(I->src[0]);
++      bool fits = util_is_power_of_two_nonzero(n) && jay_num_values(I->dst) == n && used + n <= most;
++      jay_foreach_index(I->src[0], c, index) {
++         const unsigned web = phi_web_find(ra->phi_web, index);
++         fits &= ra->phi_web[web].home == NO_REG && ra->phi_web[web].rank; /* not yet, and part of a phi */
++      }
++      if (!fits)
++         continue;
++
++      used += n;
++      const unsigned at = block.start_gpr + (block.len_gpr / n * n) - used;
++      jay_foreach_index(I->src[0], c, index) {
++         ra->phi_web[phi_web_find(ra->phi_web, index)].home = make_reg(GPR, at + c);
++      }
++      BITSET_SET_COUNT(ra->homes, at, n);
++   }
++}
++
+ static void
+ jay_register_allocate_function(jay_function *f)
+ {
+@@ -1434,6 +1506,8 @@
+     * and selects one of them as a canonical/representative value.
+     */
+    construct_phi_webs(ra.phi_web, f);
++   ra.homes = BITSET_LINEAR_ZALLOC(lin_ctx, ra.num_regs[GPR]);
++   assign_homes(&ra, f);
+ 
+    /* We track the order of instructions in the program to inform coalescing */
+    uint32_t *order = linear_alloc_array(lin_ctx, uint32_t, f->ssa_alloc);
+--- a/src/intel/compiler/jay/jay_schedule.c
++++ b/src/intel/compiler/jay/jay_schedule.c
+@@ -545,6 +545,10 @@
+    return SUCCESS;
+ }
+ 
++/* Windfall: how many GPRs the scheduler leaves free in blocks without and with matrix products, before registers are allocated, for
++ * a caller that tries several */
++_Thread_local unsigned jay_spare_gprs[2];
++
+ static void
+ pass(jay_function *f)
+ {
+@@ -638,6 +642,12 @@
+             schedule_block(block, &sctx, memctx, BACKWARD | PRESSURE);
+          }
+       } else if (sctx.phase == POSTSPILL) {
++         bool products = false;
++         jay_foreach_inst_in_block(block, I) {
++            products |= I->op == JAY_OPCODE_DPAS;
++         }
++         sctx.demand_limit[GPR] = f->shader->num_regs[GPR] - jay_spare_gprs[products];
++
+          /* Try to schedule forwards & backwards */
+          enum sched_result fwd = schedule_block(block, &sctx, memctx, LATENCY);
+          enum sched_result bw =
+--- a/src/intel/compiler/jay/jay_to_binary.c
++++ b/src/intel/compiler/jay/jay_to_binary.c
+@@ -6,6 +6,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "compiler/gen/gen.h"
+@@ -804,7 +805,7 @@
+       .devinfo = jc.devinfo,
+       .compact_all = !INTEL_DEBUG(DEBUG_NO_COMPACTION),
+ #ifdef NDEBUG
+-      .skip_validation = true,
++      .skip_validation = !getenv("WINDFALL_CHECK"), /* Windfall: on request here too */
+ #endif
+       .insts = jc.insts,
+       .num_insts = jc.num_insts,
+@@ -826,7 +827,7 @@
+       };
+       gen_print(&print_params);
+       ralloc_free(mem_ctx);
+-      UNREACHABLE("invalid assembly");
++      abort(); /* Windfall: UNREACHABLE would go on without assertions */
+    }
+ 
+    code_size = enc_params.raw_bytes_size;

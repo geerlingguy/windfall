@@ -37,6 +37,7 @@ ci/gfx12_sim.sh            # the same for Navi 48
 ci/dce11_sim.sh            # displays on Polaris cards
 ci/polaris_video_sim.sh    # video on Polaris cards
 ci/nvidia_sim.sh           # Nvidia cards; build with nvidia/build.sh first
+ci/intel_sim.sh            # Intel cards: a first look and the start of their firmware
 ci/hda_sim.sh              # sound
 ci/kernel/turns_test.sh    # how programs take turns on the card
 ci/video_stream.sh         # what the video decoder reads from a stream's headers

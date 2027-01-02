@@ -1,5 +1,5 @@
 /*
- * windfall-aco: compiles a Metal kernel for an AMD GPU (GFX8 to 12) or an Nvidia one (sm86: GA10x, sm120: GB20x) into a
+ * windfall-aco: compiles a Metal kernel for an AMD GPU (GFX8 to 12) or an Nvidia one (sm86: GA10x, sm120: GB20x), or an Intel Battlemage (xe2) into a
  * small "PACO" file that `windfall-amdgpu run-kernel` loads into VRAM and
  * dispatches. The compiler itself is paco_compile.c.
  *
@@ -99,7 +99,7 @@ static void
 usage(void)
 {
    fprintf(stderr, "usage: windfall-aco [--air FILE --kernel NAME | --builtin fill_buffer|copy_bytes|copy_plane] [--local X,Y,Z] [--tg INDEX=BYTES] [--link FUNCTION=FILE]... [--aligned] [--wide] [--groups X,Y,Z] [--nir] "
-                   "[--disasm] [--gfx 8|9|10|10.1|11|12|sm86|sm120] -o OUT.paco\n"
+                   "[--disasm] [--gfx 8|9|10|10.1|11|12|sm86|sm120|xe2] -o OUT.paco\n"
                    "       windfall-aco --air FILE --all   (compile every kernel in FILE, report each)\n");
    exit(2);
 }
@@ -144,7 +144,7 @@ main(int argc, char **argv)
          out = argv[++i];
       else if (!strcmp(argv[i], "--gfx") && i + 1 < argc) {
          const char *gfx = argv[++i];
-         const uint32_t known[] = {PACO_GFX8, PACO_GFX9, PACO_GFX10, PACO_GFX10_1, PACO_GFX11, PACO_NAVI33, PACO_GFX12, PACO_SM86, PACO_SM120};
+         const uint32_t known[] = {PACO_GFX8, PACO_GFX9, PACO_GFX10, PACO_GFX10_1, PACO_GFX11, PACO_NAVI33, PACO_GFX12, PACO_SM86, PACO_SM120, PACO_XE2};
          const unsigned count = sizeof(known) / sizeof(known[0]);
          unsigned n = 0;
          while (n < count && strcmp(gfx, paco_gfx_name(known[n])))

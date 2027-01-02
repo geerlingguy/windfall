@@ -1,0 +1,34 @@
+Build Mesa 26.3.3's compiler for Intel cards (brw) without a driver.
+
+Adds -Dbrw-compiler=true, for Metal compute on Battlemage.
+
+diff --git a/meson.build b/meson.build
+index 92c10e8..65f4d48 100644
+--- a/meson.build
++++ b/meson.build
+@@ -406,6 +406,7 @@ with_any_intel = [
+   with_intel_hasvk,
+   with_intel_tools,
+   with_intel_vk,
++  get_option('brw-compiler'),
+ ].contains(true)
+ with_any_nouveau = with_gallium_nouveau or with_nak
+ with_any_panfrost = [
+diff --git a/meson.options b/meson.options
+index fa91a56..81b15a9 100644
+--- a/meson.options
++++ b/meson.options
+@@ -202,6 +202,13 @@ option(
+   description : 'Build the Nvidia shader compiler (NAK) and image layouts (NIL) without a driver',
+ )
+ 
++option(
++  'brw-compiler',
++  type : 'boolean',
++  value : false,
++  description : 'Build the Intel shader compiler (brw) and common libraries without a driver',
++)
++
+ option(
+   'vulkan-drivers',
+   type : 'array',

@@ -15,6 +15,8 @@
 - **nouveau** (Linux, `drivers/gpu/drm/nouveau`, MIT) and Nvidia's headers in it (MIT, copyright (c) NVIDIA CORPORATION):
   `nvidia/gsp.cpp` follows its start sequence for the GSP firmware, and `nvidia/gsp_abi.hpp` has the layouts.
   `nvidia/compute.cpp` follows its channels, contexts and page tables, with the layouts in `nvidia/rm_abi.hpp`.
+- **xe** (Linux, `drivers/gpu/drm/xe`, MIT, copyright (c) Intel Corporation): the registers and steps in `intel/xe2.cpp`, and the
+  layout of the GuC's firmware file.
 - **NAK**, Mesa's shader compiler for Nvidia cards (MIT): it compiled `nvidia/shaders/collatz.hpp`, and the launch description in
   `nvidia/compute.cpp` has the same contents as Mesa's.
 - **SexOS** (github.com/Xaebia/sexos, GPL-2.0-or-later or MIT, used under MIT): `crates/sex-satin/src/rays.rs` worked out the
