@@ -7,7 +7,7 @@
  * the plug-in's buffer copies can fill and read, as radeonsi does on macOS,
  * where 2D tiling still goes wrong. Mesa's addrlib computes the layout, since
  * the GPU derives the address of every level past 0 itself.
- * Nvidia cards are different: paco_nv_texture.c.
+ * Nvidia and Intel cards are different: paco_nv_texture.c, paco_xe_texture.c.
  */
 #include <math.h>
 #include <pthread.h>
@@ -115,7 +115,7 @@ uint32_t
 paco_format_bytes(uint32_t mtl_format)
 {
    const enum pipe_format f = paco_pipe_format(mtl_format);
-   return f == PIPE_FORMAT_NONE || (paco_is_nvidia() && !paco_nv_format(f)) ? 0 : util_format_get_blocksize(f);
+   return f == PIPE_FORMAT_NONE || (paco_is_nvidia() && !paco_nv_format(f)) || (paco_is_intel() && !paco_xe_format(f)) ? 0 : util_format_get_blocksize(f);
 }
 
 /* addrlib's rule for linear-aligned surfaces: 64 texels, and 256 bytes. RDNA1 always takes the width rounded up to 256
@@ -199,8 +199,8 @@ paco_texture_layout(struct paco_texture_layout *t, uint32_t bytes_per_row, char 
                   bytes_per_row, t->width, t->bpp, align);
          return false;
       }
-      struct radeon_surf surf;
-      if (!compute_surface(t, &surf)) {
+      struct radeon_surf surf = {0};
+      if (paco_is_intel() ? !paco_xe_layout(t, bytes_per_row) : !compute_surface(t, &surf)) {
          snprintf(err, errlen, "no layout for a %ux%u texture on a buffer", t->width, t->height);
          return false;
       }
@@ -217,8 +217,8 @@ paco_texture_layout(struct paco_texture_layout *t, uint32_t bytes_per_row, char 
       t->size = (uint64_t)bytes_per_row * (t->height - 1) + (uint64_t)t->width * t->bpp;
       return true;
    }
-   if (paco_is_nvidia()) {
-      if (!paco_nv_layout(t, paco_pipe_format(t->format)))
+   if (paco_is_nvidia() || paco_is_intel()) {
+      if (paco_is_intel() ? !paco_xe_layout(t, 0) : !paco_nv_layout(t, paco_pipe_format(t->format)))
          snprintf(err, errlen, "no layout for a %ux%ux%u texture", t->width, t->height, t->depth);
       return t->size != 0;
    }
@@ -270,7 +270,7 @@ paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_t
    const enum pipe_format format = paco_pipe_format(v->format);
    const bool cube = v->type == PACO_TEX_CUBE || v->type == PACO_TEX_CUBE_ARRAY;
    const bool plain = v->type == PACO_TEX_1D || v->type == PACO_TEX_2D;
-   if (!paco_view_fits(t, v) || va % PACO_TEX_BASE_ALIGN || paco_is_nvidia())
+   if (!paco_view_fits(t, v) || va % PACO_TEX_BASE_ALIGN || paco_is_nvidia() || paco_is_intel())
       return false;
    struct radeon_surf surf;
    if (!compute_surface(t, &surf))
@@ -428,7 +428,7 @@ paco_nv_texture_entry(const struct paco_texture_view *v, uint32_t first, uint32_
 uint32_t
 paco_format_field_mask(void)
 {
-   if (paco_is_nvidia())
+   if (paco_is_nvidia() || paco_is_intel())
       return ~0u;
    pthread_once(&g_once, texture_init);
    const enum amd_gfx_level gfx = g_tex_info.gfx_level;
@@ -443,7 +443,7 @@ paco_format_fields(enum paco_format_class c, uint32_t fields[32])
 {
    const uint32_t mask = paco_format_field_mask();
    unsigned n = 0;
-   if (paco_is_nvidia()) {
+   if (paco_is_nvidia() || paco_is_intel()) {
       fields[0] = 1 + c;
       return 1;
    }

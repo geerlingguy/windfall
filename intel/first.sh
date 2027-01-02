@@ -21,8 +21,17 @@ count 64,1,1
 private 64,1,1
 matrix 32,1,1
 products 32,1,1
+paint 8,8,1
+look 8,8,1
 speed 64,1,1
 KERNELS
+mapfile -t libs <"$root/mesa.libs"
+llvm=$("${LLVM_CONFIG:-llvm-config}" --libdir)
+cc -std=gnu11 -O1 -Wall -Wextra -I"$here/../aco" -I"$here/../amdgpu" -c "$here/first_texture.c" -o "$out/first_texture.o"
+# shellcheck disable=SC2046
+c++ -o "$out/first_texture" "$out/first_texture.o" -Wl,--start-group "$root/libpaco.a" "${libs[@]}" -Wl,--end-group \
+    -L"$llvm" $("${LLVM_CONFIG:-llvm-config}" --link-shared --libs) -Wl,-rpath,"$llvm" -lexpat -lz -lpthread -lm
+"$out/first_texture" >"$out/texture"
 python3 -I - "$out" >"$here/first_shaders.hpp" <<'PYTHON'
 import struct, sys
 from pathlib import Path
@@ -35,6 +44,6 @@ for name in (out / "names").read_text().split():
     for i in range(0, len(words), 12):
         print("    " + " ".join(f"0x{w:x}," for w in words[i:i + 12]))
     print("};")
-print("\n} // namespace windfall::intel")
+print((out / "texture").read_text() + "\n} // namespace windfall::intel")
 PYTHON
 echo "wrote $here/first_shaders.hpp"

@@ -157,7 +157,7 @@ INC=(
     -I"$MESA/src/mesa" -I"$MESA/src/amd" -I"$MESA/src/amd/common" -I"$MESA/src/amd/common/nir"
     -I"$MESA/src/amd/compiler" -I"$BUILD/src" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir"
     -I"$BUILD/src/amd/common" -I"$BUILD/src/amd/compiler"
-    -I"$MESA/src/intel" -I"$MESA/src/intel/compiler" -I"$BUILD/src/intel" -I"$MESA/src/intel/compiler/gen" -I"$BUILD/src/intel/compiler/gen"
+    -I"$MESA/src/intel" -I"$MESA/src/intel/genxml" -I"$MESA/src/intel/compiler" -I"$BUILD/src/intel" -I"$MESA/src/intel/compiler/gen" -I"$BUILD/src/intel/compiler/gen"
 )
 if [ "$NAK" = 1 ]; then
     INC+=(-I"$MESA/src/nouveau/compiler" -I"$MESA/src/nouveau/headers" -I"$BUILD/src/nouveau/nil" -I"$PROJECT/include")
@@ -179,12 +179,13 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_texture.c" -o "$OBJ/paco_texture.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_cache.c" -o "$OBJ/paco_cache.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_nv_texture.c" -o "$OBJ/paco_nv_texture.o"
+"$CC" "${CFLAGS[@]}" -c "$HERE/paco_xe_texture.c" -o "$OBJ/paco_xe_texture.o"
 "$CC" "${CFLAGS[@]}" -I"$LLVM_INC" -c "$HERE/windfall_aco.c" -o "$OBJ/windfall_aco.o"
 # libpaco.a: the compiler without its command line, for the WindfallMetal
 # Metal plug-in (metal/build.sh), with the Mesa archives it needs
 # listed in mesa.libs.
 rm -f "$ROOT/libpaco.a"
-"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_intel.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" \
+"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_intel.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" "$OBJ/paco_xe_texture.o" \
     "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/air_rays_nv.o" "$OBJ/amdgpu_devices.o"
 DRM=() # Mesa's list of Intel cards can ask the kernel's driver too
@@ -193,7 +194,7 @@ printf '%s\n' "${LIBS[@]/#/$BUILD/}" ${DRM[@]+"${DRM[@]}"} > "$ROOT/mesa.libs"
 # NAK and NIR call each other, which only GNU ld needs to be told.
 GROUP=("${LIBS[@]/#/$BUILD/}")
 [ "$(uname)" = Darwin ] || GROUP=(-Wl,--start-group "${GROUP[@]}" -Wl,--end-group "${DRM[@]}")
-"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/windfall-aco" "$OBJ/windfall_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_intel.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" \
+"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/windfall-aco" "$OBJ/windfall_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_intel.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" "$OBJ/paco_xe_texture.o" \
     "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/air_rays_nv.o" "$OBJ/amdgpu_devices.o" "${GROUP[@]}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm

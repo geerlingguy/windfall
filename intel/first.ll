@@ -324,7 +324,89 @@ done:
   ret void
 }
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9}
+; min and mag linear, normalized, clamp to edge
+@__air_sampler_state = internal addrspace(2) constant i64 34901797600496201, align 8
+declare ptr addrspace(2) @air.get_read_sampler()
+declare float @air.rint.f32(float)
+declare void @air.write_texture_2d_array.v4f32(ptr addrspace(1), <2 x i32>, i32, <4 x float>, i32, i32)
+declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, <2 x i32>, i32, i32)
+declare { <4 x float>, i8 } @air.sample_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, i1, <2 x i32>, i1, float, float, i32)
+
+; t.write(float4(at, 255) / 255, at.xy, at.z)
+define void @paint(ptr addrspace(1) %t, <3 x i32> %at) {
+  %xy = shufflevector <3 x i32> %at, <3 x i32> poison, <2 x i32> <i32 0, i32 1>
+  %z = extractelement <3 x i32> %at, i64 2
+  %four = shufflevector <3 x i32> %at, <3 x i32> <i32 255, i32 poison, i32 poison>, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %f = uitofp <4 x i32> %four to <4 x float>
+  %v = fdiv <4 x float> %f, splat (float 255.0)
+  call void @air.write_texture_2d_array.v4f32(ptr addrspace(1) %t, <2 x i32> %xy, i32 %z, <4 x float> %v, i32 0, i32 2)
+  ret void
+}
+
+; A texel as an integer: red in halves of 1/255, green and blue in whole ones
+define internal i32 @texel(<4 x float> %v) alwaysinline {
+  %s = fmul <4 x float> %v, <float 510.0, float 255.0, float 255.0, float 3.0>
+  %r0 = extractelement <4 x float> %s, i64 0
+  %g0 = extractelement <4 x float> %s, i64 1
+  %b0 = extractelement <4 x float> %s, i64 2
+  %a0 = extractelement <4 x float> %s, i64 3
+  %r1 = call float @air.rint.f32(float %r0)
+  %g1 = call float @air.rint.f32(float %g0)
+  %b1 = call float @air.rint.f32(float %b0)
+  %a1 = call float @air.rint.f32(float %a0)
+  %r = fptoui float %r1 to i32
+  %g = fptoui float %g1 to i32
+  %b = fptoui float %b1 to i32
+  %a = fptoui float %a1 to i32
+  %g2 = shl i32 %g, 10
+  %b2 = shl i32 %b, 20
+  %a2 = shl i32 %a, 30
+  %rg = or i32 %r, %g2
+  %ba = or i32 %b2, %a2
+  %all = or i32 %rg, %ba
+  ret i32 %all
+}
+
+; b[2 * n] = texel(t.sample(linear, (at.xy + (1, 0.5)) / size, at.z)), between two texels of a row; b[2 * n + 1] = texel(t.read(at.xy / 2, at.z, 1))
+define void @look(ptr addrspace(1) %t, ptr addrspace(1) %b, <3 x i32> %at) {
+  %rs = call ptr addrspace(2) @air.get_read_sampler()
+  %xy = shufflevector <3 x i32> %at, <3 x i32> poison, <2 x i32> <i32 0, i32 1>
+  %x = extractelement <3 x i32> %at, i64 0
+  %y = extractelement <3 x i32> %at, i64 1
+  %z = extractelement <3 x i32> %at, i64 2
+  %f = uitofp <2 x i32> %xy to <2 x float>
+  %m = fadd <2 x float> %f, <float 1.0, float 0.5>
+  %c = fmul <2 x float> %m, <float 0.015625, float 0.03125>
+  %s0 = call { <4 x float>, i8 } @air.sample_texture_2d_array.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> %c, i32 %z, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %s1 = extractvalue { <4 x float>, i8 } %s0, 0
+  %s2 = call i32 @texel(<4 x float> %s1)
+  %half = lshr <2 x i32> %xy, splat (i32 1)
+  %r0 = call { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> %half, i32 %z, <2 x i32> zeroinitializer, i32 1, i32 0)
+  %r1 = extractvalue { <4 x float>, i8 } %r0, 0
+  %r2 = call i32 @texel(<4 x float> %r1)
+  %zy = mul i32 %z, 32
+  %row = add i32 %zy, %y
+  %rows = mul i32 %row, 64
+  %n = add i32 %rows, %x
+  %n2 = shl i32 %n, 1
+  %i = zext i32 %n2 to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %i
+  store i32 %s2, ptr addrspace(1) %p, align 4
+  %q = getelementptr inbounds i32, ptr addrspace(1) %p, i64 1
+  store i32 %r2, ptr addrspace(1) %q, align 4
+  ret void
+}
+
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !30, !31}
+!30 = !{ptr @paint, !0, !32}
+!31 = !{ptr @look, !0, !33}
+!32 = !{!34, !36}
+!33 = !{!35, !37, !38}
+!34 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d_array<float, write>", !"air.arg_name", !"t"}
+!35 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"t"}
+!36 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"at"}
+!37 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!38 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"at"}
 !0 = !{}
 !1 = !{ptr @numbers, !0, !11}
 !2 = !{ptr @places, !0, !12}

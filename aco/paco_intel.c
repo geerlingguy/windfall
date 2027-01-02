@@ -46,6 +46,20 @@ paco_intel_options(void)
    return &g_brw->nir_options[MESA_SHADER_COMPUTE];
 }
 
+const struct intel_device_info *
+paco_intel_device(void)
+{
+   return &g_dev;
+}
+
+nir_def *
+paco_intel_state(nir_builder *b, nir_def *offset, bool sampler)
+{
+   return nir_resource_intel(b, 1, 32, nir_imm_int(b, 0), offset, nir_imm_int(b, 0), nir_imm_int(b, 0), .desc_set = -1, .binding = -1,
+                             .resource_block_intel = UINT32_MAX,
+                             .resource_access_intel = nir_resource_intel_bindless | (sampler ? nir_resource_intel_sampler : 0));
+}
+
 nir_def *
 paco_intel_argument(nir_builder *b, unsigned components, unsigned bits, nir_def *offset)
 {
@@ -207,6 +221,12 @@ const struct nir_shader_compiler_options *
 paco_intel_options(void)
 {
    return NULL;
+}
+nir_def *
+paco_intel_state(nir_builder *b, nir_def *offset, bool sampler)
+{
+   (void)b, (void)sampler;
+   return offset;
 }
 nir_def *
 paco_intel_argument(nir_builder *b, unsigned components, unsigned bits, nir_def *offset)

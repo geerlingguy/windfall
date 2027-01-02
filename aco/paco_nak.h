@@ -20,10 +20,13 @@ bool paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool di
 
 /* paco_texture.c's, for paco_nv_texture.c and the other way round */
 bool paco_is_nvidia(void);
+bool paco_is_intel(void);
 uint32_t paco_gfx(void);
 enum pipe_format paco_pipe_format(uint32_t mtl_format);
 bool paco_view_fits(const struct paco_texture_layout *t, const struct paco_texture_view *v);
 bool paco_nv_format(enum pipe_format format);
 bool paco_nv_layout(struct paco_texture_layout *t, enum pipe_format format);
+bool paco_xe_format(enum pipe_format format); /* paco_xe_texture.c's */
+bool paco_xe_layout(struct paco_texture_layout *t, uint32_t pitch);
 
 #endif

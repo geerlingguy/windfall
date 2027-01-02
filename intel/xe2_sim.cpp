@@ -574,7 +574,7 @@ struct WorkCard final : GucCard {
         }
         return true;
     }
-    void launch(const uint32_t (&w)[40], uint64_t heap, uint32_t mocs, uint64_t scratch) {
+    void launch(const uint32_t (&w)[40], uint64_t heap, uint64_t heapOfStates, uint32_t mocs, uint64_t scratch) {
         check(heap && (w[0] & ~(1u << 14)) == 0x72080026 && !w[1] && !w[2] && !w[3] && !w[13] && !w[14] && !w[18] && !w[20] && !w[21] && !w[22] && !w[23] && !w[25], "a launch");
         check(w[27] == mocs << 5 && (w[4] & 0xc206007f) == 0x82040000, "a launch's settings");
         const uint64_t code = heap + w[19], block = uint64_t(w[33]) << 32 | w[32];
@@ -585,10 +585,10 @@ struct WorkCard final : GucCard {
             check(v, "a launch's block isn't mapped");
             a[i] = *v;
         }
-        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed);
-        check(places || shared || loops || count || priv || matrix || products || speed || is(code, kNumbers), "a launch's code");
+        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed), paint = is(code, kPaint), look = is(code, kLook);
+        check(paint || look || places || shared || loops || count || priv || matrix || products || speed || is(code, kNumbers), "a launch's code");
         const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
-        check(full[0] == (places ? 8u : loops || matrix || products ? 32u : 64u) && full[1] == (places ? 4u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
+        check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
         uint32_t local[3];
         for (int d = 0; d < 3; d++) {
             const uint32_t left = a[4 + d] - w[10 + d] * full[d];
@@ -609,7 +609,7 @@ struct WorkCard final : GucCard {
         const bool partial = threads != full[0] * full[1] * full[2];
         check(a[11] == partial && (w[24] & 1023) == (threads + 31) / 32 && w[5] == (threads % 32 ? (1u << threads % 32) - 1 : ~0u), "a launch's threads");
         check((w[24] >> 16) == (shared ? 0x1001u : 0u) && w[26] == (shared ? 1u : 0u), "a launch's threadgroup memory and barrier");
-        check((w[4] >> 26 & 15) == (places ? 15u : 9u) && !(w[4] & 0x01f80000), "a launch's numbers of threads");
+        check((w[4] >> 26 & 15) == (places ? 15u : paint || look ? 11u : 9u) && !(w[4] & 0x01f80000), "a launch's numbers of threads");
         const auto cell = [&](int slot, uint32_t i) -> uint32_t & {
             uint32_t *v = job((uint64_t(a[17 + slot * 4]) << 32 | a[16 + slot * 4]) + i * 4);
             check(i * 4 < a[18 + slot * 4] && v, "a shader wrote outside of its buffer");
@@ -623,7 +623,26 @@ struct WorkCard final : GucCard {
                 if (trouble == LostThreads && t == 40) continue;
                 const uint32_t g[] = {g0, g1, g2}, l[] = {t % local[0], t / local[0] % local[1], t / local[0] / local[1]};
                 const uint32_t x = g[0] * full[0] + l[0], y = g[1] * full[1] + l[1], z = g[2] * full[2] + l[2];
-                if (places) {
+                if (paint || look) {
+                    const int entry = look ? 24 : 16; // behind the table's buffers
+                    const uint32_t first = uint32_t(*job(block + entry * 4)), levels = *job(block + entry * 4 + 4);
+                    const auto state = [&](uint32_t at, int i) { const uint32_t *v = job(heapOfStates + at + i * 4); check(v, "a state that isn't mapped"); return *v; };
+                    const auto texel = [&](uint32_t at, uint32_t level, uint32_t tx, uint32_t ty) -> uint32_t & {
+                        check(state(at, 0) >> 29 == 1 && (state(at, 1) >> 25 & 63) == mocs && (uint64_t(state(at, 9)) << 32 | state(at, 8)) == kTextureAddress, "a texture's state");
+                        return *job(kTextureAddress + kTexture[level].offset + z * kTexture[level].layerBytes + ty * kTexture[level].pitch + tx * 4);
+                    };
+                    check(levels == 3 && first, "a texture's entry");
+                    if (paint) {
+                        texel(first + 64, 0, x, y) = x | y << 8 | z << 16 | 255u << 24;
+                    } else {
+                        const uint32_t sampler = *job(block + 32 * 4);
+                        check(sampler % 32 == 0 && (state(sampler, 0) >> 14 & 63) == 9, "a sampler's filters");
+                        const uint32_t left = texel(first, 0, x, y), right = texel(first, 0, std::min(x + 1, 63u), y), low = texel(first, 1, x / 2, y / 2);
+                        const uint32_t n = ((z * 32 + y) * 64 + x) * 2;
+                        cell(0, n) = ((left & 255) + (right & 255)) | (left >> 8 & 255) << 10 | (left >> 16 & 255) << 20 | 3u << 30;
+                        cell(0, n + 1) = (low & 255) * 2 | (low >> 8 & 255) << 10 | (low >> 16 & 255) << 20 | 3u << 30;
+                    }
+                } else if (places) {
                     cell(0, (z * a[5] + y) * a[4] + x) = l[0] | l[1] << 5 | l[2] << 10 | g[0] << 15 | g[1] << 20 | g[2] << 25;
                 } else if (shared) {
                     cell(0, x) = (g[0] * 64 + 63 - l[0]) * 5 + 1;
@@ -701,7 +720,7 @@ struct WorkCard final : GucCard {
                 check(c.kind != 3 && mode && cores, "a launch before the setup");
                 uint32_t v[40] = {w};
                 for (int i = 1; i < 40; i++) v[i] = next();
-                launch(v, heap, mocs, scratch ? states + scratch : 0);
+                launch(v, heap, states, mocs, scratch ? states + scratch : 0);
                 waited = false;
                 continue;
             }

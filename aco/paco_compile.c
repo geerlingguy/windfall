@@ -73,6 +73,11 @@ paco_is_nvidia(void)
 {
    return is_nvidia();
 }
+bool
+paco_is_intel(void)
+{
+   return is_intel();
+}
 uint32_t
 paco_gfx(void)
 {
@@ -694,8 +699,8 @@ texture_descriptor(nir_builder *b, struct lower_state *st, unsigned slot)
       st->fail = "a texture that is not a kernel argument";
       return nir_imm_zero(b, 8, 32);
    }
-   if (is_nvidia()) /* the first dword of paco_nv_texture_entry */
-      return paco_nak_argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_texture_offset(&st->layout, slot)));
+   if (!is_amd()) /* the first dword of paco_nv_texture_entry */
+      return argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_texture_offset(&st->layout, slot)));
    return load_descriptor(b, st, paco_texture_offset(&st->layout, slot), 8);
 }
 
@@ -715,13 +720,18 @@ inline_sampler(const struct mf_air_info *air, unsigned slot, bool point)
    return s;
 }
 
-/* Nvidia: the place of a constexpr sampler's entry in the binding table */
+/* Nvidia and Intel: the place of a constexpr sampler's entry in the binding table */
 static uint32_t
 inline_sampler_offset(struct lower_state *st, const struct paco_sampler *s)
 {
    struct paco_kernel *k = st->out;
    uint32_t header[8], i = 0;
-   paco_nv_sampler_header(s, header);
+   if (is_intel()) {
+      memset(header, 0, sizeof(header));
+      paco_xe_sampler_state(s, header);
+   } else {
+      paco_nv_sampler_header(s, header);
+   }
    while (i < k->inline_samplers && memcmp(k->inline_sampler[i], header, sizeof(header)))
       i++;
    if (i == PACO_MAX_INLINE_SAMPLERS) {
@@ -740,8 +750,8 @@ sampler_descriptor(nir_builder *b, struct lower_state *st, unsigned slot, bool p
        slot - MF_AIR_INLINE_SAMPLER_BASE < st->air->inline_sampler_count) {
       const struct paco_sampler s = inline_sampler(st->air, slot, point);
       uint32_t d[4];
-      if (is_nvidia())
-         return paco_nak_argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + inline_sampler_offset(st, &s)));
+      if (!is_amd())
+         return argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + inline_sampler_offset(st, &s)));
       paco_sampler_descriptor(&s, d);
       return nir_imm_ivec4(b, (int)d[0], (int)d[1], (int)d[2], (int)d[3]);
    }
@@ -749,8 +759,8 @@ sampler_descriptor(nir_builder *b, struct lower_state *st, unsigned slot, bool p
       st->fail = "a sampler that is not a kernel argument";
       return nir_imm_zero(b, 4, 32);
    }
-   if (is_nvidia())
-      return paco_nak_argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_sampler_offset(&st->layout, slot)));
+   if (!is_amd())
+      return argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_sampler_offset(&st->layout, slot)));
    return load_descriptor(b, st, paco_sampler_offset(&st->layout, slot), 4);
 }
 
@@ -801,7 +811,7 @@ format_is(nir_builder *b, nir_def *desc, enum paco_format_class class)
 {
    uint32_t f[32];
    const unsigned n = paco_format_fields(class, f);
-   nir_def *have = nir_iand_imm(b, nir_channel(b, desc, is_nvidia() ? 2 : 1), paco_format_field_mask());
+   nir_def *have = nir_iand_imm(b, nir_channel(b, desc, is_amd() ? 1 : 2), paco_format_field_mask());
    nir_def *is = nir_imm_false(b);
    for (unsigned i = 0; i < n; i++)
       is = nir_ior(b, is, nir_ieq_imm(b, have, f[i]));
@@ -881,17 +891,18 @@ lower_bicubic(nir_builder *b, nir_tex_instr *t, void *data)
    return true;
 }
 
-/* Nvidia: which header an image access of a level takes. Those of the view's levels follow the one for samplers, and header 0
- * is for nothing (paco_nv_texture_headers). */
+/* Nvidia and Intel: which header or state an image access of a level takes. Those of the view's levels follow the one for
+ * samplers, and the one at 0 is for nothing (paco_nv_texture_headers, paco_xe_texture_states). */
 static nir_def *
 image_header(nir_builder *b, struct lower_state *st, unsigned slot, nir_def *level)
 {
    nir_def *first = texture_descriptor(b, st, slot);
    if (st->fail)
       return first;
-   nir_def *levels = paco_nak_argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_texture_offset(&st->layout, slot) + 4));
+   nir_def *levels = argument(b, 1, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_texture_offset(&st->layout, slot) + 4));
    level = nir_u2u32(b, level);
-   return nir_bcsel(b, nir_ult(b, level, levels), nir_iadd(b, nir_iadd_imm(b, first, 1), level), nir_imm_int(b, 0));
+   nir_def *at = is_intel() ? nir_iadd(b, nir_iadd_imm(b, first, 64), nir_ishl_imm(b, level, 6)) : nir_iadd(b, nir_iadd_imm(b, first, 1), level);
+   return nir_bcsel(b, nir_ult(b, level, levels), at, nir_imm_int(b, 0));
 }
 
 static nir_def *
@@ -944,7 +955,7 @@ widen_textures(nir_builder *b, nir_instr *instr, void *data)
 }
 
 /* Textures from memory (argument buffers) and samplers from a constant list. Threads can each pick another one, but AMD's
- * instructions take one texture and sampler per wave: those become loops over the different ones. */
+ * and Intel's instructions take one texture and sampler per wave: those become loops over the different ones. */
 static bool
 mark_handles(nir_builder *b, nir_tex_instr *t, void *data)
 {
@@ -956,7 +967,7 @@ mark_handles(nir_builder *b, nir_tex_instr *t, void *data)
 }
 
 /* The descriptors behind the handles. A texture's is the address of its descriptor, or on Nvidia the place of its first
- * header (the driver's side: gpuResourceID in metal/device.m); 0 is no texture. */
+ * header, on Intel of its first state (the driver's side: gpuResourceID in metal/device.m); 0 is no texture. */
 static bool
 lower_handles(nir_builder *b, nir_tex_instr *t, void *data)
 {
@@ -972,7 +983,7 @@ lower_handles(nir_builder *b, nir_tex_instr *t, void *data)
                 : nir_tex_instr_need_sampler(t) && t->sampler_index >= MF_AIR_INLINE_SAMPLER_BASE &&
                      bicubic >> (t->sampler_index - MF_AIR_INLINE_SAMPLER_BASE) & 1)
       st->fail = "filter::bicubic with a texture from an argument buffer or a list of samplers";
-   if (tex >= 0 && !is_nvidia()) {
+   if (tex >= 0 && is_amd()) {
       uint32_t none[8];
       nir_def *handle = t->src[tex].src.ssa, *null[8];
       paco_null_texture_descriptor(none);
@@ -1020,9 +1031,9 @@ lower_textures(nir_builder *b, nir_instr *instr, void *data)
       const unsigned slot = nir_src_as_uint(in->src[0]);
       if (is_cube(st, slot))
          st->fail = "unfiltered access to a cube texture it writes";
-      nir_def *desc = !is_nvidia() ? texture_descriptor(b, st, slot)
+      nir_def *desc = is_amd() ? texture_descriptor(b, st, slot)
                                    : image_header(b, st, slot, in->src[in->intrinsic == nir_intrinsic_image_store ? 4 : 3].ssa);
-      nir_rewrite_image_intrinsic(in, desc, nir_image_intrinsic_type_bindless);
+      nir_rewrite_image_intrinsic(in, is_intel() ? paco_intel_state(b, desc, false) : desc, nir_image_intrinsic_type_bindless);
       return true;
    }
    if (instr->type != nir_instr_type_tex)
@@ -1035,10 +1046,10 @@ lower_textures(nir_builder *b, nir_instr *instr, void *data)
    const bool handle = nir_tex_instr_src_index(t, nir_tex_src_texture_handle) >= 0; /* lower_handles */
    if (t->op == nir_texop_txf && !handle && is_cube(st, slot))
       st->fail = "unfiltered reads of a cube texture"; /* those need a 2D array descriptor */
-   if (is_nvidia() && t->op == nir_texop_descriptor_amd) { /* lower_bicubic's: the entry of the binding table */
+   if (!is_amd() && t->op == nir_texop_descriptor_amd) { /* lower_bicubic's: the entry of the binding table */
       nir_def *entry = texture_descriptor(b, st, slot);
       if (!st->fail)
-         entry = paco_nak_argument(b, 4, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_texture_offset(&st->layout, slot)));
+         entry = argument(b, 4, 32, nir_imm_int(b, sizeof(struct paco_nv_args) + paco_texture_offset(&st->layout, slot)));
       nir_def_replace(&t->def, nir_pad_vector_imm_int(b, entry, 0, t->def.num_components));
       return true;
    }
@@ -1048,6 +1059,9 @@ lower_textures(nir_builder *b, nir_instr *instr, void *data)
       nir_tex_instr_add_src(t, nir_tex_src_sampler_handle, sampler_descriptor(b, st, t->sampler_index, t->backend_flags & SAMPLE_POINT));
    t->backend_flags = 0;
    t->texture_index = t->sampler_index = 0;
+   for (unsigned i = 0; is_intel() && i < t->num_srcs; i++)
+      if (t->src[i].src_type == nir_tex_src_texture_handle || t->src[i].src_type == nir_tex_src_sampler_handle)
+         nir_src_rewrite(&t->src[i].src, paco_intel_state(b, t->src[i].src.ssa, t->src[i].src_type == nir_tex_src_sampler_handle));
    return true;
 }
 
@@ -1759,12 +1773,12 @@ lower_texture_access(nir_shader *s, struct lower_state *st, const char *kernel, 
                .lower_txp = ~0u,
                .lower_txf_offset = true,
                .lower_tg4_offsets = true,
-               .lower_txs_cube_array = !is_nvidia(), /* it counts cubes, not faces */
+               .lower_txs_cube_array = is_amd(), /* it counts cubes, not faces */
                .lower_lod_zero_width = true,
                .lower_invalid_implicit_lod = true,
             });
    NIR_PASS(_, s, nir_shader_tex_pass, lower_bicubic, nir_metadata_control_flow, (void *)st->air);
-   if (is_nvidia())
+   if (!is_amd())
       NIR_PASS(_, s, nir_shader_instructions_pass, widen_textures, nir_metadata_control_flow, NULL);
    if (st->air->texture_handles || st->air->listed_samplers) {
       if (!is_nvidia() && nir_shader_tex_pass(s, mark_handles, nir_metadata_all, NULL))
@@ -1795,11 +1809,6 @@ compile_other(nir_shader *s, const char *kernel, const unsigned local[3], const 
                  .sampler_mask = air->sampler_mask & BITFIELD_MASK(PACO_SAMPLER_SLOTS)},
       .out = out,
    };
-   if (is_intel() && (air->texture_mask || air->texture_handles)) {
-      snprintf(err, errlen, "%s uses textures, not supported yet on Intel cards", kernel);
-      ralloc_free(s);
-      return false;
-   }
    if ((air->texture_mask || air->texture_handles) && !lower_texture_access(s, &st, kernel, err, errlen))
       return false;
    find_write_ends(s, local, out);

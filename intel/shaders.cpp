@@ -16,6 +16,7 @@ constexpr uint64_t kHeap = 0x1000000000, kBlocks = 0x2000000000, kBatch = 0x3000
 constexpr uint32_t kHeapBytes = 64 << 10, kBlocksBytes = 64 << 10, kBatchBytes = 4096, kDataBytes = 1 << 20;
 constexpr uint32_t kInput = kDataBytes - 4096; // of the second buffer
 constexpr uint32_t kStates = kBlocksBytes - 4096; // surface states, in the same memory as the blocks
+constexpr uint32_t kSampler = PACO_XE2_FIRST_STATE + sizeof kTextureStates; // and its state after the texture's
 constexpr uint64_t kScratchVram = 1ull << 30;       // the card has more than that, and nothing else is there
 constexpr uint32_t kScratchBytes = 128 << 20;
 constexpr uint32_t kThreadsPerUnit = 8, kUntouched = 0xdeadbeef;
@@ -31,12 +32,26 @@ public:
         space_.map(kBlocks, Guc::kVram + blocks_, kBlocksBytes, cache);
         space_.map(kBatch, Guc::kVram + batch_, kBatchBytes + Queue::kAhead);
         space_.map(kData, Guc::kVram + data_, kDataBytes, cache);
+        uint32_t borders[48];
+        paco_xe2_borders(borders);
+        for (uint32_t i = 0; i < 48; i++) set_state(PACO_XE2_BORDERS + i * 4, borders[i]);
+        for (uint32_t i = 0; i < 4; i++) set_state(kSampler + i * 4, kSamplerState[i]);
+        for (uint32_t s = 0; s < std::size(kTextureStates); s++)
+            for (uint32_t i = 0; i < PACO_XE2_SURFACE_DWORDS; i++) {
+                uint32_t v = kTextureStates[s][i];
+                if (mocs == PACO_XE2_UNCACHED) v = i == 1 ? (v & ~(127u << 24)) | mocs << 25 : i == 5 ? (v & ~(7u << 16)) | 1u << 16 : v; // MOCS, L1 Cache Control
+                set_state(PACO_XE2_FIRST_STATE + s * 64 + i * 4, v);
+            }
         if (details.usable < kScratchVram + kScratchBytes) fail("too little VRAM");
         space_.map(kScratch, kScratchVram, kScratchBytes, cache);
     }
     const Space &space() const { return space_; }
     uint32_t data(uint32_t at) { return guc_.word(data_ + at * 4); }
     void set_data(uint32_t at, uint32_t value) { guc_.set_word(data_ + at * 4, value); }
+
+    // A texel of the texture
+    void set_texel(uint32_t x, uint32_t y, uint32_t layer, uint32_t level, uint32_t value) { guc_.set_word(data_ + texel(x, y, layer, level), value); }
+    uint32_t get_texel(uint32_t x, uint32_t y, uint32_t layer, uint32_t level) { return guc_.word(data_ + texel(x, y, layer, level)); }
 
     uint32_t clock = 0; // the highest that was seen during a run, in MHz
     // Microseconds from the submission to the end
@@ -64,10 +79,18 @@ public:
         for (uint32_t i = 0; i < paco_xe2_launches(&g); i++) {
             const paco_xe2_launch l = paco_xe2_part(&g, &h, i);
             const paco_nv_args a = paco_xe2_args(&g, &l, &h, kHeap);
-            uint32_t words[sizeof a / 4 + 8], walker[PACO_XE2_WALKER_DWORDS];
-            memcpy(words, &a, sizeof a);
+            uint32_t words[64], walker[PACO_XE2_WALKER_DWORDS];
             const uint32_t table[] = {uint32_t(kData), uint32_t(kData >> 32), kInput, 0, uint32_t(kData + kInput), uint32_t((kData + kInput) >> 32), kDataBytes - kInput, 0};
-            memcpy(words + sizeof a / 4, table, sizeof table);
+            memset(words, 0, sizeof words);
+            memcpy(words, &a, sizeof a);
+            if (!h.texture_mask) {
+                memcpy(words + sizeof a / 4, table, sizeof table);
+            } else { // one buffer or none, the texture, and the kernel's own sampler if it has one
+                if (h.buffer_mask) memcpy(words + sizeof a / 4, table, PACO_TABLE_ENTRY_BYTES);
+                uint32_t *const texture = words + (sizeof a + paco_texture_offset(&h, 0)) / 4;
+                texture[0] = PACO_XE2_FIRST_STATE, texture[1] = kTextureLevels;
+                words[(sizeof a + paco_table_bytes(&h)) / 4] = kSampler;
+            }
             for (uint32_t k = 0; k < std::size(words); k++) guc_.set_word(blocks_ + block + k * 4, words[k]);
             paco_xe2_walker(walker, &h, &l, 0, kBlocks + block, perCore_, mocs_);
             add(walker, PACO_XE2_WALKER_DWORDS);
@@ -86,6 +109,11 @@ public:
     }
 
 private:
+    static uint32_t texel(uint32_t x, uint32_t y, uint32_t layer, uint32_t level) {
+        const Level &l = kTexture[level];
+        return uint32_t(kTextureAddress - kData) + l.offset + layer * l.layerBytes + y * l.pitch + x * 4;
+    }
+    void set_state(uint32_t at, uint32_t value) { guc_.set_word(blocks_ + kStates + at, value); }
     Guc &guc_;
     Space space_;
     const uint32_t perCore_, threads_, mocs_, heap_, blocks_, batch_, data_;
@@ -150,6 +178,26 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
                 int sum = r;
                 for (int k = 0; k < 16; k++) sum += ((r * 16 + k) % 7 - 3) * ((k * 5 + n * 3 + g) % 11 - 5);
                 return std::bit_cast<uint32_t>(float(sum));
+            });
+            constexpr uint32_t kTexels = kTextureWidth * kTextureHeight * kTextureLayers;
+            static_assert(kTextureAddress >= kData + (kTexels * 2 + 64) * 4 && kTextureAddress + kTextureBytes <= kData + kInput);
+            const auto each = [](const auto &f) {
+                for (uint32_t i = 0; i < kTexels; i++) f(i % kTextureWidth, i / kTextureWidth % kTextureHeight, i / (kTextureWidth * kTextureHeight));
+            };
+            each([&](uint32_t x, uint32_t y, uint32_t z) {
+                shaders.set_texel(x, y, z, 0, kUntouched);
+                if (x < kTextureWidth / 2 && y < kTextureHeight / 2) shaders.set_texel(x, y, z, 1, (x * 3 + 1) | (y * 5 + 2) << 8 | (z + 77) << 16 | 0xffu << 24);
+            });
+            shaders.run(queue, kPaint, {kTextureWidth, kTextureHeight, kTextureLayers});
+            each([&](uint32_t x, uint32_t y, uint32_t z) {
+                const uint32_t is = shaders.get_texel(x, y, z, 0), should = x | y << 8 | z << 16 | 0xffu << 24;
+                if (is != should) fail("writing a texture on the %s engine, %s: texel %u, %u, %u is 0x%08x instead of 0x%08x", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", x, y, z, is, should);
+            });
+            ran++;
+            test("reading a texture", kLook, {kTextureWidth, kTextureHeight, kTextureLayers}, kTexels * 2, [](uint32_t i) {
+                const uint32_t x = i / 2 % kTextureWidth, y = i / 2 / kTextureWidth % kTextureHeight, z = i / 2 / (kTextureWidth * kTextureHeight);
+                if (i % 2) return (x / 2 * 3 + 1) * 2 | (y / 2 * 5 + 2) << 10 | (z + 77) << 20 | 3u << 30;
+                return std::min(x * 2 + 1, kTextureWidth * 2 - 2) | y << 10 | z << 20 | 3u << 30;
             });
             // For the speed
             shaders.set_data(kInput / 4, std::bit_cast<uint32_t>(1.0f));
