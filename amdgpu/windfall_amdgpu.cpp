@@ -4302,9 +4302,9 @@ int main(int argc, char **argv) {
 #ifdef WINDFALL_MAC
     if (cmd == "gfx-stop") return vega10 ? (printf("gfx-stop does not support Vega 10 yet\n"), 1) : stop_card(dev);
 #endif
-    if (cmd == "load") return vega10 ? (printf("No load reading for Vega 10 yet\n"), 1) : show_load(dev, navi14, navi22, navi32, navi48);
-    if (cmd == "displays" && vega10) return printf("No display on a Vega 10 yet\n"), kNoDisplays;
     const int polaris = polaris_chip(dev.deviceId, dev.revision);
+    if (cmd == "load") return !navi14 && !navi22 && !navi32 && !navi48 && !polaris ? (printf("No load reading for this card\n"), 1) : show_load(dev, navi14, navi22, navi32, navi48);
+    if (cmd == "displays" && vega10) return printf("No display on a Vega 10 yet\n"), kNoDisplays;
     if (cmd == "video" && !navi14 && !navi32 && !navi48 && !polaris) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that
     if (cmd == "video" && polaris) return video_service(navi_bus(dev), fwDir);
 #ifdef WINDFALL_MAC
