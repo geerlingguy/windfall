@@ -4266,10 +4266,10 @@ int run_navi48(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 }
 
 // `load`, for the menu bar icon (hosts/mac/app/menu.mm), which reads the last line. -1: no reading
-int show_load(const Device &dev, bool navi14, bool navi22, const Navi3 *navi32, bool navi48) {
+int show_load(const Device &dev, bool navi14, bool navi22, const Navi3 *navi32, bool navi48, bool vega10) {
     namespace amd = windfall::amdgpu;
     int percent = -1, celsius = -1;
-    const auto read = navi14 ? amd::navi14::gfx10_load : navi22 ? amd::gfx10_load : navi32 ? navi32->load : navi48 ? amd::gfx12_load : amd::gfx8_load;
+    const auto read = vega10 ? amd::gfx9_load : navi14 ? amd::navi14::gfx10_load : navi22 ? amd::gfx10_load : navi32 ? navi32->load : navi48 ? amd::gfx12_load : amd::gfx8_load;
     if (!read(navi_bus(dev), percent, celsius)) return 1;
     printf("load %d%%, %d C\n", percent, celsius);
     return 0;
@@ -4416,7 +4416,7 @@ int main(int argc, char **argv) {
 #ifdef WINDFALL_MAC
     if (cmd == "gfx-stop") return vega10 ? (printf("gfx-stop does not support Vega 10 yet\n"), 1) : stop_card(dev);
 #endif
-    if (cmd == "load") return vega10 ? (printf("No load reading for Vega 10 yet\n"), 1) : show_load(dev, navi14, navi22, navi32, navi48);
+    if (cmd == "load") return show_load(dev, navi14, navi22, navi32, navi48, vega10);
     if (cmd == "displays" && vega10) return printf("No display on a Vega 10 yet\n"), kNoDisplays;
     const int polaris = polaris_chip(dev.deviceId, dev.revision);
     if (cmd == "video" && !navi14 && !navi32 && !navi48 && !polaris) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that

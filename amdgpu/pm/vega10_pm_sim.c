@@ -141,7 +141,7 @@ static struct card {
     uint64_t dram, tools, table_at[TABLE_COUNT];
     bool has_table;
     PPTable_t table;
-    uint32_t gfx_min, gfx_max, mem_min, mem_max, soc_min, watts;
+    uint32_t gfx_min, gfx_max, mem_min, mem_max, soc_min, watts, busy;
     unsigned problems;
     enum fault fault;
     uint32_t fail_at, fail_with, fail_count; /* from this message on, so many get this answer; 0: none */
@@ -231,7 +231,7 @@ static uint32_t message(uint32_t msg, uint32_t *arg) {
     case PPSMC_MSG_GetCurrentGfxclkIndex: *arg = c.fault == STUCK_LEVEL ? 7 : c.gfx_max; break;
     case PPSMC_MSG_GetCurrentUclkIndex: *arg = c.mem_max; break;
     case PPSMC_MSG_GetAverageGfxclkActualFrequency: *arg = kGfxMHz[c.gfx_max]; break;
-    case PPSMC_MSG_GetAverageGfxActivity: *arg = 37; break;
+    case PPSMC_MSG_GetAverageGfxActivity: *arg = c.busy ? c.busy : 37; break;
     case PPSMC_MSG_GetTemperatureHotspot: *arg = 63; break;
     case PPSMC_MSG_GetTemperatureHBM: *arg = 58; break;
     case PPSMC_MSG_GetCurrPkgPwr: *arg = 44; break;
@@ -492,6 +492,31 @@ int main(int argc, char **argv) {
     check("its clocks, temperatures, fan and power",
           clocks_say(-1, -1, SAY("engine 1500 MHz", "memory 900 MHz, 37% busy", "41 C at the edge, 63 C at the hotspot, 58 C in the HBM",
                                  "44 W, fan 1234 rpm (run by the SMU)")));
+    {
+        int pct = -1, deg = -1;
+        uint8_t *savedBios = host.bios;
+        host.bios = NULL; /* load needs no VBIOS */
+        check("load without VBIOS", !vega10_pm_load(&dev, &pct, &deg) && pct == 37 && deg == 41);
+        c.busy = 142;
+        check("load clamps busy over 100%", !vega10_pm_load(&dev, &pct, &deg) && pct == 100 && deg == 41);
+        c.busy = 0;
+        const uint32_t savedThm = c.reg[REG(THM, mmCG_MULT_THERMAL_STATUS)];
+        c.reg[REG(THM, mmCG_MULT_THERMAL_STATUS)] = GONE;
+        check("load fails on dead THM register", vega10_pm_load(&dev, &pct, &deg));
+        c.reg[REG(THM, mmCG_MULT_THERMAL_STATUS)] = 0;
+        check("load fails on zero temperature", vega10_pm_load(&dev, &pct, &deg));
+        c.reg[REG(THM, mmCG_MULT_THERMAL_STATUS)] = savedThm;
+        const uint32_t savedFeatures = c.features;
+        c.features &= ~F(FEATURE_DPM_GFXCLK_BIT);
+        check("load fails when GFXCLK DPM is off", vega10_pm_load(&dev, &pct, &deg));
+        c.features = savedFeatures;
+        c.fault = NO_SMU;
+        check("load fails when SMU is not running", vega10_pm_load(&dev, &pct, &deg));
+        c.fault = OFF_THE_BUS;
+        check("load fails when card left the bus", vega10_pm_load(&dev, &pct, &deg));
+        c.fault = NONE;
+        host.bios = savedBios;
+    }
     c.reg[REG(THM, mmCG_FDO_CTRL2)] = 1 << CG_FDO_CTRL2__FDO_PWM_MODE__SHIFT; /* the SMU's fan stop: a duty of 0, the speed stays */
     check("a fan that the SMU has stopped", clocks_say(-1, -1, SAY("44 W, fan stopped by the SMU")));
     c.reg[REG(THM, mmCG_FDO_CTRL0)] = 40 << CG_FDO_CTRL0__FDO_STATIC_DUTY__SHIFT;

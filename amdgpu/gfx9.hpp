@@ -37,5 +37,7 @@ int gfx9_firmware_check(const char *fwDir);
 int gfx9_ring_test(const Bus &bus, const char *fwDir, const Gfx9Vbios &vbios, const windfall_pm_host *pm);
 // Prints clocks, temperatures, fan and power (vega10_pm_clocks), and waits for a start that is still at work.
 int gfx9_clocks(const Gfx9Vbios &vbios, const windfall_pm_host *pm, int sclkMHz, int mclkMHz);
+// Reads busy percentage and edge temperature (C) from a running Vega 10 without needing the VBIOS.
+bool gfx9_load(const Bus &bus, int &percent, int &celsius);
 
 } // namespace windfall::amdgpu
