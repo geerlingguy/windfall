@@ -20,7 +20,7 @@
 #include "shaders/metal_kernels.hpp"
 #include "shaders/metal_kernels_blackwell.hpp"
 #include "shared_test.hpp"
-#include "video_service.hpp"
+#include "../video/service.hpp"
 #include "video_test.hpp"
 #include "parallel.hpp"
 #include "../video/client.hpp"

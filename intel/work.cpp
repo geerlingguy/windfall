@@ -262,6 +262,7 @@ void Guc::work_connect() { // xe_guc_ct_enable, xe_guc_self_cfg
 }
 
 uint32_t Guc::take(uint32_t bytes, uint32_t alignment) {
+    const std::lock_guard lock(takeMutex_);
     const uint32_t at = (taken_ + alignment - 1) & ~(alignment - 1);
     bytes = (bytes + 3) & ~3u;
     if (at + uint64_t(bytes) > size_) fail("no room for another %u bytes", bytes);

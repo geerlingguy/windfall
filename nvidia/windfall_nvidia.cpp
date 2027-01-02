@@ -31,7 +31,7 @@
 #include "displays.hpp"
 #include "sensors.hpp"
 #include "shared_test.hpp"
-#include "video_service.hpp"
+#include "../video/service.hpp"
 #include "video_test.hpp"
 #include "../video/protocol.hpp"
 
@@ -631,12 +631,12 @@ void serve(CardBus &bus, Gsp &gsp, const StaticInfo &info, bool fast, std::optio
     }
     // Nor does anything that goes wrong with video
     std::unique_ptr<VideoEngines> engines;
-    std::unique_ptr<VideoService> service;
+    std::unique_ptr<windfall::video::Service> service;
     VideoMemory memory;
     const auto try_video = [&](auto f) {
         try {
             f();
-        } catch (const Error &e) {
+        } catch (const std::runtime_error &e) {
             printf("no video encoder and decoder: %s\n", e.what()), fflush(stdout);
             service.reset(), engines.reset();
         }
@@ -734,7 +734,7 @@ void serve(CardBus &bus, Gsp &gsp, const StaticInfo &info, bool fast, std::optio
             return true;
         };
         memory.release = [&bus](const VideoMemory::Piece &p) { bus.release(p.handle); };
-        service = std::make_unique<VideoService>(*engines, memory, windfall::video::socket_path());
+        service = std::make_unique<windfall::video::Service>(windfall::video::card<EncodeSession, DecodeSession>(*engines, memory, windfall::nvidia::video::parameter_sets), windfall::video::socket_path());
         printf("%zu video decoders and %zu encoders at %s\n", engines->decoders(), engines->encoders(), windfall::video::socket_path()), fflush(stdout);
     });
     std::string error;

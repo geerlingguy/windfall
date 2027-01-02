@@ -29,6 +29,7 @@
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
 #include "displays.hpp"
 #include "video.hpp"
+#include "../video/service.hpp"
 #include "share.hpp"
 #include "shaders.hpp"
 
@@ -528,6 +529,63 @@ private:
     std::unique_ptr<windfall::displays::Desktop> desktop_, broken_;
 };
 
+// The card's video engines for other programs' VideoToolbox (video/). The card works without them too
+class Video {
+public:
+    Video(CardBus &bus, Guc &graphics, const Identity &id, const Details &d, const std::vector<uint8_t> &file, const HostWindow &host) : bus_(bus), host_(host), part_(bus) {
+        if (!host.bytes) return;
+        attempt([&] {
+            guc_ = std::make_unique<Guc>(part_, id, d, file, bus.id, bus.revision, Guc::Mode::Video);
+            guc_->start();
+            clocks_.emplace(*guc_);
+            constexpr uint64_t kWhole = 2 << 20;
+            engines_ = std::make_unique<VideoEngines>(*guc_, graphics, 63, Shared::kClients, (d.usable & ~(kWhole - 1)) - Shared::kClients); // the last context before Shared's own
+        });
+    }
+    ~Video() {
+        service_.reset(), engines_.reset();
+        if (guc_) guc_->stop();
+    }
+    void handed_off() {
+        if (!engines_) return;
+        attempt([&] {
+            engines_->through([this](uint32_t id) { bus_.push(id); });
+            memory_.allocate = [this](uint64_t bytes, bool host, VideoMemory::Piece &p) {
+                uint64_t at = 0;
+                if (!bus_.allocate(bytes, host ? WF_ALLOC_HOST : WF_ALLOC_TOP, at)) return false;
+                const uint64_t offset = host ? at - WF_HOST_OFFSET : at;
+                p = {host ? host_.address + offset : offset, host ? reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(host_.cpu)) + offset : nullptr, at};
+                return true;
+            };
+            memory_.release = [this](const VideoMemory::Piece &p) { bus_.release(p.handle); };
+            service_ = std::make_unique<windfall::video::Service>(windfall::video::card<EncodeSession, DecodeSession>(*engines_, memory_, EncodeAvc::parameter_sets), windfall::video::socket_path());
+            printf("%zu video engines, up to %u MHz, at %s\n", engines_->decoders(), clocks_->highest, windfall::video::socket_path()), fflush(stdout);
+        });
+    }
+    void end() { service_.reset(); } // before the kernel gives the card back
+    void taken_back() {
+        if (engines_) engines_->through({});
+    }
+
+private:
+    template <class F> void attempt(F f) {
+        try {
+            f();
+        } catch (const std::runtime_error &e) {
+            printf("no video encoder and decoder: %s\n", e.what()), fflush(stdout);
+            service_.reset();
+        }
+    }
+    CardBus &bus_;
+    const HostWindow host_;
+    VideoBus part_;
+    VideoMemory memory_;
+    std::unique_ptr<Guc> guc_;
+    std::optional<Clocks> clocks_;
+    std::unique_ptr<VideoEngines> engines_;
+    std::unique_ptr<windfall::video::Service> service_;
+};
+
 int serve(const char *path, bool monitors, const char *want) {
     windfall::Mode size{};
     if (want) {
@@ -565,10 +623,12 @@ int serve(const char *path, bool monitors, const char *want) {
         std::optional<Monitors> screens;
         if (monitors) screens.emplace(bus, guc, host.address, size);
         shared.open_contexts(24, facts(guc, id, d, parse_guc(file), bus.id)); // programs that draw have one each
+        Video video(bus, guc, id, d, file, host);
         Shared::Handoff h = shared.handoff(screens ? screens->kept() : 0);
         if (!host.bytes) h[11] = bus.host().bytes; // nothing of it for programs
         bus.hand_off(h);
         if (screens) screens->handed_off();
+        video.handed_off();
         const char *name = model(bus.id);
         printf("macOS has the %s: %" PRIu64 " MiB of VRAM for programs, %u to %u MHz\n", name ? name : "card", h[7] >> 20, clocks.lowest, clocks.highest);
         fflush(stdout);
@@ -591,8 +651,10 @@ int serve(const char *path, bool monitors, const char *want) {
         } catch (const Error &e) {
             error = std::string(e.what()) + ". " + guc.describe(shared.engine());
         }
+        video.end();
         bus.take_back();
         shared.returned();
+        video.taken_back();
         if (screens) screens->taken_back();
         if (error.empty()) bus.delay_us(100000); // for the last job. If that isn't enough, the stop below resets the graphics part
     }

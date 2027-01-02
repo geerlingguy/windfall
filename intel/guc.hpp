@@ -7,6 +7,7 @@
 #pragma once
 #include "xe2.hpp"
 
+#include <mutex>
 #include <functional>
 
 #include <memory>
@@ -109,6 +110,7 @@ private:
     std::vector<Engine> engines_;
     uint32_t computeMask_ = 0;
     uint32_t extra_ = 0, pool_ = 0, taken_ = 0; // offsets
+    std::mutex takeMutex_; // the desktop and the video service map pictures at the same time
     uint32_t sendTail_ = 0, receiveHead_ = 0, fence_ = 0; // words
     bool connected_ = false;
 };
