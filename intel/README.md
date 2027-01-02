@@ -8,8 +8,8 @@ Windfall's driver for Intel's Arc B-series (Battlemage, Xe2), made on an Arc Pro
 | Metal compute (`windfall-metal-test`), llama.cpp | Not made for it | Works |
 | A picture over DisplayPort and HDMI | Right over HDMI; over DisplayPort only the link is checked | Works on both, at 1080p; each is a desktop of its own |
 | A context with its own address space for each program | Works, with the 3D checks | Works |
-| 3D: Mesa's anv and Zink over Windfall's kernel part | 72 of the renderer's 74 checks were right; one has a fix since, one is refused on purpose | Draws the desktop; short streaks over moving things, being fixed |
-| Sound | The codec plays a tone over DisplayPort; nobody has listened | Not run yet |
+| 3D: Mesa's anv and Zink over Windfall's kernel part | 72 of the renderer's 74 checks were right; one has a fix since, one is refused on purpose | Draws the desktop |
+| Sound | The codec plays a tone over DisplayPort; nobody has listened | Plays without an error to the DisplayPort monitor; nobody has listened |
 | Video engines: their own GuC, and jobs | Works | Not run yet |
 | Video decode | H.264 and HEVC with 8 or 10 bits: 7 small films, every pixel as ffmpeg has it | Not run yet: `serve` shares it with `windfall video PROGRAM` |
 | Video encode | H.264 and HEVC up to 4K, 11 films, read by the card and by ffmpeg, at worst 41 dB. A 4K picture takes the engine 13 ms and 9 ms | Not run yet: `serve` shares it with `windfall video PROGRAM` |
