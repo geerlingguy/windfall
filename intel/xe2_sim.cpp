@@ -870,6 +870,8 @@ static void work_tests(const std::vector<uint8_t> &file) {
     }
 }
 
+void display_tests(); // display_sim.cpp
+
 int main(int argc, char **argv) {
     check(is_battlemage(0xe20b) && !strcmp(model(0xe20b), "Arc B580") && !is_battlemage(0x56a1), "PCI IDs");
     {
@@ -940,6 +942,7 @@ int main(int argc, char **argv) {
     refuses("isn't a GuC file", [] { parse_guc(std::vector<uint8_t>(4096)); });
     guc_tests(file);
     work_tests(file);
+    display_tests();
     if (argc > 1) {
         FILE *f = fopen(argv[1], "rb");
         check(f, "could not open the GuC file");

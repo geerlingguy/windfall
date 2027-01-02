@@ -11,8 +11,15 @@
 //                   the render engine some as macOS's kernel will. Resets the
 //                   graphics part (not the card) before and after
 //   shaders GUC.bin the same, then runs small compute shaders on the render and compute engines and checks what they write
+//   outputs         starts the display engine, not the GuC, and prints the monitors with their modes. All pictures go off.
+//                   Writes to registers; no driver, like details
+//   picture SECONDS [WIDTHxHEIGHT[@HZ]]
+//                   the same, then shows a test picture on every monitor, with its preferred mode or this one: bars, a gray ramp, a
+//                   white frame, and one small square for the first monitor, two for the second. It moves the pointer, and
+//                   changes to a second picture with the bars the other way around and back each second. Writes to VRAM
 //   serve GUC.bin   macOS: starts the GuC and gives the card to the kernel, for Metal, until Ctrl-C or SIGTERM
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
+#include "display.hpp"
 #include "share.hpp"
 #include "shaders.hpp"
 
@@ -243,6 +250,100 @@ int jobs(const char *path, bool shaders) {
     return 0;
 }
 
+void draw_test(Bus &bus, const Display::Picture &p, uint32_t number, bool other) {
+    static constexpr uint32_t kBars[] = {0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x000000};
+    for (uint32_t y = 0; y < p.height; y++)
+        for (uint32_t x = 0; x < p.width; x++) {
+            const uint32_t gray = x * 255 / (p.width - 1), bar = x * 8 / p.width, square = (x - 64) / 32;
+            const bool frame = x < 4 || y < 4 || x >= p.width - 4 || y >= p.height - 4;
+            const bool mark = y >= 64 && y < 88 && x >= 64 && square % 2 == 0 && (x - 64) % 32 < 24 && square / 2 < number;
+            const uint32_t v = frame ? 0xffffff : mark ? 0x202020 : y >= p.height * 3 / 4 ? gray * 0x10101 : kBars[other ? 7 - bar : bar];
+            bus.set_vram32(p.vram + uint64_t(y) * p.pitch + x * 4, 0xff000000 | v);
+        }
+}
+
+int pictures(double seconds, const char *want) {
+    unsigned width = 0, height = 0, hz = 0;
+    if (want && sscanf(want, "%ux%u@%u", &width, &height, &hz) < 2) fail("%s is no mode, such as 1920x1080@60", want);
+    CardBus bus(true);
+    const Identity id = identify(bus);
+    const Details d = details(bus, id);
+    Display display(bus);
+    display.start();
+    const auto outputs = display.outputs();
+    for (const auto &o : outputs) {
+        printf("%s: %s", o.name().c_str(), o.connected ? "a monitor" : "nothing");
+        if (o.connected && !o.monitorKnown) printf(" that doesn't tell what it can do");
+        if (o.monitorKnown) {
+            printf(", %s, over %s", o.monitor.name, o.displayPort ? "DisplayPort" : o.monitor.hdmi ? "HDMI" : "DVI");
+            if (o.displayPort) printf(" %u.%u, up to %u lanes at %.2f Gbit/s%s", o.sink.revision >> 4, o.sink.revision & 15, o.sink.lanes, o.sink.rate * 0.27, o.sink.adapter ? ", through an adapter" : "");
+            printf("%s\n ", o.monitor.pcm ? ", with sound" : "");
+            for (const auto &m : o.monitor.modes)
+                if (o.can_send(m)) printf(" %ux%u@%.2f", m.hdisplay, m.vdisplay, m.millihertz() / 1e3);
+        }
+        printf("\n");
+    }
+    fflush(stdout);
+    if (seconds <= 0) return 0;
+    constexpr uint64_t kPictures = 512ull << 20, kEach = 48 << 20; // two for each head, and the pointer
+    bus.open_vram(kPictures + 9 * kEach);
+    if (d.usable < kPictures + 9 * kEach) fail("not enough VRAM");
+    display.window(kPictures, 9 * kEach);
+    for (uint32_t i = 0; i < 128 * 128; i++) bus.set_vram32(kPictures + 8 * kEach + i * 4, i % 128 <= i / 128 && i / 128 < 96 ? 0xffff8000 : 0);
+    struct Shown {
+        uint32_t head, flips = 0, late = 0;
+        Display::Picture pictures[2];
+        windfall::Mode mode;
+    };
+    std::vector<Shown> shown;
+    uint32_t failed = 0;
+    for (const auto &o : outputs) {
+        if (!o.monitorKnown || shown.size() == Display::kHeads) continue;
+        const windfall::Mode *m = nullptr;
+        windfall::Mode found;
+        for (const auto &x : o.monitor.modes)
+            if (!m && o.can_send(x)) m = &x;
+        if (want && windfall::find_mode(o.monitor.modes, width, height, hz, found) && o.can_send(found)) m = &found;
+        if (!m) { printf("%s: no mode that can be sent\n", o.name().c_str()), failed++; continue; }
+        Shown s{uint32_t(shown.size()), 0, 0, {}, *m};
+        for (uint32_t i = 0; i < 2; i++) {
+            s.pictures[i] = {kPictures + (s.head * 2 + i) * kEach, m->hdisplay, m->vdisplay, (m->hdisplay * 4u + 255) & ~255u};
+            draw_test(bus, s.pictures[i], s.head + 1, i);
+        }
+        try {
+            const uint64_t begin = bus.now_us();
+            display.show(o, *m, s.pictures[0], s.head);
+            printf("%s: %ux%u at %.2f Hz, set in %.0f ms\n", o.name().c_str(), m->hdisplay, m->vdisplay, m->millihertz() / 1e3, double(bus.now_us() - begin) / 1e3);
+            display.pointer_image(kPictures + 8 * kEach, s.head);
+            shown.push_back(s);
+        } catch (const Error &e) {
+            printf("%s: NO picture: %s\n", o.name().c_str(), e.what()), failed++;
+        }
+        fflush(stdout);
+    }
+    bus.delay_us(50000);
+    for (const auto &s : shown) {
+        const uint32_t before = display.frames(s.head);
+        const uint64_t begin = bus.now_us();
+        bus.delay_us(500000);
+        printf("head %u: %.2f frames a second, line %u, %s\n", s.head, double(display.frames(s.head) - before) * 1e6 / double(bus.now_us() - begin), display.line(s.head), display.describe(s.head).c_str());
+        fflush(stdout);
+    }
+    const uint64_t begin = bus.now_us();
+    for (uint32_t tick = 1; double(bus.now_us() - begin) < seconds * 1e6; tick++) {
+        bus.delay_us(10000);
+        for (auto &s : shown) {
+            const auto &p = s.pictures[0];
+            display.pointer(true, int32_t(tick * 8 % (p.width + 128)) - 128, int32_t(tick * 3 % (p.height + 128)) - 128, s.head);
+            if (tick % 100 == 0) display.flip(s.pictures[++s.flips % 2], s.head) ? void() : void(s.late++);
+        }
+    }
+    for (const auto &s : shown) printf("head %u: %u changes of the picture, %u not taken; %s\n", s.head, s.flips, s.late, display.describe(s.head).c_str());
+    display.stop();
+    printf("%s: %zu of %zu monitors had a picture\n", failed || shown.empty() ? "FAIL" : "PASS", shown.size(), shown.size() + failed);
+    return failed || shown.empty();
+}
+
 #ifdef WINDFALL_MALUM
 volatile sig_atomic_t interrupted = 0;
 
@@ -314,6 +415,8 @@ int main(int argc, char **argv) {
         const std::string command = argc > 1 ? argv[1] : "";
         if (argc == 2 && command == "identify") return show(false);
         if (argc == 2 && command == "details") return show(true);
+        if (argc == 2 && command == "outputs") return pictures(0, nullptr);
+        if ((argc == 3 || argc == 4) && command == "picture") return pictures(atof(argv[2]), argc == 4 ? argv[3] : nullptr);
         if (argc == 3 && command == "start") return start(argv[2]);
         if (argc == 3 && command == "jobs") return jobs(argv[2], false);
         if (argc == 3 && command == "shaders") return jobs(argv[2], true);
@@ -321,7 +424,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && command == "serve") return serve(argv[2]);
 #endif
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details, or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address and has no serve\n");
+        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address and has no serve\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);
