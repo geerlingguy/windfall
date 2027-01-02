@@ -592,9 +592,9 @@ struct WorkCard final : GucCard {
         uint32_t local[3];
         for (int d = 0; d < 3; d++) {
             const uint32_t left = a[4 + d] - w[10 + d] * full[d];
-            check(w[7 + d] && w[10 + d] == a[8 + d] && a[d] == (a[4 + d] + full[d] - 1) / full[d] && w[10 + d] + w[7 + d] <= a[d], "a launch's threadgroups");
+            check(w[7 + d] > w[10 + d] && w[10 + d] == a[8 + d] && a[d] == (a[4 + d] + full[d] - 1) / full[d] && w[7 + d] <= a[d], "a launch's threadgroups");
             local[d] = left < full[d] ? left : full[d];
-            check(local[d] == full[d] ? left >= w[7 + d] * full[d] : w[7 + d] == 1, "a partial threadgroup");
+            check(local[d] == full[d] ? left >= (w[7 + d] - w[10 + d]) * full[d] : w[7 + d] == w[10 + d] + 1, "a partial threadgroup");
         }
         check((w[0] >> 14 & 1) == (matrix || products), "a launch's matrix unit");
         check(priv == !!scratch, "scratch memory");
@@ -618,10 +618,10 @@ struct WorkCard final : GucCard {
         const auto number = [](float f) { uint32_t v; memcpy(&v, &f, 4); return v; };
         launches++;
         if (speed || products) time += 50000;
-        for (uint32_t g2 = 0; g2 < w[9]; g2++) for (uint32_t g1 = 0; g1 < w[8]; g1++) for (uint32_t g0 = 0; g0 < w[7]; g0++)
+        for (uint32_t g2 = w[12]; g2 < w[9]; g2++) for (uint32_t g1 = w[11]; g1 < w[8]; g1++) for (uint32_t g0 = w[10]; g0 < w[7]; g0++)
             for (uint32_t t = 0; t < threads; t++) {
                 if (trouble == LostThreads && t == 40) continue;
-                const uint32_t g[] = {w[10] + g0, w[11] + g1, w[12] + g2}, l[] = {t % local[0], t / local[0] % local[1], t / local[0] / local[1]};
+                const uint32_t g[] = {g0, g1, g2}, l[] = {t % local[0], t / local[0] % local[1], t / local[0] / local[1]};
                 const uint32_t x = g[0] * full[0] + l[0], y = g[1] * full[1] + l[1], z = g[2] * full[2] + l[2];
                 if (places) {
                     cell(0, (z * a[5] + y) * a[4] + x) = l[0] | l[1] << 5 | l[2] << 10 | g[0] << 15 | g[1] << 20 | g[2] << 25;
@@ -683,9 +683,9 @@ struct WorkCard final : GucCard {
                 for (int i = 1; i < 22; i++) v[i] = next();
                 mocs = v[3] >> 17 & 63;
                 check((mocs == 3 && v[3] == (3u << 17 | 1u << 23)) || (mocs == 1 && v[3] == (1u << 17 | 2u << 23)), "the memory's cache settings");
-                for (const int i : {1, 6, 8, 19}) check(v[i] == (mocs << 5 | 1) && !v[i + 1], "a base address");
+                for (const int i : {1, 8, 19}) check(v[i] == (mocs << 5 | 1) && !v[i + 1], "a base address");
                 for (const int i : {12, 13, 14, 15}) check(v[i] == 0xfffff001, "a base address' size");
-                check((v[10] & 4095) == (mocs << 5 | 1) && v[18] == ~0u && !v[21] && v[4] == v[16] && v[5] == v[17] && (v[4] & 4095) == (mocs << 5 | 1), "the shaders' base address");
+                check((v[10] & 4095) == (mocs << 5 | 1) && v[18] == ~0u && !v[21] && v[4] == v[16] && v[5] == v[17] && v[4] == v[6] && v[5] == v[7] && (v[4] & 4095) == (mocs << 5 | 1), "the shaders' base address");
                 states = uint64_t(v[5]) << 32 | (v[4] & ~4095u);
                 heap = uint64_t(v[11]) << 32 | (v[10] & ~4095u);
                 continue;

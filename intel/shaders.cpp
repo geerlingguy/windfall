@@ -57,9 +57,9 @@ public:
         if (h.scratch_bytes_per_wave) {
             uint32_t state[PACO_XE2_SURFACE_DWORDS];
             paco_xe2_scratch(state, kScratch, h.scratch_bytes_per_wave, mocs_);
-            for (uint32_t i = 0; i < PACO_XE2_SURFACE_DWORDS; i++) guc_.set_word(blocks_ + kStates + 64 + i * 4, state[i]);
+            for (uint32_t i = 0; i < PACO_XE2_SURFACE_DWORDS; i++) guc_.set_word(blocks_ + kStates + PACO_XE2_SCRATCH + i * 4, state[i]);
         }
-        paco_xe2_setup(w, kHeap, kBlocks + kStates, h.scratch_bytes_per_wave ? 64 : 0, threads_, mocs_);
+        paco_xe2_setup(w, kHeap, kBlocks + kStates, h.scratch_bytes_per_wave ? PACO_XE2_SCRATCH : 0, threads_, mocs_);
         add(w, PACO_XE2_SETUP_DWORDS);
         for (uint32_t i = 0; i < paco_xe2_launches(&g); i++) {
             const paco_xe2_launch l = paco_xe2_part(&g, &h, i);

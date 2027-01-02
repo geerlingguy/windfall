@@ -14,6 +14,13 @@
 #define PACO_XE2_WAIT_DWORDS 6u
 #define PACO_XE2_WALKER_DWORDS 40u
 #define PACO_XE2_SURFACE_DWORDS 16u
+/* The heap of states that kernels name by their byte offsets, at a multiple of 4 KiB: what an unbound texture is (paco_xe_null_state),
+ * paco_xe2_scratch's, the border colors of samplers, then those of textures (64 bytes each, paco_xe_texture_states) and of samplers
+ * (16 bytes, each at a multiple of 32, paco_xe_sampler_state), in any order */
+#define PACO_XE2_NO_TEXTURE 0u
+#define PACO_XE2_SCRATCH 64u
+#define PACO_XE2_BORDERS 128u
+#define PACO_XE2_FIRST_STATE 320u
 #define PACO_XE2_SCRATCH_THREADS (128u * 32u) /* numbers that threads on a card can have: 128 on each of up to 32 cores */
 
 struct paco_xe2_grid {
@@ -62,6 +69,10 @@ static inline void paco_xe2_wait(uint32_t w[PACO_XE2_WAIT_DWORDS]) {
     w[1] = 1u << 20;                                                /* Command Streamer Stall Enable */
     w[2] = w[3] = w[4] = w[5] = 0;
 }
+/* The border colors, at PACO_XE2_BORDERS: transparent black, opaque black, opaque white (MTLSamplerBorderColor) */
+static inline void paco_xe2_borders(uint32_t c[48]) {
+    for (unsigned i = 0; i < 48; i++) c[i] = (i % 16 == 3 && i > 16) || (i >= 32 && i < 35) ? 0x3f800000u : 0;
+}
 /* What a kernel with scratch memory needs for each thread: a power of two, as paco_intel.c gives it. The memory itself has
  * PACO_XE2_SCRATCH_THREADS times that. s: a RENDER_SURFACE_STATE that describes it. bytes: up to 256 KiB, the most that the card can do */
 static inline void paco_xe2_scratch(uint32_t s[PACO_XE2_SURFACE_DWORDS], uint64_t memory, uint32_t bytes, uint32_t mocs) {
@@ -75,7 +86,7 @@ static inline void paco_xe2_scratch(uint32_t s[PACO_XE2_SURFACE_DWORDS], uint64_
     s[8] = (uint32_t)memory, s[9] = (uint32_t)(memory >> 32);
 }
 /* Once in a batch, before its launches. heap: where all kernels are, at a multiple of 4 KiB. states: where surface states are,
- * the same. scratch: offset of paco_xe2_scratch's there, a multiple of 64, not 0; 0: none. threads: of the whole card */
+ * the heap described above. scratch: PACO_XE2_SCRATCH, or 0 for none. threads: of the whole card */
 static inline void paco_xe2_setup(uint32_t w[PACO_XE2_SETUP_DWORDS], uint64_t heap, uint64_t states, uint32_t scratch, uint32_t threads, uint32_t mocs) {
     const uint32_t cache = mocs << 5; /* bits 10:4, the lowest of them for encrypted memory */
     uint32_t *s = w + 9, *c = w + 31;
@@ -87,6 +98,7 @@ static inline void paco_xe2_setup(uint32_t w[PACO_XE2_SETUP_DWORDS], uint64_t he
     for (unsigned i = 1; i < 22; i++) s[i] = 0;
     s[1] = s[4] = s[6] = s[8] = s[16] = s[19] = cache | 1; /* general, surface, dynamic, indirect, bindless */
     s[4] |= (uint32_t)states, s[5] = (uint32_t)(states >> 32);
+    s[6] |= (uint32_t)states, s[7] = (uint32_t)(states >> 32); /* dynamic state: samplers and their colors */
     s[16] |= (uint32_t)states, s[17] = (uint32_t)(states >> 32), s[18] = 0xffffffffu; /* Bindless Surface State Size */
     s[3] = mocs << 17 | (mocs == PACO_XE2_UNCACHED ? 1u : 2u) << 23; /* Stateless Data Port Access MOCS; L1 Cache Control: UC or WB */
     s[10] = (uint32_t)heap | cache | 1, s[11] = (uint32_t)(heap >> 32); /* Instruction Base Address */
@@ -122,7 +134,7 @@ static inline void paco_xe2_walker(uint32_t w[PACO_XE2_WALKER_DWORDS], const str
     w[5] = threads % 32 ? (1u << threads % 32) - 1 : ~0u;                     /* Execution Mask, of the last SIMD-group */
     /* A partial threadgroup's threads number themselves (paco_intel.c). The card still makes its numbers, for a size that it can do */
     w[6] = (h->local[2] - 1) << 20 | (h->local[1] - 1) << 10 | (h->local[0] - 1);
-    for (unsigned d = 0; d < 3; d++) w[7 + d] = l->groups[d], w[10 + d] = l->first[d];
+    for (unsigned d = 0; d < 3; d++) w[7 + d] = l->first[d] + l->groups[d], w[10 + d] = l->first[d]; /* the dimension is where it ends */
     w[19] = code; /* INTERFACE_DESCRIPTOR_DATA */
     w[24] = (threads + 31) / 32 | paco_xe2_shared_size(h->lds_bytes) << 16 | (h->rsrc1 & PACO_XE_BARRIER ? 1u << 28 : 0);
     w[26] = paco_xe2_shared_room(h->lds_bytes, threads, threadsPerCore);
