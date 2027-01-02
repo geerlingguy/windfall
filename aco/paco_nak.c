@@ -21,7 +21,7 @@ const struct nak_constant_offset_info nak_const_offsets_base, nak_const_offsets_
 
 static struct nak_compiler *g_nak;
 
-/* An RTX 3060. The counts matter only for limits, not for the code. */
+/* An RTX 3060, for Ada cards too. The counts matter only for limits, not for the code. */
 static const struct nv_device_info k_ampere = {
    .type = NV_DEVICE_TYPE_DIS,
    .device_id = 0x2503,

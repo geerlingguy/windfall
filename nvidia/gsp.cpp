@@ -20,6 +20,7 @@ constexpr uint32_t kIrqClear = 0x014, kMailbox0 = 0x040, kMailbox1 = 0x044, kInt
 constexpr uint32_t kModSel = 0x1180, kUcodeId = 0x1198, kEngineMask = 0x119c, kParameter = 0x1210, kRiscvStatus = 0x1388,
                    kCoreSelect = 0x1668;
 constexpr uint32_t kWpr2Low = 0x1fa824, kWpr2High = 0x1fa828, kVgaWorkspace = 0x625f04, kVramSize = 0x1183a4;
+constexpr uint64_t kCleared = 256 << 20; // kgspGetPrescrubbedTopFbSize for AD10x
 // Blackwell
 constexpr uint32_t kBootStatus = 0xad00bc, kFlushPageHigh = 0x8a1d5c, kFlushPageLow = 0x8a1d58;
 constexpr uint32_t kFspQueueHead = 0x8f2c00, kFspQueueTail = 0x8f2c04, kFspReplyHead = 0x8f2c80, kFspReplyTail = 0x8f2c84,
@@ -84,6 +85,11 @@ Identity identify(Bus &bus) {
     case 0x174: id.name = "GA104"; break;
     case 0x176: id.name = "GA106"; break;
     case 0x177: id.name = "GA107"; break;
+    case 0x192: id.name = "AD102"; break;
+    case 0x193: id.name = "AD103"; break;
+    case 0x194: id.name = "AD104"; break;
+    case 0x196: id.name = "AD106"; break;
+    case 0x197: id.name = "AD107"; break;
     case 0x1b2: id.name = "GB202"; break;
     case 0x1b3: id.name = "GB203"; break;
     case 0x1b5: id.name = "GB205"; break;
@@ -91,6 +97,7 @@ Identity identify(Bus &bus) {
     case 0x1b7: id.name = "GB207"; break;
     default: return id;
     }
+    if (id.chipset >= 0x192) id.generation = Generation::Ada;
     if (id.chipset >= 0x1b2) {
         id.generation = Generation::Blackwell;
         id.booted = bus.rd32(kBootStatus) == 0xff;
@@ -331,7 +338,7 @@ Fmc fmc_from_file(const std::vector<uint8_t> &elf) { // a 32-bit ELF file, unlik
     return {section("image", 1, 2u << 20), section("hash", 48, 48), section("publickey", 1, kKey), section("signature", 1, kKey)};
 }
 
-const char *firmware_signature(Generation g) { return g == Generation::Blackwell ? ".fwsignature_gb20x" : ".fwsignature_ga10x"; }
+const char *firmware_signature(Generation g) { return g == Generation::Blackwell ? ".fwsignature_gb20x" : g == Generation::Ada ? ".fwsignature_ad10x" : ".fwsignature_ga10x"; }
 
 uint64_t heap_size(uint64_t vram, Generation g) {
     constexpr uint64_t M = 1 << 20;
@@ -415,6 +422,9 @@ void Gsp::prepare() {
     const bool blackwell = generation_ == Generation::Blackwell;
     if (blackwell) layout_.vram = identify(bus_).vram; // its first program places everything
     else layout_ = make_layout(identify(bus_).vram, bus_.rd32(kVgaWorkspace), boot.size(), elfSize);
+    // Ada's boot firmware clears only so much at the end of VRAM. For more, Nvidia's driver runs another program first (kgspExecuteScrubberIfNeeded)
+    if (generation_ == Generation::Ada && layout_.vram - layout_.plainHeap.address > kCleared)
+        fail("the firmware needs 0x%llx bytes of VRAM, and only 0x%llx are cleared", (unsigned long long)(layout_.vram - layout_.plainHeap.address), (unsigned long long)kCleared);
     appVersion_ = desc.appVersion;
 
     image_ = bus_.alloc(elfSize);
@@ -610,7 +620,7 @@ void Gsp::run_fwsec(Fwsec command) {
 
 void Gsp::start() {
     const Identity chip = identify(bus_);
-    if (!chip.name) fail("chip 0x%x is neither a GA10x nor a GB20x", chip.chipset);
+    if (!chip.name) fail("chip 0x%x is no GA10x, AD10x or GB20x", chip.chipset);
     generation_ = chip.generation;
     wait_booted(bus_);
     const Identity id = identify(bus_);
@@ -636,14 +646,22 @@ void Gsp::queue_first_messages() {
     info.pciSubsystem = pci_.subsystem;
     info.pciRevision = pci_.revision;
     send(abi::kSetSystemInfo, &info, sizeof info, false);
-    const char *const names[] = {"RMSecBusResetEnable", "RMForcePcieConfigSave", "RMDevidCheckIgnore"};
-    std::vector<uint8_t> registry(8 + 3 * sizeof(abi::RegistryEntry));
-    for (uint32_t i = 0; i < 3; i++) {
-        const abi::RegistryEntry e{uint32_t(registry.size()), 1, {}, 1, 4};
-        memcpy(registry.data() + 8 + i * sizeof e, &e, sizeof e);
-        registry.insert(registry.end(), names[i], names[i] + strlen(names[i]) + 1);
+    std::vector<std::pair<const char *, uint32_t>> settings{{"RMSecBusResetEnable", 1}, {"RMForcePcieConfigSave", 1}, {"RMDevidCheckIgnore", 1}};
+    if (pci_.pcieGen) {
+        // Two bits for each generation from the second on, 1: allowed, 2: not (Nvidia's nvrm_registry.h). The top bit: also while it starts
+        uint32_t speeds = 1u << 31;
+        for (uint32_t gen = 2; gen <= (generation_ == Generation::Blackwell ? 5u : 4u); gen++) speeds |= (gen <= pci_.pcieGen ? 1u : 2u) << (gen - 2) * 2;
+        settings.emplace_back("RMPcieLinkSpeed", speeds);
+        say("PCIe up to gen %u (RMPcieLinkSpeed=0x%x)", pci_.pcieGen, speeds);
     }
-    const uint32_t head[] = {uint32_t(registry.size()), 3};
+    std::vector<uint8_t> registry(8 + settings.size() * sizeof(abi::RegistryEntry));
+    for (size_t i = 0; i < settings.size(); i++) {
+        const auto &[name, value] = settings[i];
+        const abi::RegistryEntry e{uint32_t(registry.size()), 1, {}, value, 4};
+        memcpy(registry.data() + 8 + i * sizeof e, &e, sizeof e);
+        registry.insert(registry.end(), name, name + strlen(name) + 1);
+    }
+    const uint32_t head[] = {uint32_t(registry.size()), uint32_t(settings.size())};
     memcpy(registry.data(), head, sizeof head);
     send(abi::kSetRegistry, registry.data(), registry.size(), false);
 }

@@ -6,7 +6,7 @@
 // dmub_dcn32.c, dmub_srv.c, dmub_cmd.h, command_table2.c, dcn32_hwseq.c, dcn32_dio_stream_encoder.c; for
 // DisplayPort dce_aux.c, dcn10_link_encoder.c, dcn10_stream_encoder.c, dcn20_stream_encoder.c and dce_clock_source.c.
 //
-// The file that includes this defines DCN32, DCN41 and DCN20 (0 or 1) and OFFSET(name), a register's offset in its block.
+// The file that includes this defines DCN32, DCN41, DCN20 and NAVI33 (0 or 1) and OFFSET(name), a register's offset in its block.
 // Navi 14 differs from Navi 22 in the registers' fields as dcn20_hubbub.c, dcn20_mpc.c and dcn10_stream_encoder.c say. What Navi 32
 // needs beyond Navi 22 is what Linux wrote for 1920x1080 on a W7700.
 
@@ -331,7 +331,7 @@ bool start_dmub(Gpu &g, const char *fwDir, const Gfx10Vbios &vbios) {
     if (dmub_runs(g)) return true;
     const bool cold = !(g.rd(REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL)) >> 12 & 1); // the firmware itself switches the timer on
     std::vector<uint8_t> file;
-    if (!load_file(std::string(fwDir) + (DCN41 ? "/dcn_4_0_1_dmcub.bin" : DCN32 ? "/dcn_3_2_0_dmcub.bin" : "/navy_flounder_dmcub.bin"), file)) return false;
+    if (!load_file(std::string(fwDir) + (DCN41 ? "/dcn_4_0_1_dmcub.bin" : DCN32 ? (NAVI33 ? "/dcn_3_2_1_dmcub.bin" : "/dcn_3_2_0_dmcub.bin") : "/navy_flounder_dmcub.bin"), file)) return false;
     const Bytes b{file};
     const uint32_t at = b.u32(24), code = b.u32(32), bss = b.u32(36); // dmcub_firmware_header_v1_0
     Image image;

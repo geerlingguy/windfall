@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Starts the video block (VCN) of a running card and gives it work, for gfx11.cpp (VCN 4.0) and gfx12.cpp (VCN 5.0), which
-// define VCN5 and kPteUc.
+// define VCN5, NAVI33 and kPteUc.
 //
 // The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.): vcn_v4_0.c and vcn_v5_0_0.c with
 // DPG (the block saves power by itself between frames; without it Navi 32 does not let the firmware start), vcn_v2_0.c
@@ -13,7 +13,7 @@ constexpr uint32_t kVideoPresent = 1u << 2; // what the firmware's settings hold
 #define MMVM_FAULT_STATUS MMVM_L2_PROTECTION_FAULT_STATUS_LO32
 #define UVD_TILES UVD_IPX_DLDO_STATUS
 #else
-constexpr const char *kVideoFirmware = "/vcn_4_0_0.bin";
+constexpr const char *kVideoFirmware = NAVI33 ? "/vcn_4_0_4.bin" : "/vcn_4_0_0.bin";
 constexpr uint32_t kVideoFirst = 0xc0;
 constexpr uint32_t kVideoPresent = 1u << 2 | 1u << 11; // also the SMU's interface (0: a card's)
 #define MMVM_FAULT_STATUS MMVM_L2_PROTECTION_FAULT_STATUS
@@ -51,7 +51,7 @@ struct Vcn final : VideoBlock {
         const CardLock lock;
         if (!open_gpu(g, false)) return false;
         const IpInfo &ip = g_ip[VCN];
-        if (!ip.found || ip.major != 4 + VCN5 || ip.minor || ip.rev) return printf("No video encoder this code knows\n"), false;
+        if (!ip.found || ip.major != 4 + VCN5 || ip.minor || ip.rev != (NAVI33 ? 4 : 0)) return printf("No video encoder this code knows\n"), false;
         if (!g.psp_runs()) return printf("The PSP does not run: run gfx-init first\n"), false;
         if (g.fresh(kVideoRuns)) {
             printf("An earlier process left the video block running\n");

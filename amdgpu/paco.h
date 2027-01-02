@@ -14,7 +14,7 @@
  *   s[8:9]  GFX12: this part's first threadgroup (y, z). The hardware counts those in 16 bits, so a grid with more
  *           than PACO_GFX12_MAX_GROUPS goes in parts. Unused before GFX12
  *   s10..12 threadgroup id (x, y, z), loaded by the hardware (TGID_*_EN); on GFX12 in ttmp9 and ttmp7 instead
- *           On GFX8 and 10, a kernel that needs scratch memory (user_sgprs 12) has its address in s[10:11], the
+ *           On GFX8 to 10, a kernel that needs scratch memory (user_sgprs 12) has its address in s[10:11], the
  *           threadgroup id in s12..14 and the wave's offset, from the hardware, in s15
  *   v0..v2  thread position in the threadgroup (TIDIG_COMP_CNT 2)
  *
@@ -34,15 +34,17 @@
 #define PACO_MAGIC 0x4f434150u /* "PACO" */
 #define PACO_VERSION 5u
 #define PACO_GFX8 8u    /* Polaris: gfx803 */
+#define PACO_GFX9 9u    /* Vega 10: gfx900, wave64. No textures or samplers yet */
 #define PACO_GFX10 10u  /* Navi 22: gfx1031, wave64 */
 #define PACO_GFX10_1 101u /* Navi 14: gfx1012, wave64. RDNA1 lacks some of RDNA2's instructions and has hazards of its own */
 #define PACO_GFX11 11u  /* Navi 32: gfx1101, wave64 */
+#define PACO_NAVI33 1102u /* gfx1102: as Navi 32, but a SIMD has 1024 registers of 32 lanes instead of 1536 */
 #define PACO_GFX12 12u  /* Navi 48: gfx1201, wave32 or 64 (PACO_WAVE32) */
-#define PACO_SM86 86u   /* Nvidia GA10x, shader model 8.6 */
+#define PACO_SM86 86u   /* Nvidia GA10x, shader model 8.6, and AD10x (8.9), for which NAK makes the same code */
 #define PACO_SM120 120u /* Nvidia GB20x (Blackwell), shader model 12.0 */
 #define PACO_XE2 20u    /* Intel Battlemage: Xe2, SIMD32 */
 #define PACO_USER_SGPRS 10u
-/* GFX8 and 10, kernels that need scratch memory only (paco_header.user_sgprs says so): behind those, two more with its
+/* GFX8 to 10, kernels that need scratch memory only (paco_header.user_sgprs says so): behind those, two more with its
  * address, as the start of a buffer descriptor */
 #define PACO_SCRATCH_SGPRS 2u
 /* In paco_header.user_sgprs, beside how many warps of 32 threads a threadgroup can be taken apart into: 16 threads a warp are fine too */
@@ -95,12 +97,12 @@ struct paco_header {
    uint32_t texture_mask;   /* Metal texture slots the kernel uses */
    uint32_t texture_write_mask; /* ... of those, the ones it stores to */
    uint32_t sampler_mask;   /* Metal sampler slots the kernel uses (constexpr samplers are in the code) */
-   uint32_t gfx;            /* PACO_GFX8, PACO_GFX10, PACO_GFX10_1, PACO_GFX11, PACO_GFX12, PACO_SM86, PACO_SM120 or PACO_XE2 */
+   uint32_t gfx;            /* PACO_GFX8, PACO_GFX9, PACO_GFX10, PACO_GFX10_1, PACO_GFX11, PACO_NAVI33, PACO_GFX12, PACO_SM86, PACO_SM120 or PACO_XE2 */
 };
 
 /* As windfall-aco --gfx takes it. */
 static inline const char *paco_gfx_name(uint32_t gfx) {
-   return gfx == PACO_GFX12 ? "12" : gfx == PACO_GFX11 ? "11" : gfx == PACO_GFX10_1 ? "10.1" : gfx == PACO_GFX10 ? "10" : gfx == PACO_GFX8 ? "8" : gfx == PACO_SM86 ? "sm86" : gfx == PACO_SM120 ? "sm120" : gfx == PACO_XE2 ? "xe2" : "?";
+   return gfx == PACO_GFX12 ? "12" : gfx == PACO_NAVI33 ? "1102" : gfx == PACO_GFX11 ? "11" : gfx == PACO_GFX10_1 ? "10.1" : gfx == PACO_GFX10 ? "10" : gfx == PACO_GFX9 ? "9" : gfx == PACO_GFX8 ? "8" : gfx == PACO_SM86 ? "sm86" : gfx == PACO_SM120 ? "sm120" : gfx == PACO_XE2 ? "xe2" : "?";
 }
 
 /* The binding table holds only what the kernel uses, since the CPU writes it over PCIe for every

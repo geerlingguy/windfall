@@ -226,24 +226,23 @@ void host_free(Host &h) { h.owner = nullptr; }
 IOReturn host_alloc(Accel *a, const void *client, uint64_t bytes, uint64_t *out) {
     if (!a->hosts || !bytes || bytes > kHostMax) return kIOReturnBadArgument;
     const uint64_t size = (bytes + 0xffff) & ~uint64_t(0xffff);
-    unsigned pick = kMaxHosts, large = kMaxHosts;
+    unsigned fresh = kMaxHosts, kept = kMaxHosts; // an empty slot, and the smallest kept region that fits
     for (unsigned i = 0; i < kMaxHosts; ++i) {
         const Host &h = a->hosts[i];
         if (h.owner) continue;
-        if (h.dma.size_bytes >= size) { // a kept region that fits
-            large = i; // the 16 MiB one is for the Metal driver: a much smaller request takes it last
-            if (h.dma.size_bytes >> 6 > size) continue;
-            pick = i;
-            break;
+        if (!h.dma.desc) {
+            if (fresh == kMaxHosts) fresh = i;
+        } else if (h.dma.size_bytes >= size && (kept == kMaxHosts || h.dma.size_bytes < a->hosts[kept].dma.size_bytes)) {
+            kept = i;
         }
-        if (!h.dma.desc && pick == kMaxHosts) pick = i;
     }
-    if (pick == kMaxHosts) pick = large;
+    // The 16 MiB one is for the Metal driver: a much smaller request takes it last
+    const bool wasteful = kept == kMaxHosts || a->hosts[kept].dma.size_bytes >> 2 >= size;
+    unsigned pick = kept;
+    if (wasteful && fresh != kMaxHosts && a->hosts[fresh].dma.alloc(size, 0x10000)) pick = fresh; // zeroed
     if (pick == kMaxHosts) return kIOReturnNoMemory;
     Host &h = a->hosts[pick];
-    if (!h.dma.desc) {
-        if (!h.dma.alloc(size, 0x10000)) return kIOReturnNoMemory; // zeroed
-    } else {
+    if (pick != fresh) {
         void *p = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(h.dma.desc);
         mem_zero(p, h.dma.size_bytes);
         host::clean_inv(p, h.dma.size_bytes);
@@ -496,7 +495,7 @@ bool map_intel(Accel *a, const uint64_t *in, uint32_t inputs) {
 }
 #endif
 
-constexpr uint32_t kNaviCaps = WF_CAP_GFX10 | WF_CAP_GFX10_1 | WF_CAP_GFX11 | WF_CAP_GFX12;
+constexpr uint32_t kNaviCaps = WF_CAP_GFX10 | WF_CAP_GFX10_1 | WF_CAP_GFX11 | WF_CAP_NAVI33 | WF_CAP_GFX12;
 IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
     const uint64_t dwords = in[1];
     uint64_t ringBytes = dwords * 4;
@@ -517,9 +516,10 @@ IOReturn handoff(Accel *a, const uint64_t *in, uint32_t inputs) {
         return kIOReturnSuccess;
     }
 #endif
-    const bool gfx10 = inputs >= 14 && ((in[8] >= 10 && in[8] <= 12) || in[8] == WF_HANDOFF_GFX10_1);
+    const bool gfx10 = inputs >= 14 && ((in[8] >= 10 && in[8] <= 12) || in[8] == WF_HANDOFF_GFX10_1 || in[8] == WF_HANDOFF_NAVI33);
     const uint32_t newer = !gfx10 ? 0u : in[8] == 11 ? WF_CAP_GFX11 : in[8] == 12 ? WF_CAP_GFX12 :
-                           in[8] == WF_HANDOFF_GFX10_1 ? WF_CAP_GFX10_1 : 0u;
+                           in[8] == WF_HANDOFF_GFX10_1 ? WF_CAP_GFX10_1 :
+                           in[8] == WF_HANDOFF_NAVI33 ? WF_CAP_GFX11 | WF_CAP_NAVI33 : 0u;
     if (gfx10) {
         for (unsigned i = 9; i <= 12; ++i)
             if (in[i] >= 0xffff) return kIOReturnBadArgument; // 256 KiB: the smallest register BAR of these cards
@@ -1347,7 +1347,8 @@ constexpr uint8_t kName[][2] = { // revision, device index << 5 | suffix index
     {0xc7, 77}, {0xcf, 78}, {0xd7, 78}, {0xe0, 79}, {0xe1, 80}, {0xe3, 67}, {0xe7, 75}, {0xeb, 74}, {0xef, 76},
     {0xf7, 81}, {0xff, 79}, {0xe7, 114}, {0xef, 115}};
 void model_name(char *out, uint16_t device, uint8_t revision) {
-    const char *suffix = device == 0x73df && revision == 0xc1 ? "RX 6700 XT" : device == 0x7470 ? "PRO W7700" : device == 0x7341 ? "Pro W5500"
+    const char *suffix = device == 0x73df && revision == 0xc1 ? "RX 6700 XT" : device == 0x7470 ? "PRO W7700" : device == 0x747e && revision == 0xff ? "RX 7700 XT" : device == 0x7480 && revision == 0xcf ? "RX 7600" : device == 0x7480 && revision == 0xc7 ? "RX 7600M XT"
+                       : device == 0x7341 ? "Pro W5500"
                        : device == 0x7550 && revision == 0xc0 ? "RX 9070 XT" : device == 0x7550 && revision == 0xc3 ? "RX 9070" : kSuffix[9];
     for (const auto &n : kName)
         if (n[0] == revision && device == kDevice[n[1] >> 5]) suffix = kSuffix[n[1] & 0x1f];
@@ -1364,6 +1365,9 @@ void model_name(char *out, uint16_t device, uint8_t revision) {
     if (device == 0xe20b) prefix = "Intel ", suffix = "Arc B580";
     if (device == 0xe20c) prefix = "Intel ", suffix = "Arc B570";
     if (device == 0xe223) prefix = "Intel ", suffix = "Arc Pro B70";
+    if (device == 0x2684) prefix = "NVIDIA GeForce ", suffix = "RTX 4090"; // AD10x
+    if (device == 0x2702) prefix = "NVIDIA GeForce ", suffix = "RTX 4080 SUPER";
+    if (device == 0x2782) prefix = "NVIDIA GeForce ", suffix = "RTX 4070 Ti";
     if (device == 0x2bb4) prefix = "NVIDIA RTX PRO ", suffix = "6000 Blackwell Max-Q";
 #endif
     while (*prefix) *out++ = *prefix++;

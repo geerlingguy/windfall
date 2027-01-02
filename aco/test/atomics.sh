@@ -27,7 +27,7 @@ expect() { # GFX level, kernel, expected value in the GPU code, windfall-aco arg
         FAILED=1
     fi
 }
-for gfx in 8 10 11 12; do
+for gfx in 8 9 10 11 12; do
     expect "$gfx" exchange_device 7
     expect "$gfx" exchange_group 7 --tg 0=16
     expect "$gfx" exchange_float 0x40e00000

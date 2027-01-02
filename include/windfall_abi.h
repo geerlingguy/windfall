@@ -26,7 +26,7 @@
  *   3 HANDOFF   root: in[0] ring offset, [1] ring dwords, [2] wptr,
  *               [3] fence offset, [4] last sequence, [5] VRAM MC base,
  *               [6] client area offset, [7] its bytes. For a GFX10 card (Navi
- *               22) also [8] 10 (WF_HANDOFF_GFX10_1 for Navi 14), [9] CP_RB0_RPTR, [10] CP_RB0_WPTR (its _HI
+ *               22) also [8] 10 (WF_HANDOFF_GFX10_1 for Navi 14, WF_HANDOFF_NAVI33), [9] CP_RB0_RPTR, [10] CP_RB0_WPTR (its _HI
  *               follows), [11] the HDP flush and [12] the HDP invalidate
  *               register, as dword offsets, [13] VRAM MiB, and with compute
  *               queues [14] their offset, [15] WF_QUEUES(). For an Nvidia
@@ -222,13 +222,15 @@ struct wf_display {
 #define WF_EXIT_REPLUGGED 75           /* a tool's exit status after REPLUG: worth another start once the card is back */
 #define WF_CAP_GFX10_1 (1u << 21)      /* with WF_CAP_GFX10: a GFX10.1 card (RDNA1), whose shaders and display engine differ */
 #define WF_CAP_DISPLAYS (1u << 22)     /* with WF_CAP_SCANOUT and DISPLAY: the host has a display for each of several monitors on the card */
-#define WF_CAP_INTEL (1u << 23)        /* an Intel Battlemage card runs (windfall_intel.h). As with WF_CAP_NVIDIA, INFO out[0] is 0, and buffers hold its own commands */
+#define WF_CAP_NAVI33 (1u << 23)       /* with WF_CAP_GFX11: Navi 33, whose SIMDs have a third fewer registers than Navi 32's */
+#define WF_CAP_INTEL (1u << 24)        /* an Intel Battlemage card runs (windfall_intel.h). As with WF_CAP_NVIDIA, INFO out[0] is 0, and buffers hold its own commands */
 #define WF_GLYPH_SIDE 128u             /* SCREEN */
 #define WF_PUSH_MAX 128u               /* entries in one PUSH */
 #define WF_PUSH_COPY 1u                /* PUSH in[0], WAIT in[2] */
 /* 1 << 16 was MCLK_HIGH (pin the memory clock): kernels up to Dec 2026 may still set it, and nothing reads it */
 
 #define WF_HANDOFF_GFX10_1 101u /* HANDOFF in[8] */
+#define WF_HANDOFF_NAVI33 1102u /* the same */
 
 /* ALLOC in[1] */
 #define WF_ALLOC_HIGH 1u /* VRAM above the CPU aperture, GPU-only */

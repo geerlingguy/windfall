@@ -180,7 +180,7 @@ inline Result handoff_nvidia(Accel &a, const uint64_t *in, uint32_t inputs) {
 inline Result handoff(Accel &a, const uint64_t *given, uint32_t inputs) {
     if (a.nvidia) return handoff_nvidia(a, given, inputs);
     const bool gfx8 = polaris(a.device);
-    if (gfx8 ? inputs != 8 : inputs < 14 || given[8] < 10 || given[8] > 12) return kUnsupported;
+    if (gfx8 ? inputs != 8 : inputs < 14 || given[8] < 10 || (given[8] > 12 && given[8] != WF_HANDOFF_NAVI33)) return kUnsupported;
     uint64_t in[14] = {};
     for (unsigned i = 0; i < (gfx8 ? 8u : 14u); ++i) in[i] = given[i];
     if (gfx8) in[8] = 8, in[9] = kRb0Rptr, in[10] = kRb0Wptr, in[11] = kHdpFlush, in[12] = kHdpDebug0, in[13] = rd(a, kConfigMemsize);
@@ -202,8 +202,8 @@ inline Result handoff(Accel &a, const uint64_t *given, uint32_t inputs) {
     a.hdpFlushReg = uint32_t(in[11]), a.hdpInvalidateReg = uint32_t(in[12]);
     a.vramMiB = uint32_t(in[13]), a.vramBytes = bar;
     a.blockCount = 0; // a new GPU start: earlier allocations are gone
-    a.caps = (a.caps & ~(WF_CAP_GFX10 | WF_CAP_GFX11 | WF_CAP_GFX12)) | (gfx8 ? 0u : WF_CAP_GFX10) |
-             (in[8] == 11 ? WF_CAP_GFX11 : in[8] == 12 ? WF_CAP_GFX12 : 0u);
+    a.caps = (a.caps & ~(WF_CAP_GFX10 | WF_CAP_GFX11 | WF_CAP_NAVI33 | WF_CAP_GFX12)) | (gfx8 ? 0u : WF_CAP_GFX10) |
+             (in[8] == 11 ? WF_CAP_GFX11 : in[8] == WF_HANDOFF_NAVI33 ? WF_CAP_GFX11 | WF_CAP_NAVI33 : in[8] == 12 ? WF_CAP_GFX12 : 0u);
     if (lost(a)) return kNotAttached;
     if (gfx8) { // no page table: the AGP aperture shows the host window at its bus address, in units of 4 MiB
         if (a.hostBytes) {

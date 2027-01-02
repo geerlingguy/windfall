@@ -2,6 +2,10 @@
 /*
  * GFX11 bring-up for windfall-amdgpu (Navi 32: GC 11.0.3, PSP and SMU 13.0.10).
  *
+ * build.sh compiles this file twice: with NAVI33=1 it is the bring-up for Navi 33 (GC 11.0.2, PSP and SMU 13.0.7), in the
+ * namespace navi33. That one follows gfxhub_v3_0.c, mmhub_v3_0_2.c and smu_v13_0_7_ppt.c instead, and has run only
+ * against the simulated card of gfx11_sim.cpp.
+ *
  * The sequence follows Linux amdgpu at v6.18 (MIT, Copyright Advanced Micro Devices, Inc.):
  * amdgpu_discovery.c, mmhub_v3_0.c and gfxhub_v3_0_3.c (memory hubs), psp_v13_0.c and amdgpu_psp.c (PSP),
  * amdgpu_ucode.h (firmware headers), gfx_v11_0.c (RS64 command processor, the legacy path of cp_gfx_resume) and
@@ -16,6 +20,9 @@
  *  - The SMU itself hands out the power table.
  * As there, everything stays in VRAM and the ring runs on CP_RB0 without a doorbell, KIQ or MES.
  */
+#ifndef NAVI33
+#define NAVI33 0
+#endif
 #include "dp_link.hpp"
 #include "gfx11.hpp"
 #include "card.hpp" // displays/
@@ -31,11 +38,19 @@
 #include <initializer_list>
 #include <utility>
 
+#if NAVI33
+#include "asic_reg/dcn/dcn_3_2_1_offset.h"
+#include "asic_reg/gc/gc_11_0_0_offset.h"
+#include "asic_reg/gc/gc_11_0_0_sh_mask.h"
+#include "asic_reg/mmhub/mmhub_3_0_2_offset.h"
+#include "asic_reg/mmhub/mmhub_3_0_2_sh_mask.h"
+#else
 #include "asic_reg/dcn/dcn_3_2_0_offset.h"
 #include "asic_reg/gc/gc_11_0_3_offset.h" // the hub's registers are not where gc_11_0_0 has them
 #include "asic_reg/gc/gc_11_0_3_sh_mask.h"
 #include "asic_reg/mmhub/mmhub_3_0_0_offset.h"
 #include "asic_reg/mmhub/mmhub_3_0_0_sh_mask.h"
+#endif
 #include "asic_reg/mp/mp_13_0_0_offset.h"
 #include "asic_reg/nbio/nbio_4_3_0_offset.h"
 #include "asic_reg/nbio/nbio_4_3_0_sh_mask.h"
@@ -57,8 +72,15 @@ struct cs_section_def {
     const enum section_id id;
 };
 #include "amdgpu/clearstate_gfx11.h"
+#if NAVI33
+#include "pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_7.h"
+#include "pm/swsmu/inc/pmfw_if/smu_v13_0_7_ppsmc.h"
+#define SMU_INTERFACE SMU13_0_7_DRIVER_IF_VERSION
+#else
 #include "pm/swsmu/inc/pmfw_if/smu13_driver_if_v13_0_0.h"
 #include "pm/swsmu/inc/pmfw_if/smu_v13_0_0_ppsmc.h"
+#define SMU_INTERFACE SMU13_0_0_DRIVER_IF_VERSION
+#endif
 
 // mmhub_v3_0.c and gfxhub_v3_0_3.c, the same for both hubs
 #define VM_L2_CNTL3_DEFAULT 0x80100007
@@ -66,7 +88,21 @@ struct cs_section_def {
 #define VM_L2_CNTL5_DEFAULT 0x00003fe0
 
 namespace windfall::amdgpu {
+#if NAVI33
+namespace navi33 {
+#endif
 namespace {
+
+// The names in Linux's firmware files: of the graphics engine, the PSP, the SMU and the copy engines
+#if NAVI33
+#define OWN navi33:: // Bus would bring in the other chip's functions, too
+#define GC_FILE(name) "gc_11_0_2_" name
+constexpr const char *kChip = "Navi 33", *kPspFile = "psp_13_0_7_sos", *kSmuFile = "smu_13_0_7", *kSdmaFile = "sdma_6_0_2";
+#else
+#define OWN windfall::amdgpu::
+#define GC_FILE(name) "gc_11_0_3_" name
+constexpr const char *kChip = "Navi 32", *kPspFile = "psp_13_0_10_sos", *kSmuFile = "smu_13_0_10", *kSdmaFile = "sdma_6_0_3";
+#endif
 
 static_assert(sizeof(psp_gfx_cmd_resp) == 1024 && sizeof(psp_gfx_rb_frame) == 64);
 
@@ -90,8 +126,9 @@ constexpr uint64_t kIb = kShaderOut + 0x8000;
 constexpr uint64_t kMqd = 180 * kMiB, kMqdBytes = 0x2000; // the graphics queue's descriptor
 constexpr uint64_t kSdma = 181 * kMiB, kSdmaBytes = 0x2000; // for each of the two: a 4 KiB ring, read pointer, test word
 constexpr uint64_t kWorkEnd = 224 * kMiB;
-// The PSP's own memory, this far below the top, maybe past the BAR. The TOC gives its size: 167 MiB on a W7700.
-constexpr uint64_t kTmrFromEnd = 512 * kMiB, kTmrMost = 256 * kMiB;
+// The PSP's own memory, this far below the top, maybe past the BAR. The TOC gives its size: 167 MiB on a W7700, 19 MiB on
+// an RX 7600, which has less to spare: clients get nothing from here up. The VBIOS's memory is above it.
+constexpr uint64_t kTmrFromEnd = (NAVI33 ? 64 : 512) * kMiB, kTmrMost = (NAVI33 ? 40 : 256) * kMiB;
 
 constexpr uint32_t kPspRingBytes = 0x1000;
 constexpr uint32_t kFwCap2StageTraining = 0x400; // ATOM_FIRMWARE_CAP_ENABLE_2STAGE_BIST_TRAINING
@@ -242,15 +279,16 @@ bool is_supported() {
     };
     // gmc_v11_0_set_mmhub_funcs: 3.0.1 and 3.0.2 have files of their own, with other offsets
     const IpInfo &mm = g_ip[MMHUB];
-    const bool hub = mm.major == 3 && mm.minor == 0 && mm.rev != 1 && mm.rev != 2;
-    if (is(GC, 11, 0, 3) && is(MP0, 13, 0, 10) && is(MP1, 13, 0, 10) && g_ip[NBIO].major == 4 && g_ip[NBIO].minor == 3 && hub)
+    const bool hub = mm.major == 3 && mm.minor == 0 && (NAVI33 ? mm.rev == 2 : mm.rev != 1 && mm.rev != 2);
+    constexpr unsigned gc = NAVI33 ? 2 : 3, mp = NAVI33 ? 7 : 10;
+    if (is(GC, 11, 0, gc) && is(MP0, 13, 0, mp) && is(MP1, 13, 0, mp) && g_ip[NBIO].major == 4 && g_ip[NBIO].minor == 3 && hub)
         return true;
-    printf("Not a Navi 32 this code knows (GC 11.0.3, MP0 and MP1 13.0.10, NBIO 4.3, MMHUB 3.0)\n");
+    printf("Not a %s this code knows (GC 11.0.%u, MP0 and MP1 13.0.%u, NBIO 4.3, MMHUB 3.0%s)\n", kChip, gc, mp, NAVI33 ? ".2" : "");
     return false;
 }
 
 bool open_gpu(Gpu &g, bool verbose) {
-    const uint32_t mib = gfx11_memsize(g.bus);
+    const uint32_t mib = OWN gfx11_memsize(g.bus);
     if (!mib || mib == 0xffffffffu) {
         printf("CONFIG_MEMSIZE 0x%x: the card is not posted (run 'post')\n", mib);
         return false;
@@ -338,7 +376,7 @@ bool load_firmware(const char *dir, Firmware &fw) {
         return true;
     };
     // psp_firmware_header_v2_0: a count, then type, version, offset and size of each image
-    if (!file("psp_13_0_10_sos", 2, 0)) return false;
+    if (!file(kPspFile, 2, 0)) return false;
     {
         const Bytes b{f};
         const auto find = [&](uint32_t type, const char *name, uint32_t command, Image &out) {
@@ -348,23 +386,29 @@ bool load_firmware(const char *dir, Firmware &fw) {
         };
         const struct { uint32_t type, command; const char *name; bool optional; } boot[] = { // psp_hw_start's order
             {3, 0x80000, "PSP key database", false},      {2, 0x10000, "PSP system driver", false},
-            {7, 0xb0000, "PSP SoC driver", false},        {8, 0xd0000, "PSP interface driver", false},
-            {9, 0xc0000, "PSP debug driver", false},      {10, 0xe0000, "PSP RAS driver", true},
+            {7, 0xb0000, "PSP SoC driver", NAVI33},       {8, 0xd0000, "PSP interface driver", NAVI33}, // Navi 33's file has the system driver alone
+            {9, 0xc0000, "PSP debug driver", NAVI33},     {10, 0xe0000, "PSP RAS driver", true},
             {11, 0xf0000, "PSP key manager", true},       {1, 0x20000, "PSP secure OS", false},
         };
         for (const auto &s : boot) {
             Image i;
             if (find(s.type, s.name, s.command, i)) fw.boot.push_back(std::move(i));
             else if (!s.optional) return printf("The PSP's firmware lacks the %s\n", s.name), false;
+            if (NAVI33 && s.type == 3) { // the SPL table's step. Linux gives it the key database again (psp_v13_0_bootloader_load_spl), not the table
+                if (!find(5, "PSP SPL table", 0, i)) return printf("The PSP's firmware lacks the SPL table\n"), false;
+                fw.boot.push_back(fw.boot.back());
+                fw.boot.back().name = "PSP SPL step", fw.boot.back().type = 0x10000000;
+            }
         }
-        for (const uint32_t type : {5u, 12u}) { // SPL table and SPDM driver: today's files have neither
+        for (const uint32_t type : {5u, 12u}) { // SPL table and SPDM driver: today's files have neither, but Navi 33's the first
+            if (NAVI33 && type == 5) continue;
             Image i;
             if (find(type, "extra", 0, i)) return printf("The PSP's firmware has an image of type %u, which this code doesn't load\n", type), false;
         }
         if (!find(4, "TOC", 0, fw.toc)) return printf("The PSP's firmware lacks the TOC\n"), false;
     }
-    if (!file("smu_13_0_10", 2, 0) || !cut(f, "SMU", GFX_FW_TYPE_SMU, Bytes{f}.u32(24), Bytes{f}.u32(20), fw.smu)) return false;
-    if (!file("sdma_6_0_3", 2, 0)) return false; // sdma_firmware_header_v2_0
+    if (!file(kSmuFile, 2, 0) || !cut(f, "SMU", GFX_FW_TYPE_SMU, Bytes{f}.u32(24), Bytes{f}.u32(20), fw.smu)) return false;
+    if (!file(kSdmaFile, 2, 0)) return false; // sdma_firmware_header_v2_0
     if (!add("SDMA context thread", GFX_FW_TYPE_SDMA_UCODE_TH0, Bytes{f}.u32(24), Bytes{f}.u32(36)) ||
         !add("SDMA control thread", GFX_FW_TYPE_SDMA_UCODE_TH1, Bytes{f}.u32(48), Bytes{f}.u32(52)))
         return false;
@@ -375,9 +419,9 @@ bool load_firmware(const char *dir, Firmware &fw) {
         std::vector<uint32_t> stacks;
         Start *start;
     } cores[] = {
-        {"gc_11_0_3_pfp", "CP PFP", GFX_FW_TYPE_RS64_PFP, {GFX_FW_TYPE_RS64_PFP_P0_STACK, GFX_FW_TYPE_RS64_PFP_P1_STACK}, &fw.pfp},
-        {"gc_11_0_3_me", "CP ME", GFX_FW_TYPE_RS64_ME, {GFX_FW_TYPE_RS64_ME_P0_STACK, GFX_FW_TYPE_RS64_ME_P1_STACK}, &fw.me},
-        {"gc_11_0_3_mec", "CP MEC", GFX_FW_TYPE_RS64_MEC,
+        {GC_FILE("pfp"), "CP PFP", GFX_FW_TYPE_RS64_PFP, {GFX_FW_TYPE_RS64_PFP_P0_STACK, GFX_FW_TYPE_RS64_PFP_P1_STACK}, &fw.pfp},
+        {GC_FILE("me"), "CP ME", GFX_FW_TYPE_RS64_ME, {GFX_FW_TYPE_RS64_ME_P0_STACK, GFX_FW_TYPE_RS64_ME_P1_STACK}, &fw.me},
+        {GC_FILE("mec"), "CP MEC", GFX_FW_TYPE_RS64_MEC,
          {GFX_FW_TYPE_RS64_MEC_P0_STACK, GFX_FW_TYPE_RS64_MEC_P1_STACK, GFX_FW_TYPE_RS64_MEC_P2_STACK, GFX_FW_TYPE_RS64_MEC_P3_STACK},
          &fw.mec},
     };
@@ -395,19 +439,19 @@ bool load_firmware(const char *dir, Firmware &fw) {
     }
     fw.ip.insert(fw.ip.end(), stacks.begin(), stacks.end());
     // The scheduler, which Linux loads before the RLC's autoload too; nothing here starts it (mes_firmware_header_v1_0)
-    if (!file("gc_11_0_3_mes_2", 1, 0) ||
+    if (!file(GC_FILE("mes_2"), 1, 0) ||
         !add("MES", GFX_FW_TYPE_CP_MES, Bytes{f}.u32(40), Bytes{f}.u32(36)) ||
         !add("MES stack", GFX_FW_TYPE_MES_STACK, Bytes{f}.u32(52), Bytes{f}.u32(48)))
         return false;
-    if (!file("gc_11_0_3_mes1", 1, 0) ||
+    if (!file(GC_FILE("mes1"), 1, 0) ||
         !add("MES KIQ", GFX_FW_TYPE_CP_MES_KIQ, Bytes{f}.u32(40), Bytes{f}.u32(36)) ||
         !add("MES KIQ stack", GFX_FW_TYPE_MES_KIQ_STACK, Bytes{f}.u32(52), Bytes{f}.u32(48)))
         return false;
-    if (!file("gc_11_0_3_imu", 1, 0)) return false; // imu_firmware_header_v1_0: the data follows the code
+    if (!file(GC_FILE("imu"), 1, 0)) return false; // imu_firmware_header_v1_0: the data follows the code
     if (!add("IMU code", GFX_FW_TYPE_IMU_I, Bytes{f}.u32(24), Bytes{f}.u32(32)) ||
         !add("IMU data", GFX_FW_TYPE_IMU_D, Bytes{f}.u32(24) + Bytes{f}.u32(32), Bytes{f}.u32(40)))
         return false;
-    if (!file("gc_11_0_3_rlc", 2, 3)) return false;
+    if (!file(GC_FILE("rlc"), 2, 3)) return false;
     const Bytes b{f};
     // rlc_firmware_header_v2_3: v2_0 is 26 dwords, v2_1 adds 13, v2_2 4 and v2_3 8
     constexpr uint32_t v21 = 26 * 4, v22 = v21 + 13 * 4, v23 = v22 + 4 * 4;
@@ -539,6 +583,9 @@ bool start_mmhub(Gpu &g) {
 }
 
 bool start_gfxhub(Gpu &g) { // gfx_v11_0_gfxhub_enable, once the RLC has loaded the graphics engine
+#if NAVI33 // gfxhub_v3_0_gart_enable; v3_0_3 doesn't
+    g.wr(REG(GC, CP_DEBUG), g.rd(REG(GC, CP_DEBUG)) | CP_DEBUG__CPG_UTCL1_ERROR_HALT_DISABLE_MASK);
+#endif
     SETUP_HUB(g, GC, GC);
     // gfxhub_v3_0_3_setup_vmid_config; a fault reads zeros from the fault page and goes on
     const uint64_t pt = g.pa(kVmTable) | 1, end = (g.fbMc + g.memBytes - 1) >> 12;
@@ -712,13 +759,13 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     if (!psp_command(g, "trusted memory", cmd)) return false;
 
     if (!load_ip_firmware(g, fw.smu, kImages)) return false;
-    // smnMP1_FIRMWARE_FLAGS in the MP1_Public aperture (smu_v13_0.h)
-    const bool alive = wait_for([&] { return g.smn(0x03b00000 | 0x3010024) & 1; }, 1000);
+    // smnMP1_FIRMWARE_FLAGS in the MP1_Public aperture: one register further on 13.0.7 (smu_v13_0_7_check_fw_status)
+    const bool alive = wait_for([&] { return g.smn(NAVI33 ? 0x3b10028 : 0x3b10024) & 1; }, 1000);
     uint32_t version = 0, interface = 0;
     const bool talks = smu_message(g, PPSMC_MSG_GetSmuVersion, 0, version) && smu_message(g, PPSMC_MSG_GetDriverIfVersion, 0, interface);
     printf("  SMU: %s, %s, firmware %u.%u.%u, interface 0x%x (this code has 0x%x)\n", alive ? "running" : "NOT RUNNING",
            talks ? "answers" : "DOES NOT ANSWER", version >> 16 & 0xff, version >> 8 & 0xff, version & 0xff, interface,
-           SMU13_0_0_DRIVER_IF_VERSION);
+           SMU_INTERFACE);
     if (!alive || !talks) return false; // the RLC's autoload relies on it
 
     uint64_t at = kImages + ((fw.smu.data.size() + 0xfff) & ~0xfffull);
@@ -798,7 +845,7 @@ bool memory_floor(const Gpu &g, uint32_t mhz) {
 // finishes its autoload, so there is no start without power management.
 bool start_power(const Gpu &g, const Gfx10Power &power) {
     if (power.off || power.features)
-        return printf("Navi 32 can't start without all of its power management: --no-pm and --pp-feature don't work here\n"), false;
+        return printf("%s can't start without all of its power management: --no-pm and --pp-feature don't work here\n", kChip), false;
     if (!scpm_enabled(g)) return printf("This card wants its power table from the driver, which this code can't give\n"), false;
     g.fill(kSmuTools, kSmuToolBytes, 0);
     g.flush();
@@ -1135,8 +1182,9 @@ void gate_clocks(const Gpu &g) {
     g.wr(REG(GC, CP_INT_CNTL), g.rd(REG(GC, CP_INT_CNTL)) | idle); // the same bits
     for (const uint32_t r : {REG(GC, SDMA0_RLC_CGCG_CTRL), REG(GC, SDMA1_RLC_CGCG_CTRL)})
         g.wr(r, g.rd(r) | SDMA0_RLC_CGCG_CTRL__CGCG_INT_ENABLE_MASK);
-    allow(RLC_CGTT_MGCG_OVERRIDE__GRBM_CGTT_SCLK_OVERRIDE_MASK | RLC_CGTT_MGCG_OVERRIDE__RLC_CGTT_SCLK_OVERRIDE_MASK |
-          RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGCG_OVERRIDE_MASK);
+    if (!NAVI33) // soc21.c: no medium grain gating there
+        allow(RLC_CGTT_MGCG_OVERRIDE__GRBM_CGTT_SCLK_OVERRIDE_MASK | RLC_CGTT_MGCG_OVERRIDE__RLC_CGTT_SCLK_OVERRIDE_MASK |
+              RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGCG_OVERRIDE_MASK);
     allow(RLC_CGTT_MGCG_OVERRIDE__GFXIP_REPEATER_FGCG_OVERRIDE_MASK);
     g.wr(REG(GC, CP_INT_CNTL_RING0), g.rd(REG(GC, CP_INT_CNTL_RING0)) | idle);
     g.wr(safe, RLC_SAFE_MODE__CMD_MASK);
@@ -1348,11 +1396,17 @@ int gfx11_reset(const Bus &bus, const std::function<bool()> &restore) {
     Gpu g(bus);
     if (!open_gpu(g, false)) return 1;
     if (!g.psp_runs()) return printf("The PSP does not run: no reset needed\n"), 0;
-    // smu_v13_0_0_mode1_reset: 13.0.10 takes it through the SMU's debug mailbox
+#if NAVI33 // smu_v13_0_mode1_reset: a message like any other. No answer may come once the SMU itself resets.
+    const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_90);
+    g.wr(response, 0);
+    g.wr(REG(MP1, MP1_SMN_C2PMSG_82), 0);
+    g.wr(REG(MP1, MP1_SMN_C2PMSG_66), PPSMC_MSG_Mode1Reset);
+#else // smu_v13_0_0_mode1_reset: 13.0.10 takes it through the SMU's debug mailbox
     const uint32_t response = REG(MP1, MP1_SMN_C2PMSG_54);
     g.wr(response, 0);
     g.wr(REG(MP1, MP1_SMN_C2PMSG_53), 0);
     g.wr(REG(MP1, MP1_SMN_C2PMSG_75), 2); // DEBUGSMC_MSG_Mode1Reset, smu_v13_0_0_ppt.c
+#endif
     const bool answered = wait_for([&] { return g.rd(response) != 0; }, 1000);
     const uint32_t v = g.rd(response);
     sleep_us(500000); // SMU13_MODE1_RESET_WAIT_TIME_IN_MS
@@ -1361,7 +1415,7 @@ int gfx11_reset(const Bus &bus, const std::function<bool()> &restore) {
            restore ? "" : " The card's PCI configuration is lost now: scan its bus again");
     if (!ok || !restore) return ok ? 0 : 1;
     if (!restore()) return printf("The card did not get its PCI configuration back\n"), 1;
-    if (!gfx11_wait_boot(bus)) return printf("The card's own boot firmware did not finish after the reset\n"), 1;
+    if (!OWN gfx11_wait_boot(bus)) return printf("The card's own boot firmware did not finish after the reset\n"), 1;
     if (g.psp_runs()) return printf("The PSP still runs after the reset\n"), 1;
     printf("The card is as after power-on\n");
     return 0;
@@ -1375,9 +1429,12 @@ int gfx11_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const
         return 1;
     }
     const uint64_t clientEnd = std::min(bus.vramSize, g.tmr()); // this high the firmware's own memory at the top is far
+    // The kernel also hands out what lies above the BAR, so it must not hear of the PSP's memory there. Nothing stops a
+    // shader from writing over the graphics engine's firmware in it, and the next occlusion query then hung an RX 7600.
+    const uint64_t vram = bus.vramSize < g.memBytes ? g.tmr() : g.memBytes;
     out = {kGfxRing, kRingBytes / 4, g.wptr, kGfxWb + 128, g.fence, g.fbMc, kWorkEnd, clientEnd - kWorkEnd,
-           11, REG(GC, CP_RB0_RPTR), REG(GC, CP_RB0_WPTR), REG(NBIO, BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL),
-           0, g.memBytes >> 20};
+           NAVI33 ? WF_HANDOFF_NAVI33 : 11, REG(GC, CP_RB0_RPTR), REG(GC, CP_RB0_WPTR), REG(NBIO, BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL),
+           0, vram >> 20};
     return 0;
 }
 
@@ -1422,7 +1479,7 @@ bool gfx11_write_card(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios
     const uint32_t tcc = g.rd(REG(GC, CGTS_TCC_DISABLE)) | g.rd(REG(GC, CGTS_USER_TCC_DISABLE));
     fprintf(f, "tcc_disabled 0x%x\n", uint32_t((tcc & CGTS_TCC_DISABLE__TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__TCC_DISABLE__SHIFT |
                                           (tcc & CGTS_TCC_DISABLE__HI_TCC_DISABLE_MASK) >> CGTS_TCC_DISABLE__HI_TCC_DISABLE__SHIFT << 16));
-    const bool ok = write_card_tail(f, vbios, std::string(fwDir) + "/gc_11_0_3_");
+    const bool ok = write_card_tail(f, vbios, std::string(fwDir) + "/" GC_FILE(""));
     printf("The card's description %s %s\n", ok ? "is in" : "could not be written to", path);
     return ok;
 }
@@ -1461,7 +1518,7 @@ int gfx11_clocks(const Bus &bus, int sclkMHz, int mclkMHz, int profile) {
     printf("SMU features 0x%llx\n", (unsigned long long)on);
     if (profile >= 0 && (profile == WORKLOAD_PPLIB_CUSTOM_BIT ||
                          !smu_call(g, "set the workload profile", PPSMC_MSG_SetWorkloadMask, 1u << profile)))
-        return printf("Navi 32 doesn't take this profile\n"), 1;
+        return printf("%s doesn't take this profile\n", kChip), 1;
     if (sclkMHz >= 0) {
         uint32_t lo = 0, hi = 0;
         const uint32_t clk = uint32_t(PPCLK_GFXCLK) << 16;
@@ -1499,8 +1556,11 @@ int gfx11_run_kernel(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios,
     client.wait = client_wait;
     client.fbMc = g.fbMc;
     client.area = kWorkEnd;
-    client.gfx10 = client.gfx11 = true;
+    client.gfx10 = client.gfx11 = true, client.navi33 = NAVI33;
     return gfx_client_run_kernel(client, path, check);
 }
 
+#if NAVI33
+} // namespace navi33
+#endif
 } // namespace windfall::amdgpu

@@ -132,7 +132,7 @@ jobs:
       - name: Sound against a simulated HD Audio controller # alone: it plays in real time
         if: needs.changes.outputs.amd == 'true'
         run: ci/hda_sim.sh
-      - name: Nvidia GA106 and GB202 bring-up
+      - name: Nvidia GA106, AD103 and GB202 bring-up
         if: needs.changes.outputs.nvidia == 'true'
         run: nvidia/build.sh && ci/nvidia_sim.sh
       - uses: actions/cache/save@v4
@@ -236,6 +236,8 @@ jobs:
         run: |
           build/windfall-aco/windfall-aco --builtin fill_buffer -o build/fill.paco
           build/windfall-aco/windfall-aco --builtin copy_bytes -o build/copy.paco
+          build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 9 -o build/fill9.paco
+          build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 9 -o build/copy9.paco
           build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 10 -o build/fill10.paco
           build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 10 -o build/copy10.paco
           build/windfall-aco/windfall-aco --builtin fill_buffer --gfx 10.1 -o build/fill10.1.paco

@@ -1,5 +1,5 @@
 /*
- * paco_compile: compiles a Metal kernel for an AMD GPU (GFX8 and GFX10 to 12), for
+ * paco_compile: compiles a Metal kernel for an AMD GPU (GFX8 to 12), for
  * windfall-aco and the WindfallMetal plug-in.
  *
  * AIR bitcode -> NIR with Pectin's air2nir (pectin's graphics/compiler), then Mesa's
@@ -1539,13 +1539,15 @@ paco_gpu_info(struct radeon_info *info)
 {
    static const struct {
       uint32_t gfx;
-      const char *name; /* same ISA: the table only lists a Polaris 10, a Navi 10, a Navi 21, a Navi 31 and a Navi 48 */
+      const char *name; /* same ISA: the table only lists a Polaris 10, a Vega 10, a Navi 10, a Navi 21, a Navi 31, a Navi 33 and a Navi 48 */
       enum radeon_family family;
    } k_chips[] = {
       {PACO_GFX8, "polaris10", CHIP_POLARIS11},
+      {PACO_GFX9, "vega10", CHIP_VEGA10},
       {PACO_GFX10, "navi21", CHIP_NAVI22},
       {PACO_GFX10_1, "navi10", CHIP_NAVI14},
       {PACO_GFX11, "navi31", CHIP_NAVI32},
+      {PACO_NAVI33, "navi33", CHIP_NAVI33},
       {PACO_GFX12, "gfx1201", CHIP_GFX1201},
    };
    unsigned chip = 0;
@@ -2132,6 +2134,12 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       .lower_boolean_shuffle = true,
    };
    NIR_PASS(_, s, nir_lower_subgroups, &subgroups);
+   if (g_info.gfx_level == GFX9 && (air.texture_mask || air.texture_handles || air.sampler_mask || air.listed_samplers)) {
+      /* its descriptors and layouts are neither GFX8's nor GFX10's (paco_texture.c) */
+      snprintf(err, errlen, "%s uses textures or samplers, not supported on GFX9 yet", kernel);
+      ralloc_free(s);
+      return false;
+   }
    if (air.texture_mask || air.texture_handles) {
       if (!lower_texture_access(s, &st, kernel, err, errlen))
          return false;
@@ -2414,7 +2422,7 @@ paco_kernel_free(struct paco_kernel *k)
    k->code = NULL;
 }
 
-/* paco_compile_once; again if the kernel turns out to need the address of scratch memory (GFX8 and 10) */
+/* paco_compile_once; again if the kernel turns out to need the address of scratch memory (GFX8 to 10) */
 static bool
 compile_way(const void *air_bytes, size_t air_size, const char *kernel, const struct mf_air_linked_function *linked,
             unsigned linked_count, const unsigned local[3], const uint32_t *tg_len, bool print_nir, bool disasm,

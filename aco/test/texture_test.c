@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Checks aco/paco_texture.c on the host: layouts that the plug-in's row copies rely on, and the fields of the
  * descriptors as the GPU decodes them (SQ_IMG_RSRC_WORD*, SQ_IMG_SAMP_WORD* of GFX8, or GFX10.3, GFX10.1 or GFX12 with argument 10, 10.1 or 12).
+ * With argument 9: GFX9 has no textures yet and says so.
  * Run by test.sh. */
 #include <stdio.h>
 #include <string.h>
@@ -106,6 +107,22 @@ int main(int argc, char **argv) {
    gfx12 = argc > 1 && !strcmp(argv[1], "12");
    navi = gfx12 || navi14 || (argc > 1 && !strcmp(argv[1], "10"));
    paco_set_gfx(gfx12 ? PACO_GFX12 : navi14 ? PACO_GFX10_1 : navi ? PACO_GFX10 : PACO_GFX8);
+   if (argc > 1 && !strcmp(argv[1], "9")) {
+      struct paco_texture_layout t = {.format = 125, .type = PACO_TEX_2D, .width = 64, .height = 8, .depth = 1, .layers = 1, .levels = 1};
+      const struct paco_texture_view v = {.format = 125, .type = PACO_TEX_2D, .levels = 1, .layers = 1};
+      char err[200] = "";
+      uint32_t desc[8];
+      CHECK(paco_texture_layout(&t, 0, err, sizeof err), "%s", err);
+      paco_set_gfx(PACO_GFX9);
+      CHECK(!paco_texture_descriptor(&t, &v, 0, desc), "GFX9 gets a descriptor");
+      CHECK(!paco_texture_layout(&t, 0, err, sizeof err) && strstr(err, "GFX9"), "GFX9 gets a layout");
+      const struct paco_sampler sampler = {.min_linear = 1, .mag_linear = 1, .lod_max = 1e30f};
+      desc[0] = desc[1] = desc[2] = desc[3] = ~0u;
+      paco_sampler_descriptor(&sampler, desc);
+      CHECK(!(desc[0] | desc[1] | desc[2] | desc[3]), "GFX9 gets a sampler");
+      printf("GFX9 refuses textures: %s\n", failures ? "FAIL" : "PASS");
+      return failures != 0;
+   }
    for (unsigned i = 0; i < sizeof formats / sizeof *formats; ++i) {
       const uint32_t f = formats[i];
       CHECK(paco_format_bytes(f), "format %u", f);

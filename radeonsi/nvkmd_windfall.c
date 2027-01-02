@@ -925,7 +925,8 @@ VkResult nvkmd_windfall_try_create_pdev(struct vk_object_base *log_obj, enum nvk
    static const struct generation {
       uint8_t sm, blocks; /* blocks: that an SM runs at a time */
       uint16_t copy, eng3d, m2mf, compute, gpfifo;
-   } ampere = {86, 16, 0xc7b5, 0xc797, 0xa140, 0xc7c0, 0xc56f}, blackwell = {120, 24, 0xcab5, 0xce97, 0xcd40, 0xcec0, 0xca6f};
+   } ampere = {86, 16, 0xc7b5, 0xc797, 0xa140, 0xc7c0, 0xc56f}, ada = {89, 16, 0xc7b5, 0xc997, 0xa140, 0xc9c0, 0xc56f},
+     blackwell = {120, 24, 0xcab5, 0xce97, 0xcd40, 0xcec0, 0xca6f};
    static const struct {
       uint16_t device, chipset;
       uint8_t gpcs, tpcs; /* tpcs: with those that are off, as the card counts them in numbers for scratch memory */
@@ -937,6 +938,9 @@ VkResult nvkmd_windfall_try_create_pdev(struct vk_object_base *log_obj, enum nvk
       {0x2571, 0x176, 3, 13, &ampere, "NVIDIA RTX A2000 12GB", "GA106"},
       {0x24b0, 0x174, 6, 24, &ampere, "NVIDIA RTX A4000", "GA104"},
       {0x2208, 0x172, 7, 42, &ampere, "NVIDIA GeForce RTX 3080 Ti", "GA102"},
+      {0x2684, 0x192, 12, 72, &ada, "NVIDIA GeForce RTX 4090", "AD102"},
+      {0x2702, 0x193, 7, 42, &ada, "NVIDIA GeForce RTX 4080 SUPER", "AD103"},
+      {0x2782, 0x194, 5, 30, &ada, "NVIDIA GeForce RTX 4070 Ti", "AD104"},
       {0x2bb4, 0x1b2, 12, 96, &blackwell, "NVIDIA RTX PRO 6000 Blackwell Max-Q", "GB202"},
    };
    static uint64_t info[9];

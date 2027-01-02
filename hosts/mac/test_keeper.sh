@@ -93,6 +93,35 @@ echo "PASS: launchd waited until the card was stopped"
 
 # An Nvidia card, on a Mac that shuts down: macOS has told the server itself to end, and pgrep doesn't work any more
 : >"$dir/firmware-nvidia.sha256"
+# A card that macOS sees and the driver isn't for. The audio function beside it is no graphics card (ioreg's lines from an M4 mini)
+cat >"$dir/bin/ioreg" <<'END'
+#!/bin/sh
+[ "$2" = IOPCIDevice ] || exit 0
+cat <<LIST
++-o display@0  <class IOPCIDevice, id 0x100000aed, registered, matched, active, busy 0 (643 ms), retain 16>
+      "vendor-id" = <de100000>
+      "class-code" = <00000300>
+      "device-id" = <${CARD}0000>
++-o pci10de,22bb@0,1  <class IOPCIDevice, id 0x100000aee, registered, matched, active, busy 0 (156 ms), retain 16>
+      "device-id" = <bb220000>
+      "class-code" = <00030400>
+      "vendor-id" = <de100000>
+LIST
+END
+extension="$dir/Windfall.app/Contents/Library/SystemExtensions/org.windfall.mac.driver.dext"
+mkdir -p "$extension"
+echo "<string>0x74701002 0x270210de</string>" >"$extension/Info.plist"
+! CARD=042d PATH="$dir/bin:$PATH" ./windfall-mac start vbios >"$dir/said" 2>&1 || { echo "FAILED: started a card that isn't supported"; exit 1; }
+grep "PCI ID 10de:2d04)" "$dir/said"
+[ ! -e "$dir/calls" ] || { echo "FAILED: called"; cat "$dir/calls"; exit 1; }
+CARD=0227 PATH="$dir/bin:$PATH" ./windfall-mac start vbios --pm-limit 100 >/dev/null # the driver is for this one
+./windfall-mac stop >/dev/null
+calls "$init
+stop"
+CARD=0227 PATH="$dir/bin:$PATH" ./windfall-mac status >"$dir/said" 2>&1 || true # its driver refused it
+grep "PCI ID 10de:2702), but Windfall's driver hasn't taken it" "$dir/said"
+echo "PASS: a card that isn't supported"
+
 cat >"$dir/windfall-nvidia" <<'END'
 #!/bin/bash
 echo $$ >/tmp/windfall-nvidia.lock

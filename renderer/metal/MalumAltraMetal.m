@@ -218,6 +218,10 @@ static void ravyn_crash_handler(int sig, RavynSigInfo *si, void *uctx) {
 
 __attribute__((constructor))
 static void ravyn_install_crash_handler(void) {
+#ifdef WINDFALL_ADDON
+    // HotSpot handles faults in JIT code for implicit null checks and safepoints.
+    if (getenv("WINDFALL_KEEP_SIGNAL_HANDLERS")) return;
+#endif
     RavynSigAction sa;
     sa.sa_sigaction = ravyn_crash_handler;
     sa.sa_mask = 0;

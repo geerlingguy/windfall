@@ -39,7 +39,7 @@
     uint32_t coded = 0, decoded = 0, copies = 0;
     Bytes seenInput; // the encoder's: luma, then chroma, width by height
     void video_method(uint32_t m, uint32_t v) {
-        const uint32_t cls = running == 1 || running == copies_unit() ? (gb ? 0xcab5 : 0xc7b5) : (gb ? 0xcf00 : 0xc700) | (running < 0x1b ? 0xb0 : 0xb7);
+        const uint32_t cls = running == 1 || running == copies_unit() ? (gb ? 0xcab5 : 0xc7b5) : (gb ? 0xcf00 : ad ? 0xc900 : 0xc700) | (running < 0x1b ? 0xb0 : 0xb7);
         CHECK(m == 0 ? v == cls : now->methods[0] == cls);
         now->methods[m] = v;
         if (m == 0x304 && running != 1) {
@@ -113,7 +113,7 @@
         const bool hevc = field(0x200) == 3;
         CHECK((field(0x700) & 0xfff) == (hevc ? 0x104 : 0x103) && field(0x704) == coded);
         const Bytes setup = read(address(0x710), 0x1000);
-        CHECK(at<uint32_t>(setup, 0) == (gb ? 0xcfb70006 : 0xc7b70006));
+        CHECK(at<uint32_t>(setup, 0) == (gb ? 0xcfb70006 : ad ? 0xc9b70006 : 0xc7b70006));
         const auto in = at<v::nvenc_h264_drv_pic_setup_s>(setup, 0).input_cfg; // the same place in both
         const uint32_t width = in.frame_width_minus1 + 1u, height = in.frame_height_minus1 + 1u, pitch = in.sfc_pitch;
         seenInput.clear();

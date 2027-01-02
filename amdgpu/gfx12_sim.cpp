@@ -11,6 +11,7 @@
 #include "modes.hpp"
 #define VCN5 1
 #define VCN2 0
+#define NAVI33 0
 #include "vcn_sim.hpp"
 #include "video_server.hpp"
 #include "../video/client.hpp"

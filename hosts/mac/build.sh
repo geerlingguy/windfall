@@ -23,14 +23,14 @@ FLAGS=(-isysroot "$SDK" -std=gnu++20 -fno-exceptions -fno-rtti
        -isystem "$SDK/System/DriverKit/Runtime/usr/include" -isystem "$SDK/System/DriverKit/usr/include"
        -F"$SDK/System/DriverKit/System/Library/Frameworks" -I"$OBJ" -I"$HERE" -I"$HERE/dext" -I"$PROJECT/include" -I"$PROJECT/kernel")
 TARGET=(-target arm64-apple-driverkit24.0) # iig refuses it, and takes --deployment-target
-for class in WindfallDriver WindfallMetalEntry WindfallUserClient; do
+for class in WindfallDriver WindfallMetalEntry WindfallUserClient WindfallSound WindfallSoundClient; do
     xcrun --sdk driverkit iig --def "$HERE/dext/$class.iig" --header "$OBJ/$class.h" --impl "$OBJ/$class.iig.cpp" \
         --deployment-target 24.0 -- "${FLAGS[@]}" -x c++ -D__IIG=1
 done
 SOURCES=("$OBJ"/*.iig.cpp "$HERE"/dext/*.cpp)
 cp "$HERE/dext/Info.plist" "$HERE/dext/driver.entitlements" "$OBJ/"
 if [ -n "${WINDFALL_STAND_IN:-}" ]; then
-    SOURCES=("$OBJ"/*.iig.cpp "$HERE"/dext/WindfallMetalEntry.cpp "$HERE"/dext/WindfallUserClient.cpp "$HERE"/stand_in/driver.cpp)
+    SOURCES=("$OBJ"/*.iig.cpp "$HERE"/dext/WindfallMetalEntry.cpp "$HERE"/dext/WindfallUserClient.cpp "$HERE"/dext/WindfallSound*.cpp "$HERE"/stand_in/driver.cpp)
     plutil -replace IOKitPersonalities.Windfall.IOPCIMatch -string 0x10591af4 "$OBJ/Info.plist"
     sed -i '' 's/0x00001002/0x00001af4/' "$OBJ/driver.entitlements"
     # Only Windfall.app may open this one, as in a release if Apple doesn't allow every program to

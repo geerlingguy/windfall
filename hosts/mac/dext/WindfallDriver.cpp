@@ -17,6 +17,7 @@
 #include "accel.hpp"
 #include "large_window.hpp"
 #include "metal_entry.hpp"
+#include "windfall_navi32.hpp"
 
 using namespace windfall::mac;
 
@@ -211,6 +212,9 @@ const char *model(uint16_t device, uint8_t revision) {
     case 0x2231: return "NVIDIA RTX A5000";
     case 0x2233: return "NVIDIA RTX A5500";
     case 0x2230: return "NVIDIA RTX A6000";
+    case 0x2684: return "NVIDIA GeForce RTX 4090";
+    case 0x2702: return "NVIDIA GeForce RTX 4080 SUPER";
+    case 0x2782: return "NVIDIA GeForce RTX 4070 Ti";
     case 0x2d83: return "NVIDIA GeForce RTX 5050";
     case 0x2d05: return "NVIDIA GeForce RTX 5060";
     case 0x2d04: return "NVIDIA GeForce RTX 5060 Ti";
@@ -226,6 +230,10 @@ const char *model(uint16_t device, uint8_t revision) {
     case 0x2bb1: return "NVIDIA RTX PRO 6000 Blackwell";
     case 0x2bb4: return "NVIDIA RTX PRO 6000 Blackwell Max-Q";
     case 0x7470: return "AMD Radeon PRO W7700";
+    case 0x747e: return "AMD Radeon RX 7700 XT";
+    case 0x7480:
+        return revision == 0xcf ? "AMD Radeon RX 7600" : revision == 0xc0 ? "AMD Radeon RX 7600 XT" : revision == 0xc7 ? "AMD Radeon RX 7600M XT"
+               : revision == 0xc1 ? "AMD Radeon RX 7700S" : revision == 0xc3 ? "AMD Radeon RX 7600S" : revision ? "AMD Radeon Graphics" : "AMD Radeon PRO W7600";
     case 0x7550: return revision == 0xc0 ? "AMD Radeon RX 9070 XT" : revision == 0xc3 ? "AMD Radeon RX 9070" : "AMD Radeon Graphics";
     default: return "AMD Radeon Graphics";
     }
@@ -291,11 +299,19 @@ void WindfallDriver::MakeHostWindow() {
 kern_return_t WindfallDriver::OpenCard() {
     IOPCIDevice *const pci = ivars->pci;
     Accel &a = ivars->accel;
-    set_command(pci, kIOPCICommandMemorySpace, kIOPCICommandBusMaster); // no DMA before HANDOFF on AMD's
     uint16_t vendor = 0, subsystemVendor = 0, subsystem = 0;
     pci->ConfigurationRead16(kIOPCIConfigurationOffsetVendorID, &vendor);
     pci->ConfigurationRead16(kIOPCIConfigurationOffsetDeviceID, &a.device);
-    pci->ConfigurationRead8(kIOPCIConfigurationOffsetRevisionID, &a.revision);
+    // Read the class too: a failed read returns all ones, and ff is a real RX 7700 XT revision.
+    uint32_t classRevision = 0xffffffff;
+    pci->ConfigurationRead32(kIOPCIConfigurationOffsetRevisionID, &classRevision);
+    if (classRevision == 0xffffffff) return kIOReturnNoDevice;
+    a.revision = uint8_t(classRevision);
+    if (a.device == 0x747e && (vendor != 0x1002 || !windfall::amdgpu::is_navi32(a.device, a.revision))) {
+        LOG("card %04x:%04x rev %02x isn't supported yet", vendor, a.device, a.revision);
+        return kIOReturnUnsupported;
+    }
+    set_command(pci, kIOPCICommandMemorySpace, kIOPCICommandBusMaster); // no DMA before HANDOFF on AMD's
     pci->ConfigurationRead16(kIOPCIConfigurationOffsetSubSystemVendorID, &subsystemVendor);
     pci->ConfigurationRead16(kIOPCIConfigurationOffsetSubSystemID, &subsystem);
     a.subsystem = subsystemVendor | uint32_t(subsystem) << 16;

@@ -136,7 +136,8 @@ void ring(uint64_t gfx) {
     check(t.hw.ran == 1000 && !t.hw.badPacket, "the card ran every buffer, with well-formed packets");
     check(t.a->wptr > kRingDwords, "the write pointer counts on past the ring's end");
     check(t.call(&client, WF_SEL_INFO, {}, out, 9) == kSuccess && out[0] == 1 && out[6] == fence && out[7] == WF_ABI_VERSION &&
-              !(out[8] & WF_CAP_GFX10) == (gfx == 8) && out[2] == 64 && !(out[8] & WF_CAP_GFX12) == (gfx != 12) && !(out[8] & WF_CAP_GFX11) == (gfx != 11),
+              !(out[8] & WF_CAP_GFX10) == (gfx == 8) && out[2] == 64 && !(out[8] & WF_CAP_GFX12) == (gfx != 12) && !(out[8] & WF_CAP_GFX11) == (gfx != 11 && gfx != WF_HANDOFF_NAVI33) &&
+              !(out[8] & WF_CAP_NAVI33) == (gfx != WF_HANDOFF_NAVI33),
           "INFO of a running card");
     if (gfx == 8)
         check(t.hw.regs[kAgpBase] == 0x80400000 >> 22 && t.hw.regs[kAgpBot] == 0x80400000 >> 22 &&
@@ -608,7 +609,7 @@ void large_windows() {
 
 int main() {
     large_windows();
-    for (uint64_t gfx : {8, 10, 11, 12}) ring(gfx);
+    for (uint64_t gfx : {8, 10, 11, int(WF_HANDOFF_NAVI33), 12}) ring(gfx);
     bad_handoffs();
     memory();
     resets();

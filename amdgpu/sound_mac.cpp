@@ -87,9 +87,13 @@ private:
             printf("Sound: the controller stopped reading\n");
             stop(), leave(), open = false, wait = 10;
         }
+        bool now = false;
+        if (card.dock && !card.connected(card.cookie, now)) {
+            stop(), leave(), open = false, wait = 0;
+            return;
+        }
         if (wait) return void(--wait);
         if (!open && !(open = hda.open())) return void(wait = 10);
-        bool now = false;
         char text[19] = {};
         int found = -1;
         if (card.connected(card.cookie, now) && (found = hda.monitor()) >= 0) {

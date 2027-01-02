@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// windfall-nvidia: brings up an Nvidia GA10x card (RTX 3060 first) or GB20x card (Blackwell, not yet tried on a real one) without a
+// windfall-nvidia: brings up an Nvidia GA10x card (RTX 30 series), AD10x card (RTX 40 series, not yet tried on a real one) or GB20x card (Blackwell) without a
 // driver, on Linux, or on macOS (Malum) with Windfall's kernel part.
 // Usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-nvidia COMMAND
 //   identify              the chip, its VRAM and whether firmware is loaded; only reads
@@ -98,6 +98,7 @@ void write_file(const std::string &path, const void *data, size_t size) {
 Firmware read_firmware(const std::string &dir, Generation g) {
     const auto file = [&](const char *name) { return read_file(dir + "/" + name + "-570.144.bin"); };
     if (g == Generation::Blackwell) return {file("gsp"), file("gb202/bootloader"), {}, {}, file("gb202/fmc")};
+    if (g == Generation::Ada) return {file("gsp"), file("ad102/bootloader"), file("ad102/booter_load"), file("ad102/booter_unload"), {}};
     return {file("gsp"), file("bootloader"), file("booter_load"), file("booter_unload"), {}};
 }
 void print_ucode(const Ucode &u) {
@@ -116,12 +117,16 @@ int check_files(const char *rom, const char *dir) {
         return 0;
     }
     const auto b = read_file(rom);
-    const Firmware fw = read_firmware(dir, Generation::Ampere);
     print_ucode(fwsec_from_rom(b, Fwsec::Frts, {0, 1 << 20}));
     print_ucode(fwsec_from_rom(b, Fwsec::Sb, {}));
-    print_ucode(booter_from_file(fw.booterLoad, "booter_load"));
-    print_ucode(booter_from_file(fw.booterUnload, "booter_unload"));
-    gsp(fw, Generation::Ampere);
+    for (const Generation g : {Generation::Ampere, Generation::Ada}) {
+        if (g == Generation::Ada && access((std::string(dir) + "/ad102").c_str(), F_OK)) break;
+        const Firmware fw = read_firmware(dir, g);
+        printf("%s:\n", g == Generation::Ada ? "AD10x" : "GA10x");
+        print_ucode(booter_from_file(fw.booterLoad, "booter_load"));
+        print_ucode(booter_from_file(fw.booterUnload, "booter_unload"));
+        gsp(fw, g);
+    }
     return 0;
 }
 
@@ -323,7 +328,7 @@ int print_identity(CardBus &bus) {
     const Identity id = identify(bus);
     printf("PCI ID %04x:%04x rev %02x, subsystem %04x:%04x, BAR0 0x%" PRIx64 ", BAR1 0x%" PRIx64 "\n", bus.info.id & 0xffff, bus.info.id >> 16,
            bus.info.revision, bus.info.subsystem & 0xffff, bus.info.subsystem >> 16, bus.info.bar0, bus.info.bar1);
-    printf("chip 0x%x (%s), boot register 0x%08x\n", id.chipset, id.name ? id.name : "neither a GA10x nor a GB20x", id.boot0);
+    printf("chip 0x%x (%s), boot register 0x%08x\n", id.chipset, id.name ? id.name : "no GA10x, AD10x or GB20x", id.boot0);
     if (!id.name) return 1;
 #ifdef __linux__ // kext_bus.hpp gets all of this from the registers
     const auto config = [&](uint32_t at) { return bus.rd32(id.config() + at); };
@@ -819,12 +824,16 @@ int start(const std::string &dir, double hold, const char *logs, const std::stri
     const Generation generation = identify(bus).generation;
     const Firmware fw = read_firmware(dir, generation);
     std::vector<uint8_t> rom;
-    if (generation == Generation::Ampere) rom = read_rom(bus); // Blackwell starts without it
+    if (generation != Generation::Blackwell) rom = read_rom(bus); // Blackwell starts without it
     struct sigaction action {};
     action.sa_handler = [](int) { interrupted = 1; };
     for (const int s : {SIGINT, SIGTERM, SIGHUP}) sigaction(s, &action, nullptr);
     signal(SIGPIPE, SIG_IGN);
     bus.allow_dma();
+    if (const char *const gen = getenv("WINDFALL_PCIE_GEN"); gen && *gen) { // for docks where the firmware falls back to gen 1
+        if (*gen < '2' || *gen > '4' || gen[1]) fail("WINDFALL_PCIE_GEN is 2, 3 or 4");
+        bus.info.pcieGen = uint8_t(*gen - '0');
+    }
     Gsp gsp(bus, bus.info, fw, std::move(rom));
     bool good = false;
     try {

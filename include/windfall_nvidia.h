@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* What Windfall sends to an Nvidia GA10x or GB20x (Blackwell) card once its firmware runs (nvidia/README.md): commands in a client's buffer,
+/* What Windfall sends to an Nvidia GA10x, AD10x (Ada) or GB20x (Blackwell) card once its firmware runs (nvidia/README.md): commands in a client's buffer,
  * the ring's entries, and the description of a launch. For the kernel module, windfall-nvidia and the WindfallMetal bundle.
  *
  * Clients share one channel, except for those that PUSH, and one GPU address space, in which VRAM offset 0 is at INFO's out[3] and the host window at its
@@ -23,7 +23,8 @@
  * Optional in[14] WF_NV_COPIES(): channels on another copy engine, which copy while the card draws. They come after the others at
  * the same stride, and their doorbells count up from the one given. Kernels from before December 30, 2026 don't look at it.
  * The kernel's own commands start WF_NV_PUSH bytes behind the ring's start. With [1] 0 the card stops taking work. */
-#define WF_NV_CARD 86u /* the shader model: what its programs are compiled for */
+#define WF_NV_CARD 86u /* the shader model: what its programs are compiled for. Ada's is 89, but Mesa makes the same code for both, and all
+                        * commands and descriptions here are the same (clc9c0.h, clc9c0qmd.h, clc997tex.h), so an Ada card says 86 too */
 #define WF_NV_CARD_BLACKWELL 120u
 #define WF_NV_LOST 128u
 #define WF_NV_PUSH 0x4000u

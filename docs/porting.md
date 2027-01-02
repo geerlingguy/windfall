@@ -54,10 +54,10 @@ Windfall's start-up code, by `GC` version:
 | File | Works on | `GC` |
 |---|---|---|
 | [gfx8.cpp](../amdgpu/gfx8.cpp) | Polaris | 8 |
-| [gfx9.cpp](../amdgpu/gfx9.cpp) | Vega 10 (start under Linux) | 9.0.1 |
+| [gfx9.cpp](../amdgpu/gfx9.cpp) | Vega 10 (start and kernels under Linux) | 9.0.1 |
 | [gfx10.cpp](../amdgpu/gfx10.cpp) with `GFX10_1=1` | Navi 14 | 10.1.1 |
 | [gfx10.cpp](../amdgpu/gfx10.cpp) | Navi 22 | 10.3.2 |
-| [gfx11.cpp](../amdgpu/gfx11.cpp) | Navi 32 | 11.0.3 |
+| [gfx11.cpp](../amdgpu/gfx11.cpp) | Navi 32, Navi 33 | 11.0.3, 11.0.2 |
 | [gfx12.cpp](../amdgpu/gfx12.cpp) | Navi 48 | 12.0.1 |
 
 For each block, search Linux for both chips' versions, such as `IP_VERSION(11, 0, 2)` and `IP_VERSION(11, 0, 3)`. Wherever a `switch` treats them differently, or `amdgpu_discovery.c` picks another file, Windfall needs the same difference. Write the list down before you change code. What to compare:
@@ -93,8 +93,8 @@ If others share your card's ID, accept only the revision that you tested. `IOPCI
 | Where | What |
 |---|---|
 | `amdgpu/gfxN.cpp` | `is_supported`, which checks the block versions: add the new ones, don't remove the check. Then each difference from step 2 |
-| [amdgpu/build.sh](../amdgpu/build.sh) | If the headers differ, compile the same file a second time with a define and a namespace of its own, as Navi 14 does with `GFX10_1`. Don't copy the file |
-| [amdgpu/windfall_amdgpu.cpp](../amdgpu/windfall_amdgpu.cpp) | `main`, `run_navi...`, `stop_card`, `show_load`, `fw-check` and the video service: search for `is_navi32` and `navi32` |
+| [amdgpu/build.sh](../amdgpu/build.sh) | If the headers differ, compile the same file a second time with a define and a namespace of its own, as Navi 14 does with `GFX10_1` and Navi 33 with `NAVI33`. Don't copy the file |
+| [amdgpu/windfall_amdgpu.cpp](../amdgpu/windfall_amdgpu.cpp) | `main`, `run_navi...`, `stop_card`, `show_load`, `fw-check` and the video service: search for `is_navi48` and `navi48`. Navi 32 and 33 share `run_navi3` and a table of functions |
 | [amdgpu/pm/linux-v6.18.sha256](../amdgpu/pm/linux-v6.18.sha256) | New Linux headers |
 | [hosts/mac/firmware.sha256](../hosts/mac/firmware.sha256), [package/firmware.sha256](../package/firmware.sha256) | New firmware files, from the linux-firmware version that the scripts name. The files themselves are never in the repository |
 | [aco/paco_compile.c](../aco/paco_compile.c), [aco/paco_compile.h](../aco/paco_compile.h), [amdgpu/paco.h](../amdgpu/paco.h) | A compiler target, if step 2 found a difference |
@@ -221,7 +221,7 @@ The RX 7700 XT has the PRO W7700's Navi 32, with 12 instead of 16 GB. [#524](htt
 
 ## Example: Navi 33 (RX 7600, RX 7600M XT, GPD G1)
 
-**Nobody has run this yet.** It is step 2 done on paper, from Linux 6.18, Mesa 26.3.3 and linux-firmware. Navi 33 is close to the PRO W7700's Navi 32: `gfx11.cpp` already compiles with Navi 33's headers in place of its own, so a second build of that file should do, with the changes below.
+With this, an RX 7600 on a Raspberry Pi 5 passes all Metal checks and shows the macOS desktop over HDMI. Steps 2 and 3 were done without a card, from Linux 6.18, Mesa 26.3.3 and linux-firmware, and against a simulated one. Only the SMU's running flag was wrong on the first real start. The reset, video and sound are still to be tested. Navi 33 is close to the PRO W7700's Navi 32, so `build.sh` compiles `gfx11.cpp` a second time with `NAVI33=1`.
 
 The PCI ID is 7480 for the RX 7600, 7600 XT, 7600S, 7600M XT, 7650 GRE, 7700S and PRO W7600. The RX 7600M XT, which the GPD G1 has, is revision C7. The RX 7600M is 7483 and the PRO W7500 is 7489.
 
@@ -234,31 +234,33 @@ The PCI ID is 7480 for the RX 7600, 7600 XT, 7600S, 7600M XT, 7650 GRE, 7700S an
 | `DMU` | 3.2.0 | 3.2.1 |
 | `UVD` | 4.0.0 | 4.0.4 |
 
-What has to change:
+What differs in the code:
 
 - **Graphics hub:** use `gc_11_0_0_offset.h` and its `sh_mask.h`, as Linux does. Of the graphics registers that `gfx11.cpp` uses, all `GCVM_*` and some `GCMC_*` have another offset than in `gc_11_0_3_offset.h`. The rest are the same. Linux also sets `CPG_UTCL1_ERROR_HALT_DISABLE` in `CP_DEBUG` on this one (`gfxhub_v3_0.c`).
-- **Memory hub:** use `mmhub_3_0_2_offset.h` and its `sh_mask.h`. All the registers that `gfx11.cpp` uses move. `is_supported` refuses this version for that reason.
-- **Firmware:** `psp_13_0_7_sos`, `smu_13_0_7`, `sdma_6_0_2`, `gc_11_0_2_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, `dcn_3_2_1_dmcub`, and `vcn_4_0_4` for video. Their header versions are ones that `load_firmware` accepts. The names are also in `gfx11_write_card`, `navi_display.inc` and `navi_video.inc`.
+- **Memory hub:** use `mmhub_3_0_2_offset.h` and its `sh_mask.h`. All the registers that `gfx11.cpp` uses move. `is_supported` takes each version in its own build alone.
+- **Firmware:** `psp_13_0_7_sos`, `smu_13_0_7`, `sdma_6_0_2`, `gc_11_0_2_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, `dcn_3_2_1_dmcub`, and `vcn_4_0_4` for video. The names are also in `navi_display.inc` and `navi_video.inc`.
+- **Security processor:** its file has fewer drivers, only the system driver and the OS, and a security table (SPL) that Navi 32's lacks. For that table's step Linux sends the key database a second time instead (`psp_v13_0_bootloader_load_spl`), so Windfall does, too. `fw-check` with the real files found this, not the simulator.
 - **Power:** use `smu13_driver_if_v13_0_7.h`, `smu_v13_0_7_ppsmc.h` and `smu_v13_0_7_ppt.c`. The messages that `gfx11.cpp` sends, the clock numbers and the features it checks are the same. So are the power table's size (3972 bytes, 832 into the SMU's table) and the two fields it reads. The metrics are not: 240 bytes instead of 244.
+- **SMU's running flag:** `smnMP1_FIRMWARE_FLAGS` is one register further, at 0x3b10028 (`smu_v13_0_7_check_fw_status`). Found on an RX 7600 in a Raspberry Pi 5: with Navi 32's address the SMU answered, but seemed not to run.
 - **Reset:** Navi 32 takes its mode 1 reset through the SMU's debug mailbox. Navi 33 takes `PPSMC_MSG_Mode1Reset` through the ordinary one (`smu_v13_0_mode1_reset`).
-- **Clock gating:** `soc21.c` doesn't list `AMD_CG_SUPPORT_GFX_MGCG` for 11.0.2, so `gate_clocks` has to leave that part out.
-- **Compiler:** a Navi 33 has 1024 vector registers for each SIMD in wave32, a Navi 32 has 1536. `PACO_GFX11` compiles for Navi 32, so a kernel with many registers and a large threadgroup may not fit. It needs a target of its own (`CHIP_NAVI33`, Mesa's "navi33"), as `PACO_GFX10_1` is for Navi 14.
+- **Clock gating:** `soc21.c` doesn't list `AMD_CG_SUPPORT_GFX_MGCG` for 11.0.2, so `gate_clocks` leaves that part out.
+- **Compiler:** a Navi 33 has 1024 vector registers for each SIMD in wave32, a Navi 32 has 1536. A kernel for Navi 32 with many registers and a large threadgroup may not fit, so it has a target of its own, `PACO_NAVI33` (`--gfx 1102`), which the Metal plug-in picks by `WF_CAP_NAVI33`.
 - **3D:** in `ac_windfall_drm.c`, `external_rev` is 0x10. Mesa works out the cache sizes of this chip itself, because its firmware reports no L3 cache.
 - **Display:** the registers that Windfall uses are in `dcn_3_2_1_offset.h` with the same offsets, so mostly the firmware's name changes.
-- **Video:** `navi_video.inc` accepts only version 4.0.0.
+- **Video:** version 4.0.4. Its firmware file is the same as Navi 32's, under another name.
 
 To find out on the card:
 
-- Whether the PSP gives the SMU its power table, as on the PRO W7700 (`scpm_enabled`). If it doesn't, the driver has to, and `gfx11.cpp` can't do that yet: it stops with a message.
-- How much memory the PSP wants. `gfx11.cpp` leaves room for 256 MiB.
+- Whether the PSP gives the SMU its power table (`scpm_enabled`). It does on the RX 7600, as on the PRO W7700. On a card where it doesn't, the driver has to, and `gfx11.cpp` can't do that yet: it stops with a message.
+- Whether the reset works, and DisplayPort: on the RX 7600 a DisplayPort EDID dummy is noticed, but doesn't answer.
 - On a Mac, how the GPD G1's own dock behaves: its link, and its power after a reset.
 
 ## Nvidia cards
 
-Windfall starts chips GA102 to GA107 (RTX 30 series) and GB202 to GB207 (RTX 50 series) with Nvidia's own firmware, which knows each card's memory, power and fan. So another card with one of these chips should need only its PCI ID in `IOPCIMatch` and its name in `model` and `model_name`. On the Pi 5 and the Altra even the ID isn't needed. It goes into [the tables](#5-add-it-to-the-tables) like any other card.
+Windfall starts chips GA102 to GA107 (RTX 30 series), AD102 to AD107 (RTX 40 series) and GB202 to GB207 (RTX 50 series) with Nvidia's own firmware, which knows each card's memory, power and fan. So another card with one of these chips should need only its PCI ID in `IOPCIMatch` and its name in `model` and `model_name`. On the Pi 5 and the Altra even the ID isn't needed. It goes into [the tables](#5-add-it-to-the-tables) like any other card.
 
 - `windfall-nvidia identify` only reads, and prints the chip.
 - [nvidia/README.md](../nvidia/README.md#test-on-a-card) has the tests, for Linux first and then macOS.
 - `ci/nvidia_sim.sh` runs the code against simulated cards.
 
-Other generations, such as the RTX 20 and RTX 40 series, need their own firmware files and boot steps in [gsp.cpp](../nvidia/gsp.cpp), and a compiler target. Nobody has started on that.
+Other generations, such as the RTX 20 series, need their own firmware files and boot steps in [gsp.cpp](../nvidia/gsp.cpp), and a compiler target. Nobody has started on that.

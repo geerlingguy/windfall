@@ -318,10 +318,10 @@ bool check_display(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, c
     windfall::amdgpu::Gfx10Vbios moved = vbios;
     second[29] = 0x22, moved.connectors = second.data();
     c.reg[REG(DMU, DIG1_DIG_CLOCK_PATTERN)] = 0x63, c.i2cStuck = true;
-    if (windfall::amdgpu::gfx11_display_edid(bus, moved) ||
-        windfall::amdgpu::gfx11_modeset(bus, dir, moved, {1920, 1080, 60}) ||
+    if (windfall::amdgpu::NAVI(display_edid)(bus, moved) ||
+        windfall::amdgpu::NAVI(modeset)(bus, dir, moved, {1920, 1080, 60}) ||
         !is({{REG(DMU, DIG1_DIG_BE_CNTL), 0x30030100}, {REG(DMU, DIG1_DIG_CLOCK_PATTERN), 0x1f}, {REG(DMU, DIG0_DIG_BE_CNTL), 0x30030000}}) ||
-        windfall::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}))
+        windfall::amdgpu::NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60}))
         return printf("SIM: HDMI on the second link is wrong\n"), false;
     if (!check_screen(c, bus, dir, vbios)) return printf("SIM: the picture for a mirror is wrong\n"), false;
     // Without UEFI the display engine needs its first setup too: ATOM_INIT, then each pipe off
@@ -331,7 +331,7 @@ bool check_display(Card &c, const windfall::amdgpu::Bus &bus, const char *dir, c
     std::vector<uint32_t> first{3, 20, 0x700, 0, 0};
     for (uint32_t i = 0; i < 4; ++i) first.insert(first.end(), {3, 20, i, 0, 0});
     first.insert(first.end(), want.begin(), want.end());
-    if (windfall::amdgpu::gfx11_modeset(bus, dir, vbios, {1920, 1080, 60}) || c.display != first ||
+    if (windfall::amdgpu::NAVI(modeset)(bus, dir, vbios, {1920, 1080, 60}) || c.display != first ||
         !is({{REG(DMU, DCN_VM_FB_LOCATION_BASE), uint32_t(kFbMc >> 24)}, {REG(DMU, DCN_VM_FB_LOCATION_TOP), uint32_t((kFbMc + kMem - 1) >> 24)},
              {REG(DMU, DCN_VM_FB_OFFSET), uint32_t(kFbPa >> 24)}, {REG(DMU, DCHUBBUB_GLOBAL_TIMER_CNTL), 0x1002},
              {REG(DMU, HUBPREQ0_DST_DIMENSIONS), 0x2e4bd}}))
@@ -360,7 +360,7 @@ bool port_says(const windfall::amdgpu::Bus &bus, const windfall::amdgpu::Gfx10Vb
     FILE *f = tmpfile();
     if (out < 0 || !f) return false;
     dup2(fileno(f), 1);
-    windfall::amdgpu::gfx11_display_port(bus, vbios);
+    windfall::amdgpu::NAVI(display_port)(bus, vbios);
     fflush(stdout);
     dup2(out, 1), close(out);
     rewind(f);
@@ -411,10 +411,10 @@ bool check_displayport(Card &c, const windfall::amdgpu::Bus &bus, const char *di
     // `info` tells desk-auto.sh when a passive adapter takes the monitor's place in the same connector
     if (port_says(bus, vbios, "HDMI link not sent") || !port_says(bus, vbios, "DisplayPort link trained")) return fail("the port with the monitor");
     c.adapterMoved = true, c.dp.plugged = false, c.reg[REG(DMU, DC_GPIO_DDC5_Y)] = 0x101; // the adapter's pull-ups
-    if (!port_says(bus, vbios, "HDMI link not sent") || gfx11_modeset(bus, dir, vbios) || port_says(bus, vbios, "HDMI link not sent"))
+    if (!port_says(bus, vbios, "HDMI link not sent") || windfall::amdgpu::NAVI(modeset)(bus, dir, vbios) || port_says(bus, vbios, "HDMI link not sent"))
         return fail("an adapter in the monitor's place");
     c.adapterMoved = false, c.dp.plugged = true, c.reg[REG(DMU, DC_GPIO_DDC5_Y)] = 0;
-    if (!port_says(bus, vbios, "DisplayPort link not trained") || gfx11_modeset(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives())
+    if (!port_says(bus, vbios, "DisplayPort link not trained") || windfall::amdgpu::NAVI(modeset)(bus, dir, vbios, {2560, 1440, 60}) || !c.dp.receives())
         return fail("the monitor back in the adapter's place");
 #endif
 

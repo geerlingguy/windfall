@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // ggml's matrix multiplication for Nvidia's cards: matrix times matrix and flash attention with their matrix instruction
-// (HMMA), through Windfall's own function windfall_matmul16x8, and matrix times vector for q4_K, q6_K and q8_0. Matrix times
+// (HMMA), through Windfall's own function windfall_matmul16x8, and matrix times vector for q4_K, q6_K and q8_0,
+// and for the experts of a mixture with iq2_xxs, iq2_xs, iq2_s and iq3_xxs. Matrix times
 // matrix also for Intel's from Battlemage on, through windfall_matmul8x16.
 // Windfall believes the alignment of vectors in kernels with _windfall in their name, and reads them whole. An Nvidia card stops
 // at one that isn't aligned: ggml-metal-device.patch uses these kernels only when the rows start at multiples of 16 bytes.
@@ -1630,8 +1631,9 @@ struct nv_row8_q8_0 { // as nv_row_q8_0
     }
 };
 
-// Adds up each row over the threads, of which those with the same l%n end up with row l%n. n: rows, 4 or 8
-template<int n>
+// Adds up each row over the threads, of which those with the same l%n get row l%n. n: rows, 4 or 8. halved: threads 16 to 31 have
+// rows of their own
+template<int n, bool halved = false>
 static inline float nv_reduce(thread float * sum, int l) {
 #define NV_HALVE(i, m) sum[i] = (l & m ? sum[(i + m)%n] : sum[i]) + simd_shuffle_xor(l & m ? sum[i] : sum[(i + m)%n], m);
 #define NV_HALVE4(i) NV_HALVE(i, 4)
@@ -1646,7 +1648,7 @@ static inline float nv_reduce(thread float * sum, int l) {
         s += simd_shuffle_xor(s, 4);
     }
     s += simd_shuffle_xor(s, 8);
-    return s + simd_shuffle_xor(s, 16);
+    return halved ? s : s + simd_shuffle_xor(s, 16);
 }
 template<int n>
 static inline void nv_store(thread float * sum, int l, int first_row, int rows, device float * dst) {
@@ -1663,8 +1665,10 @@ constant short FC_nv_r3   [[function_constant(FC_MUL_MV + 4)]];
 constant bool  FC_nv_split [[function_constant(FC_MUL_MV + 5)]]; // a threadgroup's SIMD-groups share the columns of the same rows
 
 // steps: 0 is for Intel's cards, whose kernels can also split the columns, so that a matrix with few rows still fills the card: there where a thread has room for 64 words: the vector first, then a few rows at a time
-#define NV_SPLIT 16 // the most SIMD-groups
-template<typename row_t, int steps>
+// wide: the threadgroup's SIMD-groups share its rows, each with a piece of their length. Otherwise a matrix of few but long rows
+// keeps little of the card busy: with 260 rows of 8192 weights, 33 SIMD-groups would wait for memory 32 times, one after another.
+#define NV_MAX_NSG 16
+template<typename row_t, int steps, bool wide>
 kernel void kernel_mul_mv_windfall(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
@@ -1675,12 +1679,14 @@ kernel void kernel_mul_mv_windfall(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const bool split = steps == 0 && FC_nv_split;
-    const int l = tiisg, r1 = tgpig.y, im = tgpig.z, first_row = (split ? tgpig.x : tgpig.x*FC_nv_nsg + sgitg)*row_t::rows;
+    const int l = tiisg, r1 = tgpig.y, im = tgpig.z, first_row = (wide || split ? tgpig.x : tgpig.x*FC_nv_nsg + sgitg)*row_t::rows;
     const uint i12 = im%FC_nv_ne12, i13 = im/FC_nv_ne12;
-    const int parts = 32/row_t::blocks, part = l%parts, ib = l/parts, nb = args.ne00/row_t::weights;
-    device const char * x0 = src0 + (ulong) first_row*args.nb01 + (i12/FC_nv_r2)*args.nb02 + (i13/FC_nv_r3)*args.nb03 + row_t::bytes*ib;
+    const int parts = 32/row_t::blocks, part = l%parts, ib = l/parts, all = args.ne00/row_t::weights;
+    // a piece is a multiple of 8 blocks, so that it starts at a multiple of 8 bytes
+    const int piece = wide ? (all/8 + FC_nv_nsg - 1)/FC_nv_nsg*8 : all, start = wide ? sgitg*piece : 0, nb = min(piece, all - start);
+    device const char * x0 = src0 + (ulong) first_row*args.nb01 + (i12/FC_nv_r2)*args.nb02 + (i13/FC_nv_r3)*args.nb03 + row_t::bytes*(start + ib);
     device const float4 * y0 = (device const float4 *) (src1 + r1*args.nb11 + i12*args.nb12 + i13*args.nb13)
-        + row_t::weights/4*ib + row_t::first(part);
+        + row_t::weights/4*(start + ib) + row_t::first(part);
     const uint row = args.nb01, skip = row_t::skip(ib, part); // the same for all rows and steps, as their sizes are multiples of 8
     float sum[row_t::rows];
 #define NV_ROW(X, r) if (r < row_t::rows) { X((r%row_t::rows)) }
@@ -1725,7 +1731,7 @@ kernel void kernel_mul_mv_windfall(
         }
         device float * d = (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0;
         if (split) {
-            threadgroup float parts[NV_SPLIT*row_t::rows];
+            threadgroup float parts[NV_MAX_NSG*row_t::rows];
             const float s = nv_reduce<row_t::rows>(sum, l);
             if (l < row_t::rows) {
                 parts[sgitg*row_t::rows + l] = s;
@@ -1774,23 +1780,217 @@ kernel void kernel_mul_mv_windfall(
         }
         NV_EACH4(NV_ADDSTEP)
     }
-    nv_store<row_t::rows>(sum, l, first_row, args.ne01, (device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0);
+    float s = nv_reduce<row_t::rows>(sum, l);
+    if (wide) {
+        threadgroup float pieces[NV_MAX_NSG*row_t::rows];
+        if (l < row_t::rows) {
+            pieces[sgitg*row_t::rows + l] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0 && l < row_t::rows) {
+            for (int g = 1; g < FC_nv_nsg; ++g) {
+                s += pieces[g*row_t::rows + l];
+            }
+        }
+    }
+    if (l < row_t::rows && first_row + l < args.ne01 && (!wide || sgitg == 0)) {
+        ((device float *) dst + (ulong) im*args.ne0*args.ne1 + (ulong) r1*args.ne0)[first_row + l] = s;
+    }
 }
 
-typedef decltype(kernel_mul_mv_windfall<nv_row_q4_K, 1>) mul_mv_windfall_t;
-#define NV_KERNEL(type, suffix, steps) \
-template [[host_name("kernel_mul_mv_" #type "_f32_windfall" suffix)]] kernel mul_mv_windfall_t kernel_mul_mv_windfall<nv_row_##type, steps>;
-NV_KERNEL(q4_K, "", 1)
-NV_KERNEL(q6_K, "", 1)
-NV_KERNEL(q8_0, "", 1)
-NV_KERNEL(q8_0, "_x2", 2)
-NV_KERNEL(q8_0, "_x4", 4)
+typedef decltype(kernel_mul_mv_windfall<nv_row_q4_K, 1, false>) mul_mv_windfall_t;
+#define NV_KERNEL(type, suffix, steps, wide) \
+template [[host_name("kernel_mul_mv_" #type "_f32_windfall" suffix)]] kernel mul_mv_windfall_t kernel_mul_mv_windfall<nv_row_##type, steps, wide>;
+NV_KERNEL(q4_K, "", 1, false)
+NV_KERNEL(q6_K, "", 1, false)
+NV_KERNEL(q8_0, "", 1, false)
+NV_KERNEL(q8_0, "_x2", 2, false)
+NV_KERNEL(q8_0, "_x4", 4, false)
+NV_KERNEL(q8_0, "_wide", 1, true)
 #define NV_KERNEL8(type) \
-template [[host_name("kernel_mul_mv_" #type "_f32_windfall_xe")]] kernel mul_mv_windfall_t kernel_mul_mv_windfall<nv_row8_##type, 0>;
+template [[host_name("kernel_mul_mv_" #type "_f32_windfall_xe")]] kernel mul_mv_windfall_t kernel_mul_mv_windfall<nv_row8_##type, 0, false>;
 NV_KERNEL8(q4_K)
 NV_KERNEL8(q5_K)
 NV_KERNEL8(q6_K)
 NV_KERNEL8(q8_0)
-NV_KERNEL(iq4_xs, "_xe", 0)
-NV_KERNEL(iq4_nl, "_xe", 0)
+NV_KERNEL(iq4_xs, "_xe", 0, false)
+NV_KERNEL(iq4_nl, "_xe", 0, false)
+// The experts of a mixture with 2 and 3 bits per weight, one token at a time. Each 4 or 8 weights are an index into a table of
+// small numbers, and a bit each for their signs. The stock kernels copy the table into threadgroup memory and read it byte by byte.
+
+// 8 of the table's bytes times 8 values of the vector, whose signs the lowest 8 bits of s are
+static inline half2 nv_dot_table(half2 r, uint2 g, uint s, half2 y0, half2 y1, half2 y2, half2 y3) {
+#define NV_SIGNS(a, b) (((s << a) & 0x8000u) | ((s << b) & 0x80000000u))
+#define NV_TABLE(b, y, signs) r = fma(as_type<half2>(as_type<uint>(as_type<half2>((((b) & 0x003f003fu) << 4) | 0x54005400u) - NV_HALF2(64.0f)) ^ signs), y, r);
+    NV_TABLE(g.x,      y0, NV_SIGNS(15, 29))
+    NV_TABLE(g.x >> 8, y1, NV_SIGNS(14, 28))
+    NV_TABLE(g.y,      y2, NV_SIGNS(11, 25))
+    NV_TABLE(g.y >> 8, y3, NV_SIGNS(10, 24))
+    return r;
+}
+#define NV_TABLE8(r, g, s, y, i) r = nv_dot_table(r, g, s, y.v[4*(i)], y.v[4*(i) + 1], y.v[4*(i) + 2], y.v[4*(i) + 3]);
+
+// the eighth sign makes the number of negative weights even
+static inline uint nv_eighth(uint s) {
+    s &= 127;
+    return s | ((popcount(s) & 1) << 7);
+}
+
+static inline uint nv_4bytes(device const char * p) {
+    device const ushort * q = (device const ushort *) p;
+    return q[0] | (uint) q[1] << 16;
+}
+
+// 32 weights, number k of the block at x. low: the lowest 3 bits of x
+struct nv_32_iq2_xxs {
+    enum { bytes = 66 };
+    uint2 w;
+    half d;
+    void fetch(device const char * x, int k, uint low) {
+        const uint skip = (low + 2) % 8;
+        nv_8bytes b;
+        b.fetch(x + 2 + 8*k - skip, skip);
+        w = b.get(skip);
+        d = *(device const half *) x;
+    }
+    float dot(thread const nv_values<4> & a, thread const nv_values<4> & b) const {
+        half2 r = 0.0f;
+        NV_TABLE8(r, as_type<uint2>(iq2xxs_grid[w.x & 255]),         nv_eighth(w.y),       a, 0)
+        NV_TABLE8(r, as_type<uint2>(iq2xxs_grid[(w.x >> 8) & 255]),  nv_eighth(w.y >> 7),  a, 1)
+        NV_TABLE8(r, as_type<uint2>(iq2xxs_grid[(w.x >> 16) & 255]), nv_eighth(w.y >> 14), b, 0)
+        NV_TABLE8(r, as_type<uint2>(iq2xxs_grid[w.x >> 24]),         nv_eighth(w.y >> 21), b, 1)
+        return 0.25f*float(d)*(0.5f + float(w.y >> 28))*nv_total(r);
+    }
+};
+
+struct nv_32_iq2_xs {
+    enum { bytes = 74 };
+    uint2 w;
+    half d;
+    uchar sc;
+    void fetch(device const char * x, int k, uint low) {
+        const uint skip = (low + 2) % 8;
+        nv_8bytes b;
+        b.fetch(x + 2 + 8*k - skip, skip);
+        w  = b.get(skip);
+        d  = *(device const half *) x;
+        sc = *(device const uchar *) (x + 66 + k);
+    }
+    float dot(thread const nv_values<4> & a, thread const nv_values<4> & b) const {
+        half2 r0 = 0.0f, r1 = 0.0f;
+        NV_TABLE8(r0, as_type<uint2>(iq2xs_grid[w.x & 511]),         nv_eighth(w.x >> 9), a, 0)
+        NV_TABLE8(r0, as_type<uint2>(iq2xs_grid[(w.x >> 16) & 511]), nv_eighth(w.x >> 25), a, 1)
+        NV_TABLE8(r1, as_type<uint2>(iq2xs_grid[w.y & 511]),         nv_eighth(w.y >> 9), b, 0)
+        NV_TABLE8(r1, as_type<uint2>(iq2xs_grid[(w.y >> 16) & 511]), nv_eighth(w.y >> 25), b, 1)
+        return 0.25f*float(d)*((0.5f + float(sc & 15))*nv_total(r0) + (0.5f + float(sc >> 4))*nv_total(r1));
+    }
+};
+
+struct nv_32_iq2_s {
+    enum { bytes = 82 };
+    uint q, s;
+    half d;
+    uchar qh, sc;
+    void fetch(device const char * x, int k, uint low) {
+        q  = nv_4bytes(x + 2 + 4*k);
+        s  = nv_4bytes(x + 34 + 4*k);
+        d  = *(device const half *) x;
+        qh = *(device const uchar *) (x + 66 + k);
+        sc = *(device const uchar *) (x + 74 + k);
+    }
+    float dot(thread const nv_values<4> & a, thread const nv_values<4> & b) const {
+        const uint h = qh;
+        half2 r0 = 0.0f, r1 = 0.0f;
+        NV_TABLE8(r0, as_type<uint2>(iq2s_grid[(q & 255)         | ((h << 8) & 0x300)]), s,       a, 0)
+        NV_TABLE8(r0, as_type<uint2>(iq2s_grid[((q >> 8) & 255)  | ((h << 6) & 0x300)]), s >> 8,  a, 1)
+        NV_TABLE8(r1, as_type<uint2>(iq2s_grid[((q >> 16) & 255) | ((h << 4) & 0x300)]), s >> 16, b, 0)
+        NV_TABLE8(r1, as_type<uint2>(iq2s_grid[(q >> 24)         | ((h << 2) & 0x300)]), s >> 24, b, 1)
+        return 0.25f*float(d)*((0.5f + float(sc & 15))*nv_total(r0) + (0.5f + float(sc >> 4))*nv_total(r1));
+    }
+};
+
+struct nv_32_iq3_xxs {
+    enum { bytes = 98 };
+    uint2 w;
+    uint s;
+    half d;
+    void fetch(device const char * x, int k, uint low) {
+        const uint skip = (low + 2) % 8;
+        nv_8bytes b;
+        b.fetch(x + 2 + 8*k - skip, skip);
+        w = b.get(skip);
+        s = nv_4bytes(x + 66 + 4*k);
+        d = *(device const half *) x;
+    }
+    static uint2 table(uint t) { return uint2(iq3xxs_grid[t & 255], iq3xxs_grid[(t >> 8) & 255]); }
+    float dot(thread const nv_values<4> & a, thread const nv_values<4> & b) const {
+        half2 r = 0.0f;
+        NV_TABLE8(r, table(w.x),       nv_eighth(s),       a, 0)
+        NV_TABLE8(r, table(w.x >> 16), nv_eighth(s >> 7),  a, 1)
+        NV_TABLE8(r, table(w.y),       nv_eighth(s >> 14), b, 0)
+        NV_TABLE8(r, table(w.y >> 16), nv_eighth(s >> 21), b, 1)
+        return 0.5f*float(d)*(0.5f + float(s >> 28))*nv_total(r);
+    }
+};
+
+// Each thread takes 32 weights of 4 rows at a time. halved: rows of 512 weights, which are enough for half the threads, so the
+// other half takes 4 more rows.
+template<typename chunk_t, bool halved>
+kernel void kernel_mul_mv_id_windfall(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    const int i2 = tgpig.z/args.nei0, i1 = tgpig.z%args.nei0, l = tiisg, lanes = halved ? 16 : 32;
+    device float * out = (device float *) dst + (ulong) (i2*args.ne1 + i1)*args.ne0;
+    const int id = ((device const int *) (ids + i2*args.nbi1))[i1];
+    if (id == -1) {
+        for (int i = tiitg; i < args.ne0; i += ntg.x*ntg.y) {
+            out[i] = 0.0f;
+        }
+        return;
+    }
+
+    const int first_row = (tgpig.x*FC_nv_nsg + sgitg)*(halved ? 8 : 4) + l/lanes*4;
+    const ulong offset = id*args.nb02 + (ulong) first_row*args.nb01;
+    device const char * x = src0 + offset;
+    device const float4 * y = (device const float4 *) (src1 + (i1%args.ne11)*args.nb11 + i2*args.nb12);
+    const uint row = args.nb01, low = offset;
+
+    float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int c = l%lanes; c < args.ne00/32; c += lanes) {
+        const int k = c%8;
+        const uint at = c/8*chunk_t::bytes;
+        chunk_t w[4];
+        nv_values<4> a, b;
+#define NV_FETCH32(r) w[r].fetch(x + at + r*row, k, (low + at + r*row) % 8);
+        NV_EACH4(NV_FETCH32)
+        a.fetch(y + 8*c);
+        b.fetch(y + 8*c + 4);
+        a.get(l >> 5);
+        b.get(l >> 5);
+#define NV_DOT32(r) sum[r] += NV_SHRINK*w[r].dot(a, b);
+        NV_EACH4(NV_DOT32)
+    }
+
+    const float s = nv_reduce<4, halved>(sum, l);
+    if (l%lanes < 4 && first_row + l%lanes < args.ne01) {
+        out[first_row + l%lanes] = s;
+    }
+}
+
+typedef decltype(kernel_mul_mv_id_windfall<nv_32_iq2_xxs, false>) mul_mv_id_windfall_t;
+#define NV_KERNEL_ID(type) \
+template [[host_name("kernel_mul_mv_id_" #type "_f32_windfall")]]     kernel mul_mv_id_windfall_t kernel_mul_mv_id_windfall<nv_32_##type, false>; \
+template [[host_name("kernel_mul_mv_id_" #type "_f32_windfall_512")]] kernel mul_mv_id_windfall_t kernel_mul_mv_id_windfall<nv_32_##type, true>;
+NV_KERNEL_ID(iq2_xxs)
+NV_KERNEL_ID(iq2_xs)
+NV_KERNEL_ID(iq2_s)
+NV_KERNEL_ID(iq3_xxs)
 #endif // GGML_METAL_NVIDIA

@@ -7,7 +7,7 @@ Pectin and Malum have Windfall's driver in their own kernel. A stock Mac can't, 
 ([windfall_abi.h](../../include/windfall_abi.h)) is a DriverKit extension, and the card's tools and the Metal device work on it as they are.
 
 **Needs:** macOS 26 or later, a card from that table, and a dock that passes PCIe through, with a power supply that is enough for the card. An ADT-UT3G
-does; comma.ai's chestnut, as shipped, does not. Most tests ran on an M4 Mac mini with macOS 27.2.1 and an ADT-UT3G.
+does; comma.ai's chestnut, as shipped, does not. Most tests ran on an M4 Mac mini with macOS 27.2.1 and an ADT-UT3G, those of the RX 7700 XT on an M5 MacBook Air.
 
 **Not finished:** [sleep](#sleep-restarts-and-the-docks-power), and [3D](#3d) on an RX 580 or RX 460.
 
@@ -144,6 +144,9 @@ An Nvidia card needs no VBIOS file. The first `./windfall-mac start` downloads N
   loads the card gets it for five seconds.
 - If the card drops off an 80 Gb/s (USB4 v2 or Thunderbolt 5) dock while it runs, try `--clocks max`. An RTX 5070 behind an OWC Express 1M2 80G did
   when its clocks, and with them the PCIe link's speed, went up and down ([#531](https://github.com/geerlingguy/windfall/pull/531)). It costs power: the RTX 5070 idles at 20 W that way, larger cards at 66 to over 100 W.
+- If `/tmp/windfall-nvidia.log` says `PCIe gen 1` while the card works, try `WINDFALL_PCIE_GEN=3 ./windfall-mac start` after switching the dock off and on.
+  Behind a dock with Intel's JHL9480, Nvidia's firmware took an RTX 3080 Ti's link down to gen 1. With 3, copies to the card went from 0.66 to 2.5 GB/s,
+  and first starts stopped failing. With 4 the firmware hung there until the dock's power was switched off ([#530](https://github.com/geerlingguy/windfall/issues/530)).
 - llama.cpp wants `GGML_METAL_SIMDGROUP_MM=1 GGML_METAL_NVIDIA=1`, and more [for some cards](../../docs/charts/README.md#settings).
 - Run `./windfall-mac stop` before you switch the dock off or install another version. A card that wasn't stopped keeps a part of its
   memory locked; the next `start` [resets it](#sleep-restarts-and-the-docks-power).
@@ -153,20 +156,20 @@ An Nvidia card needs no VBIOS file. The first `./windfall-mac start` downloads N
   The first two runs of a program stutter while its shaders are compiled.
 - `package.sh` includes Nvidia's shader compiler only if `rustc`, `bindgen` and `cbindgen` are there.
 
-On an M4 Mac mini, December 2026. The cards pass all checks of `test` and start again after a `stop`. Speeds are in the
+On an M4 Mac mini, December 2026 and January 2027. The cards pass all checks of `test` and start again after a `stop`. Speeds are in the
 [benchmark charts](https://windfall.jeffgeerling.com/).
 
-| | RTX 3060 | RTX A2000 12GB | RTX 3080 Ti | RTX PRO 6000 Blackwell Max-Q |
-|---|---|---|---|---|
-| Start | | 1.8 s | 1.6 s | 1.6 to 1.7 s, two more firmware files |
-| Memory for Metal | | 11,862 MiB | 11,912 MiB | 97,254 MiB |
-| Idle, automatic clocks | | 7 W, 50 °C | | 16 to 19 W, 36 to 47 °C |
-| Idle, `--clocks max` | 31 W | | | 88 W, 64 °C |
-| Most seen | 160 W | 70 W (its limit), 74 °C | 385 W, 71 °C | 300 W (its limit), 74 °C |
+| | RTX 3060 | RTX A2000 12GB | RTX 3080 Ti | RTX 4080 SUPER | RTX PRO 6000 Blackwell Max-Q |
+|---|---|---|---|---|---|
+| Start | | 1.8 s | 1.6 s | 0.9 s, three more firmware files | 1.6 to 1.7 s, two more firmware files |
+| Memory for Metal | | 11,862 MiB | 11,912 MiB | 15,916 MiB | 97,254 MiB |
+| Idle, automatic clocks | | 7 W, 50 °C | | 2.5 W, 31 °C | 16 to 19 W, 36 to 47 °C |
+| Idle, `--clocks max` | 31 W | | | | 88 W, 64 °C |
+| Most seen | 160 W | 70 W (its limit), 74 °C | 385 W, 71 °C | 266 W, 61 °C | 300 W (its limit), 74 °C |
 
 - **RTX A2000:** its 70 W limit lowers the clock from 1890 to about 1300 MHz in llama.cpp. Chess, SuperTuxKart, UZDoom and 0 A.D. draw right on it
   ([3D](#3d)); UZDoom is slower than on the M4's own GPU. The driver also accepts an RTX A4000, which is untested on a Mac.
-- **RTX 3080 Ti:** check that the dock's power supply is enough for it.
+- **RTX 3080 Ti and RTX 4080 SUPER:** check that the dock's power supply is enough for it.
 - **Qwen4 35B (IQ2_XXS)** is larger than 12 GB. It runs with `GGML_METAL_BF16=1` and `-ot per_layer_token_embd=CPU`. Larger models run on the card
   and the M4's GPU together ([Multi-GPU acceleration](../../metal/llama.cpp#multi-gpu-acceleration)).
 - **RTX PRO 6000:** the Mac's CPU reaches 254 MiB of its memory, as macOS maps 256 MiB of the card. Llama 3.1 70B Q4_K_M (39.6 GiB) loads in 28 s on a mini
@@ -195,7 +198,7 @@ it first. How depends on the card:
 | Card | Reset |
 |---|---|
 | Nvidia | a function reset over PCI, or else a reset of the bus |
-| RX 9070 XT, PRO W7700 | the card's own reset (mode 1), then the driver restores its PCI configuration |
+| RX 9070 XT, PRO W7700, RX 7700 XT | the card's own reset (mode 1), then the driver restores its PCI configuration |
 | RX 6700 XT, RX 580, RX 460 | a reset of the bus |
 
 If `start` fails twice, switch the dock's power off and on.
@@ -227,7 +230,7 @@ The second display has the monitor's own rate, 60 Hz at least. While another mon
 a second for all of them: on an RTX PRO 6000 with a 144 Hz monitor, full-screen movement was at 60 a second with an LG at 60 Hz beside it, and
 at 133 with `desktop --only yes`, which turns the Mac's own monitors off meanwhile.
 
-DisplayPort works on an RTX PRO 6000, an RTX A2000 and an RTX 3080 Ti (`--monitor dp`, which also picks it if an HDMI monitor is connected), and is untested on an RTX 3060. On an AMD card with several
+DisplayPort works on an RTX PRO 6000, an RTX A2000, an RTX 3080 Ti and an RTX 4080 SUPER (`--monitor dp`, which also picks it if an HDMI monitor is connected), and is untested on an RTX 3060. On an AMD card with several
 monitors, `modeset --connector N` picks one; `display-edid` lists them.
 
 `./windfall-mac desktop --only yes` (AMD: `windfall-amdgpu desktop --only`) also turns the Mac's own displays off until it ends. That
@@ -243,10 +246,17 @@ If all displays stall for a moment every 5 seconds, `./windfall-mac old-displays
 `desktop` could add one at each start. With `--forget` it removes the disconnected ones that `desktop` made, never a real monitor. It first
 copies macOS's list to a file beside it, and needs your password.
 
+## Sound
+
+`./windfall-mac sound on` makes the monitor on an Nvidia card a sound output of the Mac, over HDMI and DisplayPort, in stereo at 48 kHz.
+It needs your password once, for a Core Audio plug-in and the program behind it, and SIP off. Then start the card with
+`--monitor any` and pick the monitor in System Settings > Sound. `sound off` removes both. Run `sound on` again after an update.
+Heard on an RTX 4080 SUPER over DisplayPort (2027-01-02). HDMI and the other Nvidia cards are untested. An AMD card has no sound on a Mac so far. The log is `/var/log/windfall-audio.log`.
+
 ## Video encoding and decoding
 
 `./windfall-mac video PROGRAM` runs a program in which macOS's VideoToolbox finds the encoder and decoder of an RX 9070 XT or an Nvidia card, for H.264 and HEVC (8 bits,
-and HEVC with 10 bits to decode). It also works on a PRO W7700. Of Nvidia's cards only the RTX 3080 Ti has done it on a Mac so far.
+and HEVC with 10 bits to decode). It also works on a PRO W7700 and, with 8 bits, on an RX 7700 XT. Of Nvidia's cards, the RTX 3080 Ti and the RTX 4080 SUPER have done it on a Mac so far.
 
 ```sh
 ./windfall-mac video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:v 20M -tag:v hvc1 -c:a copy out.mp4
@@ -264,13 +274,25 @@ On an M4 mini (2026-12-30, the RTX 3080 Ti and the PRO W7700 on 2026-12-31), in 
 | HandBrakeCLI, H.264 to H.264, both on the card | 54.9 | | | 62.7 |
 | HandBrakeCLI, H.264 to HEVC, both on the card | 43.5 | | | 60.9 |
 
+On an RX 7700 XT with an M5 MacBook Air (Thunderbolt 3 dock, 2027-01-01), in 4K frames per second from [`video-bench.sh`](../../docs/charts/video-bench.sh):
+
+| Test | RX 7700 XT | M5 media engine |
+|:---|---:|---:|
+| Encode H.264 | 104.5 | 71.9 |
+| Encode HEVC | 143.9 | 68.9 |
+| Decode H.264 | 83.8 | 226.3 |
+| Decode HEVC | 29.4 | 239.4 |
+
+Why this card decodes HEVC so much slower than the PRO W7700 (95.5) isn't known. Holding the memory clock high didn't help.
+
 - The Mac has an encoder and decoder of its own, so a program that works doesn't prove that the card did it. `/tmp/windfall-video.log` has a line for
   each stream on the card, or `/tmp/windfall-nvidia.log` with an Nvidia card.
+- After the dock was unplugged and connected again, the old video service said `no room for 3840x2160` (RX 7700 XT). `./windfall-mac stop` and `start` cure it.
 - With an AMD card, the first `video` starts a service (`windfall-amdgpu video`) that owns the card's video block until `./windfall-mac stop`.
 - Pictures go through shared memory and the host window, because programs reach only 32 MiB of the card's memory in a dock. The service copies each
   one to VRAM before it is encoded: HEVC ran at 16.8 fps when the encoder read them from the Mac's memory.
-- With an Nvidia card, `start` has the service already. All 600 pictures of both 4K clips came out of the RTX 3080 Ti as software decodes them.
-  HandBrake is untested on it.
+- With an Nvidia card, `start` has the service already. All 600 pictures of both 4K clips came out of the RTX 3080 Ti and the RTX 4080 SUPER as software decodes them.
+  HandBrakeCLI runs on the RTX 4080 SUPER (H.264 to HEVC, both on the card). HandBrake's app is untested on an Nvidia card.
 - HandBrake's app works too, when it is started this way and not from the Dock:
   `./windfall-mac video /Applications/HandBrake.app/Contents/MacOS/HandBrake`. Open it normally once before, for macOS's question about a downloaded
   app. It encodes in sandboxed helpers: `video` passes the plug-in on to those, and the service listens in their containers. Tested with 1.12.0's
@@ -324,6 +346,8 @@ Not on an RX 580 or 460: there the renderer needs a recording of the card from L
 Godot (Metal) and vkQuake (Vulkan, through MoltenVK), on an RX 6700 XT with our own programs and Godot in a window, and on an RTX 3060 with all of them in a window. With `vid_vsync 2`, vkQuake runs at an even 60 fps at 1280x720, also full screen on the
 card's own monitor. Without vsync it's slower than on the M4: it mostly waits for macOS to give back an image to draw into.
 
+On an RX 7700 XT, Minecraft 26.2 runs through MoltenVK. Godot 4.8 starts, but can't create its pipelines (`Shader was generated for a newer Apple GPU`).
+
 - `WINDFALL_DEFAULT_DEVICE=1 ./windfall-mac draw ./windfall-3d-test` draws off screen and checks the pixels.
 - `WINDFALL_DEFAULT_DEVICE=1 ./windfall-mac draw ./windfall-3d-window` draws in a window. macOS puts the screen together on
   the Mac's own GPU, so each frame goes from the card to the Mac, and back if the window is on the card's monitor.
@@ -331,6 +355,9 @@ card's own monitor. Without vsync it's slower than on the M4: it mostly waits fo
   desktop, draw windows, shadows and text on the card, off screen. Without `draw` it runs on the Mac's own GPU; `--compare` tells the two pictures apart.
 - `draw --direct` skips that for a program that fills the card's monitor at exactly its resolution (`--full --screen card`),
   while `windfall-amdgpu desktop` (Nvidia: `windfall-mac desktop`) runs. macOS doesn't draw the pointer, menus or alerts over it.
+
+Java programs need `WINDFALL_KEEP_SIGNAL_HANDLERS=1` before `draw`, because Java handles faults in its compiled code itself. Minecraft ran with it and `WINDFALL_DEFAULT_DEVICE=1` in a
+wrapper for Java in Prism Launcher, and the game arguments `--graphicsBackend vulkan`. `Using graphics device:` in `logs/latest.log` names the GPU that it took.
 
 `draw` lists the card once, as the device that draws. A program that also computes on the card, like Blender with Cycles, needs `WINDFALL_BOTH=1` too: then the
 card's computing device is in the list as well. Tested on an RX 9070 XT.

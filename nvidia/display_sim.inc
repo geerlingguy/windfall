@@ -16,7 +16,7 @@ template <class F> void on_head(uint32_t head, F f) {
     f();
     std::swap(static_cast<HeadState &>(*this), second), headNow = before;
 }
-static uint32_t display_class(uint32_t kind) { return (gb ? 0xca00 : 0xc600) | kind; }
+static uint32_t display_class(uint32_t kind) { return (gb ? 0xca00 : ad && (kind == 0x70 || kind == 0x7d) ? 0xc700 : 0xc600) | kind; }
 uint64_t screenMemory = 0;
 DpMonitor dp; // on 0x200, if it's plugged in; the firmware trains its link when told
 uint32_t uefiSor = 0; // what UEFI left on: 0x901 on number 1 when it had a picture on DisplayPort

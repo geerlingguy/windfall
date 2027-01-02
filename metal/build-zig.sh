@@ -114,6 +114,7 @@ for name, kernel, gfx in [("kPolarisFillPaco", "fill_buffer", "8"), ("kPolarisCo
                           ("kNaviFillPaco", "fill_buffer", "10"), ("kNaviCopyPaco", "copy_bytes", "10"),
                           ("kNavi1FillPaco", "fill_buffer", "10.1"), ("kNavi1CopyPaco", "copy_bytes", "10.1"),
                           ("kNavi3FillPaco", "fill_buffer", "11"), ("kNavi3CopyPaco", "copy_bytes", "11"),
+                          ("kNavi33FillPaco", "fill_buffer", "1102"), ("kNavi33CopyPaco", "copy_bytes", "1102"),
                           ("kNavi4FillPaco", "fill_buffer", "12"), ("kNavi4CopyPaco", "copy_bytes", "12"),
                           ("kIntelFillPaco", "fill_buffer", "xe2"), ("kIntelCopyPaco", "copy_bytes", "xe2"),
                           ("kNvidiaFillPaco", "fill_buffer", "sm86"), ("kNvidiaCopyPaco", "copy_bytes", "sm86"),

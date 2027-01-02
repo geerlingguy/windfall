@@ -216,12 +216,14 @@ static struct {
     uint64_t priv;            /* this process's block: IB, code, arena */
     int gfx10;                /* WF_CAP_GFX10: Navi, not Polaris */
     int gfx10_1;              /* WF_CAP_GFX10_1: Navi 14 */
-    int gfx11;                /* WF_CAP_GFX11: Navi 32 */
+    int gfx11;                /* WF_CAP_GFX11: Navi 32 and 33 */
+    int navi33;               /* WF_CAP_NAVI33, with gfx11 */
     int gfx12;                /* WF_CAP_GFX12: Navi 48 */
     int nvidia;               /* WF_CAP_NVIDIA: a GA10x or GB20x card, whose commands and launches differ (paco_nvidia.h) */
     int blackwell;            /* WF_CAP_NVIDIA_BLACKWELL: a GB20x card */
     int intel;                /* WF_CAP_INTEL: a Battlemage card, with commands and launches of its own (paco_xe2.h) */
     uint32_t cores;           /* its Xe cores, or more */
+    int ada;                  /* an AD10x card, by its PCI ID: to the code it is a GA10x */
     uint32_t abi, caps;       /* windfall_abi.h: WF_ABI_VERSION, WF_CAP_* (0 with a kernel before ABI 1) */
     char model[64];           /* the accelerator's model property */
     os_unfair_lock heapLock;  /* allocated */
@@ -1527,18 +1529,22 @@ static struct {
     uint32_t waveBytes, waves;
     uint32_t place; /* Intel: of its state */
 } gScratch;
+/* 0: the kernel doesn't say */
+static uint64_t pci_device(void) {
+    uint64_t ids[7] = {0};
+    uint32_t n = 7;
+    return IOConnectCallScalarMethod(gPol.conn, WF_SEL_IDS, NULL, 0, ids, &n) == KERN_SUCCESS && n ? ids[0] : 0;
+}
 /* Processor pairs of an Nvidia card, with those that are off, as the card counts them in numbers for scratch memory
  * (the same as radeonsi/nvkmd_windfall.c). Of a card not listed here: the most there are in its generation. */
 static uint32_t nvidia_pairs(void) {
     static const struct { uint16_t device; uint8_t pairs; } kCards[] = {
-        {0x2503, 14}, {0x2504, 14}, {0x2571, 13}, {0x24b0, 24}, {0x2208, 42}, {0x2bb4, 96},
+        {0x2503, 14}, {0x2504, 14}, {0x2571, 13}, {0x24b0, 24}, {0x2208, 42}, {0x2684, 72}, {0x2702, 42}, {0x2782, 30}, {0x2bb4, 96},
     };
-    uint64_t ids[7] = {0};
-    uint32_t n = 7;
-    if (IOConnectCallScalarMethod(gPol.conn, WF_SEL_IDS, NULL, 0, ids, &n) == KERN_SUCCESS && n)
-        for (size_t i = 0; i < sizeof kCards / sizeof *kCards; ++i)
-            if (kCards[i].device == ids[0]) return kCards[i].pairs;
-    return gPol.blackwell ? 96 : 42;
+    const uint64_t device = pci_device();
+    for (size_t i = 0; i < sizeof kCards / sizeof *kCards; ++i)
+        if (kCards[i].device == device) return kCards[i].pairs;
+    return gPol.blackwell ? 96 : gPol.ada ? 72 : 42;
 }
 /* AMD: what the hardware gives a wave that needs this much. An odd number of its units, as Mesa has it */
 static uint32_t scratch_wave_bytes(uint32_t bytes) {
@@ -2387,17 +2393,17 @@ static int wf_open(io_service_t service) {
     gPol.gfx10 = (gPol.caps & WF_CAP_GFX10) != 0;
     gPol.gfx10_1 = (gPol.caps & WF_CAP_GFX10_1) != 0;
     gPol.gfx11 = (gPol.caps & WF_CAP_GFX11) != 0;
+    gPol.navi33 = (gPol.caps & WF_CAP_NAVI33) != 0;
     gPol.gfx12 = (gPol.caps & WF_CAP_GFX12) != 0;
     gPol.nvidia = (gPol.caps & WF_CAP_NVIDIA) != 0;
     gPol.blackwell = gPol.nvidia && gPol.caps & WF_CAP_NVIDIA_BLACKWELL;
     gPol.intel = (gPol.caps & WF_CAP_INTEL) != 0;
     if (gPol.intel) {
-        uint64_t ids[7] = {0};
-        uint32_t count = 7;
-        IOConnectCallScalarMethod(gPol.conn, WF_SEL_IDS, NULL, 0, ids, &count);
-        gPol.cores = ids[0] == 0xe20b ? 20 : ids[0] == 0xe20c ? 18 : 32; /* B580, B570, and the most that there are: the Pro B70's */
+        const uint64_t id = pci_device();
+        gPol.cores = id == 0xe20b ? 20 : id == 0xe20c ? 18 : 32; /* B580, B570, and the most that there are: the Pro B70's */
     }
-    paco_set_gfx(gPacoGfx = gPol.intel ? PACO_XE2 : gPol.blackwell ? PACO_SM120 : gPol.nvidia ? PACO_SM86 : gPol.gfx12 ? PACO_GFX12 : gPol.gfx11 ? PACO_GFX11 : gPol.gfx10_1 ? PACO_GFX10_1 : gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
+    gPol.ada = gPol.nvidia && !gPol.blackwell && pci_device() >= 0x2600 && pci_device() < 0x2900;
+    paco_set_gfx(gPacoGfx = gPol.intel ? PACO_XE2 : gPol.blackwell ? PACO_SM120 : gPol.nvidia ? PACO_SM86 : gPol.gfx12 ? PACO_GFX12 : gPol.navi33 ? PACO_NAVI33 : gPol.gfx11 ? PACO_GFX11 : gPol.gfx10_1 ? PACO_GFX10_1 : gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
     gPol.apertureBytes = size;
     gPol.vramBytes = info[1];
     gPol.fbMc = info[3];
@@ -2444,6 +2450,8 @@ static int wf_open(io_service_t service) {
                           !load_kernel(&gPol.plane, kNvidiaPlanePaco, sizeof kNvidiaPlanePaco / 4, &code)
         : gPol.gfx12 ? !load_kernel(&gPol.fill, kNavi4FillPaco, sizeof kNavi4FillPaco / 4, &code) ||
                          !load_kernel(&gPol.copy, kNavi4CopyPaco, sizeof kNavi4CopyPaco / 4, &code)
+        : gPol.navi33 ? !load_kernel(&gPol.fill, kNavi33FillPaco, sizeof kNavi33FillPaco / 4, &code) ||
+                          !load_kernel(&gPol.copy, kNavi33CopyPaco, sizeof kNavi33CopyPaco / 4, &code)
         : gPol.gfx11 ? !load_kernel(&gPol.fill, kNavi3FillPaco, sizeof kNavi3FillPaco / 4, &code) ||
                          !load_kernel(&gPol.copy, kNavi3CopyPaco, sizeof kNavi3CopyPaco / 4, &code)
         : gPol.gfx10_1 ? !load_kernel(&gPol.fill, kNavi1FillPaco, sizeof kNavi1FillPaco / 4, &code) ||
@@ -6187,7 +6195,7 @@ static int wf_for_this_process(void) {
 /* Metal asserts when this is nil (+[MTLLoader sliceIDForDevice:...], as RenderBox loads its binary archive); an empty
  * architecture is enough there. */
 - (id)targetDeviceArchitecture { return [[NSClassFromString(@"MTLTargetDeviceArchitecture") new] autorelease]; }
-- (NSString *)familyName { return gPol.intel ? @"Battlemage" : gPol.blackwell ? @"Blackwell" : gPol.nvidia ? @"Ampere" : gPol.gfx10 ? @"Navi" : @"Polaris"; }
+- (NSString *)familyName { return gPol.intel ? @"Battlemage" : gPol.blackwell ? @"Blackwell" : gPol.ada ? @"Ada" : gPol.nvidia ? @"Ampere" : gPol.gfx10 ? @"Navi" : @"Polaris"; }
 - (NSString *)productName { return [self name]; }
 - (uint64_t)registryID { return gPol.registryID; }
 /* MTLCopyDeviceForRegistryID returns this; VFX (Weather, Memoji) crashes when it is nil. */

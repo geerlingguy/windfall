@@ -51,6 +51,7 @@
 #include "smu11.hpp"
 #if GFX10_1
 #define VCN2 1
+#define NAVI33 0
 #define VCN5 0
 #include "vcn_sim.hpp"
 #include "video_server.hpp"

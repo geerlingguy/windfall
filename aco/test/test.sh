@@ -18,6 +18,7 @@ cc -std=gnu11 -O1 -Wall -Wextra -I"$HERE/.." -I"$HERE/../../amdgpu" -c "$HERE/te
 c++ -o "$OUT/texture_test" "$OUT/texture_test.o" -Wl,--start-group "$ROOT/libpaco.a" "${LIBS[@]}" -Wl,--end-group \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm
 "$OUT/texture_test" 8
+"$OUT/texture_test" 9
 "$OUT/texture_test" 10
 "$OUT/texture_test" 10.1
 "$OUT/texture_test" 12
@@ -34,6 +35,7 @@ c++ -o "$OUT/xe_texture_test" "$OUT/xe_texture_test.o" -Wl,--start-group "$ROOT/
 "$ROOT/windfall-aco" --gfx 10 --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx 10.1 --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx 11 --air "$OUT/textures.air" --all
+"$ROOT/windfall-aco" --gfx 1102 --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx 12 --air "$OUT/textures.air" --all
 "$ROOT/windfall-aco" --gfx xe2 --air "$OUT/textures.air" --all
 if grep -q /libnak.a "$ROOT/mesa.libs"; then # Nvidia
@@ -56,6 +58,7 @@ disassemble() { # $OUT/k.paco
     local cpu=gfx803 wave=()
     [ "$GFX" = 8 ] || { cpu=gfx1031; wave=(-mattr=+wavefrontsize64); }
     [ "$GFX" != 10.1 ] || cpu=gfx1012
+    [ "$GFX" != 9 ] || { cpu=gfx900; wave=(); }
     python3 -I - "$OUT/k.paco" <<'PY' | "$BIN/llvm-mc" -arch=amdgcn -mcpu="$cpu" ${wave[@]+"${wave[@]}"} -disassemble 2>/dev/null
 import struct, sys
 d = open(sys.argv[1], "rb").read()
@@ -97,6 +100,37 @@ for GFX in 10 10.1; do
     expect accumulate "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
     expect fenced "image_load+glc+2D image_store+2D image_load+glc+2D image_store+2D"
 done
+# GFX9 refuses textures and samplers: the kernel must not run with another family's descriptors
+{
+    grep '^target' "$HERE/textures.ll"
+    cat <<'LL'
+define void @sampler_alone(ptr addrspace(1) %b, ptr addrspace(2) %s) {
+  store float 1.0, ptr addrspace(1) %b, align 4
+  ret void
+}
+!air.kernel = !{!1}
+!0 = !{}
+!1 = !{ptr @sampler_alone, !0, !2}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"b"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+LL
+} > "$OUT/sampler.ll"
+"$BIN/llvm-as" "$OUT/sampler.ll" -o "$OUT/sampler.air"
+"$ROOT/windfall-aco" --air "$OUT/sampler.air" --kernel sampler_alone --local 8,8,1 -o "$OUT/k.paco" > /dev/null
+for kernel in copy_2d sample_3d size_uint sampler_alone; do
+    file=textures
+    [ "$kernel" != sampler_alone ] || file=sampler
+    rm -f "$OUT/k.paco"
+    if ! "$ROOT/windfall-aco" --gfx 9 --air "$OUT/$file.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > "$OUT/log" 2>&1 &&
+        grep -q 'not supported on GFX9 yet' "$OUT/log" && [ ! -e "$OUT/k.paco" ]; then
+        echo "$kernel (GFX9) refused: PASS"
+    else
+        echo "$kernel (GFX9) refused: FAIL"
+        cat "$OUT/log"
+        FAILED=1
+    fi
+done
 GFX=8
 # threads_per_grid is s[5:7] (amdgpu/paco.h), stored as it is
 "$ROOT/windfall-aco" --air "$OUT/textures.air" --kernel grid_size --local 8,8,1 -o "$OUT/k.paco" > /dev/null
@@ -131,7 +165,7 @@ else
     FAILED=1
 fi
 # mix() and dot() need lowering before ACO, which only prints an error for what it can't select and goes on
-for GFX in 8 10 10.1; do
+for GFX in 8 9 10 10.1; do
     for kernel in mix_floats dot_floats; do
         rm -f "$OUT/k.paco"
         "$ROOT/windfall-aco" --gfx "$GFX" --air "$OUT/textures.air" --kernel "$kernel" --local 8,8,1 -o "$OUT/k.paco" > "$OUT/alu.log" 2>&1 || true

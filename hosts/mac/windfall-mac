@@ -18,6 +18,7 @@
 #                                  `windfall-amdgpu desktop` runs, frames of its size go straight to the card's monitor
 #   ./windfall-mac video PROGRAM   a program, such as ffmpeg or HandBrake, whose VideoToolbox encodes and decodes on an RX 9070 XT, a PRO W7700 or an Nvidia card
 #   ./windfall-mac list on|off     the card in the list of Metal devices of apps while it runs, for computing, however they are started. Not in macOS's own
+#   ./windfall-mac sound on|off    an Nvidia card's monitor as a sound output of the Mac, after start --monitor any
 #   ./windfall-mac old-displays  lists the displays that macOS remembers. --forget: removes the disconnected ones that `desktop` made
 #   ./windfall-mac status
 #   ./windfall-mac uninstall       then turn SIP back on (csrutil enable, in Recovery)
@@ -32,6 +33,11 @@ KEEPER_LOG=/tmp/windfall-keeper.log
 VIDEO_LOG=/tmp/windfall-video.log
 VIDEO_SOCKET=/tmp/org.windfall.video.sock
 GUARD=org.windfall.mac.keeper
+SOUND=org.windfall.audio # amdgpu/sound_shared.h and sound/Info.plist have the name, too
+SOUND_PLUGIN=/Library/Audio/Plug-Ins/HAL/WindfallSound.driver
+SOUND_JOB=/Library/LaunchDaemons/$SOUND.plist
+SOUND_TOOL='/Library/Application Support/Windfall/windfall-amdgpu' # root's own copy, as root runs it
+SOUND_LOG=/var/log/windfall-audio.log
 HELPER=org.windfall.mac.connect # include/windfall_connect.h has the name, too
 die() { echo "$*" >&2; exit 1; }
 sip_off() { csrutil status | grep -q 'status: disabled'; }
@@ -83,6 +89,8 @@ Restart the Mac. Or stop the card if it runs ('$0 stop'), then unplug the dock's
 get_firmware() {
     if ! nvidia_card; then fetch_firmware amdgpu firmware firmware.sha256; return; fi
     fetch_firmware nvidia/ga102/gsp firmware-nvidia firmware-nvidia.sha256
+    ! ioreg -rn WindfallAccelerator | grep '"model" = "NVIDIA GeForce RTX 40' >/dev/null ||
+        fetch_firmware nvidia/ad102/gsp firmware-nvidia/ad102 firmware-nvidia-ad102.sha256
     ! ioreg -rn WindfallAccelerator | grep -E '"model" = "NVIDIA.*(Blackwell|RTX 50)' >/dev/null ||
         fetch_firmware nvidia/gb202/gsp firmware-nvidia/gb202 firmware-nvidia-gb202.sha256
 }
@@ -100,6 +108,38 @@ shrink_window() {
     done
     echo "It didn't work: macOS still has no address for it. Please add this to the issue: log show --last 5m --predicate 'eventMessage CONTAINS \"windfall:\"'"
     return 1
+}
+
+# AMD's and Nvidia's graphics cards that macOS sees but this version's driver isn't for, as 10de:2d04. Nothing if the driver has a card.
+# ioreg prints numbers as bytes, the lowest first; 0300 and 0302 are the classes of graphics cards
+unsupported_cards() { # [all]: those on the list, too
+    local plist="$HERE/Windfall.app/Contents/Library/SystemExtensions/org.windfall.mac.driver.dext/Info.plist" id
+    ! large_window || return 0
+    ! ioreg -rn WindfallAccelerator | grep . >/dev/null || return 0
+    [ -f "$plist" ] || return 0
+    ioreg -rc IOPCIDevice -d 1 -w 0 | awk '
+        function done() { if (class ~ /^....0300/ && (vendor == "de10" || vendor == "0210")) print substr(vendor, 3) substr(vendor, 1, 2) ":" substr(device, 3) substr(device, 1, 2); vendor = device = class = "" }
+        function bytes() { sub(/.*</, ""); sub(/>.*/, ""); return $0 }
+        /\+-o / { done() }
+        /"vendor-id" = </ { vendor = substr(bytes(), 1, 4) }
+        /"device-id" = </ { device = substr(bytes(), 1, 4) }
+        /"class-code" = </ { class = bytes() }
+        END { done() }' | while read -r id; do
+        [ -z "${1:-}" ] && grep -qi "0x${id#*:}${id%:*}" "$plist" || echo "$id"
+    done
+}
+say_unsupported() { # CARDS
+    echo "macOS sees a graphics card that this version of Windfall doesn't support on a Mac (PCI ID ${1//$'\n'/, })."
+    echo "Supported cards: https://github.com/geerlingguy/windfall#readme"
+}
+
+# A card on the list can still be one that the driver refuses: some share their PCI ID with a supported one
+say_refused() {
+    local cards
+    cards=$(unsupported_cards all)
+    [ -n "$cards" ] || return 1
+    echo "macOS sees a graphics card (PCI ID ${cards//$'\n'/, }), but Windfall's driver hasn't taken it. The driver's reason, if it gave one:
+log show --last 10m --predicate 'eventMessage CONTAINS \"windfall:\"'"
 }
 
 card_start() { # what `start` got
@@ -238,6 +278,10 @@ END
     launchctl bootstrap "$domain" "$plist" || echo "macOS didn't take Windfall's helper, so programs can't reach the card" >&2
     rm -rf "$(dirname "$plist")"
 }
+sound_end() {
+    sudo launchctl bootout "system/$SOUND" 2>/dev/null || true
+    sudo rm -rf "$SOUND_PLUGIN" "$SOUND_JOB" "$SOUND_TOOL"
+}
 menu_end() { pkill -f "^$APP/Contents/MacOS/Windfall\$" || true; } # the icon in the menu bar; the card goes on
 helper_end() { launchctl bootout "user/$(id -u)/$HELPER" 2>/dev/null || true; }
 
@@ -260,6 +304,7 @@ Shut down, hold the power button until the startup options appear, open Options 
     cp -R "$HERE/Windfall.app" "$APP"
     "$APP/Contents/MacOS/Windfall" install
     [ ! -d "$PLUGIN" ] || diff -rq "$HERE/WindfallMetal.bundle" "$PLUGIN" >/dev/null || echo "Now run '$0 list on' again: other programs still have the last version"
+    [ ! -f "$SOUND_JOB" ] || cmp -s "$HERE/windfall-amdgpu" "$SOUND_TOOL" || echo "Now run '$0 sound on' again: the sound still comes from the last version"
     for _ in 1 2 3; do old_driver || break; sleep 1; done
     ! old_driver || echo "$REPLUG"
     defaults write org.windfall.mac Tools "$HERE" # the icon runs this script
@@ -277,6 +322,8 @@ start)
     ! old_driver || die "$REPLUG"
     ! keeper >/dev/null || die "The card is running already: '$0 stop' first"
     shrink_window || exit 1
+    cards=$(unsupported_cards)
+    [ -z "$cards" ] || die "$(say_unsupported "$cards")"
     if nvidia_card; then # no VBIOS; windfall-nvidia looks after the card's firmware as long as the card runs
         ! pgrep -qf 'windfall-nvidia serve' || die "The card is running already (from another folder? ps -ax | grep 'nvidia serve')"
     else
@@ -292,6 +339,7 @@ start)
     pid=$!
     while kill -0 "$pid" 2>/dev/null && ! grep -q 'keeper: the card is running' "$KEEPER_LOG"; do sleep 0.5; done
     cat "$KEEPER_LOG"
+    grep -q 'keeper: the card is running' "$KEEPER_LOG" || ! say_refused >&2 || exit 1
     grep -q 'keeper: the card is running' "$KEEPER_LOG" ||
         die "The card did not start. Try once more: that resets it first. If it still doesn't, switch the dock's power off and on."
     guard "$pid" || echo "Run '$0 stop' yourself before the Mac restarts or shuts down" >&2
@@ -398,6 +446,46 @@ list)
     *) die "usage: $0 list on|off" ;;
     esac
     ;;
+sound) # a Core Audio plug-in, and the program behind it, which has the card's HD Audio function
+    case "${2:-}" in
+    on)
+        [ -d "$APP" ] || die "Run '$0 install' first"
+        sip_off || die "Sound is untested with System Integrity Protection on"
+        [ -d "$HERE/WindfallSound.driver" ] || die "this package was built without the sound plug-in"
+        sound_end
+        sudo mkdir -p "$(dirname "$SOUND_PLUGIN")" "$(dirname "$SOUND_TOOL")"
+        sudo cp -R "$HERE/WindfallSound.driver" "$SOUND_PLUGIN"
+        sudo cp "$HERE/windfall-amdgpu" "$SOUND_TOOL"
+        sudo chown -R root:wheel "$SOUND_PLUGIN" "$(dirname "$SOUND_TOOL")"
+        sudo chmod 755 "$(dirname "$SOUND_TOOL")" "$SOUND_TOOL"
+        sudo xattr -dr com.apple.quarantine "$SOUND_PLUGIN" "$SOUND_TOOL" 2>/dev/null || true
+        sudo tee "$SOUND_JOB" >/dev/null <<END
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$SOUND</string>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ProcessType</key><string>Interactive</string>
+<key>MachServices</key><dict><key>$SOUND</key><true/></dict>
+<key>StandardOutPath</key><string>$SOUND_LOG</string>
+<key>StandardErrorPath</key><string>$SOUND_LOG</string>
+<key>ProgramArguments</key><array><string>$SOUND_TOOL</string><string>audio</string></array>
+</dict></plist>
+END
+        sudo chown root:wheel "$SOUND_JOB"
+        sudo chmod 644 "$SOUND_JOB"
+        sudo launchctl bootstrap system "$SOUND_JOB"
+        sudo killall coreaudiod 2>/dev/null || true # it looks for plug-ins when it starts; launchd starts it again
+        echo "The monitor on the card is a sound output while the card runs with --monitor (log: $SOUND_LOG). Take it out again with '$0 sound off'"
+        ;;
+    off)
+        sound_end
+        sudo killall coreaudiod 2>/dev/null || true
+        ;;
+    *) die "usage: $0 sound on|off" ;;
+    esac
+    ;;
 old-displays) # too many of them, and all displays stall every 5 seconds (old_displays.m)
     tool="$HERE/windfall-old-displays"
     [ "${2:-}" = --forget ] || { [ $# -eq 1 ] || die "usage: $0 old-displays [--forget]"; exec "$tool"; }
@@ -422,7 +510,9 @@ status)
     systemextensionsctl list | grep -i windfall || echo "The extension is not installed"
     [ ! -d "$PLUGIN" ] || echo "Apps list the card while it runs (list off ends that)"
     if large_window; then echo "The card's window into its memory is too large for macOS: '$0 start' tries to make it smaller"
-    elif ! ioreg -rn WindfallAccelerator | grep -q .; then echo "No card has the driver (is the dock on and connected?)"
+    elif ! ioreg -rn WindfallAccelerator | grep -q .; then
+        cards=$(unsupported_cards)
+        if [ -n "$cards" ]; then say_unsupported "$cards"; else say_refused || echo "No card has the driver (is the dock on and connected?)"; fi
     elif nvidia_card; then
         if nvidia_tool >/dev/null; then echo "The card is running (log: $NVIDIA_LOG)"; else echo "The driver has the card; it is not started yet"; fi
     elif "$HERE/windfall-amdgpu" gfx-ready; then echo "The card is running"
@@ -434,6 +524,7 @@ status)
 uninstall)
     [ -d "$APP" ] || die "$APP is not there"
     [ ! -d "$PLUGIN" ] || sudo rm -rf "$PLUGIN" || echo "$PLUGIN stays: macOS protects it while System Integrity Protection is on" >&2
+    [ ! -f "$SOUND_JOB" ] || sound_end
     helper_end
     menu_end
     "$APP/Contents/MacOS/Windfall" uninstall
@@ -443,5 +534,5 @@ uninstall)
     [ ! -d "$roms" ] || echo "Your copies of the cards' VBIOS files stay in $roms"
     ! sip_off || echo "Now turn System Integrity Protection back on: 'csrutil enable' in Recovery's Terminal, then restart."
     ;;
-*) sed -n '3,23s/^# \{0,1\}//p' "$0"; exit 2 ;;
+*) sed -n '3,24s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

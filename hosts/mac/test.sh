@@ -34,7 +34,7 @@ for device in $(sed -n '/^const char \*model/,/^}/s/.*case 0x\([0-9a-f]*\):.*/\1
     sed -n '/IOPCIMatch/{n;p;}' "$here/dext/Info.plist" | grep -q "0x$device" || { echo "FAILED: Info.plist lacks card $device"; exit 1; }
 done
 # macOS starts the driver only for cards of the vendors in its entitlements
-for vendor in $(sed -n '/IOPCIMatch/{n;p;}' "$here/dext/Info.plist" | grep -o '0x[0-9a-f]*' | cut -c7-10 | sort -u); do
+for vendor in $(sed -n '/IOPCIMatch/{n;p;}' "$here/dext/Info.plist" | sed 's/&amp;0x[0-9a-f]*//' | grep -o '0x[0-9a-f]*' | cut -c7-10 | sort -u); do
     grep -qi "0x0000$vendor&amp;0x0000FFFF" "$here/dext/driver.entitlements" || { echo "FAILED: driver.entitlements lacks vendor $vendor"; exit 1; }
     echo "entitled to vendor $vendor"
 done

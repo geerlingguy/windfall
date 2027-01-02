@@ -14,6 +14,7 @@ struct SoundCard {
     void *cookie;
     // For a codec that doesn't know them (Intel): the name and connector of the monitor on this pin. `name` has 19 bytes
     void (*monitor)(void *cookie, uint32_t pin, char *name, bool &dp);
+    bool dock; // the card can go away: no look at the registers while `connected` says no
 };
 // Plays what the Core Audio plug-in writes, until launchd stops it. Runs as root.
 [[noreturn]] void run_sound(const SoundCard &card);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// What the video encoder (NVENC) of a GA10x or Blackwell card is told, for one H.264 or HEVC stream of 8-bit NV12 pictures. Portable, without
+// What the video encoder (NVENC) of a GA10x, AD10x or Blackwell card is told, for one H.264 or HEVC stream of 8-bit NV12 pictures. Portable, without
 // any access to a card.
 // Nvidia documents the structures and methods up to class C9B7 (video_abi.hpp). Which values the engine wants, and what the headers
 // leave out, follows mickys' nvenc client (github.com/mickys/nvenc: enc.c, h264hdr.c, hevchdr.c; MIT, Copyright (c) 2026 mickys).
@@ -233,8 +233,8 @@ private:
 
     void avc(uint8_t *setup, bool key) const {
         nvenc_h264_drv_pic_setup_s s{};
-        // GA10x's engine stops at a reference that isn't whole blocks wide (seen on an RTX A2000); Blackwell's takes any
-        const uint32_t unit = magic_ >> 16 == 0xc7b7 ? 16 : 1;
+        // GA10x's engine stops at a reference that isn't whole blocks wide (seen on an RTX A2000); Blackwell's takes any. Ada's: not tried without
+        const uint32_t unit = magic_ >> 16 == 0xcfb7 ? 1 : 16;
         start(s, vcn::align(f_.width, unit), vcn::align(f_.height, unit));
         s.rate_control.iSizeRatioX = s.rate_control.iSizeRatioY = f_.bitrate != 0;
         s.outputpic_cfg = s.refpic_cfg;

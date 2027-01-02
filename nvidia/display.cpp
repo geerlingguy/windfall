@@ -50,7 +50,10 @@ std::string Display::Output::name() const {
 Display::Display(Compute &compute) : c_(compute) {
     for (uint32_t i = 0; i < kHeads; i++) head_[i].at = i;
 }
-uint32_t Display::cls(uint32_t kind) const { return (blackwell() ? rm::kBlackwellFamily : rm::kAmpereFamily) | kind; }
+uint32_t Display::cls(uint32_t kind) const {
+    const bool ada = c_.generation() == Generation::Ada && (kind == rm::kDisplayRoot || kind == rm::kDisplayCore);
+    return (blackwell() ? rm::kBlackwellFamily : ada ? rm::kAdaFamily : rm::kAmpereFamily) | kind;
+}
 
 template <class T> T Display::ask(uint32_t command, T params) {
     const auto b = c_.control(kClient, kCommonHandle, command, &params, sizeof params);

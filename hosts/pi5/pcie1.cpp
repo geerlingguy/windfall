@@ -517,8 +517,8 @@ void post_amd(State *state, const Function &f, IOService *dev, Regs &regs, const
 
 // Windfall's own tool posts a Navi card and starts it (windfall-amdgpu gfx-init): its registers are elsewhere, and its
 // firmware takes seconds. Until then the service has no VRAM size.
-bool navi(const Function &f) { // Pro W5500, RX 6700 XT, PRO W7700, RX 9070 and 9070 XT
-    return f.id == 0x73411002u || f.id == 0x73df1002u || f.id == 0x74701002u || f.id == 0x75501002u;
+bool navi(const Function &f) { // Pro W5500, RX 6700 XT, PRO W7700, RX 7600, RX 9070 and 9070 XT
+    return f.id == 0x73411002u || f.id == 0x73df1002u || f.id == 0x74701002u || f.id == 0x74801002u || f.id == 0x75501002u;
 }
 
 // On Pectin the card is an IOGPU, as its V3D is, and WindowServer may use it. On Malum its own IOGPU drives

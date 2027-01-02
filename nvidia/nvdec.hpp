@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// What the video decoder (NVDEC) of a GA10x or Blackwell card is told, for the pictures that video/stream.hpp describes: H.264, and HEVC
+// What the video decoder (NVDEC) of a GA10x, AD10x or Blackwell card is told, for the pictures that video/stream.hpp describes: H.264, and HEVC
 // with 8 or 10 bits. Portable, without any access to a card.
-// Nvidia documents the engine's structures and methods up to class C9B0 (video_abi.hpp), GA10x's C7B0 among them. What they leave out follows mickys'
+// Nvidia documents the engine's structures and methods up to class C9B0 (video_abi.hpp), GA10x's C7B0 and Ada's C9B0 among them. What they leave out follows mickys'
 // nvenc client (MIT: dec.c, hevcdec.c) and, for Blackwell's class CFB0, tinygrad (MIT: ops_nv.py).
 #include "../amdgpu/vcn_decode.hpp"
 #include "video_abi.hpp"

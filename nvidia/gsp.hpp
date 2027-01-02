@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Starts the GSP firmware of an Nvidia GA10x (RTX 30 series) or GB20x card (Blackwell) from user space, and stops it again.
+// Starts the GSP firmware of an Nvidia GA10x (RTX 30 series), AD10x (RTX 40 series) or GB20x card (Blackwell) from user space, and stops it again.
 // The card's own firmware then runs clocks, power and memory; everything after this is messages to it.
-// The steps follow nouveau (Linux, MIT): fwsec.c, tu102.c and ga102.c in nvkm/subdev/gsp, rm/r535/rpc.c, rm/r570/gsp.c;
+// The steps follow nouveau (Linux, MIT): fwsec.c, tu102.c, ga102.c and ad102.c in nvkm/subdev/gsp, rm/r535/rpc.c, rm/r570/gsp.c;
 // for Blackwell gh100.c there and in nvkm/subdev/fsp.
 #pragma once
 #include <cstdint>
@@ -50,9 +50,10 @@ struct PciInfo {
     uint32_t id = 0, subsystem = 0;        // (device << 16) | vendor
     uint8_t revision = 0;
     uint16_t busDevFn = 0;
+    uint8_t pcieGen = 0; // the fastest PCIe generation the firmware may use, 2 to 4, and it keeps to that while it starts. 0: as it likes
 };
 
-enum class Generation : uint8_t { Ampere, Blackwell }; // GA10x, GB20x
+enum class Generation : uint8_t { Ampere, Ada, Blackwell }; // GA10x, AD10x, GB20x. Ada starts as Ampere does, with signed programs of its own
 struct Identity {
     uint32_t boot0 = 0, chipset = 0;
     const char *name = nullptr; // null: neither of them
@@ -70,9 +71,9 @@ bool reset_card(Bus &bus);
 std::vector<uint8_t> read_rom(Bus &bus); // the VBIOS in the card's flash, without the flash's own header
 
 struct Firmware {
-    // linux-firmware's nvidia/ga102/gsp, 570.144. Blackwell: gsp from there, the others from nvidia/gb202/gsp
+    // linux-firmware's nvidia/ga102/gsp, 570.144. Ada and Blackwell: gsp from there, the others from nvidia/ad102/gsp and nvidia/gb202/gsp
     std::vector<uint8_t> gsp, bootloader;
-    std::vector<uint8_t> booterLoad, booterUnload; // GA10x
+    std::vector<uint8_t> booterLoad, booterUnload; // GA10x, AD10x
     std::vector<uint8_t> fmc;                      // GB20x
 };
 
@@ -145,7 +146,7 @@ private:
     bool firmware_runs();
     void prepare();
     void queue_first_messages();
-    void start_ampere();
+    void start_ampere(); // and Ada
     void start_blackwell();
     void ask_fsp(const abi::FspBoot &message);
     void set_flush_page(uint64_t address);

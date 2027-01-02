@@ -831,6 +831,7 @@ bool count_display(const Gpu &g, bool free, uint32_t displays = 1) {
 
 #define DCN32 0
 #define DCN20 GFX10_1
+#define NAVI33 0
 #define DCN41 0
 #include "navi_display.inc"
 

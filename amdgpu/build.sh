@@ -55,6 +55,7 @@ for src in gfx9 gfx10 gfx11 gfx12; do
     $cxx -std=c++20 $flags -isystem "$amd/include" -isystem "$amd" -c "$here/$src.cpp" -o "$obj/$src.o"
 done
 $cxx -std=c++20 $flags -DGFX10_1=1 -isystem "$amd/include" -isystem "$amd" -c "$here/gfx10.cpp" -o "$obj/gfx10_1.o" # Navi 14
+$cxx -std=c++20 $flags -DNAVI33=1 -isystem "$amd/include" -isystem "$amd" -c "$here/gfx11.cpp" -o "$obj/navi33.o"
 case $mode in mac*) $cxx -std=c++20 -fobjc-arc $flags -c "$here/desktop_mac.mm" -o "$obj/desktop_mac.o" ;; esac
 if [ "$mode" != linux ]; then
     $cxx -std=c++20 $flags -c "$here/sound_mac.cpp" -o "$obj/sound.o"

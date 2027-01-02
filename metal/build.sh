@@ -40,6 +40,8 @@ done
 "$ACO" --builtin copy_bytes --gfx 10.1 -o "$OUT/copy10_1.paco"
 "$ACO" --builtin fill_buffer --gfx 11 -o "$OUT/fill11.paco"
 "$ACO" --builtin copy_bytes --gfx 11 -o "$OUT/copy11.paco"
+"$ACO" --builtin fill_buffer --gfx 1102 -o "$OUT/fill1102.paco"
+"$ACO" --builtin copy_bytes --gfx 1102 -o "$OUT/copy1102.paco"
 "$ACO" --builtin fill_buffer --gfx 12 -o "$OUT/fill12.paco"
 "$ACO" --builtin copy_bytes --gfx 12 -o "$OUT/copy12.paco"
 "$ACO" --builtin fill_buffer --gfx xe2 -o "$OUT/fillxe2.paco"
@@ -62,6 +64,7 @@ for name, file in [("kPolarisFillPaco", "fill.paco"), ("kPolarisCopyPaco", "copy
                    ("kNaviFillPaco", "fill10.paco"), ("kNaviCopyPaco", "copy10.paco"),
                    ("kNavi1FillPaco", "fill10_1.paco"), ("kNavi1CopyPaco", "copy10_1.paco"),
                    ("kNavi3FillPaco", "fill11.paco"), ("kNavi3CopyPaco", "copy11.paco"),
+                   ("kNavi33FillPaco", "fill1102.paco"), ("kNavi33CopyPaco", "copy1102.paco"),
                    ("kNavi4FillPaco", "fill12.paco"), ("kNavi4CopyPaco", "copy12.paco"),
                    ("kIntelFillPaco", "fillxe2.paco"), ("kIntelCopyPaco", "copyxe2.paco"),
                    ("kNvidiaFillPaco", "fill86.paco"), ("kNvidiaCopyPaco", "copy86.paco"),

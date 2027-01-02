@@ -46,7 +46,7 @@
 
 struct VcnSim {
     static constexpr uint32_t kBase = 0x7e00, kFirmware = 0x18000; // the second base address; bytes in the file
-    static constexpr uint32_t kInstance = !VCN5 && !VCN2, kFirst = VCN2 ? 0x80 : VCN5 ? 0x100 : 0xc0; // the block in use; its first register that isn't always on
+    static constexpr uint32_t kInstance = !VCN5 && !VCN2 && !NAVI33, kFirst = VCN2 ? 0x80 : VCN5 ? 0x100 : 0xc0; // the block in use; its first register that isn't always on
     static constexpr uint32_t kGeneration = VCN2 ? 2 : 4 + VCN5, kRing = VCN2 ? 1024 : 512, kInterface = VCN2 ? 20 : VCN5 ? 10 : 15;
     static constexpr uint32_t kEncoder = VCN5 ? 10 : 24, kVersion = 0x09100037 | kEncoder << 12; // the firmware's
     std::map<uint32_t, uint32_t> &reg;

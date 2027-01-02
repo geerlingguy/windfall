@@ -6,7 +6,7 @@
   follows its SOC15 register access and the order of its start.
   `amdgpu/gfx9.cpp` follows the start sequence of amdgpu's Vega 10 code (NBIO 6.1, PSP 3.1, memory hubs, GFX9, MIT) and
   includes its register, PSP and packet headers, downloaded the same way; a few constants from the `dce_12_0` and `nbio_6_1`
-  headers (MIT) are written out in it.
+  headers (MIT) are written out in it. `amdgpu/gfx8.cpp` has the cache flush of its `gfx_v9_0_emit_mem_sync` for kernels on Vega 10.
   `amdgpu/gfx10.cpp` follows the start sequence of amdgpu's Navi 22 code (PSP, memory hubs, GFX10, MIT) and includes its
   register, PSP and packet headers, downloaded the same way.
   `amdgpu/navi_video.inc` follows its VCN 4.0 and 5.0 code the same way, and `amdgpu/polaris_video.inc` its UVD 6 and VCE 3 code.

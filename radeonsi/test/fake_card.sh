@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT, on both hosts, a Pro W5500, a W7700 and an RX 9070 XT. Its own
+# Runs a radeonsi program linked with fake_card.c against a made-up RX 6700 XT, on both hosts, a Pro W5500, a W7700, an RX 7600 and an RX 9070 XT. Its own
 # pixel checks fail, as no shader runs; what counts is that the fake card accepts every command buffer.
 # Usage: fake_card.sh PROGRAM
 set -euo pipefail
@@ -72,6 +72,44 @@ wgps 2 1 0xf
 rb_mask 0xfff
 tcc_disabled 0x0
 clocks_10khz 10000 190000 112500
+fw_pfp 2700 29
+fw_me 2800 29
+fw_mec 600 29
+CARD
+# The same for a Radeon RX 7600, as Mesa's amdgpu_devices.c lists one
+cat > "$tmp/card11_0_2" <<'CARD'
+gc_version 11 0 2
+device 0x7480 0xcf 0
+vram_mib 8176
+low_vram_mib 2048
+gb_addr_config 0x00000343
+num_se 2
+num_wgp0_per_sa 4
+num_wgp1_per_sa 0
+num_rb_per_se 4
+num_gl2c 8
+num_gprs 1024
+num_max_gs_thds 32
+gs_table_depth 32
+gsprim_buff_depth 1792
+double_offchip_lds_buffer 0
+wave_size 32
+num_sa_per_se 2
+tcp_l1_kib 32
+num_sqc_per_wgp 1
+sqc_inst_kib 32
+sqc_data_kib 16
+gl1c_per_sa 1
+gl1c_kib 256
+gl2c_kib 2048
+l3_mib 32
+wgps 0 0 0xf
+wgps 0 1 0xf
+wgps 1 0 0xf
+wgps 1 1 0xf
+rb_mask 0xff
+tcc_disabled 0x0
+clocks_10khz 10000 235600 112400
 fw_pfp 2700 29
 fw_me 2800 29
 fw_mec 600 29
@@ -156,6 +194,8 @@ run() {
 card=card
 run "$1"
 card=card11
+run "$1"
+card=card11_0_2
 run "$1"
 card=card12
 run "$1"

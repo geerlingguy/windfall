@@ -47,7 +47,7 @@ static uint32_t seq;
 static uint32_t regs[0x10000]; /* by dword offset: SH, context and uconfig registers */
 static unsigned problems, draws, ordered, dispatches, copies;
 static FILE *dump;
-static unsigned gfx = 10, gfx_minor = 3; /* the generation */
+static unsigned gfx = 10, gfx_minor = 3, gfx_rev; /* the generation */
 
 unsigned mach_task_self_;
 void vram_fixup_install(void *base, uint64_t size) { (void)base, (void)size; } /* Linux maps this memory as normal */
@@ -292,7 +292,7 @@ static void walk(uint64_t va, uint32_t dwords, unsigned depth)
    }
    if (dump) {
       struct ac_ib_parser parser = {.f = dump, .ib = (uint32_t *)ib, .num_dw = dwords, .gfx_level = gfx == 12 ? GFX12 : gfx == 11 ? GFX11 : gfx_minor == 1 ? GFX10 : GFX10_3,
-                                    .family = gfx == 12 ? CHIP_GFX1201 : gfx == 11 ? CHIP_NAVI32 : gfx_minor == 1 ? CHIP_NAVI14 : CHIP_NAVI22, .ip_type = AMD_IP_GFX};
+                                    .family = gfx == 12 ? CHIP_GFX1201 : gfx == 11 ? (gfx_rev == 2 ? CHIP_NAVI33 : CHIP_NAVI32) : gfx_minor == 1 ? CHIP_NAVI14 : CHIP_NAVI22, .ip_type = AMD_IP_GFX};
       fprintf(dump, "\nIB at 0x%" PRIx64 ", %u dwords, submission %u\n", va, dwords, seq + 1);
       ac_parse_ib(&parser, "IB");
       fflush(dump);
@@ -393,7 +393,7 @@ int IOServiceOpen(unsigned service, unsigned task, uint32_t type, unsigned *conn
       FILE *card = getenv("AC_WINDFALL_CARD") ? fopen(getenv("AC_WINDFALL_CARD"), "r") : NULL;
       if (card) {
          if (fgets(line, sizeof(line), card))
-            sscanf(line, "gc_version %u %u", &gfx, &gfx_minor);
+            sscanf(line, "gc_version %u %u %u", &gfx, &gfx_minor, &gfx_rev);
          fclose(card);
       }
       take_for_others();
@@ -428,7 +428,7 @@ int IOConnectCallScalarMethod(unsigned c, uint32_t sel, const uint64_t *in, uint
    case WF_SEL_INFO: {
       const uint64_t info[9] = {1, WINDOW_BYTES, VRAM_BYTES >> 20, FB_MC, CLIENT_OFFSET, WINDOW_BYTES - CLIENT_OFFSET, seq, WF_ABI_VERSION,
                                 (pi5 ? WF_CAP_HOSTALLOC : WF_CAP_HOST_WINDOW | WF_CAP_COHERENT) | WF_CAP_IDS | WF_CAP_GFX10 |
-                                   (gfx == 12 ? WF_CAP_GFX12 : gfx == 11 ? WF_CAP_GFX11 : gfx_minor == 1 ? WF_CAP_GFX10_1 : 0)};
+                                   (gfx == 12 ? WF_CAP_GFX12 : gfx == 11 ? WF_CAP_GFX11 | (gfx_rev == 2 ? WF_CAP_NAVI33 : 0) : gfx_minor == 1 ? WF_CAP_GFX10_1 : 0)};
       memcpy(out, info, *nout * 8);
       return 0;
    }

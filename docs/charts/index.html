@@ -205,14 +205,14 @@
 
   // Every card's vendor, in the order of "By card".
   var CARDS = {
-    'RX 9070 XT': 'amd', 'PRO W7700': 'amd', 'RX 6700 XT': 'amd', 'Pro W5500': 'amd', 'RX 580': 'amd', 'RX 460': 'amd',
-    'RTX PRO 6000 Max-Q': 'nvidia', 'RTX 3080 Ti': 'nvidia', 'RTX A4000': 'nvidia', 'RTX 3060': 'nvidia', 'RTX A2000': 'nvidia',
+    'RX 9070 XT': 'amd', 'RX 7700 XT': 'amd', 'PRO W7700': 'amd', 'RX 7600': 'amd', 'RX 6700 XT': 'amd', 'Pro W5500': 'amd', 'RX 580': 'amd', 'RX 460': 'amd',
+    'RTX PRO 6000 Max-Q': 'nvidia', 'RTX 4080 SUPER': 'nvidia', 'RTX 3080 Ti': 'nvidia', 'RTX A4000': 'nvidia', 'RTX 3060': 'nvidia', 'RTX A2000': 'nvidia',
     'Built-in GPU': 'builtin', 'Built-in CPU': 'builtin'
   };
 
   // Every computer, in the order of "By system".
   var SYSTEMS = {
-    pi5: 'Raspberry Pi 5', altra: 'Ampere Altra', m4mini: 'M4 Mac mini', m4both: 'with the M4 Mac mini\'s GPU', m4air: 'M4 MacBook Air',
+    pi5: 'Raspberry Pi 5', altra: 'Ampere Altra', m4mini: 'M4 Mac mini', m4both: 'with the M4 Mac mini\'s GPU', m4air: 'M4 MacBook Air', m5air: 'M5 MacBook Air',
     m6mini: 'M6 Mac mini', m5promini: 'M5 Pro Mac mini', m4promini: 'M4 Pro Mac mini', m2promini: 'M2 Pro Mac mini', m2mini: 'M2 Mac mini', m1mini: 'M1 Mac mini',
     m5ultra: 'M5 Ultra Mac Studio', m3ultra: 'M3 Ultra Mac Studio', m2ultra: 'M2 Ultra Mac Studio', m1ultra: 'M1 Ultra Mac Studio', m4max: 'M4 Max Mac Studio'
   };
@@ -254,6 +254,10 @@
       llama3b_pp: 2436.79, llama3b_tg: 159.19, llama1b_pp: 6524.81, llama1b_tg: 217.07,
       qwen4iq2_pp: 706.05, qwen4iq2_tg: 55.32,
       source: '2026-12-28, PCIe Gen 3 x1, Windfall 88db9ed. Another Geekbench run scored 134,627. Qwen4 is the second run, because the first reads the model from disk.' },
+    { card: 'RX 7700 XT', system: 'm5air', geekbench: 154049, gb: 569345,
+      llama3b_pp: 1936.53, llama3b_tg: 124.34, llama1b_pp: 5666.6, llama1b_tg: 197.9,
+      blender: [1051.7, '7.3 s'], h264_enc: 104.5, hevc_enc: 143.9, h264_dec: 83.8, hevc_dec: 29.4,
+      source: '2027-01-01, Windfall 8f435de, M5 MacBook Air in a Thunderbolt 3 dock at 40 Gb/s. Geekbench 7.1.2 with memory clock held high, best of two (154,049 and 153,746). Llama.cpp 4ad6576f with WMMA and Flash Attention, five runs. Blender 4.2.0 without ray tracing hardware, passed the CPU picture comparison. FFmpeg 9.1 video; retests gave 29.0 and 28.4 fps for HEVC decoding, and holding the memory clock high gave 27 fps.' },
     { card: 'PRO W7700', system: 'm4mini', geekbench: 157017, gb: 566277,
       llama3b_pp: 2152.0, llama3b_tg: 148.5, llama1b_pp: 7381, llama1b_tg: 240.5,
       qwen4iq2_pp: 896, qwen4iq2_tg: 68.9, godot: 125, vkquake: 279, blender: [1093, '7.0 s'],
@@ -303,6 +307,11 @@
       qwen4iq2_pp: [328, 'best of 6 rounds'], qwen4iq2_tg: [34.7, 'best of 6 rounds'], godot: 10, vkquake: 82, blender: [809, '9.5 s'], blender_film: [39.0, '107:39 min'],
       h264_enc: 36.3, hevc_enc: 35.2, h264_dec: 39.3, hevc_dec: 43.2,
       source: '12 GB card, 2026-12-30, PCIe Gen 3 x1, Windfall PR 348 (4814262), clocks held high, GGML_METAL_NVIDIA=1. Qwen4 again on 2026-12-31 with Windfall c469b9e on automatic clocks, after a check of its text. Its other rounds gave 203 to 327 tokens/s for prompts and 22.4 to 34.7 for text, the slowest right after a restart, probably because its per-layer embeddings stay on the Pi and don\'t fit in its 8 GB of RAM; on 2026-12-29 it wrote up to 39.9, cause unknown. Games with the desktop drawn by the card: vkQuake is the middle of six runs, Godot reaches 12 fps with FSR 2 instead of MetalFX. Video with ffmpeg 9.1, best of two runs. Blender on 2026-12-31 with Windfall c469b9e, automatic clocks and the desktop drawn by the Pi; its first start compiles for 3.5 minutes, the film shot\'s for 21 minutes with up to 14 GB of memory, most of it compressed.' },
+    { card: 'RTX 4080 SUPER', system: 'm4mini', geekbench: 253308, gb: 570591,
+      llama3b_pp: 6220, llama3b_tg: 217, llama1b_pp: 15719, llama1b_tg: 316,
+      qwen4iq2_pp: 1465, qwen4iq2_tg: 106.2, godot: 136, vkquake: 555, blender: [4127, '1.9 s'], blender_film: [156.9, '26:46 min'],
+      h264_enc: 108.1, hevc_enc: 98.3, h264_dec: 100.7, hevc_dec: 133.1,
+      source: '16 GB, 2027-01-02, in a USB4 dock, Windfall PR 528 (9cc04c7c, Geekbench with be1999a2), clocks held high, GGML_METAL_NVIDIA=1, the 1B with GGML_METAL_CHUNK=44 and GGML_METAL_ADD_NORM=1. Geekbench is the better of two runs, 252,284 and 253,308. Qwen4 with PR 539, GGML_METAL_BF16=1, GGML_METAL_FUSE_SMALL=1 and its per-layer embeddings on the Mac\'s CPU, after a check of its text (78.1 tokens per second written before PR 539). Blender with rays traced by the RT cores. The film shot, median 23.06 s a frame, and the first frame no slower when repeated at the end (22.23 s after 22.27). vkQuake full screen on a 144 Hz monitor on the card (60 fps in a window). Video with ffmpeg. At most 266 W and 61 °C, of 320 W.' },
     { card: 'RTX 3080 Ti', system: 'm4mini', geekbench: 194893, gb: 565658,
       llama3b_pp: 4368, llama3b_tg: 221.9, llama1b_pp: 11302, llama1b_tg: 319.4,
       qwen4iq2_pp: 999, qwen4iq2_tg: 59.7, godot: 140, vkquake: 524, blender: [2112, '3.6 s'], blender_film: [115.6, '36:19 min'],
@@ -350,6 +359,10 @@
       llama3b_pp: 424.86, llama3b_tg: 63.89, llama1b_pp: 1236.53, llama1b_tg: 126.41,
       qwen4q4_pp: 81.17, qwen4q4_tg: 14.37, godot: [15, 'older test'], vkquake: [117.5, '120 fps limit, older test'],
       source: '8 GB card, 2026-12-29, Windfall master with PR 340 (2a0942b); Geekbench with the memory clock held high, 37221 (558358) on automatic. Godot (14 to 16 fps) and vkQuake ran once, on a 60 Hz monitor on the card. Qwen4 is from 2026-12-22, Windfall 9a44558.' },
+    { card: 'RX 7600', system: 'pi5', geekbench: 73781, gb: 570574,
+      llama3b_pp: 1623.7, llama3b_tg: 95.9, llama1b_pp: 4715.5, llama1b_tg: 125.6, godot: 20.5, vkquake: 95.3, blender: [762, '10.1 s'],
+      h264_enc: 26.5, hevc_enc: 26.4, h264_dec: 31.6, hevc_dec: 31.2,
+      source: '8 GB card, 2027-01-02, PCIe Gen 3 x1, Windfall PR 518 (56cc668), clocks on automatic, desktop drawn by the card. Geekbench with the memory clock held high, 53633 (570561) on automatic. Llama with GGML_METAL_MUL_MM_WMMA=1 and GGML_METAL_ADD_NORM=1. Under a long load the card ran at about 2300 MHz, at its limit of 135 W. Qwen4 doesn\'t fit in its memory.' },
     { card: 'Pro W5500', system: 'pi5', geekbench: 46351, gb: 566404,
       llama3b_pp: 499.2, llama3b_tg: 65.0, llama1b_pp: 1336, llama1b_tg: 98.9, godot: 8.5, vkquake: 91, blender: [462, '16.6 s'],
       h264_enc: 26.7, hevc_enc: 26.4, h264_dec: 31.8, hevc_dec: 31.3,

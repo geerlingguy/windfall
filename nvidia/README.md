@@ -4,7 +4,7 @@
 
 ✅ works, Untested: nobody has tried the card, ➖ the Mac's driver extension doesn't accept it yet.
 
-| Card | Chip | PCI ID (10de:) | Raspberry Pi 5 | Ampere Altra | M4 Mac mini |
+| Card | Chip | PCI ID (10de:) | Raspberry Pi 5 | Ampere Altra | Apple silicon Mac |
 |---|---|---|:---:|:---:|:---:|
 | RTX 3060 12GB | GA106 | 2503, 2504 | ✅ | ✅ | ✅ |
 | RTX A2000 12GB | GA106 | 2571 | ✅ | ✅ | ✅ |
@@ -16,6 +16,10 @@
 | RTX 3080 Ti | GA102 | 2208 | ✅ | Untested | ✅ |
 | RTX 3080, 3090, 3090 Ti | GA102 | 2206, 220a, 2216, 2204, 2203 | Untested | Untested | Untested |
 | RTX A4500, A5000, A5500, A6000 | GA102 | 2232, 2231, 2233, 2230 | Untested | Untested | Untested |
+| RTX 4090 | AD102 | 2684 | Untested | Untested | Untested |
+| RTX 4080 SUPER | AD103 | 2702 | Untested | Untested | ✅ |
+| RTX 4070 Ti | AD104 | 2782 | Untested | Untested | Untested |
+| Other RTX 40 cards | AD102 to AD107 | | Untested | Untested | ➖ |
 | RTX 5050 | GB207 | 2d83 | Untested | Untested | Untested |
 | RTX 5060, 5060 Ti | GB206 | 2d05, 2d04 | Untested | Untested | Untested |
 | RTX PRO 2000 Blackwell | GB206 | 2d30 | Untested | Untested | Untested |
@@ -28,7 +32,7 @@
 | RTX PRO 6000 Blackwell | GB202 | 2bb1 | Untested | Untested | Untested |
 | RTX PRO 6000 Blackwell Max-Q | GB202 | 2bb4 | Untested | ✅ | ✅ |
 
-Cards with other chips, such as the GTX series, the RTX 20 and the RTX 40 series, are not supported. What works on each tested card is in the
+Cards with other chips, such as the GTX series and the RTX 20 series, are not supported. What works on each tested card is in the
 [main README](../README.md#supported-features), and the speeds are in the [benchmark charts](https://windfall.jeffgeerling.com/).
 
 ### What ran on each card
@@ -63,7 +67,7 @@ Frames per second on the RTX A2000 12GB (2026-12-29). The Pi's CPU is the limit 
 
 ## How it works
 
-`windfall-nvidia` starts an RTX 30 series or Blackwell card without a driver, the way `windfall-amdgpu` does for AMD cards.
+`windfall-nvidia` starts an RTX 30, RTX 40 or Blackwell card without a driver, the way `windfall-amdgpu` does for AMD cards.
 
 These cards carry a processor (GSP) that runs Nvidia's signed firmware, which looks after clocks, power, fans and memory.
 The tool does what a driver does to get that firmware going:
@@ -83,6 +87,18 @@ went through Windfall's own Metal compiler.
 On the Altra, an RTX 3060's firmware started in 1.85 s (2026-12-26). `compute` passed in 3 of 3 runs in Linux and in macOS, and
 `windfall-metal-test` passed all 136 checks in 2 of 2 runs in macOS (2026-12-27). In an earlier boot the card was started, used and stopped
 twice without a restart.
+
+### RTX 40 series
+
+Written from Nvidia's open driver and nouveau. An RTX 4080 SUPER runs with it in an M4 Mac mini's dock (2027-01-02, [hosts/mac](../hosts/mac/README.md#an-nvidia-card)): it started
+at the first try, without a VBIOS file, and passes `windfall-mac test`. Cards with an AD102, AD104, AD106 or AD107 have only run in the simulator, and no RTX 40 card has run on a Raspberry Pi or an Altra.
+An RTX 40 card (Ada, AD102 to AD107) starts in the same steps as an RTX 30 card. What differs:
+
+- It uses the same GSP firmware, but its own `booter_load`, `booter_unload` and bootloader, in a subdirectory of FWDIR:
+  `nvidia/fetch_firmware.sh ~/nvidia-fw ad102`. `windfall-nvidia check - ~/nvidia-fw` reads them without a card.
+- The classes for 3D, compute, the decoder, the encoder and the display are newer. The channel, copy and window classes are the RTX 30's.
+- The card clears only the last 256 MiB of its VRAM before the driver starts. Windfall stops with a message if the firmware needs more.
+- Shaders are compiled for the RTX 30 series (`sm86`), because Mesa's compiler makes the same code for both.
 
 ### Blackwell
 

@@ -10,7 +10,7 @@ BIN="$("${LLVM_CONFIG:-llvm-config}" --bindir)"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 FAILED=0
-FAMILIES=(8 12)
+FAMILIES=(8 9 12)
 if grep -q /libnak.a "$ROOT/mesa.libs"; then FAMILIES+=(sm86); fi
 
 # %x, %y: the thread's place in the grid; %m: a number from memory; the last line's %at: where in %o, in words of 4 bytes

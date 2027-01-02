@@ -515,8 +515,8 @@ def main():
     assert k.run(k.method(client, n["kSlotUCClientMemoryForType"]), client, 0, mem, mem + 8) == 0
     assert k.phys[k.u64(mem + 8)] == (WIN_CPU, 1 << 30), "VRAM mapping"
 
-    # A PRO W7700 and an RX 9070 XT the same way: none of their registers are where Polaris has them, so the module may not touch any.
-    for device, revision, name, gfx in ((0x7470, 0, "PRO W7700", 11), (0x7550, 0xC0, "RX 9070 XT", 12)):
+    # A PRO W7700, an RX 7600 and an RX 9070 XT the same way: none of their registers are where Polaris has them, so the module may not touch any.
+    for device, revision, name, gfx in ((0x7470, 0, "PRO W7700", 11), (0x7480, 0xCF, "RX 7600", 1102), (0x7550, 0xC0, "RX 9070 XT", 12)):
         w = Kernel(image, kc, card=Navi(device, revision))
         w.start()
         k, accel = w, find(w, "WindfallAccelerator")

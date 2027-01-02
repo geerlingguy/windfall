@@ -243,8 +243,9 @@ void Compute::free(uint32_t client, uint32_t object) {
 
 const Compute::Classes &Compute::classes() const {
     static constexpr Classes kAmpere{rm::kAmpereChannel, rm::kAmpere3d, rm::kAmpereCompute, rm::kAmpereCopy, rm::kKeplerInline, rm::kAmpereDecoder, rm::kAmpereEncoder};
+    static constexpr Classes kAda{rm::kAmpereChannel, rm::kAda3d, rm::kAdaCompute, rm::kAmpereCopy, rm::kKeplerInline, rm::kAdaDecoder, rm::kAdaEncoder};
     static constexpr Classes kBlackwell{rm::kBlackwellChannel, rm::kBlackwell3d, rm::kBlackwellCompute, rm::kBlackwellCopy, rm::kBlackwellInline, rm::kBlackwellDecoder, rm::kBlackwellEncoder};
-    return blackwell() ? kBlackwell : kAmpere;
+    return blackwell() ? kBlackwell : generation() == Generation::Ada ? kAda : kAmpere;
 }
 uint32_t Compute::doorbell(uint32_t runlist, uint32_t channel) const { // Blackwell: the number is a runlist's, not another card's
     return (blackwell() ? WF_NV_DOORBELL_LOCAL : 0) | runlist << 16 | channel;
