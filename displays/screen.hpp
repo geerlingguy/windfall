@@ -38,10 +38,12 @@ struct ScreenMemory {
         for (uint32_t i = 0; i < Heads::kMost; i++) ids |= i == head ? 0 : taken[i];
         return ids;
     }
+    bool last(uint32_t head) const { return !elsewhere && !others(head); } // macOS would have no display without this screen's
     uint32_t black() const { return screens > 1 ? count + 1 : 1; } // a slot that is black at first; with several screens, always
     uint32_t mib, count, screens;
     uint64_t buffers = 0, glyphs = 0, cleared = 0; // cleared: so much of the black buffer
     uint32_t taken[Heads::kMost] = {}; // by each screen: an output's id
+    bool elsewhere = false; // a monitor on the host's own port shows a display too
 };
 
 class Screen {
@@ -56,7 +58,7 @@ public:
     bool no_monitor() const { return !output_.id; } // begin() found none: it may be called again
     void tick(); // about once a millisecond
     bool waits() const { return gone_ && !withdrawn_; } // for a monitor, after its own was pulled out
-    bool withdrawn() const { return withdrawn_; } // none came, and another screen has one: this one is over, and its display gone
+    bool withdrawn() const { return withdrawn_; } // none came, and another screen or the host's own port has one: this one is over, and its display gone
     void withdraw(); // throws nothing. The host's last display stays
     uint32_t vram_mib() const { return uint32_t(memory_->buffers >> 20); } // where the renderer's buffers start
     uint64_t glyph() const { return glyph_; } // and the pointer's picture

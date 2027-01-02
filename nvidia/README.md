@@ -328,8 +328,8 @@ another in about 2 seconds, and then to an HDMI device behind a passive adapter,
 On a host with a display for each (`WF_CAP_DISPLAYS`: the Pi 5 with a Pectin that has it, and macos-on-ampere's kext) and `--monitor any`:
 [displays/screens.cpp](../displays/screens.cpp) gives each monitor one of macOS's displays, with a head, a picture and a pointer of its own, so System Settings
 arranges or mirrors them. A new monitor gets the first free display. An unplugged one takes its display along after about two seconds,
-which leaves time to move the cable to another port; the last one's display stays and waits. All displays share one pool of buffers,
-four of 32 MiB for each display, and the renderer never draws into one that a monitor shows (`wf_desktop_pick`).
+which leaves time to move the cable to another port; the last one's display stays and waits, unless a monitor on the Pi's own port has one: then the
+desktop goes there. All displays share one pool of buffers, four of 32 MiB for each display, and the renderer never draws into one that a monitor shows (`wf_desktop_pick`).
 
 - **The card draws the desktop** (`serve --desktop card`, which `windfall` adds after `windfall desktop on`): its monitors get Pectin's four displays
   that have no picture in the Pi's RAM. macOS offers all of a monitor's resolutions and refresh rates for them, and starts with the highest rate at
