@@ -6,7 +6,7 @@ Windfall's driver for Intel's Arc B-series (Battlemage, Xe2), made on an Arc Pro
 |---|---|---|
 | The GuC firmware starts, every engine runs jobs | Works | Works |
 | Metal compute (`windfall-metal-test`), llama.cpp | Not made for it | Works |
-| A picture over DisplayPort and HDMI | Right over HDMI; over DisplayPort only the link is checked | Works on both, at 1080p; each is a desktop of its own |
+| A picture over DisplayPort and HDMI | Right over HDMI; over DisplayPort only the link is checked | The desktop is right over HDMI, at 1080p. macOS has one on DisplayPort too, but the monitor kept losing its signal and nobody has seen a picture there yet |
 | A context with its own address space for each program | Works, with the 3D checks | Works |
 | 3D: Mesa's anv and Zink over Windfall's kernel part | 72 of the renderer's 74 checks were right; one has a fix since, one is refused on purpose | Draws the desktop |
 | Sound | The codec plays a tone over DisplayPort; nobody has listened | Plays without an error to the DisplayPort monitor; nobody has listened |
