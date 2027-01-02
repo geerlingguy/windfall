@@ -36,6 +36,7 @@ vector 64,1,1
 streamq4 64,1,1
 streamq6 64,1,1
 streamq8 64,1,1
+waits 256,1,1 --tg 0=12288
 KERNELS
 mapfile -t libs <"$root/mesa.libs"
 llvm=$("${LLVM_CONFIG:-llvm-config}" --libdir)

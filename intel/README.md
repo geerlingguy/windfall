@@ -33,6 +33,7 @@ sudo intel/test-linux.sh outputs ~/intel-out    # the monitors
 sudo intel/test-linux.sh picture ~/intel-out    # a test picture on all of them
 sudo intel/test-linux.sh sound ~/intel-out      # the same, with a quiet tone for the first one that plays sound
 sudo intel/test-linux.sh lend ~/intel-out       # for programs that draw: renderer/test/test_nvidia.sh WORKDIR intel
+WINDFALL_STORM=compute LEND=120 sudo -E intel/test-linux.sh lend ~/intel-out # beside them a job without an end, of small launches: for looking into hangs (shaders.hpp)
 sudo intel/test-linux.sh restore ~/intel-out    # gives it back
 ```
 

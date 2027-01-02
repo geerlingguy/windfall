@@ -646,11 +646,11 @@ struct WorkCard final : GucCard {
             check(v, "a launch's block isn't mapped");
             a[i] = *v;
         }
-        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed), paint = is(code, kPaint), look = is(code, kLook), multiply = is(code, kMultiply);
+        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed), paint = is(code, kPaint), look = is(code, kLook), multiply = is(code, kMultiply), waits = is(code, kWaits);
         const bool vector = is(code, kVector), stream = is(code, kStreamq4) || is(code, kStreamq6) || is(code, kStreamq8);
-        check(paint || look || places || shared || loops || count || priv || matrix || products || speed || multiply || vector || stream || is(code, kNumbers), "a launch's code");
+        check(paint || look || places || shared || loops || count || priv || matrix || products || speed || multiply || vector || stream || waits || is(code, kNumbers), "a launch's code");
         const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
-        check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : multiply ? 1024u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
+        check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : multiply ? 1024u : waits ? 256u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
         uint32_t local[3];
         for (int d = 0; d < 3; d++) {
             const uint32_t left = a[4 + d] - w[10 + d] * full[d];
@@ -670,7 +670,7 @@ struct WorkCard final : GucCard {
         const uint32_t threads = local[0] * local[1] * local[2];
         const bool partial = threads != full[0] * full[1] * full[2];
         check(a[11] == partial && (w[24] & 1023) == (threads + 31) / 32 && w[5] == (threads % 32 ? (1u << threads % 32) - 1 : ~0u), "a launch's threads");
-        check((w[24] >> 16) == (shared ? 0x1001u : multiply ? 0x1009u : 0u) && w[26] == (shared ? 1u : multiply ? 4u : 0u), "a launch's threadgroup memory and barrier");
+        check((w[24] >> 16) == (shared ? 0x1001u : waits ? 0x1005u : multiply ? 0x1009u : 0u) && w[26] == (shared ? 1u : multiply || waits ? 4u : 0u), "a launch's threadgroup memory and barrier");
         check((w[4] >> 26 & 15) == (places ? 15u : paint || look ? 11u : 9u) && !(w[4] & 0x01f80000), "a launch's numbers of threads");
         const auto cell = [&](int slot, uint32_t i) -> uint32_t & {
             uint32_t *v = job((uint64_t(a[17 + slot * 4]) << 32 | a[16 + slot * 4]) + i * 4);
@@ -731,6 +731,8 @@ struct WorkCard final : GucCard {
                     cell(0, (z * a[5] + y) * a[4] + x) = l[0] | l[1] << 5 | l[2] << 10 | g[0] << 15 | g[1] << 20 | g[2] << 25;
                 } else if (shared) {
                     cell(0, x) = (g[0] * 64 + 63 - l[0]) * 5 + 1;
+                } else if (waits) {
+                    cell(0, x) = (g[0] * 256 + 255 - l[0]) * 5 + 1;
                 } else if (loops) {
                     static const int32_t table[] = {3, 1415926, -5, 35897, 932384, -6264, 33832, 795};
                     uint32_t k = 0;

@@ -689,6 +689,8 @@ int lend(const char *path, const char *to) {
         Shared shared(guc, d);
         const Clocks clocks(guc);
         shared.open_contexts(24, facts(guc, id, d, parse_guc(file), bus.id));
+        std::optional<Storm> storm;
+        if (const char *how = getenv("WINDFALL_STORM")) storm.emplace(guc, d, how); // beside the programs (shaders.hpp)
         const Shared::Handoff h = shared.handoff();
         const std::string half = std::string(to) + ".new";
         FILE *f = fopen(half.c_str(), "w");
@@ -698,10 +700,15 @@ int lend(const char *path, const char *to) {
         if (fclose(f) || rename(half.c_str(), to)) fail("can't write %s", to);
         printf("lent: WINDFALL_INTEL_CARD=%s, %u to %u MHz\n", to, clocks.lowest, clocks.highest), fflush(stdout);
         try {
-            while (!interrupted) guc.listen(), bus.delay_us(10000);
+            for (uint32_t i = 0; !interrupted; i++) {
+                guc.listen(), bus.delay_us(10000);
+                if (!storm || i % 100) continue;
+                if (const std::string line = storm->look(); !line.empty() && i % 1000 == 0) printf("%s\n", line.c_str()), fflush(stdout);
+            }
         } catch (const Error &e) {
-            error = std::string(e.what()) + ". " + guc.describe(shared.engine());
+            error = std::string(e.what()) + ". " + guc.describe(storm ? storm->engine() : shared.engine());
         }
+        if (storm) storm->end();
         unlink(to);
         bus.delay_us(100000);
         shared.returned();

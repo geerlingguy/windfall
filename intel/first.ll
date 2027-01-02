@@ -72,6 +72,27 @@ define void @shared(ptr addrspace(1) %b, i32 %i, i32 %l, ptr addrspace(3) %t) {
   ret void
 }
 
+; The same with 256 threads in a threadgroup, which use 12 KiB and wait twice: shared[l * 12] = i * 5 + 1; b[i] = shared[(255 - l) * 12]
+define void @waits(ptr addrspace(1) %b, i32 %i, i32 %l, ptr addrspace(3) %t) {
+  %v0 = mul i32 %i, 5
+  %v = add i32 %v0, 1
+  %l12 = mul i32 %l, 12
+  %lz = zext i32 %l12 to i64
+  %p = getelementptr inbounds i32, ptr addrspace(3) %t, i64 %lz
+  store i32 %v, ptr addrspace(3) %p, align 4
+  call void @air.wg.barrier(i32 2, i32 1)
+  %o = sub i32 255, %l
+  %o12 = mul i32 %o, 12
+  %oz = zext i32 %o12 to i64
+  %q = getelementptr inbounds i32, ptr addrspace(3) %t, i64 %oz
+  %r = load i32, ptr addrspace(3) %q, align 4
+  call void @air.wg.barrier(i32 2, i32 1)
+  %iz = zext i32 %i to i64
+  %w = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %iz
+  store i32 %r, ptr addrspace(1) %w, align 4
+  ret void
+}
+
 ; b[i] = how many steps i + 1 takes to 1, when n becomes n / 2 or 3 * n + 1, and the table's number for i % 8 added. Each
 ; thread of a SIMD-group goes around the loop another number of times
 define void @steps(ptr addrspace(1) %b, i32 %i) {
@@ -397,7 +418,8 @@ define void @look(ptr addrspace(1) %t, ptr addrspace(1) %b, <3 x i32> %at) {
   ret void
 }
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !30, !31}
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !30, !31, !39}
+!39 = !{ptr @waits, !0, !13}
 !30 = !{ptr @paint, !0, !32}
 !31 = !{ptr @look, !0, !33}
 !32 = !{!34, !36}

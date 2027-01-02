@@ -37,8 +37,8 @@ extern "C" void multiply(device char * b, uint3 g, uint t, uint s, uint l) {{
 
 def vectors(metal):
     """Matrix times vector: first the same 1024 rows times the first 1024 numbers, then rows of 4096 weights from the second buffer, for the speed"""
-    text = between(metal, "// Matrix times vector for", "constant short FC_nv_nsg") + between(metal, "template<typename row_t, int steps>", "typedef decltype(kernel_mul_mv_windfall").replace("constant ggml_metal_kargs_mul_mv &", "const ggml_metal_kargs_mul_mv &").replace(" [[threadgroup(0)]]", "").replace("threadgroup float parts[", "static threadgroup float parts[")
-    text = "#define NV_SPLIT 16\nstatic constexpr bool FC_nv_split = false; static constexpr short FC_nv_nsg = 2, FC_nv_ne12 = 1, FC_nv_r2 = 1, FC_nv_r3 = 1;\n" + text
+    text = between(metal, "// Matrix times vector for", "constant short FC_nv_nsg") + between(metal, "template<typename row_t, int steps, bool wide>", "typedef decltype(kernel_mul_mv_windfall").replace("constant ggml_metal_kargs_mul_mv &", "const ggml_metal_kargs_mul_mv &").replace(" [[threadgroup(0)]]", "").replace("threadgroup float parts[", "static threadgroup float parts[").replace("threadgroup float pieces[", "static threadgroup float pieces[")
+    text = "#define NV_MAX_NSG 16\nstatic constexpr bool FC_nv_split = false; static constexpr short FC_nv_nsg = 2, FC_nv_ne12 = 1, FC_nv_r2 = 1, FC_nv_r3 = 1;\n" + text
     for name, kind, steps, length, size in VECTORS:
         weights = "b + (2 << 20)" if name == "vector" else "w"
         # The third dimension is always 0, but the compiler doesn't know that, as it doesn't know llama.cpp's sizes
@@ -46,7 +46,7 @@ def vectors(metal):
 extern "C" void {name}(device char * b, device char * w, uint3 g, uint t, uint s, uint l) {{
     const ggml_metal_kargs_mul_mv args = {{.ne00 = int({length} + 256*g.z), .ne01 = {"1024" if name == "vector" else "1 << 30"}, .nb01 = {size} + 16*g.z, .ne0 = 1 << 20, .ne1 = 1}};
     g.y = g.z = 0;
-    kernel_mul_mv_windfall<nv_row_{kind}, {steps}>(args, {weights}, b + (3 << 20), b, nullptr, g, l, s);
+    kernel_mul_mv_windfall<nv_row_{kind}, {steps}, false>(args, {weights}, b + (3 << 20), b, nullptr, g, l, s);
 }}
 '''
     return text

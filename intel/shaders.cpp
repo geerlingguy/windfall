@@ -207,6 +207,7 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
             test("places", kPlaces, {32, 16, 8}, 32 * 16 * 8, places(32, 16));
             test("places with partial threadgroups", kPlaces, {37, 23, 11}, 37 * 23 * 11, places(37, 23)); // eight launches
             test("threadgroup memory", kShared, {8192, 1, 1}, 8192, [](uint32_t i) { return (i / 64 * 64 + 63 - i % 64) * 5 + 1; });
+            test("waiting twice", kWaits, {8192, 1, 1}, 8192, [](uint32_t i) { return (i / 256 * 256 + 255 - i % 256) * 5 + 1; });
             test("loops", kSteps, {8192, 1, 1}, 8192, steps);
             test("counting", kCount, {4096, 1, 1}, 4097, [](uint32_t i) { return i ? std::bit_cast<uint32_t>(float(i - 1) * 0.5f + 1.25f) : kUntouched + 4096; });
             test("scratch memory", kPrivate, {65536, 1, 1}, 65536, scrambled); // enough for every thread of the card
@@ -291,6 +292,111 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
         }
     }
     return lines;
+}
+
+Storm::Storm(Guc &guc, const Details &details, const char *how) : guc_(guc), moved_(guc.bus().now_us()), hz_(details.clock) {
+    const auto is = [&](const char *word) { return strstr(how, word) != nullptr; };
+    const Engine *engine = nullptr;
+    for (const Engine &e : guc.engines())
+        if (!engine && e.kind == (is("compute") ? 4u : 0u)) engine = &e;
+    if (!engine) fail("no such engine");
+    constexpr uint32_t kCode = 4096, kArgs = 16 << 10, kCommands = 32 << 10, kTimes = 60 << 10, kOut = 64 << 10, kAll = 1 << 20;
+    memory_ = guc.take(kAll);
+    space_ = std::make_unique<Space>(guc);
+    space_->map(kHeap, Guc::kVram + memory_, kAll, Space::kCached);
+    queue_ = std::make_unique<Queue>(guc, *engine, 2, *space_); // Shared has 1
+    const uint32_t perCore = details.unitsPerCore * kThreadsPerUnit;
+    for (uint32_t i = 0; i < kAll; i += 4) guc.set_word(memory_ + i, 0);
+    // at 0 the heap of states, which these kernels don't use
+    paco_header h[3];
+    const uint32_t *const files[] = {kWaits, kShared, kNumbers};
+    uint32_t code[3], end = kCode;
+    for (int k = 0; k < 3; k++) {
+        memcpy(&h[k], files[k], sizeof h[k]);
+        code[k] = end;
+        for (uint32_t i = 0; i < h[k].code_dw; i++) guc.set_word(memory_ + end + i * 4, files[k][sizeof h[k] / 4 + i]);
+        end += (h[k].code_dw * 4 + 1024 + 63) & ~63u; // the engines read ahead
+        if (end > kArgs) fail("too much code");
+    }
+    uint32_t at = kCommands, block = kArgs;
+    const auto add = [&](const uint32_t *w, uint32_t n) { for (uint32_t i = 0; i < n; i++) guc.set_word(memory_ + at, w[i]), at += 4; };
+    const auto time = [&](uint32_t where) {
+        uint32_t w[PACO_XE2_WAIT_DWORDS];
+        paco_xe2_wait(w);
+        add(w, PACO_XE2_WAIT_DWORDS);
+        w[1] |= 3u << 14 | 1u << 7;
+        w[2] = uint32_t(kHeap + where), w[3] = uint32_t((kHeap + where) >> 32);
+        add(w, PACO_XE2_WAIT_DWORDS);
+    };
+    uint32_t w[PACO_XE2_SETUP_DWORDS];
+    paco_xe2_setup(w, kHeap, kHeap, 0, perCore * details.computeCores, PACO_XE2_CACHED);
+    time(kTimes);
+    add(w, PACO_XE2_SETUP_DWORDS);
+    // kernel and threadgroups, in the order of the jobs that hung
+    constexpr uint32_t kLaunches[][2] = {{1, 16}, {0, 4}, {0, 9}, {2, 1}, {2, 1}, {1, 256}, {1, 16}, {2, 1}, {0, 32}, {2, 32}, {1, 1}, {0, 1}, {1, 256}, {2, 4}, {0, 9}, {1, 512}};
+    uint32_t limit = ~0u;
+    for (const auto &[which, groups] : kLaunches) {
+        if (is("still")) break;
+        const uint32_t k = is("plain") ? 2 : which;
+        if (is("limits") && limit != (k == 2 ? 0u : 2u)) { // Max 8 threads, Max 32 behind depth tests: 8 is the most that one of these has
+            limit = k == 2 ? 0 : 2;
+            const uint32_t mode[] = {3u << 29 | 1u << 24 | 5u << 16 | 1, (7u << 7 | 3u << 3 | 7u) << 16 | limit << 7 | (limit ? 1u << 3 : 0), 0xffffu << 16 | 1u << 6};
+            uint32_t wait[PACO_XE2_WAIT_DWORDS];
+            paco_xe2_wait(wait);
+            add(wait, PACO_XE2_WAIT_DWORDS);
+            add(mode, 3);
+        }
+        const paco_xe2_grid g = {{groups, 1, 1}, {}};
+        const paco_xe2_launch l = paco_xe2_part(&g, &h[k], 0);
+        const paco_nv_args a = paco_xe2_args(&g, &l, &h[k], kHeap + code[k]);
+        uint32_t words[64] = {}, walker[PACO_XE2_WALKER_DWORDS], next[PACO_XE2_WAIT_DWORDS];
+        const uint32_t table[] = {uint32_t(kHeap + kOut), uint32_t(kHeap >> 32), kAll - kOut, 0};
+        memcpy(words, &a, sizeof a);
+        memcpy(words + sizeof a / 4, table, sizeof table);
+        for (uint32_t i = 0; i < std::size(words); i++) guc.set_word(memory_ + block + i * 4, words[i]);
+        paco_xe2_walker(walker, &h[k], &l, code[k], kHeap + block, perCore, PACO_XE2_CACHED);
+        if (is("progress")) walker[24] |= 1u << 13;
+        if (is("alone") && h[k].lds_bytes) walker[26] = paco_xe2_shared_room(h[k].lds_bytes, perCore * 32, perCore);
+        add(walker, PACO_XE2_WALKER_DWORDS);
+        paco_xe2_next(next);
+        if (!is("free")) add(next, PACO_XE2_WAIT_DWORDS);
+        block += 256;
+    }
+    time(kTimes + 8);
+    jump_ = at;
+    const uint32_t again[] = {0x31u << 23 | 1u << 8 | 1u, uint32_t(kHeap + kCommands), uint32_t((kHeap + kCommands) >> 32), 0xau << 23, 0}; // MI_BATCH_BUFFER_START, and its end
+    add(again, std::size(again));
+    if (at + Queue::kAhead > kTimes) fail("too many commands");
+    guc.word(at - 4);
+    queue_->submit(kHeap + kCommands);
+}
+
+std::string Storm::look() {
+    const auto time = [&](uint32_t i) { return uint64_t(guc_.word(memory_ + (60 << 10) + i * 8 + 4)) << 32 | guc_.word(memory_ + (60 << 10) + i * 8); };
+    const uint64_t is = time(1), now = guc_.bus().now_us();
+    if (is != last_) {
+        const uint64_t since = now - moved_, before = time(0);
+        last_ = is, moved_ = now, rounds_++;
+        char t[120];
+        snprintf(t, sizeof t, "storm: goes on, seen %llu times, %llu us since the last look, a round of %.0f us", (unsigned long long)rounds_, (unsigned long long)since,
+                 is > before ? double(is - before) * 1e6 / double(hz_) : 0.0);
+        return t;
+    }
+    if (now - moved_ > 2000000) {
+        Bus &bus = guc_.bus();
+        const uint32_t base = engine().base;
+        const uint64_t at = bus.rd32(base + 0x74) | uint64_t(bus.rd32(base + 0x5c)) << 32;
+        uint32_t walkers = 0;
+        for (uint64_t p = kHeap + (32 << 10); p < at && p < kHeap + (60 << 10); p += 4) walkers += guc_.word(memory_ + uint32_t(p - kHeap)) == 0x72080026;
+        fail("the storm stands still at 0x%llx, behind launch %u of its round, command 0x%08x, INSTDONE 0x%08x, SC_INSTDONE 0x%08x", (unsigned long long)at, walkers, bus.rd32(base + 0x68), bus.rd32(base + 0x6c),
+             bus.rd32(0x7100));
+    }
+    return {};
+}
+
+void Storm::end() {
+    guc_.set_word(memory_ + jump_, 0xau << 23); // MI_BATCH_BUFFER_END
+    guc_.word(memory_ + jump_);
 }
 
 } // namespace windfall::intel
