@@ -178,6 +178,8 @@ compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_
    if (tables)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, read_tables, nir_metadata_control_flow, (void *)&tables);
    s->info.min_subgroup_size = s->info.max_subgroup_size = s->info.api_subgroup_size = 32;
+   s->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_PRESERVE_FP16; /* as on Apple's GPUs: the scales of Q4_K weights are that small */
+   s->info.bit_sizes_float |= 16; /* Jay asks that, and nothing has set it for a compute kernel */
    brw_preprocess_nir(c->brw, s, &(struct brw_nir_compiler_opts){0});
    const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);

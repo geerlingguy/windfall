@@ -597,6 +597,31 @@ static void small_upload_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     check(!early, [NSString stringWithFormat:@"a small upload completes after the work before it (%lu of 10 too early)", (unsigned long)early]);
 }
 
+/* Halves below 2^-14, as the scales of Q4_K weights are in language models: doubled, and as the result of a division */
+static void small_half_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void small(device const half *in [[buffer(0)]], device half2 *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+        "    out[i] = half2(in[i] * 2.0h, in[i * 2] / 2.0h); }\n";
+    enum { kCount = 1024 };
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    id<MTLComputePipelineState> p = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"small"] error:&err] : nil;
+    id<MTLBuffer> in = [dev newBufferWithLength:kCount * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:kCount * 4 options:MTLResourceStorageModeShared];
+    for (uint32_t i = 0; i < kCount * 2; ++i) ((uint16_t *)in.contents)[i] = (uint16_t)i;
+    const BOOL ran = p && run_compute(q, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:p];
+        [e setBuffer:in offset:0 atIndex:0];
+        [e setBuffer:out offset:0 atIndex:1];
+        [e dispatchThreads:MTLSizeMake(kCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    });
+    uint32_t doubled = 0, halved = 0;
+    const uint16_t *v = out.contents;
+    for (uint32_t i = 0; i < kCount; ++i) doubled += v[i * 2] != i * 2, halved += v[i * 2 + 1] != i;
+    check(ran && !(doubled | halved), [NSString stringWithFormat:@"the smallest halves (of %u: %u doubled, %u halved wrong)%s", kCount, doubled, halved,
+                                                                 p ? "" : err.description.UTF8String]);
+}
+
 static void bfloat_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     static NSString *const src = @"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void bf(device const bfloat *in [[buffer(0)]], device uint *b [[buffer(1)]], device bfloat4 *four [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
@@ -3113,6 +3138,7 @@ int main(int argc, char **argv) {
             odd_integer_checks(dev, q);
             turned_order_checks(dev, q);
             constant_table_checks(dev, q);
+            small_half_checks(dev, q);
             bfloat_checks(dev, q);
             wave_matmul_checks(dev, q);
             warp_matmul_checks(dev, q);
