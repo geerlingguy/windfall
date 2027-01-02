@@ -34,6 +34,8 @@ extern void dispatch_after(uint64_t when, id queue, void (^block)(void));
 extern id dispatch_data_create(const void *p, size_t n, id queue, id destructor);
 extern void *IOSurfaceCreate(id properties);
 extern uint32_t IOSurfaceGetPixelFormat(void *surface);
+extern BOOL IOSurfaceIsInUse(void *surface);
+extern long CFGetRetainCount(const void *o);
 extern void *IOSurfaceCopyValue(void *surface, void *key);
 extern void IOSurfaceSetValue(void *surface, void *key, void *value);
 extern void IOSurfaceRemoveValue(void *surface, void *key);
@@ -2567,7 +2569,8 @@ static void app_tell(MalumAppCommands *cb, struct app_handlers *l) {
 }
 /* WebGL canvases. WebKit gives a canvas's surface to WindowServer without a drawable, and bringing 4 MB of each frame back cost the
  * Pi 5 0.2 s and more. So they stay on the card like a game's frames. ANGLE makes a new texture of the surface for each frame: it gets the
- * one that the card has. Other readers of the surface: our own textures of it ask for the texels (app_canvas_back), and the rest
+ * one that the card has. While WindowServer still shows the last few surfaces, WebKit lets go of them and makes new ones: those get
+ * the texture of one that nobody has any more. Other readers of the surface: our own textures of it ask for the texels (app_canvas_back), and the rest
  * find them there once the canvases have been still for a moment (app_canvas_look). */
 #define APP_CANVAS_LOOK 150000000ll  /* ns */
 #define APP_CANVAS_STILL 0.4         /* s without a new frame of any canvas ... */
@@ -2595,6 +2598,10 @@ static void app_canvas_bring(MalumAppTexture *t) {
         if (app_run((const uint8_t *)&m, sizeof m, err, sizeof err, NULL, 0)) { app_log("app: a canvas that did not come back: %s", err); break; }
     }
     app_show(t, MA_SHOW_BACK); /* they are in our memory now: into the surface, and no frame for the desktop any more */
+}
+/* WebKit has let go of its surface and no program shows it: nobody will read it. With gCanvases.lock or taken out of it */
+static int app_canvas_left(MalumAppTexture *t) {
+    return t->_kept && [t retainCount] == 1 && CFGetRetainCount(t->_surface) == 1 && !IOSurfaceIsInUse(t->_surface);
 }
 static void app_canvas_back(void *surface) {
     if (!__atomic_load_n(&gCanvases.n, __ATOMIC_ACQUIRE)) return;
@@ -2629,7 +2636,8 @@ static void app_canvas_look(void) {
                 return;
             }
             const int mine = app_canvas_lock(t);
-            if (!__atomic_load_n(&t->_inList, __ATOMIC_ACQUIRE)) app_canvas_bring(t); /* not drawn to again meanwhile */
+            if (app_canvas_left(t)) IOSurfaceRemoveValue(t->_surface, app_frame_key()), t->_kept = 0;
+            else if (!__atomic_load_n(&t->_inList, __ATOMIC_ACQUIRE)) app_canvas_bring(t); /* not drawn to again meanwhile */
             app_canvas_unlock(t, mine);
             [t release];
         }
@@ -2651,14 +2659,31 @@ static void app_canvas_shown(MalumAppTexture *t) {
     os_unfair_lock_unlock(&gCanvases.lock);
     if (look) app_canvas_look();
 }
-/* the texture that an earlier frame of this surface was drawn with, retained, or nil */
+/* a texture that the card has already, for a canvas's surface: retained, or nil */
 static MalumAppTexture *app_canvas_find(void *surface, NSUInteger plane, id desc) {
     if (!__atomic_load_n(&gCanvases.n, __ATOMIC_ACQUIRE)) return nil;
-    const uint32_t id = IOSurfaceGetID(surface), sw = (uint32_t)app_u(desc, "swizzle", 0);
+    const uint32_t number = IOSurfaceGetID(surface), sw = (uint32_t)app_u(desc, "swizzle", 0);
     const NSUInteger pf = app_u(desc, "pixelFormat", 0), w = app_u(desc, "width", 0), h = app_u(desc, "height", 0), usage = app_u(desc, "usage", 1);
+    if (plane || IOSurfaceGetPlaneCount(surface)) return nil;
+    const size_t stride = IOSurfaceGetBytesPerRow(surface);
+    MalumAppTexture *left = nil, *t;
     os_unfair_lock_lock(&gCanvases.lock);
-    MalumAppTexture *t = gCanvases.first;
-    while (t && !(IOSurfaceGetID(t->_surface) == id && t->_plane == plane && t->_pf == pf && t->_w == w && t->_h == h && t->_usage == usage && t->_asked == sw)) t = t->_nextCanvas;
+    for (t = gCanvases.first; t; t = t->_nextCanvas) {
+        if (t->_pf != pf || t->_w != w || t->_h != h || t->_usage != usage || t->_asked != sw || t->_stride != stride) continue;
+        if (IOSurfaceGetID(t->_surface) == number) break;
+        if (!left && app_canvas_left(t)) left = t;
+    }
+    if (!t && left) {
+        t = left;
+        IOSurfaceRemoveValue(t->_surface, app_frame_key());
+        CFRelease(t->_surface);
+        t->_surface = CFRetain(surface);
+        /* a new surface is empty, and the old picture may be another site's */
+        struct ma_pass m = {{MA_PASS, sizeof m}};
+        for (int i = 0; i < 8; i++) m.color[i].tex = i ? 0 : t->_id;
+        m.color[0].clear = 1, m.colors = 1;
+        app_setup(&m, sizeof m);
+    }
     [t retain];
     os_unfair_lock_unlock(&gCanvases.lock);
     return t;

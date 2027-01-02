@@ -191,6 +191,7 @@ exports:
   - targets: [ arm64-macos, arm64e-macos ]
     symbols:
       - _CFRetain
+      - _CFGetRetainCount
       - _CFRelease
 ...
 """,
@@ -243,6 +244,7 @@ exports:
       - _IOSurfaceLookupFromMachPort
       - _IOSurfaceGetSeed
       - _IOSurfaceGetUseCount
+      - _IOSurfaceIsInUse
       - _IOSurfaceLock
       - _IOSurfaceUnlock
       - _IOSurfaceGetBaseAddress
