@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// GFX9 bring-up for windfall-amdgpu: Vega 10 (RX Vega 56 and 64) from cold to a compute shader. Everything the start
+// GFX9 bring-up for windfall-amdgpu: Vega 10 (RX Vega 56 and 64) from cold to a Metal kernel. Everything the start
 // touches lives in VRAM: no bus mastering, no interrupts.
 #include "gfx8.hpp"
 
@@ -35,6 +35,10 @@ int gfx9_firmware_check(const char *fwDir);
 // posted card whose PSP has not been started since its last reset. A start that fails ends with the engine halted.
 // pm: registers and limits for power management, null: none. Returns 0 when all pass.
 int gfx9_ring_test(const Bus &bus, const char *fwDir, const Gfx9Vbios &vbios, const windfall_pm_host *pm);
+// Checks the PACO file, starts the card as gfx9_ring_test does and runs the kernel with its checks (gfx_client_run_kernel)
+// in VMID 1. A kernel that hangs ends like a failed start. Returns 0 when all pass.
+int gfx9_run_kernel(const Bus &bus, const char *fwDir, const Gfx9Vbios &vbios, const windfall_pm_host *pm, const char *path,
+                    const char *check);
 // Prints clocks, temperatures, fan and power (vega10_pm_clocks), and waits for a start that is still at work.
 int gfx9_clocks(const Gfx9Vbios &vbios, const windfall_pm_host *pm, int sclkMHz, int mclkMHz);
 

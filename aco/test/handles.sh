@@ -42,6 +42,7 @@ for gfx in ${NVIDIA[@]+"${NVIDIA[@]}"}; do
     check "$gfx" listed 'buffers 0x2, writes 0x2$' 1 'tex\.2d.* bindless ' 1
     check "$gfx" ask "$MEMORY" 1 'tld.* bindless ' 1
 done
+check 9 pick 'not supported on GFX9 yet' 1
 for gfx in "${AMD[@]}" ${NVIDIA[@]+"${NVIDIA[@]}"}; do
     check "$gfx" write "writing a texture from an argument buffer isn't supported yet" 1
     check "$gfx" cube 'unfiltered reads of a cube texture from an argument buffer' 1

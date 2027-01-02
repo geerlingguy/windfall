@@ -11,7 +11,7 @@ OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 python3 "$HERE/builtins.py" "$OUT/b.ll" "$HERE/textures.ll" > "$OUT/names"
 "$BIN/llvm-as" "$OUT/b.ll" -o "$OUT/b.air"
-FAMILIES=(8 12)
+FAMILIES=(8 9 12)
 if grep -q /libnak.a "$ROOT/mesa.libs"; then FAMILIES+=(sm86); fi
 FAILED=0
 for gfx in "${FAMILIES[@]}"; do

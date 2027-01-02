@@ -250,6 +250,7 @@ enum : uint32_t {
     PACKET3_CONTEXT_CONTROL = 0x28,
     PACKET3_WRITE_DATA = 0x37,
     PACKET3_EVENT_WRITE_EOP = 0x47,
+    PACKET3_ACQUIRE_MEM = 0x58,
     PACKET3_SET_UCONFIG_REG = 0x79,
     PACKET3_DISPATCH_DIRECT = 0x15,
     PACKET3_SURFACE_SYNC = 0x43,
@@ -1010,6 +1011,9 @@ void emit_mem_sync(Ring &ring) {
     ring.emit(0x0a);       // poll interval
 }
 
+void emit_gfx9_sync(Ring &ring) { // gfx_v9_0_emit_mem_sync; the bits are GFX8's
+    for (uint32_t v : {packet3(PACKET3_ACQUIRE_MEM, 5), kCoherAll, 0xffffffffu, 0xffffffu, 0u, 0u, 0x0au}) ring.emit(v);
+}
 
 void emit_fence(Ring &ring, uint64_t addr, uint32_t seq) { // gfx_v8_0_ring_emit_fence_gfx
     ring.emit(packet3(PACKET3_EVENT_WRITE_EOP, 4));
@@ -1499,7 +1503,8 @@ struct Kernel {
 };
 
 bool load_paco(const char *path, Kernel &k, const Bus &bus) {
-    const uint32_t gfx = bus.gfx12 ? PACO_GFX12 : bus.navi33 ? PACO_NAVI33 : bus.gfx11 ? PACO_GFX11 : bus.gfx10_1 ? PACO_GFX10_1 : bus.gfx10 ? PACO_GFX10 : PACO_GFX8;
+    const uint32_t gfx = bus.gfx12 ? PACO_GFX12 : bus.navi33 ? PACO_NAVI33 : bus.gfx11 ? PACO_GFX11 : bus.gfx10_1 ? PACO_GFX10_1 : bus.gfx10 ? PACO_GFX10 :
+                         bus.gfx9 ? PACO_GFX9 : PACO_GFX8;
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
@@ -1512,8 +1517,8 @@ bool load_paco(const char *path, Kernel &k, const Bus &bus) {
         ok = fread(k.code.data(), 4, k.code.size(), f) == k.code.size();
     }
     fclose(f);
-    if (ok && k.h.texture_mask) {
-        fprintf(stderr, "%s: uses textures, which only the Metal plug-in can bind\n", path);
+    if (ok && (k.h.texture_mask || k.h.sampler_mask)) {
+        fprintf(stderr, "%s: uses textures or samplers, which only the Metal plug-in can bind\n", path);
         ok = false;
     } else if (!ok) {
         fprintf(stderr, "%s: not a windfall-aco kernel (version %u)\n", path, PACO_VERSION);
@@ -1522,6 +1527,9 @@ bool load_paco(const char *path, Kernel &k, const Bus &bus) {
         ok = false;
     } else if ((k.h.user_sgprs & ~PACO_WAVE32) != PACO_USER_SGPRS || k.h.scratch_bytes_per_wave || k.h.lds_bytes > 32768) {
         fprintf(stderr, "%s: needs scratch, more threadgroup memory or another ABI than run-kernel provides\n", path);
+        ok = false;
+    } else if (!k.h.local[0] || !k.h.local[1] || !k.h.local[2] || (k.h.user_sgprs & PACO_WAVE32 && !bus.gfx10)) {
+        fprintf(stderr, "%s: has no threadgroup size, or waves of 32, which this GPU doesn't have\n", path);
         ok = false;
     }
     return ok;
@@ -1533,6 +1541,7 @@ struct Runner {
     const Kernel &k;
     uint32_t seq = 0x7E570000;
     uint64_t tableOffset = kTableOffset;
+    bool over = false; // Vega 10: a kernel hung and the card has been stopped. Nothing may touch it any more
 
     void bind(uint32_t slot, uint64_t offset, uint32_t size) const {
         const uint64_t a = g.mc(offset);
@@ -1564,6 +1573,8 @@ struct Runner {
             uint32_t sync[WF10_PACKET_DWORDS];
             for (unsigned i = 0, n = wf10_acquire(sync, 1); i < n; ++i) ring.emit(sync[i]);
             set_sh_regs(ring, WF10_COMPUTE_PGM_RSRC3, {0});
+        } else if (g.bus.gfx9) {
+            emit_gfx9_sync(ring);
         } else {
             emit_mem_sync(ring);
         }
@@ -1585,6 +1596,7 @@ struct Runner {
             ring.wptr = 0;
             const bool ok = done && g.bus.wait(g.bus.cookie, done);
             if (!ok) printf("  %s failed\n", done ? "waiting for the fence" : "SUBMIT");
+            over = !ok && g.bus.gfx9;
             return ok;
         }
         const uint64_t fence = g.mc(kWritebackOffset + kFenceSlot);
@@ -1644,6 +1656,7 @@ int check_fill_buffer(Runner &r, bool isolate) {
         const uint32_t seenP[3] = {p[0], p[1], p[2]}, seenW = *r.g.cpu(kBufferOffset);
         const uint32_t threads = (c.first + c.length + 3) / 4;
         const bool ran = r.dispatch(threads);
+        if (r.over) return failures + 1;
         const uint64_t lo = 4ull * c.word + c.first, hi = lo + c.length;
         uint32_t wrong = 0;
         uint64_t firstBad = 0, lastBad = 0;
@@ -1697,6 +1710,7 @@ int check_copy_bytes(Runner &r, bool isolate) {
         r.bind(1, kBufferOffset + kSpan + (c.from & ~3u), kSpan - (c.from & ~3u));
         r.bind(2, params, sizeof p);
         const bool ran = r.dispatch(threads);
+        if (r.over) return failures + 1;
         uint32_t wrong = 0;
         uint64_t firstBad = 0;
         for (uint64_t i = 0; i < kSpan; ++i) {
@@ -1748,6 +1762,16 @@ int gfx_run_kernel(const Bus &bus, const char *fwDir, const char *chip, bool dir
     Ring ring{g};
     if (!bring_up(g, ring, fwDir, chip, direct)) return 1;
     return run_checks(g, ring, k, *c);
+}
+
+bool gfx_client_takes_kernel(const Bus &bus, const char *path, const char *check) {
+    const Check *c = find_check(check);
+    Kernel k;
+    if (!c || !load_paco(path, k, bus) || !suits(*c, k, path)) return false;
+    if (bus.vramSize >= bus.area + kAreaSize) return true;
+    fprintf(stderr, "The VRAM BAR is too small for a kernel (%llu MiB, %llu needed)\n", (unsigned long long)bus.vramSize >> 20,
+            (unsigned long long)(bus.area + kAreaSize) >> 20);
+    return false;
 }
 
 int gfx_client_run_kernel(const Bus &bus, const char *path, const char *check) {
@@ -1874,16 +1898,19 @@ int run_checks(Gpu &g, Ring &ring, const Kernel &k, const Check &check) {
     // Pass 1 reuses one binding table and parameter block, so it fails if a
     // GPU cache keeps an earlier case's values; pass 2 gives every case its own.
     printf("\n===== Results =====\n");
-    int failures = g.bus.gfx10 ? 0 : atomic_probe(r); // the probes are GFX8 code
+    const bool gfx8 = !g.bus.gfx10 && !g.bus.gfx9;
+    int failures = gfx8 ? atomic_probe(r) : 0; // the probes are GFX8 code
     printf("%s, pass 1 (one binding table, rewritten for every case):\n", check.title);
     failures += check.run(r, false);
+    if (r.over) return printf("\nRESULT: the kernel hung. No more cases are run\n"), 1;
     // Clear the per-case slots first, so values left by an earlier run cannot
     // pass for ones written now.
     for (uint64_t off = kTableOffset; off < kParamOffset + 4096; off += 4) *g.cpu(off) = 0xFFFFFFFF;
     g.publish();
     printf("%s, pass 2 (a fresh binding table and parameters for every case):\n", check.title);
     failures += check.run(r, true);
-    if (!g.bus.gfx10) {
+    if (r.over) return printf("\nRESULT: the kernel hung. No more cases are run\n"), 1;
+    if (gfx8) {
         printf("Atomic with a return value (last, since a lost return hangs the GPU):\n");
         failures += !atomic_probe_once(r, "add with GLC", true);
     }

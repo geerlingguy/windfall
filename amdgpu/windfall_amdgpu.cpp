@@ -3853,7 +3853,7 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 
 // Vega 10: posting, the state of its blocks, and the graphics engine's first tests (gfx9.cpp).
 int run_vega10(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const windfall_pm_host &pm, bool noPm,
-               int sclkMHz, int mclkMHz) {
+               int sclkMHz, int mclkMHz, const char *path, const char *check) {
     const windfall::amdgpu::Bus bus = navi_bus(dev);
     const Rom rom{dev.rom};
     uint16_t at = 0;
@@ -3870,8 +3870,9 @@ int run_vega10(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     }
     if (cmd == "gfx-status") return windfall::amdgpu::gfx9_status(bus, vbios);
     if (cmd == "gfx-test") return windfall::amdgpu::gfx9_ring_test(bus, fwDir, vbios, noPm ? nullptr : &pm);
+    if (cmd == "run-kernel") return windfall::amdgpu::gfx9_run_kernel(bus, fwDir, vbios, noPm ? nullptr : &pm, path, check);
     if (cmd == "clocks") return windfall::amdgpu::gfx9_clocks(vbios, &pm, sclkMHz, mclkMHz);
-    if (cmd != "post") die("'%s' does not support Vega 10 yet (only info, regs, post, gfx-status, gfx-test and clocks)", cmd.c_str());
+    if (cmd != "post") die("'%s' does not support Vega 10 yet (only info, regs, post, gfx-status, gfx-test, run-kernel and clocks)", cmd.c_str());
     return windfall::amdgpu::gfx9_post(bus, vbios, [&] {
         const int r = atom::asic_init(ctx);
         printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x\n", r ? "failed" : "finished", r, atom::tables_run(ctx),
@@ -4492,7 +4493,7 @@ int main(int argc, char **argv) {
     if (vega10) {
         windfall_pm_host pm = pm_host(dev, ctx, 2048); // two stacks of HBM2
         limit(pm);
-        const int r = run_vega10(dev, ctx, cmd, fwDir, pm, noPm, sclkSet ? int(sclkMHz) : -1, naviMclk);
+        const int r = run_vega10(dev, ctx, cmd, fwDir, pm, noPm, sclkSet ? int(sclkMHz) : -1, naviMclk, video.path, check);
         atom::destroy(ctx);
         return r;
     }
