@@ -202,12 +202,6 @@ void memory() {
     check(t.call(&one, WF_SEL_INFO, {}, out, 6) == kBadArgument && t.call(&one, WF_SEL_ALLOC, {}, out, 1) == kBadArgument, "too few values");
     check(t.call(&one, WF_SEL_MIRROR, {0, 0, 0, 0}) == kUnsupported && t.call(&one, 99, {}) == kUnsupported, "other hosts' selectors");
     check(t.call(&one, WF_SEL_HANDOFF, t.start()) == kSuccess && !t.a->blockCount, "a new HANDOFF forgets them all");
-    std::vector<uint64_t> in = t.start(WF_HANDOFF_NAVI33);
-    in.push_back(32 * kMiB), in.push_back(kMiB);
-    check(t.call(&one, WF_SEL_HANDOFF, in) == kSuccess && t.call(&one, WF_SEL_ALLOC, {28 * kMiB, WF_ALLOC_HIGH}, &a, 1) == kSuccess && a == 4 * kMiB &&
-              t.call(&one, WF_SEL_ALLOC, {kMiB, WF_ALLOC_HIGH}, &b, 1) == kSuccess && b == 33 * kMiB, "nobody gets the firmware's memory");
-    client_closed(*t.a, &one);
-    check(t.a->blockCount == 1, "also once its neighbors are free");
 }
 
 // The Mac sleeps, or the card is reset

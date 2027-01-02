@@ -654,8 +654,8 @@ void hand_off(const windfall::amdgpu::Handoff &h) {
     const io_connect_t conn = open_accelerator();
     const uint64_t in[16] = {h.ringOffset, h.ringDwords, h.wptr, h.fenceOffset, h.fence, h.fbMc, h.clientOffset,
                              h.clientBytes, h.gfx, h.rptrReg, h.wptrReg, h.hdpFlushReg, h.hdpInvalidateReg, h.vramMiB,
-                             h.kept ? h.keptOffset : h.queuesOffset, h.kept ? h.kept : h.queues};
-    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.queues || h.kept ? 16 : h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
+                             h.queuesOffset, h.queues};
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, WF_SEL_HANDOFF, in, h.queues ? 16 : h.gfx >= 10 ? 14 : 8, nullptr, nullptr);
     IOServiceClose(conn);
     if (kr != KERN_SUCCESS) die("HANDOFF failed (0x%x)", kr);
 }

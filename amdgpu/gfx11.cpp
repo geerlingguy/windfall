@@ -127,7 +127,7 @@ constexpr uint64_t kMqd = 180 * kMiB, kMqdBytes = 0x2000; // the graphics queue'
 constexpr uint64_t kSdma = 181 * kMiB, kSdmaBytes = 0x2000; // for each of the two: a 4 KiB ring, read pointer, test word
 constexpr uint64_t kWorkEnd = 224 * kMiB;
 // The PSP's own memory, this far below the top, maybe past the BAR. The TOC gives its size: 167 MiB on a W7700, 19 MiB on
-// an RX 7600, whose 8 GiB it shouldn't cut in two. Above it stay the kernel's kTopReserve and the VBIOS's memory.
+// an RX 7600, which has less to spare: clients get nothing from here up. The VBIOS's memory is above it.
 constexpr uint64_t kTmrFromEnd = (NAVI33 ? 64 : 512) * kMiB, kTmrMost = (NAVI33 ? 40 : 256) * kMiB;
 
 constexpr uint32_t kPspRingBytes = 0x1000;
@@ -182,7 +182,6 @@ struct Gpu : Card {
         return vr(off);
     }
     uint64_t tmr() const { return memBytes - kTmrFromEnd; }
-    uint32_t tmrBytes = 0;
     bool psp_runs() const { return rd(REG(MP0, MP0_SMN_C2PMSG_81)) != 0; }
 };
 
@@ -746,7 +745,6 @@ bool load_all_firmware(Gpu &g, const Firmware &fw) {
     if (!psp_command(g, "TOC", cmd, &tmr)) return false;
     printf("  the PSP wants %u KiB for its trusted memory\n", tmr >> 10);
     if (!tmr || tmr > kTmrMost) return false;
-    g.tmrBytes = (tmr + 0xffff) & ~0xffffu;
 
     // Before the SMU here: 13.0.10 has no pmfw_centralized_cstate_management
     cmd = {};
@@ -1431,12 +1429,12 @@ int gfx11_init(const Bus &bus, const char *fwDir, const Gfx10Vbios &vbios, const
         return 1;
     }
     const uint64_t clientEnd = std::min(bus.vramSize, g.tmr()); // this high the firmware's own memory at the top is far
+    // The kernel also hands out what lies above the BAR, so it must not hear of the PSP's memory there. Nothing stops a
+    // shader from writing over the graphics engine's firmware in it, and the next occlusion query then hung an RX 7600.
+    const uint64_t vram = bus.vramSize < g.memBytes ? g.tmr() : g.memBytes;
     out = {kGfxRing, kRingBytes / 4, g.wptr, kGfxWb + 128, g.fence, g.fbMc, kWorkEnd, clientEnd - kWorkEnd,
            NAVI33 ? WF_HANDOFF_NAVI33 : 11, REG(GC, CP_RB0_RPTR), REG(GC, CP_RB0_WPTR), REG(NBIO, BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL),
-           0, g.memBytes >> 20};
-    // The graphics engine's firmware is in there, and nothing stops a client's shader from writing over it: then the next
-    // occlusion query hung an RX 7600
-    out.keptOffset = g.tmr(), out.kept = g.tmrBytes;
+           0, vram >> 20};
     return 0;
 }
 

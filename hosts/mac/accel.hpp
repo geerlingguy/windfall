@@ -202,10 +202,6 @@ inline Result handoff(Accel &a, const uint64_t *given, uint32_t inputs) {
     a.hdpFlushReg = uint32_t(in[11]), a.hdpInvalidateReg = uint32_t(in[12]);
     a.vramMiB = uint32_t(in[13]), a.vramBytes = bar;
     a.blockCount = 0; // a new GPU start: earlier allocations are gone
-    if (!gfx8 && inputs >= 16 && given[15] && !(given[15] & 0xffff)) { // the firmware's memory: a block that nobody frees
-        uint64_t at;
-        if (given[14] > ~given[15] || !wf_blocks_alloc(a.blocks, &a.blockCount, &a, given[15], given[14], given[14] + given[15], 0, &at)) return kBadArgument;
-    }
     a.caps = (a.caps & ~(WF_CAP_GFX10 | WF_CAP_GFX11 | WF_CAP_NAVI33 | WF_CAP_GFX12)) | (gfx8 ? 0u : WF_CAP_GFX10) |
              (in[8] == 11 ? WF_CAP_GFX11 : in[8] == WF_HANDOFF_NAVI33 ? WF_CAP_GFX11 | WF_CAP_NAVI33 : in[8] == 12 ? WF_CAP_GFX12 : 0u);
     if (lost(a)) return kNotAttached;

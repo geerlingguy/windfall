@@ -639,8 +639,7 @@ int main(int argc, char **argv) {
         const std::string path = std::string(argv[1]) + "/card";
         vbios.refClock = 10000;
         bool pass = !windfall::amdgpu::NAVI(init)(bus, argv[1], vbios, {}, h) && h.gfx == (NAVI33 ? WF_HANDOFF_NAVI33 : 11u) && h.fbMc == kFbMc &&
-                    h.clientOffset + h.clientBytes <= std::min(kBar, card.tmrAt) && h.vramMiB == kMem >> 20 &&
-                    h.keptOffset == card.tmrAt && h.kept == kTmrBytes && !h.queues &&
+                    h.clientOffset + h.clientBytes <= std::min(kBar, card.tmrAt) && h.vramMiB == card.tmrAt >> 20 && !h.queues &&
                     *card.at(kFbMc + h.fenceOffset) == h.fence;
         // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
         pass = pass && card.virt(1, 512ull << 20) == card.at(kFbMc + (512ull << 20));
