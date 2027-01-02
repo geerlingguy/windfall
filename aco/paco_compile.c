@@ -2060,17 +2060,25 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       return false;
    }
    NIR_PASS(_, s, nir_shader_intrinsics_pass, distrust_shared_align, nir_metadata_all, NULL);
-   bool matmul = false, warp_matmul = false;
+   bool matmul = false, warp_matmul = false, xe2_matmul = false;
    nir_foreach_function_impl(impl, s) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block)
-            warp_matmul |= instr->type == nir_instr_type_intrinsic &&
-                           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_cmat_muladd_nv;
+            if (instr->type == nir_instr_type_intrinsic) {
+               warp_matmul |= nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_cmat_muladd_nv;
+               xe2_matmul |= nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_dpas_intel;
+            }
       }
    }
    if (warp_matmul && (!is_nvidia() || wg % 32)) {
       snprintf(err, errlen, is_nvidia() ? "%s uses matrix instructions, which need whole SIMD-groups of 32 threads"
                                         : "%s uses matrix instructions that only Nvidia cards have", kernel);
+      ralloc_free(s);
+      return false;
+   }
+   if (xe2_matmul && (!is_intel() || wg % 32)) {
+      snprintf(err, errlen, is_intel() ? "%s uses matrix instructions, which need whole SIMD-groups of 32 threads"
+                                       : "%s uses matrix instructions that only Intel cards have", kernel);
       ralloc_free(s);
       return false;
    }

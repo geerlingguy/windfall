@@ -167,6 +167,90 @@ end:
   ret void
 }
 
+; 8 x 16 times 16 x 16 with the matrix unit, by each SIMD-group. The arguments are explained at emit_xe2_matmul in air2nir.c.
+; a(r, k) = (r * 16 + k) % 7 - 3, b(k, n) = (k * 5 + n * 3 + threadgroup) % 11 - 5, and the sum starts at r. b[threadgroup * 128 + r * 16 + n]
+define internal half @a_at(i32 %i, i32 %odd) alwaysinline {
+  %k = shl i32 %i, 1
+  %at = add i32 %k, %odd
+  %m = urem i32 %at, 7
+  %s = sub i32 %m, 3
+  %h = sitofp i32 %s to half
+  ret half %h
+}
+define internal <4 x half> @a_four(i32 %l) alwaysinline {
+  %i1 = add i32 %l, 32
+  %a0 = call half @a_at(i32 %l, i32 0)
+  %a1 = call half @a_at(i32 %l, i32 1)
+  %a2 = call half @a_at(i32 %i1, i32 0)
+  %a3 = call half @a_at(i32 %i1, i32 1)
+  %v0 = insertelement <4 x half> undef, half %a0, i32 0
+  %v1 = insertelement <4 x half> %v0, half %a1, i32 1
+  %v2 = insertelement <4 x half> %v1, half %a2, i32 2
+  %v3 = insertelement <4 x half> %v2, half %a3, i32 3
+  ret <4 x half> %v3
+}
+define internal half @b_at(i32 %l, i32 %g, i32 %p, i32 %odd) alwaysinline {
+  %half = lshr i32 %l, 4
+  %n = and i32 %l, 15
+  %p2 = shl i32 %p, 1
+  %pair = add i32 %p2, %half
+  %k0 = shl i32 %pair, 1
+  %k = add i32 %k0, %odd
+  %k5 = mul i32 %k, 5
+  %n3 = mul i32 %n, 3
+  %s0 = add i32 %k5, %n3
+  %s1 = add i32 %s0, %g
+  %m = urem i32 %s1, 11
+  %s = sub i32 %m, 5
+  %h = sitofp i32 %s to half
+  ret half %h
+}
+define internal <4 x half> @b_four(i32 %l, i32 %g, i32 %p) alwaysinline {
+  %p1 = add i32 %p, 1
+  %b0 = call half @b_at(i32 %l, i32 %g, i32 %p, i32 0)
+  %b1 = call half @b_at(i32 %l, i32 %g, i32 %p, i32 1)
+  %b2 = call half @b_at(i32 %l, i32 %g, i32 %p1, i32 0)
+  %b3 = call half @b_at(i32 %l, i32 %g, i32 %p1, i32 1)
+  %v0 = insertelement <4 x half> undef, half %b0, i32 0
+  %v1 = insertelement <4 x half> %v0, half %b1, i32 1
+  %v2 = insertelement <4 x half> %v1, half %b2, i32 2
+  %v3 = insertelement <4 x half> %v2, half %b3, i32 3
+  ret <4 x half> %v3
+}
+declare <4 x float> @air.windfall_matmul8x16(<4 x float>, <4 x half>, <4 x half>, <4 x half>) convergent
+define void @matrix(ptr addrspace(1) %b, i32 %i, i32 %l) {
+  %g = lshr i32 %i, 5
+  %a = call <4 x half> @a_four(i32 %l)
+  %b0 = call <4 x half> @b_four(i32 %l, i32 %g, i32 0)
+  %b1 = call <4 x half> @b_four(i32 %l, i32 %g, i32 2)
+  %r0 = lshr i32 %l, 4
+  %f = uitofp i32 %r0 to float
+  %f1 = fadd float %f, 2.0
+  %f2 = fadd float %f, 4.0
+  %f3 = fadd float %f, 6.0
+  %s0 = insertelement <4 x float> undef, float %f, i32 0
+  %s1 = insertelement <4 x float> %s0, float %f1, i32 1
+  %s2 = insertelement <4 x float> %s1, float %f2, i32 2
+  %s3 = insertelement <4 x float> %s2, float %f3, i32 3
+  %v = call <4 x float> @air.windfall_matmul8x16(<4 x float> %s3, <4 x half> %a, <4 x half> %b0, <4 x half> %b1)
+  %base = shl i32 %g, 7
+  %j = add i32 %base, %l
+  br label %store
+store:
+  %c = phi i32 [ 0, %0 ], [ %c1, %store ]
+  %e = extractelement <4 x float> %v, i32 %c
+  %row = shl i32 %c, 5
+  %w = add i32 %j, %row
+  %wz = zext i32 %w to i64
+  %p = getelementptr inbounds float, ptr addrspace(1) %b, i64 %wz
+  store float %e, ptr addrspace(1) %p, align 4
+  %c1 = add i32 %c, 1
+  %d = icmp eq i32 %c1, 4
+  br i1 %d, label %end, label %store
+end:
+  ret void
+}
+
 ; For the speed: eight numbers, each 4096 * 4 times x = x * a[0] + a[1]. b[i] = their sum
 define void @speed(ptr addrspace(1) %b, i32 %i, ptr addrspace(1) %a) {
   %m = load float, ptr addrspace(1) %a, align 4
@@ -208,7 +292,39 @@ done:
 }
 declare <4 x float> @air.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6, !7}
+; For the speed of the matrix unit: 2 sums, each 1024 times sum += a * b, where all of a is a[0] and all of b a[1]. Each thread
+; writes one of its numbers
+define void @products(ptr addrspace(1) %b, i32 %i, ptr addrspace(1) %a) {
+  %m = load float, ptr addrspace(1) %a, align 4
+  %ap = getelementptr inbounds float, ptr addrspace(1) %a, i64 1
+  %c = load float, ptr addrspace(1) %ap, align 4
+  %mh = fptrunc float %m to half
+  %ch = fptrunc float %c to half
+  %m0 = insertelement <4 x half> undef, half %mh, i32 0
+  %mv = shufflevector <4 x half> %m0, <4 x half> undef, <4 x i32> zeroinitializer
+  %c0 = insertelement <4 x half> undef, half %ch, i32 0
+  %cv = shufflevector <4 x half> %c0, <4 x half> undef, <4 x i32> zeroinitializer
+  br label %loop
+loop:
+  %k = phi i32 [ 0, %0 ], [ %k1, %loop ]
+  %x = phi <4 x float> [ zeroinitializer, %0 ], [ %x1, %loop ]
+  %y = phi <4 x float> [ <float 1.0, float 1.0, float 1.0, float 1.0>, %0 ], [ %y1, %loop ]
+  %x1 = call <4 x float> @air.windfall_matmul8x16(<4 x float> %x, <4 x half> %mv, <4 x half> %cv, <4 x half> %cv)
+  %y1 = call <4 x float> @air.windfall_matmul8x16(<4 x float> %y, <4 x half> %mv, <4 x half> %cv, <4 x half> %cv)
+  %k1 = add i32 %k, 1
+  %e = icmp eq i32 %k1, 1024
+  br i1 %e, label %done, label %loop
+done:
+  %s = fadd <4 x float> %x1, %y1
+  %q = and i32 %i, 3
+  %t = extractelement <4 x float> %s, i32 %q
+  %iz = zext i32 %i to i64
+  %p = getelementptr inbounds float, ptr addrspace(1) %b, i64 %iz
+  store float %t, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7, !8, !9}
 !0 = !{}
 !1 = !{ptr @numbers, !0, !11}
 !2 = !{ptr @places, !0, !12}
@@ -216,6 +332,9 @@ declare <4 x float> @air.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 !4 = !{ptr @steps, !0, !11}
 !5 = !{ptr @count, !0, !11}
 !6 = !{ptr @speed, !0, !14}
+!9 = !{ptr @products, !0, !14}
+!8 = !{ptr @matrix, !0, !15}
+!15 = !{!20, !21, !26}
 !7 = !{ptr @private, !0, !11}
 !11 = !{!20, !21}
 !12 = !{!20, !22, !23, !24, !25}

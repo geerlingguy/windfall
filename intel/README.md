@@ -46,7 +46,7 @@ Each step ends with something to run. Linux comes first, because there a hang co
 | 2. Start the GuC (written) | It reports that it is ready, and starts again after a stop | `xe_ggtt.c`, `xe_guc.c`, `xe_guc_ads.c`, `xe_wa.c` |
 | 3a. First jobs (written) | Every engine writes the right numbers, and the copy engines copy | `xe_guc_ct.c`, `xe_guc_submit.c`, `xe_lrc.c`, `xe_pt.c`, `xe_wa.c` |
 | 3b. First compute shaders (written) | The shaders of `first.ll` write the right numbers, also in partial threadgroups | Mesa's `src/intel/vulkan` |
-| 4. Shader compiler (`windfall-aco --gfx xe2`; textures and matrix instructions are missing) | Metal kernels run on the card in Linux | Mesa's `src/intel/compiler`, behind the AIR front end that ACO and NAK have here |
+| 4. Shader compiler (`windfall-aco --gfx xe2`; textures are missing) | Metal kernels run on the card in Linux | Mesa's `src/intel/compiler`, behind the AIR front end that ACO and NAK have here |
 | 5. Metal compute in macOS | `windfall-metal-test` and llama.cpp | `kernel/`, `metal/` |
 | 6. Picture, then the desktop | A monitor shows macOS | xe's display code, and Mesa's iris in radeonsi's place |
 

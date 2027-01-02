@@ -4803,10 +4803,36 @@ emit_warp_matmul(struct ctx *c, LLVMValueRef inst)
    set_def(c, inst, nir_cmat_muladd_nv(b, 4, nir_vec(b, a, 8), v[3], v[0])); /* paco_nak.c adds the flags */
 }
 
+/* float4 windfall_matmul8x16(float4 sum, half4 a, half4 b0, half4 b1): the matrix unit of Intel's cards from Battlemage on, for
+ * SIMD-groups of 32 threads. 8 x 16 times 16 x 16. Thread l has, with c the component of sum, and i = l + 32 * (0 for xy, 1 for zw):
+ * - sum: row 2 * c + l / 16, column l % 16
+ * - a: row i / 8, columns i % 8 * 2 and the next
+ * - b: column l % 16, rows 2 * (2 * p + l / 16) and the next, for the pairs p of b0 and b1
+ * All 32 threads have to call it. */
+static void
+emit_xe2_matmul(struct ctx *c, LLVMValueRef inst)
+{
+   nir_builder *b = &c->b;
+   nir_def *v[4], *w[6];
+   for (unsigned i = 0; i < 4; i++) {
+      v[i] = getd(c, LLVMGetOperand(inst, i));
+      if (c->failed)
+         return;
+   }
+   for (unsigned i = 0; i < 6; i++)
+      w[i] = nir_pack_32_2x16(b, nir_channels(b, v[1 + i / 2], 3u << (2 * (i % 2))));
+   set_def(c, inst, nir_dpas_intel(b, 32, v[0], nir_vec(b, w + 2, 4), nir_vec(b, w, 2), .dest_base_type = GLSL_TYPE_FLOAT,
+                                   .src_base_type = GLSL_TYPE_FLOAT16, .systolic_depth = 8, .repeat_count = 8));
+}
+
 static void
 emit_wave_matmul(struct ctx *c, LLVMValueRef inst, const char *name, unsigned nargs)
 {
    nir_builder *b = &c->b;
+   if (g_keep_subgroup_ops && nargs == 4 && starts(name, "air.windfall_matmul8x16")) {
+      emit_xe2_matmul(c, inst);
+      return;
+   }
    if (g_keep_subgroup_ops && nargs == 4) {
       emit_warp_matmul(c, inst);
       return;
@@ -4837,16 +4863,18 @@ emit_wave_matmul(struct ctx *c, LLVMValueRef inst, const char *name, unsigned na
 }
 
 /* Metal's compiler refuses __asm("air. ...") in shaders compiled from source, so they define a noinline
- * windfall_matmul16() or windfall_matmul16x8() with any body: here its calls become calls of air.windfall_matmul16. */
+ * windfall_matmul16(), windfall_matmul16x8() or windfall_matmul8x16() with any body: here its calls become calls of
+ * air.windfall_matmul16 or air.windfall_matmul8x16. */
 static void
 declare_wave_matmul(LLVMModuleRef mod, LLVMContextRef lctx)
 {
    for (LLVMValueRef f = LLVMGetFirstFunction(mod), next; f; f = next) {
       next = LLVMGetNextFunction(f);
       size_t len;
-      if (LLVMCountBasicBlocks(f) == 0 || !strstr(LLVMGetValueName2(f, &len), "windfall_matmul16"))
+      if (LLVMCountBasicBlocks(f) == 0 || !strstr(LLVMGetValueName2(f, &len), "windfall_matmul"))
          continue;
-      LLVMValueRef d = LLVMAddFunction(mod, "air.windfall_matmul16", LLVMGlobalGetValueType(f));
+      const bool xe2 = strstr(LLVMGetValueName2(f, &len), "windfall_matmul8x16") != NULL;
+      LLVMValueRef d = LLVMAddFunction(mod, xe2 ? "air.windfall_matmul8x16" : "air.windfall_matmul16", LLVMGlobalGetValueType(f));
       LLVMAddAttributeAtIndex(d, LLVMAttributeFunctionIndex,
                               LLVMCreateEnumAttribute(lctx, LLVMGetEnumAttributeKindForName("convergent", 10), 0));
       LLVMReplaceAllUsesWith(f, d);
@@ -5197,7 +5225,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
    }
    if (starts(name, "air.get_") && emit_builtin_call(c, inst, name, nargs))
       return;
-   if (starts(name, "air.windfall_matmul16")) {
+   if (starts(name, "air.windfall_matmul")) {
       emit_wave_matmul(c, inst, name, nargs);
       return;
    }

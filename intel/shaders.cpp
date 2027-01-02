@@ -143,15 +143,28 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
             test("loops", kSteps, {8192, 1, 1}, 8192, steps);
             test("counting", kCount, {4096, 1, 1}, 4097, [](uint32_t i) { return i ? std::bit_cast<uint32_t>(float(i - 1) * 0.5f + 1.25f) : kUntouched + 4096; });
             test("scratch memory", kPrivate, {65536, 1, 1}, 65536, scrambled); // enough for every thread of the card
+            test("the matrix unit", kMatrix, {32 * 64, 1, 1}, 128 * 64, [](uint32_t i) {
+                const int g = int(i / 128), r = int(i % 128 / 16), n = int(i % 16);
+                int sum = r;
+                for (int k = 0; k < 16; k++) sum += ((r * 16 + k) % 7 - 3) * ((k * 5 + n * 3 + g) % 11 - 5);
+                return std::bit_cast<uint32_t>(float(sum));
+            });
             // For the speed
             shaders.set_data(kInput / 4, std::bit_cast<uint32_t>(1.0f));
             shaders.set_data(kInput / 4 + 1, std::bit_cast<uint32_t>(1.0f));
             constexpr uint32_t kThreads = 65536;
-            const uint64_t us = std::max<uint64_t>(shaders.run(queue, kSpeed, {kThreads, 1, 1}), 1);
-            for (uint32_t i = 0; i < kThreads; i++)
-                if (shaders.data(i) != std::bit_cast<uint32_t>(8 * 16384.0f + 28)) fail("speed on the %s engine: word %u is 0x%08x", e.name, i, shaders.data(i));
-            char line[160];
-            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran + 1, kThreads * 8.0 * 2 * 16384 / double(us) / 1e6);
+            const auto speed = [&](const char *name, const auto &kernel, float want, double operations) { // of each thread. Returns 10^12 a second
+                const uint64_t us = std::max<uint64_t>(shaders.run(queue, kernel, {kThreads, 1, 1}), 1);
+                for (uint32_t i = 0; i < kThreads; i++)
+                    if (shaders.data(i) != std::bit_cast<uint32_t>(want))
+                        fail("%s on the %s engine: word %u is 0x%08x instead of 0x%08x", name, e.name, i, shaders.data(i), std::bit_cast<uint32_t>(want));
+                ran++;
+                return kThreads * operations / double(us) / 1e6;
+            };
+            const double plain = speed("speed", kSpeed, 8 * 16384.0f + 28, 8.0 * 2 * 16384);
+            const double matrix = speed("speed of the matrix unit", kProducts, 2 * 16384.0f + 1, 2.0 * 1024 * 8 * 16 * 16 * 2 / 32);
+            char line[200];
+            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix);
             lines.push_back(line);
         }
     }

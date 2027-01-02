@@ -439,11 +439,12 @@ struct WorkCard final : GucCard {
     }
     void messages() {
         const uint32_t at = uint32_t(queue[0x902]), state = uint32_t(queue[0x903]);
-        if (cell(state + 4) < sendHead) {
-            for (; sendHead < 1024; sendHead++) check(cell(at + sendHead * 4) == 0, "the end of the queue isn't empty");
-            sendHead = 0, wraps++;
-        }
         while (sendHead != cell(state + 4)) {
+            if (cell(state + 4) < sendHead && !cell(at + sendHead * 4)) { // no room for the next message there
+                for (; sendHead < 1024; sendHead++) check(cell(at + sendHead * 4) == 0, "the end of the queue isn't empty");
+                sendHead = 0, wraps++;
+                continue;
+            }
             const uint32_t n = cell(at + sendHead * 4) & 0xff;
             check(n && !(cell(at + sendHead * 4) & 0xff00) && sendHead + 1 + n <= 1024, "a message's length");
             std::vector<uint32_t> m(n);
@@ -568,10 +569,10 @@ struct WorkCard final : GucCard {
             check(v, "a launch's block isn't mapped");
             a[i] = *v;
         }
-        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), speed = is(code, kSpeed);
-        check(places || shared || loops || count || priv || speed || is(code, kNumbers), "a launch's code");
+        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed);
+        check(places || shared || loops || count || priv || matrix || products || speed || is(code, kNumbers), "a launch's code");
         const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
-        check(full[0] == (places ? 8u : loops ? 32u : 64u) && full[1] == (places ? 4u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
+        check(full[0] == (places ? 8u : loops || matrix || products ? 32u : 64u) && full[1] == (places ? 4u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
         uint32_t local[3];
         for (int d = 0; d < 3; d++) {
             const uint32_t left = a[4 + d] - w[10 + d] * full[d];
@@ -579,6 +580,7 @@ struct WorkCard final : GucCard {
             local[d] = left < full[d] ? left : full[d];
             check(local[d] == full[d] ? left >= w[7 + d] * full[d] : w[7 + d] == 1, "a partial threadgroup");
         }
+        check((w[0] >> 14 & 1) == (matrix || products), "a launch's matrix unit");
         check(priv == !!scratch, "scratch memory");
         if (scratch) {
             const uint32_t want[16] = {0xc7fdc000, mocs << 25, 31u << 16 | 127, 8191, 0, mocs == 3 ? 0x10000u : 0x20000u, 0, 0, 0, 0x50};
@@ -621,6 +623,14 @@ struct WorkCard final : GucCard {
                     for (uint32_t k = 0; k < 64; k++) m[k] = x * 31 + k;
                     for (uint32_t r = 0, k = x; r < 200; r++, k += 7) m[k % 64] += m[(k + 13) % 64] ^ r;
                     cell(0, x) = m[x % 64];
+                } else if (matrix) {
+                    for (uint32_t r = l[0] / 16; r < 8; r += 2) {
+                        float sum = float(r);
+                        for (uint32_t k = 0; k < 16; k++) sum += (float((r * 16 + k) % 7) - 3) * (float((k * 5 + l[0] % 16 * 3 + g[0]) % 11) - 5);
+                        cell(0, g[0] * 128 + r * 16 + l[0] % 16) = number(sum);
+                    }
+                } else if (products) {
+                    cell(0, x) = number(32769);
                 } else if (speed) {
                     check(cell(1, 0) == number(1) && cell(1, 1) == number(1), "the speed test's numbers");
                     cell(0, x) = number(131100);
@@ -716,8 +726,8 @@ static void work_tests(const std::vector<uint8_t> &file) {
                 guc.start();
                 check(guc.engines().size() == 7, "the engines");
                 check(first_jobs(guc).size() == 7 && card.contexts.empty(), "the first jobs");
-                check(card.jobs == i * 142 + (i - 1) * 100 && card.copies == i * 2, "the number of jobs");
-                check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches == i * 10 * 18, "the first shaders");
+                check(card.jobs == i * 142 + (i - 1) * 120 && card.copies == i * 2, "the number of jobs");
+                check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches == i * 10 * 20, "the first shaders");
             }
             Space space(guc); // large pages, and mistakes
             space.map(4 << 20, 4ull << 30, 4 << 20, Space::kCached);
