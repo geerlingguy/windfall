@@ -5,8 +5,8 @@ find out what the card is and whether it starts well, in Linux. macOS, Metal and
 
 ## Try it
 
-On the machine's Linux, with the card in. Nothing is written to the card's flash, and the card can't write to the computer's memory
-because of it.
+On the machine's Linux, with the card in. Nothing is written to the card's flash, and the tool doesn't turn on the
+card's access to the computer's memory.
 
 ```sh
 sudo intel/test-linux.sh record ~/intel-out     # changes nothing. Best with Linux's own driver (xe) running
