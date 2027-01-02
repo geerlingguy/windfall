@@ -73,6 +73,7 @@ windfall::amdgpu::VideoBlock *sim_killed; // so that it doesn't count as a leak
 namespace {
 
 constexpr uint64_t kBar = 256u << 20, kMem = (NAVI33 ? 8176ull : 16368ull) << 20;
+constexpr uint32_t kTmrBytes = NAVI33 ? 0x1300000 : 0xa700000; // what the PSP wants for itself
 constexpr uint16_t kDevice = NAVI33 ? 0x7480 : 0x7470;
 constexpr uint64_t kFbMc = 0x8000000000, kFbPa = 0x10000000; // apart, so that mixing them up shows
 
@@ -184,7 +185,7 @@ struct Card {
         switch (cmd->cmd_id) {
         case GFX_CMD_ID_LOAD_TOC:
             toc = true;
-            cmd->resp.tmr_size = 0xa700000;
+            cmd->resp.tmr_size = kTmrBytes;
             break;
         case GFX_CMD_ID_SETUP_TMR: {
             const auto &t = cmd->cmd.cmd_setup_tmr;
@@ -192,7 +193,7 @@ struct Card {
             const uint64_t pa = uint64_t(t.system_phy_addr_hi) << 32 | t.system_phy_addr_lo;
             at(mc), at(mc + t.buf_size - 4);
             if (!toc || smu) bad("trusted memory belongs between the TOC and the SMU", cmd->cmd_id);
-            if (mc & 0xfffff || t.buf_size != 0xa700000) bad("trusted memory misplaced", mc);
+            if (mc & 0xfffff || t.buf_size != kTmrBytes) bad("trusted memory misplaced", mc);
             if (pa - kFbPa != mc - kFbMc) bad("trusted memory's physical address is wrong", pa);
             tmr = true, tmrAt = mc - kFbMc;
             break;
@@ -639,7 +640,7 @@ int main(int argc, char **argv) {
         vbios.refClock = 10000;
         bool pass = !windfall::amdgpu::NAVI(init)(bus, argv[1], vbios, {}, h) && h.gfx == (NAVI33 ? WF_HANDOFF_NAVI33 : 11u) && h.fbMc == kFbMc &&
                     h.clientOffset + h.clientBytes <= std::min(kBar, card.tmrAt) && h.vramMiB == kMem >> 20 &&
-                    h.keptOffset == card.tmrAt && h.kept == 0xa700000 && !h.queues &&
+                    h.keptOffset == card.tmrAt && h.kept == kTmrBytes && !h.queues &&
                     *card.at(kFbMc + h.fenceOffset) == h.fence;
         // Shaders reach the start of VRAM at its offset too, and the host window at its bus address, snooped.
         pass = pass && card.virt(1, 512ull << 20) == card.at(kFbMc + (512ull << 20));

@@ -126,8 +126,9 @@ constexpr uint64_t kIb = kShaderOut + 0x8000;
 constexpr uint64_t kMqd = 180 * kMiB, kMqdBytes = 0x2000; // the graphics queue's descriptor
 constexpr uint64_t kSdma = 181 * kMiB, kSdmaBytes = 0x2000; // for each of the two: a 4 KiB ring, read pointer, test word
 constexpr uint64_t kWorkEnd = 224 * kMiB;
-// The PSP's own memory, this far below the top, maybe past the BAR. The TOC gives its size: 167 MiB on a W7700.
-constexpr uint64_t kTmrFromEnd = 512 * kMiB, kTmrMost = 256 * kMiB;
+// The PSP's own memory, this far below the top, maybe past the BAR. The TOC gives its size: 167 MiB on a W7700, 19 MiB on
+// an RX 7600, whose 8 GiB it shouldn't cut in two. Above it stay the kernel's kTopReserve and the VBIOS's memory.
+constexpr uint64_t kTmrFromEnd = (NAVI33 ? 64 : 512) * kMiB, kTmrMost = (NAVI33 ? 40 : 256) * kMiB;
 
 constexpr uint32_t kPspRingBytes = 0x1000;
 constexpr uint32_t kFwCap2StageTraining = 0x400; // ATOM_FIRMWARE_CAP_ENABLE_2STAGE_BIST_TRAINING
