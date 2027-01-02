@@ -41,8 +41,8 @@ private:
     Space space_;
     Queue queue_;
     uint32_t contexts_ = 0; // in the GuC's memory
-    uint32_t ring_ = 0, seen_ = 0; // in the GuC's memory; the last fence
-    uint64_t since_ = 0;
+    uint32_t ring_ = 0, first_ = 0, seen_ = 0; // in the GuC's memory; the kernel's first slot; the last fence
+    uint64_t fence_ = 0, since_ = 0; // where the kernel's jobs write it
     bool told_ = false;
     std::vector<std::unique_ptr<Queue>> own_; // from context 1 on
 };

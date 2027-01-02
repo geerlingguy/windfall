@@ -928,7 +928,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
                 put(512 + 12, {uint32_t(address) + 4096 + 64 + 4, uint32_t(address >> 32)});
                 put(1024 + 16, {0x61626364}); // "dcba"
                 uint32_t job[WF_XE_JOB_DWORDS] = {};
-                wf_xe_job(job, 0, 0, address, 0, h[5] + h[3], 1);
+                wf_xe_job(job, 0, 0, address, 0, h[5] + h[3] + 64, 1); // kTurnFence in kernel/windfall_accel.cpp
                 for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; i++) card.set_vram32(h[0] + (h[2] + i) * 4, job[i]);
                 for (const uint32_t r : {0x74, 0x5c, 0x6c}) card.regs[shared.engine().base + r] = 0;
                 card.regs[0x7100] = 0;

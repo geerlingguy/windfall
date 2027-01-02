@@ -55,7 +55,7 @@ Shared::Shared(Guc &guc, const Details &details, const HostWindow &host)
 Shared::Handoff Shared::handoff(uint64_t kept) {
     if (kept % kLarge || kept >= usable_ - kClients - kTop) fail("can't keep %llu MiB of VRAM", (unsigned long long)(kept >> 20));
     const Queue::Place p = queue_.hand_over();
-    ring_ = p.ring, seen_ = 0, since_ = guc_.bus().now_us(), told_ = false;
+    ring_ = p.ring, first_ = p.next / WF_XE_JOB_DWORDS, fence_ = 0, seen_ = 0, since_ = guc_.bus().now_us(), told_ = false;
     // The fence counts from 0
     return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, usable_ - kTop + kFence, 0, kAddress, kClients + kept, usable_ - kClients - kept - kTop, WF_XE_CARD,
             Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20,
@@ -64,14 +64,15 @@ Shared::Handoff Shared::handoff(uint64_t kept) {
 
 std::string Shared::watch(uint32_t us) {
     Bus &bus = guc_.bus();
-    const uint32_t done = bus.vram32(usable_ - kTop + kFence);
+    const auto word = [&](uint32_t slot, uint32_t i) { return guc_.word(ring_ + (slot * WF_XE_JOB_DWORDS + i) * 4); }; // wf_xe_job's, without `started`
+    if (!fence_ && word(first_, 8) >> 23 == 0x31) fence_ = word(first_, 19) | uint64_t(word(first_, 20)) << 32; // the kernel has two to choose from
+    if (!fence_) return {};
+    const uint32_t done = bus.vram32(fence_ - kAddress);
     if (done != seen_ || !since_) seen_ = done, since_ = bus.now_us(), told_ = false;
     if (told_ || bus.now_us() - since_ < us) return {};
     uint64_t batch = 0;
-    for (uint32_t slot = 0; slot < WF_XE_JOBS && !batch; slot++) { // wf_xe_job's words, without `started`
-        const auto w = [&](uint32_t i) { return guc_.word(ring_ + (slot * WF_XE_JOB_DWORDS + i) * 4); };
-        if (w(21) == done + 1 && w(8) >> 23 == 0x31) batch = w(9) | uint64_t(w(10)) << 32;
-    }
+    for (uint32_t slot = 0; slot < WF_XE_JOBS && !batch; slot++)
+        if (word(slot, 21) == done + 1 && word(slot, 8) >> 23 == 0x31) batch = word(slot, 9) | uint64_t(word(slot, 10)) << 32;
     if (!batch) return since_ = bus.now_us(), ""; // nothing to do
     told_ = true;
     const auto read = [&](uint64_t at) { return at >= kAddress && at - kAddress < usable_ ? bus.vram32((at - kAddress) & ~3ull) : 0; };
