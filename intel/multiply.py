@@ -16,7 +16,8 @@ def between(text, first, behind):
 
 def source():
     metal = (here / "../metal/llama.cpp/nvidia.metal").read_text()
-    text = between(metal, "#define NV_EACH2", "// Weights and activations are rounded") + between(metal, "// The same for Intel", "// Flash attention on Intel's")
+    text = between(metal, "#define NV_EACH2", "// Weights and activations are rounded") + between(metal, "// The same for Intel", "// The types of 2 and 3 bits")
+    text += between(metal, "// A threadgroup of 16 SIMD-groups", "// Mixtures of experts")
     text, n = re.subn(r"__attribute__\(\(noinline\)\)\nfloat4 windfall_matmul8x16.*?\n}\n", "", text, flags=re.S)
     text, arrays = re.subn(r"\n    threadgroup (uint4 \w+\[)", r"\n    static threadgroup \1", text)
     assert n == 1 and arrays == 2
@@ -28,7 +29,7 @@ static constant ggml_metal_kargs_mul_mm args = {{.ne00 = 1024, .ne02 = 1, .nb01 
     .nb11 = 4096, .nb12 = 0, .nb13 = 0, .ne0 = 1024, .ne1 = 512, .r2 = 1, .r3 = 1}};
 extern "C" void multiply(device char * b, uint3 g, uint t, uint s, uint l) {{
     g.z = 0;
-    kernel_mul_mm_xmx<nv_weights_q4_K>(args, b + (2 << 20), b + (3 << 20), b, g, t, s, l);
+    kernel_mul_mm_xmx<xmx_weights_q4_K>(args, b + (2 << 20), b + (3 << 20), b, g, t, s, l);
 }}
 {vectors(metal)}
 '''
@@ -36,8 +37,8 @@ extern "C" void multiply(device char * b, uint3 g, uint t, uint s, uint l) {{
 
 def vectors(metal):
     """Matrix times vector: first the same 1024 rows times the first 1024 numbers, then rows of 4096 weights from the second buffer, for the speed"""
-    text = between(metal, "// Matrix times vector for", "constant short FC_nv_nsg") + between(metal, "template<typename row_t, int steps>", "typedef decltype(kernel_mul_mv_windfall").replace("constant ggml_metal_kargs_mul_mv &", "const ggml_metal_kargs_mul_mv &")
-    text = "static constexpr short FC_nv_nsg = 2, FC_nv_ne12 = 1, FC_nv_r2 = 1, FC_nv_r3 = 1;\n" + text
+    text = between(metal, "// Matrix times vector for", "constant short FC_nv_nsg") + between(metal, "template<typename row_t, int steps>", "typedef decltype(kernel_mul_mv_windfall").replace("constant ggml_metal_kargs_mul_mv &", "const ggml_metal_kargs_mul_mv &").replace(" [[threadgroup(0)]]", "").replace("threadgroup float parts[", "static threadgroup float parts[")
+    text = "#define NV_SPLIT 16\nstatic constexpr bool FC_nv_split = false; static constexpr short FC_nv_nsg = 2, FC_nv_ne12 = 1, FC_nv_r2 = 1, FC_nv_r3 = 1;\n" + text
     for name, kind, steps, length, size in VECTORS:
         weights = "b + (2 << 20)" if name == "vector" else "w"
         # The third dimension is always 0, but the compiler doesn't know that, as it doesn't know llama.cpp's sizes
@@ -45,7 +46,7 @@ def vectors(metal):
 extern "C" void {name}(device char * b, device char * w, uint3 g, uint t, uint s, uint l) {{
     const ggml_metal_kargs_mul_mv args = {{.ne00 = int({length} + 256*g.z), .ne01 = {"1024" if name == "vector" else "1 << 30"}, .nb01 = {size} + 16*g.z, .ne0 = 1 << 20, .ne1 = 1}};
     g.y = g.z = 0;
-    kernel_mul_mv_windfall<nv_row_{kind}, {steps}>(args, {weights}, b + (3 << 20), b, g, l, s);
+    kernel_mul_mv_windfall<nv_row_{kind}, {steps}>(args, {weights}, b + (3 << 20), b, nullptr, g, l, s);
 }}
 '''
     return text

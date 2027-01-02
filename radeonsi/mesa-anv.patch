@@ -77,6 +77,21 @@ index 5a85ef1..245c0b0 100644
      do {
  #ifdef HAVE_INTEL_VIRTIO
        ret = intel_virtio_ioctl(fd, request, arg);
+diff --git a/src/intel/isl/isl.c b/src/intel/isl/isl.c
+--- a/src/intel/isl/isl.c
++++ b/src/intel/isl/isl.c
+@@ -114,7 +114,11 @@
+    if (dev->info->ver >= 20) {
+       /* L3+L4=WB; BSpec: 71582 */
+       dev->mocs.internal = 1 << 1;
++#ifdef WINDFALL_XE
++      dev->mocs.external = 0; /* as the page table says: a monitor doesn't look into the card's caches */
++#else
+       dev->mocs.external = 1 << 1;
++#endif
+       dev->mocs.protected_mask = 1 << 0;
+       /* TODO: Setting to uncached
+        * WA 14018443005:
 diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
 index fbf6216..e6c9dcd 100644
 --- a/src/intel/vulkan/anv_allocator.c
@@ -95,7 +110,19 @@ index fbf6216..e6c9dcd 100644
  #include "util/os_mman.h"
  
  #ifdef HAVE_VALGRIND
-@@ -1880,6 +1887,11 @@ anv_device_unmap_bo(struct anv_device *device,
+@@ -1659,6 +1666,11 @@
+    if (device->info->has_llc && ((alloc_flags & not_allowed_promotion) == 0))
+       alloc_flags |= ANV_BO_ALLOC_HOST_COHERENT;
+ 
++#ifdef WINDFALL_XE
++   if (WF_XE_THERE && wf_xe_placing()) /* a monitor's: for isl's MOCS */
++      alloc_flags |= ANV_BO_ALLOC_EXTERNAL;
++#endif
++
+    uint64_t ccs_offset = 0;
+    uint64_t size = base_size;
+ 
+@@ -1880,6 +1892,11 @@ anv_device_unmap_bo(struct anv_device *device,
  {
     assert(!bo->from_host_ptr);
  

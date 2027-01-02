@@ -65,8 +65,8 @@ The patch adds these environment variables:
   writes 113, and Llama 3.2 1B Q8_0 4460 and 171. Before these kernels, and the compiler changes that came with them, it was
   656 and 59, and 1649 and 128.
 - `GGML_METAL_INTEL=1`: with `GGML_METAL_SIMDGROUP_MM=1`, multiply every quantized type with the matrix units of Intel's cards from
-  Battlemage on, in `nvidia.metal` too, and use its matrix-vector kernels for Q4_K, Q6_K and Q8_0, in a form that needs fewer
-  registers. Nothing ran them in llama.cpp yet: `windfall-intel shaders` runs both for Q4_K.
+  Battlemage on, in `nvidia.metal` too, also the experts of a mixture, and use its matrix-vector kernels for Q4_K, Q5_K, Q6_K, Q8_0,
+  IQ4_XS and IQ4_NL, in a form that needs fewer registers.
 - `GGML_METAL_NVIDIA_AHEAD=<n>`: with `GGML_METAL_NVIDIA=1`, Q8_0's matrix-vector kernel asks for the weights of 2 or 4 steps
   before it waits for the first. With 4, Llama 3.2 1B Q8_0 on an RTX PRO 6000 writes 434 tokens per second instead of 414. The
   same made Q4_K and Q6_K slower there.

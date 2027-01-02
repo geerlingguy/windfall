@@ -544,6 +544,252 @@ float4 windfall_matmul8x16(float4 sum, half4 a, half4 b0, half4 b1) {
     return sum + simd_sum(float4(a*b0 + a*b1));
 }
 
+// Weights for the matrix units: fetch reads 16 of a row from k on, a multiple of 16, get(h) makes 16-bit floats of the first or
+// the last 8, as nv_weights' pairs, NV_WEIGHT times too large. The arithmetic is on 32-bit floats: Jay moves 16-bit values
+// between registers for most of what is done to them, and needed up to three times as many instructions.
+#define XMX_PAIR2(a, b) as_type<uint>(half2(half(a), half(b)))
+#define XMX_PAIRS(f, a, b) uint4(XMX_PAIR2(f(a.x), f(a.z)), XMX_PAIR2(f(a.y), f(a.w)), XMX_PAIR2(f(b.x), f(b.z)), XMX_PAIR2(f(b.y), f(b.w)))
+
+template<typename nv>
+struct xmx_weights { // all types
+    uint4 v[2];
+    void fetch(device const char * row, int k) {
+        nv n;
+        uint4 t[2]; // in the thread's own address space, unlike v
+        n.fetch(row, k);
+        n.get(t);
+        v[0] = t[0];
+        v[1] = t[1];
+    }
+    uint4 get(int h) const { return h ? v[1] : v[0]; }
+};
+
+// Whose weights are a byte each, or part of one, times s, plus offset
+#define XMX_LINEAR(x) fma(float(x), s, offset)
+struct xmx_weights_q4_K {
+    uint4 w;
+    float s, offset;
+    short shift;
+    void fetch(device const char * row, int k) {
+        device const uint4 * x = (device const uint4 *) (row + k/256*144);
+        const int j = k/32%8;
+        w = x[1 + j/2*2 + k/16%2];
+        scales(x[0], j);
+    }
+    void scales(uint4 head, int j) {
+        const int b = 8*(j & 3);
+        const uint s0 = head.y >> b, s1 = head.z >> b, s2 = head.w >> b;
+        const uint sc = j < 4 ? s0 & 63 : (s2 & 15) | ((s0 >> 2) & 48);
+        const uint mn = j < 4 ? s1 & 63 : ((s2 >> 4) & 15) | ((s1 >> 2) & 48);
+        s = NV_WEIGHT*as_type<half2>(head.x).x*float(sc);
+        offset = -NV_WEIGHT*as_type<half2>(head.x).y*float(mn);
+        shift = 4*(j & 1);
+    }
+    uint4 get(int h) const {
+        const uint2 v = ((h ? w.zw : w.xy) >> shift) & 0x0f0f0f0fu;
+        const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y);
+        return XMX_PAIRS(XMX_LINEAR, a, b);
+    }
+};
+
+struct xmx_weights_q5_K { // as q4_K, with a fifth bit of each weight elsewhere
+    xmx_weights_q4_K q;
+    uint4 t;
+    short j;
+    void fetch(device const char * row, int k) {
+        device const uint4 * x = (device const uint4 *) (row + k/256*176);
+        j = k/32%8;
+        t = x[1 + k/16%2];
+        q.w = x[3 + j/2*2 + k/16%2];
+        q.scales(x[0], j);
+    }
+    uint4 get(int h) const {
+        const float s = q.s, offset = q.offset;
+        const uint2 v = (((h ? q.w.zw : q.w.xy) >> q.shift) & 0x0f0f0f0fu) | ((((h ? t.zw : t.xy) >> j) & 0x01010101u) << 4);
+        const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y);
+        return XMX_PAIRS(XMX_LINEAR, a, b);
+    }
+};
+
+struct xmx_weights_q6_K { // each 16 have their own scale
+    uint2 l[2], h[2];
+    float s;
+    short low, high;
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/256*210;
+        const int j = k/32%8;
+#define XMX_FETCHQ6(i) l[i] = nv_words2(x + j/4*64 + k%64 + 8*i); h[i] = nv_words2(x + 128 + j/4*32 + k%32 + 8*i);
+        NV_EACH2(XMX_FETCHQ6)
+        s = NV_WEIGHT*float(*(device const half *) (x + 208))*float(x[192 + k/16%16]);
+        low = j & 2 ? 4 : 0;
+        high = 2*(j & 3);
+    }
+    uint4 get(int i) const {
+        const float offset = -32.0f*s;
+        const uint2 v = (((i ? l[1] : l[0]) >> low) & 0x0f0f0f0fu) | ((((i ? h[1] : h[0]) >> high) & 0x03030303u) << 4);
+        const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y);
+        return XMX_PAIRS(XMX_LINEAR, a, b);
+    }
+};
+
+#define XMX_SCALED(x) float(x)*s
+struct xmx_weights_q8_0 {
+    uint2 w[2];
+    float s;
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/32*34;
+        s = NV_WEIGHT*float(*(device const half *) x);
+#define XMX_FETCHQ8(i) w[i] = nv_words2(x + 2 + k%32 + 8*i);
+        NV_EACH2(XMX_FETCHQ8)
+    }
+    uint4 get(int h) const {
+        const uint2 v = h ? w[1] : w[0];
+        const char4 a = as_type<char4>(v.x), b = as_type<char4>(v.y);
+        return XMX_PAIRS(XMX_SCALED, a, b);
+    }
+};
+
+// As nv_iq4. 1536 more leaves the 11 bits before the point and 13 behind it, which are cut off
+static inline float xmx_iq4(uint q, float s, float offset) {
+    const float t = float(q) - 8.0f;
+    float r = fma(t, 0.0015878677368164062f, 0.08203125f);
+    r = fma(r, t, -0.0168304443359375f);
+    r = fma(r, t, 11.4375f);
+    r = as_type<float>(as_type<uint>(fma(r, t, 1537.935546875f)) & 0xffffe000u);
+    return fma(r, s, offset);
+}
+
+#define XMX_IQ4(x) xmx_iq4(x, s, offset)
+#define XMX_WEIGHTS_IQ4 \
+    uint4 w; \
+    float s; \
+    short shift; \
+    uint4 get(int h) const { \
+        const float offset = -1536.0f*s; \
+        const uint2 v = ((h ? w.zw : w.xy) >> shift) & 0x0f0f0f0fu; \
+        const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y); \
+        return XMX_PAIRS(XMX_IQ4, a, b); \
+    }
+
+struct xmx_weights_iq4_xs {
+    XMX_WEIGHTS_IQ4
+    void fetch(device const char * row, int k) {
+        device const uint2 * x = (device const uint2 *) (row + k/256*136);
+        const int j = k/32%8;
+        w = uint4(x[1 + 2*j], x[2 + 2*j]);
+        s = NV_WEIGHT*nv_iq4_xs_scale(x[0], j);
+        shift = k/16%2*4;
+    }
+};
+
+struct xmx_weights_iq4_nl {
+    XMX_WEIGHTS_IQ4
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/32*18;
+        w = uint4(nv_words2(x + 2), nv_words2(x + 10));
+        s = NV_WEIGHT*float(*(device const half *) x);
+        shift = k/16%2*4;
+    }
+};
+
+// The types of 2 and 3 bits: a table has each 8 or 4 weights without their signs, which are bits. Bytes with the lowest 4 bits
+// of signs as theirs; none of them is 0
+static inline uint xmx_sign(uint bytes, uint signs) {
+    const uint b = ((signs & 15)*0x00204081u) & 0x01010101u;
+    return (bytes ^ ((b << 8) - b)) + b;
+}
+static inline uint4 xmx_signed(uint2 bytes, uint signs, float s) {
+    const char4 a = as_type<char4>(xmx_sign(bytes.x, signs)), b = as_type<char4>(xmx_sign(bytes.y, signs >> 4));
+    return XMX_PAIRS(XMX_SCALED, a, b);
+}
+static inline uint xmx_eighth(uint signs) { return (signs & 127) | ((popcount(signs & 127) & 1) << 7); } // an even number of them is set
+static inline float xmx_half(device const char * x) { return NV_WEIGHT*float(*(device const half *) x); }
+
+struct xmx_weights_iq2_xxs { // 66 bytes for 256
+    uint q, t;
+    float s;
+    short il;
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/256*66;
+        const uint2 v = nv_words2(x + 2 + 8*(k/32%8));
+        q = v.x;
+        t = v.y;
+        s = xmx_half(x)*(0.5f + float(t >> 28))*0.25f;
+        il = k/16%2;
+    }
+    uint4 get(int h) const {
+        const int i = 2*il + h;
+        return xmx_signed(as_type<uint2>(iq2xxs_grid[(q >> 8*i) & 255]), xmx_eighth(t >> 7*i), s);
+    }
+};
+
+struct xmx_weights_iq2_xs { // 74 bytes for 256
+    ushort2 q;
+    float s;
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/256*74;
+        const int j = k/32%8, il = k/16%2;
+        q = ushort2(*(device const packed_ushort2 *) (x + 2 + 8*j + 4*il));
+        s = xmx_half(x)*(0.5f + float((((device const uchar *) x)[66 + j] >> 4*il) & 15))*0.25f;
+    }
+    uint4 get(int h) const {
+        const uint v = h ? q.y : q.x;
+        return xmx_signed(as_type<uint2>(iq2xs_grid[v & 511]), xmx_eighth(v >> 9), s);
+    }
+};
+
+struct xmx_weights_iq2_s { // 82 bytes for 256
+    ushort q, signs, qh;
+    float s;
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/256*82;
+        const int j = k/32%8, il = k/16%2;
+        q = *(device const ushort *) (x + 2 + 4*j + 2*il);
+        signs = *(device const ushort *) (x + 34 + 4*j + 2*il);
+        qh = ((device const uchar *) x)[66 + j] >> 4*il;
+        s = xmx_half(x)*(0.5f + float((((device const uchar *) x)[74 + j] >> 4*il) & 15))*0.25f;
+    }
+    uint4 get(int h) const {
+        return xmx_signed(as_type<uint2>(iq2s_grid[((q >> 8*h) & 255) | (((qh >> 2*h) & 3) << 8)]), signs >> 8*h, s);
+    }
+};
+
+struct xmx_weights_iq3_xxs { // 98 bytes for 256
+    uint q, t;
+    float s;
+    short il;
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/256*98;
+        const int j = k/32%8;
+        il = k/16%2;
+        q = as_type<uint>(ushort2(*(device const packed_ushort2 *) (x + 2 + 8*j + 4*il)));
+        t = as_type<uint>(ushort2(*(device const packed_ushort2 *) (x + 66 + 4*j)));
+        s = xmx_half(x)*(0.5f + float(t >> 28))*0.5f;
+    }
+    uint4 get(int h) const {
+        const uint v = q >> 16*h;
+        return xmx_signed(uint2(iq3xxs_grid[v & 255], iq3xxs_grid[(v >> 8) & 255]), xmx_eighth(t >> (14*il + 7*h)), s);
+    }
+};
+
+struct xmx_weights_iq3_s { // 110 bytes for 256
+    uint q;
+    ushort signs, qh;
+    float s;
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/256*110;
+        const int j = k/32%8, il = k/16%2;
+        q = as_type<uint>(ushort2(*(device const packed_ushort2 *) (x + 2 + 8*j + 4*il)));
+        qh = ((device const uchar *) x)[66 + j] >> 4*il;
+        signs = *(device const ushort *) (x + 74 + 4*j + 2*il);
+        s = xmx_half(x)*(1.0f + 2.0f*float((((device const uchar *) x)[106 + j/2] >> 4*(j%2)) & 15));
+    }
+    uint4 get(int h) const {
+        const uint v = q >> 16*h, t = qh >> 2*h;
+        return xmx_signed(uint2(iq3s_grid[(v & 255) | ((t & 1) << 8)], iq3s_grid[((v >> 8) & 255) | ((t & 2) << 7)]), signs >> 8*h, s);
+    }
+};
+
 // A threadgroup of 16 SIMD-groups multiplies XMX_M rows of src0 by XMX_N of src1, 32 values at a time. Here the weights are b, so
 // that a sum's threads have neighbors in dst. Half of the SIMD-groups put weights into threadgroup memory as their readers want
 // them, 16 of a row in each thread, the others activations, 8 of two rows: each value is read four times. Each SIMD-group then
@@ -591,12 +837,10 @@ kernel void kernel_mul_mm_xmx(
 
     for (int k = 0; k < args.ne00; k += 32) {
         if (weigh) {
-            uint4 v[2];
             weights wn;
             wn.fetch(x, k + 16*kb);
-            wn.get(v);
-            wb[0] = v[0];
-            wb[1] = v[1];
+            wb[0] = wn.get(0);
+            wb[1] = wn.get(1);
         } else {
             const half4 a0 = half4(y0[k/4]), a1 = half4(y1[k/4]), a2 = half4(y0[k/4 + 2]), a3 = half4(y1[k/4 + 2]);
 #define XMX_PAIR(v, a, b) as_type<uint>(half2(v.a, v.b))
@@ -617,6 +861,86 @@ kernel void kernel_mul_mm_xmx(
         d[(ulong) (8*i + 2*n)*args.ne0 + 16*j] = sum[j][i][n]*(1.0f/NV_WEIGHT); }
 #define XMX_STORE(i, j) XMX_STORE1(i, j, 0) XMX_STORE1(i, j, 1) XMX_STORE1(i, j, 2) XMX_STORE1(i, j, 3)
     XMX_ALL(XMX_STORE)
+}
+
+// Mixtures of experts: dst's rows in tiles of up to 32 that one expert has, as kernel_mul_mm_id takes them. Most tiles are half
+// empty, and every weight is for one tile only. 4 SIMD-groups have 32 rows of src0 each, 64 values at a time. Each thread has a
+// row's weights and puts them into threadgroup memory only because the matrix unit wants half of them from another one. Of src1's rows
+// each puts 16 values there, for all four.
+#define XMX_ID_M 128
+template<typename weights>
+kernel void kernel_mul_mm_id_xmx(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * htpe,
+        device const char * hids,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    threadgroup uint4 sb[XMX_ID_M*8];
+    threadgroup uint4 sa[256];
+
+    // the tile: an expert, its first row in hids, and how many it has
+    device const uint * tiles = (device const uint *) htpe;
+    if (tgpig.x >= tiles[0]) {
+        return;
+    }
+    const int im = tiles[1 + 3*tgpig.x], n1 = min(int(tiles[3 + 3*tgpig.x]), 32);
+    device const int * ids = (device const int *) hids + tiles[2 + 3*tgpig.x];
+    const bool upper = n1 > 16;
+
+    const int l = tiisg, t = tiitg, r0 = tgpig.y*XMX_ID_M;
+    device const char * x = src0 + args.nb02*im + args.nb01*min(r0 + t, args.ne0 - 1);
+
+    // row ya of src1 and the 4th behind it, and which values of each 16: qa, 8 behind, and the same of the next 16
+    const int ia = t/32, ua = t/8%4, ya = 8*ia + t%4, qa = t/4%2;
+    const int id0 = ids[min(ya, n1 - 1)], id1 = ids[min(ya + 4, n1 - 1)];
+    device const float4 * y0 = (device const float4 *) (src1 + args.nb12*(id0/args.ne20) + args.nb11*(id0%args.ne20%args.ne11)) + 4*ua + qa;
+    device const float4 * y1 = (device const float4 *) (src1 + args.nb12*(id1/args.ne20) + args.nb11*(id1%args.ne20%args.ne11)) + 4*ua + qa;
+    threadgroup uint4 * wa = sa + 64*ua + 16*ia + 4*(t%4) + 2*qa;
+    threadgroup uint4 * wb = sb + 8*t;
+    threadgroup const uint4 * pb = sb + 8*(sgitg*32 + l%16) + l/16;
+    threadgroup const uint2 * pa = (threadgroup const uint2 *) sa + l;
+
+    float4 sum[2][4];
+    XMX_ALL(XMX_ZERO)
+
+    for (int k = 0; k < args.ne00; k += 64) {
+#define XMX_ID_PUTB(u) { weights wn; wn.fetch(x, k + 16*u); wb[2*u] = wn.get(0); wb[2*u + 1] = wn.get(1); }
+        NV_EACH4(XMX_ID_PUTB)
+        {
+            const half4 a0 = half4(y0[k/4]), a1 = half4(y1[k/4]), a2 = half4(y0[k/4 + 2]), a3 = half4(y1[k/4 + 2]);
+            wa[0] = uint4(XMX_PAIR(a0, x, z), XMX_PAIR(a1, x, z), XMX_PAIR(a2, x, z), XMX_PAIR(a3, x, z));
+            wa[1] = uint4(XMX_PAIR(a0, y, w), XMX_PAIR(a1, y, w), XMX_PAIR(a2, y, w), XMX_PAIR(a3, y, w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#define XMX_ID_GETA(i) const half4 a##i = as_type<half4>(pa[32*i + 128*u]);
+#define XMX_ID_MADD(i, j) sum[j][i] = windfall_matmul8x16(sum[j][i], a##i, as_type<half4>(b##j.xy), as_type<half4>(b##j.zw));
+#define XMX_ID_STEP(n) { const int u = n; \
+            const uint4 b0 = pb[2*u], b1 = pb[128 + 2*u]; \
+            XMX_ID_GETA(0) XMX_ID_GETA(1) \
+            XMX_ID_MADD(0, 0) XMX_ID_MADD(1, 0) XMX_ID_MADD(0, 1) XMX_ID_MADD(1, 1) \
+            if (upper) { \
+                XMX_ID_GETA(2) XMX_ID_GETA(3) \
+                XMX_ID_MADD(2, 0) XMX_ID_MADD(3, 0) XMX_ID_MADD(2, 1) XMX_ID_MADD(3, 1) \
+            } }
+        NV_EACH4(XMX_ID_STEP)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // a row of dst for each row of ids
+    const int row = r0 + sgitg*32 + l%16;
+#define XMX_ID_STORE1(i, n) { const int y = 8*i + 2*n + l/16; \
+        if (y < n1) { \
+            device float * d = (device float *) dst + (ulong) ids[y]*args.ne0 + row; \
+            if (row < args.ne0) { d[0] = sum[0][i][n]*(1.0f/NV_WEIGHT); } \
+            if (row + 16 < args.ne0) { d[16] = sum[1][i][n]*(1.0f/NV_WEIGHT); } \
+        } }
+#define XMX_ID_STORE(i) XMX_ID_STORE1(i, 0) XMX_ID_STORE1(i, 1) XMX_ID_STORE1(i, 2) XMX_ID_STORE1(i, 3)
+    NV_EACH4(XMX_ID_STORE)
 }
 
 // Flash attention on Intel's matrix units, for the same cases as kernel_flash_attn_ext_hmma: 32 queries of one head in each
@@ -758,38 +1082,49 @@ template [[host_name("kernel_flash_attn_ext_windfall_xmx_f16_dk128_dv128")]] ker
 template [[host_name("kernel_flash_attn_ext_windfall_xmx_f16_dk256_dv256")]] kernel flash_attn_ext_xmx_t kernel_flash_attn_ext_xmx<256>;
 
 typedef decltype(kernel_mul_mm_hmma<nv_weights_q4_K>) mul_mm_hmma_t;
-#define HMMA_KERNELS(type, nl) \
-template [[host_name("kernel_mul_mm_windfall_" #type "_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights<block_##type, nl, dequantize_##type>>; \
-template [[host_name("kernel_mul_mm_windfall_xmx_" #type "_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights<block_##type, nl, dequantize_##type>>;
-HMMA_KERNELS(q1_0, 8)
-HMMA_KERNELS(q2_0, 4)
-HMMA_KERNELS(q4_0, 2)
-HMMA_KERNELS(q4_1, 2)
-HMMA_KERNELS(q5_0, 2)
-HMMA_KERNELS(q5_1, 2)
-HMMA_KERNELS(mxfp4, 2)
-HMMA_KERNELS(q2_K, QK_NL)
-HMMA_KERNELS(q3_K, QK_NL)
-HMMA_KERNELS(iq2_xxs, QK_NL)
-HMMA_KERNELS(iq2_xs, QK_NL)
-HMMA_KERNELS(iq3_xxs, QK_NL)
-HMMA_KERNELS(iq3_s, QK_NL)
-HMMA_KERNELS(iq2_s, QK_NL)
-HMMA_KERNELS(iq1_s, QK_NL)
-HMMA_KERNELS(iq1_m, QK_NL)
-HMMA_KERNELS(tq2_0, QK_NL)
-template [[host_name("kernel_mul_mm_windfall_q4_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q4_K>;
-template [[host_name("kernel_mul_mm_windfall_xmx_q4_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_q4_K>;
-template [[host_name("kernel_mul_mm_windfall_q5_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q5_K>;
-template [[host_name("kernel_mul_mm_windfall_xmx_q5_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_q5_K>;
-template [[host_name("kernel_mul_mm_windfall_iq4_nl_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_iq4_nl>;
-template [[host_name("kernel_mul_mm_windfall_xmx_iq4_nl_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_iq4_nl>;
-template [[host_name("kernel_mul_mm_windfall_iq4_xs_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_iq4_xs>;
-template [[host_name("kernel_mul_mm_windfall_xmx_iq4_xs_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_iq4_xs>;
-template [[host_name("kernel_mul_mm_windfall_q6_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q6_K>;
-template [[host_name("kernel_mul_mm_windfall_xmx_q6_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_q6_K>;
-template [[host_name("kernel_mul_mm_windfall_q8_0_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q8_0>;
-template [[host_name("kernel_mul_mm_windfall_xmx_q8_0_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_q8_0>;
+typedef decltype(kernel_mul_mm_id_xmx<xmx_weights_q4_K>) mul_mm_id_xmx_t;
+#define HMMA_KERNEL(type, ...) \
+template [[host_name("kernel_mul_mm_windfall_" #type "_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<__VA_ARGS__>;
+#define XMX_KERNELS(type, ...) \
+template [[host_name("kernel_mul_mm_windfall_xmx_" #type "_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<__VA_ARGS__>; \
+template [[host_name("kernel_mul_mm_id_windfall_xmx_" #type "_f32")]] kernel mul_mm_id_xmx_t kernel_mul_mm_id_xmx<__VA_ARGS__>;
+#define NV_KERNELS(type, nl) \
+HMMA_KERNEL(type, nv_weights<block_##type, nl, dequantize_##type>) \
+XMX_KERNELS(type, xmx_weights<nv_weights<block_##type, nl, dequantize_##type>>)
+NV_KERNELS(q1_0, 8)
+NV_KERNELS(q2_0, 4)
+NV_KERNELS(q4_0, 2)
+NV_KERNELS(q4_1, 2)
+NV_KERNELS(q5_0, 2)
+NV_KERNELS(q5_1, 2)
+NV_KERNELS(mxfp4, 2)
+NV_KERNELS(q2_K, QK_NL)
+NV_KERNELS(q3_K, QK_NL)
+NV_KERNELS(iq1_s, QK_NL)
+NV_KERNELS(iq1_m, QK_NL)
+NV_KERNELS(tq2_0, QK_NL)
+HMMA_KERNEL(iq2_xxs, nv_weights<block_iq2_xxs, QK_NL, dequantize_iq2_xxs>)
+XMX_KERNELS(iq2_xxs, xmx_weights_iq2_xxs)
+HMMA_KERNEL(iq2_xs, nv_weights<block_iq2_xs, QK_NL, dequantize_iq2_xs>)
+XMX_KERNELS(iq2_xs, xmx_weights_iq2_xs)
+HMMA_KERNEL(iq2_s, nv_weights<block_iq2_s, QK_NL, dequantize_iq2_s>)
+XMX_KERNELS(iq2_s, xmx_weights_iq2_s)
+HMMA_KERNEL(iq3_xxs, nv_weights<block_iq3_xxs, QK_NL, dequantize_iq3_xxs>)
+XMX_KERNELS(iq3_xxs, xmx_weights_iq3_xxs)
+HMMA_KERNEL(iq3_s, nv_weights<block_iq3_s, QK_NL, dequantize_iq3_s>)
+XMX_KERNELS(iq3_s, xmx_weights_iq3_s)
+HMMA_KERNEL(q4_K, nv_weights_q4_K)
+XMX_KERNELS(q4_K, xmx_weights_q4_K)
+HMMA_KERNEL(q5_K, nv_weights_q5_K)
+XMX_KERNELS(q5_K, xmx_weights_q5_K)
+HMMA_KERNEL(iq4_nl, nv_weights_iq4_nl)
+XMX_KERNELS(iq4_nl, xmx_weights_iq4_nl)
+HMMA_KERNEL(iq4_xs, nv_weights_iq4_xs)
+XMX_KERNELS(iq4_xs, xmx_weights_iq4_xs)
+HMMA_KERNEL(q6_K, nv_weights_q6_K)
+XMX_KERNELS(q6_K, xmx_weights_q6_K)
+HMMA_KERNEL(q8_0, nv_weights_q8_0)
+XMX_KERNELS(q8_0, xmx_weights_q8_0)
 
 // Matrix times vector for SIMD-groups of 32, with 16-bit floats, two at a time: weights become them without a conversion, as
 // above. q4_K's keep the exponent's 16 on top, and the vector's sum says how much of the result that is. The vector is NV_SHRINK

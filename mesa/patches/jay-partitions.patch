@@ -1,4 +1,5 @@
-Jay: lets a caller say how the registers are divided between 64-bit, 32-bit and 16-bit values (paco_intel.c, compile_best).
+Jay: lets a caller say how the registers are divided between 64-bit, 32-bit and 16-bit values, and how much
+work the shader came out as (paco_intel.c, compile_best).
 Mesa's license (MIT).
 --- a/src/intel/compiler/jay/jay_partition.c
 +++ b/src/intel/compiler/jay/jay_partition.c
@@ -22,3 +23,28 @@ Mesa's license (MIT).
     /* As above, but for non-split stride-4 GPRs this time: if the minimum vector
      * length can't fit in any single existing block, we will need a new block
      * for it.
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -4814,9 +4814,22 @@
+    util_dynarray_fini(&nj.converge_blocks);
+ }
+ 
++/* Windfall: how much the last shader's arithmetic is, for a caller that picks one of several. Loops count as in jay_block::weight */
++_Thread_local float jay_work;
++
+ static void
+ jay_gather_stats(const jay_shader *s, struct genisa_stats *stats)
+ {
++   jay_work = 0;
++   jay_foreach_function(s, f) {
++      jay_foreach_block(f, block) {
++         jay_foreach_inst_in_block(block, I) {
++            if (I->op != JAY_OPCODE_SYNC && I->op != JAY_OPCODE_DPAS)
++               jay_work += block->weight * (I->uniform || jay_type_size_bits(I->type) < 32 ? 1 : 2);
++         }
++      }
++   }
++
+    jay_foreach_inst_in_shader(s, f, I) {
+       if (I->op != JAY_OPCODE_SYNC) {
+          stats->instrs++;
