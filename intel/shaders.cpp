@@ -285,29 +285,32 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
                 return double(groups) * row * rows * kTimes / double(us) / 1e3;
             };
             const double q4 = stream(kStreamq4, 2304, 8), q6 = stream(kStreamq6, 3360, 8), q8 = stream(kStreamq8, 4352, 16);
-            const auto attempt = [&](const char *what, const auto &kernel) {
+            const auto attempt = [&](const char *what, const auto &kernel, uint32_t tall = 1) {
                 uint64_t fastest = ~0ull, all = 0;
                 for (int i = 0; i < 100 && all < 200000; i++) {
-                    const uint64_t took = std::max<uint64_t>(shaders.run(queue, kernel, {kColumns / 128 * 512, kRows / 128, kLayers * 8}), 1);
+                    const uint64_t took = std::max<uint64_t>(shaders.run(queue, kernel, {kColumns / 128 * 512 * tall, kRows / 128 / tall, kLayers * 8}), 1);
                     fastest = std::min(fastest, took), all += took;
                 }
                 printf("  %-52s %7.2f TFLOPS\n", what, 2.0 * kRows * kColumns * kLength * kLayers * 8 / double(fastest) / 1e6), fflush(stdout);
             };
-            printf("%s, %s:\n", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached");
-            attempt("0 as now", kTry_multiply);
-            attempt("2 nothing read from VRAM", kTry_try2);
-            attempt("2b only src1 read", kTry_try12);
-            attempt("2c only the weights read", kTry_try13);
-            attempt("9 64 values a step, rows of src1 read in one piece", kTry_try9);
-            attempt("10 as 9, only src1 read", kTry_try10);
-            attempt("11 as 9, only the weights read", kTry_try11);
-            if (mocs == PACO_XE2_CACHED) { // is it the same product?
+            const auto right = [&](const char *what, const auto &kernel, uint32_t tall) { // is it the same product?
                 for (uint32_t i = 0; i < kRows * kColumns; i += kSample) shaders.set_data(i, kUntouched);
-                shaders.run(queue, kTry_try9, {kColumns / 128 * 512, kRows / 128, 1});
+                shaders.run(queue, kernel, {kColumns / 128 * 512 * tall, kRows / 128 / tall, 1});
                 uint32_t wrong = 0;
                 for (uint32_t i = 0; i < kRows * kColumns; i += kSample) wrong += std::bit_cast<float>(shaders.data(i)) != product(i % kRows, i / kRows);
-                printf("  9: %u results wrong\n", wrong), fflush(stdout);
-            }
+                printf("  %s: %u results wrong\n", what, wrong), fflush(stdout);
+            };
+            printf("%s, %s:\n", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached");
+            attempt("0 as now", kTry_multiply);
+            attempt("2 as now, nothing read from VRAM", kTry_try2);
+            attempt("9 64 values a step", kTry_try9);
+            attempt("14 as 9, neighbors read neighboring weights", kTry_try14);
+            attempt("15 as 14, 256 rows, 32 SIMD-groups", kTry_try15, 2);
+            attempt("16 as 15, src1 in 16 bits (wrong results)", kTry_try16, 2);
+            attempt("17 as 15, nothing read from VRAM", kTry_try17, 2);
+            attempt("18 as 15, only src1 read", kTry_try18, 2);
+            attempt("19 as 15, only the weights read", kTry_try19, 2);
+            if (mocs == PACO_XE2_CACHED) right("9", kTry_try9, 1), right("14", kTry_try14, 1), right("15", kTry_try15, 2);
             const double llama = 2.0 * kRows * kColumns * kLength * kLayers / double(fastest) / 1e6;
             char line[320];
             snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, llama.cpp's matrix product %.2f TFLOPS, its products with a vector %.0f, %.0f and %.0f GB/s (q4_K, q6_K, q8_0), at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, llama, q4, q6, q8, shaders.clock);
