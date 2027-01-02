@@ -95,6 +95,7 @@ enum {
     MA_DRAW_NEXT, /* struct ma_draw_next */
     MA_LAST = MA_DRAW_NEXT,
 };
+#define MA_NO_TEXTURE "a texture that could not be made" /* in the reason why work was refused */
 
 /* IDs are the app's, unique over all kinds, never 0 */
 struct ma_arena { struct ma_cmd h; uint32_t id, surface; uint64_t size; };

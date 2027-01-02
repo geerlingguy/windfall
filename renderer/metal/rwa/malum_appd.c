@@ -238,7 +238,7 @@ static struct obj *get(uint32_t id, int kind) {
 }
 /* a texture that could not be made: its ID stays taken, and work that names it is refused, not run without it */
 static int lost(uint32_t id) { return id && id < n_objs && objs[id] && objs[id]->kind == K_TEXTURE && !objs[id]->tex; }
-#define NO_TEXTURE "a texture that could not be made"
+#define NO_TEXTURE MA_NO_TEXTURE
 static void early_quiet(void);
 static struct obj *put(uint32_t id, int kind) {
     if (!id || id > 1u << 22) return NULL;

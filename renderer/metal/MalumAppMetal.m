@@ -150,6 +150,12 @@ static id app_error(const char *domain, NSInteger code, const char *msg) {
     id info = [objc_getClass("NSDictionary") dictionaryWithObject:app_str(msg) forKey:app_str("NSLocalizedDescription")];
     return [objc_getClass("NSError") errorWithDomain:app_str(domain) code:code userInfo:info];
 }
+/* a command buffer's: out of memory (8) is one that ANGLE lives with */
+static id app_failed(const char *why) {
+    const char *at = why;
+    while (*at && !ravyn_has_prefix(at, MA_NO_TEXTURE)) at++;
+    return app_error("MTLCommandBufferErrorDomain", *at ? 8 : 1, why);
+}
 static uint32_t app_bpp(NSUInteger pf) {
     if (pf == 250 || pf == 240 || pf == 241 || pf == 26 || pf == 576 || pf == 577) return 2;
     if (pf == 116) return 8; /* RGBA16Bfloat */
@@ -774,6 +780,7 @@ static int app_unmade(id desc) {
     const NSUInteger pf = app_u(desc, "pixelFormat", 70), type = app_u(desc, "textureType", 2);
     return !pf || pf == 263 || ((pf == 550 || pf == 551) && (type == 5 || type == 6));
 }
+#define APP_LARGE (64ul << 20)
 static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size_t offset, size_t stride,
                       const struct app_planes *two) {
     MalumAppTexture *t = [[MalumAppTexture alloc] init];
@@ -809,7 +816,12 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
         m.stride2 = (uint32_t)(t->_stride2 = two->stride2);
         m.offset2 = t->_offset2 = two->offset2;
     }
-    app_setup(&m, sizeof m);
+    /* A large one is made now, and there is none if the card has no room, as in Metal. WebKit's ANGLE gives up all of WebGL after a
+     * command buffer that failed, until Safari is restarted */
+    char err[400];
+    if (t->_bytes < APP_LARGE) app_setup(&m, sizeof m);
+    else if (app_run((const uint8_t *)&m, sizeof m, err, sizeof err, NULL, 0) > 0)
+        return app_log("app: no texture of %lu MB: %s", t->_bytes >> 20, err), [t release], nil;
     [t swizzleBy:(uint32_t)app_u(desc, "swizzle", 0)];
     return t;
 }
@@ -874,6 +886,7 @@ static id app_texture(MalumAppDevice *dev, id desc, MalumAppBuffer *linear, size
     }
     [self map];
     MalumAppTexture *t = app_texture(_device, desc, self, off, bpr, NULL);
+    if (!t) return nil;
     t->_buffer = self;
     t->_options = _options;
     return t;
@@ -2852,7 +2865,7 @@ static void app_hook_present(void) {
         app_canvas_unlock(show, locked);
     } else if (!show && to == _n) [self unshown];
     free(b);
-    if (rc && !_error) _error = [app_error("MTLCommandBufferErrorDomain", 1, err) retain];
+    if (rc && !_error) _error = [app_failed(err) retain];
 }
 - (void)schedule {
     for (unsigned i = 0; i < _nacts; i++) if (_acts[i].kind == 2) [_acts[i].event raise:_acts[i].value until:_until];
@@ -2994,7 +3007,7 @@ static void app_hook_present(void) {
     if (later) {
         if (app_came(later, err, sizeof err)) {
             _undrawn = 2;
-            if (!_error) _error = [app_error("MTLCommandBufferErrorDomain", 1, err) retain];
+            if (!_error) _error = [app_failed(err) retain];
         }
         [self copyIn:0];
     }
@@ -3970,6 +3983,7 @@ static void app_hook_layer(void) {
     if (!copy) return nil;
     MalumAppTexture *t = app_texture(self, d, copy, 0, stride, second ? &two : NULL);
     [copy release];
+    if (!t) return nil;
     t->_surface = CFRetain(s);
     t->_plane = plane;
     app_canvas_new(t, s, d, by);
