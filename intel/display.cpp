@@ -352,7 +352,7 @@ Display::Pll Display::dp_pll(uint8_t rate) { // mtl_c20_dp_rbr, _hbr1, _hbr2
     }
     fail("no clock for a DisplayPort rate of 0x%02x", rate);
 }
-Display::Pll Display::hdmi_pll(uint32_t khz) { // intel_c20_compute_hdmi_tmds_pll
+Display::Pll Display::hdmi_pll(uint32_t khz) { // intel_c20_compute_hdmi_tmds_pll, with what mtl_c20_hdmi_* have where the two differ
     const uint64_t rate = uint64_t(khz) * 10000;
     const auto log2 = [](uint64_t v) { return uint32_t(std::bit_width(v) - 1); };
     const uint32_t divider = log2(9999999999ull / rate), shift = log2(4999999999ull * 256 / rate);
@@ -361,7 +361,7 @@ Display::Pll Display::hdmi_pll(uint32_t khz) { // intel_c20_compute_hdmi_tmds_pl
     const uint32_t times = uint32_t(std::min<uint64_t>((vco * 16 + (rate >> 1)) / rate, 255));
     return {{0xbe88, 4u << 13 | 1u << 12 | 8u << 8, 0}, {0x0500, 5, 0, 0},
             {uint16_t(divider << 13 | 2 * uint32_t(multiplier >> 32)), uint16_t(31u << 10 | 1u << 8 | times), uint16_t(range << 14 | 20u << 7 | 6),
-             uint16_t(2u << 14 | 124u << 7 | 64), 0, 0, 1u << 13 | 1u << 9, 1, uint16_t(multiplier >> 16), uint16_t(multiplier), 1}};
+             uint16_t(2u << 14 | 124u << 7 | 64), 0, 0, 1u << 13 | 1u << 9, uint16_t(multiplier & 0xffff ? 0xffff : 1), uint16_t(multiplier >> 16), uint16_t(multiplier), 1}};
 }
 
 void Display::bus_reset(uint32_t port, uint32_t lane) {

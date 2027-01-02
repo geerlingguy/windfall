@@ -31,6 +31,8 @@ struct Screen : Bus {
     std::vector<uint8_t> i2c;
     uint32_t i2cLeft = 0;
     bool scrambled = false, lanesTrained = false;
+    bool ofAdapter = false;
+    uint8_t adapterOff = 1; // the switch of a passive adapter from DisplayPort, in front of the HDMI monitor
 
     Screen() {
         const Mode dp{533250, 3840, 3888, 3920, 4000, 2160, 2163, 2168, 2222, false, true}, hdmi{148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, false, false};
@@ -50,7 +52,7 @@ struct Screen : Bus {
         if (r == 0xc5108) return i2cLeft ? 1u << 11 : 1u << 14;
         if (r == 0xc510c) {
             uint32_t v = 0;
-            for (uint32_t i = 0; i < 4 && i2cLeft; i++, i2cLeft--) v |= uint32_t(edid[1][ddcAt++ & 127]) << 8 * i;
+            for (uint32_t i = 0; i < 4 && i2cLeft; i++, i2cLeft--) v |= uint32_t(ofAdapter ? adapterOff : edid[1][ddcAt++ & 127]) << 8 * i;
             return v;
         }
         return regs[r];
@@ -79,7 +81,11 @@ struct Screen : Bus {
         if (r == 0xc5104 && v >> 30 & 1 && v >> 25 & 1) { // GMBUS: a transfer
             check(regs[0xc5100] == 9, "the wrong DDC pin");
             const uint32_t address = v >> 1 & 127, bytes = v >> 16 & 511;
-            if (v & 1) check(address == 0x50 && v >> 26 & 1, "a read of something else than the EDID"), ddcAt = uint8_t(v >> 8), i2cLeft = bytes;
+            if (v & 1) {
+                ofAdapter = address == 0x40;
+                check(v >> 26 & 1 && (ofAdapter ? (v >> 8 & 0xff) == 0x20 && bytes == 1 : address == 0x50), "a read of something else than the EDID or the adapter's switch");
+                ddcAt = uint8_t(v >> 8), i2cLeft = bytes;
+            } else if (address == 0x40 && (regs[0xc510c] & 0xff) == 0x20) adapterOff = uint8_t(regs[0xc510c] >> 8);
             else if (address == 0x54 && (regs[0xc510c] & 0xff) == 0x20) scrambled = regs[0xc510c] >> 8 & 3;
         }
         if (r == 0xc510c) regs[r] = v;
@@ -169,6 +175,7 @@ void display_tests() {
     check(d.link(0).lanes == 4 && d.link(0).rate == 0x14 && d.settled(0), "the DisplayPort link");
     d.show(all[1], hdmi, small, 1); // on a larger screen
     check(card.regs[0x68980] >> 31 && card.regs[0x68974] == (1920u << 16 | 1080), "the scaler");
+    check(!card.adapterOff, "the adapter's output");
     const uint32_t surface = card.regs[0x7019c];
     check(card.ggtt.at((8 << 20) + surface / 4096 * 8) == ((512ull << 20) | 3ull << 52 | 3), "the picture's place");
     check(d.flip({560 << 20, 3840, 2160, 15360}, 0) && card.regs[0x7019c] == surface + (48 << 20), "another picture");
