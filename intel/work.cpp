@@ -325,6 +325,13 @@ void Guc::judge(const std::vector<uint32_t> &m) {
     if (type == 1 && (action == 0x1008 || action == 0x6000) && m.size() > 1 && lost && lost(m[1], name(action))) return;
     if (type == 1 && name(action)) {
         std::string data;
+        if (action == 0x6002 && m.size() > 4) { // xe_guc_pagefault_desc
+            const auto space = spaces.find(m[2] >> 12);
+            char text[160];
+            snprintf(text, sizeof text, "%s at 0x%llx in %s %u,", (m[3] & 3) == 0 ? "read" : (m[3] & 3) == 1 ? "write" : "atomic", (unsigned long long)((uint64_t(m[4]) << 32 | m[3]) & ~0xfffull),
+                     space == spaces.end() ? "an unknown space" : "the space of context", space == spaces.end() ? m[2] >> 12 : space->second);
+            data = std::string(" ") + text;
+        }
         for (size_t i = 1; i < m.size(); i++) data += " " + std::to_string(m[i]);
         fail("the GuC reports: %s (0x%x,%s)", name(action), action, data.c_str());
     }
@@ -410,6 +417,10 @@ Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space, ui
     image[CTX_MI_MODE] = STOP_RING << 16;
     for (uint32_t i = 0; i < image.size(); i++) guc_.set_word(context_ + kPage + i * 4, image[i]);
     emit({MI_ARB_ON_OFF | 1, 0});
+    // CS_CHICKEN1: another context waits for whole threadgroups. As it starts, threads stop halfway, which needs memory for what they
+    // hold that nobody sets up. Mesa does the same for its own (init_common_queue_state), and Metal's jobs have no such first commands
+    if (engine_.kind == kRender || engine_.kind == kCompute) set_registers({{engine_.base + 0x580, 6 << 16 | 2}});
+    guc_.spaces[space.number()] = id_;
 
     const uint32_t descriptor = (guc.ggtt() + context_) | 1 | 3 << 3 | 1 << 8; // LRC_VALID, LRC_LEGACY_64B_CONTEXT, LRC_PRIVILEGE: uses the space
     guc_.tell({0x4502, 1, id_, engine_.kind, 1u << engine_.logical, 0, 0, 0, 0, 0, descriptor, 0});

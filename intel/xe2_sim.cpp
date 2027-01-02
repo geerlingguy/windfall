@@ -342,6 +342,7 @@ struct WorkCard final : GucCard {
         bool on, policy;
     };
     std::map<uint32_t, Context> contexts;
+    std::map<uint32_t, bool> wholeGroups; // contexts that let whole threadgroups end before another has the engine
     std::map<uint32_t, uint64_t> queue; // settings by key
     bool open = false, render = false, ccs = false, controlled = false;
     std::map<uint32_t, uint32_t> clocks; // settings by number
@@ -600,13 +601,20 @@ struct WorkCard final : GucCard {
             } else if (w == 0x18800101) {
                 const uint64_t low = next(), batch = uint64_t(next()) << 32 | low;
                 check(flushed, "a job before the old addresses were dropped");
+                check((c.kind != 0 && c.kind != 4) || wholeGroups.count(id), "threads can stop halfway for another context");
                 if (!commands(batch, c)) return send({0x6000, id});
                 drained = true, jobs++;
-            } else if (w >> 23 == 0x22) { // MI_LOAD_REGISTER_IMM: a context's own settings for drawing
+            } else if (w >> 23 == 0x22) { // MI_LOAD_REGISTER_IMM: a context's own settings
                 const uint32_t pairs = ((w & 255) + 1) / 2;
-                check(c.kind == 0 && !(w & 1 << 19), "settings of a context that doesn't draw");
+                check((c.kind == 0 || c.kind == 4) && !(w & 1 << 19), "settings of a context that doesn't draw");
                 for (uint32_t i = 0; i < pairs; i++) {
                     const uint32_t at = next(), v = next();
+                    if ((at & 0xfff) == 0x580) { // CS_CHICKEN1
+                        check(at == base + 0x580 && v == 0x60002, "where threads stop for another context");
+                        wholeGroups[id] = true;
+                        continue;
+                    }
+                    check(c.kind == 0, "settings of a context that doesn't draw");
                     check((at == 0x6208 || at == 0x83a8 || at == 0x6204 || at == 0x7300 || (!larger && (at == 0x5588 || at == 0x62a8 || at == 0x7010))) && v >> 16 == (v & 0xffff) && v, "a setting for drawing");
                 }
             } else {

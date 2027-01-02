@@ -9,6 +9,7 @@
 
 #include <mutex>
 #include <functional>
+#include <map>
 
 #include <memory>
 
@@ -69,6 +70,7 @@ public:
     void tell(const std::vector<uint32_t> &action);                      // puts a message in its queue
     std::vector<uint32_t> hear(uint32_t action, uint32_t id, uint32_t us); // waits for that event. Throws when it reports an error
     std::function<bool(uint32_t context, const char *what)> lost; // of a context that the GuC took off the card: true if its owner knows now
+    std::map<uint32_t, uint32_t> spaces; // each address space's number, and the context that uses it, to name who made a page fault
     void listen();                                                       // takes what is there. Throws the same
     uint32_t take(uint32_t bytes, uint32_t alignment = 4096);            // memory until the next start, zeroed. An offset for these:
     uint32_t word(uint32_t at) { return bus_.vram32(vram() + at); }
