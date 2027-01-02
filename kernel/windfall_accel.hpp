@@ -52,6 +52,7 @@ struct Card {
     uint64_t soundCpu = 0;   // CPU physical address of the registers of the card's HD Audio function, ready to use, or 0. With
                              // it the host window's last kSoundBytes are that function's (WF_CAP_HOST_WINDOW)
     uint64_t hostKept = 0;   // of the host window, right before those: the host's own, for what the card has to reach
+    void (*startDmaFor)(const void *hostCtx) = nullptr; // as startDma, for a host without writable data of its own
 };
 
 void publish(const Card &card) noexcept;

@@ -4,20 +4,30 @@
 // through the host's add-on slot (addon_slot.h). The BCM2712's PCIe does not snoop CPU caches; host memory comes
 // from HOSTALLOC; windfall-amdgpu gfx-init programs the AGP aperture; pcie1.cpp posts the card before publish.
 // An Nvidia card gets a build of its own, with one host window that pcie1.cpp allocates.
+//
+// WF_ALTRA is the module for Malum on the Ampere Altra (../altra/card.cpp), through the same slot. There PCIe snoops the
+// caches, RAM has the same address for the card, and the host sets a window of it aside. One build does for every card.
 
 #include <stddef.h>
 #include "addon_slot.h"
 #include "vma2_kpi.hpp"
 #include "windfall_abi.h"
 
-#ifdef WF_PI5_NVIDIA // windfall_accel_nvidia.cpp: windfall-nvidia reads the Pi's displays, and writes the card's desktop to them. HOSTALLOC is for sound
+#if defined WF_ALTRA
+#define WF_HOST_CAPS (WF_CAP_HOST_WINDOW | WF_CAP_COHERENT | WF_CAP_IDS | WF_CAP_TURNS | WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP | WF_CAP_DISPLAY | WF_CAP_DISPLAYS)
+#elif defined WF_PI5_NVIDIA // windfall_accel_nvidia.cpp: windfall-nvidia reads the Pi's displays, and writes the card's desktop to them. HOSTALLOC is for sound
 #define WF_HOST_CAPS (WF_CAP_HOST_WINDOW | WF_CAP_HOSTALLOC | WF_CAP_IDS | WF_CAP_TURNS | WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP | WF_CAP_DISPLAY | WF_CAP_DISPLAYS)
 #else
 #define WF_HOST_CAPS (WF_CAP_HOSTALLOC | WF_CAP_SCANOUT | WF_CAP_SCANOUT_FLIP | WF_CAP_DISPLAY | WF_CAP_DISPLAYS)
 #endif
+#ifdef WF_ALTRA
+#define WF_HOST_IOGPU 0
+#define WF_HOST_PROGRAM_AGP 1
+#else
 #define WF_HOST_PIECES 1 // of RAM, for an Nvidia card's host window: in both builds, which share struct Card
 #define WF_HOST_IOGPU 1
 #define WF_HOST_PROGRAM_AGP 0
+#endif
 #define WF_HOST_LATE_POST 1
 #define WF_HOST_LOG "[windfall] "
 
@@ -25,8 +35,12 @@ namespace windfall {
 using namespace ::windfall;
 
 namespace host {
+#ifdef WF_ALTRA
+inline uint64_t bus_addr(uint64_t phys) { return phys; }
+#else
 // The inbound window that reaches all RAM has its bus addresses at 64 GiB.
 inline uint64_t bus_addr(uint64_t phys) { return 1ull << 36 | phys; }
+#endif
 inline bool before_register() { return true; }
 struct RegisterGuard : KextLock {
     explicit RegisterGuard(const void *ctx)
@@ -63,7 +77,7 @@ inline uint32_t displays_in_ram(const void *ctx) { return env(ctx)->displays_in_
 inline IOReturn display_target(const void *ctx, uint32_t display, uintptr_t client, ScanoutView &v) { return env(ctx)->display_target(display, client, &v); }
 inline bool display_flip(const void *ctx, uint32_t display, uintptr_t client, uint32_t index) { return env(ctx)->display_flip(display, client, index); }
 inline bool display_view(const void *ctx, uint32_t display, ScanoutView &v) { return env(ctx)->display_view(display, &v); }
-inline bool display_off(const void *ctx, uint32_t display) { return env(ctx)->bytes >= sizeof(addon_host) && env(ctx)->display_off && env(ctx)->display_off(display); }
+inline bool display_off(const void *ctx, uint32_t display) { return env(ctx)->bytes >= offsetof(addon_host, card) && env(ctx)->display_off && env(ctx)->display_off(display); }
 static_assert(sizeof(addon_mode) == sizeof(wf_mode) && offsetof(addon_mode, negative) == offsetof(wf_mode, negative));
 inline void display_monitor(const void *ctx, uint32_t display, const wf_display *d) {
     if (d) env(ctx)->display_monitor(display, d->edid, reinterpret_cast<const addon_mode *>(d->modes), d->count);

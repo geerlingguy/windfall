@@ -319,7 +319,7 @@ class Kernel:
             at, size = self.pieces.get(a[0], (0x8000_0000, 256 << 20))
             self.put(a[2], "<Q", size)
             return at
-        elif "7prepareEj" in n or "8completeEj" in n or "7releaseEv" in n:
+        elif "7prepareEj" in n or "8completeEj" in n or "7releaseEv" in n or "6retainEv" in n:
             return 0
         elif "getBytesNoCopy" in n:
             return a[0]
@@ -610,4 +610,5 @@ def main():
     print("the module runs: card found, service published, every call answered; other devices left alone")
 
 
-main()
+if __name__ == "__main__":
+    main()

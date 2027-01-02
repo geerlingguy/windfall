@@ -64,6 +64,8 @@ jobs:
           python3 ci/package/test_image.py build/windfall-image build/pi5-module/windfall-kernel.so
           python3 ci/package/test_module.py build/windfall-image build/pi5-module/windfall-kernel.so
           ci/package/test_install.sh build/windfall-image build/pi5-module/windfall-kernel.so
+          hosts/pi5/build.sh build/altra-module altra
+          python3 ci/package/test_altra_module.py build/windfall-image build/altra-module/windfall-kernel.so
       - name: An app's frame is finished before it is presented
         run: renderer/test/test_app_present.sh
       - name: Order between an app's queues over a surface
