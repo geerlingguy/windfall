@@ -36,6 +36,17 @@ diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdg
           goto error_va_alloc;
        }
  
+@@ -833,8 +827,9 @@
+        * Allocating 5 times the entry size leads us to the next power of two and results
+        * in a much better memory utilization:
+        *   5 * 3/4 = 3.75 usable with buffer size 4
++       * The Pi 5 has 16 MiB of GTT, where 4 MiB in one piece are rarely free: what the CPU reads would go to VRAM
+        */
+-      if (entry_size * 5 > slab_size)
++      if (entry_size * 5 > slab_size && (!(domains & RADEON_DOMAIN_GTT) || aws->info.gart_size_kb > 65536))
+          slab_size = util_next_power_of_two(entry_size * 5);
+    }
+ 
 diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
 --- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
 +++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.h
