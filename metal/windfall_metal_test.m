@@ -1504,7 +1504,7 @@ static void counter_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 
 /* Private arrays, most of them too large for registers, with the whole GPU busy. */
 static void private_array_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
-    const uint32_t most = [dev.name containsString:@"Intel"] ? 1900 : 2560; /* Intel's cards have 2048 words for each thread */
+    const uint32_t most = strstr(dev.name.UTF8String, "Intel") ? 1900 : 2560; /* Intel's cards have 2048 words for each thread */
     NSString *const src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "template <int N> static uint walk(uint i) {\n"
         "    uint a[N];\n"

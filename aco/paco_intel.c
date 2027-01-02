@@ -139,6 +139,30 @@ number_threads(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* Our copies write part of a word as an atomic AND and OR. Here as single bytes: the card has no atomics in the computer's memory */
+static bool
+store_bytes(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_global_atomic || nir_intrinsic_atomic_op(in) != nir_atomic_op_ior)
+      return false;
+   nir_intrinsic_instr *and = NULL;
+   for (nir_instr *i = nir_instr_prev(&in->instr); i && !and; i = nir_instr_prev(i))
+      if (i->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_global_atomic)
+         and = nir_instr_as_intrinsic(i);
+   if (!and || nir_intrinsic_atomic_op(and) != nir_atomic_op_iand)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *to = in->src[0].ssa, *value = in->src[1].ssa, *keep = and->src[1].ssa;
+   for (unsigned i = 0; i < 4; i++) {
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, keep, 0xffu << 8 * i), 0));
+      nir_store_global(b, nir_u2u8(b, nir_ushr_imm(b, value, 8 * i)), nir_iadd_imm(b, to, i), .align_mul = 1);
+      nir_pop_if(b, NULL);
+   }
+   nir_instr_remove(&and->instr);
+   nir_instr_remove(&in->instr);
+   return true;
+}
+
 /* The bytes of the code without its tables, 0 if it failed */
 static uint32_t
 compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_nir, struct paco_kernel *out, char *err, size_t errlen)
@@ -149,6 +173,8 @@ compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_
    union brw_any_prog_key key = {0};
    const uint16_t *size = s->info.workgroup_size;
 
+   if (!strncmp(kernel, "pectin_", 7))
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, store_bytes, nir_metadata_none, NULL);
    if (tables)
       NIR_PASS(_, s, nir_shader_intrinsics_pass, read_tables, nir_metadata_control_flow, (void *)&tables);
    s->info.min_subgroup_size = s->info.max_subgroup_size = s->info.api_subgroup_size = 32;
