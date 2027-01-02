@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT
+// Runs jobs on the card through the GuC: an address space for them, and a queue for each engine that is used. Steps and names are
+// those of Linux 6.18's xe driver (MIT): xe_guc_ct.c, xe_guc_submit.c, xe_lrc.c, xe_pt.c, xe_ring_ops.c, xe_hw_engine.c, xe_wa.c.
+// All of it is in VRAM.
+#pragma once
+#include "guc.hpp"
+
+namespace windfall::intel {
+
+// What jobs see as their memory: 48 bits of addresses, in a page table of five levels
+class Space {
+public:
+    explicit Space(Guc &guc);
+    // VRAM at `vram` appears at `address`. All three in whole 4 KiB; 2 MiB pages where they fit. Don't change a mapping in use
+    void map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache = kUncached);
+    uint64_t root() const; // what a context takes
+    static constexpr uint32_t kCached = 0, kUncached = 3; // entries of the card's table of cache settings (xe2_pat_table)
+
+private:
+    Guc &guc_;
+    uint32_t root_;
+};
+
+class Queue {
+public:
+    Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space); // id: one that no other queue has
+    ~Queue();
+    Queue(const Queue &) = delete;
+    void submit(uint64_t batch); // commands in the space, which end with MI_BATCH_BUFFER_END
+    void wait(uint32_t us);      // for everything submitted. Throws Error with what the GuC and the engine say
+    const Engine &engine() const { return engine_; }
+
+private:
+    void emit(const std::vector<uint32_t> &words);
+    Guc &guc_;
+    const Engine engine_;
+    const uint32_t id_;
+    uint32_t ring_ = 0, context_ = 0; // offsets in the GuC's memory
+    uint32_t tail_ = 0, count_ = 0;   // bytes, jobs
+    bool enabled_ = false;
+};
+
+// Gives every engine jobs that write numbers, and the copy engines one that copies 1 MiB. Checks the results in VRAM, and throws
+// Error when one is wrong. Returns a line for each engine
+std::vector<std::string> first_jobs(Guc &guc);
+
+} // namespace windfall::intel

@@ -2,7 +2,8 @@
 // Starts the GuC, the processor on the card that all work goes through, and asks it what the card has. Everything it uses is in
 // VRAM, so the card needs no access to the computer's memory. Steps and names are those of Linux 6.18's xe driver (MIT):
 // xe_guc.c, xe_guc_ads.c, xe_wopcm.c, xe_ggtt.c, xe_mocs.c, xe_pat.c. This is its first, minimal start
-// (xe_guc_min_load_for_hwconfig): enough to get answers, not yet to submit work.
+// (xe_guc_min_load_for_hwconfig): enough to get answers. With Mode::Work it also gets what it needs to run jobs, which work.hpp
+// builds on.
 #pragma once
 #include "xe2.hpp"
 
@@ -11,17 +12,27 @@
 namespace windfall::intel {
 
 class Awake;
+struct Tables;
+
+struct Engine {
+    const char *name;
+    uint32_t kind;              // GuC class: 0 render, 3 copy, 4 compute
+    uint32_t instance, logical; // its number in the hardware, and among those that are there
+    uint32_t base;              // of its registers
+    uint32_t pages;             // of 4 KiB in its context, with the page in front (xe_gt_lrc_size)
+};
 
 class Guc {
 public:
     // Keeps the graphics part awake until it's destroyed, which also stops the GuC
-    Guc(Bus &bus, const Identity &id, const Details &details, const std::vector<uint8_t> &file, uint16_t device, uint8_t revision);
+    enum class Mode { Ask, Work };
+    Guc(Bus &bus, const Identity &id, const Details &details, const std::vector<uint8_t> &file, uint16_t device, uint8_t revision, Mode mode = Mode::Ask);
     ~Guc();
     Guc(const Guc &) = delete;
 
     void start(); // throws Error with the GuC's own reason. May be called again: it resets the GuC first
     void stop();  // puts it in reset and takes its memory out of the GGTT
-    std::vector<uint32_t> hardware(); // the card's table of its own features: key, length in words, values, and so on
+    std::vector<uint32_t> hardware(); // the card's table of its own features: key, length in words, values, and so on. Mode::Ask only
 
     uint32_t status = 0;    // GUC_STATUS after the start
     uint64_t startedIn = 0; // microseconds
@@ -30,7 +41,25 @@ public:
     static constexpr uint32_t kGgtt = 16u << 20;   // where the GuC sees it
     uint32_t size() const { return size_; }        // bytes
 
+    // Mode::Work, in work.cpp
+    const std::vector<Engine> &engines() const { return engines_; }
+    void tell(const std::vector<uint32_t> &action);                      // puts a message in its queue
+    std::vector<uint32_t> hear(uint32_t action, uint32_t id, uint32_t us); // waits for that event. Throws when it reports an error
+    void listen();                                                       // takes what is there. Throws the same
+    uint32_t take(uint32_t bytes, uint32_t alignment = 4096);            // memory until the next start, zeroed. An offset for these:
+    uint32_t word(uint32_t at) { return bus_.vram32(kVram + at); }
+    void set_word(uint32_t at, uint32_t value) { bus_.set_vram32(kVram + at, value); }
+    std::string describe(const Engine &engine); // its registers, for an error message
+    Bus &bus() { return bus_; }
+
 private:
+    void work_tables(Tables &tables);
+    void work_engines();
+    void work_settings();
+    void work_connect();
+    void reset_all();
+    std::vector<uint32_t> message();
+    void judge(const std::vector<uint32_t> &message);
     void reset();
     void caches();
     void reserve();
@@ -47,6 +76,13 @@ private:
     bool first_; // graphics 20.01 (B580, B570), which needs workarounds that 20.02 (the larger chip) doesn't
     uint32_t tables_ = 0, private_ = 0, log_ = 0, answer_ = 0, size_ = 0; // offsets
     bool mapped_ = false;
+
+    bool work_;
+    std::vector<Engine> engines_;
+    uint32_t computeMask_ = 0;
+    uint32_t extra_ = 0, pool_ = 0, taken_ = 0; // offsets
+    uint32_t sendTail_ = 0, receiveHead_ = 0, fence_ = 0; // words
+    bool connected_ = false;
 };
 
 } // namespace windfall::intel

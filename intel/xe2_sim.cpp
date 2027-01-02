@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Runs xe2.cpp and guc.cpp against a simulated Arc B580 and made-up GuC files. Offsets are written out here again. The card
+// Runs xe2.cpp, guc.cpp and work.cpp against a simulated Arc B580 and made-up GuC files. Offsets are written out here again. The card
 // answers the graphics part's registers only while it's awake, and takes writes only where the tool may write. Its GuC reads
 // everything through the GGTT and checks what it's given. It can't tell whether a real card agrees: the fuses, the VRAM's
 // layout and how the GuC behaves are made up.
 // Usage: xe2_sim [GUC.bin]
-#include "guc.hpp"
+#include "work.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -97,7 +97,7 @@ static std::vector<uint8_t> guc_file(uint32_t release) {
     return b;
 }
 
-struct GucCard final : Card {
+struct GucCard : Card {
     enum Fault { None, BadSignature, Silent, Exception, StuckReset, StuckCopy, NotInReset, WopcmFixed, Refuses, Mute, EmptyTable, BadVram, LaterAnswer };
     Fault fault = None;
     std::vector<uint8_t> file;
@@ -212,8 +212,9 @@ struct GucCard final : Card {
         else ggtt.erase(page);
     }
     uint32_t vram32(uint64_t at) override { return fault == BadVram ? 0 : word(at); }
+    virtual bool works() const { return false; }
     void set_vram32(uint64_t at, uint32_t v) override {
-        check(!running, "the VRAM was changed under a running GuC");
+        check(!running || works(), "the VRAM was changed under a running GuC");
         word(at) = v;
     }
     void copy() {
@@ -231,21 +232,23 @@ struct GucCard final : Card {
         for (uint32_t at = 0; at < 384; at += 4) check(guc32(set[0xc200] + at) == file32(128 + code + at), "the key as the GuC sees it");
         check((regs[0xc050] & ~0xfffu) >= 128 + code + 0x6000, "the protected memory is too small");
         // the parameters
-        check(set[0xc180] == 0 && set[0xc188] == 0 && set[0xc18c] == 0 && set[0xc190] == 64 && set[0xc198] == 0xe20b0000, "parameters");
+        check(set[0xc180] == 0 && set[0xc188] == (works() ? 0x800u : 0) && set[0xc18c] == (works() ? 16u : 0) && set[0xc190] == 64 && set[0xc198] == 0xe20b0000, "parameters");
         const uint32_t log = set[0xc184];
         check((log & 0xfff) == (7 | 3 << 4 | 15 << 6), "the log's sizes");
         for (uint32_t at = 0; at < 4096 + (16 << 10) + (64 << 10) + (1 << 20); at += 4096) check(guc32((log & ~0xfffu) + at) == 0, "the log");
         const uint32_t ads = set[0xc194] >> 1 << 12;
         const uint32_t policies = guc32(ads + 4100), system = guc32(ads + 4104), own = guc32(ads + 4244);
         check(policies == ads + 4572 && guc32(policies + 64) == 500000 && guc32(policies + 68) == 1 && guc32(policies + 72) == 15, "policies");
-        check(system == ads + 4668 && guc32(system) == 0x20202020 && guc32(system + 508) == 0x20202020 && guc32(system + 512) == 0, "engines");
+        check(system == ads + 4668 && guc32(system + 508) == 0x20202020, "engines");
+        check_engines(ads, system);
         check(!(own & 0xfff), "the GuC's own memory isn't aligned");
         for (uint32_t at = 0; at < file32(120); at += 4096) check(guc32(own + at) == 0, "the GuC's own memory");
         check(own >= ads + 21820 && own + file32(120) <= (log & ~0xfffu), "the GuC's tables overlap");
         set[0xc314] = fault == StuckCopy ? 1 : 0;
         running = true, starts++;
     }
-    void answer() {
+    virtual void check_engines(uint32_t, uint32_t system) { check(guc32(system) == 0x20202020 && guc32(system + 512) == 0, "engines"); }
+    virtual void answer() {
         check(set[0x190240] == 0x4100 && set[0x190248] == 0, "the request");
         if (fault == Mute) return;
         if (fault == Refuses) { set[0x190240] = 0xe0070030; return; }
@@ -318,6 +321,320 @@ static void guc_tests(const std::vector<uint8_t> &file) {
     refuses("only 20.01", [&] { Guc guc(other, id, d, file, 0xe212, 0); });
 }
 
+// Takes jobs too: its GuC reads messages from the queue in VRAM, and its engines run the few commands that the jobs are made of,
+// through the page table. They run at once, so nothing here is about timing.
+struct WorkCard final : GucCard {
+    enum Trouble { Fine, Hang, NotMapped, Refusal, WrongNumber, LostEvent, StuckFullReset };
+    Trouble trouble;
+    struct Context {
+        uint32_t kind, mask, at;
+        bool on, policy;
+    };
+    std::map<uint32_t, Context> contexts;
+    std::map<uint32_t, uint64_t> queue; // settings by key
+    bool open = false, render = false, ccs = false;
+    int resets = 0, jobs = 0, copies = 0, wraps = 0;
+    uint32_t sendHead = 0, receiveTail = 0;
+    explicit WorkCard(const std::vector<uint8_t> &f, Trouble t = Fine) : GucCard(f), trouble(t) { regs[0x9114] = 0xfu << 16; }
+    bool works() const override { return true; }
+    static bool engine(uint32_t r) {
+        for (const uint32_t base : {0x2000u, 0x1a000u, 0x1c000u, 0x1e000u, 0x26000u, 0x22000u, 0x3ee000u})
+            if (r >= base && r < base + 0x400) return true;
+        return r == 0x14800 || r == 0x14804;
+    }
+    static bool cores(uint32_t r) { return (r >= 0xe000 && r < 0xf000) || r == 0x7044; }
+    static bool tuning(uint32_t r) { return r == 0xb158 || r == 0x8828 || r == 0xb108 || r == 0xb104 || r == 0x4148 || r == 0xb0c8; }
+    uint32_t rd32(uint32_t r) override {
+        if (r == 0xd84) return render;
+        if (engine(r)) {
+            check(awake && render, "an engine's register was read while it sleeps");
+            return set[r];
+        }
+        if (cores(r) || tuning(r)) {
+            check(locked && steered && (render || !cores(r)), "a core's register was read without the selector");
+            return set.contains(r) ? set[r] : 0x00040000;
+        }
+        return GucCard::rd32(r);
+    }
+    void wr32(uint32_t r, uint32_t v) override {
+        if (r == 0xa278) {
+            check(awake && (v == 0x10001 || v == 0x10000), "FORCEWAKE_RENDER");
+            render = v & 1;
+        } else if (r == 0x941c && v == 1) {
+            check(awake && render, "a reset while the card sleeps");
+            resets++, running = copied = open = ccs = false, polls = 0;
+            contexts.clear(), queue.clear();
+            for (auto i = set.begin(); i != set.end();) i = engine(i->first) || cores(i->first) || tuning(i->first) ? set.erase(i) : std::next(i);
+            set[r] = trouble == StuckFullReset;
+        } else if (engine(r)) {
+            check(awake && render, "an engine's register was written while it sleeps");
+            const uint32_t o = r & 0x3ff;
+            const bool whole = r < 0x14000 || r > 0x14fff ? o == 0x98 || o == 0x80 : false;
+            set[r] = whole ? v : (set[r] & ~(v >> 16)) | (v & v >> 16); // the others take a mask in their upper half
+            if (!whole) check(!(v & 0xffff & ~(v >> 16)), "a masked register without its mask");
+        } else if (cores(r) || tuning(r)) {
+            check(locked && steered, "a core's register was written without the selector");
+            const bool masked = cores(r) && r != 0xe530 && r != 0xe7c8 && r != 0xe7cc;
+            set[r] = masked ? (set[r] & ~(v >> 16)) | (v & v >> 16) : v;
+        } else {
+            GucCard::wr32(r, v);
+        }
+    }
+    void check_engines(uint32_t ads, uint32_t system) override {
+        check(guc32(system) == 0x20202000 && guc32(system + 96) == 0x20200800 && guc32(system + 128) == 0x03020100, "the engines' numbers");
+        check(guc32(system + 512) == 1 && guc32(system + 524) == 0x101 && guc32(system + 528) == 15 && guc32(system + 516) == 0, "the engines that are there");
+        check(guc32(ads + 4116 + 64) == 4 * 4096 - 4096 - 384 && guc32(ads + 4116 + 64 + 12) == 2 * 4096 - 4096 - 384 && guc32(ads + 4116 + 64 + 16) == 3 * 4096 - 4096 - 384, "the contexts' sizes");
+        for (const uint32_t kind : {0u, 3u, 4u}) check(guc32(guc32(ads + 4116 + kind * 4)) == 0, "the empty contexts");
+        const auto list = [&](uint32_t kind, uint32_t instance) {
+            std::map<uint32_t, uint32_t> l;
+            const uint32_t at = guc32(ads + (kind * 32 + instance) * 8), n = guc32(ads + (kind * 32 + instance) * 8 + 4);
+            for (uint32_t i = 0; i < n; i++) l[guc32(at + i * 16)] = guc32(at + i * 16 + 8);
+            return l;
+        };
+        const auto r = list(0, 0), b = list(3, 8), c = list(4, 3);
+        check(r.size() == 17 && r.at(0x229c) == 1 && r.at(0x2080) == 0 && r.at(0xe4f0) == 3 && r.at(0xe7c8) == 2 && r.at(0x14804) == 1, "the render engine's registers");
+        check(b.size() == 6 && b.contains(0x3ee29c) && c.size() == 6 && c.contains(0x260a8) && list(1, 0).empty(), "the other engines' registers");
+        const uint32_t faults = guc32(ads + 4248);
+        check(faults == ads + 21692 && guc32(faults) == ~0u && guc32(faults + 4) == ~0u, "the fault queues");
+        for (uint32_t i = 0; i < 3; i++) {
+            const uint32_t q = faults + 32 + i * 32, at = guc32(q + 8);
+            check(guc32(q + 12) == 65536 && guc32(q + 4) == 0 && guc32(at) == 0 && guc32(at + 65532) == 0, "a fault queue");
+            check(guc32(q) == uint32_t(ggtt[at >> 12] & 0xfffff000), "a fault queue's two addresses");
+        }
+        for (uint32_t i = 0; i < 2; i++)
+            for (uint32_t k = 0; k < 6; k++)
+                for (const uint32_t at : {4252u, 4380u}) check(guc32(guc32(ads + at + (i * 16 + k) * 4)) == 0, "what to record after a hang");
+        check(guc32(guc32(ads + 4508)) == 0, "what to record after a hang");
+        const uint32_t keys = guc32(ads + 4516), bytes = guc32(ads + 4524);
+        check(bytes == (larger ? 8 : 16) && guc32(keys) == (larger ? 0x90090000u : 0x90050000u) && guc32(keys + bytes - 4) == 0x900b0000, "workarounds of the GuC");
+        for (const uint32_t base : {0x2000u, 0x26000u, 0x3ee000u})
+            check(set[base + 0x29c] == 8 && set[base + 0x98] == ~0u && guc32(set[base + 0x80]) == 0 && !(set[base + 0x9c] & 256), "an engine isn't on");
+        check(set[0x14800] & 1 && set[0xb158] == 0x0004007f && set[0x8828] == 1u << 23 && (set.contains(0xb0c8) && set[0xb0c8] == 0x11111000u) == !larger, "graphics settings");
+    }
+    void answer() override {
+        if (open) return messages();
+        const uint32_t key = set[0x190244] >> 16;
+        if (set[0x190240] == 0x4509) {
+            check(set[0x190244] == 1 && queue.size() == 6 && queue[0x904] == 4096 && queue[0x907] == 131072, "the queues' settings");
+            open = true, sendHead = receiveTail = 0;
+            set[0x190240] = 0xf0000000;
+            return;
+        }
+        check(set[0x190240] == 0x508 && key >= 0x902 && key <= 0x907 && (set[0x190244] & 0xffff) == (key == 0x904 || key == 0x907 ? 1u : 2u), "a setting");
+        queue[key] = set[0x190248] | uint64_t(set[0x19024c]) << 32;
+        set[0x190240] = 0xf0000001;
+    }
+    uint32_t &cell(uint32_t at) { // in the GGTT
+        guc32(at);
+        return word((ggtt[at >> 12] & 0xffffffffff000ull) + (at & 0xfff));
+    }
+    void send(std::vector<uint32_t> m, uint32_t type = 1) {
+        const uint32_t at = uint32_t(queue[0x905]), state = uint32_t(queue[0x906]);
+        m[0] |= 1u << 31 | type << 28;
+        m.insert(m.begin(), uint32_t(m.size()));
+        for (const uint32_t w : m) cell(at + receiveTail * 4) = w, receiveTail = (receiveTail + 1) % 32768;
+        cell(state + 4) = receiveTail;
+    }
+    void messages() {
+        const uint32_t at = uint32_t(queue[0x902]), state = uint32_t(queue[0x903]);
+        if (cell(state + 4) < sendHead) {
+            for (; sendHead < 1024; sendHead++) check(cell(at + sendHead * 4) == 0, "the end of the queue isn't empty");
+            sendHead = 0, wraps++;
+        }
+        while (sendHead != cell(state + 4)) {
+            const uint32_t n = cell(at + sendHead * 4) & 0xff;
+            check(n && !(cell(at + sendHead * 4) & 0xff00) && sendHead + 1 + n <= 1024, "a message's length");
+            std::vector<uint32_t> m(n);
+            for (uint32_t i = 0; i < n; i++) m[i] = cell(at + (sendHead + 1 + i) * 4);
+            sendHead = (sendHead + 1 + n) % 1024;
+            cell(state) = sendHead;
+            check(m[0] >> 28 == 2, "a message's type");
+            handle(m[0] & 0xffff, m);
+        }
+    }
+    void handle(uint32_t action, const std::vector<uint32_t> &m) {
+        if (trouble == Refusal) return send({0x30 | 7 << 16}, 6);
+        if (action == 0x4502) {
+            check(m.size() == 12 && m[1] == 1 && !contexts.contains(m[2]) && (m[3] == 0 || m[3] == 3 || m[3] == 4) && m[11] == 0, "a context");
+            check((m[10] & 0xfff) == 0x119, "a context's descriptor");
+            contexts[m[2]] = {m[3], m[4], m[10] & ~0xfffu, false, false};
+            return;
+        }
+        check(m.size() > 1 && contexts.contains(m[1]), "a message about an unknown context");
+        Context &c = contexts[m[1]];
+        if (action == 0x100b) {
+            check(m.size() == 10 && m[2] == 0x20030001 && m[4] == 0x20010001 && m[6] == 0x20020001, "policies of a context");
+            c.policy = true;
+        } else if (action == 0x1001) {
+            check(m.size() == 3 && c.policy && c.on != bool(m[2]), "a context's switch");
+            c.on = m[2];
+            if (trouble != LostEvent) send({0x1002, m[1], m[2]});
+            if (c.on) run(m[1], c);
+        } else if (action == 0x1000) {
+            check(c.on, "a job for a context that is off");
+            run(m[1], c);
+        } else {
+            check(action == 0x4503 && !c.on, "a message");
+            contexts.erase(m[1]);
+            send({0x4600, m[1]});
+        }
+    }
+    uint64_t root = 0;
+    uint32_t *job(uint64_t address) { // through the page table
+        uint64_t table = root;
+        for (int level = 4; level >= 0; level--) {
+            check((table & 0xfff) == 0x1b, "a page table's entry");
+            const uint64_t at = (table & 0xffffffffff000ull) + (address >> (12 + 9 * level) & 511) * 8;
+            const uint64_t v = uint64_t(word(at + 4)) << 32 | word(at);
+            if (!v) return nullptr;
+            if (level == 0 || (level == 1 && v & 128)) {
+                check((v & 0x803) == 0x803 && (v & 0x18) == 0x18, "a page");
+                const uint64_t mask = level ? 0x1fffff : 0xfff;
+                return &word((v & 0xffffffffff000ull & ~mask) + (address & mask & ~3ull));
+            }
+            table = v;
+        }
+        return nullptr;
+    }
+    void run(uint32_t id, const Context &c) {
+        const uint32_t image = c.at + 4096;
+        const uint32_t base = c.kind == 0 ? 0x2000 : c.kind == 3 ? (c.mask == 1 ? 0x22000 : 0x3ee000) : std::map<uint32_t, uint32_t>{{1, 0x1a000}, {2, 0x1c000}, {4, 0x1e000}, {8, 0x26000}}[c.mask];
+        check(base && cell(image + 4) == (0x11081000u | 29) && cell(image + 0x84) == (0x11081000u | 17), "a context's lists");
+        check(cell(image + 8) == base + 0x244 && cell(image + 0xc) == 0x90009 && cell(image + 0x10) == base + 0x34 && cell(image + 0xc8) == base + 0x270, "a context's registers");
+        check(cell(image + (c.kind == 0 ? 68 : c.kind == 3 ? 70 : 52) * 4) == 0x05000001, "the end of a context's list");
+        if (c.kind == 3) check(cell(image + 65 * 4) == (0x11081000u | 3) && cell(image + 66 * 4) == base + 0x200, "a copy engine's list");
+        if (c.kind == 0) check(cell(image + 54 * 4) == (0x11081000u | 3), "a render engine's list");
+        check(cell(image + 0x71 * 4) == 1u << 24 && cell(image + 11 * 4) == 0x3001, "a context's settings");
+        check(set[base + 0xc4] == (c.kind == 4 ? 0x308u : 0x306u) && set[base + 0xd4] == 0xc080 && set[base + 0x50] == 0x1000, "an engine's settings");
+        check(set[0xe4f0] == 2 && set[0xe7cc] == 0x00049000 && set[0xe7c8] == (larger ? 0x00042000u : 0x04042000u) && set[0x14800] == 3 && set[0x14804] == 0, "the cores' settings");
+        root = uint64_t(cell(image + 49 * 4)) << 32 | cell(image + 51 * 4);
+        const uint32_t ring = cell(image + 9 * 4), tail = cell(image + 7 * 4);
+        uint32_t &head = cell(image + 5 * 4);
+        check(!(tail & 7) && tail < 16384, "the ring's tail");
+        if (trouble == Hang) return;
+        bool flushed = false, drained = false;
+        while (head != tail) {
+            const auto next = [&] { const uint32_t v = cell(ring + head); head = (head + 4) % 16384; return v; };
+            const uint32_t w = next();
+            if (w == 0 || w == 0x04000001) continue;
+            if ((w & ~1u) == 0x02800100) continue; // parsing ahead
+            if ((w & 0xff800000) == 0x13000000) {
+                check(c.kind == 3 && (w & 0x4003) == 0x4002, "a flush");
+                const uint32_t at = next();
+                check(at & 4 && next() == 0, "a flush's address");
+                if (w & 1 << 18) flushed = true;
+                else check(drained, "done before the job");
+                cell(at & ~7u) = next();
+            } else if ((w & 0xffff0000) == 0x7a000000) {
+                check(c.kind != 3 && (w & 255) == 4, "a flush on a copy engine");
+                const uint32_t flags = next(), at = next();
+                check(next() == 0, "a flush's address");
+                const uint32_t v = next();
+                next();
+                check(flags & 1 << 20 && (c.kind == 0 || !(flags & 0x120b3013u)), "a flush's flags");
+                if (flags & 1 << 18) flushed = true;
+                if (flags & 1 << 24) check(drained && flags & 1 << 14, "done before the job"), cell(at) = v;
+            } else if (w == 0x10400002) {
+                const uint32_t at = next();
+                check(next() == 0, "a number's address");
+                cell(at) = next();
+            } else if (w == 0x18800101) {
+                const uint64_t low = next(), batch = uint64_t(next()) << 32 | low;
+                check(flushed, "a job before the old addresses were dropped");
+                if (!commands(batch, c)) return send({0x6000, id});
+                drained = true, jobs++;
+            } else {
+                check(false, "a command in the ring");
+            }
+        }
+    }
+    bool commands(uint64_t at, const Context &c) {
+        for (;;) {
+            const auto next = [&] { const uint32_t *v = job(at); check(v, "commands that aren't mapped"); at += 4; return *v; };
+            const uint32_t w = next();
+            if (w == 0x05000000) return true;
+            if (w == 0x10000002) {
+                const uint64_t low = next(), to = uint64_t(next()) << 32 | low;
+                const uint32_t v = next();
+                uint32_t *cell = trouble == NotMapped ? nullptr : job(to);
+                if (!cell) return false;
+                *cell = trouble == WrongNumber ? ~v : v;
+            } else if (w == 0x50800008) {
+                check(c.kind == 3, "a copy on another engine");
+                const uint32_t d1 = next(), d2 = next(), d3 = next();
+                const uint64_t tl = next(), to = uint64_t(next()) << 32 | tl;
+                const uint32_t d6 = next(), d7 = next();
+                const uint64_t fl = next(), from = uint64_t(next()) << 32 | fl;
+                check(d1 == 0xc3301000 && !d2 && !d6 && d7 == 0x00301000 && (d3 & 0xffff) == 1024, "a copy");
+                for (uint64_t i = 0; i < (d3 >> 16) * 4096ull; i += 4) {
+                    const uint32_t *a = job(from + i);
+                    uint32_t *b = job(to + i);
+                    if (!a || !b) return false;
+                    *b = *a;
+                }
+                copies++;
+            } else {
+                check(false, "a command of a job");
+            }
+        }
+    }
+};
+
+static void work_tests(const std::vector<uint8_t> &file) {
+    for (const bool larger : {false, true}) {
+        WorkCard card(file);
+        if (larger) card.enlarge();
+        const Identity id = identify(card);
+        const Details d = details(card, id);
+        {
+            Guc guc(card, id, d, file, 0xe20b, 0, Guc::Mode::Work);
+            for (int i = 1; i <= 2; i++) {
+                guc.start();
+                check(guc.engines().size() == 7, "the engines");
+                check(first_jobs(guc).size() == 7 && card.contexts.empty(), "the first jobs");
+                check(card.jobs == i * 142 && card.copies == i * 2, "the number of jobs");
+            }
+            Space space(guc); // large pages, and mistakes
+            space.map(4 << 20, 4ull << 30, 4 << 20, Space::kCached);
+            refuses("mapped already", [&] { space.map(5 << 20, 5ull << 30, 4096); });
+            refuses("mapped already", [&] { space.map(6 << 20, 6ull << 30, 2 << 20); });
+            refuses("can't map", [&] { space.map(1ull << 48, 0, 4096); });
+            const uint32_t batch = guc.take(4096);
+            guc.set_word(batch, 0x05000000);
+            space.map(0x1000, Guc::kVram + batch, 4096);
+            {
+                Queue queue(guc, guc.engines()[1], 9, space); // many jobs: both rings go around
+                for (int i = 0; i < 600; i++) {
+                    queue.submit(0x1000);
+                    if (i % 60 == 59) queue.wait(1000);
+                }
+                queue.wait(1000);
+            }
+            check(card.wraps > 0 && card.contexts.empty(), "the queue didn't go around");
+            guc.stop();
+            check(!card.running && card.ggtt.empty() && card.resets >= 3, "the stop");
+            refuses("aren't open", [&] { guc.tell({0x1000, 1}); });
+        }
+        check(!card.awake && !card.render && !card.locked, "the card was left in use");
+    }
+    const struct {
+        WorkCard::Trouble trouble;
+        const char *text;
+    } faults[] = {{WorkCard::Hang, "job 1 of 1 isn't done"}, {WorkCard::NotMapped, "isn't mapped (0x6000, 1). Started 1, done 0 of 1. render engine"}, {WorkCard::Refusal, "refuses a message: error 0x30, hint 0x7"},
+                  {WorkCard::WrongNumber, "render engine wrote"}, {WorkCard::LostEvent, "doesn't send 0x1002"}, {WorkCard::StuckFullReset, "graphics part doesn't end"}};
+    for (const auto &f : faults) {
+        WorkCard card(file, f.trouble);
+        const Identity id = identify(card);
+        const Details d = details(card, id);
+        refuses(f.text, [&] {
+            Guc guc(card, id, d, file, 0xe20b, 0, Guc::Mode::Work);
+            guc.start();
+            first_jobs(guc);
+        });
+        check(!card.awake && !card.render && !card.locked && !card.running, "left in use after an error");
+    }
+}
+
 int main(int argc, char **argv) {
     check(is_battlemage(0xe20b) && !strcmp(model(0xe20b), "Arc B580") && !is_battlemage(0x56a1), "PCI IDs");
     {
@@ -386,6 +703,7 @@ int main(int argc, char **argv) {
     refuses("only 100 bytes", [&] { parse_guc({file.begin(), file.begin() + 100}); });
     refuses("isn't a GuC file", [] { parse_guc(std::vector<uint8_t>(4096)); });
     guc_tests(file);
+    work_tests(file);
     if (argc > 1) {
         FILE *f = fopen(argv[1], "rb");
         check(f, "could not open the GuC file");
@@ -394,6 +712,7 @@ int main(int argc, char **argv) {
         fclose(f);
         const GucFile real = parse_guc(b);
         guc_tests(b);
+        work_tests(b);
         printf("%s: GuC %u.%u.%u\n", argv[1], real.major, real.minor, real.patch);
     }
     printf("PASS: simulated B580\n");

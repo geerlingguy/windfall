@@ -7,8 +7,10 @@
 //   start GUC.bin   starts the GuC with that file, prints the card's own table of its features, stops it, and does it all again.
 //                   Writes to VRAM and registers; no driver, like details. Until the card's next reset the size of the GuC's
 //                   protected memory stays set, to the same numbers as Linux's
+//   jobs GUC.bin    the same, but gives every engine jobs that write numbers, and the copy engines one that copies. Resets the
+//                   graphics part (not the card) before and after
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
-#include "guc.hpp"
+#include "work.hpp"
 
 #include <cerrno>
 #include <cinttypes>
@@ -184,6 +186,28 @@ int start(const char *path) {
     return 0;
 }
 
+int jobs(const char *path) {
+    const auto file = load(path);
+    SysfsBus bus(true);
+    const Identity id = identify(bus);
+    const Details d = details(bus, id);
+    Guc guc(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work);
+    bus.open_vram(Guc::kVram + guc.size());
+    for (int run = 1; run <= 2; run++) {
+        printf("start %d...\n", run);
+        fflush(stdout);
+        guc.start();
+        printf("the GuC is ready after %" PRIu64 " us, status 0x%08x, and has its queues\n", guc.startedIn, guc.status);
+        fflush(stdout);
+        for (const auto &line : first_jobs(guc)) printf("  %s\n", line.c_str());
+        guc.stop();
+        printf("stopped\n");
+        fflush(stdout);
+    }
+    printf("PASS: every engine runs jobs, twice\n");
+    return 0;
+}
+
 int check(const char *path) {
     const GucFile g = parse_guc(load(path));
     printf("GuC %u.%u.%u, submission interface %u.%u.%u\n", g.major, g.minor, g.patch, g.submitMajor, g.submitMinor, g.submitPatch);
@@ -199,8 +223,9 @@ int main(int argc, char **argv) {
         if (argc == 2 && command == "identify") return show(false);
         if (argc == 2 && command == "details") return show(true);
         if (argc == 3 && command == "start") return start(argv[2]);
+        if (argc == 3 && command == "jobs") return jobs(argv[2]);
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details|start GUC.bin, or windfall-intel check GUC.bin\n");
+        fprintf(stderr, "usage: WINDFALL_PCI=DDDD:BB:DD.F windfall-intel identify|details|start GUC.bin|jobs GUC.bin, or windfall-intel check GUC.bin\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);

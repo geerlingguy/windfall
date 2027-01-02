@@ -1,7 +1,7 @@
 # Intel cards
 
-**Nothing works yet, and no card has run this code.** It is the first two steps for Intel's Arc B-series (Battlemage, Xe2), for an Arc B580
-or Arc Pro B70, in Linux: find out what the card is and whether it starts well, then start its firmware. macOS, Metal and a picture come later.
+**Nothing works yet, and no card has run this code.** It is the first steps for Intel's Arc B-series (Battlemage, Xe2), for an Arc B580
+or Arc Pro B70, in Linux: find out what the card is and whether it starts well, then start its firmware and run small jobs on every engine. macOS, Metal and a picture come later.
 
 ## Try it
 
@@ -12,6 +12,7 @@ card's access to the computer's memory.
 sudo intel/test-linux.sh record ~/intel-out     # changes nothing. Best with Linux's own driver (xe) running
 sudo intel/test-linux.sh details ~/intel-out    # takes the card off that driver and looks inside
 sudo intel/test-linux.sh start ~/intel-out      # starts and stops the card's GuC firmware, twice
+sudo intel/test-linux.sh jobs ~/intel-out       # the same, and runs small jobs on its render, compute and copy engines
 sudo intel/test-linux.sh restore ~/intel-out    # gives it back
 ```
 
@@ -40,7 +41,8 @@ Each step ends with something to run. Linux comes first, because there a hang co
 |---|---|---|
 | 1. Identify (written) | `details` shows the card's memory size and the same Xe cores as Linux | `xe_pci.c`, `xe_vram.c`, `xe_gt_topology.c` |
 | 2. Start the GuC (written) | It reports that it is ready, and starts again after a stop | `xe_ggtt.c`, `xe_guc.c`, `xe_guc_ads.c`, `xe_wa.c` |
-| 3. First compute shader | A fence and a small shader give the right results | `xe_guc_submit.c`, `xe_lrc.c`, `xe_pt.c` |
+| 3a. First jobs (written) | Every engine writes the right numbers, and the copy engines copy | `xe_guc_ct.c`, `xe_guc_submit.c`, `xe_lrc.c`, `xe_pt.c`, `xe_wa.c` |
+| 3b. First compute shader | A small shader gives the right results | Mesa's `src/intel` |
 | 4. Shader compiler | Metal kernels run on the card in Linux | Mesa's `src/intel/compiler`, behind the AIR front end that ACO and NAK have here |
 | 5. Metal compute in macOS | `windfall-metal-test` and llama.cpp | `kernel/`, `metal/` |
 | 6. Picture, then the desktop | A monitor shows macOS | xe's display code, and Mesa's iris in radeonsi's place |

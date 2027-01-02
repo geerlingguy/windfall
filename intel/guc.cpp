@@ -2,9 +2,9 @@
 #include "guc.hpp"
 
 #include "awake.hpp"
+#include "tables.hpp"
 
 #include <algorithm>
-#include <cstddef>
 #include <cstring>
 
 namespace windfall::intel {
@@ -40,36 +40,9 @@ constexpr uint64_t XE_PAGE_PRESENT = 1, XE_GGTT_PTE_DM = 2, XELPG_GGTT_PTE_PAT1 
 constexpr uint32_t kPage = 4096;
 constexpr uint32_t align(uint32_t v, uint32_t to) { return (v + to - 1) / to * to; }
 
-// xe_guc_fwif.h
-struct RegisterSet {
-    uint32_t address;
-    uint16_t count, reserved;
-};
-struct Ads { // guc_ads
-    RegisterSet registers[16][32];
-    uint32_t reserved0, policies, system, reserved1, control;
-    uint32_t goldenContext[16], engineStateSize[16];
-    uint32_t privateData, faultQueues;
-    uint32_t captureInstance[2][16], captureClass[2][16], captureGlobal[2];
-    uint32_t workaroundsLow, workaroundsHigh, workaroundsSize, reserved[11];
-};
-struct Policies { // guc_policies
-    uint32_t queueDepth[16], promoteTime, valid, workItems, flags, reserved[4];
-};
-struct System { // guc_gt_system_info
-    uint8_t engines[16][32];
-    uint32_t enabled[16], generic[16];
-};
-struct Tables { // __guc_ads_blob. Engine usage and the fault queues' parameters follow there; all zero here
-    Ads ads;
-    Policies policies;
-    System system;
-    uint32_t usage[16][32][8], faults[32];
-};
-static_assert(offsetof(Ads, privateData) == 4244 && sizeof(Ads) == 4572 && sizeof(Policies) == 96 && sizeof(System) == 640);
-
 constexpr uint32_t kCrashLog = 16 << 10, kDebugLog = 64 << 10, kCaptureLog = 1 << 20; // xe_guc_log.h
 constexpr uint32_t kAnswer = 64 << 10;
+constexpr uint32_t kExtra = 0x70000, kPool = 8 << 20; // Mode::Work
 
 // no promotion, compression, L3 class, L3 policy, L4 policy, coherence
 constexpr uint32_t pat(uint32_t np, uint32_t comp, uint32_t clos, uint32_t l3, uint32_t l4, uint32_t coh) {
@@ -121,8 +94,9 @@ const char *firmware_error(uint32_t code) { // xe_guc_load_status
 }
 } // namespace
 
-Guc::Guc(Bus &bus, const Identity &id, const Details &details, const std::vector<uint8_t> &file, uint16_t device, uint8_t revision)
-    : bus_(bus), file_(parse_guc(file)), bytes_(file), device_(uint32_t(device) << 16 | revision), first_(id.graphics == 2001) {
+Guc::Guc(Bus &bus, const Identity &id, const Details &details, const std::vector<uint8_t> &file, uint16_t device, uint8_t revision, Mode mode)
+    : bus_(bus), file_(parse_guc(file)), bytes_(file), device_(uint32_t(device) << 16 | revision), first_(id.graphics == 2001),
+      work_(mode == Mode::Work) {
     if (!first_ && id.graphics != 2002) fail("graphics %u.%02u: only 20.01 and 20.02 are prepared here", id.graphics / 100, id.graphics % 100);
     constexpr uint32_t k64 = 64 << 10;
     tables_ = align(uint32_t(bytes_.size()), k64);
@@ -130,8 +104,13 @@ Guc::Guc(Bus &bus, const Identity &id, const Details &details, const std::vector
     log_ = private_ + align(file_.privateSize, k64);
     answer_ = log_ + align(kPage + kCrashLog + kDebugLog + kCaptureLog, k64);
     size_ = answer_ + kAnswer;
+    if (work_) {
+        extra_ = size_;
+        pool_ = extra_ + kExtra;
+        size_ = pool_ + kPool;
+    }
     if (kVram + size_ > details.usable) fail("the VRAM is too small for the GuC");
-    awake_ = std::make_unique<Awake>(bus_);
+    awake_ = std::make_unique<Awake>(bus_, work_);
 }
 Guc::~Guc() {
     try {
@@ -198,7 +177,7 @@ void Guc::put(uint32_t at, const void *data, size_t bytes) {
 
 void Guc::fill() { // xe_guc_ads_populate_minimal
     put(0, bytes_.data(), bytes_.size());
-    for (uint32_t at = tables_; at < size_; at += 4) bus_.set_vram32(kVram + at, 0);
+    for (uint32_t at = tables_; at < (work_ ? pool_ : size_); at += 4) bus_.set_vram32(kVram + at, 0);
     Tables t{};
     t.policies.promoteTime = 500000; // GLOBAL_POLICY_DEFAULT_DPC_PROMOTE_TIME_US
     t.policies.workItems = 15;       // GLOBAL_POLICY_MAX_NUM_WI
@@ -207,6 +186,7 @@ void Guc::fill() { // xe_guc_ads_populate_minimal
     t.ads.policies = kGgtt + tables_ + uint32_t(offsetof(Tables, policies));
     t.ads.system = kGgtt + tables_ + uint32_t(offsetof(Tables, system));
     t.ads.privateData = kGgtt + private_;
+    if (work_) work_tables(t);
     put(tables_, &t, sizeof t);
     for (size_t i = 0; i + 4 <= bytes_.size(); i += 4) {
         uint32_t want;
@@ -218,11 +198,13 @@ void Guc::fill() { // xe_guc_ads_populate_minimal
 
 void Guc::start() {
     status = 0, startedIn = 0;
+    if (work_) reset_all();
     reset();
     caches();
     reserve();
     fill();
     map(true);
+    if (work_) work_engines();
 
     // xe_guc_pc_raise_unslice: at its slowest the start takes much longer. 128 * 50 / 3 MHz is BMG_MERT_FREQ_CAP (Wa_22019338487)
     const uint32_t fastest = std::min(bus_.rd32(MTL_RP_STATE_CAP) & 0x1ff, first_ ? 128u : 0x1ffu);
@@ -234,6 +216,10 @@ void Guc::start() {
     // guc_init_params, guc_write_params
     uint32_t params[15] = {}; // the first stays 0
     params[1] = 1 | 1 << 1 | 1 << 2 | (kCrashLog / kPage - 1) << 4 | (kDebugLog / kPage - 1) << 6 | (kCaptureLog / (1 << 20) - 1) << 10 | (kGgtt + log_);
+    if (work_) {
+        params[2] = computeMask_ ? 1 << 11 : 0; // GUC_WA_DUAL_QUEUE
+        params[3] = 1 << 4;                     // GUC_CTL_ENABLE_LITE_RESTORE
+    }
     params[4] = 1 << 6; // GUC_LOG_DISABLED
     params[5] = (kGgtt + tables_) / kPage << 1;
     params[6] = device_;
@@ -271,9 +257,15 @@ void Guc::start() {
     if (!ready)
         fail("the GuC doesn't start: %s (status 0x%08x, header 0x%08x, scratch 13 0x%08x)", error ? error : "no answer within 3 s", status,
              bus_.rd32(GUC_HEADER_INFO), bus_.rd32(SOFT_SCRATCH + 13 * 4));
+    if (work_) {
+        work_connect();
+        work_settings();
+    }
 }
 
 void Guc::stop() {
+    connected_ = false;
+    if (work_) reset_all();
     reset();
     if (mapped_) map(false);
 }
