@@ -7,6 +7,7 @@
 #include "gfx9.hpp"
 #include "pm/vega10_pm.h"
 #include "sha256.hpp"
+#include "vega10_rom.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -745,6 +746,87 @@ bool posting() {
     return ok;
 }
 
+// vega10_rom.hpp reads the VBIOS through SMUIO ROM_INDEX (0x16828) and ROM_DATA (0x16829).
+bool rom_read() {
+    constexpr uint32_t kRomIndex = 0x16828, kRomData = 0x16829;
+    auto make = [](const char *atomSig, size_t blocks, uint16_t hdr) {
+        std::vector<uint8_t> img(blocks * 512, 0);
+        img[0] = 0x55, img[1] = 0xaa, img[2] = uint8_t(blocks);
+        std::memcpy(img.data() + 0x30, " 761295520", 10);
+        img[0x48] = uint8_t(hdr), img[0x49] = uint8_t(hdr >> 8);
+        if (hdr && hdr + 8 <= img.size()) std::memcpy(img.data() + hdr + 4, atomSig, 4);
+        uint8_t sum = 0;
+        for (const uint8_t b : img) sum = uint8_t(sum + b);
+        img.back() = uint8_t(0 - sum);
+        return img;
+    };
+    auto read_img = [&](const std::vector<uint8_t> &img, bool &protocolOk) {
+        uint32_t idx = 0xffffffffu;
+        bool wroteIndex = false;
+        protocolOk = true;
+        auto got = windfall::vega10_rom(
+            [&](uint32_t r) -> uint32_t {
+                if (r != kRomData || !wroteIndex) { protocolOk = false; return 0xffffffffu; }
+                uint32_t v = 0xffffffffu;
+                if (idx + 4 <= img.size()) std::memcpy(&v, img.data() + idx, 4);
+                idx += 4;
+                return v;
+            },
+            [&](uint32_t r, uint32_t v) {
+                if (r != kRomIndex || v != 0) protocolOk = false;
+                wroteIndex = true;
+                idx = v;
+            });
+        return got;
+    };
+    bool ok = true;
+    auto check = [&](const char *what, bool pass) {
+        printf("SIM %s: ROM %s\n", pass ? "PASS" : "FAIL", what);
+        ok = ok && pass;
+    };
+    bool proto = false;
+    auto atom = make("ATOM", 3, 0x200);
+    auto got = read_img(atom, proto);
+    check("valid ATOM image", proto && got == atom);
+
+    auto mota = make("MOTA", 2, 0x100);
+    got = read_img(mota, proto);
+    check("valid MOTA image", proto && got == mota);
+
+    std::vector<uint8_t> allOnes(512, 0xff);
+    check("all-ones bus", read_img(allOnes, proto).empty());
+
+    auto badMagic = make("ATOM", 2, 0x100);
+    badMagic[0] = 0, badMagic[1] = 0;
+    check("bad magic", read_img(badMagic, proto).empty());
+
+    auto zeroLen = make("ATOM", 2, 0x100);
+    zeroLen[2] = 0;
+    check("zero length", read_img(zeroLen, proto).empty());
+
+    auto badSig = make("ATOM", 2, 0x100);
+    badSig[0x31] = 'X';
+    uint8_t sum = 0;
+    badSig.back() = 0;
+    for (const uint8_t b : badSig) sum = uint8_t(sum + b);
+    badSig.back() = uint8_t(0 - sum);
+    check("missing AMD signature", read_img(badSig, proto).empty());
+
+    auto badHdrZero = make("ATOM", 2, 0);
+    check("zero ATOM header pointer", read_img(badHdrZero, proto).empty());
+
+    auto badHdrOob = make("ATOM", 2, 0x0400);
+    check("out-of-bounds ATOM header pointer", read_img(badHdrOob, proto).empty());
+
+    auto badAtomSig = make("NOPE", 2, 0x100);
+    check("bad ATOM signature", read_img(badAtomSig, proto).empty());
+
+    auto badSum = make("ATOM", 2, 0x100);
+    badSum[0x80] ^= 1;
+    check("bad checksum", read_img(badSum, proto).empty());
+    return ok;
+}
+
 } // namespace
 
 // Power management's side, in place of pm/vega10_pm.c
@@ -790,6 +872,7 @@ int main(int argc, char **argv) {
     if (argc > 2) return start(dir, NONE, true, true) ? 0 : 1;
     unsigned failed = 0;
     failed += !firmware_files(dir);
+    failed += !rom_read();
     failed += !posting();
     for (int f = 0; f < kFaults; ++f) failed += !start(dir, Fault(f), true);
     failed += !start(dir, NONE, false);
