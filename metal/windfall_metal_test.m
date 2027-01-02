@@ -1439,14 +1439,18 @@ static void narrow_load_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         "kernel void vectors(device const uint *a [[buffer(0)]], device uint *o [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
         "    const uint4 v = *(device const uint4 *)(a + i * 4u + 1u);\n"
         "    const ushort4 h = *(device const ushort4 *)((device const ushort *)a + i * 4u + 1u);\n"
-        "    *(device uint4 *)(o + i * 4u + 1u) = v * 31u + uint4(h); if (i == 0) o[0] = 7; }\n";
-    static const char *const names[] = {"bytes", "blocks", "halves", "swap", "vectors"};
+        "    *(device uint4 *)(o + i * 4u + 1u) = v * 31u + uint4(h); if (i == 0) o[0] = 7; }\n"
+        /* each byte of a word as a number with a point: Intel's cards take only the lowest one in a single step */
+        "kernel void floats(device const uint *a [[buffer(0)]], device uint *o [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+        "    const float4 u = float4(as_type<uchar4>(a[i])), s = float4(as_type<char4>(a[i]));\n"
+        "    o[i] = uint(dot(u, float4(1, 3, 9, 27)) + dot(s, float4(2, 7, 11, 13)) + 65536.0f); }\n";
+    static const char *const names[] = {"bytes", "blocks", "halves", "swap", "vectors", "floats"};
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
     const uint32_t size = 64u << 10; /* whole pages: a read past the end finds nothing there */
-    for (uint32_t kind = 0; kind < 5; ++kind) {
+    for (uint32_t kind = 0; kind < 6; ++kind) {
         id<MTLComputePipelineState> p = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(names[kind])] error:&err] : nil;
-        const uint32_t n = kind == 0 ? size - 7 : kind == 1 ? size / 34 : kind == 2 ? size / 2 - 6 : kind == 3 ? size / 4 : size / 4 - 3;
+        const uint32_t n = kind == 0 ? size - 7 : kind == 1 ? size / 34 : kind == 2 ? size / 2 - 6 : kind == 4 ? size / 4 - 3 : size / 4;
         const uint32_t threads = kind == 4 ? n / 4 : n;
         id<MTLBuffer> a = [dev newBufferWithLength:size options:MTLResourceStorageModeShared];
         id<MTLBuffer> o = [dev newBufferWithLength:n * 4ul options:MTLResourceStorageModeShared];
@@ -1478,6 +1482,10 @@ static void narrow_load_checks(id<MTLDevice> dev, id<MTLCommandQueue> q) {
                 memcpy(&w, old + (e + 1) * 4ul, 4);
                 memcpy(&h, old + (e + 1) * 2ul, 2);
                 s = i ? w * 31u + h : 7;
+            } else if (kind == 5) {
+                static const uint32_t kPlain[4] = {1, 3, 9, 27}, kSigned[4] = {2, 7, 11, 13};
+                s = 65536;
+                for (uint32_t j = 0; j < 4; ++j) s += kPlain[j] * old[i * 4 + j] + kSigned[j] * (uint32_t)(int8_t)old[i * 4 + j];
             } else {
                 const uint32_t other = (i & ~63u) + (((i & 63u) + 32u) & 63u);
                 uint32_t w;

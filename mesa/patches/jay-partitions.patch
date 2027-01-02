@@ -2,7 +2,8 @@ Jay, for kernels with matrix products:
 - a caller says how the registers are divided between 64-bit, 32-bit and 16-bit values, and how many the scheduler leaves free,
   and learns how much work the shader came out as (paco_intel.c, compile_best)
 - the accumulators of matrix products stay in the same registers all the way through a loop
-- a byte of a word becomes a float in one instruction
+- a byte of a word becomes a float in one instruction, or two if it isn't the lowest
+- with WINDFALL_CHECK set, every shader goes through Mesa's check of the hardware's rules
 Mesa's license (MIT).
 --- a/src/intel/compiler/jay/jay_partition.c
 +++ b/src/intel/compiler/jay/jay_partition.c
@@ -28,13 +29,13 @@ Mesa's license (MIT).
      * for it.
 --- a/src/intel/compiler/jay/jay_from_nir.c
 +++ b/src/intel/compiler/jay/jay_from_nir.c
-@@ -583,9 +583,37 @@
+@@ -583,9 +583,44 @@
     case nir_op_f2i8:
     case nir_op_f2u8:
     case nir_op_f2i8_sat:
 -   case nir_op_f2u8_sat:
 +   case nir_op_f2u8_sat: {
-+      /* Windfall: a byte of a word becomes a float in one go, from u2f32(u2u8(extract_u8(word, 2))) or parts of that */
++      /* Windfall: a byte of a word becomes a float without detours, from u2f32(u2u8(extract_u8(word, 2))) or parts of that */
 +      const unsigned bits = nir_src_bit_size(alu->src[0].src);
 +      const bool is_float32 = alu->op == nir_op_u2f32 || alu->op == nir_op_i2f32;
 +      if (is_float32 && alu->def.num_components == 1 && (bits == 8 || bits == 32)) {
@@ -56,7 +57,14 @@ Mesa's license (MIT).
 +            }
 +         }
 +         if (found && at.def->bit_size == 32) {
-+            jay_CVT(b, type, dst, jay_extract_range(nj_def(at.def), at.comp, 1), is_signed ? JAY_TYPE_S8 : JAY_TYPE_U8, JAY_ROUND, byte);
++            jay_def word = jay_extract_range(nj_def(at.def), at.comp, 1);
++            enum jay_type from = is_signed ? JAY_TYPE_S8 : JAY_TYPE_U8;
++            if (byte) { /* a float's channels must start at the same bit as their sources, so only the lowest byte goes in one */
++               jay_def wide = jay_alloc_def(b, dst.file, 1);
++               jay_CVT(b, is_signed ? JAY_TYPE_S32 : JAY_TYPE_U32, wide, word, from, JAY_ROUND, byte);
++               word = wide, from = is_signed ? JAY_TYPE_S32 : JAY_TYPE_U32;
++            }
++            jay_CVT(b, type, dst, word, from, JAY_ROUND, 0);
 +            break;
 +         }
 +      }
@@ -67,7 +75,7 @@ Mesa's license (MIT).
  
     case nir_op_f2f16_rtne:
     case nir_op_f2f16_rtz:
-@@ -4814,9 +4842,26 @@
+@@ -4814,9 +4849,26 @@
     util_dynarray_fini(&nj.converge_blocks);
  }
  
@@ -279,3 +287,31 @@ Mesa's license (MIT).
           /* Try to schedule forwards & backwards */
           enum sched_result fwd = schedule_block(block, &sctx, memctx, LATENCY);
           enum sched_result bw =
+--- a/src/intel/compiler/jay/jay_to_binary.c
++++ b/src/intel/compiler/jay/jay_to_binary.c
+@@ -6,6 +6,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "compiler/gen/gen.h"
+@@ -804,7 +805,7 @@
+       .devinfo = jc.devinfo,
+       .compact_all = !INTEL_DEBUG(DEBUG_NO_COMPACTION),
+ #ifdef NDEBUG
+-      .skip_validation = true,
++      .skip_validation = !getenv("WINDFALL_CHECK"), /* Windfall: on request here too */
+ #endif
+       .insts = jc.insts,
+       .num_insts = jc.num_insts,
+@@ -826,7 +827,7 @@
+       };
+       gen_print(&print_params);
+       ralloc_free(mem_ctx);
+-      UNREACHABLE("invalid assembly");
++      abort(); /* Windfall: UNREACHABLE would go on without assertions */
+    }
+ 
+    code_size = enc_params.raw_bytes_size;
