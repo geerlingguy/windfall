@@ -14,6 +14,7 @@
 # Output: build/radeonsi/si_probe (WINDFALL_RADEONSI_BUILD to move it)
 # WINDFALL_AIR=1 (renderer/build.sh sets it): also the AIR front end (DarwinTV's, with radeonsi/air.patch) and the
 # desktop renderer, build/renderer/malum_gpud
+# WINDFALL_INTEL=1 with mac or zig: the same for Intel's Arc cards, on Zink and anv. It needs mesa_clc and vtn_bindgen2 as below
 # WINDFALL_NVIDIA=1 with mac or zig: that renderer for Nvidia cards instead, on Mesa's Zink and NVK. It needs rustc with the
 # aarch64-apple-darwin target, bindgen and cbindgen, and in the PATH Mesa's own mesa_clc and vtn_bindgen2 for the machine
 # that builds (renderer/test/test_nvidia.sh leaves them in WORKDIR/mesa-build/src/compiler/{clc,spirv}). A Mac builds those
@@ -41,7 +42,7 @@ MESA="$ROOT/mesa"
 AIR_COMMIT=14c2b4894156ecd74c9a6cb4854db53e2a293688
 AIR_FILES="air2nir.c air_bitcode.c air_bitcode.h air_intrinsics.c air_layout.c air_metal.c air_metal.h air_metallib.c
 air_module.c air_module.h air_print.c air_private.h air_to_nir.c meson.build nir_air.h"
-revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch" "$HERE/mesa-ib.patch" "$HERE/mesa-raster-order.patch" "$HERE/mesa-samples.patch" "$HERE/mesa-handles.patch" "$HERE/mesa-depth.patch" "$HERE/mesa-scratch.patch" "$HERE/mesa-memory.patch" "$HERE/mesa-quads.patch" "$HERE/mesa-image-count.patch" "$HERE/../mesa/patches/loop-entries.patch" "$HERE/mesa-zink.patch" "$HERE/mesa-nvkmd.patch" "$HERE/mesa-units.patch" "$HERE/mesa-placement.patch" "$HERE/mesa-snoop.patch" "$HERE/mesa-indirect.patch" "$HERE/mesa-picture-copies.patch" "$HERE/mesa-barycentric.patch" "$HERE/mesa-samplers.patch" "$HERE/mesa-descriptors.patch" "$PROJECT/mesa/patches/nak-unordered.patch" "$HERE"/nvkmd_windfall.[ch] "$PROJECT"/include/windfall_{abi,connect,nvidia}.h; echo clear-state-3 barrier-1 blit-depth-1
+revision=$( (cat "$HERE/mesa-26.patch" "$HERE/mesa-fbfetch.patch" "$HERE/mesa-ib.patch" "$HERE/mesa-raster-order.patch" "$HERE/mesa-samples.patch" "$HERE/mesa-handles.patch" "$HERE/mesa-depth.patch" "$HERE/mesa-scratch.patch" "$HERE/mesa-memory.patch" "$HERE/mesa-quads.patch" "$HERE/mesa-image-count.patch" "$HERE/../mesa/patches/loop-entries.patch" "$HERE/mesa-zink.patch" "$HERE/mesa-nvkmd.patch" "$HERE/mesa-units.patch" "$HERE/mesa-placement.patch" "$HERE/mesa-snoop.patch" "$HERE/mesa-indirect.patch" "$HERE/mesa-picture-copies.patch" "$HERE/mesa-barycentric.patch" "$HERE/mesa-samplers.patch" "$HERE/mesa-descriptors.patch" "$HERE/mesa-anv.patch" "$HERE/xe_windfall.h" "$PROJECT/mesa/patches/nak-unordered.patch" "$HERE"/nvkmd_windfall.[ch] "$PROJECT"/include/windfall_{abi,connect,nvidia}.h; echo clear-state-3 barrier-1 blit-depth-1
              [ -z "${WINDFALL_AIR:-}" ] || { echo "air $AIR_COMMIT 2"; cat "$HERE/air.patch" "$HERE/air-gfx8.patch" "$HERE/air-textures.patch" "$HERE/air-submit.patch" "$HERE/air-index.patch" "$HERE/air-outputs.patch" "$HERE/air-linked-args.patch" "$HERE/air-samples.patch" "$HERE/air-compare.patch" "$HERE/air-levels.patch" "$HERE/air-depth.patch" "$HERE/air-swizzle.patch" "$HERE/air-copies.patch" "$HERE/air-results.patch" "$HERE/air-aspects.patch" "$HERE/air-provoking.patch" "$HERE/air-clip.patch" "$HERE/air-functions.patch" "$HERE/air-constants.patch" "$HERE/air-raster-order.patch" "$HERE/air-bicubic.patch" "$HERE/air-texture-buffers.patch" "$HERE/air-tiles.patch" "$HERE/air-thread-order.patch" "$HERE/air-tensors.patch" "$HERE/air-streams.patch" "$HERE/air-rays.patch" "$HERE/air-reflection.patch" "$HERE/air-features.patch" "$HERE/air-antialiasing.patch" "$HERE/air-imageblocks.patch" "$HERE/air-tessellation.patch" "$HERE/air-commands.patch" "$HERE/air-mesh.patch" "$HERE/air-layers.patch" "$HERE/air-handles.patch" "$HERE/air-numbers.patch" "$HERE/air-tables.patch" "$HERE/air-corners.patch" "$HERE/air-slots.patch" "$HERE/air-games.patch" "$HERE/air-grids.patch" "$HERE/air-conformance.patch" "$HERE/air-apps.patch" "$HERE/air-nvidia.patch" "$HERE/air-views.patch" "$HERE/air-passes.patch" "$HERE/air-lookups.patch" "$HERE/air-threads.patch" "$HERE/air-reach.patch" "$HERE/air-uploads.patch" "$HERE/air-memory.patch" "$HERE/air-image-count.patch" "$HERE/air-draws.patch" "$HERE/air-frames.patch" "$HERE/air-names.patch" "$HERE/air-image-arrays.patch" "$HERE/air-left-out.patch" "$HERE/air-units.patch" "$HERE/air-clock.patch" "$HERE/air-staging.patch" "$HERE/air-same.patch" "$HERE/air-zink-threads.patch" "$HERE/air-set-arrays.patch" "$HERE/air-far-constants.patch" "$HERE/air-lasting-maps.patch" "$HERE/air-indirect.patch" "$HERE/air-video.patch" "$HERE/air-matrices.patch" "$HERE/air-srgb.patch" "$HERE/air-extent.patch" "$HERE/air-getbytes.patch" "$HERE/air-exact.patch" "$HERE/air-picture-copies.patch" "$HERE/air-barycentric.patch" "$HERE/air-indexes.patch" "$HERE/air-local-buffers.patch" "$HERE/air-edges.patch" "$HERE/air-stencil.patch" "$HERE/air-pixels.patch" "$HERE/air-bound.patch" "$HERE/air-powr.patch" "$HERE/air-sampler-arrays.patch" "$HERE/air-scope-textures.patch" "$HERE/air-bounds.patch" "$HERE/air-attachments.patch" "$HERE/air-sizes.patch" "$HERE/air-rows.patch" "$HERE/air-blocks.patch" "$HERE/air-early.patch"; }) | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
@@ -92,6 +93,9 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
     # Zink and NVK: a draw's descriptor sets go to the card's memory in few pieces and are bound in one call
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-descriptors.patch")
     (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$PROJECT/mesa/patches/nak-unordered.patch")
+    # anv, Mesa's Vulkan driver for Intel cards, on xe_windfall_drm.c
+    (cd "$tmp" && GIT_CEILING_DIRECTORIES="$ROOT" git apply --whitespace=nowarn -p1 < "$HERE/mesa-anv.patch")
+    mkdir "$tmp/src/intel/common/windfall" && cp "$HERE/xe_windfall.h" "$tmp/src/intel/common/windfall/"
     cp "$HERE"/nvkmd_windfall.[ch] "$PROJECT"/include/windfall_{abi,connect,nvidia}.h "$tmp/src/nouveau/vulkan/nvkmd/"
     # radeonsi writes the context defaults itself instead of trusting CLEAR_STATE, whose table gfx-init doesn't load:
     # the Pi's draws hung on power-on leftovers until this (RSI-7). AC_WINDFALL_CLEAR_STATE=1 trusts CLEAR_STATE again.
@@ -309,9 +313,11 @@ if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; th
     mv "$tmp" "$MESA"
 fi
 [ "$mode" != source ] || exit 0
-NVIDIA="${WINDFALL_NVIDIA:-}"
-if [ -n "$NVIDIA" ]; then
-    [ "$mode" != linux ] && [ -n "${WINDFALL_AIR:-}" ] || { echo "WINDFALL_NVIDIA is for renderer/build.sh, mac or zig" >&2; exit 2; }
+NVIDIA="${WINDFALL_NVIDIA:-}" INTEL="${WINDFALL_INTEL:-}"
+ZINK="$NVIDIA$INTEL" # on a Vulkan driver of Mesa's in the same program
+if [ -n "$ZINK" ]; then
+    [ "$mode" != linux ] && [ -n "${WINDFALL_AIR:-}" ] && [ "$ZINK" = 1 ] ||
+        { echo "WINDFALL_NVIDIA=1 or WINDFALL_INTEL=1 is for renderer/build.sh, mac or zig" >&2; exit 2; }
     TOOLS="$ROOT/mesa-tools"
     if [ "$mode" = mac ] && ! command -v mesa_clc > /dev/null; then
         brew="$(brew --prefix)"
@@ -327,8 +333,8 @@ if [ -n "$NVIDIA" ]; then
             { grep -m20 -A3 -E "error:|FAILED" "$ROOT/tools.log"; exit 1; }
         export PATH="$TOOLS/src/compiler/clc:$TOOLS/src/compiler/spirv:$PATH"
     fi
-    for tool in rustc bindgen cbindgen mesa_clc vtn_bindgen2; do
-        command -v "$tool" > /dev/null || { echo "Nvidia support needs $tool" >&2; exit 1; }
+    for tool in ${NVIDIA:+rustc bindgen cbindgen} mesa_clc vtn_bindgen2; do
+        command -v "$tool" > /dev/null || { echo "this renderer needs $tool" >&2; exit 1; }
     done
 fi
 
@@ -369,7 +375,7 @@ printf 'Name: zlib\nDescription: the system zlib\nVersion: 1.2.12\nCflags:\nLibs
 
 # Mesa's util headers (libsync.h) the way Linux builds find them through libdrm's include path
 RUST=""
-ARGS="'-DHAVE_TSERVER', '-I$MESA/src/util', '-I$DRM', '-I$DRM/include/drm', '-I$DRM/amdgpu'"
+ARGS="${INTEL:+'-DWINDFALL_XE', }'-DHAVE_TSERVER', '-I$MESA/src/util', '-I$DRM', '-I$DRM/include/drm', '-I$DRM/amdgpu'"
 case "$mode" in
 mac)
     SDK="$(xcrun --sdk macosx --show-sdk-path)"
@@ -388,7 +394,7 @@ zig)
     : "${ZIG:?set ZIG to zig}"
     mkdir -p "$ROOT/bin"
     # Zig's own choice of instructions for macOS has some that the Altra lacks (stlur, ldapur, eor3)
-    for t in cc c++; do printf '#!/bin/sh\nexec %s %s -target aarch64-macos.15.0%s "$@"\n' "$ZIG" "$t" "${NVIDIA:+ -mcpu=apple_m1-rcpc_immo-sha3}" > "$ROOT/bin/$t"; done
+    for t in cc c++; do printf '#!/bin/sh\nexec %s %s -target aarch64-macos.15.0%s "$@"\n' "$ZIG" "$t" "${ZINK:+ -mcpu=apple_m1-rcpc_immo-sha3}" > "$ROOT/bin/$t"; done
     for t in ar ranlib; do printf '#!/bin/sh\nexec %s %s "$@"\n' "$ZIG" "$t" > "$ROOT/bin/$t"; done
     chmod +x "$ROOT/bin/"*
     CC="$ROOT/bin/cc" CXX="$ROOT/bin/c++" AR="$ROOT/bin/ar"
@@ -425,7 +431,7 @@ linux)
 esac
 flags=""
 for f in ${FLAGS[@]+"${FLAGS[@]}"}; do flags+="'$f', "; done
-[ -z "$NVIDIA" ] || ARGS+=", '-DPIPE_MAX_SAMPLERS=128'" # textures of a shader with Zink
+[ -z "$ZINK" ] || ARGS+=", '-DPIPE_MAX_SAMPLERS=128'" # textures of a shader with Zink
 CACHE="" # Meson finds ccache by itself only without a cross file
 if [ "$mode" = zig ]; then # ccache can't tell what the scripts in bin are, and they are new each time
     export CCACHE_COMPILERTYPE=clang CCACHE_COMPILERCHECK="string:zig $("$ZIG" version) $(cat "$CC")"
@@ -458,6 +464,11 @@ if [ -n "$NVIDIA" ]; then # Meson fetches NAK's Rust crates
     DRIVERS=(-Dgallium-drivers=zink -Dvulkan-drivers=nouveau -Dmesa-clc=system)
     MAIN=src/gallium/drivers/zink/libzink.a SCREEN=zink/zink_screen.c
     NEEDED='^src/(gallium/(drivers/zink/|winsys/zink/|auxiliary/libgallium(vl)?\.a$)|nouveau/|vulkan/|compiler/(nir/|spirv/|air/|rust/|libcompiler\.a$)|util/|c11/)'
+fi
+if [ -n "$INTEL" ]; then
+    DRIVERS=(--wrap-mode=nodownload -Dgallium-drivers=zink -Dvulkan-drivers=intel -Dmesa-clc=system -Dintel-rt=disabled)
+    MAIN=src/gallium/drivers/zink/libzink.a SCREEN=zink/zink_screen.c
+    NEEDED='^src/(gallium/(drivers/zink/|winsys/zink/|auxiliary/libgallium(vl)?\.a$)|intel/|vulkan/|compiler/(nir/|spirv/|air/|libcompiler\.a$)|util/|c11/)'
 fi
 config="$(cat "$ROOT/cross.ini"; echo "$revision")"
 if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "$BUILD/.windfall-config" 2>/dev/null)" != "$config" ]; then
@@ -501,10 +512,10 @@ if [ "$mode" = linux ]; then
 fi
 CARD=(ac_windfall_drm "$FIXUP" mac_stubs)
 RENDERER=(-DGALLIUM_RADEONSI -DWINDFALL_MIRROR=1)
-if [ -n "$NVIDIA" ]; then # NVK reaches the kernel module itself (nvkmd_windfall.c)
-    CARD=("$FIXUP" mac_stubs)
+if [ -n "$ZINK" ]; then # NVK reaches the kernel module itself (nvkmd_windfall.c)
+    CARD=("$FIXUP" mac_stubs ${INTEL:+xe_windfall_drm})
     RENDERER=(-DWINDFALL_ZINK -DWINDFALL_NVK -DPIPE_MAX_SAMPLERS=128)
-    # NVK's tables name every Vulkan function there is, as weak symbols: those that nobody has must become null
+    # the driver's tables name every Vulkan function there is, as weak symbols: those that nobody has must become null
     TBDS+=("-Wl,-undefined,dynamic_lookup")
 fi
 for f in "${CARD[@]}"; do
@@ -514,7 +525,7 @@ done
 CARD=("${CARD[@]##*/}")
 CARD=("${CARD[@]/%/.o}")
 CARD=("${CARD[@]/#/$ROOT/obj/}")
-if [ -z "$NVIDIA" ]; then
+if [ -z "$ZINK" ]; then
     "$CC" ${FLAGS[@]+"${FLAGS[@]}"} -DHAVE_TSERVER "${DEFS[@]}" "${INC[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-parameter \
         -c "$HERE/test/si_probe.c" -o "$ROOT/obj/si_probe.o"
     "$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/si_probe.o" "${CARD[@]}" "${LIBS[@]}" "${TBDS[@]}" -o "$ROOT/si_probe"
@@ -568,7 +579,7 @@ done
 case "$mode" in mac) TBDS+=(-framework IOSurface) ;; zig) TBDS+=("$HERE/IOSurface.tbd") ;; esac
 "$CXX" ${FLAGS[@]+"${FLAGS[@]}"} "$ROOT/obj/"{malum_gpud,malum_appd,air_metal,sw_stubs,etc2,tessellator,p_tessellator}.o "${CARD[@]}" \
     "$ROOT/obj/$(basename "$STITCH" .c).o" "${LIBS[@]}" ${LLVM_LINK[@]+"${LLVM_LINK[@]}"} "${TBDS[@]}" -o "$ROOT/malum_gpud"
-if [ -n "$NVIDIA" ]; then # whatever else is missing would end the program where it is first called
+if [ -n "$ZINK" ]; then # whatever else is missing would end the program where it is first called
     missing="$(python3 "$HERE/undefined.py" "$ROOT/malum_gpud")"
     [ -z "$missing" ] || { echo "malum_gpud lacks $missing" >&2; exit 1; }
 fi

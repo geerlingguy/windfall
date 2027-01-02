@@ -20,6 +20,8 @@
 //   serve GUC.bin [any [WIDTHxHEIGHT[@HZ]]]
 //                   macOS: starts the GuC and gives the card to the kernel, for Metal, until Ctrl-C or SIGTERM. With any, each
 //                   monitor on the card also gets a desktop
+//   lend GUC.bin FILE
+//                   Linux: the same for programs with renderer/test/intel_kernel.c, which find the card through FILE
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
 #include "displays.hpp"
 #include "share.hpp"
@@ -34,6 +36,7 @@
 #include <csignal>
 #include <optional>
 #include <time.h>
+#include <unistd.h>
 #ifdef WINDFALL_MALUM
 #include "malum_iokit.h"
 #include "kext_bus.hpp"
@@ -501,6 +504,48 @@ int serve(const char *path, bool monitors, const char *want) {
     printf("stopped\n");
     return 0;
 }
+#else
+volatile sig_atomic_t interrupted = 0;
+
+// Linux has no kernel part: renderer/test/intel_kernel.c is it, in each program, and learns from `to` what is where
+int lend(const char *path, const char *to) {
+    const auto file = load(path);
+    CardBus bus(true);
+    const Identity id = identify(bus);
+    const Details d = details(bus, id);
+    struct sigaction action {};
+    action.sa_handler = [](int) { interrupted = 1; };
+    for (const int s : {SIGINT, SIGTERM, SIGHUP}) sigaction(s, &action, nullptr);
+    Guc guc(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work);
+    bus.open_vram(d.usable);
+    guc.start();
+    std::string error;
+    {
+        Shared shared(guc, d);
+        const Clocks clocks(guc);
+        shared.open_contexts(24, facts(guc, id, d, parse_guc(file), bus.id));
+        const Shared::Handoff h = shared.handoff();
+        const std::string half = std::string(to) + ".new";
+        FILE *f = fopen(half.c_str(), "w");
+        if (!f) fail("can't write %s", half.c_str());
+        fprintf(f, "pci /sys/bus/pci/devices/%s\n", getenv("WINDFALL_PCI"));
+        for (const uint64_t v : h) fprintf(f, "%" PRIx64 "\n", v);
+        if (fclose(f) || rename(half.c_str(), to)) fail("can't write %s", to);
+        printf("lent: WINDFALL_INTEL_CARD=%s, %u to %u MHz\n", to, clocks.lowest, clocks.highest), fflush(stdout);
+        try {
+            while (!interrupted) guc.listen(), bus.delay_us(10000);
+        } catch (const Error &e) {
+            error = std::string(e.what()) + ". " + guc.describe(shared.engine());
+        }
+        unlink(to);
+        bus.delay_us(100000);
+        shared.returned();
+    }
+    guc.stop();
+    if (!error.empty()) fail("%s", error.c_str());
+    printf("stopped\n");
+    return 0;
+}
 #endif
 
 int check(const char *path) {
@@ -524,9 +569,11 @@ int main(int argc, char **argv) {
         if (argc == 3 && command == "shaders") return jobs(argv[2], true);
 #ifdef WINDFALL_MALUM
         if (argc >= 3 && argc <= 5 && command == "serve" && (argc == 3 || !strcmp(argv[3], "any"))) return serve(argv[2], argc > 3, argc > 4 ? argv[4] : nullptr);
+#else
+        if (argc == 4 && command == "lend") return lend(argv[2], argv[3]);
 #endif
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address and has no serve\n");
+        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address, and has lend GUC.bin FILE for serve\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
-# Usage: intel/test-linux.sh record|details|outputs|picture|start|jobs|shaders|restore OUTDIR
+# Usage: intel/test-linux.sh record|details|outputs|picture|start|jobs|shaders|lend|restore OUTDIR
 #   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
 #   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
 #   outputs  the same, but the monitors that the display engine finds
@@ -9,12 +9,14 @@
 #   start    the same, then starts the card's GuC firmware twice, with the file from Linux's own firmware folder (or GUC=FILE)
 #   jobs     the same start, and small jobs on every engine
 #   shaders  the same jobs, and small compute shaders
+#   lend     lends the card to programs that draw, for LEND=600 seconds or until Ctrl-C: renderer/test/test_intel.sh with
+#            WINDFALL_INTEL_CARD=OUTDIR/card
 #   restore  gives it back to Linux's driver
 # It never resets the card or a bus: on the Altra a bus reset can lose other devices until the power is cut.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-}
-[[ "$command" =~ ^(record|details|outputs|picture|start|jobs|shaders|restore)$ && -n "$out" ]] || { sed -n 4,13p "$0" >&2; exit 2; }
+[[ "$command" =~ ^(record|details|outputs|picture|start|jobs|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,15p "$0" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -53,10 +55,10 @@ case $command in
     if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
     else "$out/windfall-intel" identify || say "identify ended with $?"; fi
     ;;
-  details | outputs | picture | start | jobs | shaders)
+  details | outputs | picture | start | jobs | shaders | lend)
     arguments=("$command")
     if [[ $command = picture ]]; then read -ra arguments <<<"picture ${PICTURE:-20}"; fi
-    firmware=$([[ $command =~ ^(start|jobs|shaders)$ ]] && echo 1 || true)
+    firmware=$([[ $command =~ ^(start|jobs|shaders|lend)$ ]] && echo 1 || true)
     if [[ -n $firmware ]]; then
       file=${GUC:-}
       for f in /lib/firmware/updates/xe/bmg_guc_70.bin{,.zst,.xz} /lib/firmware/xe/bmg_guc_70.bin{,.zst,.xz}; do
@@ -70,6 +72,7 @@ case $command in
       esac
       say "firmware $file"
       arguments+=("$out/guc.bin")
+      if [[ $command = lend ]]; then arguments+=("$out/card"); fi
     fi
     "$here/build.sh" "$out/windfall-intel"
     if [[ -n $firmware ]]; then "$out/windfall-intel" check "$out/guc.bin"; fi
@@ -82,7 +85,9 @@ case $command in
     was=$(cat "$dev/enable")
     if [[ "$was" = 0 ]]; then echo 1 >"$dev/enable"; fi
     rc=0
-    timeout 120 "$out/windfall-intel" "${arguments[@]}" || rc=$?
+    seconds=120
+    if [[ $command = lend ]]; then seconds=${LEND:-600}; fi
+    timeout --foreground "$seconds" "$out/windfall-intel" "${arguments[@]}" || rc=$?
     if [[ "$was" = 0 ]]; then echo 0 >"$dev/enable"; fi
     say "$command ended with $rc"
     exit "$rc"
