@@ -92,6 +92,7 @@ run) # launchd's job
     [ -f card.txt ] || heap=96
     settings=(RWA_RADEONSI=/dev/null AC_DRM_REPLAY="$ROOT/card.rec" AC_WINDFALL_CARD="$ROOT/card.txt"
         AC_WINDFALL_LOW32=0 AC_WINDFALL_HEAP_MB=$heap AC_WINDFALL_GTT_MB=16 MALUM_GPU_MIRROR=1
+        MALUM_GPU_FLUSH_DRAWS=40
         MALUM_GPU_DESKTOP="$FRAMES") # windfall-amdgpu displays makes it
     if nvidia; then # org.windfall.nvidia starts the card, for the firmware's messages too
         renderer=malum_gpud-nvidia
