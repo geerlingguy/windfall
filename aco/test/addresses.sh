@@ -10,7 +10,7 @@ BIN="$("${LLVM_CONFIG:-llvm-config}" --bindir)"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 FAILED=0
-FAMILIES=(8 10 11 12)
+FAMILIES=(8 9 10 11 12)
 if grep -q /libnak.a "$ROOT/mesa.libs"; then FAMILIES+=(sm86 sm120); fi
 
 "$BIN/llvm-as" "$HERE/addresses.ll" -o "$OUT/addresses.air"

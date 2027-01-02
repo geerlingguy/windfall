@@ -36,7 +36,7 @@ LL
 "$BIN/llvm-as" "$OUT/spills.ll" -o "$OUT/spills.air"
 # waves of 32 lanes keep these in scratch memory
 export WINDFALL_WAVE=64
-for gfx in 10 11 12; do
+for gfx in 9 10 11 12; do
     "$ROOT/windfall-aco" --gfx "$gfx" --air "$OUT/spills.air" --kernel reverse --local 64,1,1 --disasm -o "$OUT/k.paco" > "$OUT/code" 2>&1 || true
     if ! grep -aq 'ds_write_addtid' "$OUT/code"; then
         echo "reverse (GFX$gfx): FAIL, it doesn't spill to threadgroup memory, so it tests nothing"

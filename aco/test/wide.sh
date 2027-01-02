@@ -96,7 +96,7 @@ EOF
 } > "$OUT/wide.ll"
 "$BIN/llvm-as" "$OUT/wide.ll" -o "$OUT/wide.air"
 
-levels=(8 10 11 12)
+levels=(8 9 10 11 12)
 if grep -q /libnak.a "$ROOT/mesa.libs"; then levels+=(sm86 sm120); fi
 for gfx in "${levels[@]}"; do
     for kernel in straight loop select memory; do

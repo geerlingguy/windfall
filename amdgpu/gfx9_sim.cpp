@@ -2,13 +2,17 @@
 // Runs gfx9.cpp against a simulated Vega 10: a register file, 8 GiB of VRAM behind a 256 MiB BAR, and just enough of the
 // PSP, the memory hubs, the RLC and the command processor to answer it. It checks the order of the steps, the addresses,
 // the page tables and the packets, and that the start notices what is wrong with a broken card and leaves it in a safe
-// state; it can't tell whether real hardware agrees. The firmware files are made up.
+// state; it can't tell whether real hardware agrees. The firmware files are made up, and so is the kernel for run-kernel: the
+// simulator does a fill itself, from the binding table and the registers that gfx8.cpp's shared code gives it.
 // Usage: gfx9_sim DIR [trace]   (DIR receives the firmware files; trace: print a good card's register writes)
 #include "gfx9.hpp"
+#include "paco.h"
 #include "pm/vega10_pm.h"
+#include "pm/windfall_pm.h"
 #include "sha256.hpp"
 
 #include <algorithm>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +21,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
 
@@ -60,8 +65,10 @@ const Hub kMm = HUB(MMHUB);
 enum Fault {
     NONE, UNPOSTED, PSP_RUNS, GONE, WRONG_ID, SMALL_BAR, HDP_GONE, GC_SILENT, MM_SILENT, MM_LOCKED, BOOT_DEAD, DRIVER_DEAD, OS_DEAD, NO_PSP_RING,
     PSP_SILENT, REFUSE_FIRMWARE, REFUSE_ASD, SMU_DEAD, DF_GATED, PM_FAILS, SERDES_BUSY, RLC_DEAD, HUNG_RING, LOST_ZERO, HUNG_LATER,
-    SHADER_WRONG, LOST_TOP, LOST_STRAY, GONE_LATE, NO_HALT, NO_SAFE, kFaults
+    SHADER_WRONG, LOST_TOP, LOST_STRAY, GONE_LATE, NO_HALT, NO_SAFE, kFaults,
+    KERNEL_HANGS, KERNEL_WRONG, KERNEL_GONE // only run-kernel meets these
 };
+constexpr uint32_t kFillCode[] = {0xbf800f11, 0xbf810000}; // s_nop, s_endpgm: stands for pectin_fill_buffer
 struct Expect {
     const char *name, *says; // what the start has to print
     bool started;            // it has to halt the command processor
@@ -106,13 +113,43 @@ struct Firmware { // what the PSP has to get, in this order
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ip;
 } g_firmware;
 
+// From a hang on, the memory that run-kernel's checks use is out of the CPU's reach: the card has to be stopped first, and
+// nobody has anything to look for there afterwards. An access ends here, and then goes on.
+struct Fence {
+    uint8_t *at = nullptr;
+    size_t bytes = 0;
+    bool stopped = false;
+    unsigned before = 0, after = 0; // accesses before and after the card was stopped
+} g_fence;
+void touched(int, siginfo_t *info, void *) {
+    const uint8_t *p = static_cast<uint8_t *>(info->si_addr);
+    if (!g_fence.at || p < g_fence.at || p >= g_fence.at + g_fence.bytes) _exit(3);
+    ++(g_fence.stopped ? g_fence.after : g_fence.before);
+    mprotect(g_fence.at, g_fence.bytes, PROT_READ | PROT_WRITE);
+}
+void raise_fence(uint32_t *vram) {
+    struct sigaction action{};
+    action.sa_sigaction = touched, action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, nullptr), sigaction(SIGBUS, &action, nullptr);
+    const uintptr_t page = uintptr_t(sysconf(_SC_PAGESIZE)), from = reinterpret_cast<uintptr_t>(vram) + 224 * kMiB;
+    g_fence = {};
+    g_fence.at = reinterpret_cast<uint8_t *>((from + page - 1) / page * page), g_fence.bytes = 3 * kMiB;
+    if (mprotect(g_fence.at, g_fence.bytes, PROT_NONE)) exit(2);
+}
+void lower_fence() {
+    if (g_fence.at) mprotect(g_fence.at, g_fence.bytes, PROT_READ | PROT_WRITE);
+    g_fence.at = nullptr;
+}
+
 struct Card {
     Fault fault = NONE;
+    uint64_t window = kBar; // of VRAM, as the tool is told
     std::vector<uint32_t> vram = std::vector<uint32_t>(kBar / 4, kUntouched);
     std::map<uint64_t, uint32_t> high; // VRAM past the BAR
     struct Late { uint32_t value, old; };
     std::map<uint64_t, Late> late;     // what the card wrote, and the CPU sees only once the HDP's cache is invalidated
     std::map<uint64_t, uint32_t> cache; // what shaders wrote, not yet in memory
+    std::map<uint64_t, uint32_t> known; // what shaders read: they see it again until an ACQUIRE_MEM
     std::map<uint32_t, uint32_t> reg, smn;
     std::set<uint32_t> ones; // registers that last read as all ones
     std::set<uint32_t> stale[2]; // VMIDs whose tables a hub has yet to be told of
@@ -120,7 +157,7 @@ struct Card {
     uint64_t rptr = 0;
     uint32_t boot = 0, commands = 0, submissions = 0, lifeReads = 0, pmBytes = 0;
     uint64_t pmTables = 0;
-    unsigned problems = 0, dispatches = 0, writes = 0, safe = 0;
+    unsigned problems = 0, dispatches = 0, fills = 0, hangs = 1, goneReads = 0, writes = 0, safe = 0;
     int flushed = 0;
     size_t images = 0;
     bool pspRing = false, tmr = false, asd = false, dpm = false, stalled = false, gone = false, trace = false;
@@ -403,6 +440,7 @@ struct Card {
         if (stalled) return;
         if (i == 64) return bad("no shader at COMPUTE_PGM", code);
         if (!(initiator & COMPUTE_DISPATCH_INITIATOR__COMPUTE_SHADER_EN_MASK)) bad("odd dispatch", initiator);
+        if (load(virt(vmid, code)) == kFillCode[0]) return fill(vmid, groups);
         if ((one & COMPUTE_PGM_RSRC1__VGPRS_MASK) < 1 || (two & (COMPUTE_PGM_RSRC2__USER_SGPR_MASK | COMPUTE_PGM_RSRC2__TGID_X_EN_MASK)) !=
                 (2u << COMPUTE_PGM_RSRC2__USER_SGPR__SHIFT | COMPUTE_PGM_RSRC2__TGID_X_EN_MASK))
             bad("the shader does not get its registers", two);
@@ -414,6 +452,48 @@ struct Card {
                 if (untouched(mc)) bad("the shader's output was not cleared first", mc);
                 cache[mc] = fault == SHADER_WRONG && i == 100 ? 0 : 0xc0de0000 | i;
             }
+    }
+    // pectin_fill_buffer with paco.h's ABI
+    void fill(uint32_t vmid, uint32_t groups) {
+        ++fills;
+        if ((fault == KERNEL_HANGS || fault == KERNEL_GONE) && fills == hangs) {
+            stalled = true;
+            gone = fault == KERNEL_GONE;
+            raise_fence(vram.data());
+            return;
+        }
+        const auto user = [&](uint32_t i) { return reg[REG(GC, COMPUTE_USER_DATA_0) + i]; };
+        const auto read = [&](uint64_t va) {
+            const uint64_t mc = virt(vmid, va);
+            return mc ? known.try_emplace(mc, load(mc)).first->second : 0;
+        };
+        const auto write = [&](uint64_t va, uint32_t v) {
+            if (const uint64_t mc = virt(vmid, va)) cache[mc] = known[mc] = v;
+        };
+        const uint32_t two = reg[REG(GC, COMPUTE_PGM_RSRC2)], local = reg[REG(GC, COMPUTE_NUM_THREAD_X)];
+        constexpr uint32_t ids = COMPUTE_PGM_RSRC2__TGID_X_EN_MASK | COMPUTE_PGM_RSRC2__TGID_Y_EN_MASK | COMPUTE_PGM_RSRC2__TGID_Z_EN_MASK;
+        if ((two & COMPUTE_PGM_RSRC2__USER_SGPR_MASK) >> COMPUTE_PGM_RSRC2__USER_SGPR__SHIFT != PACO_USER_SGPRS || (two & ids) != ids)
+            bad("the kernel does not get its registers", two);
+        if (reg[REG(GC, COMPUTE_START_X)] || reg[REG(GC, COMPUTE_START_Y)] || reg[REG(GC, COMPUTE_START_Z)]) bad("a grid that does not start at 0", 0);
+        if (reg[REG(GC, COMPUTE_RESOURCE_LIMITS)] || reg[REG(GC, COMPUTE_TMPRING_SIZE)]) bad("limits or scratch for a kernel without them", 0);
+        for (const uint32_t r : {REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE0), REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE1),
+                                 REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE2), REG(GC, COMPUTE_STATIC_THREAD_MGMT_SE3)})
+            if (reg[r] != ~0u) bad("a shader engine may not run the kernel", r);
+        if (user(2) != groups || user(3) != 1 || user(4) != 1 || user(5) != groups * local || user(6) != 1 || user(7) != 1)
+            bad("the kernel gets the wrong grid", user(2));
+        const uint64_t table = uint64_t(user(1)) << 32 | user(0);
+        for (const uint64_t at : {table, uint64_t(reg[REG(GC, COMPUTE_PGM_LO)]) << 8 | uint64_t(reg[REG(GC, COMPUTE_PGM_HI)]) << 40})
+            if (at < kFbMc + 224 * kMiB || at >= kFbMc + kBar) bad("a kernel outside the clients' memory", at);
+        const auto buffer = [&](uint32_t slot) { return uint64_t(read(table + slot * 16 + 4)) << 32 | read(table + slot * 16); };
+        const uint64_t to = buffer(0), params = buffer(1);
+        const uint32_t first = read(params), end = first + read(params + 4), value = read(params + 8);
+        for (uint32_t i = 0; i < groups * local && i * 4 < end && !stalled; ++i) {
+            uint32_t mask = 0;
+            for (uint32_t b = 0; b < 4; ++b)
+                if (i * 4 + b >= first && i * 4 + b < end) mask |= 0xffu << 8 * b;
+            if (fault == KERNEL_WRONG && i == 200) mask = 0;
+            write(to + i * 4, (read(to + i * 4) & ~mask) | (value & mask));
+        }
     }
     void packets(uint32_t vmid, uint64_t &left, const std::function<uint32_t()> &next) {
         while (left && !stalled) {
@@ -448,7 +528,12 @@ struct Card {
                 if (b[1] >> 29 != 1 || b[1] >> 24 & 7) bad("a fence with an interrupt or another size", b[1]);
                 if (const uint64_t mc = virt(vmid, uint64_t(b[3]) << 32 | b[2]); mc) store(mc, b[4]);
                 break;
-            case PACKET3_ACQUIRE_MEM: length(6); break;
+            case PACKET3_ACQUIRE_MEM: {
+                constexpr uint32_t all = PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_SH_ICACHE_ACTION_ENA(1) | PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_SH_KCACHE_ACTION_ENA(1) |
+                                         PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_TC_ACTION_ENA(1) | PACKET3_ACQUIRE_MEM_CP_COHER_CNTL_TCL1_ACTION_ENA(1);
+                if (length(6) && (b[0] & all) == all && b[1] == ~0u && b[2] == 0xffffff && !b[3] && !b[4]) known.clear();
+                break;
+            }
             case PACKET3_INDIRECT_BUFFER: {
                 if (!length(3)) break;
                 uint64_t va = uint64_t(b[1]) << 32 | b[0], rest = b[2] & 0xfffff;
@@ -486,6 +571,7 @@ struct Card {
 
     // ---- Registers
     uint32_t rd(uint32_t r) {
+        goneReads += gone && (r == REG(GC, SQ_IND_DATA) || r == REG(GC, CP_PFP_INSTR_PNTR)); // not those that wait for the fence
         const uint32_t v = gone ? ~0u : look(r);
         if (v == ~0u) ones.insert(r);
         else ones.erase(r);
@@ -537,6 +623,7 @@ struct Card {
         if (fault == NO_HALT && stalled && r == REG(GC, CP_ME_CNTL)) return;
         if (fault == RLC_DEAD && r == REG(GC, RLC_CNTL)) v = 0;
         reg[r] = v;
+        if (halted()) g_fence.stopped = true;
         if (r == 1) { // MM_DATA
             const uint64_t off = uint64_t(reg[6]) << 31 | (reg[0] & 0x7fffffff);
             if (!(reg[0] >> 31)) bad("MM_INDEX without its VRAM bit", reg[0]);
@@ -648,7 +735,7 @@ std::string printed(const std::string &dir, const std::function<void()> &f) {
 }
 
 windfall::amdgpu::Bus bus_of(Card &c) {
-    return {&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), c.fault == SMALL_BAR ? kBar / 2 : kBar,
+    return {&c, card_rd, card_wr, reinterpret_cast<volatile uint8_t *>(c.vram.data()), c.fault == SMALL_BAR ? kBar / 2 : c.window,
             uint16_t(c.fault == WRONG_ID ? 0x6863 : 0x687f), 0xc1};
 }
 constexpr windfall::amdgpu::Gfx9Vbios kVbios{Card::kScratch7, 0x10000};
@@ -719,6 +806,89 @@ bool firmware_files(const std::string &dir) {
     return ok;
 }
 
+// run-kernel, with a file whose code is kFillCode
+bool kernels(const std::string &dir) {
+    bool ok = true;
+    const std::string path = dir + "/kernel.paco";
+    const auto run = [&](const char *what, Fault f, bool power, const char *says, const std::function<void(paco_header &, std::vector<uint32_t> &)> &change,
+                         const std::function<bool(const Card &, int, const std::string &)> &good, const char *check = "fill-buffer",
+                         const std::function<void(Card &)> &card = nullptr) {
+        printf("\n===== run-kernel: %s =====\n", what);
+        paco_header h{};
+        std::vector<uint32_t> code(std::begin(kFillCode), std::end(kFillCode));
+        h.magic = PACO_MAGIC, h.version = PACO_VERSION, h.gfx = PACO_GFX9, h.code_dw = uint32_t(code.size());
+        h.local[0] = 64, h.local[1] = h.local[2] = 1, h.user_sgprs = PACO_USER_SGPRS, h.buffer_mask = 3;
+        h.rsrc2 = PACO_USER_SGPRS << COMPUTE_PGM_RSRC2__USER_SGPR__SHIFT | COMPUTE_PGM_RSRC2__TGID_X_EN_MASK |
+                  COMPUTE_PGM_RSRC2__TGID_Y_EN_MASK | COMPUTE_PGM_RSRC2__TGID_Z_EN_MASK;
+        if (change) change(h, code);
+        FILE *file = fopen(path.c_str(), "wb");
+        if (!file || fwrite(&h, sizeof h, 1, file) != 1 || fwrite(code.data(), 4, code.size(), file) != code.size() || fclose(file)) exit(2);
+        Card c{f};
+        c.dpmDone = !power;
+        if (card) card(c);
+        windfall_pm_host host{};
+        host.cookie = &c, host.rd = card_rd, host.wr = card_wr;
+        int r = 0;
+        const std::string text = printed(dir, [&] {
+            r = windfall::amdgpu::gfx9_run_kernel(bus_of(c), dir.c_str(), kVbios, power ? &host : nullptr, path.c_str(), check);
+        });
+        lower_fence();
+        const bool pass = !c.problems && text.find(says) != std::string::npos && good(c, r, text);
+        printf("SIM %s: %s\n", pass ? "PASS" : "FAIL", what);
+        ok = ok && pass;
+    };
+    const auto count = [](const std::string &text, const char *what) {
+        size_t n = 0;
+        for (size_t at = 0; (at = text.find(what, at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    const auto all = [&](const Card &c, int r, const std::string &text) {
+        return !r && c.fills == 16 && count(text, ", PASS") == 16 && !c.safe && !const_cast<Card &>(c).halted();
+    };
+    run("a good card", NONE, true, "fill bytes [403, 40403)", nullptr, all);
+    run("a good card, without power management", NONE, false, "fill bytes [403, 40403)", nullptr, all);
+    run("a kernel with a wrong word", KERNEL_WRONG, true, "wrong bytes in [800, 803]", nullptr, [&](const Card &c, int r, const std::string &) {
+        return r && c.fills == 16 && !c.safe && !const_cast<Card &>(c).halted(); // it did not hang: all cases run
+    });
+    const auto hangs = [&](unsigned at, bool power, const char *check) {
+        const std::string what = std::string("a kernel that hangs, ") + check + ", case " + std::to_string(at) + (power ? "" : ", without power management");
+        run(what.c_str(), KERNEL_HANGS, power, "waiting for the fence failed", [&](paco_header &h, std::vector<uint32_t> &) {
+            if (!strcmp(check, "copy-bytes")) h.buffer_mask = 7; // it hangs before it does anything: the code doesn't matter
+        }, [&](const Card &c, int r, const std::string &text) {
+            // The card is stopped before anyone reads or writes its memory again, and nothing is sent behind it
+            if (g_fence.before || g_fence.after) printf("SIM: memory used before the stop %u times, after it %u\n", g_fence.before, g_fence.after);
+            return r && !g_fence.before && !g_fence.after && g_fence.stopped && c.fills == at && !count(text, "SUBMIT failed") &&
+                   c.safe == power && const_cast<Card &>(c).halted() && count(text, "the command processor is halted") == 1 &&
+                   count(text, "State after the failure:") == 1 &&
+                   text.find("the command processor is halted") < text.find("RESULT: the kernel hung"); // at once, not at the end
+        }, check, [&](Card &c) { c.hangs = at; });
+    };
+    hangs(1, true, "fill-buffer");
+    hangs(3, true, "fill-buffer");
+    hangs(12, true, "fill-buffer"); // in the second pass
+    hangs(1, false, "fill-buffer");
+    hangs(1, true, "copy-bytes");
+    run("a card that is gone after a kernel", KERNEL_GONE, true, "The card does not answer any more", nullptr, [&](const Card &c, int r, const std::string &) {
+        return r && c.fills == 1 && !c.safe && !g_fence.before && !g_fence.after && c.goneReads <= 2; // each may take seconds
+    });
+    run("a start that fails", HUNG_RING, true, "Ring test: FAILED", nullptr, [&](const Card &c, int r, const std::string &text) {
+        return r && !c.fills && c.safe == 1 && const_cast<Card &>(c).halted() && count(text, "State after the failure:") == 1;
+    });
+    // The card stays as it is: each start needs a reset
+    const auto untouched = [](const Card &c, int r, const std::string &) { return r && !c.writes; };
+    const auto header = [](const std::function<void(paco_header &)> &f) { return [f](paco_header &h, std::vector<uint32_t> &) { f(h); }; };
+    run("a kernel for another GPU", NONE, true, "", header([](paco_header &h) { h.gfx = PACO_GFX8; }), untouched);
+    run("a kernel that needs scratch memory", NONE, true, "", header([](paco_header &h) { h.scratch_bytes_per_wave = 1024; }), untouched);
+    run("a kernel with a sampler", NONE, true, "", header([](paco_header &h) { h.sampler_mask = 1; }), untouched);
+    run("a kernel in waves of 32", NONE, true, "", header([](paco_header &h) { h.user_sgprs |= PACO_WAVE32; }), untouched);
+    run("a kernel without a threadgroup size", NONE, true, "", header([](paco_header &h) { h.local[0] = 0; }), untouched);
+    run("a BAR that ends where the start's memory does", NONE, true, "", nullptr, untouched, "fill-buffer", [](Card &c) { c.window = 224 * kMiB; });
+    run("a kernel for another check", NONE, true, "", nullptr, untouched, "copy-bytes");
+    run("a check that does not exist", NONE, true, "", nullptr, untouched, "nothing");
+    run("a file that is cut off", NONE, true, "", [](paco_header &, std::vector<uint32_t> &code) { code.pop_back(); }, untouched);
+    return ok;
+}
+
 // Whether the card is posted comes from the VBIOS's scratch register: the memory size outlives a bus reset.
 bool posting() {
     bool ok = true;
@@ -779,6 +949,8 @@ int vega10_pm_safe(vega10_pm_dev *dev) {
     ++c.safe;
     return c.fault == NO_SAFE;
 }
+extern "C" int windfall_pm_enable(const windfall_pm_host *, int) { return 1; } // gfx8.cpp's, for Polaris
+
 int vega10_pm_clocks(vega10_pm_dev *dev, int sclk, int mclk) {
     return dev->host && dev->bios_bytes == kVbios.bytes && sclk == 900 && mclk == -1 ? 0 : 1;
 }
@@ -791,6 +963,7 @@ int main(int argc, char **argv) {
     unsigned failed = 0;
     failed += !firmware_files(dir);
     failed += !posting();
+    failed += !kernels(dir);
     for (int f = 0; f < kFaults; ++f) failed += !start(dir, Fault(f), true);
     failed += !start(dir, NONE, false);
     failed += !start(dir, HUNG_RING, false);

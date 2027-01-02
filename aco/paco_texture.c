@@ -167,6 +167,10 @@ paco_texture_layout(struct paco_texture_layout *t, uint32_t bytes_per_row, char 
    t->bpp = paco_format_bytes(t->format);
    t->size = 0;
    memset(t->level, 0, sizeof(t->level));
+   if (paco_gfx() == PACO_GFX9) {
+      snprintf(err, errlen, "textures are not supported on GFX9 yet");
+      return false;
+   }
    if (!t->bpp) {
       snprintf(err, errlen, "pixel format %u is not supported", t->format);
       return false;
@@ -270,7 +274,7 @@ paco_texture_descriptor(const struct paco_texture_layout *t, const struct paco_t
    const enum pipe_format format = paco_pipe_format(v->format);
    const bool cube = v->type == PACO_TEX_CUBE || v->type == PACO_TEX_CUBE_ARRAY;
    const bool plain = v->type == PACO_TEX_1D || v->type == PACO_TEX_2D;
-   if (!paco_view_fits(t, v) || va % PACO_TEX_BASE_ALIGN || paco_is_nvidia())
+   if (!paco_view_fits(t, v) || va % PACO_TEX_BASE_ALIGN || paco_is_nvidia() || paco_gfx() == PACO_GFX9)
       return false;
    struct radeon_surf surf;
    if (!compute_surface(t, &surf))
@@ -345,6 +349,10 @@ paco_null_texture_descriptor(uint32_t desc[8])
 void
 paco_sampler_descriptor(const struct paco_sampler *s, uint32_t desc[4])
 {
+   if (paco_gfx() == PACO_GFX9) { /* not supported yet; GFX8's would have a bit that means something else */
+      memset(desc, 0, 4 * sizeof *desc);
+      return;
+   }
    /* MTLSamplerAddressMode: clamp to edge, mirror clamp to edge, repeat, mirror repeat, clamp to zero, to border */
    static const uint8_t wrap[6] = {V_008F30_SQ_TEX_CLAMP_LAST_TEXEL, V_008F30_SQ_TEX_MIRROR_ONCE_LAST_TEXEL,
                                    V_008F30_SQ_TEX_WRAP,             V_008F30_SQ_TEX_MIRROR,

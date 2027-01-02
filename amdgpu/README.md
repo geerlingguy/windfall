@@ -38,7 +38,7 @@
 | RX 9060 XT | Navi 44 | 7590 | ➖ | ➖ | ➖ |
 
 1. <sub>With up to two monitors on the card at 1080p60, and sound over DisplayPort on the Raspberry Pi 5 ([#404](https://github.com/geerlingguy/windfall/pull/404), built on [#115](https://github.com/geerlingguy/windfall/pull/115) by Alex Ballas).</sub>
-2. <sub>In progress: `windfall-amdgpu` starts the card under Linux and runs its first tests. See [Vega 10](#vega-10-rx-vega-56-rx-vega-64).</sub>
+2. <sub>In progress: `windfall-amdgpu` starts the card under Linux and runs its first tests and two Metal kernels. See [Vega 10](#vega-10-rx-vega-56-rx-vega-64).</sub>
 
 What works on each tested card is in the [main README](../README.md#supported-features). To get another card working, see [Add a GPU](../docs/porting.md).
 
@@ -177,20 +177,32 @@ The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/lin
 
 ### Vega 10 (RX Vega 56, RX Vega 64)
 
-`info`, `regs`, `post`, `gfx-status`, `gfx-test`, `clocks` and `fw-check --chip vega10` know this card (PCI ID 687f); the other commands stop with a message. There is no display, no `gfx-init` and no macOS yet. It started an RX Vega 56 under Linux on an Ampere Altra (2026-12-30), four cold starts out of four, each after a power cycle. Not tried on a card: Vega 64, long load, a second start without a power cycle. `ci/gfx9_sim.sh` and `ci/pm_sim.sh` check it against simulated cards.
+`info`, `regs`, `post`, `gfx-status`, `gfx-test`, `run-kernel`, `clocks` and `fw-check --chip vega10` know this card (PCI ID 687f); the other commands stop with a message. There is no display, no `gfx-init` and no macOS yet. It started an RX Vega 56 under Linux on an Ampere Altra (2026-12-30), four cold starts out of four, each after a power cycle. Not tried on a card: Vega 64, long load, a second start without a power cycle. `ci/gfx9_sim.sh` and `ci/pm_sim.sh` check it against simulated cards.
 
-[gfx9.cpp](gfx9.cpp) follows Linux 6.18's amdgpu, with fixed register addresses, because Vega 10 has no IP discovery table. It sets up both memory hubs, starts the PSP's own firmware, has the PSP check and load the rest, starts power management, the RLC and the GFX ring, and then runs the tests of the Navi cards. A third shader run writes to an address that has no memory. Everything stays in the first 224 MiB of VRAM, so a BAR of 256 MiB is enough, except for one shader run 64 MiB below the end. Bus mastering stays off.
+[gfx9.cpp](gfx9.cpp) follows Linux 6.18's amdgpu, with fixed register addresses, because Vega 10 has no IP discovery table. It sets up both memory hubs, starts the PSP's own firmware, has the PSP check and load the rest, starts power management, the RLC and the GFX ring, and then runs the tests of the Navi cards. A third shader run writes to an address that has no memory. Everything stays in the first 228 MiB of VRAM, so a BAR of 256 MiB is enough, except for one shader run 64 MiB below the end. Bus mastering stays off.
 
 - Whether the card is posted comes from the VBIOS's scratch register. The memory size register keeps its value over a bus reset that leaves the memory unusable.
 - An access to an unmapped address stalled a copy engine until the next power cycle, although Linux's settings send it to a default page. Whether the graphics engine does the same is not known. So no page table entry is left invalid: all addresses without memory lead to one page of VRAM.
 - The data fabric's clock gating has to be set before power management starts. After that its registers read as all ones.
 - A card whose command processor hangs drew 150 W. After a failed start the tool halts the command processor and holds the lowest engine clock, and says so if it can't.
 - The PSP starts once per reset, as on the Navi cards.
-- `post` and `gfx-test` are two commands, so nothing may reset the card between them. Through `vfio-pci`, where Linux resets a card around every command if it can, this card is untested.
+- `post` and `gfx-test` or `run-kernel` are two commands, so nothing may reset the card between them. Through `vfio-pci`, where Linux resets a card around every command if it can, this card is untested.
 
 `--fw` needs these linux-firmware files, all `vega10_*.bin`: `sos`, `asd`, `sdma`, `sdma1`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`, `uvd`, `vce`, and `acg_smc` for PCI revisions c0, c1 and c3 or `smc` for the others. The tool takes only the versions of linux-firmware 20261124, by their SHA-256.
 
-`gfx-test` turns on [power management](pm/README.md#vega-10): clock levels, fan curve, and the limits of power, current and temperature come from the card's own VBIOS. `--power-limit W`, `--sclk-max MHZ` and `--mclk-max MHZ` lower them, and `--no-pm` leaves the card at its boot clocks. `clocks` prints clocks, load, temperatures, fan and power, and holds or frees the clocks. It waits while a start is at work.
+`gfx-test` and `run-kernel` turn on [power management](pm/README.md#vega-10): clock levels, fan curve, and the limits of power, current and temperature come from the card's own VBIOS. `--power-limit W`, `--sclk-max MHZ` and `--mclk-max MHZ` lower them, and `--no-pm` leaves the card at its boot clocks. `clocks` prints clocks, load, temperatures, fan and power, and holds or frees the clocks. It waits while a start is at work.
+
+Kernels for it come from `windfall-aco --gfx 9`, and run in waves of 64:
+
+```sh
+build/windfall-aco/windfall-aco --builtin copy_bytes --gfx 9 -o copy.paco
+sudo WINDFALL_PCI=0000:08:00.0 build/windfall-amdgpu post
+sudo WINDFALL_PCI=0000:08:00.0 build/windfall-amdgpu run-kernel copy.paco --check copy-bytes --fw DIR
+```
+
+The built-in `copy_bytes` and `fill_buffer` passed on the RX Vega 56 under Linux on the Altra (2027-01-01), all 16 cases each, each after a power cycle. Other kernels, and a kernel that hangs, have not run on a real card.
+
+`run-kernel` looks at the file before it touches the card, because each start needs a reset. Then it starts the card with all the tests of `gfx-test`, and gives the kernel's packets to the ring as a client would, in VMID 1. If a kernel does not finish within 2 seconds, the tool prints the card's state, halts the command processor, holds the clock down and ends, as after a failed start. Kernels with textures or samplers are refused: GFX9's layouts and descriptors are neither GFX8's nor GFX10's. Kernels that need scratch memory compile, but `run-kernel` refuses them, as on the other cards.
 
 ### Navi 22 (RX 6700 XT)
 
@@ -287,7 +299,7 @@ windfall-amdgpu decode in.nv12.hevc                         # in.nv12.hevc.yuv, 
 
 ### Navi 33 (RX 7600, RX 7600 XT, RX 7600M XT)
 
-On an RX 7600 in a Raspberry Pi 5, all Metal checks pass and the macOS desktop runs over HDMI at 1080p60 (2027-01-02). DisplayPort is untested with a monitor: an EDID dummy didn't answer. Video, sound and `gfx-reset` have run only against a simulated card (`ci/gfx11_sim.sh`). The tool takes PCI ID 7480 with the commands of Navi 32. `build.sh` compiles [gfx11.cpp](gfx11.cpp) a second time for it, with its own registers. Kernels for it come from `windfall-aco --gfx 1102`. The [porting guide](../docs/porting.md#example-navi-33-rx-7600-rx-7600m-xt-gpd-g1) lists how it differs from Navi 32, and what only a card can tell.
+On an RX 7600 in a Raspberry Pi 5, all Metal checks pass and the macOS desktop runs over HDMI at 1080p60 (2027-01-02). DisplayPort is untested with a monitor: an EDID dummy didn't answer. Encoding and decoding H.264 and HEVC works at up to 4K. Sound and `gfx-reset` have run only against a simulated card (`ci/gfx11_sim.sh`). The tool takes PCI ID 7480 with the commands of Navi 32. `build.sh` compiles [gfx11.cpp](gfx11.cpp) a second time for it, with its own registers. Kernels for it come from `windfall-aco --gfx 1102`. The [porting guide](../docs/porting.md#example-navi-33-rx-7600-rx-7600m-xt-gpd-g1) lists how it differs from Navi 32, and what only a card can tell.
 
 `--fw` needs these linux-firmware files: `psp_13_0_7_sos`, `smu_13_0_7`, `sdma_6_0_2` and `gc_11_0_2_` `pfp`, `me`, `mec`, `mes_2`, `mes1`, `imu` and `rlc`, `dcn_3_2_1_dmcub` for the display and `vcn_4_0_4` for `video` (each `.bin`). `windfall-amdgpu fw-check --chip navi33 --fw DIR` checks them without a card.
 
@@ -359,7 +371,7 @@ build/windfall-aco/windfall-aco --builtin fill_buffer -o fill.paco
 
 | Option | |
 |---|---|
-| `--gfx N` | The card's generation: 8 (the default), 10.1, 10, 11 or 12 |
+| `--gfx N` | The card's generation: 8 (the default), 9 (without textures and samplers), 10.1, 10, 11 or 12 |
 | `--air FILE --kernel NAME` | A kernel from an AIR file instead of a built-in one |
 | `--local X,Y,Z` | The threadgroup size, 64,1,1 by default. It is fixed at compile time |
 | `--nir`, `--disasm` | Print the NIR and the machine code |

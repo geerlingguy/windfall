@@ -54,7 +54,7 @@ Windfall's start-up code, by `GC` version:
 | File | Works on | `GC` |
 |---|---|---|
 | [gfx8.cpp](../amdgpu/gfx8.cpp) | Polaris | 8 |
-| [gfx9.cpp](../amdgpu/gfx9.cpp) | Vega 10 (start under Linux) | 9.0.1 |
+| [gfx9.cpp](../amdgpu/gfx9.cpp) | Vega 10 (start and kernels under Linux) | 9.0.1 |
 | [gfx10.cpp](../amdgpu/gfx10.cpp) with `GFX10_1=1` | Navi 14 | 10.1.1 |
 | [gfx10.cpp](../amdgpu/gfx10.cpp) | Navi 22 | 10.3.2 |
 | [gfx11.cpp](../amdgpu/gfx11.cpp) | Navi 32, Navi 33 | 11.0.3, 11.0.2 |

@@ -250,6 +250,7 @@ static_assert(same_shape());
 struct Gpu : Card {
     uint32_t pspFence = 0, wptr = 0, fence = 0;
     bool pspRing = false; // from here on the SMU may have been started
+    bool hung = false; // a client's command buffer did not finish
     mutable bool lost = false; // a register read as all ones: the card, or that block of it, does not answer
     vega10_pm_dev pm{};
 
@@ -902,7 +903,11 @@ void print_microcode(const Gpu &g) {
     };
     for (const auto &p : pcs) {
         std::map<uint32_t, unsigned> seen;
-        for (int i = 0; i < 2000; ++i) ++seen[g.rd(p.reg)];
+        for (int i = 0; i < 2000; ++i) {
+            const uint32_t at = g.rd(p.reg);
+            if (at == kGone && gfx9_memsize(g.bus) == kGone) return; // each read may take seconds now
+            ++seen[at];
+        }
         printf("  %-4s at", p.name);
         int n = 0;
         for (const auto &e : seen)
@@ -926,6 +931,7 @@ void print_waves(const Gpu &g) {
             g.wr(REG(GC, GRBM_GFX_INDEX), FIELD(GRBM_GFX_INDEX, SE_INDEX, se) | FIELD(GRBM_GFX_INDEX, INSTANCE_INDEX, cu));
             for (uint32_t w = 0; w < 40; ++w) { // ten on each of four SIMDs
                 const uint32_t simd = w / 10, n = w % 10, status = wave(simd, n, ixSQ_WAVE_STATUS);
+                if (status == kGone && gfx9_memsize(g.bus) == kGone) return;
                 if (status == kGone || !(status & SQ_WAVE_STATUS__VALID_MASK) || found++ >= 8) continue;
                 printf("  wave SE%u CU%u SIMD%u #%u: status 0x%08x pc 0x%x%08x inst 0x%08x trapsts 0x%08x ib_sts 0x%08x\n", se, cu,
                        simd, n, status, wave(simd, n, ixSQ_WAVE_PC_HI), wave(simd, n, ixSQ_WAVE_PC_LO),
@@ -950,6 +956,11 @@ bool run(Gpu &g, const char *what, std::vector<uint32_t> p) {
     const bool ok = wait_for([&] { return g.fresh(kGfxWb + 128) == g.fence; }, 2000);
     printf("%s: %s (fence %u, want %u)\n", what, ok ? "done" : "TIMED OUT", g.fresh(kGfxWb + 128), g.fence);
     return ok;
+}
+
+// The ring calls packets in VMID 1, which can run shaders (gfx_v9_0_ring_emit_ib_gfx).
+std::vector<uint32_t> call(uint64_t ib, uint32_t dwords) {
+    return {PACKET3(PACKET3_INDIRECT_BUFFER, 2), uint32_t(ib), uint32_t(ib >> 32), dwords | 1u << 24};
 }
 
 void set_sh(std::vector<uint32_t> &p, uint32_t reg, std::initializer_list<uint32_t> values) {
@@ -1004,9 +1015,7 @@ bool shader_test(Gpu &g, const char *what, uint64_t va, uint64_t at) {
                        PACKET3(PACKET3_EVENT_WRITE, 0), 7u | 4u << 8}); // CS_PARTIAL_FLUSH
     while (p.size() % 8) p.push_back(PACKET3(PACKET3_NOP, 0x3fff));
     g.copy(kIb, p.data(), p.size() * 4);
-    // The ring calls the packets in VMID 1 (gfx_v9_0_ring_emit_ib_gfx)
-    const uint64_t ib = g.mc(kIb);
-    const bool finished = run(g, what, {PACKET3(PACKET3_INDIRECT_BUFFER, 2), uint32_t(ib), uint32_t(ib >> 32), uint32_t(p.size()) | 1u << 24});
+    const bool finished = run(g, what, call(g.mc(kIb), uint32_t(p.size())));
     if (!finished) print_waves(g), print_microcode(g);
     g.invalidate();
     unsigned wrong = 0;
@@ -1047,6 +1056,16 @@ bool start_engine(Gpu &g, const Firmware &fw) {
     return !g.lost;
 }
 
+// gfx_client_run_kernel's way to the ring. After a hang nothing more is sent.
+uint32_t client_submit(void *cookie, uint64_t ib, uint32_t dwords) {
+    Gpu &g = *static_cast<Gpu *>(cookie);
+    if (g.hung) return 0;
+    std::vector<uint32_t> p = call(ib, dwords);
+    p.insert(p.end(), {PACKET3(PACKET3_EVENT_WRITE, 0), 7u | 4u << 8}); // CS_PARTIAL_FLUSH, as in shader_test
+    add_fence(g, p);
+    submit(g, std::move(p));
+    return g.fence;
+}
 // A hung command processor at full clocks turns 150 W into heat.
 void make_safe(Gpu &g) {
     if (gfx9_memsize(g.bus) == kGone) {
@@ -1063,6 +1082,24 @@ void make_safe(Gpu &g) {
     if (halted && slow) printf("After the failure: the command processor is halted. The next start needs a reset card.\n");
     else printf("After the failure: %s. SWITCH THE CARD OFF: it may draw full power without work.\n",
                 halted ? "the engine clock is not held down" : "THE COMMAND PROCESSOR IS NOT HALTED");
+}
+
+void print_failure(const Gpu &g) {
+    if (!g.memBytes || gfx9_memsize(g.bus) == kGone) return;
+    printf("State after the failure:\n");
+    print_state(g);
+}
+
+// The card is stopped here, not by the caller: until then it may draw full power.
+bool client_wait(void *cookie, uint32_t fence) {
+    Gpu &g = *static_cast<Gpu *>(cookie);
+    if (g.hung) return false;
+    g.hung = !wait_for([&] { return int32_t(g.fresh(kGfxWb + 128) - fence) >= 0; }, 2000);
+    if (!g.hung) return true;
+    print_waves(g), print_microcode(g);
+    print_failure(g);
+    make_safe(g);
+    return false;
 }
 
 bool start_and_test(Gpu &g, const char *fwDir, const Gfx9Vbios &vbios) {
@@ -1084,6 +1121,16 @@ bool start_and_test(Gpu &g, const char *fwDir, const Gfx9Vbios &vbios) {
     if (start_memory_hubs(g) && start_psp_os(g, fw) && create_psp_ring(g) && start_engine(g, fw)) return true;
     make_safe(g);
     return false;
+}
+
+void use_power_management(Gpu &g, const Gfx9Vbios &vbios, const windfall_pm_host *pm) {
+    g.pm.host = pm;
+    g.pm.bios_bytes = vbios.bytes;
+    g.pm.card = &g;
+    g.pm.flush = [](void *c) { static_cast<Gpu *>(c)->flush(); };
+    g.pm.invalidate = [](void *c) { static_cast<Gpu *>(c)->invalidate(); };
+    g.pm.tables = g.bus.vram + kPmTables;
+    g.pm.tables_bytes = uint32_t(kPmTableBytes);
 }
 
 } // namespace
@@ -1135,13 +1182,7 @@ int gfx9_firmware_check(const char *fwDir) {
 int gfx9_ring_test(const Bus &bus, const char *fwDir, const Gfx9Vbios &vbios, const windfall_pm_host *pm) {
     const CardLock lock;
     Gpu g(bus);
-    g.pm.host = pm;
-    g.pm.bios_bytes = vbios.bytes;
-    g.pm.card = &g;
-    g.pm.flush = [](void *c) { static_cast<Gpu *>(c)->flush(); };
-    g.pm.invalidate = [](void *c) { static_cast<Gpu *>(c)->invalidate(); };
-    g.pm.tables = bus.vram + kPmTables;
-    g.pm.tables_bytes = uint32_t(kPmTableBytes);
+    use_power_management(g, vbios, pm);
     const bool ok = start_and_test(g, fwDir, vbios);
     if (g.memBytes && gfx9_memsize(bus) != kGone) {
         printf("State after the %s:\n", ok ? "tests" : "failure");
@@ -1149,6 +1190,27 @@ int gfx9_ring_test(const Bus &bus, const char *fwDir, const Gfx9Vbios &vbios, co
     }
     printf("\n===== Results =====\nRESULT: %s\n", ok ? "the ring, fence and compute shader tests passed" : "FAILED");
     return ok ? 0 : 1;
+}
+
+int gfx9_run_kernel(const Bus &bus, const char *fwDir, const Gfx9Vbios &vbios, const windfall_pm_host *pm, const char *path,
+                    const char *check) {
+    const CardLock lock;
+    Gpu g(bus);
+    use_power_management(g, vbios, pm);
+    Bus client{};
+    client.cookie = &g;
+    client.vram = bus.vram;
+    client.vramSize = bus.vramSize;
+    client.submit = client_submit;
+    client.wait = client_wait;
+    client.area = kWorkEnd;
+    client.gfx9 = true;
+    if (!gfx_client_takes_kernel(client, path, check)) return 1; // now: each start of this card costs a reset
+    if (!start_and_test(g, fwDir, vbios)) return print_failure(g), 1;
+    client.fbMc = g.fbMc;
+    const int r = gfx_client_run_kernel(client, path, check);
+    if (r && !g.hung) print_failure(g);
+    return r;
 }
 
 int gfx9_clocks(const Gfx9Vbios &vbios, const windfall_pm_host *pm, int sclkMHz, int mclkMHz) {

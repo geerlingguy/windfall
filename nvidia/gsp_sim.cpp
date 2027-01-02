@@ -964,13 +964,13 @@ public:
             CHECK(at<uint64_t>(p, 0x20) == 0x300 && at<uint64_t>(p, 0x48) == 0x7ffffffff000 && at<uint32_t>(p, 0x50) == (gb ? 0x92000 : 0x88000) && at<uint32_t>(p, 0x54) == 0x1000);
             CHECK(at<uint32_t>(p, 0x58) == card_id() && at<uint32_t>(p, 0x5c) == 0x12345678 && at<uint32_t>(p, 0x60) == 0xa1);
         } else if (function == 73) {
-            CHECK(at<uint32_t>(p, 0) == p.size() && at<uint32_t>(p, 4) == 3);
+            CHECK(at<uint32_t>(p, 0) == p.size() && at<uint32_t>(p, 4) == (linkSpeeds ? 4 : 3));
             std::string names;
-            for (uint32_t i = 0; i < 3; i++) {
+            for (uint32_t i = 0; i < at<uint32_t>(p, 4); i++) {
                 names += std::string(reinterpret_cast<const char *>(&p[at<uint32_t>(p, 8 + i * 16)])) + " ";
-                CHECK(p[12 + i * 16] == 1 && at<uint32_t>(p, 16 + i * 16) == 1 && at<uint32_t>(p, 20 + i * 16) == 4);
+                CHECK(p[12 + i * 16] == 1 && at<uint32_t>(p, 16 + i * 16) == (i < 3 ? 1 : linkSpeeds) && at<uint32_t>(p, 20 + i * 16) == 4);
             }
-            CHECK(names == "RMSecBusResetEnable RMForcePcieConfigSave RMDevidCheckIgnore ");
+            CHECK(names == std::string("RMSecBusResetEnable RMForcePcieConfigSave RMDevidCheckIgnore ") + (linkSpeeds ? "RMPcieLinkSpeed " : ""));
         } else if (function == 65) {
             CHECK(p.size() == 0x678);
             Bytes s(0x678);
@@ -1690,6 +1690,7 @@ public:
     std::vector<uint32_t> functions;
     std::deque<Answer> waiting;
     Bytes windowMemory = Bytes(4 * M); // macOS's host window
+    uint32_t linkSpeeds = 0; // the RMPcieLinkSpeed that should come
     std::vector<std::string> lines;
     std::string order;
 };
@@ -1699,7 +1700,8 @@ void run_display(const char *name, Fault fault, const char *want, const Files &f
     Card card(fault, files);
     card.load = files.load;
     card.unload = files.unload;
-    const PciInfo pci{0x50000000, 0x280000000000, 0x280400000000, card_id(), 0x12345678, 0xa1, 0x300};
+    const PciInfo pci{0x50000000, 0x280000000000, 0x280400000000, card_id(), 0x12345678, 0xa1, 0x300, 3};
+    card.linkSpeeds = gb ? 0x800000a5 : 0x80000025; // 0x80000025 ran on an RTX 3080 Ti (issue 530)
     Gsp gsp(card, pci, files.fw, gb ? Bytes() : read_rom(card));
     std::string error;
     try {

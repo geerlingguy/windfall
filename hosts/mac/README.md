@@ -144,6 +144,9 @@ An Nvidia card needs no VBIOS file. The first `./windfall-mac start` downloads N
   loads the card gets it for five seconds.
 - If the card drops off an 80 Gb/s (USB4 v2 or Thunderbolt 5) dock while it runs, try `--clocks max`. An RTX 5070 behind an OWC Express 1M2 80G did
   when its clocks, and with them the PCIe link's speed, went up and down ([#531](https://github.com/geerlingguy/windfall/pull/531)). It costs power: the RTX 5070 idles at 20 W that way, larger cards at 66 to over 100 W.
+- If `/tmp/windfall-nvidia.log` says `PCIe gen 1` while the card works, try `WINDFALL_PCIE_GEN=3 ./windfall-mac start` after switching the dock off and on.
+  Behind a dock with Intel's JHL9480, Nvidia's firmware took an RTX 3080 Ti's link down to gen 1. With 3, copies to the card went from 0.66 to 2.5 GB/s,
+  and first starts stopped failing. With 4 the firmware hung there until the dock's power was switched off ([#530](https://github.com/geerlingguy/windfall/issues/530)).
 - llama.cpp wants `GGML_METAL_SIMDGROUP_MM=1 GGML_METAL_NVIDIA=1`, and more [for some cards](../../docs/charts/README.md#settings).
 - Run `./windfall-mac stop` before you switch the dock off or install another version. A card that wasn't stopped keeps a part of its
   memory locked; the next `start` [resets it](#sleep-restarts-and-the-docks-power).

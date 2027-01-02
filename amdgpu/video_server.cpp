@@ -157,10 +157,17 @@ public:
                    bringing * 1000 / frames, busy * 1000 / frames, static_cast<unsigned long long>(bytes >> 10));
     }
 
-    // The block without streams, for idleMs: off. Returns whether it hangs.
+    // The block without streams, for idleMs: off, and its RAM back, which on the Pi every program shares. Returns whether it hangs.
     bool rest() {
-        const std::lock_guard lock(mutex_);
-        if (block_ && !streams_ && Clock::now() - last_ >= std::chrono::milliseconds(host_.idleMs)) block_.reset(), fflush(stdout);
+        const std::scoped_lock lock(inputMutex_, ramMutex_, mutex_);
+        if (block_ && !stuck_ && !streams_ && Clock::now() - last_ >= std::chrono::milliseconds(host_.idleMs)) {
+            block_.reset(), fflush(stdout);
+            for (Pieces *pieces : {&ram_, &inputRam_}) {
+                if (!host_.forget) break;
+                for (const auto &m : *pieces) host_.forget(m);
+                pieces->clear();
+            }
+        }
         return stuck_;
     }
     void stop() {
