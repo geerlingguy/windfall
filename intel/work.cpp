@@ -182,6 +182,7 @@ void Guc::work_tables(Tables &t) { // xe_guc_ads_populate
         }
         // guc_mmio_regset_write: what the GuC puts back when it resets an engine
         auto list = settings(e, first_, logical);
+        std::erase_if(list, [&](const Setting &s) { return s.reg == e.base + 0x3f1c || s.reg == e.base + 0x3f08; }); // gt_was: not for the GuC, which refuses them
         for (const uint32_t r : {RING_MODE, RING_HWS_PGA, RING_IMR}) list.push_back({e.base + r, 0, 0, r == RING_MODE, false});
         if (e.kind == kRender) {
             list.push_back({RCU_MODE, 0, 0, true, false});
