@@ -11,6 +11,7 @@
 | RX 580 | Polaris 20 | 67df | ✅ | ✅ | ✅ |
 | RX 470, 480, 570, 590 | Polaris 10, 20, 30 | 67df | Untested | Untested | Untested |
 | RX 540, 550 | Polaris 12 | 6980-699f | Untested | Untested | ➖ |
+| RX Vega 56, Vega 64 <sup>2</sup> | Vega 10 | 687f | ➖ | ➖ | ➖ |
 | RX 5600 XT, 5700, 5700 XT | Navi 10 | 731f | ➖ | ➖ | ➖ |
 | Radeon Pro W5700 | Navi 10 | 7312 | ➖ | ➖ | ➖ |
 | RX 5500 XT | Navi 14 | 7340 | ➖ | ➖ | ➖ |
@@ -34,7 +35,8 @@
 | Radeon AI PRO R9700 | Navi 48 | 7551 | ➖ | ➖ | ➖ |
 | RX 9060 XT | Navi 44 | 7590 | ➖ | ➖ | ➖ |
 
-1. <sub>With up to two monitors on the card at 1080p60. Sound is untested ([#404](https://github.com/geerlingguy/windfall/pull/404), built on [#115](https://github.com/geerlingguy/windfall/pull/115) by Alex Ballas).</sub>
+1. <sub>With up to two monitors on the card at 1080p60, and sound over DisplayPort on the Raspberry Pi 5 ([#404](https://github.com/geerlingguy/windfall/pull/404), built on [#115](https://github.com/geerlingguy/windfall/pull/115) by Alex Ballas).</sub>
+2. <sub>In progress: `windfall-amdgpu` starts the card under Linux and runs its first tests. See [Vega 10](#vega-10-rx-vega-56-rx-vega-64).</sub>
 
 What works on each tested card is in the [main README](../README.md#supported-features). To get another card working, see [Add a GPU](../docs/porting.md).
 
@@ -167,6 +169,23 @@ The microcode is loaded the way Linux loads it on Polaris: the tool starts the S
 
 The microcode comes from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdgpu) and is not in this repository. Put the `polaris11_` files `rlc`, `pfp`, `ce`, `me`, `mec`, `smc`, `smc_sk`, `k_smc` and `k2_smc` (each `.bin`) in a directory and pass it with `--fw DIR` (default `./firmware`). The tool picks the SMC image from the card's PCI revision and the SMC's key setting, as amdgpu does. Polaris 10/20/30 cards (RX 470/480/570/580/590, PCI ID 0x67df or 0x6fdf) need the same set of `polaris10_` files instead; the tool picks the prefix from the PCI ID, and `--chip` overrides it. On those cards it also programs the Polaris 10 golden registers and drives all 4 shader engines.
 
+### Vega 10 (RX Vega 56, RX Vega 64)
+
+`info`, `regs`, `post`, `gfx-status`, `gfx-test`, `clocks` and `fw-check --chip vega10` know this card (PCI ID 687f); the other commands stop with a message. There is no display, no `gfx-init` and no macOS yet. It started an RX Vega 56 under Linux on an Ampere Altra (2026-12-30), four cold starts out of four, each after a power cycle. Not tried on a card: Vega 64, long load, a second start without a power cycle. `ci/gfx9_sim.sh` and `ci/pm_sim.sh` check it against simulated cards.
+
+[gfx9.cpp](gfx9.cpp) follows Linux 6.18's amdgpu, with fixed register addresses, because Vega 10 has no IP discovery table. It sets up both memory hubs, starts the PSP's own firmware, has the PSP check and load the rest, starts power management, the RLC and the GFX ring, and then runs the tests of the Navi cards. A third shader run writes to an address that has no memory. Everything stays in the first 224 MiB of VRAM, so a BAR of 256 MiB is enough, except for one shader run 64 MiB below the end. Bus mastering stays off.
+
+- Whether the card is posted comes from the VBIOS's scratch register. The memory size register keeps its value over a bus reset that leaves the memory unusable.
+- An access to an unmapped address stalled a copy engine until the next power cycle, although Linux's settings send it to a default page. Whether the graphics engine does the same is not known. So no page table entry is left invalid: all addresses without memory lead to one page of VRAM.
+- The data fabric's clock gating has to be set before power management starts. After that its registers read as all ones.
+- A card whose command processor hangs drew 150 W. After a failed start the tool halts the command processor and holds the lowest engine clock, and says so if it can't.
+- The PSP starts once per reset, as on the Navi cards.
+- `post` and `gfx-test` are two commands, so nothing may reset the card between them. Through `vfio-pci`, where Linux resets a card around every command if it can, this card is untested.
+
+`--fw` needs these linux-firmware files, all `vega10_*.bin`: `sos`, `asd`, `sdma`, `sdma1`, `ce`, `pfp`, `me`, `mec`, `mec2`, `rlc`, `uvd`, `vce`, and `acg_smc` for PCI revisions c0, c1 and c3 or `smc` for the others. The tool takes only the versions of linux-firmware 20261124, by their SHA-256.
+
+`gfx-test` turns on [power management](pm/README.md#vega-10): clock levels, fan curve, and the limits of power, current and temperature come from the card's own VBIOS. `--power-limit W`, `--sclk-max MHZ` and `--mclk-max MHZ` lower them, and `--no-pm` leaves the card at its boot clocks. `clocks` prints clocks, load, temperatures, fan and power, and holds or frees the clocks. It waits while a start is at work.
+
 ### Navi 22 (RX 6700 XT)
 
 These commands know this card: `info`, `regs`, `post`, `modeset`, `desktop --scanout`, `mirror-off`, `display-status`, `display-edid`, `display-watch`, `gfx-status`, `gfx-test`, `fw-check`, `run-kernel`, `gfx-init` and `client-run`. The others stop with a message. Kernels for it come from `windfall-aco --gfx 10`; a `.paco` file for the wrong generation is refused.
@@ -262,7 +281,7 @@ windfall-amdgpu decode in.nv12.hevc                         # in.nv12.hevc.yuv, 
 
 ### Navi 14 (Radeon Pro W5500)
 
-The tool accepts the W5500 alone (PCI ID 7341), with the commands of the RX 6700 XT. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers. Kernels and power management ran on a real W5500 under Linux ([PR 115](https://github.com/geerlingguy/windfall/pull/115) by Alex Ballas). On a Raspberry Pi 5, all Metal checks pass, and [two monitors at once](#several-monitors-at-once) work at 1080p60, over DisplayPort and through a passive HDMI adapter (2026-12-30). Sound has run only against the simulated card in `ci/gfx10_sim.sh`.
+The tool accepts the W5500 alone (PCI ID 7341), with the commands of the RX 6700 XT. `build.sh` compiles [gfx10.cpp](gfx10.cpp) a second time for it, with GFX10.1's registers. Kernels and power management ran on a real W5500 under Linux ([PR 115](https://github.com/geerlingguy/windfall/pull/115) by Alex Ballas). On a Raspberry Pi 5, all Metal checks pass, and [two monitors at once](#several-monitors-at-once) work at 1080p60, over DisplayPort and through a passive HDMI adapter (2026-12-30). Sound plays over DisplayPort (2027-01-02).
 
 Its display engine (DCN 2.0) has no firmware of its own, so the tool runs the VBIOS's command tables to set up the connectors. The card has four DisplayPorts and no HDMI.
 

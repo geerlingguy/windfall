@@ -1,8 +1,7 @@
-/* hwmgr.c names every SMU family; only Polaris is built here. */
+/* hwmgr.c names every SMU family; only Polaris and Vega 10 are built here. */
 #include "hwmgr.h"
 const struct pp_smumgr_func ci_smu_funcs, smu8_smu_funcs, iceland_smu_funcs, tonga_smu_funcs, fiji_smu_funcs,
-    vegam_smu_funcs, vega10_smu_funcs, vega12_smu_funcs, vega20_smu_funcs, smu10_smu_funcs;
-int vega10_hwmgr_init(struct pp_hwmgr *h) { (void)h; return -EINVAL; }
+    vegam_smu_funcs, vega12_smu_funcs, vega20_smu_funcs, smu10_smu_funcs;
 int vega12_hwmgr_init(struct pp_hwmgr *h) { (void)h; return -EINVAL; }
 int vega20_hwmgr_init(struct pp_hwmgr *h) { (void)h; return -EINVAL; }
 int smu10_init_function_pointers(struct pp_hwmgr *h) { (void)h; return -EINVAL; }
@@ -17,3 +16,6 @@ int pp_tables_get_entry(struct pp_hwmgr *h, unsigned long i, struct pp_power_sta
 }
 const char *const amdgpu_pp_profile_name[10] = {"BOOTUP_DEFAULT", "3D_FULL_SCREEN", "POWER_SAVING", "VIDEO", "VR", "COMPUTE", "CUSTOM"};
 int smu7_get_bamaco_support(struct pp_hwmgr *h) { (void)h; return 0; }
+int smu9_get_bamaco_support(struct pp_hwmgr *h) { (void)h; return 0; }
+int smu9_baco_get_state(struct pp_hwmgr *h, enum BACO_STATE *state) { (void)h; *state = BACO_STATE_OUT; return 0; }
+int vega10_baco_set_state(struct pp_hwmgr *h, enum BACO_STATE state) { (void)h; (void)state; return -EINVAL; }

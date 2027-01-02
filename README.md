@@ -129,7 +129,7 @@ All cards, tested or not: [AMD](amdgpu/README.md#compatibility), [Nvidia](nvidia
       <td align="left">Sound over HDMI and DisplayPort <sup>4</sup></td>
       <td>➖</td>
       <td>➖</td>
-      <td>Untested</td>
+      <td>✅</td>
       <td>Untested</td>
       <td>✅</td>
       <td>✅</td>

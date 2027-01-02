@@ -1052,8 +1052,8 @@ public:
         return channels[object & 0xff];
     }
     static constexpr uint32_t kRunlist = 5;
-    static uint32_t runlist_of(uint32_t unit) { return unit == 1 ? kRunlist : unit == kCopies ? 0 : unit; }
-    static constexpr uint32_t kCopies = 9; // the copy engine with a runlist of its own
+    static uint32_t runlist_of(uint32_t unit) { return unit == 1 ? kRunlist : unit == copies_unit() ? 0 : unit; }
+    static uint32_t copies_unit() { return gb ? 13 : 9; } // the copy engine with a runlist of its own
     static bool video_unit(uint32_t unit) { return gb ? (unit >= 0x13 && unit < 0x17) || (unit >= 0x1b && unit < 0x1e) : unit == 0x13 || unit == 0x1b; }
     static uint32_t video_state(uint32_t unit) { return unit == 0x13 ? 0x2000 : 0x1000; }
     static constexpr uint32_t kChannelClass(bool blackwell) { return blackwell ? 0xca6f : 0xc56f; }
@@ -1091,14 +1091,14 @@ public:
             break;
         case kChannelClass(false): case kChannelClass(true): {
             CHECK(cls == channelClass);
-            if (fault == REFUSES || (fault == COPIES_REFUSED && at<uint32_t>(a, 0x80) == kCopies && (object & 0xff) == 34 + 3)) return 0x1a;
+            if (fault == REFUSES || (fault == COPIES_REFUSED && at<uint32_t>(a, 0x80) == copies_unit() && (object & 0xff) == 34 + 3)) return 0x1a;
             uint32_t flags = at<uint32_t>(a, 0x14);
             const bool ours = flags || !video_unit(at<uint32_t>(a, 0x80)); // else the firmware picks the number
             if (!ours) flags = 0x200000 | (object & 7) << 8 | (object & 0xff) / 8 << 12;
             const uint32_t id = (flags >> 8 & 7) + (flags >> 12 & 0x1ff) * 8;
             CHECK(above == 0x80 && a.size() == 0x170 && root && class_of(client, at<uint32_t>(a, 0x1c)) == 0x90f1);
             const uint32_t unit = at<uint32_t>(a, 0x80);
-            CHECK(unit == 1 || (golden && id >= 34 && (video_unit(unit) || (unit == kCopies && id < 34 + WF_NV_MAX_COPIES))));
+            CHECK(unit == 1 || (golden && id >= 34 && (video_unit(unit) || (unit == copies_unit() && id < 34 + WF_NV_MAX_COPIES))));
             CHECK((flags & ~0x1ff700u) == (golden ? 0x200000u : 0x200020u)); // privileged only for the golden context
             CHECK(at<uint32_t>(a, 0xf4) == (golden ? 0x14u : 0x15u));
             const uint64_t instance = at<uint64_t>(a, 0x90), method = at<uint64_t>(a, 0xd8);
@@ -1127,7 +1127,7 @@ public:
             for (const auto &[page, id] : contexts) set_vram(page << 12 | 64, 0xa5a5a5a5u); // to see whether anything else is there
             break;
         case 0x902d: case 0xa140: case 0xcd40: CHECK(cls == 0x902d || cls == (gb ? 0xcd40 : 0xa140)); CHECK(golden && above == channelClass && a.empty() && channel_of(parent).on); break;
-        case 0xc7b5: case 0xcab5: CHECK(cls == (gb ? 0xcab5 : 0xc7b5)); CHECK(golden && above == channelClass && a.size() == 8 && at<uint32_t>(a, 0) == 1); CHECK(at<uint32_t>(a, 4) == (channel_of(parent).unit == kCopies ? kCopies : 10) && channel_of(parent).on); break;
+        case 0xc7b5: case 0xcab5: CHECK(cls == (gb ? 0xcab5 : 0xc7b5)); CHECK(golden && above == channelClass && a.size() == 8 && at<uint32_t>(a, 0) == 1); CHECK(at<uint32_t>(a, 4) == (channel_of(parent).unit == copies_unit() ? copies_unit() : 10) && channel_of(parent).on); break;
         case 0xcfb0: case 0xcfb7: case 0xc7b0: case 0xc7b7: CHECK(cls >> 8 == (gb ? 0xcf : 0xc7) && above == channelClass && a.size() == 12 && at<uint32_t>(a, 0) == 12 && !at<uint32_t>(a, 4) && channel_of(parent).unit == ((cls & 0xff) == 0xb0 ? 0x13 : 0x1b) + at<uint32_t>(a, 8)); break;
         case 0xc7c0: case 0xcec0: CHECK(cls == computeClass); CHECK(golden && above == channelClass && a.empty() && promoted == 8 && channel_of(parent).on); break;
         case 0x7e:
@@ -1178,7 +1178,8 @@ public:
             {
                 std::vector<std::pair<uint32_t, uint32_t>> table; // engine, runlist
                 if (gb) table = {{2, 1}, {11, 1}}; // another graphics engine and its copy engine
-                table.push_back({fault == NO_COPIES ? 0x3fu : 9u, 0}); // the copy engine beside the drawing
+                if (gb) table.push_back({9, 2}); // as on an RTX 5090: one for a graphics engine that isn't listed
+                table.push_back({fault == NO_COPIES ? 0x3fu : copies_unit(), 0}); // the copy engine beside the drawing
                 table.push_back({fault == NO_GRAPHICS ? 12u : 1u, kRunlist});
                 table.push_back({0x1d, runlist_of(0x13)}); // NVDEC
                 table.push_back({10, kRunlist}); // the copy engine that belongs to graphics
@@ -1406,7 +1407,7 @@ public:
         running = channel.unit;
         now = &channel.engine;
         channel.waits = false;
-        if (fault == CHANNEL_HANGS || channel.dead || channel.held || (fault == COPIES_HANG && running == kCopies)) return false;
+        if (fault == CHANNEL_HANGS || channel.dead || channel.held || (fault == COPIES_HANG && running == copies_unit())) return false;
         CHECK(!stale);
         try {
             const uint32_t put = vram<uint32_t>(channel.instance + 0x108c);
@@ -1433,7 +1434,7 @@ public:
     void run_commands(const Bytes &c) {
         for (size_t i = 0; i + 4 <= c.size();) {
             const uint32_t header = at<uint32_t>(c, i), count = header >> 16 & 0x1fff, unit = header >> 13 & 7;
-            CHECK(header >> 29 == 1 && (running == 1 ? unit < 2 || unit == 4 : unit == 4 || (running == kCopies && !unit)) && i + 4 + count * 4 <= c.size());
+            CHECK(header >> 29 == 1 && (running == 1 ? unit < 2 || unit == 4 : unit == 4 || (running == copies_unit() && !unit)) && i + 4 + count * 4 <= c.size());
             i += 4;
             for (uint32_t n = 0; n < count; n++, i += 4) method(unit, (header & 0xfff) * 4 + n * 4, at<uint32_t>(c, i));
         }
@@ -2999,7 +3000,7 @@ void run_compute(const ComputeCase &c, const Files &files) {
             const auto fails = [&](uint32_t channel) {
                 Bytes b(0x28);
                 set(b, 0, 1u);
-                set(b, 0, channel >= 34 ? Card::kCopies : 1u);
+                set(b, 0, channel >= 34 ? Card::copies_unit() : 1u);
                 set(b, 4, channel);
                 set(b, 16, 31u);
                 card.answer(0x1004, b);

@@ -35,6 +35,7 @@
 #include "hda.hpp"
 #include "sound_mac.hpp"
 #include "gfx8.hpp"
+#include "gfx9.hpp"
 #include "navi_rom.hpp"
 #include "polaris_rom.hpp"
 #include "soc15.hpp"
@@ -351,6 +352,8 @@ void open_hardware(Device &dev, [[maybe_unused]] Open why = Open::Look) {
             dev.rom = windfall::polaris_rom([&](uint32_t reg) { return dev.rd(reg); }, [&](uint32_t reg, uint32_t v) { dev.wr(reg, v); });
             if (dev.rom.empty()) die("could not read the VBIOS from the card: set WINDFALL_ROM to a file with it");
             printf("Read the VBIOS from the card\n");
+        } else if (windfall::amdgpu::is_vega10(dev.deviceId)) {
+            die("this host has no copy of the card's VBIOS: set WINDFALL_ROM to a file with it");
         } else {
             dev.rom = read_navi_rom(dev);
             if (dev.rom.empty()) die("could not read the VBIOS from the card: set WINDFALL_ROM to a file with it");
@@ -3328,7 +3331,7 @@ void usage() {
             "       sudo windfall-amdgpu clocks --mclk-level max|auto|N   (max: memory at its highest clock, for benchmarks, until\n"
             "                                         the next boot; auto: the card chooses, for less power; N: Polaris level N only)\n"
             "       windfall-amdgpu --rom FILE info\n"
-            "       windfall-amdgpu fw-check --fw DIR [--chip navi14|navi32|navi48]   (no card; list a Navi card's firmware images; Navi 22 without --chip)\n"
+            "       windfall-amdgpu fw-check --fw DIR [--chip navi14|navi32|navi48|vega10]   (no card; list a card's firmware images; Navi 22 without --chip)\n"
             "options:\n"
             "  --connector N   connector index from 'info' (default: first with a monitor, else 0)\n"
             "  --crtc N        display controller 0-5 (default 0); another CRTC at CRTC 0's size shows the same surface\n"
@@ -3435,6 +3438,25 @@ int post_navi(const Device &dev, atom::Context *ctx, uint32_t scratch7) {
            r ? "failed" : "finished", r, atom::tables_run(ctx), atom::errors(ctx), windfall::amdgpu::gfx10_memsize(bus),
            dev.rd(scratch7));
     return r;
+}
+
+// What power management needs from this tool; the caller adds the user's limits.
+windfall_pm_host pm_host(Device &dev, atom::Context *ctx, uint32_t vramWidth) {
+    windfall_pm_host pm{};
+    pm.cookie = &dev;
+    pm.rd = card_rd;
+    pm.wr = card_wr;
+    pm.atom = ctx;
+    pm.atom_exec = pm_atom_exec;
+    pm.atom_data = pm_atom_data;
+    pm.atom_cmd_rev = pm_atom_cmd;
+    pm.bios = dev.rom.data();
+    pm.device = dev.deviceId;
+    pm.revision = dev.revision;
+    pm.subsystem_vendor = dev.subsystemVendor;
+    pm.subsystem_device = dev.subsystemId;
+    pm.vram_width = vramWidth;
+    return pm;
 }
 
 int start_done(const windfall::amdgpu::Handoff &h, bool described) {
@@ -3761,6 +3783,35 @@ int run_navi22(const Device &dev, atom::Context *ctx, const std::string &cmd, co
     if (cmd != "post")
         die("'%s' does not support Navi 22 yet (only info, regs, post, modeset, desktop --scanout, or desktop on a stock Mac, mirror-off, display-status, display-edid, display-watch, display-link-on, display-link-off, clocks, power, gfx-status, gfx-test, run-kernel and gfx-init)", cmd.c_str());
     return post_navi(dev, ctx, scratch7);
+}
+
+// Vega 10: posting, the state of its blocks, and the graphics engine's first tests (gfx9.cpp).
+int run_vega10(const Device &dev, atom::Context *ctx, const std::string &cmd, const char *fwDir, const windfall_pm_host &pm, bool noPm,
+               int sclkMHz, int mclkMHz) {
+    const windfall::amdgpu::Bus bus = navi_bus(dev);
+    const Rom rom{dev.rom};
+    uint16_t at = 0;
+    uint8_t frev = 0, crev = 0;
+    if (!atom::data_table(ctx, kFirmwareInfo, &at, nullptr, &frev, &crev) || frev != 3)
+        die("the VBIOS has no firmware information table of version 3");
+    const windfall::amdgpu::Gfx9Vbios vbios{rom.u32(at + 24u) + 7, uint32_t(dev.rom.size())};
+    if (cmd == "info") {
+        uint8_t f = 0, c = 0;
+        atom::command_revision(ctx, 0, &f, &c);
+        printf("Vega 10 VBIOS: firmware information %u.%u, engine %u MHz, memory %u MHz; ASIC_Init %u.%u\n", frev, crev,
+               rom.u32(at + 8u) / 100, rom.u32(at + 12u) / 100, f, c);
+        return 0;
+    }
+    if (cmd == "gfx-status") return windfall::amdgpu::gfx9_status(bus, vbios);
+    if (cmd == "gfx-test") return windfall::amdgpu::gfx9_ring_test(bus, fwDir, vbios, noPm ? nullptr : &pm);
+    if (cmd == "clocks") return windfall::amdgpu::gfx9_clocks(vbios, &pm, sclkMHz, mclkMHz);
+    if (cmd != "post") die("'%s' does not support Vega 10 yet (only info, regs, post, gfx-status, gfx-test and clocks)", cmd.c_str());
+    return windfall::amdgpu::gfx9_post(bus, vbios, [&] {
+        const int r = atom::asic_init(ctx);
+        printf("ASIC_Init %s (%d): %u tables, %u problems; CONFIG_MEMSIZE 0x%x\n", r ? "failed" : "finished", r, atom::tables_run(ctx),
+               atom::errors(ctx), windfall::amdgpu::gfx9_memsize(bus));
+        return r;
+    });
 }
 
 // Navi 32: posting, the state of its blocks, and the graphics engine's first tests (gfx11.cpp).
@@ -4222,6 +4273,7 @@ int main(int argc, char **argv) {
     if (cmd == "fw-check")
         return chip && !strcmp(chip, "navi48")   ? windfall::amdgpu::gfx12_firmware_check(fwDir)
                : chip && !strcmp(chip, "navi32") ? windfall::amdgpu::gfx11_firmware_check(fwDir)
+               : chip && !strcmp(chip, "vega10") ? windfall::amdgpu::gfx9_firmware_check(fwDir)
                                                  : windfall::amdgpu::gfx10_firmware_check(fwDir);
     if (cmd == "client-run") return client_run_kernel(video.path, check);
     if (cmd == "encode") return encode_file(video.path, video.w, video.h, video.fps);
@@ -4245,11 +4297,13 @@ int main(int argc, char **argv) {
     const bool navi32 = windfall::amdgpu::is_navi32(dev.deviceId);
     const bool navi14 = windfall::amdgpu::is_navi14(dev.deviceId);
     const bool navi48 = windfall::amdgpu::is_navi48(dev.deviceId);
-    dev.soc15 = navi14 || navi22 || navi32 || navi48;
+    const bool vega10 = windfall::amdgpu::is_vega10(dev.deviceId);
+    dev.soc15 = navi14 || navi22 || navi32 || navi48 || vega10;
 #ifdef WINDFALL_MAC
-    if (cmd == "gfx-stop") return stop_card(dev);
+    if (cmd == "gfx-stop") return vega10 ? (printf("gfx-stop does not support Vega 10 yet\n"), 1) : stop_card(dev);
 #endif
-    if (cmd == "load") return show_load(dev, navi14, navi22, navi32, navi48);
+    if (cmd == "load") return vega10 ? (printf("No load reading for Vega 10 yet\n"), 1) : show_load(dev, navi14, navi22, navi32, navi48);
+    if (cmd == "displays" && vega10) return printf("No display on a Vega 10 yet\n"), kNoDisplays;
     const int polaris = polaris_chip(dev.deviceId, dev.revision);
     if (cmd == "video" && !navi14 && !navi32 && !navi48 && !polaris) return printf("No video encoder for this card yet\n"), 0; // launchd leaves it at that
     if (cmd == "video" && polaris) return video_service(navi_bus(dev), fwDir);
@@ -4314,6 +4368,21 @@ int main(int argc, char **argv) {
         return r;
     }
 
+    const auto limit = [&](windfall_pm_host &pm) {
+        pm.power_limit_w = powerLimitW;
+        pm.sclk_max_mhz = sclkMaxMHz;
+        pm.mclk_max_mhz = mclkMaxMHz;
+        pm.pp_feature = uint32_t(ppFeature);
+        pm.mclk_high = mclkHigh;
+    };
+    if (vega10) {
+        windfall_pm_host pm = pm_host(dev, ctx, 2048); // two stacks of HBM2
+        limit(pm);
+        const int r = run_vega10(dev, ctx, cmd, fwDir, pm, noPm, sclkSet ? int(sclkMHz) : -1, naviMclk);
+        atom::destroy(ctx);
+        return r;
+    }
+
     if (cmd == "post") { // ASIC_Init, for a card the firmware left unposted (the Astra's UEFI does)
         printf("CONFIG_MEMSIZE before 0x%x\n", dev.rd(0x150a));
         const int r = atom::asic_init(ctx);
@@ -4353,25 +4422,8 @@ int main(int argc, char **argv) {
     if (!chip) chip = windfall::amdgpu::firmware_chip(dev.deviceId, dev.revision);
     if (cmd == "gfx-init") {
         windfall::amdgpu::Bus bus{&dev, card_rd, card_wr, dev.vram, dev.vramSize, dev.deviceId, dev.revision};
-        windfall_pm_host pm{};
-        pm.cookie = &dev;
-        pm.rd = card_rd;
-        pm.wr = card_wr;
-        pm.atom = ctx;
-        pm.atom_exec = pm_atom_exec;
-        pm.atom_data = pm_atom_data;
-        pm.atom_cmd_rev = pm_atom_cmd;
-        pm.bios = dev.rom.data();
-        pm.device = dev.deviceId;
-        pm.revision = dev.revision;
-        pm.subsystem_vendor = dev.subsystemVendor;
-        pm.subsystem_device = dev.subsystemId;
-        pm.vram_width = vram_width(dev);
-        pm.power_limit_w = powerLimitW;
-        pm.sclk_max_mhz = sclkMaxMHz;
-        pm.mclk_max_mhz = mclkMaxMHz;
-        pm.pp_feature = uint32_t(ppFeature);
-        pm.mclk_high = mclkHigh;
+        windfall_pm_host pm = pm_host(dev, ctx, vram_width(dev));
+        limit(pm);
         if (!noPm && !directLoad) bus.pm = &pm;
         windfall::amdgpu::Handoff h{};
         const int r = windfall::amdgpu::gfx_init(bus, fwDir, chip, directLoad, h);

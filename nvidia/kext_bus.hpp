@@ -69,6 +69,23 @@ public:
         return runs ? 0 : card ? 1 : 2;
     }
 
+    // hosts/mac: macOS gives no address to a card's window into its memory over 1 GiB. Has the driver make it smaller; the card comes back
+    // as a new one. False: there is no such card
+    static bool shrink_window() {
+        const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching(WF_LARGE_WINDOW_SERVICE));
+        io_connect_t c = 0;
+        if (!service) return false;
+        const kern_return_t opened = IOServiceOpen(service, mach_task_self(), 0, &c);
+        IOObjectRelease(service);
+        if (opened != KERN_SUCCESS) fail("could not open " WF_LARGE_WINDOW_SERVICE " (0x%x)", unsigned(opened));
+        const uint64_t how = WF_RESET_WINDOW;
+        const kern_return_t error = IOConnectCallScalarMethod(c, WF_SEL_RESET, &how, 1, nullptr, nullptr);
+        IOServiceClose(c);
+        // The driver may be gone before its answer is here, so an error isn't the last word: the caller looks for the card
+        if (error != KERN_SUCCESS) printf("the driver's answer: 0x%x\n", unsigned(error));
+        return true;
+    }
+
     void allow_dma() {
         uint64_t window[2] = {};
         uint32_t n = 2;

@@ -39,7 +39,7 @@
     uint32_t coded = 0, decoded = 0, copies = 0;
     Bytes seenInput; // the encoder's: luma, then chroma, width by height
     void video_method(uint32_t m, uint32_t v) {
-        const uint32_t cls = running == 1 || running == kCopies ? (gb ? 0xcab5 : 0xc7b5) : (gb ? 0xcf00 : 0xc700) | (running < 0x1b ? 0xb0 : 0xb7);
+        const uint32_t cls = running == 1 || running == copies_unit() ? (gb ? 0xcab5 : 0xc7b5) : (gb ? 0xcf00 : 0xc700) | (running < 0x1b ? 0xb0 : 0xb7);
         CHECK(m == 0 ? v == cls : now->methods[0] == cls);
         now->methods[m] = v;
         if (m == 0x304 && running != 1) {
@@ -47,7 +47,7 @@
             release();
         }
         if (m != 0x300) return;
-        if (running == 1 || running == kCopies) copy_engine(v);
+        if (running == 1 || running == copies_unit()) copy_engine(v);
         else if (running < 0x1b) decode();
         else encode();
     }
@@ -62,7 +62,7 @@
         }
         CHECK((v & ~0x400u) == 0x186 && field(0x41c) == 1);
         const uint64_t to = uint64_t(field(0x408)) << 32 | field(0x40c);
-        if (fault == COPIES_NOTHING && running == kCopies) return;
+        if (fault == COPIES_NOTHING && running == copies_unit()) return;
         ++copies;
         if (v & 0x400) {
             CHECK(field(0x708) == 0x30004);

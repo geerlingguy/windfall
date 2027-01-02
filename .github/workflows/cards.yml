@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# A card has to be in every table that lists cards (ci/cards.py). Apart from ci.yml, which doesn't run for documents.
+name: Tables of cards
+on:
+  pull_request:
+    paths: ['**/README.md', README.md, docs/charts/index.html, 'hosts/mac/dext/**', ci/cards.py, .github/workflows/cards.yml]
+  push:
+    branches: [master]
+    paths: ['**/README.md', README.md, docs/charts/index.html, 'hosts/mac/dext/**', ci/cards.py, .github/workflows/cards.yml]
+permissions:
+  contents: read
+jobs:
+  cards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/cards.py

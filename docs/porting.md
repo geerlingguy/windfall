@@ -1,6 +1,6 @@
 # Add a GPU
 
-This guide is for getting a card to work that Windfall doesn't accept yet, by hand or with a coding agent. It is mostly about AMD cards, with [a worked example](#example-navi-33-rx-7600-rx-7600m-xt-gpd-g1) for the RX 7600 family. [Nvidia](#nvidia-cards) is at the end.
+This guide is for getting a card to work that Windfall doesn't accept yet, by hand or with a coding agent. It is mostly about AMD cards, with two worked examples: a card whose [chip already works](#example-the-same-chip-rx-7700-xt), and [another chip](#example-navi-33-rx-7600-rx-7600m-xt-gpd-g1). [Nvidia](#nvidia-cards) is at the end.
 
 Windfall refuses unknown cards on purpose: a start with another chip's registers, firmware or power table can hang the card, or run it without its limits.
 
@@ -10,20 +10,28 @@ Look the card up in the tables for [AMD](../amdgpu/README.md#compatibility) and 
 
 | The card | Example | What it takes |
 |---|---|---|
-| Has the same chip as a working card, and another PCI ID | RX 7800 XT (Navi 32, as the PRO W7700) | Its ID and name in [the lists](#pci-id-and-name), then tests. Its power table, memory and connectors can still differ |
+| Has the same chip as a working card, and another PCI ID | RX 7700 XT (Navi 32, as the PRO W7700), [example](#example-the-same-chip-rx-7700-xt) | Its ID and name in [the lists](#pci-id-and-name), then tests. Its power table, memory and connectors can still differ |
 | Has another chip of the same generation | RX 7600 (Navi 33) | The above, and every difference between the two chips: registers, firmware, power tables, shader compiler |
 | Is of a generation that Windfall doesn't have | Vega | Its own `amdgpu/gfxN.cpp`, kernel packets, compiler target and Metal plug-in support |
 
-Go by the chip, not by the name on the box.
+Go by the chip, not by the name on the box. Every card also goes into [the tables and charts](#5-add-it-to-the-tables), in the same pull request.
 
 ## Before you start
 
 - **The card**, in something whose power you can switch off. A hung card often needs that.
-- **A Linux computer that takes the card**, if at all possible. Linux's `amdgpu` shows that the card is fine and what the right register values are, and Windfall's tool runs there without macOS in the way.
+- **A Linux computer that takes the card**, if at all possible. For a chip that already works, a Mac alone can do. Linux's `amdgpu` shows that the card is fine and what the right register values are, and Windfall's tool runs there without macOS in the way.
 - **Linux 6.18's `amdgpu` source.** Windfall follows that version and downloads its headers from there ([pm/fetch.sh](../amdgpu/pm/fetch.sh)). Take register names, values and the order of steps from it, never from memory or from another chip.
 - For a Mac: SIP off, and Xcode to [build the package](building.md#mac-package), because the driver extension has to change too.
 
 ## 1. Identify the chip
+
+On a Mac, with the card in the dock, this lists the PCI devices. The bytes are in reverse order: an RX 7700 XT has `device-id` `<7e740000>`, which is 747e, and `revision-id` `<ff000000>`.
+
+```sh
+ioreg -rc IOPCIDevice -l -w0 | grep -E '"(vendor-id|device-id|revision-id)"'
+```
+
+That is enough if the chip already works with Windfall: go on with [step 3](#pci-id-and-name). Any other chip needs Linux here.
 
 On Linux with `amdgpu` loaded, for the card at `0000:03:00.0`:
 
@@ -46,6 +54,7 @@ Windfall's start-up code, by `GC` version:
 | File | Works on | `GC` |
 |---|---|---|
 | [gfx8.cpp](../amdgpu/gfx8.cpp) | Polaris | 8 |
+| [gfx9.cpp](../amdgpu/gfx9.cpp) | Vega 10 (start under Linux) | 9.0.1 |
 | [gfx10.cpp](../amdgpu/gfx10.cpp) with `GFX10_1=1` | Navi 14 | 10.1.1 |
 | [gfx10.cpp](../amdgpu/gfx10.cpp) | Navi 22 | 10.3.2 |
 | [gfx11.cpp](../amdgpu/gfx11.cpp) | Navi 32 | 11.0.3 |
@@ -67,13 +76,17 @@ Each of these refuses or misnames a card that it doesn't know:
 
 | Where | What |
 |---|---|
-| `is_navi...` in `amdgpu/gfxN.hpp` | Which cards the tool accepts |
+| `is_navi...`: search for it in `amdgpu/` and `include/` | Which cards the tool accepts |
 | `IOPCIMatch` in [hosts/mac/dext/Info.plist](../hosts/mac/dext/Info.plist) | Which cards the Mac's driver takes. Device ID first, then `1002` or `10de`. Without it, `windfall-mac` finds no card |
 | `model` in [hosts/mac/dext/WindfallDriver.cpp](../hosts/mac/dext/WindfallDriver.cpp) | The name on a Mac |
+| `run_navi...` in [amdgpu/windfall_amdgpu.cpp](../amdgpu/windfall_amdgpu.cpp) | The name of its display in macOS |
+| `cards` and `get_marketing_name` in [radeonsi/ac_windfall_drm.c](../radeonsi/ac_windfall_drm.c) | The name that 3D programs see. Without a change it is that of the card that came first |
 | `navi` in [hosts/pi5/pcie1.cpp](../hosts/pi5/pcie1.cpp) | Which Navi cards the Pi's kernel module leaves to the tool |
 | `model_name` in [kernel/windfall_accel.cpp](../kernel/windfall_accel.cpp) | The name on the Pi and the Altra |
 
 Cards of one chip can share a PCI ID and differ only in the revision. [amdgpu.ids](https://gitlab.freedesktop.org/mesa/drm/-/blob/main/data/amdgpu.ids) has the names.
+
+If others share your card's ID, accept only the revision that you tested. `IOPCIMatch` can't see the revision, so `OpenCard` in `WindfallDriver.cpp` has to refuse the rest. Then run the chip's simulator with your card's ID, revision and memory size as well (`amdgpu/gfxN_sim.cpp`).
 
 ### Another chip
 
@@ -94,7 +107,7 @@ Cards of one chip can share a PCI ID and differ only in the revision. [amdgpu.id
 Go on only when a step works, and keep each step's output. Start with the simulator. It needs no card and runs on Linux, and it catches a wrong order of steps or a write to the wrong place. It can't tell whether a register value is right for the real chip, because it believes the same headers as the driver.
 
 ```sh
-CXX=g++ ci/gfx11_sim.sh                                          # or gfx10, gfx12
+CXX=g++ ci/gfx11_sim.sh                                          # or gfx9, gfx10, gfx12
 amdgpu/build.sh linux
 build/windfall-amdgpu --rom vbios.bin info                       # the VBIOS and its connectors, without the card
 build/windfall-amdgpu fw-check --fw firmware --chip navi32       # the firmware files
@@ -135,6 +148,38 @@ Then macOS, in this order:
 4. A long load, such as `llama-bench`, with `clocks` or `load` beside it: temperature, power and fan stay within the card's limits.
 5. A monitor (`modeset`), then the desktop, sound, 3D and video. Each can come later, in a pull request of its own.
 
+## 5. Add it to the tables
+
+People choose a card by these tables, so a card isn't done without them. Do this in the same pull request as the driver:
+
+| Where | What |
+|---|---|
+| [amdgpu/README.md](../amdgpu/README.md#compatibility) or [nvidia/README.md](../nvidia/README.md#compatibility) | A row of its own for the card that you tested, with its chip and PCI ID. Cards with the same ID that nobody tried stay in another row |
+| [README.md](../README.md#compatibility), "Compatibility" | A column, next to its relatives |
+| The same, "Supported features" | The same column: one more `<td>` in each row and one more in each `colspan` |
+| The same, "Apple silicon Macs" | The same column, if it works on a Mac |
+| [docs/charts/index.html](charts/index.html) | Its benchmarks, and the card in `CARDS` ([how](charts/README.md#add-or-update-a-result)). Results go nowhere else |
+| [docs/charts/README.md](charts/README.md#settings) | The settings for Llama that were fastest |
+| This guide | What differs from the card that was there before, if the next person needs to know |
+
+What goes in a cell:
+
+- ✅ only for what you ran on this card. What a relative can do is "Untested" here.
+- ➖ for what doesn't work yet, ❌ only for what never will, and an empty cell for what the card doesn't have.
+- No remarks. A short footnote can say what the symbol can't. Logs and details go in the pull request.
+- All Macs share one place. If yours isn't the M4 Mac mini, say so in a footnote.
+- Repeat a benchmark that varies by more than a few percent, and leave it out if it doesn't settle. Laptops slow down when they get warm.
+
+Then run this. GitHub runs it for each pull request, too:
+
+```sh
+ci/cards.py
+```
+
+It compares the tables, the PCI IDs of the Mac's driver and the charts, and names each place that is missing. It can't know if a ✅ is true.
+
+**If these tables changed on master meanwhile**, don't merge them line by line: take master's file (`git checkout origin/master -- README.md`) and add your column again. Otherwise old footnotes and lost columns come back easily.
+
 ## Keep the card safe
 
 - Leave the power, temperature and fan limits on. If power management doesn't start, the card stays at its boot clocks: don't get around that with fixed clocks or voltages.
@@ -151,6 +196,7 @@ Give it this file, the output of step 1, and the address of the card's computer 
 2. The script that compared the registers, so that you can run it yourself.
 3. A passing simulator before the first run on the card.
 4. The real output of each run. A simulator that passes doesn't mean that the card works.
+5. [The tables](#5-add-it-to-the-tables), with `ci/cards.py` passing.
 
 If it can't find a value in Linux or Mesa, it should say so instead of guessing.
 
@@ -158,9 +204,20 @@ If it can't find a value in Linux or Mesa, it should say so instead of guessing.
 
 - Say what ran on the real card, on which computer, and what ran only in the simulator. Paste the output of `gfx-test` or `start`, and of the Metal test.
 - Run the simulators for the other cards that share the files, and say that those cards need a test.
-- Set only what you tested to ✅ in the [table](../amdgpu/README.md#compatibility). The rest stays "Untested" or ➖.
+- [Add the card to the tables](#5-add-it-to-the-tables), and run `ci/cards.py`.
 - Leave out firmware, VBIOS dumps and recordings.
-- A start that reaches the compute shader is a good first pull request. [#115](https://github.com/geerlingguy/windfall/pull/115) (Navi 14, a sibling of Navi 22) and [#88](https://github.com/geerlingguy/windfall/pull/88) (Navi 32) are examples.
+- A start that reaches the compute shader is a good first pull request. [#115](https://github.com/geerlingguy/windfall/pull/115) (Navi 14, a sibling of Navi 22) and [#88](https://github.com/geerlingguy/windfall/pull/88) (Navi 32) are examples. Its column then says "Untested" in most rows.
+- Keep other changes, such as one for a single game, in a pull request of their own.
+
+## Example: the same chip (RX 7700 XT)
+
+The RX 7700 XT has the PRO W7700's Navi 32, with 12 instead of 16 GB. [#524](https://github.com/geerlingguy/windfall/pull/524) added it with an M5 MacBook Air and a Thunderbolt dock, without a Linux computer. The start-up code in `gfx11.cpp` didn't change at all:
+
+1. **Identify:** PCI ID 747e, revision ff. The RX 7800 XT (c8), RX 7800M (d8) and RX 7700 (db) have the same ID.
+2. **Accept:** `is_navi32` takes the revision too, and `OpenCard` refuses the others before it turns the card's memory on. The ID goes in `IOPCIMatch`, the name in `model`.
+3. **Simulate:** `gfx11_sim.cpp` starts, stops and restarts a card with 12 GB as well.
+4. **Run:** `./windfall-mac test`, then llama.cpp, Geekbench, Blender, video, a game, and the dock unplugged and connected again.
+5. **Tables:** the RX 7700 XT is ✅ for what ran, ➖ for HDMI, which gave no picture, and "Untested" for the rest. The same chip doesn't mean the same result: it decodes HEVC at a third of the PRO W7700's speed.
 
 ## Example: Navi 33 (RX 7600, RX 7600M XT, GPD G1)
 
@@ -198,7 +255,7 @@ To find out on the card:
 
 ## Nvidia cards
 
-Windfall starts chips GA102 to GA107 (RTX 30 series) and GB202 to GB207 (RTX 50 series) with Nvidia's own firmware, which knows each card's memory, power and fan. So another card with one of these chips should need only its PCI ID in `IOPCIMatch` and its name in `model` and `model_name`. On the Pi 5 and the Altra even the ID isn't needed.
+Windfall starts chips GA102 to GA107 (RTX 30 series) and GB202 to GB207 (RTX 50 series) with Nvidia's own firmware, which knows each card's memory, power and fan. So another card with one of these chips should need only its PCI ID in `IOPCIMatch` and its name in `model` and `model_name`. On the Pi 5 and the Altra even the ID isn't needed. It goes into [the tables](#5-add-it-to-the-tables) like any other card.
 
 - `windfall-nvidia identify` only reads, and prints the chip.
 - [nvidia/README.md](../nvidia/README.md#test-on-a-card) has the tests, for Linux first and then macOS.

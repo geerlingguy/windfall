@@ -12,10 +12,19 @@ struct amdgpu_mode_info { struct atom_context *atom_context; };
 struct amdgpu_gmc { uint32_t vram_width, vram_type; };
 struct amdgpu_cu_info { uint32_t number; };
 struct amdgpu_gfx_config { uint32_t max_shader_engines; };
-struct amdgpu_gfx { struct amdgpu_cu_info cu_info; struct amdgpu_gfx_config config; };
+struct amdgpu_rlc { bool funcs, rlcg_reg_access_supported; }; /* only named by soc15_common.h, always false */
+struct amdgpu_gfx { struct amdgpu_cu_info cu_info; struct amdgpu_gfx_config config; struct amdgpu_rlc rlc; };
 struct amdgpu_powerplay { void *pp_handle; };
 struct amdgpu_clock_spll { uint32_t reference_freq; };
 struct amdgpu_clock { struct amdgpu_clock_spll spll; };
+/* The IP blocks soc15_common.h finds registers of, for Vega 10 (from amdgpu.h, MIT) */
+enum amd_hw_ip_block_type { GC_HWIP = 1, HDP_HWIP, NBIO_HWIP, MP1_HWIP, DF_HWIP, SMUIO_HWIP, THM_HWIP, MAX_HWIP };
+#define HWIP_MAX_INSTANCE 1
+struct amdgpu_device;
+struct amdgpu_ip_map_info {
+    uint32_t (*logical_to_dev_inst)(struct amdgpu_device *adev, enum amd_hw_ip_block_type block, int inst);
+    uint32_t (*logical_to_dev_mask)(struct amdgpu_device *adev, enum amd_hw_ip_block_type block, uint32_t mask);
+};
 struct amdgpu_device {
     uint32_t family;
     struct amdgpu_clock clock;
@@ -31,6 +40,10 @@ struct amdgpu_device {
     struct amdgpu_powerplay powerplay;
     bool in_suspend;
     struct amdgpu_gfx gfx;
+    /* Vega 10 */
+    const uint32_t *reg_offset[MAX_HWIP][HWIP_MAX_INSTANCE];
+    struct amdgpu_ip_map_info ip_map;
+    uint64_t unique_id;
 };
 #define AMDGPU_VRAM_TYPE_GDDR5 5
 int amdgpu_atom_execute_table(struct atom_context *ctx, int index, uint32_t *params, int params_size);
@@ -105,3 +118,24 @@ int amdgpu_ucode_init_bo(struct amdgpu_device *a);
 static inline bool amdgpu_sriov_vf(struct amdgpu_device *a) { return false; }
 extern int amdgpu_dpm;
 static inline bool amdgpu_sriov_is_pp_one_vf(struct amdgpu_device *a) { return false; }
+
+/* Vega 10 (soc15): register access as amdgpu.h's, by dword offset, and through the SMN index pair */
+uint32_t amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg);
+void amdgpu_device_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v);
+uint32_t amdgpu_device_indirect_rreg(struct amdgpu_device *adev, uint32_t smn);
+void amdgpu_device_indirect_wreg(struct amdgpu_device *adev, uint32_t smn, uint32_t v);
+#define RREG32(reg) amdgpu_device_rreg(adev, (reg))
+#define WREG32(reg, v) amdgpu_device_wreg(adev, (reg), (v))
+#define RREG32_PCIE(reg) amdgpu_device_indirect_rreg(adev, (reg))
+#define WREG32_PCIE(reg, v) amdgpu_device_indirect_wreg(adev, (reg), (v))
+#define REG_FIELD_SHIFT(reg, field) reg##__##field##__SHIFT
+#define REG_FIELD_MASK(reg, field) reg##__##field##_MASK
+#define REG_SET_FIELD(orig, reg, field, v) \
+    (((orig) & ~REG_FIELD_MASK(reg, field)) | (REG_FIELD_MASK(reg, field) & ((v) << REG_FIELD_SHIFT(reg, field))))
+#define REG_GET_FIELD(v, reg, field) (((v) & REG_FIELD_MASK(reg, field)) >> REG_FIELD_SHIFT(reg, field))
+/* Named by soc15_common.h for virtual functions, which these cards are not */
+#define amdgpu_sriov_wreg(adev, reg, v, flag, hwip, inst) ((void)0)
+#define amdgpu_sriov_rreg(adev, reg, flag, hwip, inst) 0
+/* The SMU's tables in card memory: what the CPU wrote reaches the card, what the card wrote reaches the CPU */
+void amdgpu_asic_flush_hdp(struct amdgpu_device *adev, void *ring);
+void amdgpu_asic_invalidate_hdp(struct amdgpu_device *adev, void *ring);

@@ -135,7 +135,10 @@
  *               by itself: its PCI configuration as it was at the STOP.
  *               WF_RESET_REPLUG, for a card that is silent since the Mac
  *               slept (BUS refuses that): a reset over PCI, and macOS looks
- *               for the card anew. The service goes, and a new one comes
+ *               for the card anew. The service goes, and a new one comes.
+ *               WF_RESET_WINDOW, the only call that a service called
+ *               WF_LARGE_WINDOW_SERVICE takes: the card's window into its
+ *               memory is too large for macOS. The same with a smaller one
  *
  * clientMemoryForType: WF_MAP_* below. A new HANDOFF forgets all VRAM and
  * host-window allocations.
@@ -144,6 +147,7 @@
 #define WINDFALL_ABI_H
 
 #define WF_SERVICE_CLASS "WindfallAccelerator"
+#define WF_LARGE_WINDOW_SERVICE "WindfallLargeWindow"
 #define WF_CLIENT_CLASS "WindfallUserClient"
 
 #define WF_ABI_VERSION 1u
@@ -170,7 +174,7 @@ enum {
     WF_SEL_COUNT = 18,
 };
 enum { WF_SUBMIT_URGENT = 1, WF_SUBMIT_COMPUTE = 2 };
-enum { WF_RESET_STOP = 1, WF_RESET_BUS = 2, WF_RESET_RESTORE = 3, WF_RESET_REPLUG = 4 };
+enum { WF_RESET_STOP = 1, WF_RESET_BUS = 2, WF_RESET_RESTORE = 3, WF_RESET_REPLUG = 4, WF_RESET_WINDOW = 5 };
 enum { WF_TURNS_ON = 1, WF_TURNS_OFF = 2 };
 enum { WF_SCANOUT_TARGET = 1, WF_SCANOUT_FLIP = 2, WF_SCANOUT_RELEASE = 3, WF_SCANOUT_VIEW = 4 };
 enum { WF_DISPLAY_MODES = 1, WF_DISPLAY_WANTED = 2, WF_DISPLAY_HOLD = 3, WF_DISPLAY_SHOWN = 4, WF_DISPLAY_GONE = 5, WF_DISPLAY_COUNT = 6 };

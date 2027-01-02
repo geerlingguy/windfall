@@ -23,6 +23,7 @@
  *   platform cap does; the SMC's link levels must not ask for another width.
  */
 #include "windfall_pm.h"
+#include "vega10_pm_hooks.h"
 #include "amdgpu.h"
 #include <drm/amdgpu_drm.h>
 #include "amd_pcie.h"
@@ -54,6 +55,7 @@ struct windfall_cgs {
 };
 
 static const struct windfall_pm_host *g_host;
+void windfall_pm_set_host(const struct windfall_pm_host *host) { g_host = host; }
 
 void pm_udelay(unsigned us) { usleep(us); }
 
@@ -123,18 +125,30 @@ bool amdgpu_atom_parse_cmd_header(struct atom_context *ctx, int index, uint8_t *
 
 /* vi.c vi_get_xclk */
 uint32_t amdgpu_asic_get_xclk(struct amdgpu_device *adev) {
+    if (adev->family == AMDGPU_FAMILY_AI) return vega10_pm_xclk();
     uint32_t ref = adev->clock.spll.reference_freq;
     if (cgs_rd_ind(NULL, CGS_IND_REG__SMC, ixCG_CLKPIN_CNTL_2) & CG_CLKPIN_CNTL_2__MUX_TCLK_TO_XCLK_MASK) return 1000;
     if (cgs_rd_ind(NULL, CGS_IND_REG__SMC, ixCG_CLKPIN_CNTL) & CG_CLKPIN_CNTL__XTALIN_DIVIDE_MASK) return ref / 4;
     return ref;
 }
-void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc) { (void)adev; (void)xcc; }
-void amdgpu_gfx_rlc_exit_safe_mode(struct amdgpu_device *adev, int xcc) { (void)adev; (void)xcc; }
+void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc) {
+    (void)xcc;
+    if (adev->family == AMDGPU_FAMILY_AI) vega10_pm_rlc_safe_mode(true);
+}
+void amdgpu_gfx_rlc_exit_safe_mode(struct amdgpu_device *adev, int xcc) {
+    (void)xcc;
+    if (adev->family == AMDGPU_FAMILY_AI) vega10_pm_rlc_safe_mode(false);
+}
 
 /* smu7_init allocates SMU DRAM buffers for firmware loading, which is done already. */
 int amdgpu_bo_create_kernel(struct amdgpu_device *a, unsigned long size, int align, uint32_t domain,
                             struct amdgpu_bo **bo, uint64_t *gpu, void **cpu) {
-    (void)a; (void)align; (void)domain;
+    (void)align; (void)domain;
+    if (a->family == AMDGPU_FAMILY_AI) {
+        const int r = vega10_pm_bo_create(size, gpu, cpu);
+        *bo = r ? NULL : (struct amdgpu_bo *)*cpu;
+        return r;
+    }
     *cpu = calloc(1, size);
     *bo = (struct amdgpu_bo *)*cpu;
     *gpu = 0;

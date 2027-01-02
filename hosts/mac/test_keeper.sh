@@ -57,6 +57,28 @@ $init
 stop"
 echo "PASS: a card that macOS had to look for anew"
 
+# Its window into its memory is too large for macOS, until the driver has made it smaller. windfall-nvidia does that, and the card is found anew
+cat >"$dir/bin/ioreg" <<'END'
+#!/bin/sh
+here=$(dirname "$0")/..
+if [ -e "$here/large" ]; then name=WindfallLargeWindow; else name=WindfallAccelerator; fi
+[ "$2" != "$name" ] || echo "+-o $name"
+END
+printf '#!/bin/sh\nhere=$(dirname "$0")\necho "$*" >>"$here/calls"\n[ -e "$here/stays" ] || rm "$here/large"\n' >"$dir/windfall-nvidia"
+chmod +x "$dir/windfall-nvidia"
+touch "$dir/large"
+PATH="$dir/bin:$PATH" ./windfall-mac start vbios --pm-limit 100 >/dev/null
+./windfall-mac stop >/dev/null
+calls "shrink-window
+$init
+stop"
+touch "$dir/large" "$dir/stays"
+! PATH="$dir/bin:$PATH" ./windfall-mac start vbios >"$dir/said" 2>&1 || { echo "FAILED: started with a window that is too large"; exit 1; }
+grep "It didn't work" "$dir/said"
+calls shrink-window
+rm "$dir/large" "$dir/stays" "$dir/windfall-nvidia"
+echo "PASS: a window that is too large for macOS, asked for once each start"
+
 for _ in 1 2 3; do
     ./windfall-mac start vbios --pm-limit 100 >/dev/null
     SECONDS=0

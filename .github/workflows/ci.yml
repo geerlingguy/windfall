@@ -126,9 +126,9 @@ jobs:
       - name: windfall-amdgpu for Linux
         if: needs.changes.outputs.amd == 'true'
         run: amdgpu/build.sh linux
-      - name: Navi 22, 14, 32 and 48 bring-up, power management, Polaris video and video streams
+      - name: Vega 10, Navi 22, 14, 32 and 48 bring-up, power management, Polaris video and video streams
         if: needs.changes.outputs.amd == 'true'
-        run: ci/side_by_side.sh ci/gfx10_sim.sh ci/gfx11_sim.sh ci/gfx12_sim.sh ci/pm_sim.sh ci/dce11_sim.sh ci/polaris_video_sim.sh ci/video_stream.sh
+        run: ci/side_by_side.sh ci/gfx9_sim.sh ci/gfx10_sim.sh ci/gfx11_sim.sh ci/gfx12_sim.sh ci/pm_sim.sh ci/dce11_sim.sh ci/polaris_video_sim.sh ci/video_stream.sh
       - name: Sound against a simulated HD Audio controller # alone: it plays in real time
         if: needs.changes.outputs.amd == 'true'
         run: ci/hda_sim.sh

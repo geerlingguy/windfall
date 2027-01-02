@@ -43,6 +43,8 @@ typedef uint16_t __be16; typedef uint32_t __be32;
 #define pr_err(...) printf(__VA_ARGS__)
 #define pr_warn(...) printf(__VA_ARGS__)
 #define pr_debug(...) do {} while (0)
+#define KERN_INFO
+#define printk(...) printf(__VA_ARGS__)
 #define dev_err(d, ...) printf(__VA_ARGS__)
 #define dev_info(d, ...) printf(__VA_ARGS__)
 #define dev_warn(d, ...) printf(__VA_ARGS__)
@@ -90,6 +92,9 @@ struct delayed_work { int dummy; };
 #endif
 #ifndef ENOMEM
 #define ENOMEM 12
+#endif
+#ifndef EIO
+#define EIO 5
 #endif
 #ifndef ENODEV
 #define ENODEV 19

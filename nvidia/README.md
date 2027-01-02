@@ -8,23 +8,24 @@
 |---|---|---|:---:|:---:|:---:|
 | RTX 3060 12GB | GA106 | 2503, 2504 | ✅ | ✅ | ✅ |
 | RTX A2000 12GB | GA106 | 2571 | ✅ | ✅ | ✅ |
-| RTX A2000 6GB | GA106 | 2531 | Untested | Untested | ➖ |
-| RTX 3050 | GA106, GA107 | 2507, 2582, 2584 | Untested | Untested | ➖ |
-| RTX A400, A1000 | GA107 | 25b2, 25b0 | Untested | Untested | ➖ |
-| RTX 3060 Ti, 3070, 3070 Ti | GA104 | 2486, 2489, 2484, 2488, 2482 | Untested | Untested | ➖ |
+| RTX A2000 6GB | GA106 | 2531 | Untested | Untested | Untested |
+| RTX 3050 | GA106, GA107 | 2507, 2582, 2584 | Untested | Untested | Untested |
+| RTX A400, A1000 | GA107 | 25b2, 25b0 | Untested | Untested | Untested |
+| RTX 3060 Ti, 3070, 3070 Ti | GA104 | 2486, 2489, 2484, 2488, 2482 | Untested | Untested | Untested |
 | RTX A4000 | GA104 | 24b0 | ✅ | ✅ | Untested |
 | RTX 3080 Ti | GA102 | 2208 | ✅ | Untested | ✅ |
-| RTX 3080, 3090, 3090 Ti | GA102 | 2206, 220a, 2216, 2204, 2203 | Untested | Untested | ➖ |
-| RTX A4500, A5000, A5500, A6000 | GA102 | 2232, 2231, 2233, 2230 | Untested | Untested | ➖ |
-| RTX 5050 | GB207 | 2d83 | Untested | Untested | ➖ |
-| RTX 5060, 5060 Ti | GB206 | 2d05, 2d04 | Untested | Untested | ➖ |
-| RTX PRO 2000 Blackwell | GB206 | 2d30 | Untested | Untested | ➖ |
-| RTX 5070 | GB205 | 2f04 | Untested | Untested | ➖ |
-| RTX 5070 Ti, 5080 | GB203 | 2c05, 2c02 | Untested | Untested | ➖ |
-| RTX PRO 4000, 4500 Blackwell | GB203 | 2c34, 2c31 | Untested | Untested | ➖ |
-| RTX 5090 | GB202 | 2b85 | Untested | Untested | ➖ |
-| RTX PRO 5000 Blackwell | GB202 | 2bb3 | Untested | Untested | ➖ |
-| RTX PRO 6000 Blackwell | GB202 | 2bb1 | Untested | Untested | ➖ |
+| RTX 3080, 3090, 3090 Ti | GA102 | 2206, 220a, 2216, 2204, 2203 | Untested | Untested | Untested |
+| RTX A4500, A5000, A5500, A6000 | GA102 | 2232, 2231, 2233, 2230 | Untested | Untested | Untested |
+| RTX 5050 | GB207 | 2d83 | Untested | Untested | Untested |
+| RTX 5060, 5060 Ti | GB206 | 2d05, 2d04 | Untested | Untested | Untested |
+| RTX PRO 2000 Blackwell | GB206 | 2d30 | Untested | Untested | Untested |
+| RTX 5070 | GB205 | 2f04 | Untested | Untested | ✅ |
+| RTX 5070 Ti, 5080 | GB203 | 2c05, 2c02 | Untested | Untested | Untested |
+| RTX 5090 Laptop GPU | GB203 | 2c18 | Untested | Untested | Untested |
+| RTX PRO 4000, 4500 Blackwell | GB203 | 2c34, 2c31 | Untested | Untested | Untested |
+| RTX 5090 | GB202 | 2b85 | Untested | Untested | Untested |
+| RTX PRO 5000 Blackwell | GB202 | 2bb3 | Untested | Untested | Untested |
+| RTX PRO 6000 Blackwell | GB202 | 2bb1 | Untested | Untested | Untested |
 | RTX PRO 6000 Blackwell Max-Q | GB202 | 2bb4 | Untested | ✅ | ✅ |
 
 Cards with other chips, such as the GTX series, the RTX 20 and the RTX 40 series, are not supported. What works on each tested card is in the
@@ -43,7 +44,7 @@ Cards with other chips, such as the GTX series, the RTX 20 and the RTX 40 series
 | RTX 3080 Ti | Raspberry Pi 5 | Desktop on HDMI and DisplayPort at 1080p60, sound, video, ray tracing, games | About 303 W and 67 °C in 7 minutes of Llama, 22 to 35 W idle (over 100 W with `--clocks max`) |
 | RTX PRO 6000 Blackwell Max-Q | Ampere Altra | Desktop and apps' windows from boot at 4K60, sound, video ([Blackwell](#blackwell)) | See [power](#power-temperature-and-clocks) |
 
-On an M4 Mac mini: [hosts/mac](../hosts/mac/README.md#an-nvidia-card). The desktop moves to another monitor by itself when the first is unplugged.
+On an M4 Mac mini: [hosts/mac](../hosts/mac/README.md#an-nvidia-card). The RTX 5070 ran on an M4 Pro Mac mini: Metal compute, all of `windfall-mac test` ([Anemll, #531](https://github.com/geerlingguy/windfall/pull/531)), without the channels for copies. The desktop moves to another monitor by itself when the first is unplugged.
 The RTX 3080 Ti in the Pi 5 had a 650 W power supply of its own.
 
 ### Games on the Raspberry Pi 5

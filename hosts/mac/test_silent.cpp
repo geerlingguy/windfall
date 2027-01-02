@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // How windfall-nvidia opens a card that is silent since the Mac slept: nvidia/kext_bus.hpp against a made-up IOKit.
+// The mock defines the IOKit entry points itself. Keep the client wrappers from renaming them on macOS.
+#define WF_HELPER_SERVER
 #include "malum_iokit.h"
 #include "kext_bus.hpp"
 

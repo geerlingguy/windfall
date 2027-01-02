@@ -1,6 +1,6 @@
 #!/bin/sh
-# Fetch the Linux v6.18 headers and powerplay sources windfall-amdgpu builds for GFX10 to GFX12 and SMU7 power
-# management (MIT licensed; see the headers of the fetched files). Files are
+# Fetch the Linux v6.18 headers and powerplay sources windfall-amdgpu builds for GFX10 to GFX12 and SMU7 and SMU9
+# power management (MIT licensed; see the headers of the fetched files). Files are
 # checked against linux-v6.18.sha256 and cached in the output directory.
 # Usage: amdgpu/pm/fetch.sh OUTPUT_DIR
 set -eu

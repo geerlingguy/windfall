@@ -4,6 +4,7 @@
 #include <DriverKit/DriverKit.h>
 #include <DriverKit/IOBufferMemoryDescriptor.h>
 #include <DriverKit/IODMACommand.h>
+#include <DriverKit/IODispatchQueue.h>
 #include <DriverKit/IOLib.h>
 #include <DriverKit/IOMemoryDescriptor.h>
 #include <DriverKit/IOUserClient.h>
@@ -14,6 +15,7 @@
 
 #include "WindfallDriver.h"
 #include "accel.hpp"
+#include "large_window.hpp"
 #include "metal_entry.hpp"
 
 using namespace windfall::mac;
@@ -29,6 +31,8 @@ struct WindfallDriver_IVars {
     IODMACommand *hostDma;
     MetalEntry metal;
     Accel accel;
+    Window window;    // an Nvidia card's BAR 1
+    bool largeWindow; // macOS gave it no address: the service is WF_LARGE_WINDOW_SERVICE, and takes nothing but WF_RESET_WINDOW
 };
 
 namespace {
@@ -43,7 +47,51 @@ void set_command(IOPCIDevice *pci, uint16_t set, uint16_t clear) {
 void log_config(IOPCIDevice *pci, const char *when) {
     uint32_t v[10] = {}; // ID, command and status, ..., address registers
     for (uint32_t i = 0; i < 10; ++i) pci->ConfigurationRead32(i * 4, &v[i]);
-    LOG("%s: card %08x, command %08x, addresses %08x %08x %08x %08x %08x %08x", when, v[0], v[1], v[4], v[5], v[6], v[7], v[8], v[9]);
+    LOG("%{public}s: card %08x, command %08x, addresses %08x %08x %08x %08x %08x %08x", when, v[0], v[1], v[4], v[5], v[6], v[7], v[8], v[9]);
+}
+
+constexpr PciConfig kConfig = {
+    nullptr,
+    [](void *pci, uint32_t at) {
+        uint32_t v = 0xffffffffu;
+        static_cast<IOPCIDevice *>(pci)->ConfigurationRead32(at, &v);
+        return v;
+    },
+    [](void *pci, uint32_t at, uint32_t v) { static_cast<IOPCIDevice *>(pci)->ConfigurationWrite32(at, v); },
+};
+PciConfig config(IOPCIDevice *pci) {
+    PciConfig c = kConfig;
+    c.ctx = pci;
+    return c;
+}
+
+// large_window.hpp. The card goes, whether it worked or not, and macOS looks for it anew. Only when a program asks, once each time: a driver
+// that did it by itself would do it without end if the large window came back.
+Result shrink_window(WindfallDriver_IVars *v) {
+    IOPCIDevice *const pci = v->pci;
+    const PciConfig c = config(pci);
+    const Window w = v->window;
+    const uint32_t id = c.read(c.ctx, 0);
+    if (id == 0xffffffffu) return kIOReturnNotAttached;
+    IODispatchQueue *queue = nullptr;
+    kern_return_t r = IODispatchQueue::Create("WindfallWindow", 0, 0, &queue);
+    if (r) return r;
+    set_command(pci, 0, kIOPCICommandMemorySpace | kIOPCICommandBusMaster);
+    if (!set_window(c, w, kSmallWindow)) {
+        LOG("the card doesn't take a window of %u MiB", 1u << kSmallWindow);
+        OSSafeReleaseNULL(queue);
+        return kIOReturnUnsupported;
+    }
+    Watch watch; // outlives the block: DispatchSync below
+    Watch *const watching = &watch;
+    queue->DispatchAsync(^{ keep_small(c, w, id, *watching, [](void *) { IODelay(200); }, nullptr); });
+    r = pci->Reset(kIOPCIDeviceResetTypeFunctionReset, kIOPCIDeviceResetOptionTerminate);
+    __atomic_store_n(&watching->done, true, __ATOMIC_RELEASE);
+    queue->DispatchSync(^{}); // it has ended
+    OSSafeReleaseNULL(queue);
+    LOG("function reset (0x%x) with a window of %u MiB: %{public}s after %u writes. macOS looks for the card anew", r, 1u << kSmallWindow,
+        watch.held ? "set again" : "NOT set again", watch.writes);
+    return r ? r : watch.held ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
 // A card that lost its power while the Mac slept: macOS has given up on it, and dropped the configuration it had saved. A reset would
@@ -68,7 +116,7 @@ Result reset_card(void *c, uint64_t how) {
         } while ((id == 0xffffffffu || !id || id == 0xffff0001u) && ++tries < 150);
         log_config(pci, "before the reset");
         const kern_return_t r = pci->Reset(kIOPCIDeviceResetTypeHotReset, kIOPCIDeviceResetOptionTerminate);
-        LOG("%s after %u ms; bus reset, and macOS looks for the card anew (0x%x)", tries < 150 ? "it answered" : "still no answer", tries * 100, r);
+        LOG("%{public}s after %u ms; bus reset, and macOS looks for the card anew (0x%x)", tries < 150 ? "it answered" : "still no answer", tries * 100, r);
         return r;
     }
     if (lost(pci)) {
@@ -80,10 +128,25 @@ Result reset_card(void *c, uint64_t how) {
         set_command(pci, kIOPCICommandMemorySpace, kIOPCICommandBusMaster); // it was saved with the DMA on
         return r;
     }
+    // A reset gives a card with a large window that one back, but macOS restores the address of the small one
+    const Window w = vars(c)->window;
+    const PciConfig cfg = config(pci);
+    uint32_t before = 0, bars[6] = {};
+    if (w.control) {
+        before = cfg.read(cfg.ctx, w.control);
+        for (uint32_t i = 0; i < 6; ++i) bars[i] = cfg.read(cfg.ctx, 0x10 + i * 4);
+    }
     kern_return_t r = vars(c)->accel.nvidia ? pci->Reset(kIOPCIDeviceResetTypeFunctionReset) : kIOReturnUnsupported;
     const bool function = !r;
     if (r) r = pci->Reset(kIOPCIDeviceResetTypeHotReset);
-    LOG("%s reset of the card (0x%x)", function ? "function" : "bus", r);
+    LOG("%{public}s reset of the card (0x%x)", function ? "function" : "bus", r);
+    if (const uint32_t now = w.control ? cfg.read(cfg.ctx, w.control) : 0; !r && w.control && before != 0xffffffffu && now != 0xffffffffu && window_size(now) != window_size(before)) {
+        set_command(pci, 0, kIOPCICommandMemorySpace | kIOPCICommandBusMaster);
+        const bool small = set_window(cfg, w, window_size(before));
+        for (uint32_t i = 0; i < 6; ++i) cfg.write(cfg.ctx, 0x10 + i * 4, bars[i]);
+        LOG("its window is %{public}s", small ? "small again" : "too large now");
+        if (!small) return kIOReturnNotAttached;
+    }
     if (!r && lost(pci)) return kIOReturnNotAttached; // macOS says that a function reset worked even if nothing answered
     set_command(pci, kIOPCICommandMemorySpace, kIOPCICommandBusMaster);
     return r;
@@ -126,8 +189,41 @@ const char *model(uint16_t device, uint8_t revision) {
     case 0x2503:
     case 0x2504: return "NVIDIA GeForce RTX 3060";
     case 0x2571: return "NVIDIA RTX A2000 12GB";
+    case 0x2531: return "NVIDIA RTX A2000 6GB";
+    case 0x2507:
+    case 0x2582:
+    case 0x2584: return "NVIDIA GeForce RTX 3050";
+    case 0x25b2: return "NVIDIA RTX A400";
+    case 0x25b0: return "NVIDIA RTX A1000";
+    case 0x2486:
+    case 0x2489: return "NVIDIA GeForce RTX 3060 Ti";
+    case 0x2484:
+    case 0x2488: return "NVIDIA GeForce RTX 3070";
+    case 0x2482: return "NVIDIA GeForce RTX 3070 Ti";
     case 0x24b0: return "NVIDIA RTX A4000";
     case 0x2208: return "NVIDIA GeForce RTX 3080 Ti";
+    case 0x2206:
+    case 0x220a:
+    case 0x2216: return "NVIDIA GeForce RTX 3080";
+    case 0x2204: return "NVIDIA GeForce RTX 3090";
+    case 0x2203: return "NVIDIA GeForce RTX 3090 Ti";
+    case 0x2232: return "NVIDIA RTX A4500";
+    case 0x2231: return "NVIDIA RTX A5000";
+    case 0x2233: return "NVIDIA RTX A5500";
+    case 0x2230: return "NVIDIA RTX A6000";
+    case 0x2d83: return "NVIDIA GeForce RTX 5050";
+    case 0x2d05: return "NVIDIA GeForce RTX 5060";
+    case 0x2d04: return "NVIDIA GeForce RTX 5060 Ti";
+    case 0x2d30: return "NVIDIA RTX PRO 2000 Blackwell";
+    case 0x2f04: return "NVIDIA GeForce RTX 5070";
+    case 0x2c05: return "NVIDIA GeForce RTX 5070 Ti";
+    case 0x2c02: return "NVIDIA GeForce RTX 5080";
+    case 0x2c34: return "NVIDIA RTX PRO 4000 Blackwell";
+    case 0x2c31: return "NVIDIA RTX PRO 4500 Blackwell";
+    case 0x2c18: return "NVIDIA GeForce RTX 5090 Laptop GPU";
+    case 0x2b85: return "NVIDIA GeForce RTX 5090";
+    case 0x2bb3: return "NVIDIA RTX PRO 5000 Blackwell";
+    case 0x2bb1: return "NVIDIA RTX PRO 6000 Blackwell";
     case 0x2bb4: return "NVIDIA RTX PRO 6000 Blackwell Max-Q";
     case 0x7470: return "AMD Radeon PRO W7700";
     case 0x7550: return revision == 0xc0 ? "AMD Radeon RX 9070 XT" : revision == 0xc3 ? "AMD Radeon RX 9070" : "AMD Radeon Graphics";
@@ -205,10 +301,18 @@ kern_return_t WindfallDriver::OpenCard() {
     a.subsystem = subsystemVendor | uint32_t(subsystem) << 16;
     uint8_t type = 0;
     a.nvidia = vendor == 0x10de;
+    const PciConfig c = config(pci);
+    if (a.nvidia) ivars->window = find_window(c, 1);
+    const uint32_t control = ivars->window.control ? c.read(c.ctx, ivars->window.control) : 0;
+    if (control) LOG("BAR 1 has %llu MiB, and can have these sizes: 0x%x (bit n: 1 << n MiB)", 1ull << window_size(control), ivars->window.sizes);
     kern_return_t r = pci->GetBARInfo(a.nvidia ? 1 : 0, &ivars->vramIndex, &a.vramBytes, &type);
     if (!r) r = pci->GetBARInfo(a.nvidia ? 0 : 5, &ivars->regsIndex, &a.regsBytes, &type);
     LOG("card %04x:%04x rev %02x: %llu MiB of VRAM in reach, %llu KiB of registers (0x%x)", vendor, a.device, a.revision,
         a.vramBytes >> 20, a.regsBytes >> 10, r);
+    if (r && control && window_size(control) > kLargestWindow) {
+        ivars->largeWindow = ivars->window.sizes >> kSmallWindow & 1;
+        LOG("macOS gives no address to a window over 1 GiB%{public}s", ivars->largeWindow ? ": `windfall-mac start` makes it smaller" : ", and the card has no smaller one");
+    }
     if (r) return r;
     // What windfall-amdgpu or windfall-nvidia needs
     if (a.nvidia ? a.vramBytes < 128u << 20 || a.regsBytes < 16u << 20 : a.vramBytes < 224u << 20 || a.regsBytes < 256u << 10) {
@@ -247,6 +351,10 @@ kern_return_t IMPL(WindfallDriver, Start) {
     pci->retain();
     ivars->pci = pci;
     r = OpenCard();
+    if (r && ivars->largeWindow) {
+        SetName(WF_LARGE_WINDOW_SERVICE); // no client takes it for a card that works
+        return RegisterService();
+    }
     if (r) {
         CloseCard(); // DMA was never on
         pci->Close(this, 0);
@@ -283,7 +391,7 @@ kern_return_t IMPL(WindfallDriver, Stop) {
 kern_return_t IMPL(WindfallDriver, SetPowerState) {
     Accel &a = ivars->accel;
     if (a.io.ctx && !a.closed) {
-        LOG("power state %u%s", powerFlags, a.ready ? ", the card is running" : "");
+        LOG("power state %u%{public}s", powerFlags, a.ready ? ", the card is running" : "");
         log_config(ivars->pci, "PCI");
         if (powerFlags == kIOServicePowerCapabilityOff) {
             quiet(a);
@@ -312,17 +420,28 @@ kern_return_t IMPL(WindfallDriver, NewUserClient) {
 kern_return_t WindfallDriver::Call(const void *client, uint64_t selector, IOUserClientMethodArguments *args) {
     OSData *const data = args->structureInput;
     Accel &a = ivars->accel;
+    if (ivars->largeWindow) {
+        if (selector != WF_SEL_RESET || args->scalarInputCount < 1 || args->scalarInput[0] != WF_RESET_WINDOW) return kIOReturnNotReady;
+        IOLockLock(ivars->lock);
+        const Result shrunk = a.gone ? kIOReturnNotAttached : shrink_window(ivars);
+        if (shrunk != kIOReturnUnsupported) a.gone = true;
+        IOLockUnlock(ivars->lock);
+        return shrunk;
+    }
     const Result r = call(a, client, selector, args->scalarInput, args->scalarInputCount, args->scalarOutput,
                           &args->scalarOutputCount, data ? data->getBytesNoCopy() : nullptr, data ? data->getLength() : 0);
     metal_entry(this, ivars->metal, a.ready && !a.gone, model(a.device, a.revision)); // the card may have started or stopped
     return r;
 }
 
-void WindfallDriver::Closed(const void *client) { client_closed(ivars->accel, client); }
+void WindfallDriver::Closed(const void *client) {
+    if (!ivars->largeWindow) client_closed(ivars->accel, client);
+}
 
 kern_return_t WindfallDriver::CopyMemory(uint64_t type, uint64_t *options, IOMemoryDescriptor **memory) {
     if (!memory) return kIOReturnBadArgument;
     if (ivars->accel.gone) return kIOReturnNotAttached;
+    if (ivars->largeWindow) return kIOReturnNotReady;
     if (options) *options = 0;
     switch (type) {
     case WF_MAP_VRAM: return ivars->pci->_CopyDeviceMemoryWithIndex(ivars->vramIndex, memory, this);

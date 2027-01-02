@@ -142,6 +142,8 @@ An Nvidia card needs no VBIOS file. The first `./windfall-mac start` downloads N
 - For benchmarks, `./windfall-mac start --clocks max` keeps the card in its fastest state. Without it, `serve` asks for that state while a
   program draws frame after frame, or while large parts of a second display change, until two seconds after that. A program that hardly
   loads the card gets it for five seconds.
+- If the card drops off an 80 Gb/s (USB4 v2 or Thunderbolt 5) dock while it runs, try `--clocks max`. An RTX 5070 behind an OWC Express 1M2 80G did
+  when its clocks, and with them the PCIe link's speed, went up and down ([#531](https://github.com/geerlingguy/windfall/pull/531)). It costs power: the RTX 5070 idles at 20 W that way, larger cards at 66 to over 100 W.
 - llama.cpp wants `GGML_METAL_SIMDGROUP_MM=1 GGML_METAL_NVIDIA=1`, and more [for some cards](../../docs/charts/README.md#settings).
 - Run `./windfall-mac stop` before you switch the dock off or install another version. A card that wasn't stopped keeps a part of its
   memory locked; the next `start` [resets it](#sleep-restarts-and-the-docks-power).
@@ -287,6 +289,9 @@ On an M4 mini (2026-12-30, the RTX 3080 Ti and the PRO W7700 on 2026-12-31), in 
   `sudo systemextensionsctl uninstall 9YG3G8543N org.tinygrad.tinygpu.driver2` does it.
 - `status` says "No card has the driver" although the dock is connected: check the card's own power cables first.
 - The M4 mini maps 256 MiB of the RX 9070 XT's memory, which is enough: Metal can use 15.2 GiB of it.
+- macOS gives no address to a window into the card's memory over 1 GiB, and the RTX 5090 Laptop GPU in an ASUS XG Mobile asks for 32 GiB
+  (issue 498). `start` then has the driver ask for 256 MiB instead ([large_window.hpp](dext/large_window.hpp)). This is untested: it follows
+  Apple's published source, and no such card has run with it yet.
 - Log: `log stream --predicate 'eventMessage CONTAINS "windfall:"'`.
 - Without [`list on`](#the-card-in-the-list-of-every-app), Metal lists the card to no app. `./windfall-mac run PROGRAM` adds it to one program's list, by a library that macOS loads
   into it ([metal_devices.m](metal_devices.m)). macOS ignores the library in its own programs. Apps with the
@@ -360,6 +365,7 @@ to compare. On an RTX A2000, vkQuake runs at 183 fps in a 1920x1080 window with 
   [test.sh](test.sh) runs it against a made-up card on any computer.
 - [dext/](dext/): the driver around it: BARs, host window, bus mastering (off until `gfx-init` hands over the ring; an Nvidia card
   has it from the start, because its firmware works from the host window).
+- [dext/large_window.hpp](dext/large_window.hpp): makes a window into the card's memory small enough for macOS. test.sh runs it, too.
 - [keeper.cpp](keeper.cpp): the background program, with what it does and when in [keeper.hpp](keeper.hpp). [test_keeper.sh](test_keeper.sh) runs it
   with `windfall-mac` on a Mac without a card.
 - [card.sh](card.sh): which renderer draws on the card, and its settings, for `windfall-mac draw` and `../mac-desktop/desktop.sh`.

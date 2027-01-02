@@ -2,6 +2,7 @@
 // Runs accel.hpp, the part of the Mac driver extension that needs no DriverKit, against a made-up card: a ring that a
 // small command processor reads. Usage: hosts/mac/test.sh
 #include "accel.hpp"
+#include "dext/large_window.hpp"
 #include "navi_rom.hpp"
 #include "polaris_rom.hpp"
 #include <cstdio>
@@ -543,7 +544,70 @@ void copy_channels() {
 }
 } // namespace
 
+// The registers of the RTX 5090 Laptop GPU in issue 498, whose function reset brings its 32 GiB back
+struct Config {
+    static constexpr uint32_t kId = 0x2c1810de, kControl = 0x138;
+    uint32_t at[1024] = {};
+    int tick = 0, resetAt = 5, backAt = 12, endsAt = 40, again = -1; // in steps of the watcher
+    bool fixed = false;
+    Watch watch;
+    Config() {
+        at[0] = kId;
+        at[0x100 / 4] = 0x13010001; // another capability, then Resizable BAR for BAR 1 alone
+        at[0x130 / 4] = 0x00010015, at[0x134 / 4] = 0x000ffc00, at[kControl / 4] = 0xf21;
+    }
+    bool busy() const { return tick >= resetAt && tick < backAt; }
+    PciConfig io() {
+        return {this,
+                [](void *c, uint32_t a) { auto &h = *static_cast<Config *>(c); return h.busy() || h.tick >= h.endsAt ? 0xffffffffu : h.at[a / 4]; },
+                [](void *c, uint32_t a, uint32_t v) {
+                    auto &h = *static_cast<Config *>(c);
+                    check(a == kControl, "only the window's register is written");
+                    if (!h.busy() && !h.fixed && h.tick < h.endsAt) h.at[a / 4] = v;
+                }};
+    }
+    static void step(void *c) {
+        auto &h = *static_cast<Config *>(c);
+        ++h.tick;
+        if (h.tick == h.resetAt || h.tick == h.again) h.at[kControl / 4] = 0xf21;
+        if (h.tick == h.endsAt + 3) h.watch.done = true;
+    }
+    void run() {
+        const PciConfig c = io();
+        const Window w = find_window(c, 1);
+        check(set_window(c, w, kSmallWindow), "the window is small before the reset");
+        keep_small(c, w, kId, watch, step, this);
+    }
+};
+void large_windows() {
+    Config card;
+    const Window w = find_window(card.io(), 1);
+    check(w.control == Config::kControl && w.sizes == 0xffc0 && window_size(0xf21) == 15, "BAR 1's sizes, 64 MiB to 32 GiB");
+    check(!find_window(card.io(), 0).control, "BAR 0 has one size");
+    card.run();
+    check(card.watch.held && card.watch.writes == 1 && card.at[Config::kControl / 4] == 0x821, "256 MiB again after the reset, the other bits as they were");
+    Config twice;
+    twice.again = 20;
+    twice.run();
+    check(twice.watch.held && twice.watch.writes == 2 && window_size(twice.at[Config::kControl / 4]) == kSmallWindow, "also if the card takes it back once");
+    Config late;
+    late.backAt = 100;
+    late.run();
+    check(!late.watch.held && !late.watch.writes, "a card that is back too late isn't written to");
+    Config none;
+    none.resetAt = none.backAt = 1000;
+    none.run();
+    check(!none.watch.held, "without a reset it doesn't say that it worked");
+    Config fixed;
+    fixed.fixed = true;
+    check(!set_window(fixed.io(), find_window(fixed.io(), 1), kSmallWindow), "a card that keeps its size");
+    Config circle;
+    circle.at[0x130 / 4] = 0x13010001;
+    check(!find_window(circle.io(), 1).control, "a list of capabilities that goes in a circle ends");
+}
+
 int main() {
+    large_windows();
     for (uint64_t gfx : {8, 10, 11, 12}) ring(gfx);
     bad_handoffs();
     memory();

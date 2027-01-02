@@ -578,7 +578,8 @@ void serve(CardBus &bus, Gsp &gsp, const StaticInfo &info, bool fast, std::optio
     c.start(channels);
     if (kStockMac) { // so that a picture comes back over the dock while the card draws the next one
         std::string why;
-        const uint32_t copies = c.open_copies(WF_NV_MAX_COPIES, why);
+        const char *const want = getenv("WINDFALL_COPIES"); // 0: none, for a card whose copy engine ends its other channels. Pictures come back slower
+        const uint32_t copies = want && *want == '0' ? (why = "WINDFALL_COPIES=0", 0) : c.open_copies(WF_NV_MAX_COPIES, why);
         printf("%u channels for copies beside the drawing%s%s\n", copies, copies == WF_NV_MAX_COPIES ? "" : ": ", copies == WF_NV_MAX_COPIES ? "" : why.c_str());
         fflush(stdout);
     }
@@ -952,6 +953,7 @@ int main(int argc, char **argv) try {
     if (command == "monitor" && (argc == 2 || (argc == 4 && !strcmp(argv[2], "--seconds")))) return monitor(argc == 4 ? atof(argv[3]) : 0);
 #ifdef WINDFALL_MALUM
     if (command == "ready" && argc == 2) return KextBus::state();
+    if (command == "shrink-window" && argc == 2) return KextBus::shrink_window() ? 0 : 2; // for windfall-mac
 #endif
     if (command == "save-rom" && argc == 3) {
         CardBus bus;

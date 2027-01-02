@@ -24,7 +24,7 @@ enum Command : uint32_t {
     kPerformanceState = 0x20802068, kBoost = 0x20800a9a, kShareReadings = 0x20800afe, kPollReadings = 0x20800aff,
     kCopyReservedPdes = 0x90f10106, kSchedule = 0xa06f0103, kBind = 0xa06f0104, kDoorbell = 0xc36f0108,
 };
-constexpr uint32_t kGraphicsEngine = 1, kFirstCopyEngine = 9, kLastCopyEngine = 18;
+constexpr uint32_t kGraphicsEngine = 1, kFirstCopyEngine = 9, kLastCopyEngine = 18, kGraphicsCopyEngines = 4; // the last: Blackwell's, at the start
 constexpr uint32_t kFirstDecoder = 0x13, kFirstEncoder = 0x1b, kVideoInTable = 10; // the device table counts them from 10 more
 
 struct RootParams { uint32_t client, process; char name[100]; uint32_t padding; uint64_t pid; };

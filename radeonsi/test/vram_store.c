@@ -11,6 +11,7 @@
 typedef unsigned io_object_t, io_connect_t;
 extern unsigned mach_task_self_;
 void *IOServiceMatching(const char *name);
+void *IOServiceNameMatching(const char *name);
 io_object_t IOServiceGetMatchingService(unsigned main_port, void *matching);
 int IOServiceOpen(io_object_t service, unsigned task, uint32_t type, io_connect_t *connect);
 int IOConnectCallScalarMethod(io_connect_t c, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out,
@@ -19,7 +20,7 @@ int IOConnectMapMemory64(io_connect_t c, uint32_t type, unsigned task, uint64_t 
 
 #define BYTES (4u << 20)
 #define N (BYTES / 4)
-static uint32_t want[N];
+static uint32_t want[N] __attribute__((aligned(16)));
 static volatile uint32_t *plain;
 
 static void dsb(void) { __asm__ volatile("dsb sy" ::: "memory"); }
@@ -47,6 +48,8 @@ int main(int argc, char **argv)
 {
    io_connect_t conn;
    io_object_t svc = IOServiceGetMatchingService(0, IOServiceMatching("WindfallAccelerator"));
+   if (!svc) /* the driver extension on a stock Mac */
+      svc = IOServiceGetMatchingService(0, IOServiceNameMatching("WindfallAccelerator"));
    if (!svc || IOServiceOpen(svc, mach_task_self_, 0, &conn)) {
       fprintf(stderr, "no WindfallAccelerator\n");
       return 1;
@@ -118,6 +121,21 @@ int main(int argc, char **argv)
             b[k] = e[k] = (uint8_t)(i * 7 + k);
       }
       check("5 bytes in a row, 3 untouched");
+      /* As descriptors: 16 bytes at a time, in order and 256 bytes apart */
+      typedef uint32_t four __attribute__((vector_size(16)));
+      for (unsigned apart = 4; apart <= 64; apart += 60) {
+         fill(0x70000000 + apart);
+         for (unsigned i = 0; i < N; i++)
+            w[i] = want[i];
+         dsb();
+         clock_gettime(CLOCK_MONOTONIC, &t0);
+         for (unsigned i = 0; i < N; i += apart)
+            *(volatile four *)(w + i) = *(four *)(want + i) = (four){i, ~i, i + 1, ~i - 1};
+         clock_gettime(CLOCK_MONOTONIC, &t1);
+         printf("  16-byte stores, %3u bytes apart: %.1f ns each\n", apart * 4,
+                ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) / (N / apart));
+         check(apart == 4 ? "16 bytes at a time" : "16 bytes of each 256");
+      }
       uint64_t sum = 0;
       clock_gettime(CLOCK_MONOTONIC, &t0);
       for (unsigned i = 0; i < N / 8; i += 2)

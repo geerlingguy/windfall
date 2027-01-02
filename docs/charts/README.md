@@ -13,7 +13,7 @@ Do this in the same pull request as any Windfall work that brings a new benchmar
 5. Put the date, the Windfall version and anything unusual in `source`.
 6. Open the page and check the charts, with "Show" set to "All results" to see slower ones too. The main README has no results of its own.
 
-A new card also needs its vendor in `CARDS`, which sets the bar's color: AMD red, Nvidia green, Intel blue, built-in gray. A new computer needs a name in `SYSTEMS`. A new benchmark needs a line in `CHARTS`, under its section (Compute, AI / LLM, 3D / Gaming or Video Acceleration), and a column in `table()`.
+A new card goes into [all of these tables](../porting.md#5-add-it-to-the-tables), not only here. It also needs its vendor in `CARDS`, which sets the bar's color: AMD red, Nvidia green, Intel blue, built-in gray. A new computer needs a name in `SYSTEMS`. A new benchmark needs a line in `CHARTS`, under its section (Compute, AI / LLM, 3D / Gaming or Video Acceleration), and a column in `table()`.
 
 The "Geometric Mean" chart has no numbers of its own. The page calculates it from the benchmarks in `GEOMEAN`, for each entry that has all of them, relative to the M4 Mac mini's GPU. A card shows up there by itself once its last missing result is in. Each result counts the same, so Llama's four weigh four times as much as Geekbench's one. To add a benchmark to the mean, first check that most cards have it, because every entry without it drops out.
 
