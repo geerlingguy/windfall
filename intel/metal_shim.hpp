@@ -5,6 +5,8 @@ typedef unsigned long uint64_t; typedef int int32_t; typedef short int16_t;
 #define V(T) typedef T T##2 __attribute__((ext_vector_type(2))); typedef T T##3 __attribute__((ext_vector_type(3))); typedef T T##4 __attribute__((ext_vector_type(4)));
 V(uint) V(ushort) V(half) V(float) V(uchar) V(char) V(int)
 typedef ushort4 packed_ushort4 __attribute__((aligned(2)));
+struct packed_uint3 { uint x, y, z; };
+#define uint3(...) unpacked(__VA_ARGS__)
 #define device __attribute__((address_space(1)))
 #define constant const __attribute__((address_space(2)))
 #define threadgroup __attribute__((address_space(3)))
@@ -50,3 +52,4 @@ inline void threadgroup_barrier(int f) { air_barrier(f, 1); }
 inline void simdgroup_barrier(int f) { air_simdgroup_barrier(f, 1); }
 struct ggml_metal_kargs_mul_mm { int32_t ne00; int32_t ne02; uint64_t nb01; uint64_t nb02; uint64_t nb03; int32_t ne12; uint64_t nb10; uint64_t nb11; uint64_t nb12; uint64_t nb13; int32_t ne0; int32_t ne1; int16_t r2; int16_t r3; };
 struct ggml_metal_kargs_mul_mv { int32_t ne00; int32_t ne01; int32_t ne02; uint64_t nb00; uint64_t nb01; uint64_t nb02; uint64_t nb03; int32_t ne10; int32_t ne11; int32_t ne12; uint64_t nb10; uint64_t nb11; uint64_t nb12; uint64_t nb13; int32_t ne0; int32_t ne1; int32_t nr0; int16_t r2; int16_t r3; };
+inline uint3 unpacked(device const packed_uint3 & v) { return {v.x, v.y, v.z}; }

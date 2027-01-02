@@ -17,10 +17,10 @@ def between(text, first, behind):
 def source():
     metal = (here / "../metal/llama.cpp/nvidia.metal").read_text()
     text = between(metal, "#define NV_EACH2", "// Weights and activations are rounded") + between(metal, "// The same for Intel", "// The types of 2 and 3 bits")
-    text += between(metal, "// What a thread reads for 64 values", "// Mixtures of experts")
+    text += between(metal, "// What a thread reads for 64 values", "// What the matrix unit wants from a thread")
     text, n = re.subn(r"__attribute__\(\(noinline\)\)\nfloat4 windfall_matmul8x16.*?\n}\n", "", text, flags=re.S)
-    text, arrays = re.subn(r"\n    threadgroup (uint[24] \w+\[)", r"\n    static threadgroup \1", text)
-    assert n == 1 and arrays == 2
+    text, arrays = re.subn(r"\n    threadgroup (uint[24]? \w+\[)", r"\n    static threadgroup \1", text)
+    assert n == 1 and arrays == 3
     # 1024 rows of q4_K times 512 of 1024 numbers: the result, the weights 2 MiB behind it, the numbers 3 MiB behind it. Every
     # layer of the grid does the same
     return f'''#include "{here}/metal_shim.hpp"

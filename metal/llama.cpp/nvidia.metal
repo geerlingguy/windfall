@@ -550,8 +550,24 @@ float4 windfall_matmul8x16(float4 sum, half4 a, half4 b0, half4 b1) {
 #define XMX_PAIR2(a, b) as_type<uint>(half2(half(a), half(b)))
 #define XMX_PAIRS(f, a, b) uint4(XMX_PAIR2(f(a.x), f(a.z)), XMX_PAIR2(f(a.y), f(a.w)), XMX_PAIR2(f(b.x), f(b.z)), XMX_PAIR2(f(b.y), f(b.w)))
 
+// 8 or 4 bytes from an even address on, where there are at least 4 in front of them, or for back = 0 at least 4 behind them. The card
+// reads 32 bits only from a multiple of 4, and 16 bits at a time would be four loads. This is one
+template<int back>
+static inline uint2 xmx_words2(device const char * p) {
+    const bool odd = (ulong) p & 2;
+    const uint3 v = uint3(*(device const packed_uint3 *) (p - (odd ? 2 : back)));
+    return odd ? uint2(v.x >> 16 | v.y << 16, v.y >> 16 | v.z << 16) : back ? v.yz : v.xy;
+}
+static inline uint xmx_word(device const char * p) {
+    const bool odd = (ulong) p & 2;
+    const uint2 v = *(device const uint2 *) (p - (odd ? 2 : 4));
+    return odd ? v.x >> 16 | v.y << 16 : v.y;
+}
+
 template<typename nv>
 struct xmx_weights { // all types
+    enum { words = 0 };
+    static uint word(int) { return 0; }
     uint4 v[2];
     void fetch(device const char * row, int k) {
         nv n;
@@ -561,12 +577,14 @@ struct xmx_weights { // all types
         v[0] = t[0];
         v[1] = t[1];
     }
-    uint4 get(int h) const { return h ? v[1] : v[0]; }
+    uint4 get(int h, threadgroup const uint * table) const { return h ? v[1] : v[0]; }
 };
 
 // Whose weights are a byte each, or part of one, times s, plus offset
 #define XMX_LINEAR(x) fma(float(x), s, offset)
 struct xmx_weights_q4_K {
+    enum { words = 0 };
+    static uint word(int) { return 0; }
     uint4 w;
     float s, offset;
     short shift;
@@ -585,7 +603,7 @@ struct xmx_weights_q4_K {
         offset = -NV_WEIGHT*as_type<half2>(head.x).y*float(mn);
         shift = 4*(j & 1);
     }
-    uint4 get(int h) const {
+    uint4 get(int h, threadgroup const uint * table) const {
         const uint2 v = ((h ? w.zw : w.xy) >> shift) & 0x0f0f0f0fu;
         const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y);
         return XMX_PAIRS(XMX_LINEAR, a, b);
@@ -593,6 +611,8 @@ struct xmx_weights_q4_K {
 };
 
 struct xmx_weights_q5_K { // as q4_K, with a fifth bit of each weight elsewhere
+    enum { words = 0 };
+    static uint word(int) { return 0; }
     xmx_weights_q4_K q;
     uint4 t;
     short j;
@@ -603,7 +623,7 @@ struct xmx_weights_q5_K { // as q4_K, with a fifth bit of each weight elsewhere
         q.w = x[3 + j/2*2 + k/16%2];
         q.scales(x[0], j);
     }
-    uint4 get(int h) const {
+    uint4 get(int h, threadgroup const uint * table) const {
         const float s = q.s, offset = q.offset;
         const uint2 v = (((h ? q.w.zw : q.w.xy) >> q.shift) & 0x0f0f0f0fu) | ((((h ? t.zw : t.xy) >> j) & 0x01010101u) << 4);
         const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y);
@@ -612,19 +632,21 @@ struct xmx_weights_q5_K { // as q4_K, with a fifth bit of each weight elsewhere
 };
 
 struct xmx_weights_q6_K { // each 16 have their own scale
+    enum { words = 0 };
+    static uint word(int) { return 0; }
     uint2 l[2], h[2];
     float s;
     short low, high;
     void fetch(device const char * row, int k) {
         device const char * x = row + k/256*210;
         const int j = k/32%8;
-#define XMX_FETCHQ6(i) l[i] = nv_words2(x + j/4*64 + k%64 + 8*i); h[i] = nv_words2(x + 128 + j/4*32 + k%32 + 8*i);
+#define XMX_FETCHQ6(i) l[i] = xmx_words2<0>(x + j/4*64 + k%64 + 8*i); h[i] = xmx_words2<0>(x + 128 + j/4*32 + k%32 + 8*i);
         NV_EACH2(XMX_FETCHQ6)
         s = NV_WEIGHT*float(*(device const half *) (x + 208))*float(x[192 + k/16%16]);
         low = j & 2 ? 4 : 0;
         high = 2*(j & 3);
     }
-    uint4 get(int i) const {
+    uint4 get(int i, threadgroup const uint * table) const {
         const float offset = -32.0f*s;
         const uint2 v = (((i ? l[1] : l[0]) >> low) & 0x0f0f0f0fu) | ((((i ? h[1] : h[0]) >> high) & 0x03030303u) << 4);
         const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y);
@@ -634,15 +656,17 @@ struct xmx_weights_q6_K { // each 16 have their own scale
 
 #define XMX_SCALED(x) float(x)*s
 struct xmx_weights_q8_0 {
+    enum { words = 0 };
+    static uint word(int) { return 0; }
     uint2 w[2];
     float s;
     void fetch(device const char * row, int k) {
         device const char * x = row + k/32*34;
         s = NV_WEIGHT*float(*(device const half *) x);
-#define XMX_FETCHQ8(i) w[i] = nv_words2(x + 2 + k%32 + 8*i);
+#define XMX_FETCHQ8(i) w[i] = xmx_words2<4>(x + 2 + k%32 + 8*i);
         NV_EACH2(XMX_FETCHQ8)
     }
-    uint4 get(int h) const {
+    uint4 get(int h, threadgroup const uint * table) const {
         const uint2 v = h ? w[1] : w[0];
         const char4 a = as_type<char4>(v.x), b = as_type<char4>(v.y);
         return XMX_PAIRS(XMX_SCALED, a, b);
@@ -664,7 +688,7 @@ static inline float xmx_iq4(uint q, float s, float offset) {
     uint4 w; \
     float s; \
     short shift; \
-    uint4 get(int h) const { \
+    uint4 get(int h, threadgroup const uint * table) const { \
         const float offset = -1536.0f*s; \
         const uint2 v = ((h ? w.zw : w.xy) >> shift) & 0x0f0f0f0fu; \
         const uchar4 a = as_type<uchar4>(v.x), b = as_type<uchar4>(v.y); \
@@ -672,6 +696,8 @@ static inline float xmx_iq4(uint q, float s, float offset) {
     }
 
 struct xmx_weights_iq4_xs {
+    enum { words = 0 };
+    static uint word(int) { return 0; }
     XMX_WEIGHTS_IQ4
     void fetch(device const char * row, int k) {
         device const uint2 * x = (device const uint2 *) (row + k/256*136);
@@ -683,16 +709,19 @@ struct xmx_weights_iq4_xs {
 };
 
 struct xmx_weights_iq4_nl {
+    enum { words = 0 };
+    static uint word(int) { return 0; }
     XMX_WEIGHTS_IQ4
     void fetch(device const char * row, int k) {
         device const char * x = row + k/32*18;
-        w = uint4(nv_words2(x + 2), nv_words2(x + 10));
+        w = uint4(xmx_words2<4>(x + 2), xmx_words2<4>(x + 10));
         s = NV_WEIGHT*float(*(device const half *) x);
         shift = k/16%2*4;
     }
 };
 
-// The types of 2 and 3 bits: a table has each 8 or 4 weights without their signs, which are bits. Bytes with the lowest 4 bits
+// The types of 2 and 3 bits: a table has each 8 or 4 weights without their signs, which are bits. Each threadgroup copies it to
+// its own memory: threads look at many places of it, which would each be a cache line. Bytes with the lowest 4 bits
 // of signs as theirs; none of them is 0
 static inline uint xmx_sign(uint bytes, uint signs) {
     const uint b = ((signs & 15)*0x00204081u) & 0x01010101u;
@@ -702,43 +731,50 @@ static inline uint4 xmx_signed(uint2 bytes, uint signs, float s) {
     const char4 a = as_type<char4>(xmx_sign(bytes.x, signs)), b = as_type<char4>(xmx_sign(bytes.y, signs >> 4));
     return XMX_PAIRS(XMX_SCALED, a, b);
 }
+#define XMX_EIGHT(i) uint2(table[2*(i)], table[2*(i) + 1])
 static inline uint xmx_eighth(uint signs) { return (signs & 127) | ((popcount(signs & 127) & 1) << 7); } // an even number of them is set
 static inline float xmx_half(device const char * x) { return NV_WEIGHT*float(*(device const half *) x); }
 
 struct xmx_weights_iq2_xxs { // 66 bytes for 256
+    enum { words = 512 };
+    static uint word(int i) { return as_type<uint2>(iq2xxs_grid[i/2])[i%2]; }
     uint q, t;
     float s;
     short il;
     void fetch(device const char * row, int k) {
         device const char * x = row + k/256*66;
-        const uint2 v = nv_words2(x + 2 + 8*(k/32%8));
+        const uint2 v = xmx_words2<4>(x + 2 + 8*(k/32%8));
         q = v.x;
         t = v.y;
         s = xmx_half(x)*(0.5f + float(t >> 28))*0.25f;
         il = k/16%2;
     }
-    uint4 get(int h) const {
+    uint4 get(int h, threadgroup const uint * table) const {
         const int i = 2*il + h;
-        return xmx_signed(as_type<uint2>(iq2xxs_grid[(q >> 8*i) & 255]), xmx_eighth(t >> 7*i), s);
+        return xmx_signed(XMX_EIGHT((q >> 8*i) & 255), xmx_eighth(t >> 7*i), s);
     }
 };
 
 struct xmx_weights_iq2_xs { // 74 bytes for 256
+    enum { words = 1024 };
+    static uint word(int i) { return as_type<uint2>(iq2xs_grid[i/2])[i%2]; }
     ushort2 q;
     float s;
     void fetch(device const char * row, int k) {
         device const char * x = row + k/256*74;
         const int j = k/32%8, il = k/16%2;
-        q = ushort2(*(device const packed_ushort2 *) (x + 2 + 8*j + 4*il));
+        q = as_type<ushort2>(xmx_word(x + 2 + 8*j + 4*il));
         s = xmx_half(x)*(0.5f + float((((device const uchar *) x)[66 + j] >> 4*il) & 15))*0.25f;
     }
-    uint4 get(int h) const {
+    uint4 get(int h, threadgroup const uint * table) const {
         const uint v = h ? q.y : q.x;
-        return xmx_signed(as_type<uint2>(iq2xs_grid[v & 511]), xmx_eighth(v >> 9), s);
+        return xmx_signed(XMX_EIGHT(v & 511), xmx_eighth(v >> 9), s);
     }
 };
 
 struct xmx_weights_iq2_s { // 82 bytes for 256
+    enum { words = 2048 };
+    static uint word(int i) { return as_type<uint2>(iq2s_grid[i/2])[i%2]; }
     ushort q, signs, qh;
     float s;
     void fetch(device const char * row, int k) {
@@ -749,12 +785,14 @@ struct xmx_weights_iq2_s { // 82 bytes for 256
         qh = ((device const uchar *) x)[66 + j] >> 4*il;
         s = xmx_half(x)*(0.5f + float((((device const uchar *) x)[74 + j] >> 4*il) & 15))*0.25f;
     }
-    uint4 get(int h) const {
-        return xmx_signed(as_type<uint2>(iq2s_grid[((q >> 8*h) & 255) | (((qh >> 2*h) & 3) << 8)]), signs >> 8*h, s);
+    uint4 get(int h, threadgroup const uint * table) const {
+        return xmx_signed(XMX_EIGHT(((q >> 8*h) & 255) | (((qh >> 2*h) & 3) << 8)), signs >> 8*h, s);
     }
 };
 
 struct xmx_weights_iq3_xxs { // 98 bytes for 256
+    enum { words = 256 };
+    static uint word(int i) { return iq3xxs_grid[i]; }
     uint q, t;
     float s;
     short il;
@@ -762,31 +800,33 @@ struct xmx_weights_iq3_xxs { // 98 bytes for 256
         device const char * x = row + k/256*98;
         const int j = k/32%8;
         il = k/16%2;
-        q = as_type<uint>(ushort2(*(device const packed_ushort2 *) (x + 2 + 8*j + 4*il)));
-        t = as_type<uint>(ushort2(*(device const packed_ushort2 *) (x + 66 + 4*j)));
+        q = xmx_word(x + 2 + 8*j + 4*il);
+        t = xmx_word(x + 66 + 4*j);
         s = xmx_half(x)*(0.5f + float(t >> 28))*0.5f;
     }
-    uint4 get(int h) const {
+    uint4 get(int h, threadgroup const uint * table) const {
         const uint v = q >> 16*h;
-        return xmx_signed(uint2(iq3xxs_grid[v & 255], iq3xxs_grid[(v >> 8) & 255]), xmx_eighth(t >> (14*il + 7*h)), s);
+        return xmx_signed(uint2(table[v & 255], table[(v >> 8) & 255]), xmx_eighth(t >> (14*il + 7*h)), s);
     }
 };
 
 struct xmx_weights_iq3_s { // 110 bytes for 256
+    enum { words = 512 };
+    static uint word(int i) { return iq3s_grid[i]; }
     uint q;
     ushort signs, qh;
     float s;
     void fetch(device const char * row, int k) {
         device const char * x = row + k/256*110;
         const int j = k/32%8, il = k/16%2;
-        q = as_type<uint>(ushort2(*(device const packed_ushort2 *) (x + 2 + 8*j + 4*il)));
+        q = xmx_word(x + 2 + 8*j + 4*il);
         qh = ((device const uchar *) x)[66 + j] >> 4*il;
         signs = *(device const ushort *) (x + 74 + 4*j + 2*il);
         s = xmx_half(x)*(1.0f + 2.0f*float((((device const uchar *) x)[106 + j/2] >> 4*(j%2)) & 15));
     }
-    uint4 get(int h) const {
+    uint4 get(int h, threadgroup const uint * table) const {
         const uint v = q >> 16*h, t = qh >> 2*h;
-        return xmx_signed(uint2(iq3s_grid[(v & 255) | ((t & 1) << 8)], iq3s_grid[((v >> 8) & 255) | ((t & 2) << 7)]), signs >> 8*h, s);
+        return xmx_signed(uint2(table[(v & 255) | ((t & 1) << 8)], table[((v >> 8) & 255) | ((t & 2) << 7)]), signs >> 8*h, s);
     }
 };
 
@@ -798,7 +838,7 @@ struct xmx_twice {
         w[0].fetch(row, k);
         w[1].fetch(row, k + 32);
     }
-    uint4 get(int n, int h) const { return n ? w[1].get(h) : w[0].get(h); }
+    uint4 get(int n, int h, threadgroup const uint * table) const { return n ? w[1].get(h, table) : w[0].get(h, table); }
 };
 template<>
 struct xmx_twice<xmx_weights_q4_K> { // both are in the same words, and each block's head is read once
@@ -812,11 +852,11 @@ struct xmx_twice<xmx_weights_q4_K> { // both are in the same words, and each blo
         }
         w = x[1 + j + k/16%2];
     }
-    uint4 get(int n, int h) const {
+    uint4 get(int n, int h, threadgroup const uint * table) const {
         xmx_weights_q4_K r;
         r.w = w;
         r.scales(head, j + n);
-        return r.get(h);
+        return r.get(h, table);
     }
 };
 
@@ -830,6 +870,9 @@ struct xmx_twice<xmx_weights_q4_K> { // both are in the same words, and each blo
 #define XMX_ALL(X) X(0, 0) X(1, 0) X(2, 0) X(3, 0) X(0, 1) X(1, 1) X(2, 1) X(3, 1)
 #define XMX_ZERO(i, j) sum[j][i] = 0.0f;
 #define XMX_MADD(i, j) sum[j][i] = windfall_matmul8x16(sum[j][i], a[i], as_type<half4>(b[j].xy), as_type<half4>(b[j].zw));
+#define XMX_TABLE(threads) if (weights::words) { \
+        for (int i = tiitg; i < weights::words; i += threads) { st[i] = weights::word(i); } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); }
 #define XMX_PAIR(v, a, b) as_type<uint>(half2(v.a, v.b))
 
 template<typename weights>
@@ -845,6 +888,8 @@ kernel void kernel_mul_mm_xmx(
     // For each row four times 16 values, as pairs
     threadgroup uint4 sb[XMX_M*8];
     threadgroup uint2 sa[XMX_N*16];
+    threadgroup uint st[weights::words ? weights::words : 1];
+    XMX_TABLE(XMX_M*4)
 
     const int l = tiisg, s = sgitg/2;
     const int im = tgpig.z, r0 = tgpig.y*XMX_M, r1 = tgpig.x*XMX_N;
@@ -870,7 +915,7 @@ kernel void kernel_mul_mm_xmx(
     for (int k = 0; k < args.ne00; k += 64) {
         if (weigh) {
             wn.fetch(x, k + 16*kb);
-#define XMX_PUTB(n) { const uint4 g0 = wn.get(n, 0), g1 = wn.get(n, 1); \
+#define XMX_PUTB(n) { const uint4 g0 = wn.get(n, 0, st), g1 = wn.get(n, 1, st); \
                 wb[4*n] = uint4(g0.x, g0.z, g1.x, g1.z); wb[4*n + 1] = uint4(g0.y, g0.w, g1.y, g1.w); }
             NV_EACH2(XMX_PUTB)
         } else {
@@ -893,10 +938,105 @@ kernel void kernel_mul_mm_xmx(
     XMX_ALL(XMX_STORE)
 }
 
+// What the matrix unit wants from a thread of 64 weights of a row, from k on, a multiple of 64: 8 from k + 8*h on, and from each 16 on
+template<typename weights>
+struct xmx_eights {
+    weights w[4];
+    void fetch(device const char * row, int k, int) {
+#define XMX_FETCH16(u) w[u].fetch(row, k + 16*u);
+        NV_EACH4(XMX_FETCH16)
+    }
+    uint4 get(int u, int h, threadgroup const uint * table) const { return w[u].get(h, table); }
+};
+template<>
+struct xmx_eights<xmx_weights_q4_K> {
+    uint4 head;
+    uint2 w[2];
+    short j;
+    void fetch(device const char * row, int k, int h) {
+        device const char * x = row + k/256*144;
+        j = k/32%8;
+        head = *(device const uint4 *) x;
+        w[0] = *(device const uint2 *) (x + 16 + 16*j + 8*h);
+        w[1] = *(device const uint2 *) (x + 32 + 16*j + 8*h);
+    }
+    uint4 get(int u, int h, threadgroup const uint * table) const {
+        xmx_weights_q4_K r;
+        r.w = uint4(w[u%2], w[u%2]);
+        r.scales(head, j + u/2);
+        return r.get(0, table);
+    }
+};
+template<>
+struct xmx_eights<xmx_weights_q8_0> {
+    uint2 w[4];
+    float s[2];
+    void fetch(device const char * row, int k, int h) {
+        device const char * x = row + k/32*34;
+        s[0] = xmx_half(x);
+        s[1] = xmx_half(x + 34);
+#define XMX_FETCHQ8_0(u) w[u] = xmx_words2<4>(x + 2 + u/2*34 + u%2*16 + 8*h);
+        NV_EACH4(XMX_FETCHQ8_0)
+    }
+    uint4 get(int u, int h, threadgroup const uint * table) const {
+        xmx_weights_q8_0 r;
+        r.w[0] = r.w[1] = w[u];
+        r.s = s[u/2];
+        return r.get(0, table);
+    }
+};
+template<>
+struct xmx_eights<xmx_weights_q6_K> {
+    uint2 low[4], high[2];
+    uint scales;
+    float d;
+    short j;
+    void fetch(device const char * row, int k, int h) {
+        device const char * x = row + k/256*210;
+        j = k/32%8;
+#define XMX_FETCHQ6_L(u) low[u] = xmx_words2<0>(x + j/4*64 + 16*u + 8*h);
+#define XMX_FETCHQ6_H(u) high[u] = xmx_words2<0>(x + 128 + j/4*32 + 16*u + 8*h);
+        NV_EACH4(XMX_FETCHQ6_L)
+        NV_EACH2(XMX_FETCHQ6_H)
+        scales = xmx_word(x + 192 + 2*j);
+        d = xmx_half(x + 208);
+    }
+    uint4 get(int u, int h, threadgroup const uint * table) const {
+        xmx_weights_q6_K r;
+        r.l[0] = r.l[1] = low[u];
+        r.h[0] = r.h[1] = high[u%2];
+        r.s = d*float(as_type<char4>(scales)[u]);
+        r.low = j & 2 ? 4 : 0;
+        r.high = 2*((j + u/2) & 3);
+        return r.get(0, table);
+    }
+};
+template<>
+struct xmx_eights<xmx_weights_iq2_xxs> { // the block's scale is read once, and both groups of 32 are next to each other
+    uint2 w[2];
+    float d;
+    void fetch(device const char * row, int k, int h) {
+        device const char * x = row + k/256*66;
+        if (k/64%4 == 0) {
+            d = xmx_half(x);
+        }
+        w[0] = xmx_words2<4>(x + 2 + 8*(k/32%8));
+        w[1] = xmx_words2<4>(x + 10 + 8*(k/32%8));
+    }
+    uint4 get(int u, int h, threadgroup const uint * table) const {
+        xmx_weights_iq2_xxs r;
+        r.q = w[u/2].x;
+        r.t = w[u/2].y;
+        r.s = d*(0.5f + float(r.t >> 28))*0.25f;
+        r.il = u%2;
+        return r.get(h, table);
+    }
+};
+
 // Mixtures of experts: dst's rows in tiles of up to 32 that one expert has, as kernel_mul_mm_id takes them. Most tiles are half
-// empty, and every weight is for one tile only. 4 SIMD-groups have 32 rows of src0 each, 64 values at a time. Each thread has a
-// row's weights and puts them into threadgroup memory only because the matrix unit wants half of them from another one. Of src1's rows
-// each puts 16 values there, for all four.
+// empty, and every weight is for one tile only. 4 SIMD-groups have 32 rows of src0 each, 64 values at a time. Each thread
+// reads what the matrix unit wants from it, of two rows, so that two threads share each cache line. Of src1's rows each puts 16
+// values into threadgroup memory, for all four: with little of that, as many threadgroups as a core has threads for fit on it.
 #define XMX_ID_M 128
 template<typename weights>
 kernel void kernel_mul_mm_id_xmx(
@@ -910,8 +1050,8 @@ kernel void kernel_mul_mm_id_xmx(
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]]) {
-    threadgroup uint4 sb[XMX_ID_M*8];
     threadgroup uint4 sa[256];
+    threadgroup uint st[weights::words ? weights::words : 1];
 
     // the tile: an expert, its first row in hids, and how many it has
     device const uint * tiles = (device const uint *) htpe;
@@ -921,9 +1061,12 @@ kernel void kernel_mul_mm_id_xmx(
     const int im = tiles[1 + 3*tgpig.x], n1 = min(int(tiles[3 + 3*tgpig.x]), 32);
     device const int * ids = (device const int *) hids + tiles[2 + 3*tgpig.x];
     const bool upper = n1 > 16;
+    XMX_TABLE(XMX_ID_M)
 
     const int l = tiisg, t = tiitg, r0 = tgpig.y*XMX_ID_M;
-    device const char * x = src0 + args.nb02*im + args.nb01*min(r0 + t, args.ne0 - 1);
+    const int h = l/16, row = r0 + sgitg*32 + l%16; // and the 16th behind it
+    device const char * x = src0 + args.nb02*im;
+    device const char * x0 = x + args.nb01*min(row, args.ne0 - 1), * x1 = x + args.nb01*min(row + 16, args.ne0 - 1);
 
     // row ya of src1 and the 4th behind it, and which values of each 16: qa, 8 behind, and the same of the next 16
     const int ia = t/32, ua = t/8%4, ya = 8*ia + t%4, qa = t/4%2;
@@ -931,16 +1074,15 @@ kernel void kernel_mul_mm_id_xmx(
     device const float4 * y0 = (device const float4 *) (src1 + args.nb12*(id0/args.ne20) + args.nb11*(id0%args.ne20%args.ne11)) + 4*ua + qa;
     device const float4 * y1 = (device const float4 *) (src1 + args.nb12*(id1/args.ne20) + args.nb11*(id1%args.ne20%args.ne11)) + 4*ua + qa;
     threadgroup uint4 * wa = sa + 64*ua + 16*ia + 4*(t%4) + 2*qa;
-    threadgroup uint4 * wb = sb + 8*t;
-    threadgroup const uint4 * pb = sb + 8*(sgitg*32 + l%16) + l/16;
     threadgroup const uint2 * pa = (threadgroup const uint2 *) sa + l;
 
     float4 sum[2][4];
     XMX_ALL(XMX_ZERO)
 
+    xmx_eights<weights> w0, w1;
     for (int k = 0; k < args.ne00; k += 64) {
-#define XMX_ID_PUTB(u) { weights wn; wn.fetch(x, k + 16*u); wb[2*u] = wn.get(0); wb[2*u + 1] = wn.get(1); }
-        NV_EACH4(XMX_ID_PUTB)
+        w0.fetch(x0, k, h);
+        w1.fetch(x1, k, h);
         {
             const half4 a0 = half4(y0[k/4]), a1 = half4(y1[k/4]), a2 = half4(y0[k/4 + 2]), a3 = half4(y1[k/4 + 2]);
             wa[0] = uint4(XMX_PAIR(a0, x, z), XMX_PAIR(a1, x, z), XMX_PAIR(a2, x, z), XMX_PAIR(a3, x, z));
@@ -950,7 +1092,7 @@ kernel void kernel_mul_mm_id_xmx(
 #define XMX_ID_GETA(i) const half4 a##i = as_type<half4>(pa[32*i + 128*u]);
 #define XMX_ID_MADD(i, j) sum[j][i] = windfall_matmul8x16(sum[j][i], a##i, as_type<half4>(b##j.xy), as_type<half4>(b##j.zw));
 #define XMX_ID_STEP(n) { const int u = n; \
-            const uint4 b0 = pb[2*u], b1 = pb[128 + 2*u]; \
+            const uint4 b0 = w0.get(u, h, st), b1 = w1.get(u, h, st); \
             XMX_ID_GETA(0) XMX_ID_GETA(1) \
             XMX_ID_MADD(0, 0) XMX_ID_MADD(1, 0) XMX_ID_MADD(0, 1) XMX_ID_MADD(1, 1) \
             if (upper) { \
@@ -962,7 +1104,6 @@ kernel void kernel_mul_mm_id_xmx(
     }
 
     // a row of dst for each row of ids
-    const int row = r0 + sgitg*32 + l%16;
 #define XMX_ID_STORE1(i, n) { const int y = 8*i + 2*n + l/16; \
         if (y < n1) { \
             device float * d = (device float *) dst + (ulong) ids[y]*args.ne0 + row; \
