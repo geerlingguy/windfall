@@ -10,7 +10,9 @@
 #define WINDFALL_SOUND_SHARED_H
 #include <stdint.h>
 
+#ifndef WF_SOUND_SERVICE /* a test can have another */
 #define WF_SOUND_SERVICE "org.windfall.audio"
+#endif
 #define WF_SOUND_RATE 48000u
 #define WF_SOUND_FRAMES 16384u /* both rings, and the time between two time stamps */
 #define WF_SOUND_LEAD 480u     /* the program copies samples this long before they play */
