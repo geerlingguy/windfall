@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "share.hpp"
 
+#include "../amdgpu/paco.h"
+
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -52,10 +55,54 @@ Shared::Shared(Guc &guc, const Details &details, const HostWindow &host)
 Shared::Handoff Shared::handoff(uint64_t kept) {
     if (kept % kLarge || kept >= usable_ - kClients - kTop) fail("can't keep %llu MiB of VRAM", (unsigned long long)(kept >> 20));
     const Queue::Place p = queue_.hand_over();
+    ring_ = p.ring, seen_ = 0, since_ = guc_.bus().now_us(), told_ = false;
     // The fence counts from 0
     return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, usable_ - kTop + kFence, 0, kAddress, kClients + kept, usable_ - kClients - kept - kTop, WF_XE_CARD,
             Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20,
             Guc::kVram + contexts_, own_.empty() ? 0 : WF_XE_CONTEXTS(own_.size() + 1, kFirstContext, guc_.ggtt() + contexts_)};
+}
+
+std::string Shared::watch(uint32_t us) {
+    Bus &bus = guc_.bus();
+    const uint32_t done = bus.vram32(usable_ - kTop + kFence);
+    if (done != seen_ || !since_) seen_ = done, since_ = bus.now_us(), told_ = false;
+    if (told_ || bus.now_us() - since_ < us) return {};
+    uint64_t batch = 0;
+    for (uint32_t slot = 0; slot < WF_XE_JOBS && !batch; slot++) { // wf_xe_job's words, without `started`
+        const auto w = [&](uint32_t i) { return guc_.word(ring_ + (slot * WF_XE_JOB_DWORDS + i) * 4); };
+        if (w(21) == done + 1 && w(8) >> 23 == 0x31) batch = w(9) | uint64_t(w(10)) << 32;
+    }
+    if (!batch) return since_ = bus.now_us(), ""; // nothing to do
+    told_ = true;
+    const auto read = [&](uint64_t at) { return at >= kAddress && at - kAddress < usable_ ? bus.vram32((at - kAddress) & ~3ull) : 0; };
+    const uint32_t base = engine().base;
+    const uint64_t at = bus.rd32(base + 0x74) | uint64_t(bus.rd32(base + 0x5c)) << 32; // RING_ACTHD
+    char t[256];
+    snprintf(t, sizeof t, "job %u takes long. The engine is at 0x%llx of the batch at 0x%llx, INSTDONE 0x%08x, SC_INSTDONE 0x%08x. Its last kernels:", done + 1, (unsigned long long)at,
+             (unsigned long long)batch, bus.rd32(base + 0x6c), bus.rd32(0x7100));
+    std::vector<std::string> kernels;
+    uint64_t heap = 0;
+    for (uint64_t p = batch; p < batch + (4 << 20) && !(at > batch && p > at);) { // if the engine is elsewhere, all
+        const uint32_t w = read(p), type = w >> 29, op = w >> 23 & 63;
+        if (!type && op == 0xa) break; // MI_BATCH_BUFFER_END
+        if (w == 0x61010014) heap = (read(p + 40) & ~4095u) | uint64_t(read(p + 44)) << 32; // STATE_BASE_ADDRESS
+        if ((w & 0xffff0000) == 0x72080000) { // COMPUTE_WALKER (paco_xe2.h)
+            const uint64_t code = heap + read(p + 76), args = read(p + 128) | uint64_t(read(p + 132)) << 32;
+            const uint64_t end = read(args + offsetof(paco_nv_args, code_end)) | uint64_t(read(args + offsetof(paco_nv_args, code_end) + 4)) << 32;
+            uint32_t hash = 0x811c9dc5;
+            for (uint64_t c = code; c < end && c < code + (256 << 10); c += 4)
+                for (uint32_t i = 0, v = read(c); i < 4; i++) hash = (hash ^ (v >> 8 * i & 255)) * 0x01000193;
+            char k[160];
+            snprintf(k, sizeof k, " 0x%llx (%llu bytes, %08x) to %u,%u,%u at 0x%llx;", (unsigned long long)code, (unsigned long long)(end - code), hash, read(p + 28), read(p + 32), read(p + 36),
+                     (unsigned long long)p);
+            kernels.push_back(k);
+            if (kernels.size() > 6) kernels.erase(kernels.begin());
+        }
+        p += !type && op < 0x10 ? 4 : ((w & 255) + 2) * 4ull;
+    }
+    std::string all = t;
+    for (const std::string &k : kernels) all += k;
+    return all;
 }
 
 void Shared::returned() {

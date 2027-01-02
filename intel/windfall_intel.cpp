@@ -638,7 +638,10 @@ int serve(const char *path, bool monitors, const char *want) {
         try {
             for (uint32_t i = 0; !interrupted; i++) {
                 const bool shows = screens && screens->tick(), often = shows || printClock;
-                if (!often || i % 100 == 0) guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
+                if (!often || i % 100 == 0) {
+                    if (const std::string slow = shared.watch(); !slow.empty()) printf("%s\n", slow.c_str()), fflush(stdout);
+                    guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
+                }
                 bus.delay_us(often ? 1000 : 100000);
                 if (!printClock) continue; // WINDFALL_CLOCK=1: its clock, each second
                 const uint32_t is = Clocks::now(bus);

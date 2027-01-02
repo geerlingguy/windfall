@@ -910,6 +910,37 @@ static void work_tests(const std::vector<uint8_t> &file) {
             const int before = card.jobs;
             test_shared(guc, d);
             check(card.jobs - before == 701, "the kernel's jobs");
+            { // a job that doesn't end: nobody tells the GuC about it
+                Shared shared(guc, d);
+                const Shared::Handoff h = shared.handoff();
+                check(shared.watch(0).empty(), "a slow job, without any");
+                const uint32_t at = guc.take(8192);
+                const uint64_t address = Shared::kAddress + Guc::kVram + at;
+                const auto put = [&](uint32_t i, std::initializer_list<uint32_t> w) { for (const uint32_t v : w) guc.set_word(at + i++ * 4, v); };
+                put(0, {0x61010014});
+                put(10, {uint32_t(address) + 4096, uint32_t(address >> 32)});
+                put(22, {0x7a000a04, 1u << 20});
+                put(28, {0x72080026});
+                put(28 + 7, {5, 6, 7});
+                put(28 + 19, {64});
+                put(28 + 32, {uint32_t(address) + 2048, uint32_t(address >> 32)});
+                put(68, {0x05000000});
+                put(512 + 12, {uint32_t(address) + 4096 + 64 + 4, uint32_t(address >> 32)});
+                put(1024 + 16, {0x61626364}); // "dcba"
+                uint32_t job[WF_XE_JOB_DWORDS] = {};
+                wf_xe_job(job, 0, 0, address, 0, h[5] + h[3], 1);
+                for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; i++) card.set_vram32(h[0] + (h[2] + i) * 4, job[i]);
+                for (const uint32_t r : {0x74, 0x5c, 0x6c}) card.regs[shared.engine().base + r] = 0;
+                card.regs[0x7100] = 0;
+                const std::string slow = shared.watch(0);
+                char hash[16];
+                uint32_t v = 0x811c9dc5;
+                for (const char c : {'d', 'c', 'b', 'a'}) v = (v ^ uint8_t(c)) * 0x01000193;
+                snprintf(hash, sizeof hash, "%08x", v);
+                check(slow.find("job 1 takes long") == 0 && slow.find(std::string("(4 bytes, ") + hash + ") to 5,6,7") != slow.npos, slow.c_str());
+                check(shared.watch(0).empty(), "a slow job twice");
+                shared.returned();
+            }
             test_contexts(guc, d, facts(guc, id, d, parse_guc(file), 0xe20b));
             test_copier(guc, Shared::kClients);
             { // from the machine's memory, which moves
