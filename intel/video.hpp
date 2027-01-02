@@ -2,8 +2,8 @@
 // The card's video engines at work. decode.hpp says what they are told. They belong to the video part, which has a GuC of its own; a
 // copy engine of the graphics part brings the pictures out of their tiles.
 #pragma once
-#include "decode.hpp"
 #include "displays.hpp"
+#include "encode.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -25,10 +25,13 @@ public:
     struct Surface { uint64_t vram; uint32_t pitch, rows; };
     struct Rows { uint64_t address; uint32_t pitch, rows; bool host; };
     bool copy(const Surface &from, const Rows &to, uint32_t width, uint32_t height, std::string &problem);
+    bool copy(const Rows &from, const Surface &to, uint32_t width, uint32_t height, std::string &problem); // and back
+    bool copy_bytes(uint64_t vram, uint64_t to, bool host, uint32_t bytes, std::string &problem);          // rounded up
     static uint64_t address(uint64_t vram) { return Shared::kAddress + vram; } // for the engines
     uint64_t busy_us() const { return busy_; }
 
 private:
+    bool copied(std::string &problem, const std::function<void()> &what);
     struct Engine {
         std::unique_ptr<Queue> queue;
         std::mutex mutex{};
@@ -70,7 +73,6 @@ public:
 
 private:
     static constexpr uint32_t kStatus = 0, kCommands = 0x1000, kCommandBytes = 1 << 20; // then the slices, then decode.hpp's
-    void write(uint64_t at, const void *data, size_t bytes);
     VideoEngines &engines_;
     const VideoMemory &memory_;
     const uint32_t which_;
@@ -82,6 +84,43 @@ private:
     std::string problem_;
     uint64_t card_ = 0, copy_ = 0;
 };
+
+class EncodeSession {
+public:
+    EncodeSession(VideoEngines &engines, const VideoMemory &memory, uint32_t which, const vcn::Format &format);
+    ~EncodeSession();
+    EncodeSession(const EncodeSession &) = delete;
+    bool open(); // false: no memory, or not such a stream
+    static bool usable(const vcn::Format &f) { return vcn::usable(f) && !f.hevc && f.height <= 4080; }
+    // `picture`: NV12 as vcn::Layout has it. The slices land in `out`, which has room for vcn::Layout::bitstream bytes; 0: no picture
+    uint32_t encode(const uint8_t *picture, bool key, uint8_t *out, bool &isKey) { return prepare(0, picture), encode_input(0, key, out, isKey); }
+    // The same in two steps: one thread may prepare the next picture while another one has an earlier one encoded, from another input
+    static constexpr uint32_t kInputs = 2;
+    void prepare(uint32_t input, const uint8_t *picture);
+    uint32_t encode_input(uint32_t input, bool key, uint8_t *out, bool &isKey);
+    const std::string &problem() const { return problem_; }
+    const vcn::Layout &layout() const { return in_; }
+    uint64_t card_us() const { return card_; }
+
+private:
+    static constexpr uint32_t kStatus = 0, kCommands = 0x1000, kCommandBytes = 0x10000; // then encode.hpp's
+    static constexpr uint64_t kSession = 0x20000;
+    uint64_t host_at(uint32_t input) const { return uint64_t(input) * in_.input; } // then the slices
+    VideoEngines &engines_;
+    const VideoMemory &memory_;
+    const uint32_t which_;
+    const vcn::Format f_;
+    const vcn::Layout in_;
+    const EncodeAvc encoder_;
+    RateControl rate_;
+    VideoMemory::Piece vram_, host_;
+    std::string unprepared_[kInputs], problem_;
+    uint32_t frame_ = 0, keys_ = 0, turn_ = 0;
+    std::atomic<uint64_t> card_{0};
+};
+
+// Encodes moving pictures to OUT/NAME, unless `out` is empty, and decodes them again. Returns how many went wrong
+uint32_t encode_tests(VideoEngines &engines, const VideoMemory &memory, const std::string &out);
 
 // Decodes each file to FILE.yuv, in the order of showing. Returns how many went wrong
 uint32_t decode_files(VideoEngines &engines, const VideoMemory &memory, const std::vector<std::string> &files);

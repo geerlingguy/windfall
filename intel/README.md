@@ -11,7 +11,8 @@ Windfall's driver for Intel's Arc B-series (Battlemage, Xe2), made on an Arc Pro
 | 3D: Mesa's anv and Zink over Windfall's kernel part | Not run yet | Builds, not run yet |
 | Sound | Not run yet | Not run yet |
 | Video engines: their own GuC, and jobs | Not run yet | Not written |
-| Video decode and encode | | Not written |
+| Video decode | H.264 and HEVC with 8 or 10 bits, in Linux: 7 small films, every pixel as ffmpeg has it | Not for macOS's programs yet |
+| Video encode | H.264 | Not run on a card yet |
 
 What has "not run yet" passes against the simulated card (`ci/intel_sim.sh`, `ci/hda_sim.sh`), which can't tell whether a register's number is right.
 
@@ -26,6 +27,7 @@ sudo intel/test-linux.sh start ~/intel-out      # starts and stops the card's Gu
 sudo intel/test-linux.sh jobs ~/intel-out       # the same, and runs small jobs on its render, compute and copy engines
 sudo intel/test-linux.sh video ~/intel-out      # the same on its video engines
 sudo intel/test-linux.sh decode ~/intel-out     # small H.264 and HEVC films on them, compared with ffmpeg's pictures
+sudo intel/test-linux.sh encode ~/intel-out     # a moving test picture as H.264, decoded again by the card and by ffmpeg
 sudo intel/test-linux.sh shaders ~/intel-out    # the same, and runs small compute shaders
 sudo intel/test-linux.sh outputs ~/intel-out    # the monitors
 sudo intel/test-linux.sh picture ~/intel-out    # a test picture on all of them

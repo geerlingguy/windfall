@@ -70,7 +70,7 @@ public:
     uint64_t vram(uint64_t offset) const override { return Shared::kAddress + offset; }
     uint64_t host(Host what, uint64_t bus, uint64_t size) override {
         const uint64_t from = bus & ~(kPage - 1), end = (bus + size + kPage - 1) & ~(kPage - 1);
-        if (!bus || !size || end - from > (what == Host::Pointer ? kMostPointer : kMostPicture)) return 0;
+        if (!bus || !size || end - from > (what == Host::Pointer ? kMostPointer : what == Host::Target ? kStep : kMostPicture)) return 0;
         Range *const all = ranges_ + (what == Host::Pointer ? kEach : 0), *oldest = all;
         for (Range *r = all; r < all + kEach; r++) {
             if (r->from == from && r->size >= end - from) return r->used = ++uses_, address(r) + (bus - from);
@@ -80,14 +80,16 @@ public:
         *oldest = {from, end - from, ++uses_};
         return address(oldest) + (bus - from);
     }
-    void rows(uint64_t from, uint32_t fromPitch, uint64_t to, uint32_t toPitch, uint32_t bytes, uint32_t count) override { rows(from, fromPitch, to, toPitch, bytes, count, false); }
-    // tiled: `from` is in tiles of 4 KiB (Tile4), as the video engines write them. emit_copy in xe_migrate.c, prepare_blit in i915_gem_client_blt.c
-    void rows(uint64_t from, uint32_t fromPitch, uint64_t to, uint32_t toPitch, uint32_t bytes, uint32_t count, bool tiled) {
+    void rows(uint64_t from, uint32_t fromPitch, uint64_t to, uint32_t toPitch, uint32_t bytes, uint32_t count) override { rows(from, fromPitch, to, toPitch, bytes, count, Tiled::None); }
+    // What is in tiles of 4 KiB (Tile4), as the video engines have it. emit_copy in xe_migrate.c, prepare_blit in i915_gem_client_blt.c
+    enum class Tiled { None, From, To };
+    void rows(uint64_t from, uint32_t fromPitch, uint64_t to, uint32_t toPitch, uint32_t bytes, uint32_t count, Tiled tiled) {
         constexpr uint32_t XY_FAST_COPY_BLT = 2u << 29 | 0x42 << 22, kLinear32 = 3 << 24, kMocs = 3 << 20;
         if (fromPitch > INT16_MAX || toPitch > INT16_MAX || bytes % 4 || count > INT16_MAX) fail("can't copy %u rows of %u bytes, %u and %u apart", count, bytes, fromPitch, toPitch);
         if (!words_.empty()) put({0x26u << 23 | 2, 0, 0, 0}); // MI_FLUSH_DW: the one before is done
-        const uint32_t mode = tiled ? 2u << 20 : 0, tile4 = tiled ? 1u << 31 : 0;
-        put({XY_FAST_COPY_BLT | 8 | mode, kLinear32 | tile4 | toPitch | kMocs, 0, count << 16 | bytes / 4, uint32_t(to), uint32_t(to >> 32), 0, (tiled ? fromPitch / 4 : fromPitch) | kMocs, uint32_t(from), uint32_t(from >> 32)});
+        const bool source = tiled == Tiled::From, target = tiled == Tiled::To;
+        put({XY_FAST_COPY_BLT | 8 | (source ? 2u << 20 : 0) | (target ? 2u << 13 : 0), kLinear32 | (source ? 1u << 31 : 0) | (target ? 1u << 30 : 0) | (target ? toPitch / 4 : toPitch) | kMocs,
+             0, count << 16 | bytes / 4, uint32_t(to), uint32_t(to >> 32), 0, (source ? fromPitch / 4 : fromPitch) | kMocs, uint32_t(from), uint32_t(from >> 32)});
     }
     void start() override {
         put({0xau << 23}); // MI_BATCH_BUFFER_END

@@ -302,7 +302,8 @@ int video(const char *path) {
     return 0;
 }
 
-int decode(const char *path, const std::vector<std::string> &files) {
+// files: to decode. Or a directory for what the encoder makes of a test picture
+int films(const char *path, const std::vector<std::string> &files, const char *out) {
     const auto file = load(path);
     CardBus bus(true);
     const Identity id = identify(bus);
@@ -325,12 +326,12 @@ int decode(const char *path, const std::vector<std::string> &files) {
                                      return true;
                                  },
                                  [&](const VideoMemory::Piece &) { if (!--pieces) taken = 0; }};
-        printf("%zu decoders, up to %u MHz\n", engines.decoders(), clocks.highest), fflush(stdout);
-        bad = decode_files(engines, memory, files);
+        printf("%zu video engines, up to %u MHz\n", engines.decoders(), clocks.highest), fflush(stdout);
+        bad = out ? encode_tests(engines, memory, out) : decode_files(engines, memory, files);
     }
     guc.stop(), graphics.stop();
-    if (bad) fail("%u of %zu files", bad, files.size());
-    printf("PASS: every file decoded\n");
+    if (bad) fail("%u of them went wrong", bad);
+    printf("PASS: everything %s\n", out ? "encoded" : "decoded");
     return 0;
 }
 
@@ -664,7 +665,8 @@ int main(int argc, char **argv) {
         if (argc == 3 && command == "start") return start(argv[2]);
         if (argc == 3 && command == "jobs") return jobs(argv[2], false);
         if (argc == 3 && command == "video") return video(argv[2]);
-        if (argc >= 4 && command == "decode") return decode(argv[2], {argv + 3, argv + argc});
+        if (argc >= 4 && command == "decode") return films(argv[2], {argv + 3, argv + argc}, nullptr);
+        if (argc == 4 && command == "encode") return films(argv[2], {}, argv[3]);
         if (argc == 3 && command == "shaders") return jobs(argv[2], true);
 #ifdef WINDFALL_MALUM
         if (argc >= 3 && argc <= 5 && command == "serve" && (argc == 3 || !strcmp(argv[3], "any"))) return serve(argv[2], argc > 3, argc > 4 ? argv[4] : nullptr);
@@ -673,7 +675,7 @@ int main(int argc, char **argv) {
         if (argc == 4 && command == "lend") return lend(argv[2], argv[3]);
 #endif
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|video|shaders|serve|check GUC.bin, or windfall-intel decode GUC.bin FILE.h264|FILE.hevc ... Linux needs the address, and has sound SECONDS [MODE], and lend GUC.bin FILE for serve\n");
+        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|video|shaders|serve|check GUC.bin, or windfall-intel decode GUC.bin FILE.h264|FILE.hevc ..., or windfall-intel encode GUC.bin DIRECTORY. Linux needs the address, and has sound SECONDS [MODE], and lend GUC.bin FILE for serve\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);

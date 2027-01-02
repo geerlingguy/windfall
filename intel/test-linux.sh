@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
-# Usage: intel/test-linux.sh record|details|outputs|picture|sound|start|jobs|video|decode|shaders|lend|restore OUTDIR
+# Usage: intel/test-linux.sh record|details|outputs|picture|sound|start|jobs|video|decode|encode|shaders|lend|restore OUTDIR
 #   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
 #   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
 #   outputs  the same, but the monitors that the display engine finds
@@ -11,6 +11,7 @@
 #   jobs     the same start, and small jobs on every engine
 #   video    the same jobs on the video engines
 #   decode   small test films, or VIDEO="FILE.h264 FILE.hevc ...", compared with what ffmpeg makes of them
+#   encode   a moving test picture as H.264, decoded again by the card and by ffmpeg
 #   shaders  the same jobs, and small compute shaders
 #   lend     lends the card to programs that draw, for LEND=600 seconds or until Ctrl-C: renderer/test/test_intel.sh with
 #            WINDFALL_INTEL_CARD=OUTDIR/card
@@ -19,7 +20,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-}
-[[ "$command" =~ ^(record|details|outputs|picture|sound|start|jobs|video|decode|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,19p "$0" >&2; exit 2; }
+[[ "$command" =~ ^(record|details|outputs|picture|sound|start|jobs|video|decode|encode|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,20p "$0" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -58,10 +59,10 @@ case $command in
     if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
     else "$out/windfall-intel" identify || say "identify ended with $?"; fi
     ;;
-  details | outputs | picture | sound | start | jobs | video | decode | shaders | lend)
+  details | outputs | picture | sound | start | jobs | video | decode | encode | shaders | lend)
     arguments=("$command")
     if [[ $command =~ ^(picture|sound)$ ]]; then read -ra arguments <<<"$command ${PICTURE:-20}"; fi
-    firmware=$([[ $command =~ ^(start|jobs|video|decode|shaders|lend)$ ]] && echo 1 || true)
+    firmware=$([[ $command =~ ^(start|jobs|video|decode|encode|shaders|lend)$ ]] && echo 1 || true)
     if [[ -n $firmware ]]; then
       file=${GUC:-}
       for f in /lib/firmware/updates/xe/bmg_guc_70.bin{,.zst,.xz} /lib/firmware/xe/bmg_guc_70.bin{,.zst,.xz}; do
@@ -76,6 +77,10 @@ case $command in
       say "firmware $file"
       arguments+=("$out/guc.bin")
       if [[ $command = lend ]]; then arguments+=("$out/card"); fi
+      if [[ $command = encode ]]; then
+        rm -f "$out"/*.h264
+        arguments+=("$out")
+      fi
       if [[ $command = decode ]]; then
         command -v ffmpeg >/dev/null || { echo "install ffmpeg first"; exit 1; }
         read -ra films <<<"${VIDEO:-}"
@@ -139,6 +144,11 @@ case $command in
         if at=$(cmp "$f.yuv" "$f.want" 2>&1); then echo "$(basename "$f"): every pixel right"
         else echo "$(basename "$f"): WRONG: $at, $(cmp -l "$f.yuv" "$f.want" 2>/dev/null | wc -l) of $(stat -c %s "$f.want") bytes"; rc=1; fi
         rm -f "$f.want"
+      done
+    fi
+    if [[ $command = encode ]] && command -v ffmpeg >/dev/null; then
+      for f in "$out"/*.h264; do
+        if [[ -e "$f" ]]; then ffmpeg -v error -xerror -i "$f" -f null - && echo "$(basename "$f"): ffmpeg reads it" || rc=1; fi
       done
     fi
     say "$command ended with $rc"
