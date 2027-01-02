@@ -875,7 +875,9 @@ static void ib_end_of_pipe(uint32_t event, uint32_t gfx8Actions, uint32_t dataSe
     }
     if (gPol.intel) { /* as above; the 32 bits behind value become 0. dataSel 3: Write Timestamp */
         uint32_t *w = gBatch.dw + gBatch.n;
-        paco_xe2_wait(w);
+        paco_xe2_wait(w); /* a write doesn't wait for a walker by itself: each kernel's time was that of the one before it */
+        gBatch.n += PACO_XE2_WAIT_DWORDS;
+        paco_xe2_wait(w += PACO_XE2_WAIT_DWORDS);
         w[1] |= (dataSel == 3 ? 3u : 1u) << 14 | 1u << 7; /* Post Sync Operation: Write Immediate Data, Pipe Control Flush */
         w[2] = (uint32_t)mc, w[3] = (uint32_t)(mc >> 32), w[4] = value;
         gBatch.n += PACO_XE2_WAIT_DWORDS;
@@ -1291,6 +1293,7 @@ static uint32_t host_list(const uint32_t *ib, uint32_t dwords, uint64_t *mc) {
  * rounded to 256 bytes), and dwords of commands. */
 static int batch_reserve_commands(uint64_t arenaBytes, uint64_t dwords) {
     if (count_mode()) dwords += kCountDwords;
+    if (gPol.intel) dwords += 3 * PACO_XE2_WAIT_DWORDS; /* the fence at the batch's end */
     if (!gBatch.n && !gBatch.arena) {
         slot_ready(); /* a fresh batch: its slot's last submission must be done */
         log_read(gSlot);
@@ -1496,7 +1499,7 @@ static int batch_reserve_dispatch(const struct paco_header *h, const WfImages *i
         const struct paco_xe2_grid g = intel_grid(groups, partial);
         const uint32_t launches = paco_xe2_launches(&g);
         return batch_reserve_commands(dataBytes + launches * arena_need(sizeof(struct paco_nv_args) + whole_table_bytes(h, images)),
-                                      PACO_XE2_SETUP_DWORDS + 5 * PACO_XE2_WAIT_DWORDS + launches * PACO_XE2_WALKER_DWORDS);
+                                      PACO_XE2_SETUP_DWORDS + 7 * PACO_XE2_WAIT_DWORDS + launches * PACO_XE2_WALKER_DWORDS);
     }
     if (!gPol.nvidia) {
         const uint64_t more = ((uint64_t)group_parts(groups[1]) * group_parts(groups[2]) - 1) * 32u; /* the other parts */
