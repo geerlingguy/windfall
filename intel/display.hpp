@@ -98,6 +98,7 @@ private:
     void timings(const Mode &mode, const Picture &picture, uint32_t head);
     void watermarks(const Mode &mode, const Picture &picture, uint32_t head);
     void packets(const Mode &mode, uint32_t head);
+    void adapter_output(uint32_t port, bool on);
     void scrambling(uint32_t port, bool on);
     uint32_t ggtt(uint64_t vram) const;
 

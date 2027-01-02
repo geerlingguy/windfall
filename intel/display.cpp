@@ -359,9 +359,9 @@ Display::Pll Display::hdmi_pll(uint32_t khz) { // intel_c20_compute_hdmi_tmds_pl
     const uint64_t vco = (rate << shift) >> 8, multiplier = (vco << 28) / (38400000 >> 4);
     const uint32_t range = vco <= 3000000000ull ? 3 : vco <= 3500000000ull ? 2 : vco <= 4000000000ull ? 1 : 0;
     const uint32_t times = uint32_t(std::min<uint64_t>((vco * 16 + (rate >> 1)) / rate, 255));
-    return {{0xbe88, 2u << 13 | 1u << 12 | 8u << 8, 0}, {0x0500, 5, 0, 0},
+    return {{0xbe88, 4u << 13 | 1u << 12 | 8u << 8, 0}, {0x0500, 5, 0, 0},
             {uint16_t(divider << 13 | 2 * uint32_t(multiplier >> 32)), uint16_t(31u << 10 | 1u << 8 | times), uint16_t(range << 14 | 20u << 7 | 6),
-             uint16_t(2u << 14 | 30u << 7 | 28), 0, 0, 1u << 13 | 1u << 9, 0xffff, uint16_t(multiplier >> 16), uint16_t(multiplier), 1}};
+             uint16_t(2u << 14 | 124u << 7 | 64), 0, 0, 1u << 13 | 1u << 9, 1, uint16_t(multiplier >> 16), uint16_t(multiplier), 1}};
 }
 
 void Display::bus_reset(uint32_t port, uint32_t lane) {
@@ -445,7 +445,7 @@ void Display::pll_on(uint32_t port, const Pll &pll, bool dp, uint32_t khz, uint3
     if (dp) {
         phy_update(port, 3, 0xd00, 0x5e, uint8_t(0x40 | (khz == 162000 ? 0 : khz == 270000 ? 1 : 2) << 1));
     } else {
-        phy_update(port, 3, 0xd00, 0x9e, 0);
+        phy_update(port, 3, 0xd00, 0xde, 0); // 0x40: DisplayPort
         for (uint32_t lane = 0; lane < 2; lane++) phy_write(port, lane, 0xd01, 0);
     }
     phy_update(port, 3, 0xd00, 1, a ? 0 : 1);
@@ -594,6 +594,17 @@ void Display::scrambling(uint32_t port, bool on) { // both ends or neither
     if (!ok && on) printf("the monitor doesn't take the scrambled signal's setting\n");
 }
 
+// A passive adapter from DisplayPort to HDMI may have a switch for its output, on the monitor's own wires (VESA's dual-mode standard, type 2)
+void Display::adapter_output(uint32_t port, bool on) {
+    const uint8_t want[] = {0x20, uint8_t(on ? 0 : 1)};
+    for (uint32_t i = 0; i < 3; i++) {
+        uint8_t is = 0xff;
+        if (!gmbus(port, 0x40, want, 2, nullptr, 0)) return; // none, or one without a switch
+        if (gmbus(port, 0x40, want, 1, &is, 1) && is == want[1]) return void(printf("port %u: the adapter's output is %s\n", port, on ? "on" : "off"));
+    }
+    printf("port %u: the adapter's output doesn't change\n", port);
+}
+
 void Display::show(const Output &o, const Mode &m, const Picture &p, uint32_t head) { // hsw_crtc_enable
     if (!o.can_send(m)) fail("%s can't send %ux%u at %.2f Hz to this monitor", o.name().c_str(), m.hdisplay, m.vdisplay, m.millihertz() / 1e3);
     if (p.width > m.hdisplay || p.height > m.vdisplay || p.pitch % 64 || p.width < 8 || p.height < 8) fail("a picture of %ux%u doesn't fit", p.width, p.height);
@@ -651,6 +662,7 @@ void Display::show(const Output &o, const Mode &m, const Picture &p, uint32_t he
             bus_.wr32(pipe(LINK_N1, head), 1u << 19);
             bus_.wr32(pipe(DIP_CTL, head), 0);
         } else {
+            adapter_output(o.port, true);
             pll_on(o.port, hdmi_pll(m.clock), false, m.clock, 4);
             bus_.wr32(clock_select(head), select);
             f = function(o.port, m, false, o.monitor.hdmi, 4);
