@@ -507,7 +507,7 @@ struct WorkCard final : GucCard {
             const uint64_t v = uint64_t(word(at + 4)) << 32 | word(at);
             if (!v) return nullptr;
             if (level == 0 || (level == 1 && v & 128)) {
-                check((v & 0x803) == 0x803 && ((v & 0x18) == 0x18 || !(v & 0x18)), "a page");
+                check((v & 0xc03) == 0xc03 && ((v & 0x18) == 0x18 || !(v & 0x18)), "a page");
                 const uint64_t mask = level ? 0x1fffff : 0xfff;
                 return &word((v & 0xffffffffff000ull & ~mask) + (address & mask & ~3ull));
             }

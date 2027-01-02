@@ -327,7 +327,7 @@ std::string Guc::describe(const Engine &e) {
 
 namespace {
 constexpr uint64_t kPresent = 1 | 1 << 1, kTable = kPresent | 1 << 3 | 1 << 4; // tables are read uncached: index 3 (pde_encode_pat_index)
-constexpr uint64_t kInVram = 1 << 11, kLarge = 1 << 7, kAddress = 0xffffffffff000;
+constexpr uint64_t kInVram = 1 << 11, kAtomics = 1 << 10 /* XE_USM_PPGTT_PTE_AE */, kLarge = 1 << 7, kAddress = 0xffffffffff000;
 }
 Space::Space(Guc &guc) : guc_(guc), root_(guc.take(kPage)) {}
 uint64_t Space::root() const { return (Guc::kVram + root_) | kTable; }
@@ -352,7 +352,7 @@ void Space::map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache)
         }
         const uint32_t at = entry(table, address >> (large ? 21 : 12));
         if (guc_.word(at)) fail("0x%llx is mapped already", (unsigned long long)address);
-        uint64_t v = vram | kPresent | kInVram | (cache & 3) << 3 | (large ? kLarge | uint64_t(cache >> 2 & 1) << 12 : uint64_t(cache >> 2 & 1) << 7);
+        uint64_t v = vram | kPresent | kInVram | kAtomics | (cache & 3) << 3 | (large ? kLarge | uint64_t(cache >> 2 & 1) << 12 : uint64_t(cache >> 2 & 1) << 7);
         v |= uint64_t(cache >> 3 & 1) << 62 | uint64_t(cache >> 4) << 61; // XELPG_PPGTT_PTE_PAT3, XE2_PPGTT_PTE_PAT4
         guc_.set_word(at + 4, uint32_t(v >> 32));
         guc_.set_word(at, uint32_t(v));
