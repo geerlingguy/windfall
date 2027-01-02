@@ -8,9 +8,16 @@
 
 namespace windfall::intel {
 
+struct HostWindow { // memory of the machine's for all programs, or none
+    uint64_t address = 0, bytes = 0; // on the bus, where shaders find it too; whole 4 KiB
+    volatile uint32_t *cpu = nullptr;
+};
+
 class Shared {
 public:
-    explicit Shared(Guc &guc, const Details &details); // runs an empty job, so that the GuC has the queue on the card
+    // Runs a first job, so that the GuC has the queue on the card. With a window it writes there and reads from there, and throws if
+    // either doesn't arrive: the card may have to start again then
+    Shared(Guc &guc, const Details &details, const HostWindow &host = {});
     using Handoff = std::array<uint64_t, 14>;          // windfall_intel.h. From then on only the kernel talks to the GuC
     Handoff handoff();
     void returned(); // the kernel has stopped

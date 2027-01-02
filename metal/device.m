@@ -221,6 +221,7 @@ static struct {
     int nvidia;               /* WF_CAP_NVIDIA: a GA10x or GB20x card, whose commands and launches differ (paco_nvidia.h) */
     int blackwell;            /* WF_CAP_NVIDIA_BLACKWELL: a GB20x card */
     int intel;                /* WF_CAP_INTEL: a Battlemage card, with commands and launches of its own (paco_xe2.h) */
+    uint32_t cores;           /* its Xe cores, or more */
     uint32_t abi, caps;       /* windfall_abi.h: WF_ABI_VERSION, WF_CAP_* (0 with a kernel before ABI 1) */
     char model[64];           /* the accelerator's model property */
     os_unfair_lock heapLock;  /* allocated */
@@ -1713,7 +1714,7 @@ static uint64_t batch_launch(uint64_t code, const struct paco_header *h, const u
 /* batch_dispatch on an Intel card. Returns the first launch's binding table. */
 static uint64_t intel_launch(uint64_t code, const struct paco_header *h, const uint32_t *entries, uint32_t tableBytes, int textures,
                              const uint32_t groups[3], const uint32_t partial[3]) {
-    enum { kThreadsPerCore = 64, kCores = 32 }; /* the most cores that one of these cards has */
+    enum { kThreadsPerCore = 64 };
     static uint64_t heap;        /* where the batch's kernels are named from: 4 GiB */
     static uint32_t scratchSet;  /* the scratch memory's state that it has set */
     static int texturesStale;    /* what the cards' texture caches hold can be older than what launches before the last wait wrote */
@@ -1725,7 +1726,7 @@ static uint64_t intel_launch(uint64_t code, const struct paco_header *h, const u
     if (setup) { /* it waits for what came before; the kernel's job has dropped all caches before the batch */
         heap = code & ~((1ull << 31) - 1);
         scratchSet = h->scratch_bytes_per_wave ? gScratch.place : first ? 0 : scratchSet;
-        paco_xe2_setup(w + gBatch.n, heap, vram_mc(gTables.at), scratchSet * WF_NV_HEADER_BYTES, kThreadsPerCore * kCores, PACO_XE2_CACHED);
+        paco_xe2_setup(w + gBatch.n, heap, vram_mc(gTables.at), scratchSet * WF_NV_HEADER_BYTES, kThreadsPerCore * gPol.cores, PACO_XE2_CACHED);
         gBatch.n += PACO_XE2_SETUP_DWORDS;
         texturesStale = 0;
     } else if (!gDispatchConcurrent || full_sync()) {
@@ -2379,6 +2380,12 @@ static int wf_open(io_service_t service) {
     gPol.nvidia = (gPol.caps & WF_CAP_NVIDIA) != 0;
     gPol.blackwell = gPol.nvidia && gPol.caps & WF_CAP_NVIDIA_BLACKWELL;
     gPol.intel = (gPol.caps & WF_CAP_INTEL) != 0;
+    if (gPol.intel) {
+        uint64_t ids[7] = {0};
+        uint32_t count = 7;
+        IOConnectCallScalarMethod(gPol.conn, WF_SEL_IDS, NULL, 0, ids, &count);
+        gPol.cores = ids[0] == 0xe20b ? 20 : ids[0] == 0xe20c ? 18 : 32; /* B580, B570, and the most that there are: the Pro B70's */
+    }
     paco_set_gfx(gPacoGfx = gPol.intel ? PACO_XE2 : gPol.blackwell ? PACO_SM120 : gPol.nvidia ? PACO_SM86 : gPol.gfx12 ? PACO_GFX12 : gPol.gfx11 ? PACO_GFX11 : gPol.gfx10_1 ? PACO_GFX10_1 : gPol.gfx10 ? PACO_GFX10 : PACO_GFX8);
     gPol.apertureBytes = size;
     gPol.vramBytes = info[1];

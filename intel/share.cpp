@@ -13,21 +13,37 @@ const Engine &render(Guc &guc) {
         if (e.kind == 0) return e;
     fail("the card has no render engine");
 }
-Space all_of(Guc &guc, uint64_t bytes) {
+Space all_of(Guc &guc, uint64_t bytes, const HostWindow &host) {
     Space s(guc);
     s.map(Shared::kAddress, 0, bytes, Space::kCached);
+    if (host.bytes && host.address + host.bytes > Shared::kAddress) fail("the host's memory is at 0x%llx, where VRAM is", (unsigned long long)host.address);
+    if (host.bytes) s.map(host.address, host.address, host.bytes, Space::kHost);
     return s;
 }
 } // namespace
 
-Shared::Shared(Guc &guc, const Details &details)
-    : guc_(guc), usable_(details.usable & ~(kLarge - 1)), space_(all_of(guc, usable_)), queue_(guc, render(guc), 1, space_) {
+Shared::Shared(Guc &guc, const Details &details, const HostWindow &host)
+    : guc_(guc), usable_(details.usable & ~(kLarge - 1)), space_(all_of(guc, usable_, host)), queue_(guc, render(guc), 1, space_) {
     if (Guc::kVram + guc.size() > kClients || usable_ <= kClients + kTop) fail("no room for programs in VRAM");
     for (uint32_t i = 0; i < 4096; i += 4) guc.bus().set_vram32(usable_ - kTop + (64 << 10) + i, 0);
-    const uint32_t empty = guc.take(4096);
-    guc.set_word(empty, 0xau << 23); // MI_BATCH_BUFFER_END
-    queue_.submit(kAddress + Guc::kVram + empty);
+    constexpr uint32_t kRead = 2048, kWritten = 64, kFromCpu = 0x5ca1ab1e, kFromCard = 0xb0a710ad;
+    const uint32_t first = guc.take(4096 + Queue::kAhead);
+    const uint64_t copy = kAddress + Guc::kVram + first + kRead, written = host.address + kWritten;
+    std::vector<uint32_t> w;
+    if (host.bytes) {
+        host.cpu[0] = kFromCpu;
+        host.cpu[kWritten / 4] = 0;
+        w = {0x20u << 23 | 2, uint32_t(written), uint32_t(written >> 32), kFromCard,                                             // MI_STORE_DATA_IMM
+             0x2eu << 23 | 3, uint32_t(copy), uint32_t(copy >> 32), uint32_t(host.address), uint32_t(host.address >> 32)}; // MI_COPY_MEM_MEM
+    }
+    w.push_back(0xau << 23); // MI_BATCH_BUFFER_END
+    for (uint32_t i = 0; i < w.size(); i++) guc.set_word(first + i * 4, w[i]);
+    queue_.submit(kAddress + Guc::kVram + first);
     queue_.wait(1000000);
+    if (!host.bytes) return;
+    if (guc.word(first + kRead) != kFromCpu) fail("the card read 0x%08x from the host's memory, not 0x%08x", guc.word(first + kRead), kFromCpu);
+    for (const uint64_t begin = guc.bus().now_us(); host.cpu[kWritten / 4] != kFromCard;) // it can come after the fence in VRAM
+        if (guc.bus().now_us() - begin > 10000) fail("what the card wrote to the host's memory didn't arrive");
 }
 
 Shared::Handoff Shared::handoff() {

@@ -58,6 +58,17 @@ public:
     }
     uint64_t vram_size() const { return vramSize_; }
 
+    HostWindow host() { // none if the kernel has none, or one in pieces
+        uint64_t at[3] = {};
+        uint32_t n = 2;
+        HostWindow w;
+        if (IOConnectCallScalarMethod(connection_, WF_SEL_HOST, nullptr, 0, at, &n) != KERN_SUCCESS || n != 2 || !at[1] || (at[0] | at[1]) & 0xfff) return w;
+        mach_vm_address_t address = 0;
+        mach_vm_size_t size = 0;
+        if (IOConnectMapMemory64(connection_, WF_MAP_HOST_WINDOW, mach_task_self(), &address, &size, kIOMapAnywhere) != KERN_SUCCESS || size < 4096) return w;
+        w.address = at[0], w.bytes = at[1], w.cpu = reinterpret_cast<volatile uint32_t *>(address);
+        return w;
+    }
     void hand_off(const Shared::Handoff &in) {
         const kern_return_t error = IOConnectCallScalarMethod(connection_, WF_SEL_HANDOFF, in.data(), uint32_t(in.size()), nullptr, nullptr);
         if (error != KERN_SUCCESS) fail("the kernel doesn't take the card (0x%x): is its Windfall new enough?", unsigned(error));

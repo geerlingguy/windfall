@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
+#include <optional>
 #include <time.h>
 #ifdef WINDFALL_MALUM
 #include "malum_iokit.h"
@@ -216,7 +217,7 @@ int jobs(const char *path, bool shaders) {
     const Identity id = identify(bus);
     const Details d = details(bus, id);
     Guc guc(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work);
-    bus.open_vram(Guc::kVram + guc.size());
+    bus.open_vram(d.usable); // as programs on macOS see it
     for (int run = 1; run <= 2; run++) {
         printf("start %d...\n", run);
         fflush(stdout);
@@ -257,11 +258,24 @@ int serve(const char *path) {
     Guc guc(bus, id, d, file, bus.id, bus.revision, Guc::Mode::Work);
     bus.open_vram(Guc::kVram + guc.size());
     guc.start();
+    HostWindow host = bus.host();
+    std::optional<Shared> queue;
+    try {
+        queue.emplace(guc, d, host);
+    } catch (const Error &e) {
+        if (!host.bytes) throw;
+        printf("without the host's memory: %s\n", e.what());
+        guc.stop(); // the GuC doesn't go on with a queue that failed
+        guc.start();
+        host = {};
+        queue.emplace(guc, d);
+    }
     const Clocks clocks(guc);
     std::string error;
     {
-        Shared shared(guc, d);
-        const Shared::Handoff h = shared.handoff();
+        Shared &shared = *queue;
+        Shared::Handoff h = shared.handoff();
+        if (!host.bytes) h[11] = bus.host().bytes; // nothing of it for programs
         bus.hand_off(h);
         const char *name = model(bus.id);
         printf("macOS has the %s: %" PRIu64 " MiB of VRAM for programs, %u to %u MHz\n", name ? name : "card", h[7] >> 20, clocks.lowest, clocks.highest);
@@ -278,6 +292,7 @@ int serve(const char *path) {
         shared.returned();
         if (error.empty()) bus.delay_us(100000); // for the last job. If that isn't enough, the stop below resets the graphics part
     }
+    queue.reset();
     guc.stop();
     if (!error.empty()) fail("%s", error.c_str());
     printf("stopped\n");

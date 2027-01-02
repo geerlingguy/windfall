@@ -15,6 +15,7 @@ public:
     void map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache = kUncached);
     uint64_t root() const; // what a context takes
     static constexpr uint32_t kCached = 0, kUncached = 3; // entries of the card's table of cache settings (xe2_pat_table)
+    static constexpr uint32_t kHost = 5; // for the machine's own memory, where `vram` is then its bus address: reads and writes see what the CPU's caches hold
 
 private:
     Guc &guc_;

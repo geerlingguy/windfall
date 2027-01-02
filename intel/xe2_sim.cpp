@@ -502,6 +502,8 @@ struct WorkCard final : GucCard {
         }
     }
     uint64_t root = 0;
+    static constexpr uint64_t kHostAddress = 0xa4800000;
+    uint32_t host[2048] = {}; // the start of a window of 2 MiB and 4 KiB
     uint32_t *job(uint64_t address) { // through the page table
         uint64_t table = root;
         for (int level = 4; level >= 0; level--) {
@@ -510,6 +512,11 @@ struct WorkCard final : GucCard {
             const uint64_t v = uint64_t(word(at + 4)) << 32 | word(at);
             if (!v) return nullptr;
             if (level == 0 || (level == 1 && v & 128)) {
+                if (!(v & 1 << 11)) { // the host's: an uncached page that snoops
+                    check((v & 0xc1b) == 0xb && v >> 61 == 0 && v & (level ? 1 << 12 : 1 << 7), "a page of the host's");
+                    const uint64_t mask = level ? 0x1fffff : 0xfff, to = (v & 0xffffffffff000ull & ~mask) + (address & mask & ~3ull);
+                    return to == address && to >= kHostAddress && to < kHostAddress + sizeof host ? &host[(to - kHostAddress) / 4] : nullptr;
+                }
                 check((v & 0xc03) == 0xc03 && ((v & 0x18) == 0x18 || !(v & 0x18)), "a page");
                 const uint64_t mask = level ? 0x1fffff : 0xfff;
                 return &word((v & 0xffffffffff000ull & ~mask) + (address & mask & ~3ull));
@@ -755,6 +762,11 @@ struct WorkCard final : GucCard {
                 uint32_t *cell = trouble == NotMapped ? nullptr : job(to);
                 if (!cell) return false;
                 *cell = trouble == WrongNumber ? ~v : v;
+            } else if (w == 0x17000003) {
+                const uint64_t low = next(), to = uint64_t(next()) << 32 | low, from = next();
+                uint32_t *d = job(to), *s = job(uint64_t(next()) << 32 | from);
+                check(d && s, "a copy's memory");
+                *d = *s;
             } else if (w == 0x50800008) {
                 check(c.kind == 3, "a copy on another engine");
                 const uint32_t d1 = next(), d2 = next(), d3 = next();
@@ -816,6 +828,15 @@ static void work_tests(const std::vector<uint8_t> &file) {
             const int before = card.jobs;
             test_shared(guc, d);
             check(card.jobs - before == 701, "the kernel's jobs");
+            {
+                const Shared shared(guc, d, {WorkCard::kHostAddress, (2 << 20) + 4096, card.host});
+                check(card.job(WorkCard::kHostAddress + 64) == &card.host[16] && !card.job(WorkCard::kHostAddress + (4 << 20)), "the host's window");
+            }
+            {
+                uint32_t other[32];
+                card.host[0] = 0;
+                refuses("from the host's memory", [&] { const Shared shared(guc, d, {WorkCard::kHostAddress, 4096, other}); });
+            }
             guc.stop();
             check(!card.running && card.ggtt.empty() && card.resets >= 3, "the stop");
             refuses("aren't open", [&] { guc.tell({0x1000, 1}); });

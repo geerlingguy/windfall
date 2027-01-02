@@ -356,7 +356,7 @@ void Space::map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache)
         }
         const uint32_t at = entry(table, address >> (large ? 21 : 12));
         if (guc_.word(at)) fail("0x%llx is mapped already", (unsigned long long)address);
-        uint64_t v = vram | kPresent | kInVram | kAtomics | (cache & 3) << 3 | (large ? kLarge | uint64_t(cache >> 2 & 1) << 12 : uint64_t(cache >> 2 & 1) << 7);
+        uint64_t v = vram | kPresent | (cache == kHost ? 0 : kInVram | kAtomics) | (cache & 3) << 3 | (large ? kLarge | uint64_t(cache >> 2 & 1) << 12 : uint64_t(cache >> 2 & 1) << 7);
         v |= uint64_t(cache >> 3 & 1) << 62 | uint64_t(cache >> 4) << 61; // XELPG_PPGTT_PTE_PAT3, XE2_PPGTT_PTE_PAT4
         guc_.set_word(at + 4, uint32_t(v >> 32));
         guc_.set_word(at, uint32_t(v));
