@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// The HD Audio controller on an AMD or Nvidia card's second PCI function, for stereo sound at 48 kHz over HDMI and DisplayPort.
+// The HD Audio controller on an AMD, Nvidia or Intel card's other PCI function, for stereo sound at 48 kHz over HDMI and DisplayPort.
 // From the Intel High Definition Audio Specification 1.0a. The AMD verbs (0x77x, 0x78x, 0xf8x) are facts from the
 // comments and constants of Linux's atihdmi.c; none of its code (GPL) is here. An Nvidia codec takes the specification's own
-// verbs for HDMI (7.3.3.33 to 7.3.3.41).
+// verbs for HDMI (7.3.3.33 to 7.3.3.41). An Intel codec takes those too, but hides outputs until its own verb (0x781 and 0xf81, a
+// fact from Linux's intelhdmi.c) shows them, and never gets the monitor's ELD: whoever runs the display knows the name.
 // No operating system calls: sound_mac.cpp runs it on macOS, and hda_sim.cpp against a simulated controller.
 #include <cstdint>
 #include <cstdio>
@@ -53,14 +54,15 @@ public:
         for (unsigned i = 0; i < count; ++i) {
             const uint32_t sense = verb(outputs[i].pin, 0xf09, 0);
             if (gone) return -1;
-            if (sense >> 31 && (amd || sense >> 30 & 1)) return int(i); // Nvidia: with its ELD, or it has no sound
+            if (sense >> 31 && (maker != kNvidia || sense >> 30 & 1)) return int(i); // Nvidia: with its ELD, or it has no sound
         }
         return -1;
     }
     // Its name, as the display engine was told. `out` has 19 bytes.
     void name(int output, char *out) {
         const uint32_t pin = outputs[output].pin;
-        if (!amd) {
+        if (maker == kIntel) return void(out[0] = 0);
+        if (maker == kNvidia) {
             const uint32_t length = eld(pin, 4) & 31;
             uint32_t i = 0;
             for (; i < length && i < 18; ++i) {
@@ -83,13 +85,15 @@ public:
 
     // Whether it is on DisplayPort, where the codec says so (Nvidia).
     void port(int output, bool &dp) {
-        if (!amd) dp = (eld(outputs[output].pin, 5) >> 2 & 3) == 1;
+        if (maker == kNvidia) dp = (eld(outputs[output].pin, 5) >> 2 & 3) == 1;
     }
+    uint32_t pin(int output) const { return outputs[output].pin; }
 
-    // Plays the ring over and over, from its start.
-    bool start(int output) {
+    // Plays the ring over and over, from its start. dp: on DisplayPort, for a codec that doesn't say so.
+    bool start(int output, bool dp = false) {
         const Output &o = outputs[output];
         stop();
+        displayPort = dp;
         w8(stream, r8(stream) | 1); // SRST
         if (!wait([&] { return r8(stream) & 1; })) return fail("the sound stream does not reset");
         w8(stream, r8(stream) & ~1);
@@ -101,9 +105,9 @@ public:
         }
         bus.clean(bus.ram, kRingBytes + 16 * kParts);
         w8(stream + 3, 0x1c);                   // SDSTS: clear what is left
-        const uint32_t lines = amd || !(parameter(outputs[output].converter, 9) & 0x20) ? 0 : r16(kGcap) >> 1 & 3; // how many wires carry it, as Linux does
+        const uint32_t lines = maker != kNvidia || !(parameter(outputs[output].converter, 9) & 0x20) ? 0 : r16(kGcap) >> 1 & 3; // how many wires carry it, as Linux does
         w8(stream + 2, kTag << 4 | lines);
-        if (!amd) verb(outputs[output].converter, 0x724, lines); // the converter's end
+        if (maker == kNvidia) verb(outputs[output].converter, 0x724, lines); // the converter's end
         w32(stream + 8, kRingBytes);            // SDCBL
         w16(stream + 12, kParts - 1);           // SDLVI
         w16(stream + 18, kFormat);              // SDFMT
@@ -153,7 +157,8 @@ private:
     uint32_t codec = 0, stream = 0x80, count = 0, asked = 0;
     Output outputs[8] = {};
     const Output *playing = nullptr;
-    bool gone = false, amd = true;
+    enum { kAmd, kNvidia, kIntel } maker = kAmd;
+    bool gone = false, displayPort = false;
 
     uint8_t r8(uint32_t r) const { return bus.regs[r]; }
     uint16_t r16(uint32_t r) const { return *reinterpret_cast<volatile uint16_t *>(bus.regs + r); }
@@ -172,12 +177,17 @@ private:
 
     void connect(const Output &o) {
         verb(o.pin, 0x705, 0), verb(o.converter, 0x705, 0);    // power: D0
+        if (maker == kIntel) {
+            verb(o.pin, 0x735, 0);                             // the first of the pin's devices, which is the only one without a hub
+            for (uint32_t i = 0; i < count; ++i)               // one converter plays on every pin that has it
+                if (outputs[i].pin != o.pin) verb(outputs[i].pin, 0x701, o.choice ? 0 : 1);
+        }
         verb(o.pin, 0x701, o.choice);                          // which converter
         verb(o.converter, 0x2, kFormat);
         verb(o.converter, 0x70d, 1);                           // digital
-        if (amd) verb(o.converter, 0x706, kTag << 4);
+        if (maker == kAmd) verb(o.converter, 0x706, kTag << 4);
         if (o.amplifier) verb(o.pin, 0x3, 0xb000);             // not muted
-        if (!amd) {
+        if (maker != kAmd) {
             infoframe(o);
             verb(o.pin, 0x707, 0x40);
             verb(o.converter, 0x706, kTag << 4); // last, as Linux does
@@ -193,16 +203,18 @@ private:
         const uint32_t v = verb(pin, 0xf2f, at);
         return v >> 31 ? v & 0xff : 0;
     }
-    // CTA-861's for sound, which the monitor needs: stereo, front left and right. DisplayPort's header has no sum, but these cards
+    // CTA-861's for sound, which the monitor needs: stereo, front left and right. DisplayPort's header has no sum, but Nvidia's cards
     // want one there too, as for HDMI (Linux: nv_dp_workaround)
     void infoframe(const Output &o) {
-        const bool dp = (eld(o.pin, 5) >> 2 & 3) == 1;
+        bool dp = displayPort;
+        if (maker == kNvidia) dp = (eld(o.pin, 5) >> 2 & 3) == 1;
         const uint8_t hdmi[14] = {0x84, 1, 10, 0x70, 1}, port[14] = {0x84, 0x1b, 0x11 << 2, 0x1c, 1}; // the fourth: the sum of all is 0
+        const uint8_t plain[14] = {0x84, 0x1b, 0x11 << 2, 1};
         verb(o.converter, 0x72d, 1);                           // two channels
         verb(o.pin, 0x734, 0x00), verb(o.pin, 0x734, 0x11);    // each in its own place
         verb(o.pin, 0x730, 0);                                 // the first packet, from its first byte on
         verb(o.pin, 0x732, 0);                                 // not sent while it changes
-        for (uint32_t i = 0; i < sizeof hdmi; ++i) verb(o.pin, 0x731, dp ? port[i] : hdmi[i]);
+        for (uint32_t i = 0; i < sizeof hdmi; ++i) verb(o.pin, 0x731, !dp ? hdmi[i] : maker == kNvidia ? port[i] : plain[i]);
         verb(o.pin, 0x730, 0);
         verb(o.pin, 0x732, 0xc0);                              // with every frame
     }
@@ -254,7 +266,9 @@ private:
 
     bool find_outputs() {
         count = 0;
-        amd = parameter(0, 0) >> 16 == 0x1002;
+        const uint32_t vendor = parameter(0, 0) >> 16;
+        maker = vendor == 0x1002 ? kAmd : vendor == 0x8086 ? kIntel : kNvidia;
+        if (maker == kIntel) verb(2, 0x781, (verb(2, 0xf81, 0) & 0xff) | 3); // all pins and converters, as for DisplayPort 1.2
         const uint32_t groups = parameter(0, 4);
         for (uint32_t g = groups >> 16 & 0xff, end = g + (groups & 0xff); g < end && !gone; ++g) {
             if ((parameter(g, 5) & 0x7f) != 1) continue; // an audio function group

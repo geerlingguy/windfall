@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Looks at an Intel Arc B-series card on the machine's Linux. As root. No macOS.
-# Usage: intel/test-linux.sh record|details|outputs|picture|start|jobs|shaders|lend|restore OUTDIR
+# Usage: intel/test-linux.sh record|details|outputs|picture|sound|start|jobs|shaders|lend|restore OUTDIR
 #   record   changes nothing: PCI state, BARs, IOMMU, what Linux's own xe driver says, and `windfall-intel identify`
 #   details  takes the card off its driver and runs `windfall-intel details`. The card has no driver afterwards
 #   outputs  the same, but the monitors that the display engine finds
 #   picture  a test picture on all of them for PICTURE="20" seconds (or "20 1920x1080@60")
+#   sound    the same, and a quiet tone for the first of them that plays sound. Takes the card's HD Audio function off its driver too
 #   start    the same, then starts the card's GuC firmware twice, with the file from Linux's own firmware folder (or GUC=FILE)
 #   jobs     the same start, and small jobs on every engine
 #   shaders  the same jobs, and small compute shaders
@@ -16,7 +17,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-} out=${2:-}
-[[ "$command" =~ ^(record|details|outputs|picture|start|jobs|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,15p "$0" >&2; exit 2; }
+[[ "$command" =~ ^(record|details|outputs|picture|sound|start|jobs|shaders|lend|restore)$ && -n "$out" ]] || { sed -n 4,17p "$0" >&2; exit 2; }
 [[ $EUID = 0 ]] || { echo "run it as root" >&2; exit 1; }
 mkdir -p "$out"
 exec > >(tee -a "$out/$command.log") 2>&1
@@ -55,9 +56,9 @@ case $command in
     if [[ "$(cat "$dev/enable")" = 0 ]]; then say "the card isn't enabled and stays so: no identify"
     else "$out/windfall-intel" identify || say "identify ended with $?"; fi
     ;;
-  details | outputs | picture | start | jobs | shaders | lend)
+  details | outputs | picture | sound | start | jobs | shaders | lend)
     arguments=("$command")
-    if [[ $command = picture ]]; then read -ra arguments <<<"picture ${PICTURE:-20}"; fi
+    if [[ $command =~ ^(picture|sound)$ ]]; then read -ra arguments <<<"$command ${PICTURE:-20}"; fi
     firmware=$([[ $command =~ ^(start|jobs|shaders|lend)$ ]] && echo 1 || true)
     if [[ -n $firmware ]]; then
       file=${GUC:-}
@@ -84,6 +85,26 @@ case $command in
     echo on >"$dev/power/control" # without a driver Linux may put it to sleep
     was=$(cat "$dev/enable")
     if [[ "$was" = 0 ]]; then echo 1 >"$dev/enable"; fi
+    if [[ $command = sound ]]; then
+      # The card's switch has the graphics part behind one port and the sound behind another
+      switch=$(dirname "$(dirname "$(readlink -f "$dev")")") sound=
+      for d in "$switch"/*/*; do
+        if [[ -e "$d/class" && "$(cat "$d/class")" = 0x0403* ]]; then sound=$d; fi
+      done
+      [[ -n "$sound" ]] || { echo "the card has no HD Audio function"; exit 1; }
+      say "sound $(basename "$sound"), driver $(driver "$sound"), IOMMU $(cat "$sound/iommu_group/type" 2>/dev/null || echo none)"
+      if [[ -e "$sound/driver" ]]; then basename "$sound" >"$sound/driver/unbind"; fi
+      echo on >"$sound/power/control"
+      if [[ "$(cat "$sound/enable")" = 0 ]]; then echo 1 >"$sound/enable"; fi
+      path=$sound
+      while [[ "$(basename "$path")" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; do
+        setpci -s "$(basename "$path")" COMMAND=6:6 # memory and bus mastering, also in the bridges
+        path=$(dirname "$path")
+      done
+      if [[ "$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages)" = 0 ]]; then echo 4 >/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages; fi
+      WINDFALL_SOUND_PCI=$(basename "$sound")
+      export WINDFALL_SOUND_PCI
+    fi
     rc=0
     seconds=120
     if [[ $command = lend ]]; then seconds=${LEND:-600}; fi

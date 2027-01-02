@@ -3819,9 +3819,10 @@ int run_vega10(const Device &dev, atom::Context *ctx, const std::string &cmd, co
 // starts it again only after a failure) on a card whose display code has no sound.
 int play_sound() {
 #if defined(__APPLE__)
-    const auto nvidia_runs = [] { return bool(kernel_caps() & WF_CAP_NVIDIA); };
-    while (!gpu_running() && !nvidia_runs()) sleep(2); // before the first look at the card: gfx-init may be posting it
-    const bool nvidia = nvidia_runs();
+    const auto others = [] { return kernel_caps() & (WF_CAP_NVIDIA | WF_CAP_INTEL); };
+    while (!gpu_running() && !others()) sleep(2); // before the first look at the card: gfx-init may be posting it
+    const uint32_t other = others();
+    const bool nvidia = other, intel = other & WF_CAP_INTEL;
     static Device dev;
     if (!nvidia) open_hardware(dev);
     const bool navi22 = windfall::amdgpu::is_navi22(dev.deviceId), navi48 = windfall::amdgpu::is_navi48(dev.deviceId);
@@ -3867,8 +3868,16 @@ int play_sound() {
     card.ram = map(accel, uint32_t(WF_MAP_HOSTALLOC + ram[1]), "the sound's memory");
     card.bus = ram[0];
 #endif
-    if (nvidia) { // windfall-nvidia tells the codec which monitor there is
-        card.connected = [](void *, bool &) { return bool(kernel_caps() & WF_CAP_NVIDIA); };
+    if (nvidia) { // windfall-nvidia tells the codec which monitor there is; windfall-intel can only tell it that there is one
+        card.connected = [](void *, bool &) { return bool(kernel_caps() & (WF_CAP_NVIDIA | WF_CAP_INTEL)); };
+        if (intel) card.monitor = [](void *, uint32_t pin, char *name, bool &dp) {
+            FILE *f = fopen(WINDFALL_INTEL_SOUNDS, "r");
+            unsigned at = 0, port = 0;
+            char text[19];
+            while (f && fscanf(f, "%u %u %18[^\n]", &at, &port, text) == 3)
+                if (at == pin) memcpy(name, text, sizeof text), dp = port;
+            if (f) fclose(f);
+        };
         run_sound(card);
     }
     static windfall::amdgpu::Bus bus = navi_bus(dev);

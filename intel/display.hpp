@@ -46,6 +46,8 @@ public:
     void standby(const Output &output); // after hide()
     bool lost(const Output &output);    // a DisplayPort monitor is there, but receives no link
     DpLink link(uint32_t head) const { return heads_[head].link; }
+    bool sound(uint32_t head) const { return heads_[head].sound; } // its monitor plays sound, and the card's codec knows that it is there
+    std::string sounds() const; // for each of those a line: the codec's pin, 1 for DisplayPort, the monitor's name
     uint32_t line(uint32_t head);       // that the head sends now
     uint32_t frames(uint32_t head);     // that it has sent
     std::string describe(uint32_t head); // registers, for a test's log
@@ -57,12 +59,13 @@ private:
     };
     struct Head {
         int port = -1;
-        bool hdmi = false, powered = false;
+        bool hdmi = false, powered = false, sound = false;
         DpLink link;
         uint64_t image = 0;
         uint32_t armed = 0; // PLANE_SURF
         uint32_t cursor = 0;
         uint32_t present = ~0u;
+        std::string monitor;
     };
     void update(uint32_t reg, uint32_t clear, uint32_t set);
     bool wait(uint32_t reg, uint32_t mask, uint32_t want, uint32_t us);
@@ -98,6 +101,9 @@ private:
     void timings(const Mode &mode, const Picture &picture, uint32_t head);
     void watermarks(const Mode &mode, const Picture &picture, uint32_t head);
     void packets(const Mode &mode, uint32_t head);
+    void frame(uint32_t head);
+    void begin_sound(const Mode &mode, uint32_t head);
+    void end_sound(uint32_t head);
     void adapter_output(uint32_t port, bool on);
     void scrambling(uint32_t port, bool on);
     uint32_t ggtt(uint64_t vram) const;

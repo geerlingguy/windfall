@@ -191,4 +191,15 @@ void display_tests() {
     d.show(all[0], dp, big, 2); // and again, on another head. The transmitter's other set of values is used
     check(card.regs[0x7227c] == (512u | 991u << 16), "the third head's part of the buffer");
     d.stop();
+    check(d.sounds().empty() && !(card.regs[0x650c0] & 0x4444), "no sound for monitors without");
+    auto loud = all; // and with sound
+    loud[0].monitor.pcm = loud[1].monitor.pcm = 4;
+    d.show(loud[1], hdmi, small, 0);
+    d.show(loud[0], dp, big, 1);
+    check(card.regs[0x650c0] == 0x44 && card.regs[0x65000] == 9u << 16 && card.regs[0x65100] == 1u << 29 && card.regs[0x65ef0] == 1u << 25 && card.regs[0x65f1c] == 1u << 18, "sound on both");
+    check(d.sounds().starts_with("10 0 ") && d.sounds().find("\n4 1 ") != std::string::npos, "the codec's nodes");
+    d.hide(0);
+    check(card.regs[0x650c0] == 0x40 && card.regs[0x65f1c] && d.sounds().starts_with("4 1 "), "sound on one");
+    d.stop();
+    check(!card.regs[0x650c0] && !card.regs[0x65f1c] && card.regs[0x65ea0] == (1u << 31 | 60) && card.regs[0x65ea4] == 1632, "no sound at the end");
 }

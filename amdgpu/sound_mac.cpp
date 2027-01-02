@@ -92,7 +92,10 @@ private:
         bool now = false;
         char text[19] = {};
         int found = -1;
-        if (card.connected(card.cookie, now) && (found = hda.monitor()) >= 0) hda.name(found, text), hda.port(found, now);
+        if (card.connected(card.cookie, now) && (found = hda.monitor()) >= 0) {
+            hda.name(found, text), hda.port(found, now);
+            if (card.monitor) card.monitor(card.cookie, hda.pin(found), text, now);
+        }
         if (hda.lost()) {
             stop(), leave(), open = false, wait = 5;
             return;
@@ -174,7 +177,7 @@ private:
         if (name.empty() || !open) return false;
         memset(shared->ring, 0, sizeof shared->ring);
         memset(const_cast<int16_t *>(hda.ring()), 0, windfall::Hda::kRingBytes);
-        if (!hda.start(output)) return false;
+        if (!hda.start(output, dp)) return false;
         clock.start(*shared, ticks, mach_absolute_time());
         run = true;
         threaded = !pthread_create(&thread, nullptr, [](void *self) -> void * { return static_cast<Sound *>(self)->copy(), nullptr; }, this);

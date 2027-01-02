@@ -17,6 +17,9 @@
 //                   the same, then shows a test picture on every monitor, with its preferred mode or this one: bars, a gray ramp, a
 //                   white frame, and one small square for the first monitor, two for the second. It moves the pointer, and
 //                   changes to a second picture with the bars the other way around and back each second. Writes to VRAM
+//   sound SECONDS [WIDTHxHEIGHT[@HZ]]
+//                   Linux: the same as picture, with a quiet tone for one of the monitors. WINDFALL_SOUND_PCI is the address of the
+//                   card's HD Audio function, which has no driver either
 //   serve GUC.bin [any [WIDTHxHEIGHT[@HZ]]]
 //                   macOS: starts the GuC and gives the card to the kernel, for Metal, until Ctrl-C or SIGTERM. With any, each
 //                   monitor on the card also gets a desktop
@@ -41,10 +44,12 @@
 #include "malum_iokit.h"
 #include "kext_bus.hpp"
 #include "../displays/kernel_host.hpp"
+#include "../amdgpu/sound_mac.hpp"
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "sound_linux.hpp"
 #endif
 
 using namespace windfall::intel;
@@ -274,7 +279,7 @@ void draw_test(Bus &bus, const Display::Picture &p, uint32_t number, bool other)
         }
 }
 
-int pictures(double seconds, const char *want) {
+int pictures(double seconds, const char *want, [[maybe_unused]] bool sound = false) {
     unsigned width = 0, height = 0, hz = 0;
     if (want && sscanf(want, "%ux%u@%u", &width, &height, &hz) < 2) fail("%s is no mode, such as 1920x1080@60", want);
     CardBus bus(true);
@@ -341,6 +346,15 @@ int pictures(double seconds, const char *want) {
         printf("head %u: %.2f frames a second, line %u, %s\n", s.head, double(display.frames(s.head) - before) * 1e6 / double(bus.now_us() - begin), display.line(s.head), display.describe(s.head).c_str());
         fflush(stdout);
     }
+#ifndef WINDFALL_MALUM
+    std::unique_ptr<Tone> tone;
+    if (sound) {
+        printf("with sound:\n%s", display.sounds().c_str());
+        tone = std::make_unique<Tone>();
+        tone->start(display.sounds());
+        fflush(stdout);
+    }
+#endif
     const uint64_t begin = bus.now_us();
     for (uint32_t tick = 1; double(bus.now_us() - begin) < seconds * 1e6; tick++) {
         bus.delay_us(10000);
@@ -351,6 +365,9 @@ int pictures(double seconds, const char *want) {
         }
     }
     for (const auto &s : shown) printf("head %u: %u changes of the picture, %u not taken; %s\n", s.head, s.flips, s.late, display.describe(s.head).c_str());
+#ifndef WINDFALL_MALUM
+    if (tone && !tone->end()) failed++;
+#endif
     display.stop();
     printf("%s: %zu of %zu monitors had a picture\n", failed || shown.empty() ? "FAIL" : "PASS", shown.size(), shown.size() + failed);
     return failed || shown.empty();
@@ -399,10 +416,12 @@ public:
     }
     bool tick() { // about once a millisecond
         attempt("later", [&] { desktop_->tick(); });
+        if (++ticks_ % 64 == 0) tell_sounds(desktop_ ? display_.sounds() : "");
         return desktop_ != nullptr;
     }
     void end() { // before the kernel gives the card back
         attempt("at the end", [&] { desktop_->end(), display_.stop(); });
+        tell_sounds("");
         for (uint32_t i = 0; i < 1000 && desktop_ && !std::all_of(copiers_.begin(), copiers_.end(), [](Copier *c) { return c->done(); }); i++) bus_.delay_us(1000);
     }
     void taken_back() {
@@ -411,6 +430,15 @@ public:
     }
 
 private:
+    void tell_sounds(const std::string &now) { // to `windfall-amdgpu audio`, another process
+        if (now == sounds_) return;
+        sounds_ = now;
+        const char *const half = WINDFALL_INTEL_SOUNDS ".new";
+        FILE *f = fopen(half, "w");
+        if (!f) return;
+        fputs(now.c_str(), f);
+        if (fclose(f) || rename(half, WINDFALL_INTEL_SOUNDS)) unlink(half);
+    }
     template <class F> void attempt(const char *what, F f) {
         try {
             if (desktop_ || !strcmp(what, "start")) f();
@@ -426,6 +454,8 @@ private:
     Heads heads_;
     windfall::displays::KernelHost kernel_;
     uint64_t kept_ = 0;
+    uint32_t ticks_ = 0;
+    std::string sounds_;
     std::vector<Copier *> copiers_; // the desktop's
     std::unique_ptr<windfall::displays::Desktop> desktop_, broken_;
 };
@@ -570,10 +600,11 @@ int main(int argc, char **argv) {
 #ifdef WINDFALL_MALUM
         if (argc >= 3 && argc <= 5 && command == "serve" && (argc == 3 || !strcmp(argv[3], "any"))) return serve(argv[2], argc > 3, argc > 4 ? argv[4] : nullptr);
 #else
+        if ((argc == 3 || argc == 4) && command == "sound") return pictures(atof(argv[2]), argc == 4 ? argv[3] : nullptr, true);
         if (argc == 4 && command == "lend") return lend(argv[2], argv[3]);
 #endif
         if (argc == 3 && command == "check") return check(argv[2]);
-        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address, and has lend GUC.bin FILE for serve\n");
+        fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address, and has sound SECONDS [MODE], and lend GUC.bin FILE for serve\n");
         return 2;
     } catch (const Error &e) {
         fflush(stdout);

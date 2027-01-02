@@ -17,6 +17,9 @@ constexpr uint32_t SOUTH_CHICKEN1 = 0xc2000, SDEISR = 0xc4000, SHOTPLUG_CTL_DDI 
 constexpr uint32_t kDbufSlices[] = {0x45008, 0x44fe8, 0x44300, 0x44304}; // DBUF_CTL_S
 constexpr uint32_t GMBUS0 = 0xc5100, GMBUS1 = 0xc5104, GMBUS2 = 0xc5108, GMBUS3 = 0xc510c, GMBUS4 = 0xc5110;
 constexpr uint32_t PRIMARY_SPI_TRIGGER = 0x102040, PRIMARY_SPI_ADDRESS = 0x102080, PRIMARY_SPI_REGIONID = 0x102084, SPI_STATIC_REGIONS = 0x102090, OROM_OFFSET = 0x1020c0;
+// Of the sound codec: its functions are behind a PCI device of its own, but the display engine tells it which heads have a listener
+constexpr uint32_t AUD_PIN_BUF_CTL = 0x48414, AUD_PIN_ELD_CP_VLD = 0x650c0, AUD_TS_CDCLK_M = 0x65ea0, AUD_TS_CDCLK_N = 0x65ea4, AUD_CONFIG_BE = 0x65ef0, AUD_CHICKENBIT = 0x65f10;
+constexpr uint32_t AUD_CHICKENBIT_REG3 = 0x65f1c, AUD_CFG = 0x65000, AUD_M_CTS_ENABLE = 0x65028; // the last two: +0x100 for each head
 constexpr uint32_t kGgttEntries = 8 << 20, kPage = 4096;
 
 // Of a pipe or transcoder: +0x1000 for each
@@ -119,6 +122,14 @@ void Display::start() { // icl_display_core_init
     update(CHICKEN_MISC_2, 1u << 27, 1);
     power(1); // and the four pipes
     for (uint32_t head = 0; head < kHeads; head++) power(5 + head);
+    // The sound codec: intel_audio_cdclk_change_post and intel_audio_component_get_power. Its wake signal stays on, because
+    // the program that plays sound resets the controller whenever it likes
+    bus_.wr32(AUD_TS_CDCLK_N, kCdclk * 60 / 24000);
+    bus_.wr32(AUD_TS_CDCLK_M, kEnable | 60);
+    update(AUD_PIN_BUF_CTL, 0, kEnable);
+    update(AUD_CHICKENBIT, 1u << 15, 0);
+    bus_.delay_us(1000);
+    update(AUD_CHICKENBIT, 0, 1u << 15);
     if (!(bus_.rd32(CPU_VGACNTRL) & kEnable)) bus_.wr32(CPU_VGACNTRL, kEnable); // VGA_DISP_DISABLE
     read_table();
     for (uint32_t head = 0; head < kHeads; head++) { // whatever a driver before this one left on
@@ -605,6 +616,49 @@ void Display::adapter_output(uint32_t port, bool on) {
     printf("port %u: the adapter's output doesn't change\n", port);
 }
 
+void Display::frame(uint32_t head) { // waits for the next one
+    const uint32_t was = bus_.rd32(pipe(FRMCOUNT, head));
+    for (uint32_t i = 0; i < 50 && bus_.rd32(pipe(FRMCOUNT, head)) == was; i++) bus_.delay_us(1000);
+}
+
+void Display::begin_sound(const Mode &m, uint32_t head) { // hsw_audio_codec_enable
+    const uint32_t config = AUD_CFG + head * 0x100, presence = 4u << 4 * head;
+    if (!heads_[head].hdmi) update(AUD_CONFIG_BE, 0, 1u << (24 + head));
+    update(AUD_CHICKENBIT_REG3, 0, 1u << 18); // Wa_14020863754: else the blank part of a line may be too short for it
+    update(AUD_PIN_ELD_CP_VLD, 0, presence);
+    frame(head);
+    update(AUD_PIN_ELD_CP_VLD, 1u << 4 * head, 0); // there is no ELD in the card: windfall-amdgpu learns the monitor's name from us
+    if (heads_[head].hdmi) { // the time stamps come from the pixel clock
+        static constexpr uint32_t kClocks[] = {25175, 25200, 27000, 27027, 54000, 54054, 74176, 74250, 148352, 148500, 296703, 297000, 593407, 594000};
+        uint32_t which = 1;
+        for (uint32_t i = 0; i < std::size(kClocks); i++)
+            if (m.clock == kClocks[i]) which = i;
+        update(config, 1u << 29 | 1u << 28 | 15u << 16, which << 16);
+        update(AUD_M_CTS_ENABLE + head * 0x100, 3u << 20, 0);
+    } else {
+        update(config, 1u << 28 | 0xffu << 20 | 15u << 16 | 0xfffu << 4, 1u << 29);
+    }
+    heads_[head].sound = true;
+}
+void Display::end_sound(uint32_t head) { // hsw_audio_codec_disable
+    if (!std::exchange(heads_[head].sound, false)) return;
+    update(AUD_CFG + head * 0x100, 1u << 29 | 0xffu << 20 | 0xfffu << 4, 1u << 28 | (heads_[head].hdmi ? 0 : 1u << 29));
+    update(AUD_PIN_ELD_CP_VLD, 1u << 4 * head, 0);
+    frame(head), frame(head);
+    update(AUD_PIN_ELD_CP_VLD, 4u << 4 * head, 0);
+    bool any = false;
+    for (const Head &h : heads_) any |= h.sound;
+    if (!any) update(AUD_CHICKENBIT_REG3, 1u << 18, 0);
+}
+
+std::string Display::sounds() const {
+    static constexpr uint32_t kPins[] = {4, 6, 8, 10, 11, 12, 13}; // the codec's node for each `enum port`
+    std::string all;
+    for (const Head &h : heads_)
+        if (h.sound) all += std::to_string(kPins[ddi(uint32_t(h.port))]) + (h.hdmi ? " 0 " : " 1 ") + h.monitor + "\n";
+    return all;
+}
+
 void Display::show(const Output &o, const Mode &m, const Picture &p, uint32_t head) { // hsw_crtc_enable
     if (!o.can_send(m)) fail("%s can't send %ux%u at %.2f Hz to this monitor", o.name().c_str(), m.hdisplay, m.vdisplay, m.millihertz() / 1e3);
     if (p.width > m.hdisplay || p.height > m.vdisplay || p.pitch % 64 || p.width < 8 || p.height < 8) fail("a picture of %ux%u doesn't fit", p.width, p.height);
@@ -707,6 +761,8 @@ void Display::show(const Output &o, const Mode &m, const Picture &p, uint32_t he
     bus_.wr32(pipe(PLANE_SURF, head), h.armed = surface);
     bus_.wr32(pipe_imr(head), ~kEnable); // GEN8_PIPE_FIFO_UNDERRUN is noted for describe(), but nobody is interrupted
     bus_.wr32(pipe_imr(head) + 4, ~0u);
+    h.monitor = o.monitor.name;
+    if (o.monitor.pcm) begin_sound(m, head);
 }
 
 bool Display::flip(const Picture &p, uint32_t head) {
@@ -734,11 +790,11 @@ bool Display::pointer(bool on, int32_t x, int32_t y, uint32_t head) { // i9xx_cu
 void Display::hide(uint32_t head) { // hsw_crtc_disable, for the links intel_ddi_post_disable_dp and _hdmi
     Head &h = heads_[head];
     if (h.port < 0 && !(bus_.rd32(pipe(TRANSCONF, head)) & kEnable)) return;
+    end_sound(head);
     bus_.wr32(pipe(CURCNTR, head), 0), bus_.wr32(pipe(CURBASE, head), 0);
     bus_.wr32(pipe(PLANE_CTL, head), 0), bus_.wr32(pipe(PLANE_SURF, head), 0);
     if (bus_.rd32(pipe(TRANSCONF, head)) & kEnable) {
-        const uint32_t frame = bus_.rd32(pipe(FRMCOUNT, head)); // until the plane is off
-        for (uint32_t i = 0; i < 50 && bus_.rd32(pipe(FRMCOUNT, head)) == frame; i++) bus_.delay_us(1000);
+        frame(head); // until the plane is off
         update(pipe(TRANSCONF, head), kEnable, 0);
         if (!wait(pipe(TRANSCONF, head), 1u << 30, 0, 100000)) printf("head %u doesn't stop\n", head);
     }
