@@ -1,0 +1,24 @@
+Jay: lets a caller say how the registers are divided between 64-bit, 32-bit and 16-bit values (paco_intel.c, compile_best).
+Mesa's license (MIT).
+--- a/src/intel/compiler/jay/jay_partition.c
++++ b/src/intel/compiler/jay/jay_partition.c
+@@ -218,6 +218,9 @@
+    return limit;
+ }
+ 
++/* Windfall: how much of the heuristic below's share the 64-bit and the 16-bit registers get, for a caller that tries several */
++_Thread_local unsigned jay_stride_percent[2] = {100, 100};
++
+ /*
+  * Partition the register file for the entire shader.
+  *
+@@ -463,6 +466,9 @@
+       }
+    }
+ 
++   counts[JAY_STRIDE_8] = counts[JAY_STRIDE_8] * jay_stride_percent[0] / 100;
++   counts[JAY_STRIDE_2] = counts[JAY_STRIDE_2] * jay_stride_percent[1] / 100;
++
+    /* As above, but for non-split stride-4 GPRs this time: if the minimum vector
+     * length can't fit in any single existing block, we will need a new block
+     * for it.

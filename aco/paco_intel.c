@@ -280,6 +280,39 @@ out:
    return out->code ? code_bytes : 0;
 }
 
+extern _Thread_local unsigned jay_stride_percent[2]; /* mesa/patches/jay-partitions.patch */
+
+/* Jay keeps registers for 64-bit and 16-bit values apart from the others, and moves values between them when one kind is full.
+ * For our own kernels, which run for most of a language model's time, this tries three ways to divide them: the matrix product
+ * of Q4_K has 20% fewer instructions with the best of them. */
+static uint32_t
+compile_best(nir_shader *s, const char *kernel, bool print_nir, struct paco_kernel *out, char *err, size_t errlen)
+{
+   static const unsigned ways[][2] = {{50, 50}, {20, 50}};
+   nir_shader *again[ARRAY_SIZE(ways)];
+   const unsigned n = strstr(kernel, "_windfall") || getenv("WINDFALL_TRY") ? ARRAY_SIZE(ways) : 0;
+   const struct paco_kernel in = *out;
+   for (unsigned i = 0; i < n; i++)
+      again[i] = nir_shader_clone(NULL, s);
+   uint32_t bytes = compile(&g_jay, s, kernel, print_nir, out, err, errlen);
+   for (unsigned i = 0; i < n; i++) {
+      struct paco_kernel other = in;
+      char why[200];
+      memcpy(jay_stride_percent, ways[i], sizeof(ways[i]));
+      const uint32_t b = compile(&g_jay, again[i], kernel, false, &other, why, sizeof why);
+      jay_stride_percent[0] = jay_stride_percent[1] = 100;
+      if (b && (!bytes || other.h.scratch_bytes_per_wave < out->h.scratch_bytes_per_wave ||
+                (other.h.scratch_bytes_per_wave == out->h.scratch_bytes_per_wave && other.h.code_dw < out->h.code_dw))) {
+         free(out->code);
+         *out = other;
+         bytes = b;
+      } else {
+         free(other.code);
+      }
+   }
+   return bytes;
+}
+
 bool
 paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
                    size_t errlen)
@@ -287,7 +320,7 @@ paco_intel_compile(nir_shader *s, const char *kernel, bool print_nir, bool disas
    const int old = wanted();
    nir_shader *again = old < 0 ? nir_shader_clone(NULL, s) : NULL;
    struct paco_kernel second = *out;
-   uint32_t bytes = compile(old == 1 ? &g_old : &g_jay, s, kernel, print_nir, out, err, errlen);
+   uint32_t bytes = old == 1 ? compile(&g_old, s, kernel, print_nir, out, err, errlen) : compile_best(s, kernel, print_nir, out, err, errlen);
    if (again && (!bytes || out->h.scratch_bytes_per_wave > out->private_bytes)) {
       char why[200];
       again->options = &g_old.brw->nir_options[MESA_SHADER_COMPUTE];

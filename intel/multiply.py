@@ -16,7 +16,7 @@ def between(text, first, behind):
 
 def source():
     metal = (here / "../metal/llama.cpp/nvidia.metal").read_text()
-    text = between(metal, "#define NV_EACH2", "// Weights and activations are rounded") + between(metal, "// The same for Intel", "typedef decltype(kernel_mul_mm_hmma")
+    text = between(metal, "#define NV_EACH2", "// Weights and activations are rounded") + between(metal, "// The same for Intel", "// Flash attention on Intel's")
     text, n = re.subn(r"__attribute__\(\(noinline\)\)\nfloat4 windfall_matmul8x16.*?\n}\n", "", text, flags=re.S)
     text, arrays = re.subn(r"\n    threadgroup (uint4 \w+\[)", r"\n    static threadgroup \1", text)
     assert n == 1 and arrays == 2

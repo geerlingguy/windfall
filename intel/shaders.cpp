@@ -261,7 +261,7 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
             uint64_t fastest = ~0ull;
             uint64_t all = 0;
             for (int i = 0; i < 50 && all < 100000; i++) {
-                const uint64_t took = std::max<uint64_t>(shaders.run(queue, kMultiply, {kColumns / 64 * 128, kRows / 64, kLayers}), 1);
+                const uint64_t took = std::max<uint64_t>(shaders.run(queue, kMultiply, {kColumns / 128 * 512, kRows / 128, kLayers}), 1);
                 fastest = std::min(fastest, took), all += took;
             }
             for (uint32_t i = 0; i < kRows * kColumns; i += kSample) {

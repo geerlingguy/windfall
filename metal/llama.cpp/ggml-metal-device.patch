@@ -132,9 +132,9 @@ index 23dc505a..1661a14c 100644
 +        if (!res.pipeline) {
 +            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
 +        }
-+        res.nr0  = use_xmx ? 64 : 128; // XMX_M, HMMA_M
-+        res.nr1  = 64;                 // XMX_N, HMMA_N
-+        res.nsg  = 4;
++        res.nr0  = 128;                // XMX_M, HMMA_M
++        res.nr1  = use_xmx ? 128 : 64; // XMX_N, HMMA_N
++        res.nsg  = use_xmx ? 16 : 4;
 +        res.smem = 16;     // its threadgroup memory is its own
 +        return res;
 +    }

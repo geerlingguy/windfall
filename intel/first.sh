@@ -17,7 +17,7 @@ while read -r name size more; do
     file=$out/first.air
     case $name in multiply|vector|stream*) file=$out/multiply.air ;; esac
     # shellcheck disable=SC2086
-    "$root/windfall-aco" --gfx xe2 --air "$file" --kernel "$name" --local "$size" $more -o "$out/$name.paco" >"$out/log" || { cat "$out/log"; exit 1; }
+    WINDFALL_TRY=1 "$root/windfall-aco" --gfx xe2 --air "$file" --kernel "$name" --local "$size" $more -o "$out/$name.paco" >"$out/log" || { cat "$out/log"; exit 1; }
     echo "$name" >>"$out/names"
 done <<'KERNELS'
 numbers 64,1,1
@@ -31,7 +31,7 @@ products 32,1,1
 paint 8,8,1
 look 8,8,1
 speed 64,1,1
-multiply 128,1,1
+multiply 512,1,1
 vector 64,1,1
 streamq4 64,1,1
 streamq6 64,1,1

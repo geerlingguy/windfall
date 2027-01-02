@@ -42,7 +42,7 @@ fi
 hash=$(sha256 "$ARCHIVE" | cut -d' ' -f1)
 test "$hash" = 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 || { echo "Unexpected Mesa 26.3.3 archive" >&2; exit 1; }
 # linux-u64.patch only matters on Linux hosts (it is guarded by __linux__).
-patches=("$DEPS"/patches/{render,register-pressure,byte-dot,amd-compiler,linux-u64,lds-reads,loop-entries,nak-compiler,nak-unordered,nak-weak-loads,nak-scoreboards,nak-uniform-bases,nak-loop-exits,nak-loop-steps,nak-int-pipes,nak-group-barriers,nak-ready-times,nak-guarded-loads,nak-load-loops,nak-load-fences,nak-lea-high,nak-full-scoreboards,nak-live-sets,nak-next-uses,aco-spill-pairs,nir-many-phis,aco-merge-nodes,aco-code-prefetch,aco-min-waves,nak-spill-less,nak-ray-tracing,nak-phi-copies,nak-loop-spills,nak-more-registers,nak-reuse,nak-near-loads,brw-compiler}.patch)
+patches=("$DEPS"/patches/{render,register-pressure,byte-dot,amd-compiler,linux-u64,lds-reads,loop-entries,nak-compiler,nak-unordered,nak-weak-loads,nak-scoreboards,nak-uniform-bases,nak-loop-exits,nak-loop-steps,nak-int-pipes,nak-group-barriers,nak-ready-times,nak-guarded-loads,nak-load-loops,nak-load-fences,nak-lea-high,nak-full-scoreboards,nak-live-sets,nak-next-uses,aco-spill-pairs,nir-many-phis,aco-merge-nodes,aco-code-prefetch,aco-min-waves,nak-spill-less,nak-ray-tracing,nak-phi-copies,nak-loop-spills,nak-more-registers,nak-reuse,nak-near-loads,brw-compiler,jay-partitions}.patch)
 revision=$(cat "${patches[@]}" | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")

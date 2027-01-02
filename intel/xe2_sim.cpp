@@ -604,7 +604,7 @@ struct WorkCard final : GucCard {
         const bool vector = is(code, kVector), stream = is(code, kStreamq4) || is(code, kStreamq6) || is(code, kStreamq8);
         check(paint || look || places || shared || loops || count || priv || matrix || products || speed || multiply || vector || stream || is(code, kNumbers), "a launch's code");
         const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
-        check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : multiply ? 128u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
+        check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : multiply ? 512u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
         uint32_t local[3];
         for (int d = 0; d < 3; d++) {
             const uint32_t left = a[4 + d] - w[10 + d] * full[d];
@@ -624,7 +624,7 @@ struct WorkCard final : GucCard {
         const uint32_t threads = local[0] * local[1] * local[2];
         const bool partial = threads != full[0] * full[1] * full[2];
         check(a[11] == partial && (w[24] & 1023) == (threads + 31) / 32 && w[5] == (threads % 32 ? (1u << threads % 32) - 1 : ~0u), "a launch's threads");
-        check((w[24] >> 16) == (shared ? 0x1001u : multiply ? 0x1004u : 0u) && w[26] == (shared ? 1u : multiply ? 5u : 0u), "a launch's threadgroup memory and barrier");
+        check((w[24] >> 16) == (shared ? 0x1001u : multiply ? 0x1005u : 0u) && w[26] == (shared ? 1u : multiply ? 3u : 0u), "a launch's threadgroup memory and barrier");
         check((w[4] >> 26 & 15) == (places ? 15u : paint || look ? 11u : 9u) && !(w[4] & 0x01f80000), "a launch's numbers of threads");
         const auto cell = [&](int slot, uint32_t i) -> uint32_t & {
             uint32_t *v = job((uint64_t(a[17 + slot * 4]) << 32 | a[16 + slot * 4]) + i * 4);
@@ -653,9 +653,9 @@ struct WorkCard final : GucCard {
                 const uint32_t g[] = {g0, g1, g2}, l[] = {t % local[0], t / local[0] % local[1], t / local[0] / local[1]};
                 const uint32_t x = g[0] * full[0] + l[0], y = g[1] * full[1] + l[1], z = g[2] * full[2] + l[2];
                 if (multiply) { // only the numbers that the test reads
-                    const uint32_t row = g1 * 64 + t;
-                    if (z || t >= 64) continue;
-                    for (uint32_t column = g0 * 64; column < g0 * 64 + 64; column++) {
+                    const uint32_t row = g1 * 128 + t;
+                    if (z || t >= 128) continue;
+                    for (uint32_t column = g0 * 128; column < g0 * 128 + 128; column++) {
                         const uint32_t at = column * 1024 + row;
                         if (at % 997) continue;
                         cell(0, at) = product(row, column);
