@@ -1496,7 +1496,7 @@ static int batch_reserve_dispatch(const struct paco_header *h, const WfImages *i
         const struct paco_xe2_grid g = intel_grid(groups, partial);
         const uint32_t launches = paco_xe2_launches(&g);
         return batch_reserve_commands(dataBytes + launches * arena_need(sizeof(struct paco_nv_args) + whole_table_bytes(h, images)),
-                                      PACO_XE2_SETUP_DWORDS + 3 * PACO_XE2_WAIT_DWORDS + launches * PACO_XE2_WALKER_DWORDS);
+                                      PACO_XE2_SETUP_DWORDS + 5 * PACO_XE2_WAIT_DWORDS + launches * PACO_XE2_WALKER_DWORDS);
     }
     if (!gPol.nvidia) {
         const uint64_t more = ((uint64_t)group_parts(groups[1]) * group_parts(groups[2]) - 1) * 32u; /* the other parts */
@@ -1776,7 +1776,12 @@ static uint64_t batch_dispatch(uint64_t codeOffset, const struct paco_header *h,
             memcpy((uint8_t *)entries + paco_sampler_offset(h, s), images->sampler[s], PACO_SAMPLER_BYTES);
     for (uint32_t i = 0; images && i < images->inlineCount; ++i)
         sampler_entry(images->inlinePlace[i], entries + (paco_table_bytes(h) + i * PACO_SAMPLER_BYTES) / 4);
-    if (gPol.intel) return intel_launch(vram_mc(codeOffset), h, entries, whole_table_bytes(h, images), images != NULL, groups, partial);
+    if (gPol.intel) {
+        if (!gBatch.dispatches) ts_batch_start();
+        const uint64_t at = intel_launch(vram_mc(codeOffset), h, entries, whole_table_bytes(h, images), images != NULL, groups, partial);
+        gpu_ts_after_dispatch(groups);
+        return at;
+    }
     if (gPol.nvidia) return batch_launch(codeOffset, h, entries, whole_table_bytes(h, images), groups, partial);
     const uint64_t tableMc = arena_put(entries, images ? paco_table_bytes(h) : slots * PACO_TABLE_ENTRY_BYTES);
     if (!gHostLists) vram_barrier();
