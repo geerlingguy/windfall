@@ -12,9 +12,12 @@ namespace windfall::intel {
 
 namespace {
 
-constexpr uint64_t kHeap = 0x1000000000, kBlocks = 0x2000000000, kBatch = 0x3000000000, kData = 0x4000000000; // any will do
+constexpr uint64_t kHeap = 0x1000000000, kBlocks = 0x2000000000, kBatch = 0x3000000000, kData = 0x4000000000, kScratch = 0x5000000000; // any will do
 constexpr uint32_t kHeapBytes = 64 << 10, kBlocksBytes = 64 << 10, kBatchBytes = 4096, kDataBytes = 1 << 20;
 constexpr uint32_t kInput = kDataBytes - 4096; // of the second buffer
+constexpr uint32_t kStates = kBlocksBytes - 4096; // surface states, in the same memory as the blocks
+constexpr uint64_t kScratchVram = 1ull << 30;       // the card has more than that, and nothing else is there
+constexpr uint32_t kScratchBytes = 128 << 20;
 constexpr uint32_t kThreadsPerUnit = 8, kUntouched = 0xdeadbeef;
 
 // One address space with everything in it, read and written with one setting of the caches
@@ -28,6 +31,8 @@ public:
         space_.map(kBlocks, Guc::kVram + blocks_, kBlocksBytes, cache);
         space_.map(kBatch, Guc::kVram + batch_, kBatchBytes);
         space_.map(kData, Guc::kVram + data_, kDataBytes, cache);
+        if (details.usable < kScratchVram + kScratchBytes) fail("too little VRAM");
+        space_.map(kScratch, kScratchVram, kScratchBytes, cache);
     }
     const Space &space() const { return space_; }
     uint32_t data(uint32_t at) { return guc_.word(data_ + at * 4); }
@@ -39,7 +44,7 @@ public:
         memcpy(&h, file, sizeof h);
         constexpr uint32_t header = sizeof h / 4;
         if (h.magic != PACO_MAGIC || h.version != PACO_VERSION || h.gfx != PACO_XE2 || N != header + h.code_dw || N * 4 > kHeapBytes) fail("not a kernel for this card");
-        if (h.scratch_bytes_per_wave) fail("the kernel needs scratch memory");
+        if (uint64_t(h.scratch_bytes_per_wave) * PACO_XE2_SCRATCH_THREADS > kScratchBytes) fail("the kernel needs too much scratch memory");
         for (uint32_t i = 0; i < h.code_dw; i++) guc_.set_word(heap_ + i * 4, file[header + i]);
         paco_xe2_grid g{};
         for (int d = 0; d < 3; d++) g.groups[d] = (grid[d] + h.local[d] - 1) / h.local[d], g.partial[d] = grid[d] % h.local[d];
@@ -48,7 +53,12 @@ public:
             if (at + n * 4 > batch_ + kBatchBytes) fail("too many commands");
             for (uint32_t i = 0; i < n; i++) guc_.set_word(at, words[i]), at += 4;
         };
-        paco_xe2_setup(w, kHeap, threads_, mocs_);
+        if (h.scratch_bytes_per_wave) {
+            uint32_t state[PACO_XE2_SURFACE_DWORDS];
+            paco_xe2_scratch(state, kScratch, h.scratch_bytes_per_wave, mocs_);
+            for (uint32_t i = 0; i < PACO_XE2_SURFACE_DWORDS; i++) guc_.set_word(blocks_ + kStates + 64 + i * 4, state[i]);
+        }
+        paco_xe2_setup(w, kHeap, kBlocks + kStates, h.scratch_bytes_per_wave ? 64 : 0, threads_, mocs_);
         add(w, PACO_XE2_SETUP_DWORDS);
         for (uint32_t i = 0; i < paco_xe2_launches(&g); i++) {
             const paco_xe2_launch l = paco_xe2_part(&g, &h, i);
@@ -84,6 +94,13 @@ uint32_t steps(uint32_t i) {
     uint32_t k = 0;
     for (uint32_t n = i + 1; n != 1; k++) n = n & 1 ? 3 * n + 1 : n >> 1;
     return k + uint32_t(table[i & 7]);
+}
+
+uint32_t scrambled(uint32_t i) {
+    uint32_t a[64];
+    for (uint32_t k = 0; k < 64; k++) a[k] = i * 31 + k;
+    for (uint32_t r = 0; r < 200; r++) a[(i + r * 7) % 64] += a[(i + r * 7 + 13) % 64] ^ r;
+    return a[i % 64];
 }
 
 } // namespace
@@ -125,6 +142,7 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
             test("threadgroup memory", kShared, {8192, 1, 1}, 8192, [](uint32_t i) { return (i / 64 * 64 + 63 - i % 64) * 5 + 1; });
             test("loops", kSteps, {8192, 1, 1}, 8192, steps);
             test("counting", kCount, {4096, 1, 1}, 4097, [](uint32_t i) { return i ? std::bit_cast<uint32_t>(float(i - 1) * 0.5f + 1.25f) : kUntouched + 4096; });
+            test("scratch memory", kPrivate, {65536, 1, 1}, 65536, scrambled); // enough for every thread of the card
             // For the speed
             shaders.set_data(kInput / 4, std::bit_cast<uint32_t>(1.0f));
             shaders.set_data(kInput / 4 + 1, std::bit_cast<uint32_t>(1.0f));

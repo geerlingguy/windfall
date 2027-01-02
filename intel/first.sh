@@ -18,6 +18,7 @@ places 8,4,2
 shared 64,1,1 --tg 0=256
 steps 32,1,1
 count 64,1,1
+private 64,1,1
 speed 64,1,1
 KERNELS
 python3 -I - "$out" >"$here/first_shaders.hpp" <<'PYTHON'

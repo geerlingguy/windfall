@@ -123,6 +123,50 @@ define void @count(ptr addrspace(1) %b, i32 %i) {
   ret void
 }
 
+; uint a[64]; a[k] = i * 31 + k; 200 times a[(i + r * 7) % 64] += a[(i + r * 7 + 13) % 64] ^ r; b[i] = a[i % 64]
+define void @private(ptr addrspace(1) %b, i32 %i) {
+  %a = alloca [64 x i32], align 4
+  %s = mul i32 %i, 31
+  br label %fill
+fill:
+  %k = phi i32 [ 0, %0 ], [ %k1, %fill ]
+  %kz = zext i32 %k to i64
+  %kp = getelementptr inbounds [64 x i32], ptr %a, i64 0, i64 %kz
+  %kv = add i32 %s, %k
+  store i32 %kv, ptr %kp, align 4
+  %k1 = add i32 %k, 1
+  %kd = icmp eq i32 %k1, 64
+  br i1 %kd, label %walk, label %fill
+walk:
+  %r = phi i32 [ 0, %fill ], [ %r1, %walk ]
+  %r7 = mul i32 %r, 7
+  %at0 = add i32 %i, %r7
+  %at = and i32 %at0, 63
+  %from0 = add i32 %at, 13
+  %from = and i32 %from0, 63
+  %atz = zext i32 %at to i64
+  %fromz = zext i32 %from to i64
+  %pa = getelementptr inbounds [64 x i32], ptr %a, i64 0, i64 %atz
+  %pf = getelementptr inbounds [64 x i32], ptr %a, i64 0, i64 %fromz
+  %f = load i32, ptr %pf, align 4
+  %x = xor i32 %f, %r
+  %o = load i32, ptr %pa, align 4
+  %n = add i32 %o, %x
+  store i32 %n, ptr %pa, align 4
+  %r1 = add i32 %r, 1
+  %rd = icmp eq i32 %r1, 200
+  br i1 %rd, label %end, label %walk
+end:
+  %m = and i32 %i, 63
+  %mz = zext i32 %m to i64
+  %pm = getelementptr inbounds [64 x i32], ptr %a, i64 0, i64 %mz
+  %v = load i32, ptr %pm, align 4
+  %iz = zext i32 %i to i64
+  %bp = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %iz
+  store i32 %v, ptr addrspace(1) %bp, align 4
+  ret void
+}
+
 ; For the speed: eight numbers, each 4096 * 4 times x = x * a[0] + a[1]. b[i] = their sum
 define void @speed(ptr addrspace(1) %b, i32 %i, ptr addrspace(1) %a) {
   %m = load float, ptr addrspace(1) %a, align 4
@@ -164,7 +208,7 @@ done:
 }
 declare <4 x float> @air.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 
-!air.kernel = !{!1, !2, !3, !4, !5, !6}
+!air.kernel = !{!1, !2, !3, !4, !5, !6, !7}
 !0 = !{}
 !1 = !{ptr @numbers, !0, !11}
 !2 = !{ptr @places, !0, !12}
@@ -172,6 +216,7 @@ declare <4 x float> @air.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 !4 = !{ptr @steps, !0, !11}
 !5 = !{ptr @count, !0, !11}
 !6 = !{ptr @speed, !0, !14}
+!7 = !{ptr @private, !0, !11}
 !11 = !{!20, !21}
 !12 = !{!20, !22, !23, !24, !25}
 !13 = !{!20, !21, !26, !27}

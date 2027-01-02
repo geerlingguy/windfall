@@ -13,6 +13,8 @@
 #define PACO_XE2_SETUP_DWORDS 37u
 #define PACO_XE2_WAIT_DWORDS 6u
 #define PACO_XE2_WALKER_DWORDS 40u
+#define PACO_XE2_SURFACE_DWORDS 16u
+#define PACO_XE2_SCRATCH_THREADS (128u * 32u) /* numbers that threads on a card can have: 128 on each of up to 32 cores */
 
 struct paco_xe2_grid {
     uint32_t groups[3];  /* in threadgroups, with the partial ones */
@@ -60,8 +62,21 @@ static inline void paco_xe2_wait(uint32_t w[PACO_XE2_WAIT_DWORDS]) {
     w[1] = 1u << 20;                                                /* Command Streamer Stall Enable */
     w[2] = w[3] = w[4] = w[5] = 0;
 }
-/* Once in a batch, before its launches. heap: where all kernels are, at a multiple of 4 KiB. threads: of the whole card */
-static inline void paco_xe2_setup(uint32_t w[PACO_XE2_SETUP_DWORDS], uint64_t heap, uint32_t threads, uint32_t mocs) {
+/* What a kernel with scratch memory needs for each thread: a power of two, as paco_intel.c gives it. The memory itself has
+ * PACO_XE2_SCRATCH_THREADS times that. s: a RENDER_SURFACE_STATE that describes it. bytes: up to 256 KiB, the most that the card can do */
+static inline void paco_xe2_scratch(uint32_t s[PACO_XE2_SURFACE_DWORDS], uint64_t memory, uint32_t bytes, uint32_t mocs) {
+    const uint32_t last = PACO_XE2_SCRATCH_THREADS - 1;
+    for (unsigned i = 0; i < PACO_XE2_SURFACE_DWORDS; i++) s[i] = 0;
+    s[0] = 6u << 29 | 511u << 18 | 1u << 16 | 3u << 14; /* SURFTYPE_SCRATCH, RAW, VALIGN_4, HALIGN_128 */
+    s[1] = mocs << 25;
+    s[2] = (last >> 7) << 16 | (last & 127);            /* Height, Width */
+    s[3] = bytes - 1;                                   /* Surface Pitch */
+    s[5] = (mocs == PACO_XE2_UNCACHED ? 1u : 2u) << 16; /* L1 Cache Control */
+    s[8] = (uint32_t)memory, s[9] = (uint32_t)(memory >> 32);
+}
+/* Once in a batch, before its launches. heap: where all kernels are, at a multiple of 4 KiB. states: where surface states are,
+ * the same. scratch: offset of paco_xe2_scratch's there, a multiple of 64, not 0; 0: none. threads: of the whole card */
+static inline void paco_xe2_setup(uint32_t w[PACO_XE2_SETUP_DWORDS], uint64_t heap, uint64_t states, uint32_t scratch, uint32_t threads, uint32_t mocs) {
     const uint32_t cache = mocs << 5; /* bits 10:4, the lowest of them for encrypted memory */
     uint32_t *s = w + 9, *c = w + 31;
     paco_xe2_wait(w);                                    /* Wa_14015782607 */
@@ -70,12 +85,15 @@ static inline void paco_xe2_setup(uint32_t w[PACO_XE2_SETUP_DWORDS], uint64_t he
     w[8] = 0xffffu << 16 | 1u << 6;                      /* UAV Coherency Mode: Flush Dataport L1 */
     s[0] = 3u << 29 | 1u << 24 | 1u << 16 | 20;          /* STATE_BASE_ADDRESS */
     for (unsigned i = 1; i < 22; i++) s[i] = 0;
-    s[1] = s[4] = s[6] = s[8] = s[16] = s[19] = cache | 1; /* general, surface, dynamic, indirect, bindless: 0 */
+    s[1] = s[4] = s[6] = s[8] = s[16] = s[19] = cache | 1; /* general, surface, dynamic, indirect, bindless */
+    s[4] |= (uint32_t)states, s[5] = (uint32_t)(states >> 32);
+    s[16] |= (uint32_t)states, s[17] = (uint32_t)(states >> 32), s[18] = 0xffffffffu; /* Bindless Surface State Size */
     s[3] = mocs << 17 | (mocs == PACO_XE2_UNCACHED ? 1u : 2u) << 23; /* Stateless Data Port Access MOCS; L1 Cache Control: UC or WB */
     s[10] = (uint32_t)heap | cache | 1, s[11] = (uint32_t)(heap >> 32); /* Instruction Base Address */
     s[12] = s[13] = s[14] = s[15] = 0xfffffu << 12 | 1;  /* their sizes */
     c[0] = 3u << 29 | 2u << 27 | 2u << 24 | 4;           /* CFE_STATE */
-    c[1] = c[2] = c[4] = c[5] = 0;
+    c[1] = scratch >> 6 << 10; /* Scratch Space Buffer */
+    c[2] = c[4] = c[5] = 0;
     c[3] = (threads > 0xffffu ? 0xffffu : threads) << 16 | 2u << 14; /* Over Dispatch Normal */
 }
 

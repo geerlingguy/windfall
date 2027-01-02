@@ -557,7 +557,7 @@ struct WorkCard final : GucCard {
         }
         return true;
     }
-    void launch(const uint32_t (&w)[40], uint64_t heap, uint32_t mocs) {
+    void launch(const uint32_t (&w)[40], uint64_t heap, uint32_t mocs, uint64_t scratch) {
         check(heap && (w[0] & ~(1u << 14)) == 0x72080026 && !w[1] && !w[2] && !w[3] && !w[13] && !w[14] && !w[18] && !w[20] && !w[21] && !w[22] && !w[23] && !w[25], "a launch");
         check(w[27] == mocs << 5 && (w[4] & 0xc206007f) == 0x82040000, "a launch's settings");
         const uint64_t code = heap + w[19], block = uint64_t(w[33]) << 32 | w[32];
@@ -568,8 +568,8 @@ struct WorkCard final : GucCard {
             check(v, "a launch's block isn't mapped");
             a[i] = *v;
         }
-        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), speed = is(code, kSpeed);
-        check(places || shared || loops || count || speed || is(code, kNumbers), "a launch's code");
+        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), speed = is(code, kSpeed);
+        check(places || shared || loops || count || priv || speed || is(code, kNumbers), "a launch's code");
         const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
         check(full[0] == (places ? 8u : loops ? 32u : 64u) && full[1] == (places ? 4u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
         uint32_t local[3];
@@ -578,6 +578,14 @@ struct WorkCard final : GucCard {
             check(w[7 + d] && w[10 + d] == a[8 + d] && a[d] == (a[4 + d] + full[d] - 1) / full[d] && w[10 + d] + w[7 + d] <= a[d], "a launch's threadgroups");
             local[d] = left < full[d] ? left : full[d];
             check(local[d] == full[d] ? left >= w[7 + d] * full[d] : w[7 + d] == 1, "a partial threadgroup");
+        }
+        check(priv == !!scratch, "scratch memory");
+        if (scratch) {
+            const uint32_t want[16] = {0xc7fdc000, mocs << 25, 31u << 16 | 127, 8191, 0, mocs == 3 ? 0x10000u : 0x20000u, 0, 0, 0, 0x50};
+            for (uint32_t i = 0; i < 16; i++) {
+                const uint32_t *v = job(scratch + i * 4);
+                check(v && *v == want[i], "the scratch memory's description");
+            }
         }
         const uint32_t threads = local[0] * local[1] * local[2];
         const bool partial = threads != full[0] * full[1] * full[2];
@@ -608,6 +616,11 @@ struct WorkCard final : GucCard {
                 } else if (count) {
                     cell(0, 0)++;
                     cell(0, x + 1) = number(float(x) * 0.5f + 1.25f);
+                } else if (priv) {
+                    uint32_t m[64];
+                    for (uint32_t k = 0; k < 64; k++) m[k] = x * 31 + k;
+                    for (uint32_t r = 0, k = x; r < 200; r++, k += 7) m[k % 64] += m[(k + 13) % 64] ^ r;
+                    cell(0, x) = m[x % 64];
                 } else if (speed) {
                     check(cell(1, 0) == number(1) && cell(1, 1) == number(1), "the speed test's numbers");
                     cell(0, x) = number(131100);
@@ -618,8 +631,8 @@ struct WorkCard final : GucCard {
     }
     bool commands(uint64_t at, const Context &c) {
         bool waited = true, mode = false;
-        uint64_t heap = 0;
-        uint32_t cores = 0, mocs = 0;
+        uint64_t heap = 0, states = 0;
+        uint32_t cores = 0, mocs = 0, scratch = 0;
         for (;;) {
             const auto next = [&] { const uint32_t *v = job(at); check(v, "commands that aren't mapped"); at += 4; return *v; };
             const uint32_t w = next();
@@ -642,15 +655,17 @@ struct WorkCard final : GucCard {
                 for (int i = 1; i < 22; i++) v[i] = next();
                 mocs = v[3] >> 17 & 63;
                 check((mocs == 3 && v[3] == (3u << 17 | 1u << 23)) || (mocs == 1 && v[3] == (1u << 17 | 2u << 23)), "the memory's cache settings");
-                for (const int i : {1, 4, 6, 8, 16, 19}) check(v[i] == (mocs << 5 | 1) && !v[i + 1], "a base address");
+                for (const int i : {1, 6, 8, 19}) check(v[i] == (mocs << 5 | 1) && !v[i + 1], "a base address");
                 for (const int i : {12, 13, 14, 15}) check(v[i] == 0xfffff001, "a base address' size");
-                check((v[10] & 4095) == (mocs << 5 | 1) && !v[18] && !v[21], "the shaders' base address");
+                check((v[10] & 4095) == (mocs << 5 | 1) && v[18] == ~0u && !v[21] && v[4] == v[16] && v[5] == v[17] && (v[4] & 4095) == (mocs << 5 | 1), "the shaders' base address");
+                states = uint64_t(v[5]) << 32 | (v[4] & ~4095u);
                 heap = uint64_t(v[11]) << 32 | (v[10] & ~4095u);
                 continue;
             }
             if (w == 0x72000004) {
                 const uint32_t v[] = {next(), next(), next(), next(), next()};
-                check(!v[0] && !v[1] && !v[3] && !v[4] && v[2] == ((larger ? 2048u : 1280u) << 16 | 0x8000), "the number of threads");
+                scratch = v[0] >> 10 << 6;
+                check(!(v[0] & 1023) && !v[1] && !v[3] && !v[4] && v[2] == ((larger ? 2048u : 1280u) << 16 | 0x8000), "the number of threads");
                 cores = v[2] >> 16;
                 continue;
             }
@@ -658,7 +673,7 @@ struct WorkCard final : GucCard {
                 check(c.kind != 3 && mode && cores, "a launch before the setup");
                 uint32_t v[40] = {w};
                 for (int i = 1; i < 40; i++) v[i] = next();
-                launch(v, heap, mocs);
+                launch(v, heap, mocs, scratch ? states + scratch : 0);
                 waited = false;
                 continue;
             }
@@ -701,8 +716,8 @@ static void work_tests(const std::vector<uint8_t> &file) {
                 guc.start();
                 check(guc.engines().size() == 7, "the engines");
                 check(first_jobs(guc).size() == 7 && card.contexts.empty(), "the first jobs");
-                check(card.jobs == i * 142 + (i - 1) * 90 && card.copies == i * 2, "the number of jobs");
-                check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches == i * 10 * 17, "the first shaders");
+                check(card.jobs == i * 142 + (i - 1) * 100 && card.copies == i * 2, "the number of jobs");
+                check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches == i * 10 * 18, "the first shaders");
             }
             Space space(guc); // large pages, and mistakes
             space.map(4 << 20, 4ull << 30, 4 << 20, Space::kCached);
