@@ -488,7 +488,7 @@ Clocks::Clocks(Guc &guc) { // xe_guc_pc_start
     const uint32_t is = guc.word(shared + kFrequencies);
     lowest = megahertz(is >> 8 & 0xff), highest = megahertz(is & 0xff);
     if (highest > most) event(kSet, kMaximum, highest = most); // more would be overclocking
-    const uint32_t low = guc.first() ? std::min(std::max(lowest, 1200u), most) : lowest; // Wa_14022085890
+    const uint32_t low = std::min(std::max(lowest, 1200u), most); // Wa_14022085890. Linux 7.0 does it on the B70 too
     if (low != lowest) {
         event(kSet, kIgnoreEfficient, 1);
         event(kSet, kMinimum, lowest = low);

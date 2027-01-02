@@ -13,7 +13,7 @@ namespace windfall::intel {
 namespace {
 
 constexpr uint64_t kHeap = 0x1000000000, kBlocks = 0x2000000000, kBatch = 0x3000000000, kData = 0x4000000000, kScratch = 0x5000000000; // any will do
-constexpr uint32_t kHeapBytes = 64 << 10, kBlocksBytes = 64 << 10, kBatchBytes = 4096, kDataBytes = 1 << 20;
+constexpr uint32_t kHeapBytes = 64 << 10, kBlocksBytes = 64 << 10, kBatchBytes = 4096, kDataBytes = 6 << 20;
 constexpr uint32_t kInput = kDataBytes - 4096; // of the second buffer
 constexpr uint32_t kStates = kBlocksBytes - 4096; // surface states, in the same memory as the blocks
 constexpr uint32_t kSampler = PACO_XE2_FIRST_STATE + sizeof kTextureStates; // and its state after the texture's
@@ -133,6 +133,42 @@ uint32_t scrambled(uint32_t i) {
     return a[i % 64];
 }
 
+// The matrix product of multiply.py: weights are whole 64ths, so that every sum is exact
+constexpr uint32_t kSample = 997; // checks every so many of its results
+constexpr uint32_t kRows = 1024, kColumns = 512, kLength = 1024, kLayers = 32;
+constexpr uint32_t kWeights = (2 << 20) / 4, kActivations = (3 << 20) / 4; // words in front of them
+uint32_t nibble(uint32_t row, uint32_t k) { return (row * 7 + k * 5 + k / 64) % 16; }          // a weight's 4 bits
+uint32_t scale(uint32_t row, uint32_t k) { return 1 + (row + k / 32) % 3; }                     // and its group's
+uint32_t lowest(uint32_t row, uint32_t k) { return (row * 3 + k / 32) % 32; }
+float activation(uint32_t column, uint32_t k) { return float(int((column * 7 + k * 3) % 9) - 4); }
+
+// Word i of a row, as ggml's block_q4_K has it: the two scales as 16-bit floats, 8 scales and 8 minima of 6 bits, 256 weights
+uint32_t weights_word(uint32_t row, uint32_t i) {
+    const uint32_t block = i / 36 * 256, w = i % 36;
+    if (!w) return 0x24002400; // 1/64
+    uint32_t v = 0;
+    for (uint32_t b = 0; b < 4; b++) {
+        uint32_t byte;
+        if (w < 4) {
+            const uint32_t n = (w - 1) * 4 + b, j = n % 4;
+            const auto s = [&](uint32_t g) { return scale(row, block + g * 32); };
+            const auto m = [&](uint32_t g) { return lowest(row, block + g * 32); };
+            byte = n < 4 ? s(j) | (s(j + 4) >> 4) << 6 : n < 8 ? m(j) | (m(j + 4) >> 4) << 6 : (s(j + 4) & 15) | (m(j + 4) & 15) << 4;
+        } else {
+            const uint32_t n = (w - 4) * 4 + b, k = block + n / 32 * 64 + n % 32;
+            byte = nibble(row, k) | nibble(row, k + 32) << 4;
+        }
+        v |= byte << 8 * b;
+    }
+    return v;
+}
+
+float product(uint32_t row, uint32_t column) {
+    float sum = 0;
+    for (uint32_t k = 0; k < kLength; k++) sum += (float(scale(row, k) * nibble(row, k)) - float(lowest(row, k))) * activation(column, k);
+    return sum / 64;
+}
+
 } // namespace
 
 std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
@@ -217,8 +253,24 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
             };
             const double plain = speed("speed", kSpeed, 8 * 16384.0f + 28, 8.0 * 2 * 16384);
             const double matrix = speed("speed of the matrix unit", kProducts, 2 * 16384.0f + 1, 2.0 * 1024 * 8 * 16 * 16 * 2 / 32);
-            char line[200];
-            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, shaders.clock);
+            // llama.cpp's: 1024 rows of q4_K weights times 512 columns
+            for (uint32_t i = 0; i < kRows * kLength / 256 * 36; i++) shaders.set_data(kWeights + i, weights_word(i / (kLength / 256 * 36), i % (kLength / 256 * 36)));
+            for (uint32_t i = 0; i < kColumns * kLength; i++) shaders.set_data(kActivations + i, std::bit_cast<uint32_t>(activation(i / kLength, i % kLength)));
+            for (uint32_t i = 0; i < kRows * kColumns; i += kSample) shaders.set_data(i, kUntouched);
+            uint64_t fastest = ~0ull;
+            uint64_t all = 0;
+            for (int i = 0; i < 50 && all < 100000; i++) {
+                const uint64_t took = std::max<uint64_t>(shaders.run(queue, kMultiply, {kColumns / 64 * 128, kRows / 64, kLayers}), 1);
+                fastest = std::min(fastest, took), all += took;
+            }
+            for (uint32_t i = 0; i < kRows * kColumns; i += kSample) {
+                const float is = std::bit_cast<float>(shaders.data(i)), should = product(i % kRows, i / kRows);
+                if (is != should) fail("llama.cpp's matrix product on the %s engine: row %u, column %u is %g instead of %g", e.name, i % kRows, i / kRows, double(is), double(should));
+            }
+            ran++;
+            const double llama = 2.0 * kRows * kColumns * kLength * kLayers / double(fastest) / 1e6;
+            char line[240];
+            snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, llama.cpp's matrix product %.2f TFLOPS, at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, llama, shaders.clock);
             lines.push_back(line);
         }
     }

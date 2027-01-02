@@ -51,7 +51,6 @@ public:
     void set_word(uint32_t at, uint32_t value) { bus_.set_vram32(kVram + at, value); }
     std::string describe(const Engine &engine); // its registers, for an error message
     Bus &bus() { return bus_; }
-    bool first() const { return first_; } // a B580 or B570
 
 private:
     void work_tables(Tables &tables);

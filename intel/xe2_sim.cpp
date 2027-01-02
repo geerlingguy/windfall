@@ -235,7 +235,7 @@ struct GucCard : Card {
         for (uint32_t at = 0; at < 384; at += 4) check(guc32(set[0xc200] + at) == file32(128 + code + at), "the key as the GuC sees it");
         check((regs[0xc050] & ~0xfffu) >= 128 + code + 0x6000, "the protected memory is too small");
         // the parameters
-        check(set[0xc180] == 0 && set[0xc188] == (works() ? 0x800u : 0) && set[0xc18c] == (works() ? 16u : 0) && set[0xc190] == 64 && set[0xc198] == 0xe20b0000, "parameters");
+        check(set[0xc180] == 0 && set[0xc188] == (works() ? 0x800u : 0) && set[0xc18c] == (works() ? 20u : 0) && set[0xc190] == 64 && set[0xc198] == 0xe20b0000, "parameters");
         const uint32_t log = set[0xc184];
         check((log & 0xfff) == (7 | 3 << 4 | 15 << 6), "the log's sizes");
         for (uint32_t at = 0; at < 4096 + (16 << 10) + (64 << 10) + (1 << 20); at += 4096) check(guc32((log & ~0xfffu) + at) == 0, "the log");
@@ -585,10 +585,10 @@ struct WorkCard final : GucCard {
             check(v, "a launch's block isn't mapped");
             a[i] = *v;
         }
-        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed), paint = is(code, kPaint), look = is(code, kLook);
-        check(paint || look || places || shared || loops || count || priv || matrix || products || speed || is(code, kNumbers), "a launch's code");
+        const bool places = is(code, kPlaces), shared = is(code, kShared), loops = is(code, kSteps), count = is(code, kCount), priv = is(code, kPrivate), matrix = is(code, kMatrix), products = is(code, kProducts), speed = is(code, kSpeed), paint = is(code, kPaint), look = is(code, kLook), multiply = is(code, kMultiply);
+        check(paint || look || places || shared || loops || count || priv || matrix || products || speed || multiply || is(code, kNumbers), "a launch's code");
         const uint32_t full[] = {(w[6] & 1023) + 1, (w[6] >> 10 & 1023) + 1, (w[6] >> 20) + 1};
-        check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
+        check(full[0] == (places || paint || look ? 8u : loops || matrix || products ? 32u : multiply ? 128u : 64u) && full[1] == (places ? 4u : paint || look ? 8u : 1u) && full[2] == (places ? 2u : 1u), "a launch's threadgroup size");
         uint32_t local[3];
         for (int d = 0; d < 3; d++) {
             const uint32_t left = a[4 + d] - w[10 + d] * full[d];
@@ -596,10 +596,10 @@ struct WorkCard final : GucCard {
             local[d] = left < full[d] ? left : full[d];
             check(local[d] == full[d] ? left >= (w[7 + d] - w[10 + d]) * full[d] : w[7 + d] == w[10 + d] + 1, "a partial threadgroup");
         }
-        check((w[0] >> 14 & 1) == (matrix || products), "a launch's matrix unit");
-        check(priv == !!scratch, "scratch memory");
+        check((w[0] >> 14 & 1) == (matrix || products || multiply), "a launch's matrix unit");
+        check((priv || multiply) == !!scratch, "scratch memory");
         if (scratch) {
-            const uint32_t want[16] = {0xc7fdc000, mocs << 25, 31u << 16 | 127, 8191, 0, mocs == 3 ? 0x10000u : 0x20000u, 0, 0, 0, 0x50};
+            const uint32_t want[16] = {0xc7fdc000, mocs << 25, 31u << 16 | 127, multiply ? 1023u : 8191u, 0, mocs == 3 ? 0x10000u : 0x20000u, 0, 0, 0, 0x50};
             for (uint32_t i = 0; i < 16; i++) {
                 const uint32_t *v = job(scratch + i * 4);
                 check(v && *v == want[i], "the scratch memory's description");
@@ -608,7 +608,7 @@ struct WorkCard final : GucCard {
         const uint32_t threads = local[0] * local[1] * local[2];
         const bool partial = threads != full[0] * full[1] * full[2];
         check(a[11] == partial && (w[24] & 1023) == (threads + 31) / 32 && w[5] == (threads % 32 ? (1u << threads % 32) - 1 : ~0u), "a launch's threads");
-        check((w[24] >> 16) == (shared ? 0x1001u : 0u) && w[26] == (shared ? 1u : 0u), "a launch's threadgroup memory and barrier");
+        check((w[24] >> 16) == (shared ? 0x1001u : multiply ? 0x1004u : 0u) && w[26] == (shared ? 1u : multiply ? 5u : 0u), "a launch's threadgroup memory and barrier");
         check((w[4] >> 26 & 15) == (places ? 15u : paint || look ? 11u : 9u) && !(w[4] & 0x01f80000), "a launch's numbers of threads");
         const auto cell = [&](int slot, uint32_t i) -> uint32_t & {
             uint32_t *v = job((uint64_t(a[17 + slot * 4]) << 32 | a[16 + slot * 4]) + i * 4);
@@ -617,13 +617,30 @@ struct WorkCard final : GucCard {
         };
         const auto number = [](float f) { uint32_t v; memcpy(&v, &f, 4); return v; };
         launches++;
-        if (speed || products) time += 50000;
+        if (speed || products || multiply) time += 50000;
         for (uint32_t g2 = w[12]; g2 < w[9]; g2++) for (uint32_t g1 = w[11]; g1 < w[8]; g1++) for (uint32_t g0 = w[10]; g0 < w[7]; g0++)
             for (uint32_t t = 0; t < threads; t++) {
                 if (trouble == LostThreads && t == 40) continue;
                 const uint32_t g[] = {g0, g1, g2}, l[] = {t % local[0], t / local[0] % local[1], t / local[0] / local[1]};
                 const uint32_t x = g[0] * full[0] + l[0], y = g[1] * full[1] + l[1], z = g[2] * full[2] + l[2];
-                if (paint || look) {
+                if (multiply) { // only the numbers that the test reads
+                    const uint32_t row = g1 * 64 + t;
+                    if (z || t >= 64) continue;
+                    for (uint32_t column = g0 * 64; column < g0 * 64 + 64; column++) {
+                        const uint32_t at = column * 1024 + row;
+                        if (at % 997) continue;
+                        float sum = 0;
+                        for (uint32_t k = 0; k < 1024; k++) {
+                            const auto byte = [&](uint32_t n) { const uint32_t o = (2 << 20) + row * 576 + k / 256 * 144 + n; return cell(0, o / 4) >> (o % 4 * 8) & 255; };
+                            const uint32_t j = k % 256 / 32, low = j % 4, n = byte(16 + k % 256 / 64 * 32 + k % 32);
+                            const uint32_t s6 = j < 4 ? byte(4 + j) & 63 : (byte(8 + j) & 15) | byte(4 + low) >> 6 << 4, m6 = j < 4 ? byte(8 + j) & 63 : byte(8 + j) >> 4 | byte(8 + low) >> 6 << 4;
+                            float y;
+                            memcpy(&y, &cell(0, (3 << 18) + column * 1024 + k), 4);
+                            sum += float(int(s6 * (k % 64 < 32 ? n & 15 : n >> 4)) - int(m6)) / 64 * y;
+                        }
+                        cell(0, at) = number(sum);
+                    }
+                } else if (paint || look) {
                     const int entry = look ? 24 : 16; // behind the table's buffers
                     const uint32_t first = uint32_t(*job(block + entry * 4)), levels = *job(block + entry * 4 + 4);
                     const auto state = [&](uint32_t at, int i) { const uint32_t *v = job(heapOfStates + at + i * 4); check(v, "a state that isn't mapped"); return *v; };
@@ -766,8 +783,8 @@ static void work_tests(const std::vector<uint8_t> &file) {
                 check(first_jobs(guc).size() == 7 && card.contexts.empty(), "the first jobs");
                 check(card.jobs - before == 142 && card.copies == i * 2, "the number of jobs");
                 const Clocks clocks(guc);
-                check(clocks.highest == 2850 && clocks.lowest == (larger ? 400u : 1200u) && Clocks::now(card) == 2800, "the clocks");
-                check(card.clocks[7] == 2850 && card.clocks[26] == 1 && (larger ? card.clocks.size() == 2 : card.clocks.size() == 4 && card.clocks[6] == 1200 && card.clocks[28] == 1), "the clocks' settings");
+                check(clocks.highest == 2850 && clocks.lowest == 1200 && Clocks::now(card) == 2800, "the clocks");
+                check(card.clocks[7] == 2850 && card.clocks[26] == 1 && card.clocks.size() == 4 && card.clocks[6] == 1200 && card.clocks[28] == 1, "the clocks' settings");
                 const int launches = card.launches;
                 check(first_shaders(guc, d).size() == 10 && card.contexts.empty() && card.launches - launches >= 200, "the first shaders");
             }

@@ -42,7 +42,7 @@ constexpr uint32_t align(uint32_t v, uint32_t to) { return (v + to - 1) / to * t
 
 constexpr uint32_t kCrashLog = 16 << 10, kDebugLog = 64 << 10, kCaptureLog = 1 << 20; // xe_guc_log.h
 constexpr uint32_t kAnswer = 64 << 10;
-constexpr uint32_t kExtra = 0x70000, kPool = 8 << 20; // Mode::Work
+constexpr uint32_t kExtra = 0x70000, kPool = 20 << 20; // Mode::Work
 
 // no promotion, compression, L3 class, L3 policy, L4 policy, coherence
 constexpr uint32_t pat(uint32_t np, uint32_t comp, uint32_t clos, uint32_t l3, uint32_t l4, uint32_t coh) {
@@ -218,7 +218,7 @@ void Guc::start() {
     params[1] = 1 | 1 << 1 | 1 << 2 | (kCrashLog / kPage - 1) << 4 | (kDebugLog / kPage - 1) << 6 | (kCaptureLog / (1 << 20) - 1) << 10 | (kGgtt + log_);
     if (work_) {
         params[2] = computeMask_ ? 1 << 11 : 0; // GUC_WA_DUAL_QUEUE
-        params[3] = 1 << 4;                     // GUC_CTL_ENABLE_LITE_RESTORE
+        params[3] = 1 << 2 | 1 << 4;            // GUC_CTL_ENABLE_SLPC (without it, it refuses Clocks' messages), GUC_CTL_ENABLE_LITE_RESTORE
     }
     params[4] = 1 << 6; // GUC_LOG_DISABLED
     params[5] = (kGgtt + tables_) / kPage << 1;

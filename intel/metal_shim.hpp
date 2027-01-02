@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MIT
+// For first.sh: enough of Metal for clang++ to compile the matrix kernel of metal/llama.cpp/nvidia.metal on Linux, as Metal's compiler would on a Mac.
+typedef unsigned char uchar; typedef unsigned short ushort; typedef unsigned int uint; typedef unsigned long ulong; typedef _Float16 half;
+typedef unsigned long uint64_t; typedef int int32_t; typedef short int16_t;
+#define V(T) typedef T T##2 __attribute__((ext_vector_type(2))); typedef T T##3 __attribute__((ext_vector_type(3))); typedef T T##4 __attribute__((ext_vector_type(4)));
+V(uint) V(ushort) V(half) V(float)
+typedef ushort4 packed_ushort4 __attribute__((aligned(2)));
+#define device __attribute__((address_space(1)))
+#define constant const __attribute__((address_space(2)))
+#define threadgroup __attribute__((address_space(3)))
+#define thread
+#define kernel __attribute__((always_inline))
+template<class T> struct El; 
+#define E4(T) template<> struct El<T##4>{ typedef T t; enum{n=4}; }; template<> struct El<T##2>{ typedef T t; enum{n=2}; };
+E4(uint) E4(ushort) E4(half) E4(float)
+template<class R, class A> inline R mk(A a) { if constexpr (__is_same(A, typename El<R>::t) || __is_arithmetic(A)) return (R)(typename El<R>::t)a; else return __builtin_convertvector(a, R); }
+template<class R, class A, class B> inline R mk(A a, B b) { return (R){(typename El<R>::t)a, (typename El<R>::t)b}; }
+template<class R, class A, class B, class C, class D> inline R mk(A a, B b, C c, D d) { typedef typename El<R>::t t; return (R){(t)a,(t)b,(t)c,(t)d}; }
+#define uint4(...) mk<uint4>(__VA_ARGS__)
+#define uint2(...) mk<uint2>(__VA_ARGS__)
+#define half4(...) mk<half4>(__VA_ARGS__)
+#define half2(...) mk<half2>(__VA_ARGS__)
+#define float4(...) mk<float4>(__VA_ARGS__)
+#define ushort4(...) mk<ushort4>(__VA_ARGS__)
+template<class R, class A> inline R as_type(A a) { return __builtin_bit_cast(R, a); }
+struct half4x4 { half4 c[4]; half4 & operator[](int i) { return c[i]; } const half4 & operator[](int i) const { return c[i]; } };
+inline int min(int a, int b) { return a < b ? a : b; }
+extern "C" { float4 air_simd_sum(float4) __asm("air.simd_sum.v4f32") __attribute__((convergent)); half2 air_fma(half2, half2, half2) __asm("air.fma.v2f16"); void air_barrier(int, int) __asm("air.wg.barrier") __attribute__((convergent)); 
+float4 windfall_matmul8x16(float4, half4, half4, half4) __asm("air.windfall_matmul8x16") __attribute__((convergent)); }
+inline half2 fma(half2 a, half2 b, half2 c) { return air_fma(a, b, c); }
+inline float4 simd_sum(float4 a) { return air_simd_sum(a); }
+namespace mem_flags { enum { mem_threadgroup = 2 }; }
+inline void threadgroup_barrier(int f) { air_barrier(f, 1); }
+struct ggml_metal_kargs_mul_mm { int32_t ne00; int32_t ne02; uint64_t nb01; uint64_t nb02; uint64_t nb03; int32_t ne12; uint64_t nb10; uint64_t nb11; uint64_t nb12; uint64_t nb13; int32_t ne0; int32_t ne1; int16_t r2; int16_t r3; };
