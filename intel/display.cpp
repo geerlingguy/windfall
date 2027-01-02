@@ -710,8 +710,8 @@ void Display::show(const Output &o, const Mode &m, const Picture &p, uint32_t he
             f = function(o.port, m, true, false, h.link.lanes);
             const uint64_t symbols = h.link.rate * 27000ull; // intel_link_compute_m_n
             bus_.wr32(pipe(MSA_MISC, head), 0x21);           // 8 bits, a clock that follows the link's
-            bus_.wr32(pipe(DATA_M1, head), uint32_t((m.clock * 24ull << 27) / (symbols * h.link.lanes * 8)) | 63u << 25);
-            bus_.wr32(pipe(DATA_N1, head), 1u << 27);
+            bus_.wr32(pipe(DATA_M1, head), uint32_t((m.clock * 24ull << 23) / (symbols * h.link.lanes * 8)) | 63u << 25);
+            bus_.wr32(pipe(DATA_N1, head), 1u << 23); // the registers hold 24 bits
             bus_.wr32(pipe(LINK_M1, head), uint32_t((uint64_t(m.clock) << 19) / symbols));
             bus_.wr32(pipe(LINK_N1, head), 1u << 19);
             bus_.wr32(pipe(DIP_CTL, head), 0);
