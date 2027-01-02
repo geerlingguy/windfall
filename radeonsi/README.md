@@ -94,6 +94,7 @@ shifts between Mesa versions. Drop each one once a Mesa release we use has it.
 |---|---|---|
 | Barrier fallback (no pthread barriers, e.g. macOS): `util_barrier_wait()` returned true in every thread, so a thread could destroy the barrier while another was still waking; processes froze on exit with an empty shader cache | `build.sh` edit of `src/util/u_thread.[ch]` | Fixed on main (99c1fd045, MR !45829), not in 26.3 |
 | radeonsi writes its own context defaults (`has_clear_state` off; `AC_WINDFALL_CLEAR_STATE=1` undoes it) | `build.sh` edit of `src/amd/common/ac_gpu_info.c` | No: our `gfx-init` doesn't load a clear-state table yet |
+| Intel's cards (`WINDFALL_INTEL=1`): anv works on `xe_windfall_drm.c`, which answers what Linux's `xe` would, and on the lent card what a monitor shows doesn't stay in the card's caches | `mesa-anv.patch` | No: specific to our setup |
 | Graphics/compute code built without OpenGL or Vulkan (`with_gfx_compute`) | `mesa-26.patch`, `meson.build` | No: build-config only |
 | GFX8 16-bit texels: Polaris returns them a dword per channel, and 26.3's ACO reads them packed, so half-float textures came out red-only. The renderer samples at 32 bits instead | `radeonsi/air-gfx8.patch` (renderer builds only) | Fixed on main by MR !45522 (Oct 2026), not in 26.3 |
 | Threads keep SIGBUS unblocked (device memory faults on unaligned access) | `mesa-26.patch`, `u_thread.c` | No: specific to our setup |
