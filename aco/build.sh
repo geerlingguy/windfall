@@ -6,10 +6,11 @@
 # The AIR front end (compiler/air2nir.c, from pectin) turns AIR into NIR, and
 # Mesa's ACO compiler turns that into GCN 3 code. Mesa is the pinned 26.3.3
 # archive with mesa/patches, unpacked and built in build/windfall-aco.
+# Mesa's Jay does the same for Intel's Battlemage (paco_intel.c).
 # With rustc, bindgen and cbindgen it also compiles for Nvidia's GA10x cards, with Mesa's NAK (paco_nak.c), whose Rust
 # crates meson downloads. WINDFALL_NAK=0 leaves that out, WINDFALL_NAK=1 fails if it can't be built.
 # LLVM: LLVM_CONFIG (default Homebrew's on a Mac, llvm-config elsewhere); 21
-# or newer. Linux also needs meson, ninja, python3-mako and libexpat.
+# or newer. Linux also needs meson, ninja, python3-mako, libexpat and libdrm.
 #
 # Usage: aco/build.sh [--reconfigure]
 #   then build/windfall-aco/windfall-aco --builtin fill_buffer -o fill.paco
@@ -41,7 +42,7 @@ fi
 hash=$(sha256 "$ARCHIVE" | cut -d' ' -f1)
 test "$hash" = 36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025 || { echo "Unexpected Mesa 26.3.3 archive" >&2; exit 1; }
 # linux-u64.patch only matters on Linux hosts (it is guarded by __linux__).
-patches=("$DEPS"/patches/{render,register-pressure,byte-dot,amd-compiler,linux-u64,lds-reads,loop-entries,nak-compiler,nak-unordered,nak-weak-loads,nak-scoreboards,nak-uniform-bases,nak-loop-exits,nak-loop-steps,nak-int-pipes,nak-group-barriers,nak-ready-times,nak-guarded-loads,nak-load-loops,nak-load-fences,nak-lea-high,nak-full-scoreboards,nak-live-sets,nak-next-uses,aco-spill-pairs,nir-many-phis,aco-merge-nodes,aco-code-prefetch,aco-min-waves,nak-spill-less,nak-ray-tracing,nak-phi-copies,nak-loop-spills,nak-more-registers,nak-reuse,nak-near-loads}.patch)
+patches=("$DEPS"/patches/{render,register-pressure,byte-dot,amd-compiler,linux-u64,lds-reads,loop-entries,nak-compiler,nak-unordered,nak-weak-loads,nak-scoreboards,nak-uniform-bases,nak-loop-exits,nak-loop-steps,nak-int-pipes,nak-group-barriers,nak-ready-times,nak-guarded-loads,nak-load-loops,nak-load-fences,nak-lea-high,nak-full-scoreboards,nak-live-sets,nak-next-uses,aco-spill-pairs,nir-many-phis,aco-merge-nodes,aco-code-prefetch,aco-min-waves,nak-spill-less,nak-ray-tracing,nak-phi-copies,nak-loop-spills,nak-more-registers,nak-reuse,nak-near-loads,brw-compiler}.patch)
 revision=$(cat "${patches[@]}" | sha256 | cut -d' ' -f1)
 if [[ ! -f "$MESA/.revision" || "$(cat "$MESA/.revision")" != "$revision" ]]; then
     tmp=$(mktemp -d "$ROOT/.mesa.XXXXXX")
@@ -104,7 +105,7 @@ if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ] || [ "$(cat "
     # shellcheck disable=SC2046
     meson setup "$BUILD" "$MESA" "${NATIVE_ARGS[@]}" --wrap-mode="$([ "$NAK" = 1 ] && echo default || echo nodownload)" \
         -Dnak-compiler="$([ "$NAK" = 1 ] && echo true || echo false)" \
-        -Dbuildtype=debugoptimized -Db_ndebug=true -Damd-compiler=true -Damd-use-llvm=false \
+        -Dbuildtype=debugoptimized -Db_ndebug=true -Damd-compiler=true -Damd-use-llvm=false -Dbrw-compiler=true -Dintel-elk=false \
         -Dvulkan-drivers=broadcom -Dgallium-drivers= -Dllvm=disabled -Dplatforms= \
         -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
         -Dvulkan-layers= -Dtools= -Dzstd=disabled -Dexpat=enabled -Dxmlconfig=disabled \
@@ -113,15 +114,27 @@ if [ ! -f "$BUILD/build.ninja" ] || [ "${1:-}" = "--reconfigure" ] || [ "$(cat "
     printf '%s' "$config" > "$BUILD/.windfall-config"
 fi
 LIBS=(
+    src/intel/compiler/jay/libintel_compiler_jay.a
+    src/intel/compiler/brw/libintel_compiler.a
+    src/intel/compiler/libintel_compiler_nir.a
+    src/intel/compiler/gen/libintel_compiler_gen.a
+    src/intel/common/libintel_common.a
+    src/intel/dev/libintel_dev.a
+    src/intel/mda/libmda.a
+    src/intel/isl/libisl.a
+    src/intel/isl/libisl_per_hw_ver{40,50,60,70,75,80,90,110,120,125,200,300,350}.a
+    src/intel/isl/libisl_tiled_memcpy.a
     src/amd/compiler/libaco.a
     src/amd/common/libamd_common.a
     src/amd/addrlib/libaddrlib.a
     src/compiler/nir/libnir.a
     src/compiler/libcompiler.a
+    src/util/libxmlconfig.a
     src/util/libmesa_util.a
     src/util/blake3/libblake3.a
     src/c11/impl/libmesa_util_c11.a
 )
+[ "$(uname -m)" != x86_64 ] || LIBS+=(src/intel/isl/libisl_tiled_memcpy_sse41.a)
 if [ "$NAK" = 1 ]; then LIBS=(src/nouveau/compiler/{libnak,libnak_rs}.a src/nouveau/nil/{libnil,liblibnil_format_table}.a src/nouveau/headers/libnvidia_headers_c.a src/compiler/rust/libcompiler_{c_helpers,bindings}.a "${LIBS[@]}"); fi
 GENERATED=()
 [ "$NAK" = 0 ] || GENERATED=(src/nouveau/nil/nil.h)
@@ -144,6 +157,7 @@ INC=(
     -I"$MESA/src/mesa" -I"$MESA/src/amd" -I"$MESA/src/amd/common" -I"$MESA/src/amd/common/nir"
     -I"$MESA/src/amd/compiler" -I"$BUILD/src" -I"$BUILD/src/compiler" -I"$BUILD/src/compiler/nir"
     -I"$BUILD/src/amd/common" -I"$BUILD/src/amd/compiler"
+    -I"$MESA/src/intel" -I"$MESA/src/intel/compiler" -I"$BUILD/src/intel" -I"$MESA/src/intel/compiler/gen" -I"$BUILD/src/intel/compiler/gen"
 )
 if [ "$NAK" = 1 ]; then
     INC+=(-I"$MESA/src/nouveau/compiler" -I"$MESA/src/nouveau/headers" -I"$BUILD/src/nouveau/nil" -I"$PROJECT/include")
@@ -161,6 +175,7 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
 "$CC" "${CFLAGS[@]}" -c "$MESA/src/amd/common/amdgpu_devices.c" -o "$OBJ/amdgpu_devices.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_compile.c" -o "$OBJ/paco_compile.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_nak.c" -o "$OBJ/paco_nak.o"
+"$CC" "${CFLAGS[@]}" -c "$HERE/paco_intel.c" -o "$OBJ/paco_intel.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_texture.c" -o "$OBJ/paco_texture.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_cache.c" -o "$OBJ/paco_cache.o"
 "$CC" "${CFLAGS[@]}" -c "$HERE/paco_nv_texture.c" -o "$OBJ/paco_nv_texture.o"
@@ -169,14 +184,14 @@ CFLAGS=("${ARCH[@]}" -O2 -g -std=gnu11 -Wall -Wno-unused-function -Wno-missing-f
 # Metal plug-in (metal/build.sh), with the Mesa archives it needs
 # listed in mesa.libs.
 rm -f "$ROOT/libpaco.a"
-"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" \
+"$(command -v xcrun >/dev/null && xcrun -f ar || echo ar)" rcs "$ROOT/libpaco.a" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_intel.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" \
     "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/air_rays_nv.o" "$OBJ/amdgpu_devices.o"
 printf '%s\n' "${LIBS[@]/#/$BUILD/}" > "$ROOT/mesa.libs"
 # NAK and NIR call each other, which only GNU ld needs to be told.
 GROUP=("${LIBS[@]/#/$BUILD/}")
-[ "$(uname)" = Darwin ] || GROUP=(-Wl,--start-group "${GROUP[@]}" -Wl,--end-group)
-"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/windfall-aco" "$OBJ/windfall_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" \
+[ "$(uname)" = Darwin ] || GROUP=(-Wl,--start-group "${GROUP[@]}" -Wl,--end-group -ldrm) # libdrm: Mesa's list of Intel cards asks the kernel's driver too
+"$CXX" ${ARCH[@]+"${ARCH[@]}"} -o "$ROOT/windfall-aco" "$OBJ/windfall_aco.o" "$OBJ/paco_compile.o" "$OBJ/paco_nak.o" "$OBJ/paco_intel.o" "$OBJ/paco_texture.o" "$OBJ/paco_cache.o" "$OBJ/paco_nv_texture.o" \
     "$OBJ/air2nir.o" \
     "$OBJ/air2nir_passes.o" "$OBJ/air_rays_nv.o" "$OBJ/amdgpu_devices.o" "${GROUP[@]}" \
     -L"$LLVM_LIB" $("$LLVM_CONFIG" --link-shared --libs) -Wl,-rpath,"$LLVM_LIB" -lexpat -lz -lpthread -lm

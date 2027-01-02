@@ -31,6 +31,7 @@
 #include "air2nir.h"
 #include "air_rays_nv.h"
 #include "paco_nak.h"
+#include "paco_intel.h"
 #include "paco_texture.h"
 
 #include "ac_descriptors.h"
@@ -55,6 +56,18 @@ is_nvidia(void)
    return g_gfx == PACO_SM86 || g_gfx == PACO_SM120;
 }
 
+static bool
+is_intel(void)
+{
+   return g_gfx == PACO_XE2;
+}
+
+static bool
+is_amd(void)
+{
+   return !is_nvidia() && !is_intel();
+}
+
 bool
 paco_is_nvidia(void)
 {
@@ -66,12 +79,76 @@ paco_gfx(void)
    return g_gfx;
 }
 
-/* air2nir asks the driver for its NIR options; this "driver" is ACO or NAK. */
+/* air2nir asks the driver for its NIR options; this "driver" is ACO, NAK or brw. */
 const struct nir_shader_compiler_options *
 mf_nir_options(struct mf_device *dev)
 {
    (void)dev;
-   return is_nvidia() ? paco_nak_options() : &g_nir_options;
+   return is_nvidia() ? paco_nak_options() : is_intel() ? paco_intel_options() : &g_nir_options;
+}
+
+/* Nvidia and Intel: the kernel's arguments, a struct paco_nv_args and the binding table */
+static nir_def *
+argument(nir_builder *b, unsigned components, unsigned bits, nir_def *offset)
+{
+   return is_intel() ? paco_intel_argument(b, components, bits, offset) : paco_nak_argument(b, components, bits, offset);
+}
+
+/* ---- SIMD-groups of 32 on Nvidia's and Intel's cards ---- */
+
+static nir_def *
+lane(nir_builder *b)
+{
+   return nir_load_subgroup_invocation(b);
+}
+
+static bool
+lower_simd(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   (void)data;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *res;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      res = nir_imm_intN_t(b, 32, in->def.bit_size);
+      break;
+   /* by the threads that are there, in a partial threadgroup (lower_partial_groups) */
+   case nir_intrinsic_load_subgroup_id:
+      res = nir_ushr_imm(b, nir_load_local_invocation_index(b), 5);
+      break;
+   case nir_intrinsic_load_num_subgroups: {
+      nir_def *size = nir_load_workgroup_size(b);
+      nir_def *n = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)), nir_channel(b, size, 2));
+      res = nir_ushr_imm(b, nir_iadd_imm(b, n, 31), 5);
+      break;
+   }
+   case nir_intrinsic_shuffle_xor:
+      res = nir_shuffle(b, in->src[0].ssa, nir_ixor(b, lane(b), in->src[1].ssa));
+      break;
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_shuffle_up: {
+      /* a source lane outside the SIMD-group: the thread keeps its own value */
+      const bool down = in->intrinsic == nir_intrinsic_shuffle_down;
+      nir_def *l = lane(b), *d = in->src[1].ssa;
+      nir_def *from = down ? nir_iadd(b, l, d) : nir_isub(b, l, d);
+      nir_def *ok = down ? nir_ult_imm(b, from, 32) : nir_uge(b, l, d);
+      res = nir_shuffle(b, in->src[0].ssa, nir_bcsel(b, ok, from, l));
+      break;
+   }
+   case nir_intrinsic_load_num_workgroups:
+      res = nir_u2uN(b, argument(b, 3, 32, nir_imm_int(b, offsetof(struct paco_nv_args, groups))), in->def.bit_size);
+      break;
+   default:
+      return false;
+   }
+   nir_def_replace(&in->def, res);
+   return true;
+}
+
+void
+paco_lower_simd(nir_shader *s)
+{
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_simd, nir_metadata_control_flow, NULL);
 }
 
 struct lower_state {
@@ -368,10 +445,10 @@ find_write_ends(nir_shader *s, const unsigned local[3], struct paco_kernel *out)
 static nir_def *
 slot_entry(nir_builder *b, struct lower_state *st, nir_def *index, unsigned component)
 {
-   if (is_nvidia()) {
+   if (!is_amd()) {
       nir_def *at = nir_iadd_imm(b, nir_imul_imm(b, index, PACO_TABLE_ENTRY_BYTES),
                                  sizeof(struct paco_nv_args) + (component ? 8 : 0));
-      return paco_nak_argument(b, 1, component ? 32 : 64, at);
+      return argument(b, 1, component ? 32 : 64, at);
    }
    nir_def *table = nir_pack_64_2x32(b, ac_nir_load_arg(b, st->args, st->table));
    nir_def *entry = nir_iadd(b, table, nir_u2u64(b, nir_imul_imm(b, index, PACO_TABLE_ENTRY_BYTES)));
@@ -536,8 +613,8 @@ lower_buffers(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static nir_def *
 load_grid(nir_builder *b, struct lower_state *st)
 {
-   if (is_nvidia())
-      return paco_nak_argument(b, 3, 32, nir_imm_int(b, offsetof(struct paco_nv_args, grid)));
+   if (!is_amd())
+      return argument(b, 3, 32, nir_imm_int(b, offsetof(struct paco_nv_args, grid)));
    return ac_nir_load_arg(b, st->args, st->grid);
 }
 
@@ -1531,6 +1608,11 @@ paco_init_locked(char *err, size_t errlen)
          snprintf(err, errlen, "Mesa's compiler for Nvidia cards does not start");
          return false;
       }
+   } else if (is_intel()) {
+      if (!paco_intel_options()) {
+         snprintf(err, errlen, "Mesa's compiler for Intel cards does not start");
+         return false;
+      }
    } else if (!paco_gpu_info(&g_info)) {
       snprintf(err, errlen, "Mesa has no description of this GPU");
       return false;
@@ -1541,7 +1623,7 @@ paco_init_locked(char *err, size_t errlen)
    mf_air_keep_int64(true);         /* nir_lower_int64 / ACO */
    mf_air_image_loads(true);        /* lower_textures */
    mf_air_global_size(true);        /* lower_grid_size */
-   mf_air_barrier_flags(is_nvidia()); /* its barrier for buffers takes long */
+   mf_air_barrier_flags(!is_amd()); /* its barrier for buffers takes long */
    mf_air_constant_tables(true);         /* they go behind the code */
    mf_air_ray_tracing(is_nvidia() ? mf_air_rays : g_info.gfx_level >= GFX12 ? mf_air_rays_amd : NULL);
    /* Larger arrays go to scratch memory: paco_nak.c, pick_arrays. With 128 words as RDNA4's limit, Blender's shade_background
@@ -1702,9 +1784,9 @@ lower_texture_access(nir_shader *s, struct lower_state *st, const char *kernel, 
    return false;
 }
 
-/* The rest for an Nvidia card: compile_nir's lowering of buffers and grids, then paco_nak.c. Frees s. */
+/* The rest for an Nvidia or Intel card: compile_nir's lowering of buffers and grids, then paco_nak.c or paco_intel.c. Frees s. */
 static bool
-compile_nvidia(nir_shader *s, const char *kernel, const unsigned local[3], const struct mf_air_info *air, bool print_nir,
+compile_other(nir_shader *s, const char *kernel, const unsigned local[3], const struct mf_air_info *air, bool print_nir,
                bool disasm, struct paco_kernel *out, char *err, size_t errlen)
 {
    struct lower_state st = {
@@ -1713,12 +1795,17 @@ compile_nvidia(nir_shader *s, const char *kernel, const unsigned local[3], const
                  .sampler_mask = air->sampler_mask & BITFIELD_MASK(PACO_SAMPLER_SLOTS)},
       .out = out,
    };
+   if (is_intel() && (air->texture_mask || air->texture_handles)) {
+      snprintf(err, errlen, "%s uses textures, not supported yet on Intel cards", kernel);
+      ralloc_free(s);
+      return false;
+   }
    if ((air->texture_mask || air->texture_handles) && !lower_texture_access(s, &st, kernel, err, errlen))
       return false;
    find_write_ends(s, local, out);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_buffers, nir_metadata_control_flow, &st);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_grid_size, nir_metadata_control_flow, &st);
-   paco_nak_lower_simd(s);
+   paco_lower_simd(s);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_partial_groups, nir_metadata_control_flow, &st);
    out->h = (struct paco_header){
       .magic = PACO_MAGIC,
@@ -1732,7 +1819,7 @@ compile_nvidia(nir_shader *s, const char *kernel, const unsigned local[3], const
       .texture_write_mask = st.layout.texture_write_mask,
       .sampler_mask = st.layout.sampler_mask,
    };
-   return paco_nak_compile(s, kernel, print_nir, disasm, out, err, errlen);
+   return (is_intel() ? paco_intel_compile : paco_nak_compile)(s, kernel, print_nir, disasm, out, err, errlen);
 }
 
 static bool
@@ -1816,7 +1903,7 @@ enum {
 static unsigned
 pick_passes(void)
 {
-   return is_nvidia() ? 0 : setting("WINDFALL_PASSES", g_info.gfx_level >= GFX12 || g_info.gfx_level == GFX8 ? PASS_SCRATCH | PASS_ATOMICS : 0);
+   return !is_amd() ? 0 : setting("WINDFALL_PASSES", g_info.gfx_level >= GFX12 || g_info.gfx_level == GFX8 ? PASS_SCRATCH | PASS_ATOMICS : 0);
 }
 
 /* Lanes per wave. Metal's SIMD-groups have 32, and with 32 lanes fewer wait for others that took another way.
@@ -1824,7 +1911,7 @@ pick_passes(void)
 static unsigned
 pick_wave(nir_shader *s, unsigned asked)
 {
-   if (is_nvidia() || g_info.gfx_level < GFX10 || (asked ? asked : setting("WINDFALL_WAVE", g_info.gfx_level >= GFX12 ? 32 : 64)) != 32)
+   if (!is_amd() || g_info.gfx_level < GFX10 || (asked ? asked : setting("WINDFALL_WAVE", g_info.gfx_level >= GFX12 ? 32 : 64)) != 32)
       return 64;
    nir_foreach_function_impl(impl, s) {
       nir_foreach_block(block, impl) {
@@ -1891,7 +1978,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
 
    t_wave = pick_wave(s, out->wave);
    bool scratch = false;
-   if (!is_nvidia()) {
+   if (is_amd()) {
       NIR_PASS(_, s, nir_lower_vars_to_scratch_global, glsl_get_natural_size_align_bytes, pick_arrays, NULL);
       out->private_bytes = align(align(s->scratch_size, 4) * t_wave, g_info.gfx_level >= GFX11 ? 256 : 1024);
       scratch = g_info.gfx_level < GFX11 && (t_spills || s->scratch_size); /* later cards know the address themselves */
@@ -1957,7 +2044,7 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
          return false;
       }
    }
-   if (g_info.gfx_level >= GFX12 && !is_nvidia()) { /* the stacks for walks through acceleration structures come last */
+   if (g_info.gfx_level >= GFX12 && is_amd()) { /* the stacks for walks through acceleration structures come last */
       uint32_t at = (s->info.shared_size + 127u) & ~127u;
       bool rays = false;
       NIR_PASS(rays, s, nir_shader_intrinsics_pass, place_ray_stacks, nir_metadata_control_flow, &at);
@@ -1987,10 +2074,10 @@ compile_nir(nir_shader *s, const char *kernel, const unsigned local[3], const ui
       ralloc_free(s);
       return false;
    }
-   if (is_nvidia()) {
+   if (!is_amd()) {
       NIR_PASS(matmul, s, nir_shader_intrinsics_pass, lower_wave_matmul, nir_metadata_control_flow, &matmul);
       if (!matmul)
-         return compile_nvidia(s, kernel, local, &air, print_nir, disasm, out, err, errlen);
+         return compile_other(s, kernel, local, &air, print_nir, disasm, out, err, errlen);
       snprintf(err, errlen, "%s uses matrix instructions that only GFX11 cards have here", kernel);
       ralloc_free(s);
       return false;
@@ -2314,7 +2401,7 @@ compile_way(const void *air_bytes, size_t air_size, const char *kernel, const st
    if (!paco_compile_once(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir, disasm, out, err,
                           errlen))
       return false;
-   if (is_nvidia() || g_info.gfx_level >= GFX11 || !out->h.scratch_bytes_per_wave ||
+   if (!is_amd() || g_info.gfx_level >= GFX11 || !out->h.scratch_bytes_per_wave ||
        (out->h.user_sgprs & ~PACO_WAVE32) != PACO_USER_SGPRS)
       return true;
    paco_kernel_free(out);
@@ -2374,7 +2461,7 @@ paco_compile_linked(const void *air_bytes, size_t air_size, const char *kernel,
    if (!paco_init(err, errlen)) /* for g_info */
       return false;
    const struct paco_kernel in = *out;
-   const bool choose = !is_nvidia() && g_info.gfx_level >= GFX12 && !in.wave && !getenv("WINDFALL_WAVE") && local[0] * local[1] * local[2] > 32;
+   const bool choose = is_amd() && g_info.gfx_level >= GFX12 && !in.wave && !getenv("WINDFALL_WAVE") && local[0] * local[1] * local[2] > 32;
    if (!compile_ways(air_bytes, air_size, kernel, linked, linked_count, local, tg_len, print_nir && !choose, disasm && !choose, out, err,
                      errlen))
       return false;

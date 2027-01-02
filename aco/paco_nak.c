@@ -74,61 +74,6 @@ paco_nak_argument(nir_builder *b, unsigned components, unsigned bits, nir_def *o
    return nir_ldc_nv(b, components, bits, nir_imm_int(b, 0), offset, .align_mul = bits / 8);
 }
 
-static nir_def *
-lane(nir_builder *b)
-{
-   return nir_load_subgroup_invocation(b);
-}
-
-static bool
-lower_simd(nir_builder *b, nir_intrinsic_instr *in, void *data)
-{
-   (void)data;
-   b->cursor = nir_before_instr(&in->instr);
-   nir_def *res;
-   switch (in->intrinsic) {
-   case nir_intrinsic_load_subgroup_size:
-      res = nir_imm_intN_t(b, 32, in->def.bit_size);
-      break;
-   /* by the threads that are there, in a partial threadgroup (lower_partial_groups) */
-   case nir_intrinsic_load_subgroup_id:
-      res = nir_ushr_imm(b, nir_load_local_invocation_index(b), 5);
-      break;
-   case nir_intrinsic_load_num_subgroups: {
-      nir_def *size = nir_load_workgroup_size(b);
-      nir_def *n = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)), nir_channel(b, size, 2));
-      res = nir_ushr_imm(b, nir_iadd_imm(b, n, 31), 5);
-      break;
-   }
-   case nir_intrinsic_shuffle_xor:
-      res = nir_shuffle(b, in->src[0].ssa, nir_ixor(b, lane(b), in->src[1].ssa));
-      break;
-   case nir_intrinsic_shuffle_down:
-   case nir_intrinsic_shuffle_up: {
-      /* a source lane outside the SIMD-group: the thread keeps its own value */
-      const bool down = in->intrinsic == nir_intrinsic_shuffle_down;
-      nir_def *l = lane(b), *d = in->src[1].ssa;
-      nir_def *from = down ? nir_iadd(b, l, d) : nir_isub(b, l, d);
-      nir_def *ok = down ? nir_ult_imm(b, from, 32) : nir_uge(b, l, d);
-      res = nir_shuffle(b, in->src[0].ssa, nir_bcsel(b, ok, from, l));
-      break;
-   }
-   case nir_intrinsic_load_num_workgroups:
-      res = nir_u2uN(b, paco_nak_argument(b, 3, 32, nir_imm_int(b, offsetof(struct paco_nv_args, groups))), in->def.bit_size);
-      break;
-   default:
-      return false;
-   }
-   nir_def_replace(&in->def, res);
-   return true;
-}
-
-void
-paco_nak_lower_simd(nir_shader *s)
-{
-   NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_simd, nir_metadata_control_flow, NULL);
-}
-
 /* Whether the warps of a threadgroup can run on different processors (paco_nv_spreads): they are whole, and neither wait for
  * each other nor share threadgroup memory. */
 static bool
@@ -1178,7 +1123,7 @@ paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm,
    NIR_PASS(_, s, nir_shader_intrinsics_pass, swap_barrier_modes, nir_metadata_all, s);
    const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
    NIR_PASS(_, s, nir_lower_compute_system_values, &csv);
-   NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_simd, nir_metadata_control_flow, NULL);
+   paco_lower_simd(s);
    struct split split = {.warps = spread_warps(s)};
    bool sees = paco_gfx() != PACO_SM120; /* not measured on older cards */
    nir_shader_instructions_pass(s, sees_warps, nir_metadata_all, &sees);
@@ -1271,11 +1216,6 @@ paco_nak_argument(nir_builder *b, unsigned components, unsigned bits, nir_def *o
 {
    (void)offset;
    return nir_undef(b, components, bits);
-}
-void
-paco_nak_lower_simd(nir_shader *s)
-{
-   (void)s;
 }
 bool
 paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm, struct paco_kernel *out, char *err,

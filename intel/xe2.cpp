@@ -59,6 +59,7 @@ const char *model(uint16_t device) { // Mesa's include/pci_ids/iris_pci_ids.h
     case 0xe20c: return "Arc B570";
     case 0xe211: return "Arc Pro B60";
     case 0xe212: return "Arc Pro B50";
+    case 0xe223: return "Arc Pro B70"; // seen on the card
     default: return nullptr;
     }
 }

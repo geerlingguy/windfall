@@ -14,8 +14,6 @@ const struct nv_device_info *paco_nak_device(void);
 
 /* Reads constant buffer 0, which holds the kernel's arguments (struct paco_nv_args, then the binding table). */
 nir_def *paco_nak_argument(nir_builder *b, unsigned components, unsigned bits, nir_def *offset);
-/* Metal's SIMD-groups are Nvidia's warps, 32 threads both: only their numbering and a few operations need work. */
-void paco_nak_lower_simd(nir_shader *s);
 /* Fills in out->h, which has all that doesn't depend on the card, and out->code. Frees s. */
 bool paco_nak_compile(nir_shader *s, const char *kernel, bool print_nir, bool disasm, struct paco_kernel *out, char *err,
                       size_t errlen);
