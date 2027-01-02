@@ -5,6 +5,8 @@
 #pragma once
 #include "guc.hpp"
 
+#include <functional>
+
 namespace windfall::intel {
 
 // What jobs see as their memory: 48 bits of addresses, in a page table of five levels
@@ -13,11 +15,15 @@ public:
     explicit Space(Guc &guc);
     // VRAM at `vram` appears at `address`. All three in whole 4 KiB; 2 MiB pages where they fit. Don't change a mapping in use
     void map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache = kUncached);
+    // The same in 4 KiB pages, for addresses that may have been mapped this way before. Jobs sent after it see the change
+    void point(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache = kUncached) { write(address, vram, bytes, cache, true); }
+    uint32_t number() const { return root_ >> 12; } // the card tells spaces apart by it
     uint64_t root() const; // what a context takes
     static constexpr uint32_t kCached = 0, kUncached = 3; // entries of the card's table of cache settings (xe2_pat_table)
     static constexpr uint32_t kHost = 5; // for the machine's own memory, where `vram` is then its bus address: reads and writes see what the CPU's caches hold
 
 private:
+    void write(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache, bool again);
     Guc &guc_;
     uint32_t root_;
 };
@@ -31,6 +37,8 @@ public:
     static constexpr uint32_t kAhead = 4096; // the render engine reads that far ahead, others less (Mesa's engine_class_prefetch)
     void wait(uint32_t us);      // for everything submitted. Throws Error with what the GuC and the engine say
     bool done(); // all of it
+    // While another program talks to the GuC: what has it say that the queue with this id got longer. After the first job. Empty: this one does again
+    void through(std::function<void(uint32_t id)> other) { other_ = std::move(other); }
     const Engine &engine() const { return engine_; }
     // Another program goes on with the ring, in slots of WF_XE_JOB_DWORDS (windfall_intel.h)
     struct Place {
@@ -49,6 +57,7 @@ private:
     uint32_t ring_ = 0, context_ = 0; // offsets in the GuC's memory
     uint32_t tail_ = 0, count_ = 0;   // bytes, jobs
     bool enabled_ = false;
+    std::function<void(uint32_t)> other_;
 };
 
 // Lets the GuC choose the graphics clock, by how much there is to do (SLPC). Without it the card stays at the clock that it started with

@@ -17,12 +17,15 @@
 //                   the same, then shows a test picture on every monitor, with its preferred mode or this one: bars, a gray ramp, a
 //                   white frame, and one small square for the first monitor, two for the second. It moves the pointer, and
 //                   changes to a second picture with the bars the other way around and back each second. Writes to VRAM
-//   serve GUC.bin   macOS: starts the GuC and gives the card to the kernel, for Metal, until Ctrl-C or SIGTERM
+//   serve GUC.bin [any [WIDTHxHEIGHT[@HZ]]]
+//                   macOS: starts the GuC and gives the card to the kernel, for Metal, until Ctrl-C or SIGTERM. With any, each
+//                   monitor on the card also gets a desktop
 //   check GUC.bin   offline, no card: takes linux-firmware's xe/bmg_guc_70.bin apart
-#include "display.hpp"
+#include "displays.hpp"
 #include "share.hpp"
 #include "shaders.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -34,6 +37,7 @@
 #ifdef WINDFALL_MALUM
 #include "malum_iokit.h"
 #include "kext_bus.hpp"
+#include "../displays/kernel_host.hpp"
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -239,6 +243,8 @@ int jobs(const char *path, bool shaders) {
         for (const auto &line : first_jobs(guc)) printf("  %s\n", line.c_str());
         fflush(stdout);
         printf("  as macOS's kernel gives them: 700 jobs right, %.0f us each\n", test_shared(guc, d));
+        test_copier(guc, Shared::kClients);
+        printf("  copies of rows right\n");
         fflush(stdout);
         if (shaders)
             for (const auto &line : first_shaders(guc, d)) printf("  %s\n", line.c_str());
@@ -347,7 +353,84 @@ int pictures(double seconds, const char *want) {
 #ifdef WINDFALL_MALUM
 volatile sig_atomic_t interrupted = 0;
 
-int serve(const char *path) {
+// The desktop on the card's monitors. Whatever goes wrong here, programs keep the card
+class Monitors {
+public:
+    Monitors(CardBus &bus, Guc &guc, uint64_t window, const windfall::Mode &size) : bus_(bus), window_(window), display_(bus), heads_(display_, bus), kernel_(bus.connection()) {
+        const uint64_t caps = bus.caps();
+        attempt("start", [&] {
+            if ((caps & (WF_CAP_DISPLAYS | WF_CAP_SCANOUT)) != (WF_CAP_DISPLAYS | WF_CAP_SCANOUT)) fail("this kernel has no display for each of several monitors");
+            const auto allocate = [&](uint64_t pictures, uint64_t glyphs) {
+                constexpr uint64_t kWhole = 2 << 20;
+                const uint64_t from = Shared::kClients, behind = from + pictures;
+                kept_ = (pictures + glyphs + kWhole - 1) & ~(kWhole - 1);
+                bus_.open_vram(from + kept_);
+                for (uint64_t i = 0; i < glyphs; i += 4) bus_.set_vram32(behind + i, 0);
+                return windfall::displays::Area{from, behind};
+            };
+            desktop_ = std::make_unique<windfall::displays::Desktop>(heads_, allocate, kernel_, caps, false, size);
+            display_.start();
+            display_.window(Shared::kClients, kept_);
+            windfall::displays::SecondScreen::Host second;
+            second.allocate = [this](uint64_t bytes, uint64_t &handle, uint64_t &address) {
+                if (!window_ || !bus_.allocate(bytes, WF_ALLOC_HOST, handle)) return false;
+                address = window_ + (handle - WF_HOST_OFFSET);
+                return true;
+            };
+            second.release = [this](uint64_t handle) { bus_.release(handle); };
+            second.show = [this](uint64_t handle, uint32_t width, uint32_t height, uint32_t pitch, uint64_t &held) { return bus_.second_screen(handle, width, height, pitch, held); };
+            uint32_t id = 2; // Shared has 1
+            desktop_->open([&](bool) {
+                auto c = std::make_unique<Copier>(guc, id++, Shared::kClients, kept_);
+                copiers_.push_back(c.get());
+                return c;
+            }, &second);
+        });
+    }
+    uint64_t kept() const { return kept_; } // for Shared::handoff()
+    void handed_off() {
+        for (Copier *const c : desktop_ ? copiers_ : std::vector<Copier *>{}) c->through([this](uint32_t id) { bus_.push(id); });
+    }
+    bool tick() { // about once a millisecond
+        attempt("later", [&] { desktop_->tick(); });
+        return desktop_ != nullptr;
+    }
+    void end() { // before the kernel gives the card back
+        attempt("at the end", [&] { desktop_->end(), display_.stop(); });
+        for (uint32_t i = 0; i < 1000 && desktop_ && !std::all_of(copiers_.begin(), copiers_.end(), [](Copier *c) { return c->done(); }); i++) bus_.delay_us(1000);
+    }
+    void taken_back() {
+        for (Copier *const c : desktop_ ? copiers_ : std::vector<Copier *>{}) c->through({});
+        desktop_.reset();
+    }
+
+private:
+    template <class F> void attempt(const char *what, F f) {
+        try {
+            if (desktop_ || !strcmp(what, "start")) f();
+        } catch (const std::runtime_error &e) {
+            printf("no picture on the card, %s: %s\n", what, e.what());
+            fflush(stdout);
+            broken_ = std::move(desktop_); // its contexts may still have work, and the GuC belongs to the kernel
+        }
+    }
+    CardBus &bus_;
+    const uint64_t window_; // on the bus, or 0
+    Display display_;
+    Heads heads_;
+    windfall::displays::KernelHost kernel_;
+    uint64_t kept_ = 0;
+    std::vector<Copier *> copiers_; // the desktop's
+    std::unique_ptr<windfall::displays::Desktop> desktop_, broken_;
+};
+
+int serve(const char *path, bool monitors, const char *want) {
+    windfall::Mode size{};
+    if (want) {
+        unsigned width = 0, height = 0, hz = 0;
+        if (sscanf(want, "%ux%u@%u", &width, &height, &hz) < 2) fail("%s is no mode, such as 1920x1080@60", want);
+        size.hdisplay = uint16_t(width), size.vdisplay = uint16_t(height), size.clock = hz;
+    }
     const auto file = load(path);
     CardBus bus(true);
     if (bus.runs()) fail("the kernel has the card already: is another windfall-intel running?");
@@ -375,22 +458,28 @@ int serve(const char *path) {
     std::string error;
     {
         Shared &shared = *queue;
-        Shared::Handoff h = shared.handoff();
+        std::optional<Monitors> screens;
+        if (monitors) screens.emplace(bus, guc, host.address, size);
+        Shared::Handoff h = shared.handoff(screens ? screens->kept() : 0);
         if (!host.bytes) h[11] = bus.host().bytes; // nothing of it for programs
         bus.hand_off(h);
+        if (screens) screens->handed_off();
         const char *name = model(bus.id);
         printf("macOS has the %s: %" PRIu64 " MiB of VRAM for programs, %u to %u MHz\n", name ? name : "card", h[7] >> 20, clocks.lowest, clocks.highest);
         fflush(stdout);
         try {
-            while (!interrupted) {
-                guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
-                bus.delay_us(100000);
+            for (uint32_t i = 0; !interrupted; i++) {
+                const bool shows = screens && screens->tick();
+                if (!shows || i % 100 == 0) guc.listen(); // what the GuC reports, such as a page fault. The kernel only writes to it
+                bus.delay_us(shows ? 1000 : 100000);
             }
+            if (screens) screens->end();
         } catch (const Error &e) {
             error = std::string(e.what()) + ". " + guc.describe(shared.engine());
         }
         bus.take_back();
         shared.returned();
+        if (screens) screens->taken_back();
         if (error.empty()) bus.delay_us(100000); // for the last job. If that isn't enough, the stop below resets the graphics part
     }
     queue.reset();
@@ -421,7 +510,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && command == "jobs") return jobs(argv[2], false);
         if (argc == 3 && command == "shaders") return jobs(argv[2], true);
 #ifdef WINDFALL_MALUM
-        if (argc == 3 && command == "serve") return serve(argv[2]);
+        if (argc >= 3 && argc <= 5 && command == "serve" && (argc == 3 || !strcmp(argv[3], "any"))) return serve(argv[2], argc > 3, argc > 4 ? argv[4] : nullptr);
 #endif
         if (argc == 3 && command == "check") return check(argv[2]);
         fprintf(stderr, "usage: [WINDFALL_PCI=DDDD:BB:DD.F] windfall-intel identify|details|outputs|picture SECONDS [MODE], or windfall-intel start|jobs|shaders|serve|check GUC.bin. Linux needs the address and has no serve\n");

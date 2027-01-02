@@ -710,10 +710,10 @@ IOReturn message_place(Accel *a, uint32_t &place) {
     place = skip ? 0 : tail;
     return kIOReturnSuccess;
 }
-void schedule(Accel *a, uint32_t place) {
+void schedule(Accel *a, uint32_t place, uint32_t context) {
     uint32_t m[WF_XE_SCHEDULE_DWORDS];
     wf_xe_message(m, a->messages++, WF_XE_SCHEDULE, 1);
-    m[WF_XE_MESSAGE_DWORDS] = a->context;
+    m[WF_XE_MESSAGE_DWORDS] = context;
     for (uint32_t i = 0; i < WF_XE_SCHEDULE_DWORDS; ++i) a->sender.wr32(WF_XE_SEND_QUEUE + (place + i) * 4, m[i]);
     (void)a->sender.rd32(WF_XE_SEND_QUEUE + place * 4); // all of it is there before the tail moves
     a->sender.wr32(WF_XE_SEND_TAIL, (place + WF_XE_SCHEDULE_DWORDS) % WF_XE_SEND_DWORDS);
@@ -734,7 +734,16 @@ IOReturn emit_intel(Accel *a, uint64_t batch, uint64_t at, uint32_t value) {
     a->wptr += WF_XE_JOB_DWORDS;
     a->tail.wr32(0, uint32_t(a->wptr & a->ringMask) * 4);
     (void)a->tail.rd32(0);
-    schedule(a, place);
+    schedule(a, place, a->context);
+    return kIOReturnSuccess;
+}
+
+// PUSH: another context's ring, which windfall-intel wrote to itself
+IOReturn push_intel(Accel *a, uint64_t context) {
+    uint32_t place;
+    if (!context || context == a->context || context > 0xffff) return kIOReturnBadArgument;
+    if (const IOReturn r = message_place(a, place)) return r;
+    schedule(a, place, uint32_t(context));
     return kIOReturnSuccess;
 }
 #endif
@@ -1174,6 +1183,10 @@ IOReturn client_method(void *self, uint32_t selector, IOExternalMethodArguments 
 #if WF_NVIDIA
     } else if (selector == WF_SEL_PUSH) {
         const uint32_t bytes = args->structureInputSize;
+#if WF_INTEL
+        if (intel(a)) out[0] = 0, r = is_root(self) ? push_intel(a, in[0]) : kIOReturnNotPrivileged;
+        else
+#endif
         r = in[0] || bytes % 8 || bytes > WF_PUSH_MAX * 8 ? kIOReturnBadArgument
                                                          : push(a, self, static_cast<const uint64_t *>(args->structureInput), bytes / 8, out);
 #endif

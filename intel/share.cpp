@@ -46,10 +46,11 @@ Shared::Shared(Guc &guc, const Details &details, const HostWindow &host)
         if (guc.bus().now_us() - begin > 10000) fail("what the card wrote to the host's memory didn't arrive");
 }
 
-Shared::Handoff Shared::handoff() {
+Shared::Handoff Shared::handoff(uint64_t kept) {
+    if (kept % kLarge || kept >= usable_ - kClients - kTop) fail("can't keep %llu MiB of VRAM", (unsigned long long)(kept >> 20));
     const Queue::Place p = queue_.hand_over();
     // The fence counts from 0
-    return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, usable_ - kTop + kFence, 0, kAddress, kClients, usable_ - kClients - kTop, WF_XE_CARD,
+    return {Guc::kVram + p.ring, WF_XE_RING_BYTES / 4, p.next, usable_ - kTop + kFence, 0, kAddress, kClients + kept, usable_ - kClients - kept - kTop, WF_XE_CARD,
             Guc::kVram + p.tail, Guc::kVram + guc_.sender(), 0, p.id, usable_ >> 20};
 }
 

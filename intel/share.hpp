@@ -19,7 +19,8 @@ public:
     // either doesn't arrive: the card may have to start again then
     Shared(Guc &guc, const Details &details, const HostWindow &host = {});
     using Handoff = std::array<uint64_t, 14>;          // windfall_intel.h. From then on only the kernel talks to the GuC
-    Handoff handoff();
+    // kept: bytes of VRAM from kClients on that programs don't get, such as pictures on monitors. Whole 2 MiB
+    Handoff handoff(uint64_t kept = 0);
     void returned(); // the kernel has stopped
     const Engine &engine() const { return queue_.engine(); }
     static constexpr uint64_t kAddress = 1ull << 40;    // of VRAM's first byte

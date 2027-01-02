@@ -73,16 +73,42 @@ public:
         const kern_return_t error = IOConnectCallScalarMethod(connection_, WF_SEL_HANDOFF, in.data(), uint32_t(in.size()), nullptr, nullptr);
         if (error != KERN_SUCCESS) fail("the kernel doesn't take the card (0x%x): is its Windfall new enough?", unsigned(error));
     }
+    // Another context of this program got longer (Queue::through). Once the kernel has the card
+    void push(uint32_t context) {
+        const uint64_t in = context;
+        uint64_t out = 0;
+        kern_return_t error = KERN_SUCCESS;
+        for (int tries = 0; tries < 10; tries++) { // busy: the GuC hasn't read what it got before
+            uint32_t n = 1;
+            if ((error = IOConnectCallScalarMethod(connection_, WF_SEL_PUSH, &in, 1, &out, &n)) == KERN_SUCCESS) return;
+            delay_us(1000);
+        }
+        fail("the kernel doesn't take the copies (0x%x): is its Windfall new enough?", unsigned(error));
+    }
+    uint64_t caps() {
+        uint64_t info[9] = {};
+        uint32_t n = 9;
+        return IOConnectCallScalarMethod(connection_, WF_SEL_INFO, nullptr, 0, info, &n) == KERN_SUCCESS && n == 9 ? info[8] : 0;
+    }
+    io_connect_t connection() const { return connection_; } // for displays/kernel_host.hpp
+    bool allocate(uint64_t bytes, uint32_t flags, uint64_t &offset) {
+        const uint64_t in[2] = {bytes, flags};
+        uint32_t n = 1;
+        return IOConnectCallScalarMethod(connection_, WF_SEL_ALLOC, in, 2, &offset, &n) == KERN_SUCCESS;
+    }
+    void release(uint64_t offset) { IOConnectCallScalarMethod(connection_, WF_SEL_FREE, &offset, 1, nullptr, nullptr); }
+    // A finished frame in host memory, for the host's second screen (VGA). Width 0: no more
+    bool second_screen(uint64_t handle, uint32_t width, uint32_t height, uint32_t pitch, uint64_t &held) {
+        const uint64_t in[4] = {handle, width | uint64_t(height) << 32, pitch, 0};
+        uint32_t n = 1;
+        return IOConnectCallScalarMethod(connection_, WF_SEL_VGA, in, 4, &held, &n) == KERN_SUCCESS;
+    }
     void take_back() { // programs get errors from here on
         Shared::Handoff none{};
         none[8] = WF_XE_CARD;
         hand_off(none);
     }
-    bool runs() { // the kernel has the card's queue, so programs can use it
-        uint64_t info[9] = {};
-        uint32_t n = 9;
-        return IOConnectCallScalarMethod(connection_, WF_SEL_INFO, nullptr, 0, info, &n) == KERN_SUCCESS && n == 9 && info[8] & WF_CAP_INTEL;
-    }
+    bool runs() { return caps() & WF_CAP_INTEL; } // the kernel has the card's queue, so programs can use it
     uint16_t id = 0;
     uint8_t revision = 0;
 

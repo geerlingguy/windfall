@@ -336,12 +336,13 @@ constexpr uint64_t kInVram = 1 << 11, kAtomics = 1 << 10 /* XE_USM_PPGTT_PTE_AE 
 Space::Space(Guc &guc) : guc_(guc), root_(guc.take(kPage)) {}
 uint64_t Space::root() const { return (Guc::kVram + root_) | kTable; }
 
-void Space::map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache) { // xe_pt.c, xelp_pte_encode_addr
+void Space::map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache) { write(address, vram, bytes, cache, false); }
+void Space::write(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache, bool again) { // xe_pt.c, xelp_pte_encode_addr
     if ((address | vram | bytes) % kPage || !bytes || cache > 31 || address >> 48 || bytes > (1ull << 48) - address)
         fail("can't map 0x%llx bytes at 0x%llx", (unsigned long long)bytes, (unsigned long long)address);
     const auto entry = [&](uint32_t table, uint64_t index) { return table + uint32_t(index & 511) * 8; };
     for (const uint64_t end = address + bytes; address < end;) {
-        const bool large = (address | vram) % (2 << 20) == 0 && end - address >= 2 << 20;
+        const bool large = !again && (address | vram) % (2 << 20) == 0 && end - address >= 2 << 20;
         uint32_t table = root_;
         for (int level = 4; level > int(large); level--) {
             const uint32_t at = entry(table, address >> (12 + 9 * level));
@@ -355,7 +356,7 @@ void Space::map(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cache)
             table = uint32_t((v & kAddress) - Guc::kVram);
         }
         const uint32_t at = entry(table, address >> (large ? 21 : 12));
-        if (guc_.word(at)) fail("0x%llx is mapped already", (unsigned long long)address);
+        if (!again && guc_.word(at)) fail("0x%llx is mapped already", (unsigned long long)address);
         uint64_t v = vram | kPresent | (cache == kHost ? 0 : kInVram | kAtomics) | (cache & 3) << 3 | (large ? kLarge | uint64_t(cache >> 2 & 1) << 12 : uint64_t(cache >> 2 & 1) << 7);
         v |= uint64_t(cache >> 3 & 1) << 62 | uint64_t(cache >> 4) << 61; // XELPG_PPGTT_PTE_PAT3, XE2_PPGTT_PTE_PAT4
         guc_.set_word(at + 4, uint32_t(v >> 32));
@@ -375,7 +376,7 @@ Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space) : 
     image[CTX_CONTEXT_CONTROL] = 9 << 16 | 9; // INHIBIT_SYN_CTX_SWITCH, and ENGINE_CTX_RESTORE_INHIBIT as the rest of the context is empty
     image[CTX_RING_START] = Guc::kGgtt + ring_;
     image[CTX_RING_CTL] = (kRing - kPage) | 1;
-    image[CTX_ASID] = 1;
+    image[CTX_ASID] = space.number();
     image[CTX_PDP0_UDW] = uint32_t(space.root() >> 32);
     image[CTX_PDP0_LDW] = uint32_t(space.root());
     image[CTX_MI_MODE] = STOP_RING << 16;
@@ -430,7 +431,10 @@ void Queue::submit(uint64_t batch) {
     guc_.word(ring_);
     guc_.set_word(context_ + kPage + CTX_RING_TAIL * 4, tail_);
     guc_.word(context_ + kPage + CTX_RING_TAIL * 4);
-    if (enabled_) {
+    if (other_) {
+        if (!enabled_) fail("the queue has to run before others talk to the GuC");
+        other_(id_);
+    } else if (enabled_) {
         guc_.tell({0x1000, id_});
     } else {
         enabled_ = true;

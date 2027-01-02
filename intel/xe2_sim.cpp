@@ -6,6 +6,7 @@
 // does that for every thread that a launch asks for.
 // Usage: xe2_sim [GUC.bin]
 #include "first_shaders.hpp"
+#include "displays.hpp"
 #include "share.hpp"
 #include "shaders.hpp"
 
@@ -139,6 +140,7 @@ struct GucCard : Card {
     }
     uint32_t &word(uint64_t at) {
         if (at >= details() - (4ull << 20) && at < 32ull << 30 && !(at & 3)) return top[at];
+        if (at >= 128ull << 20 && at < 130ull << 20 && !(at & 3)) return top[at]; // pictures
         check(at >= 64ull << 20 && at < 96ull << 20 && !(at & 3), "a VRAM address");
         return vram[(at - (64ull << 20)) / 4];
     }
@@ -503,7 +505,7 @@ struct WorkCard final : GucCard {
     }
     uint64_t root = 0;
     static constexpr uint64_t kHostAddress = 0xa4800000;
-    uint32_t host[2048] = {}; // the start of a window of 2 MiB and 4 KiB
+    uint32_t host[16384] = {}; // the start of a window of 2 MiB and 4 KiB
     uint32_t *job(uint64_t address) { // through the page table
         uint64_t table = root;
         for (int level = 4; level >= 0; level--) {
@@ -515,7 +517,7 @@ struct WorkCard final : GucCard {
                 if (!(v & 1 << 11)) { // the host's: an uncached page that snoops
                     check((v & 0xc1b) == 0xb && v >> 61 == 0 && v & (level ? 1 << 12 : 1 << 7), "a page of the host's");
                     const uint64_t mask = level ? 0x1fffff : 0xfff, to = (v & 0xffffffffff000ull & ~mask) + (address & mask & ~3ull);
-                    return to == address && to >= kHostAddress && to < kHostAddress + sizeof host ? &host[(to - kHostAddress) / 4] : nullptr;
+                    return (to == address || address >> 44 == 1) && to >= kHostAddress && to < kHostAddress + sizeof host ? &host[(to - kHostAddress) / 4] : nullptr;
                 }
                 check((v & 0xc03) == 0xc03 && ((v & 0x18) == 0x18 || !(v & 0x18)), "a page");
                 const uint64_t mask = level ? 0x1fffff : 0xfff;
@@ -774,19 +776,23 @@ struct WorkCard final : GucCard {
                 uint32_t *d = job(to), *s = job(uint64_t(next()) << 32 | from);
                 check(d && s, "a copy's memory");
                 *d = *s;
+            } else if (w == 0x13000002) { // MI_FLUSH_DW between two copies
+                check(c.kind == 3 && !next() && !next() && !next(), "a flush");
             } else if (w == 0x50800008) {
                 check(c.kind == 3, "a copy on another engine");
                 const uint32_t d1 = next(), d2 = next(), d3 = next();
                 const uint64_t tl = next(), to = uint64_t(next()) << 32 | tl;
                 const uint32_t d6 = next(), d7 = next();
                 const uint64_t fl = next(), from = uint64_t(next()) << 32 | fl;
-                check(d1 == 0xc3301000 && !d2 && !d6 && d7 == 0x00301000 && (d3 & 0xffff) == 1024, "a copy");
-                for (uint64_t i = 0; i < (d3 >> 16) * 4096ull; i += 4) {
-                    const uint32_t *a = job(from + i);
-                    uint32_t *b = job(to + i);
-                    if (!a || !b) return false;
-                    *b = *a;
-                }
+                check((d1 & 0x3fff0000) == 0x03300000 && !d2 && !d6 && (d7 & ~0xffffu) == 0x00300000, "a copy");
+                check((d3 & 0xffff) * 4 <= std::min(d1 & 0xffff, d7 & 0xffff), "a copy's rows are longer than they are apart");
+                for (uint64_t i = 0; i < (d3 >> 16); i++)
+                    for (uint64_t x = 0; x < (d3 & 0xffff) * 4; x += 4) {
+                        const uint32_t *a = job(from + i * (d7 & 0xffff) + x);
+                        uint32_t *b = job(to + i * (d1 & 0xffff) + x);
+                        if (!a || !b) return false;
+                        *b = *a;
+                    }
                 copies++;
             } else {
                 check(false, "a command of a job");
@@ -835,6 +841,23 @@ static void work_tests(const std::vector<uint8_t> &file) {
             const int before = card.jobs;
             test_shared(guc, d);
             check(card.jobs - before == 701, "the kernel's jobs");
+            test_copier(guc, Shared::kClients);
+            { // from the machine's memory, which moves
+                Copier copier(guc, 3, Shared::kClients, 2 << 20);
+                uint32_t others = 0;
+                copier.through([&](uint32_t id) { others += id, guc.tell({0x1000, id}); });
+                for (uint32_t k = 0; k < 8; k++) {
+                    for (uint32_t i = 0; i < 1024; i++) card.host[k * 1024 + 16 + i] = (k + 1) * 1000 + i;
+                    const uint64_t from = copier.host(windfall::displays::Copier::Host::Picture, WorkCard::kHostAddress + k * 4096 + 64, 4096);
+                    check(from && from == copier.host(windfall::displays::Copier::Host::Picture, WorkCard::kHostAddress + k * 4096 + 64, 4096), "a picture's place");
+                    copier.rows(from, 4096, copier.vram(Shared::kClients + k * 4096), 4096, 4096, 1);
+                    copier.start();
+                    while (!copier.done()) card.delay_us(1);
+                    check(card.vram32(Shared::kClients + k * 4096 + 400) == (k + 1) * 1000 + 100, "a picture from the machine's memory");
+                }
+                check(others == 24 && !copier.host(windfall::displays::Copier::Host::Pointer, WorkCard::kHostAddress, 3 << 20), "the kernel's part");
+                copier.through({});
+            }
             {
                 const Shared shared(guc, d, {WorkCard::kHostAddress, (2 << 20) + 4096, card.host});
                 check(card.job(WorkCard::kHostAddress + 64) == &card.host[16] && !card.job(WorkCard::kHostAddress + (4 << 20)), "the host's window");

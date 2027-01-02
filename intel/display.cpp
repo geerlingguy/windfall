@@ -287,7 +287,7 @@ std::string Display::Output::name() const { return port_name(port); }
 bool Display::Output::can_send(const Mode &m) const {
     if (m.hdisplay > 5120 || m.clock > kDotMax || m.htotal > 8192 || m.vtotal > 8192) return false;
     if (displayPort) return m.clock <= dp_capacity(sink.rate, sink.lanes) && (!sink.adapterClock || m.clock <= sink.adapterClock);
-    return m.clock >= 25175 && m.clock <= std::min(kHdmiMax, monitor.maxClock);
+    return m.clock >= 25175 && m.clock <= std::min(monitor.hdmi ? kHdmiMax : kDviMax, monitor.maxClock);
 }
 
 void Display::look(Output &o) {
