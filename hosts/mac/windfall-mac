@@ -304,7 +304,8 @@ Shut down, hold the power button until the startup options appear, open Options 
     cp -R "$HERE/Windfall.app" "$APP"
     "$APP/Contents/MacOS/Windfall" install
     [ ! -d "$PLUGIN" ] || diff -rq "$HERE/WindfallMetal.bundle" "$PLUGIN" >/dev/null || echo "Now run '$0 list on' again: other programs still have the last version"
-    [ ! -f "$SOUND_JOB" ] || cmp -s "$HERE/windfall-amdgpu" "$SOUND_TOOL" || echo "Now run '$0 sound on' again: the sound still comes from the last version"
+    [ ! -f "$SOUND_JOB" ] || { cmp -s "$HERE/windfall-amdgpu" "$SOUND_TOOL" && diff -rq "$HERE/WindfallSound.driver" "$SOUND_PLUGIN" >/dev/null 2>&1; } ||
+        echo "Now run '$0 sound on' again: the sound still comes from the last version"
     for _ in 1 2 3; do old_driver || break; sleep 1; done
     ! old_driver || echo "$REPLUG"
     defaults write org.windfall.mac Tools "$HERE" # the icon runs this script
