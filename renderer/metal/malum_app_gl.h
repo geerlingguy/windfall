@@ -17,11 +17,10 @@ extern id objc_getAssociatedObject(id o, const void *key);
 
 /* only the OpenGL layer gets these answers, so other programs see no change */
 static int app_opengl(void) {
-    static int on;
-    if (!on)
-        on = dlopen("/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer",
+    if (!gOpenGL)
+        gOpenGL = dlopen("/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/AppleMetalOpenGLRenderer",
                     0x11 /* RTLD_LAZY | RTLD_NOLOAD */) != NULL;
-    return on;
+    return gOpenGL;
 }
 
 /* an argument of a shader, as MTLArgument */

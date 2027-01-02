@@ -1503,6 +1503,7 @@ static AppLock gOrderLock;
 - (void)close;
 @end
 static int app_opengl(void); /* malum_app_gl.h */
+static int gOpenGL; /* its last answer, without asking dyld: that layer has asked for the vendor before it commits */
 struct app_act { size_t at; int kind; MalumAppEvent *event; uint64_t value; }; /* kind: 0 wait, 1 signal, 2 signal when scheduled */
 struct app_handlers { id *b; int n, ran; }; /* the OpenGL layer adds more than 16 */
 @interface MalumAppCommands : MalumAppObject {
@@ -3133,7 +3134,7 @@ static void app_hook_present(void) {
     if (_queue->_off) _idle = 1;
     [self busy:1];
     _listed = [self surfaces];
-    if (_listed && !_idle && (app_opengl() || [self canvasOnly])) _pends = 1, [self pending:1];
+    if (_listed && !_idle && (gOpenGL || [self canvasOnly])) _pends = 1, [self pending:1];
     os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */
     if (!_queue->_lined) [self start];
     else { /* behind one that was enqueued before it, or this one was enqueued itself */
@@ -3171,7 +3172,8 @@ static void app_hook_present(void) {
 }
 - (BOOL)commitAndWaitUntilSubmitted { [self commit]; return YES; }
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)t { (void)t; [self commit]; return YES; }
-- (void)waitUntilScheduled { while (__atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
+/* ANGLE asks before it hands over a canvas, whose readers wait for it (malum_pending.h): not for the frames before it, too */
+- (void)waitUntilScheduled { while (!_ofCanvas && __atomic_load_n(&_status, __ATOMIC_ACQUIRE) == 2) os_sync_wait_on_address_with_timeout(&_status, 2, 4, 0, 32, 2000000); }
 - (void)waitUntilCompleted {
     if (_thread == pthread_self()) return; /* from a block of the app's that its own work called */
     if (_queue->_on[1] == pthread_self() || _queue->_on[3] == pthread_self()) { /* in a handler of its queue: _done comes only after that */
