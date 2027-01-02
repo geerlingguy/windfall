@@ -343,6 +343,7 @@ struct WorkCard final : GucCard {
     };
     std::map<uint32_t, Context> contexts;
     std::map<uint32_t, bool> wholeGroups; // contexts that let whole threadgroups end before another has the engine
+    std::map<uint32_t, bool> noDrawing; // contexts that have set a drawing state of their own
     std::map<uint32_t, uint64_t> queue; // settings by key
     bool open = false, render = false, ccs = false, controlled = false;
     std::map<uint32_t, uint32_t> clocks; // settings by number
@@ -602,6 +603,7 @@ struct WorkCard final : GucCard {
                 const uint64_t low = next(), batch = uint64_t(next()) << 32 | low;
                 check(flushed, "a job before the old addresses were dropped");
                 check((c.kind != 0 && c.kind != 4) || wholeGroups.count(id), "threads can stop halfway for another context");
+                check(c.kind != 0 || noDrawing.count(id), "a context with the drawing state of the one before it");
                 if (!commands(batch, c)) return send({0x6000, id});
                 drained = true, jobs++;
             } else if (w >> 23 == 0x22) { // MI_LOAD_REGISTER_IMM: a context's own settings
@@ -617,6 +619,10 @@ struct WorkCard final : GucCard {
                     check(c.kind == 0, "settings of a context that doesn't draw");
                     check((at == 0x6208 || at == 0x83a8 || at == 0x6204 || at == 0x7300 || (!larger && (at == 0x5588 || at == 0x62a8 || at == 0x7010))) && v >> 16 == (v & 0xffff) && v, "a setting for drawing");
                 }
+            } else if (w >> 24 == 0x78) { // 3DSTATE: all zeros
+                check(c.kind == 0, "drawing state on an engine that doesn't draw");
+                for (uint32_t i = 0; i < (w & 255) + 1; i++) check(!next(), "drawing state at a context's start");
+                if ((w >> 16 & 255) == 0x77) noDrawing[id] = true; // MESH_CONTROL
             } else {
                 check(false, "a command in the ring");
             }

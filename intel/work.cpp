@@ -403,6 +403,20 @@ void Space::write(uint64_t address, uint64_t vram, uint64_t bytes, uint32_t cach
 
 // ---- jobs ----
 
+// Wa_14019789679: the drawing state of a context that never sets it stays as the last context on the engine left it, and that can
+// hang it. So each starts with zeros: 3DSTATE commands by their sub-opcode, and how long they are (xe_hpg_svg_state in xe_lrc.c)
+std::vector<uint32_t> no_drawing() {
+    constexpr struct { uint8_t command, dwords; } kAll[] = {
+        {0x15, 11}, {0x19, 11}, {0x1a, 11}, {0x16, 11}, {0x09, 69}, {0x55, 5}, {0x4a, 2}, {0x56, 3}, {0x10, 9}, {0x26, 2}, {0x2b, 2}, {0x58, 3}, // constants, vertices, VS
+        {0x1e, 5}, {0x60, 8}, {0x61, 8}, {0x62, 8}, {0x63, 8}, {0x12, 4}, {0x6c, 6}, {0x81, 2}, {0x13, 4}, {0x0f, 2}, {0x21, 2}, {0x50, 5}, {0x6e, 4}, {0x52, 6}, {0x0d, 2}, // streams, raster
+        {0x1b, 9}, {0x27, 2}, {0x2c, 2}, {0x59, 3}, {0x7c, 3}, {0x7d, 7}, {0x7e, 10}, {0x80, 3}, {0x1c, 5}, {0x79, 2}, {0x1d, 11}, {0x28, 2}, {0x2d, 2}, {0x5a, 3}, // HS, task, DS
+        {0x11, 10}, {0x29, 2}, {0x2e, 2}, {0x5b, 3}, {0x77, 3}, {0x7b, 10}, {0x7f, 3}, {0x7a, 8}, {0x00, 4}}; // GS, mesh, DRAWING_RECTANGLE_FAST
+    std::vector<uint32_t> w;
+    for (const auto &c : kAll) w.push_back(3u << 29 | 3u << 27 | uint32_t(c.command) << 16 | (c.dwords - 2u)), w.resize(w.size() + c.dwords - 1);
+    if (w.size() & 1) w.push_back(0);
+    return w;
+}
+
 Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space) : Queue(guc, engine, id, space, guc.take(kRing), guc.take(engine.pages * kPage)) {}
 Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space, uint32_t ring, uint32_t context)
     : guc_(guc), engine_(engine), id_(id), ring_(ring), context_(context) { // xe_lrc_init, register_exec_queue
@@ -420,6 +434,7 @@ Queue::Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space, ui
     // CS_CHICKEN1: another context waits for whole threadgroups. As it starts, threads stop halfway, which needs memory for what they
     // hold that nobody sets up. Mesa does the same for its own (init_common_queue_state), and Metal's jobs have no such first commands
     if (engine_.kind == kRender || engine_.kind == kCompute) set_registers({{engine_.base + 0x580, 6 << 16 | 2}});
+    if (engine_.kind == kRender) emit(no_drawing());
     guc_.spaces[space.number()] = id_;
 
     const uint32_t descriptor = (guc.ggtt() + context_) | 1 | 3 << 3 | 1 << 8; // LRC_VALID, LRC_LEGACY_64B_CONTEXT, LRC_PRIVILEGE: uses the space
