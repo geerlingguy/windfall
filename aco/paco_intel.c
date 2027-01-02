@@ -163,6 +163,38 @@ store_bytes(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* Made of nothing but constants and the block that the launch names: the same for all threads, and there on any way through the
+ * kernel. Addresses that come out of the block itself are not followed. */
+static bool
+is_argument(nir_def *def, unsigned depth, bool loads)
+{
+   nir_instr *in = nir_def_instr(def);
+   if (in->type == nir_instr_type_load_const)
+      return true;
+   if (!depth)
+      return false;
+   if (in->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(in);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+         if (!is_argument(alu->src[i].src.ssa, depth - 1, loads))
+            return false;
+      return true;
+   }
+   if (in->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(in);
+   return load->intrinsic == nir_intrinsic_load_inline_data_intel || load->intrinsic == nir_intrinsic_load_workgroup_id ||
+          (loads && load->intrinsic == nir_intrinsic_load_global_constant && is_argument(load->src[0].ssa, 3, false));
+}
+
+/* Loops read buffers' addresses and sizes again in each round otherwise, and wait for them */
+static bool
+is_invariant(nir_instr *in, nir_loop *loop, bool dominates_exit)
+{
+   nir_def *def = nir_instr_def(in);
+   return def && is_argument(def, 4, true);
+}
+
 /* NIR shifts by 32-bit counts. air2nir.c leaves narrower ones, which brw stops at */
 static bool
 widen_counts(nir_builder *b, nir_alu_instr *alu, void *data)
@@ -217,6 +249,7 @@ compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_
       ralloc_free(s);
       return 0;
    }
+   NIR_PASS(_, s, nir_opt_licm, is_invariant);
    nir_validate_shader(s, "paco_intel");
    if (print_nir)
       nir_print_shader(s, stdout);
