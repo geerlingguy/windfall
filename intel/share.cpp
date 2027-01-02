@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "share.hpp"
 
+#include <algorithm>
 #include <cstdio>
-
-#include "../include/windfall_intel.h"
+#include <cstring>
 
 namespace windfall::intel {
 
@@ -64,7 +64,22 @@ void Shared::returned() {
     guc_.lost = {};
 }
 
-void Shared::open_contexts(uint32_t count) {
+wf_xe_facts facts(Guc &guc, const Identity &id, const Details &d, const GucFile &file, uint32_t device) {
+    wf_xe_facts f = {WF_XE_FACTS, device, id.graphics, id.graphicsStep, d.clock, {file.submitMajor, file.submitMinor, file.submitPatch}, {}, {}, d.units, d.l3, 0, {}};
+    std::copy(d.geometry, d.geometry + 3, f.geometry);
+    std::copy(d.compute, d.compute + 3, f.compute);
+    const std::vector<uint32_t> table = guc.hardware();
+    if (table.size() > std::size(f.table)) fail("the GuC's table has %zu words", table.size());
+    std::copy(table.begin(), table.end(), f.table);
+    f.dwords = uint32_t(table.size());
+    return f;
+}
+
+void Shared::open_contexts(uint32_t count, const wf_xe_facts &facts) {
+    static_assert(sizeof facts == 4096);
+    if (WF_XE_CONTEXT_IMAGE + queue_.engine().pages * 4096 > WF_XE_CONTEXT_FACTS) fail("a context's registers take %u pages", queue_.engine().pages);
+    uint32_t words[1024];
+    memcpy(words, &facts, sizeof words);
     if (!count || count >= WF_XE_MAX_CONTEXTS || !own_.empty()) fail("can't have %u contexts", count);
     contexts_ = guc_.take((count + 1) * WF_XE_CONTEXT_BYTES, WF_XE_CONTEXT_BYTES);
     const uint32_t nothing = guc_.take(4096 + Queue::kAhead, 4096);
@@ -77,6 +92,7 @@ void Shared::open_contexts(uint32_t count) {
         own_.back()->submit(kAddress); // the GuC takes it up with a first job
         own_.back()->wait(1000000);
         const Queue::Place p = own_.back()->hand_over();
+        for (uint32_t k = 0; k < std::size(words); k++) guc_.set_word(at + WF_XE_CONTEXT_FACTS + k * 4, words[k]);
         guc_.set_word(p.tail, p.next * 4); // the kernel goes on from what the registers say
     }
     guc_.lost = [this](uint32_t id, const char *what) {
@@ -131,12 +147,12 @@ double test_shared(Guc &guc, const Details &details) {
     return each;
 }
 
-void test_contexts(Guc &guc, const Details &details) {
+void test_contexts(Guc &guc, const Details &details, const wf_xe_facts &facts) {
     constexpr uint32_t kPrograms = 3, kJobs = 150, kNumber = 2048;
     constexpr uint64_t kHere = 0x7f0012345000; // the same address in each space
     Bus &bus = guc.bus();
     Shared shared(guc, details);
-    shared.open_contexts(kPrograms);
+    shared.open_contexts(kPrograms, facts);
     const Shared::Handoff h = shared.handoff();
     const uint32_t first = uint32_t(h[15] >> 8 & 0xffff), ggtt = uint32_t(h[15] >> 32);
     struct Program { uint32_t at, batch, slot, start; };

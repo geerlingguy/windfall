@@ -31,7 +31,8 @@
 /* Such a context has WF_XE_CONTEXT_BYTES of VRAM: its ring first, as above, its fence, where windfall-intel writes 1 WF_XE_LOST
  * bytes behind once the GuC has taken it off the card, the root of its page table (five levels; the program writes all of it, in
  * the format of Linux's xe_pt.c), and its registers. A program gets one with its first PUSH and keeps it until it closes the connection:
- *   without a structure: the card's nothing to do with it yet. out[0] the aperture offset of the root, 4 KiB of zeros
+ *   without a structure: the card's nothing to do with it yet. out[0] the aperture offset of the root, 4 KiB of zeros, and
+ *   WF_XE_ROOT_TO_FACTS behind it is a wf_xe_facts
  *   with one 64-bit word: the address of commands in that space, which end as those for SUBMIT. out[0] the sequence */
 #define WF_XE_CONTEXTS(count, first, ggtt) ((uint64_t)(count) | (uint64_t)(first) << 8 | (uint64_t)(ggtt) << 32) /* first: the number of context 0, which nobody gets; ggtt: where the GuC has them */
 #define WF_XE_MAX_CONTEXTS 32u
@@ -40,7 +41,19 @@
 #define WF_XE_LOST 128u
 #define WF_XE_CONTEXT_ROOT 0x5000u
 #define WF_XE_CONTEXT_IMAGE 0x6000u
+#define WF_XE_CONTEXT_FACTS 0xc000u
+#define WF_XE_ROOT_TO_FACTS (WF_XE_CONTEXT_FACTS - WF_XE_CONTEXT_ROOT)
 #define WF_XE_CONTEXT_TAIL (WF_XE_CONTEXT_IMAGE + 0x1000u + 7u * 4u)
+#define WF_XE_FACTS 0x58454632u
+struct wf_xe_facts {                  /* what Mesa asks Linux's driver for */
+    uint32_t magic;                   /* WF_XE_FACTS */
+    uint32_t device, graphics, step;  /* PCI ID; 2002 is 20.02; its revision */
+    uint32_t clock;                   /* Hz of the engines' timestamps */
+    uint32_t guc[3];                  /* the version of its interface for submitting */
+    uint32_t geometry[3], compute[3]; /* masks of Xe cores */
+    uint32_t units, l3;               /* masks of the vector engines in a core, and of the L3's banks */
+    uint32_t dwords, table[1024 - 17]; /* the GuC's own table */
+};
 #define WF_XE_NOTIFY 0x1901f0u /* GUC_HOST_INTERRUPT: 0 makes the GuC look */
 
 #define WF_XE_PIPE_CONTROL (3u << 29 | 3u << 27 | 2u << 24 | 4u)

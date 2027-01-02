@@ -44,6 +44,8 @@ struct Details {
     uint64_t ggtt = 0;             // GSMBASE: where the GGTT's entries are in VRAM
     uint32_t geometryCores = 0, computeCores = 0, unitsPerCore = 0; // Xe cores that aren't fused off, and vector engines in each
     uint32_t l3Nodes = 0;
+    uint32_t geometry[3] = {}, compute[3] = {}, units = 0, l3 = 0; // the same as masks, l3 of the banks
+    uint32_t clock = 0;            // Hz of the engines' timestamps
     uint32_t guc = 0;              // GUC_STATUS
     bool gucInReset = false;
     uint32_t packageTemperature = 0; // BMG_PACKAGE_TEMPERATURE, degrees Celsius in the low 8 bits. The B70 gave 0 while asleep

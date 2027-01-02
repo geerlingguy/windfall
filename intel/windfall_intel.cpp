@@ -243,7 +243,7 @@ int jobs(const char *path, bool shaders) {
         for (const auto &line : first_jobs(guc)) printf("  %s\n", line.c_str());
         fflush(stdout);
         printf("  as macOS's kernel gives them: 700 jobs right, %.0f us each\n", test_shared(guc, d));
-        test_contexts(guc, d);
+        test_contexts(guc, d, facts(guc, id, d, parse_guc(file), bus.id));
         printf("  three programs with a space of their own: 450 jobs right\n");
         fflush(stdout);
         test_copier(guc, Shared::kClients);
@@ -463,7 +463,7 @@ int serve(const char *path, bool monitors, const char *want) {
         Shared &shared = *queue;
         std::optional<Monitors> screens;
         if (monitors) screens.emplace(bus, guc, host.address, size);
-        shared.open_contexts(24); // programs that draw have one each
+        shared.open_contexts(24, facts(guc, id, d, parse_guc(file), bus.id)); // programs that draw have one each
         Shared::Handoff h = shared.handoff(screens ? screens->kept() : 0);
         if (!host.bytes) h[11] = bus.host().bytes; // nothing of it for programs
         bus.hand_off(h);

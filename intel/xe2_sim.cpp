@@ -39,7 +39,7 @@ struct Card : Bus {
     std::map<uint32_t, uint32_t> regs{
         {0xd8c, 20u << 22 | 1u << 14 | 4}, {0x380d8c, 13u << 22 | 1u << 14 | 4}, // 20.01, 13.01
         {0x138320, 1u << 1}, {0x101010, 1u << 7}, {0x138434, 0x12340029}, {0x1382c0, 46},
-        {0x9118, 0x003f00f0}, {0x9134, 0xff}, {0xc000, 1},
+        {0x9118, 0x003f00f0}, {0x9134, 0xff}, {0xc000, 1}, {0xd00, 2 << 3 | 2 << 1},
         {0x913c, 0xfffff}, {0x9150, 0}, {0x9154, 0}, {0x9144, 0xfffff}, {0x9148, 0}, {0x914c, 0},
         {0x4900, 12u << 8 | 1}, {0x108100, 0}, {0x108104, 0}, {0x8800, 0}, {0x8804, 0},
     };
@@ -281,6 +281,7 @@ static void guc_tests(const std::vector<uint8_t> &file) {
         const Identity id = identify(card);
         const Details d = details(card, id);
         check(!larger || (d.vram == 32ull << 30 && d.computeCores == 32 && d.l3Nodes == 8), "the larger card");
+        check(d.clock == 19200000 && d.l3 == (larger ? ~0u : 0xffffffu) && d.units == 0xff && d.geometry[0] == (larger ? ~0u : 0xfffffu), "the card's masks and clock");
         {
             Guc guc(card, id, d, file, 0xe20b, 0);
             for (int i = 1; i <= 2; i++) {
@@ -423,6 +424,7 @@ struct WorkCard final : GucCard {
     }
     void answer() override {
         if (open) return messages();
+        if (set[0x190240] == 0x4100) return GucCard::answer();
         const uint32_t key = set[0x190244] >> 16;
         if (set[0x190240] == 0x4509) {
             check(set[0x190244] == 1 && queue.size() == 6 && queue[0x904] == 4096 && queue[0x907] == 131072, "the queues' settings");
@@ -841,7 +843,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
             const int before = card.jobs;
             test_shared(guc, d);
             check(card.jobs - before == 701, "the kernel's jobs");
-            test_contexts(guc, d);
+            test_contexts(guc, d, facts(guc, id, d, parse_guc(file), 0xe20b));
             test_copier(guc, Shared::kClients);
             { // from the machine's memory, which moves
                 Copier copier(guc, 3, Shared::kClients, 2 << 20);

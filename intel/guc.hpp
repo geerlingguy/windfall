@@ -34,7 +34,7 @@ public:
 
     void start(); // throws Error with the GuC's own reason. May be called again: it resets the GuC first
     void stop();  // puts it in reset and takes its memory out of the GGTT
-    std::vector<uint32_t> hardware(); // the card's table of its own features: key, length in words, values, and so on. Mode::Ask only
+    std::vector<uint32_t> hardware() { return work_ ? table_ : ask_hardware(); } // the card's table of its own features: key, length in words, values, and so on
 
     uint32_t status = 0;    // GUC_STATUS after the start
     uint64_t startedIn = 0; // microseconds
@@ -58,6 +58,8 @@ public:
     Bus &bus() { return bus_; }
 
 private:
+    std::vector<uint32_t> ask_hardware();
+    std::vector<uint32_t> table_;
     void work_tables(Tables &tables);
     void work_engines();
     void work_settings();

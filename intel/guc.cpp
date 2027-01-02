@@ -258,6 +258,7 @@ void Guc::start() {
         fail("the GuC doesn't start: %s (status 0x%08x, header 0x%08x, scratch 13 0x%08x)", error ? error : "no answer within 3 s", status,
              bus_.rd32(GUC_HEADER_INFO), bus_.rd32(SOFT_SCRATCH + 13 * 4));
     if (work_) {
+        table_ = ask_hardware(); // later it takes requests only through its queue
         work_connect();
         work_settings();
     }
@@ -288,7 +289,7 @@ uint32_t Guc::ask(const std::vector<uint32_t> &request) { // xe_guc_mmio_send_re
     fail("the GuC keeps putting request 0x%x off", request[0]);
 }
 
-std::vector<uint32_t> Guc::hardware() { // xe_guc_hwconfig_init
+std::vector<uint32_t> Guc::ask_hardware() { // xe_guc_hwconfig_init
     constexpr uint32_t kGetHwconfig = 0x4100;
     const uint32_t bytes = ask({kGetHwconfig, 0, 0, 0});
     if (!bytes || bytes > kAnswer || bytes % 4) fail("the GuC's table has %u bytes", bytes);

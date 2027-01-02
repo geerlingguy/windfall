@@ -23,7 +23,7 @@ void fail(const char *format, ...) {
 namespace {
 // regs/xe_gt_regs.h
 constexpr uint32_t kMediaOffset = 0x380000; // MEDIA_GT_GSI_OFFSET
-constexpr uint32_t GMD_ID = 0xd8c;
+constexpr uint32_t GMD_ID = 0xd8c, RPM_CONFIG0 = 0xd00;
 constexpr uint32_t XEHP_TILE_ADDR_RANGE = 0x4900;
 constexpr uint32_t XE2_FLAT_CCS_BASE_RANGE_LOWER = 0x8800, XE2_FLAT_CCS_BASE_RANGE_UPPER = 0x8804;
 constexpr uint32_t MIRROR_FUSE3 = 0x9118, XELP_EU_ENABLE = 0x9134;
@@ -89,6 +89,13 @@ Details details(Bus &bus, const Identity &id) {
     d.geometryCores = count(bus, kGeometry);
     d.computeCores = count(bus, kCompute);
     d.unitsPerCore = uint32_t(std::popcount(bus.rd32(XELP_EU_ENABLE) & 0xff));
+    for (uint32_t i = 0; i < 3; i++) d.geometry[i] = bus.rd32(kGeometry[i]), d.compute[i] = bus.rd32(kCompute[i]);
+    d.units = bus.rd32(XELP_EU_ENABLE) & 0xff;
+    for (uint32_t node = 0; node < 8; node++) // load_l3_bank_mask: XE2_GT_L3_MODE_MASK is the same for each
+        if (fuse3 >> (16 + node) & 1) d.l3 |= (fuse3 >> 4 & 15) << node * 4;
+    constexpr uint32_t kCrystals[] = {24000000, 19200000, 38400000, 25000000, 0, 0, 0, 0}; // xe_gt_clock_init
+    const uint32_t config = bus.rd32(RPM_CONFIG0);
+    d.clock = kCrystals[config >> 3 & 7] >> (3 - (config >> 1 & 3));
     d.guc = bus.rd32(GUC_STATUS);
     d.gucInReset = d.guc & 1; // GS_MIA_IN_RESET
     d.packageTemperature = bus.rd32(BMG_PACKAGE_TEMPERATURE);
