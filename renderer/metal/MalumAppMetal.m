@@ -2741,11 +2741,23 @@ static int app_within(const char *s, const char *what) {
         if (!strncmp(s, what, n)) return 1;
     return 0;
 }
+/* An OpenGL window's buffers on the Pi are shown in the same way (malum_app_window.h): the last ones' surface numbers */
+static uint32_t gWindowBuffers[32];
+static void app_window_buffer(uint32_t surface) {
+    static uint32_t n;
+    for (unsigned i = 0; i < 32; i++) if (__atomic_load_n(&gWindowBuffers[i], __ATOMIC_ACQUIRE) == surface) return;
+    __atomic_store_n(&gWindowBuffers[__atomic_fetch_add(&n, 1, __ATOMIC_ACQ_REL) % 32], surface, __ATOMIC_RELEASE);
+}
+static int app_in_window(void *surface) {
+    const uint32_t id = IOSurfaceGetID(surface);
+    for (unsigned i = 0; i < 32; i++) if (__atomic_load_n(&gWindowBuffers[i], __ATOMIC_ACQUIRE) == id) return 1;
+    return 0;
+}
 /* `by`: who asked for the texture. ANGLE makes them for WebGL only */
 static void app_canvas_new(MalumAppTexture *t, void *surface, id desc, const void *by) {
     RavynDlInfo in = {0};
     if (!(t->_usage & 4) || t->_type != 2 || t->_samples > 1 || t->_stride2 || !malum_frame_texel((uint32_t)t->_pf)) return;
-    if (!getenv("WINDFALL_APP_CANVASES") && (!dladdr(__builtin_extract_return_addr((void *)by), &in) || !in.dli_fname || !app_within(in.dli_fname, "ANGLE"))) return;
+    if (!getenv("WINDFALL_APP_CANVASES") && !app_in_window(surface) && (!dladdr(__builtin_extract_return_addr((void *)by), &in) || !in.dli_fname || !app_within(in.dli_fname, "ANGLE"))) return;
     t->_asked = (uint32_t)app_u(desc, "swizzle", 0);
     t->_canvas = 1;
     if (__atomic_fetch_add(&gCanvasMade, 1, __ATOMIC_ACQ_REL) < 12) app_log("app: canvas of %lux%lu over surface %u", t->_w, t->_h, IOSurfaceGetID(surface));
@@ -3186,7 +3198,7 @@ static void app_hook_present(void) {
     if (_queue->_off) _idle = 1;
     [self busy:1];
     _listed = [self surfaces];
-    if (_listed && !_idle && (gOpenGL || [self canvasOnly])) _pends = 1, [self pending:1];
+    if (_listed && !_idle && ([self canvasOnly] || gOpenGL)) _pends = 1, [self pending:1];
     for (unsigned i = 0; i < _listed && !_shows && !_ofCanvas; i++) _shows = _uses[i].surface && _uses[i].wrote;
     if (_shows) __atomic_add_fetch(&_queue->_shows, 1, __ATOMIC_ACQ_REL);
     os_unfair_lock_lock(&_queue->_commit); /* listed in the order they run in */

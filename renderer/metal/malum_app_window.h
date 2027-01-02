@@ -138,6 +138,7 @@ static void *app_pi_buffer(const struct app_pi_window *w) {
     }
     void *s = IOSurfaceLookupFromMachPort((mach_port_t)now.port);
     mach_port_deallocate(mach_task_self(), (mach_port_t)now.port);
+    if (s) app_window_buffer(IOSurfaceGetID(s)); /* its frames stay on the card */
     return s;
 }
 @end
