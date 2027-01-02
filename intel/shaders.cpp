@@ -2,6 +2,7 @@
 #include "shaders.hpp"
 
 #include "first_shaders.hpp"
+#include "try_shaders.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -284,6 +285,24 @@ std::vector<std::string> first_shaders(Guc &guc, const Details &details) {
                 return double(groups) * row * rows * kTimes / double(us) / 1e3;
             };
             const double q4 = stream(kStreamq4, 2304, 8), q6 = stream(kStreamq6, 3360, 8), q8 = stream(kStreamq8, 4352, 16);
+            const auto attempt = [&](const char *what, const auto &kernel) {
+                uint64_t fastest = ~0ull, all = 0;
+                for (int i = 0; i < 100 && all < 200000; i++) {
+                    const uint64_t took = std::max<uint64_t>(shaders.run(queue, kernel, {kColumns / 128 * 512, kRows / 128, kLayers * 8}), 1);
+                    fastest = std::min(fastest, took), all += took;
+                }
+                printf("  %-52s %7.2f TFLOPS\n", what, 2.0 * kRows * kColumns * kLength * kLayers * 8 / double(fastest) / 1e6), fflush(stdout);
+            };
+            printf("%s, %s:\n", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached");
+            attempt("0 as now, with the buffers' addresses read once", kTry_multiply);
+            attempt("1 weights not unpacked", kTry_try1);
+            attempt("2 nothing read from VRAM", kTry_try2);
+            attempt("3 nothing written to threadgroup memory", kTry_try3);
+            attempt("4 ... and no barriers", kTry_try4);
+            attempt("5 ... and nothing read from there", kTry_try5);
+            attempt("6 without the matrix unit", kTry_try6);
+            attempt("7 two buffers in threadgroup memory, one barrier", kTry_try7);
+            attempt("8 as 7 but one buffer, two barriers", kTry_try8);
             const double llama = 2.0 * kRows * kColumns * kLength * kLayers / double(fastest) / 1e6;
             char line[320];
             snprintf(line, sizeof line, "%s, %s: %u shaders right, %.2f TFLOPS, matrix unit %.2f TFLOPS, llama.cpp's matrix product %.2f TFLOPS, its products with a vector %.0f, %.0f and %.0f GB/s (q4_K, q6_K, q8_0), at up to %u MHz", e.name, mocs == PACO_XE2_CACHED ? "cached" : "uncached", ran, plain, matrix, llama, q4, q6, q8, shaders.clock);
