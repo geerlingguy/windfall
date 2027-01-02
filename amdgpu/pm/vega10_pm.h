@@ -31,6 +31,8 @@ int vega10_pm_safe(struct vega10_pm_dev *dev);
 /* Prints clocks, temperatures, fan and power of a card whose power management runs, from any process. sclk_mhz and
  * mclk_mhz: hold the highest level up to this clock, 0: free it again, below 0: leave it. */
 int vega10_pm_clocks(struct vega10_pm_dev *dev, int sclk_mhz, int mclk_mhz);
+/* Reads busy percentage (0..100) and edge temperature (C) without needing the VBIOS. Returns 0 on success. */
+int vega10_pm_load(struct vega10_pm_dev *dev, int *percent, int *celsius);
 #ifdef __cplusplus
 }
 #endif

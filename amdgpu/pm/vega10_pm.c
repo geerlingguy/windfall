@@ -697,3 +697,18 @@ int vega10_pm_clocks(struct vega10_pm_dev *dev, int sclk_mhz, int mclk_mhz) {
         printf("  %u W, fan %u rpm (%s)\n", watts, rpm, smu_fan ? "run by the SMU" : "not run by the SMU");
     return 0;
 }
+
+int vega10_pm_load(struct vega10_pm_dev *dev, int *percent, int *celsius) {
+    uint32_t on = 0, busy = 0;
+    if (!dev || !dev->host || !percent || !celsius) return 1;
+    if (smu_runs(dev) != 1 || !ask(dev, PPSMC_MSG_GetEnabledSmuFeatures, 0, &on) || !(on & F(FEATURE_DPM_GFXCLK_BIT)))
+        return 1;
+    if (!ask(dev, PPSMC_MSG_GetAverageGfxActivity, 0, &busy)) return 1;
+    const uint32_t thm = rd(dev, REG(THM, mmCG_MULT_THERMAL_STATUS));
+    if (thm == 0xffffffffu) return 1;
+    const uint32_t edge = REG_GET_FIELD(thm, CG_MULT_THERMAL_STATUS, CTF_TEMP) & 0x1ffu;
+    if (!edge || edge == 0x1ffu) return 1;
+    *percent = (int)(busy > 100u ? 100u : busy);
+    *celsius = (int)edge;
+    return 0;
+}

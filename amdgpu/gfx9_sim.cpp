@@ -782,6 +782,13 @@ int vega10_pm_safe(vega10_pm_dev *dev) {
 int vega10_pm_clocks(vega10_pm_dev *dev, int sclk, int mclk) {
     return dev->host && dev->bios_bytes == kVbios.bytes && sclk == 900 && mclk == -1 ? 0 : 1;
 }
+int vega10_pm_load(vega10_pm_dev *dev, int *percent, int *celsius) {
+    if (!dev || !dev->host || !dev->host->rd || !dev->host->wr || !percent || !celsius) return 1;
+    Card &c = *static_cast<Card *>(dev->host->cookie);
+    if (c.fault == GONE) return 1;
+    *percent = 42, *celsius = 55;
+    return 0;
+}
 
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return fprintf(stderr, "usage: gfx9_sim DIR [trace]\n"), 2;
@@ -796,6 +803,12 @@ int main(int argc, char **argv) {
     failed += !start(dir, HUNG_RING, false);
     const windfall_pm_host host{};
     failed += windfall::amdgpu::gfx9_clocks(kVbios, &host, 900, -1) != 0;
+    {
+        Card okCard{NONE}, goneCard{GONE};
+        int pct = -1, deg = -1;
+        failed += !windfall::amdgpu::gfx9_load(bus_of(okCard), pct, deg) || pct != 42 || deg != 55;
+        failed += windfall::amdgpu::gfx9_load(bus_of(goneCard), pct, deg);
+    }
     printf("\n%s\n", failed ? "SIM: FAILED" : "SIM: all passed");
     return failed ? 1 : 0;
 }

@@ -1159,4 +1159,15 @@ int gfx9_clocks(const Gfx9Vbios &vbios, const windfall_pm_host *pm, int sclkMHz,
     return vega10_pm_clocks(&card, sclkMHz, mclkMHz);
 }
 
+bool gfx9_load(const Bus &bus, int &percent, int &celsius) {
+    const CardLock lock; // the SMU takes one message at a time
+    windfall_pm_host host{};
+    host.cookie = bus.cookie;
+    host.rd = bus.rd;
+    host.wr = bus.wr;
+    vega10_pm_dev card{};
+    card.host = &host;
+    return !vega10_pm_load(&card, &percent, &celsius);
+}
+
 } // namespace windfall::amdgpu
