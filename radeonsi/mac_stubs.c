@@ -30,9 +30,13 @@ FAIL_INT(elf_errno, 0)
 const char *elf_errmsg(int e) { (void)e; return "no libelf on macOS"; }
 
 /* libdrm: the radeon (pre-amdgpu) kernel interface and dma-buf sharing. */
+#ifndef WINDFALL_XE /* xe_windfall_drm.c */
 FAIL_INT(drmIoctl, -1)
+#endif
 FAIL_INT(drmCommandWrite, -19)
 FAIL_INT(drmCommandWriteRead, -19)
 FAIL_INT(drmPrimeHandleToFD, -38)
 
+#ifndef WINDFALL_XE
 FAIL_INT(vk_drm_syncobj_copy_payloads, -13) /* VK_ERROR_UNKNOWN */
+#endif

@@ -14,7 +14,7 @@ for _ in range(commands):
         symbols, count, strings, _ = struct.unpack_from("<4I", data, at + 8)
         for i in range(count):
             name, kind, _, desc, _ = struct.unpack_from("<IBBHQ", data, symbols + i * 16)
-            # external, undefined, looked up everywhere, and no N_WEAK_REF
-            if kind & 0xEF == 1 and desc >> 8 == 0xFE and not desc & 0x40:
+            # external, undefined, looked up everywhere or, as Zig 0.17 writes it, in the program itself, and no N_WEAK_REF
+            if kind & 0xEF == 1 and desc >> 8 in (0, 0xFE) and not desc & 0x40:
                 print(data[strings + name:data.index(0, strings + name)].decode())
     at += size

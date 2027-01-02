@@ -1038,6 +1038,7 @@ int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max)
    return 1;
 }
 int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device) { return drmGetDevices2(flags, device, 1) == 1 ? 0 : -ENODEV; }
+int drmDevicesEqual(drmDevicePtr a, drmDevicePtr b) { return a == b; } /* there is one */
 void drmFreeDevice(drmDevicePtr *device) { *device = NULL; }
 void drmFreeDevices(drmDevicePtr devices[], int n) {}
 

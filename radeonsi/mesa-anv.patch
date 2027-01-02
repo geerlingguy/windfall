@@ -1,3 +1,17 @@
+diff --git a/meson.build b/meson.build
+index d991098..64cc7e3 100644
+--- a/meson.build
++++ b/meson.build
+@@ -815,7 +815,8 @@ endif
+ allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
+ 
+ with_gallium_drisw_kms = false
+-if system_has_kms_drm
++# on macOS radeonsi/xe_windfall_drm.c is libdrm
++if system_has_kms_drm or (host_machine.system() == 'darwin' and with_intel_vk)
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+     required : with_dri2 or with_dri or with_gbm,
 diff --git a/src/gallium/drivers/zink/meson.build b/src/gallium/drivers/zink/meson.build
 index 47fffb2..c1309d7 100644
 --- a/src/gallium/drivers/zink/meson.build
@@ -64,10 +78,24 @@ index 5a85ef1..245c0b0 100644
  #ifdef HAVE_INTEL_VIRTIO
        ret = intel_virtio_ioctl(fd, request, arg);
 diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
-index fbf6216..66c1805 100644
+index fbf6216..e6c9dcd 100644
 --- a/src/intel/vulkan/anv_allocator.c
 +++ b/src/intel/vulkan/anv_allocator.c
-@@ -1880,6 +1880,11 @@ anv_device_unmap_bo(struct anv_device *device,
+@@ -33,6 +33,13 @@
+ #include "common/intel_aux_map.h"
+ #include "util/anon_file.h"
+ #include "util/futex.h"
++
++#ifdef __APPLE__ /* since macOS 14.4. Mesa's own locks go without */
++int os_sync_wait_on_address(void *addr, uint64_t value, size_t size, uint32_t flags);
++int os_sync_wake_by_address_all(void *addr, size_t size, uint32_t flags);
++#define futex_wait(addr, value, timeout) os_sync_wait_on_address(addr, (uint32_t)(value), 4, 0)
++#define futex_wake(addr, count) os_sync_wake_by_address_all(addr, 4, 0)
++#endif
+ #include "util/os_mman.h"
+ 
+ #ifdef HAVE_VALGRIND
+@@ -1880,6 +1887,11 @@ anv_device_unmap_bo(struct anv_device *device,
  {
     assert(!bo->from_host_ptr);
  
@@ -79,6 +107,21 @@ index fbf6216..66c1805 100644
     struct anv_bo *real = anv_bo_get_real(bo);
     if (real != bo) {
        const uint64_t page_size = device->physical->page_size;
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index 6cdcb25..092c1d9 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -28,8 +28,10 @@
+ #include <xf86drm.h>
+ #include <fcntl.h>
+ #ifdef MAJOR_IN_SYSMACROS
++#ifndef __APPLE__ /* there major() is in sys/types.h */
+ #include <sys/sysmacros.h>
+ #endif
++#endif
+ 
+ #include "vk_android.h"
+ 
 diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
 index 21725fd..a8df2df 100644
 --- a/src/intel/vulkan/meson.build
