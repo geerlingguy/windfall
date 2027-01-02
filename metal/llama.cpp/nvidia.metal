@@ -75,6 +75,80 @@ struct nv_weights_q4_K { // each 32 have their own scale and offset
     }
 };
 
+struct nv_weights_q5_K { // as q4_K, with a fifth bit of each weight elsewhere
+    uint4 head, h, w;
+    short j;
+    void fetch(device const char * row, int k) {
+        device const uint4 * x = (device const uint4 *) (row + k/256*176);
+        j = k/32%8;
+        head = x[0];
+        h = x[1 + k/16%2];
+        w = x[3 + j/2*2 + k/16%2];
+    }
+    void get(thread uint4 * p) const {
+        const int b = 8*(j & 3);
+        const uint s0 = head.y >> b, s1 = head.z >> b, s2 = head.w >> b;
+        const uint sc = j < 4 ? s0 & 63 : (s2 & 15) | ((s0 >> 2) & 48);
+        const uint mn = j < 4 ? s1 & 63 : ((s2 >> 4) & 15) | ((s1 >> 2) & 48);
+        const half2 scale = NV_HALF2(NV_WEIGHT*as_type<half2>(head.x).x*float(sc)), offset = NV_HALF2(-NV_WEIGHT*as_type<half2>(head.x).y*float(mn));
+        const int shift = 4*(j & 1);
+#define NV_Q5(q, t) as_type<uint>(fma(as_type<half2>((((q) & 0x000f000fu) << 5) | (((t) & 0x00010001u) << 9) | 0x50005000u) - NV_HALF2(32.0f), scale, offset)) // 32 + q
+#define NV_GETQ5(i) { const uint q0 = w[2*i] >> shift, q1 = w[2*i + 1] >> shift, t0 = h[2*i] >> j, t1 = h[2*i + 1] >> j; \
+        p[i] = uint4(NV_Q5(q0, t0), NV_Q5(q0 >> 8, t0 >> 8), NV_Q5(q1, t1), NV_Q5(q1 >> 8, t1 >> 8)); }
+        NV_EACH2(NV_GETQ5)
+    }
+};
+
+// iq4's table of 16 values, as a polynomial of q - 8 that is less than 0.44 away from each, so that rounding gives them exactly.
+// A table would be a read from memory for each weight. x: 2 times 4 bits, from bits 6 and 22 on
+static inline half2 nv_iq4(uint x) {
+    const half2 t = as_type<half2>((x & 0x03c003c0u) | 0x4c004c00u) - NV_HALF2(24.0f); // 16 + q
+    half2 r = fma(t, NV_HALF2(0.0015878677368164062f), NV_HALF2(0.08203125f));
+    r = fma(r, t, NV_HALF2(-0.0168304443359375f));
+    r = fma(r, t, NV_HALF2(11.4375f));
+    return rint(fma(r, t, NV_HALF2(1.435546875f)));
+}
+
+// What nv_weights_iq4_xs and nv_weights_iq4_nl have in common: the 4 bits of weight i are in byte i, from bit shift on
+#define NV_IQ4(x) as_type<uint>(nv_iq4(x)*scale)
+#define NV_GETIQ4(i) p[i] = uint4(NV_IQ4(w[2*i] << left), NV_IQ4(w[2*i] >> right), NV_IQ4(w[2*i + 1] << left), NV_IQ4(w[2*i + 1] >> right));
+#define NV_WEIGHTS_IQ4 \
+    uint4 w; \
+    float d; \
+    short shift; \
+    void get(thread uint4 * p) const { \
+        const half2 scale = NV_HALF2(NV_WEIGHT*d); \
+        const int left = shift ? 2 : 6, right = shift ? 6 : 2; \
+        NV_EACH2(NV_GETIQ4) \
+    }
+
+// scales: a block's d and its scales' upper 2 bits, and the lower 4
+static inline float nv_iq4_xs_scale(uint2 scales, int j) {
+    const uint s = ((scales.y >> 4*j) & 15) | (((scales.x >> (16 + 2*j)) & 3) << 4);
+    return float(as_type<half2>(scales.x).x)*(float(s) - 32.0f);
+}
+
+struct nv_weights_iq4_xs { // 136 bytes for 256 weights, each 32 have their own scale
+    NV_WEIGHTS_IQ4
+    void fetch(device const char * row, int k) {
+        device const uint2 * x = (device const uint2 *) (row + k/256*136);
+        const int j = k/32%8;
+        w = uint4(x[1 + 2*j], x[2 + 2*j]);
+        d = nv_iq4_xs_scale(x[0], j);
+        shift = k/16%2;
+    }
+};
+
+struct nv_weights_iq4_nl { // 18 bytes for 32 weights
+    NV_WEIGHTS_IQ4
+    void fetch(device const char * row, int k) {
+        device const char * x = row + k/32*18;
+        w = uint4(nv_words2(x + 2), nv_words2(x + 10));
+        d = *(device const half *) x;
+        shift = k/16%2;
+    }
+};
+
 struct nv_weights_q6_K { // each 16 have their own scale
     uint2 l[2], h[2];
     half d;
@@ -696,7 +770,6 @@ HMMA_KERNELS(q5_1, 2)
 HMMA_KERNELS(mxfp4, 2)
 HMMA_KERNELS(q2_K, QK_NL)
 HMMA_KERNELS(q3_K, QK_NL)
-HMMA_KERNELS(q5_K, QK_NL)
 HMMA_KERNELS(iq2_xxs, QK_NL)
 HMMA_KERNELS(iq2_xs, QK_NL)
 HMMA_KERNELS(iq3_xxs, QK_NL)
@@ -704,11 +777,15 @@ HMMA_KERNELS(iq3_s, QK_NL)
 HMMA_KERNELS(iq2_s, QK_NL)
 HMMA_KERNELS(iq1_s, QK_NL)
 HMMA_KERNELS(iq1_m, QK_NL)
-HMMA_KERNELS(iq4_nl, 2)
-HMMA_KERNELS(iq4_xs, QK_NL)
 HMMA_KERNELS(tq2_0, QK_NL)
 template [[host_name("kernel_mul_mm_windfall_q4_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q4_K>;
 template [[host_name("kernel_mul_mm_windfall_xmx_q4_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_q4_K>;
+template [[host_name("kernel_mul_mm_windfall_q5_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q5_K>;
+template [[host_name("kernel_mul_mm_windfall_xmx_q5_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_q5_K>;
+template [[host_name("kernel_mul_mm_windfall_iq4_nl_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_iq4_nl>;
+template [[host_name("kernel_mul_mm_windfall_xmx_iq4_nl_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_iq4_nl>;
+template [[host_name("kernel_mul_mm_windfall_iq4_xs_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_iq4_xs>;
+template [[host_name("kernel_mul_mm_windfall_xmx_iq4_xs_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_iq4_xs>;
 template [[host_name("kernel_mul_mm_windfall_q6_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q6_K>;
 template [[host_name("kernel_mul_mm_windfall_xmx_q6_K_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_xmx<nv_weights_q6_K>;
 template [[host_name("kernel_mul_mm_windfall_q8_0_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights_q8_0>;
@@ -792,6 +869,83 @@ struct nv_row_q4_K { // 144 bytes for 256 weights, each 32 have their own scale 
         const float s0 = y2[0].sum, s1 = y2[1].sum;
         return dm.x*(float(sc & 0xff)*(NV_SHRINK*nv_total(r0) - 16.0f*s0) + float((sc >> 8) & 0xff)*(NV_SHRINK*nv_total(r1) - 16.0f*s1))
              - dm.y*(float(mn & 0xff)*s0 + float((mn >> 8) & 0xff)*s1);
+    }
+};
+
+struct nv_row_q5_K { // 176 bytes for 256 weights: as q4_K, with a fifth bit of each weight elsewhere
+    enum { rows = 4, bytes = 176, weights = 256, vectors = 2, apart = 8, blocks = 4 };
+    typedef nv_values<4> values;
+    static int first(int part) { return 16*(part/2) + 4*(part%2); }
+    static uint skip(int block, int part) { return 0; }
+    uint4 w, t, h;
+    void fetch(device const char * x, int part, uint skip) {
+        device const uint4 * p = (device const uint4 *) x;
+        w = p[3 + part], t = p[1 + part%2] >> (part & 6), h = p[0];
+    }
+    float dot(int part, uint skip, thread const values * y2) const {
+        half2 r0 = 0.0f, r1 = 0.0f;
+        // 32 + q, and minus 32, which is exact
+#define NV_DOT5(r, i, q, b) r = fma(as_type<half2>(((q) & 0x01e001e0u) | ((b) & 0x02000200u) | 0x50005000u) - NV_HALF2(32.0f), y.v[i], r);
+        {
+            thread const values & y = y2[0];
+#define NV_LOW5(i)  NV_DOT5(r0, (2*i), w[i] << 5, t[i] << 9) NV_DOT5(r0, (2*i + 1), w[i] >> 3, t[i] << 1)
+            NV_EACH4(NV_LOW5)
+        }
+        {
+            thread const values & y = y2[1];
+#define NV_HIGH5(i) NV_DOT5(r1, (2*i), w[i] << 1, t[i] << 8) NV_DOT5(r1, (2*i + 1), w[i] >> 7, t[i])
+            NV_EACH4(NV_HIGH5)
+        }
+        const uint shift = part & 2 ? 16 : 0, high = part < 4 ? 0 : 2, mask = part < 4 ? 0x3f3f : 0x3030, low = part < 4 ? 0 : 0x0f0f;
+        const uint c = h.w >> shift;
+        const uint sc = ((h.y >> shift >> high) & mask) | (c & low), mn = ((h.z >> shift >> high) & mask) | ((c >> 4) & low);
+        const float2 dm = float2(as_type<half2>(h.x));
+        return dm.x*NV_SHRINK*(float(sc & 0xff)*nv_total(r0) + float((sc >> 8) & 0xff)*nv_total(r1))
+             - dm.y*(float(mn & 0xff)*y2[0].sum + float((mn >> 8) & 0xff)*y2[1].sum);
+    }
+};
+
+// n words with 4 bits of weights i and i + 16 in byte i
+#define NV_DOTIQ4(r, i, x) r = fma(nv_iq4(x), y.v[i], r);
+#define NV_LOWIQ4(i)  NV_DOTIQ4(r, (2*i), w[i] << 6) NV_DOTIQ4(r, (2*i + 1), w[i] >> 2)
+#define NV_HIGHIQ4(i) NV_DOTIQ4(r, (2*i), w[i] << 2) NV_DOTIQ4(r, (2*i + 1), w[i] >> 6)
+
+struct nv_row_iq4_xs { // 136 bytes for 256 weights, each 32 have their own scale. 32 of them, 32 threads for 4 blocks.
+    enum { rows = 4, bytes = 136, weights = 256, vectors = 2, apart = 4, blocks = 4 };
+    typedef nv_values<4> values;
+    static int first(int part) { return 8*part; }
+    static uint skip(int block, int part) { return 0; }
+    uint4 w;
+    uint2 h;
+    void fetch(device const char * x, int part, uint skip) {
+        device const uint2 * p = (device const uint2 *) x;
+        h = p[0], w = uint4(p[1 + 2*part], p[2 + 2*part]);
+    }
+    float dot(int part, uint skip, thread const values * y2) const {
+        half2 r = 0.0f;
+        { thread const values & y = y2[0]; NV_EACH4(NV_LOWIQ4) }
+        { thread const values & y = y2[1]; NV_EACH4(NV_HIGHIQ4) }
+        return nv_iq4_xs_scale(h, part)*NV_SHRINK*nv_total(r);
+    }
+};
+
+struct nv_row_iq4_nl { // 18 bytes for 32 weights. 16 of them, 32 threads for 16 blocks.
+    enum { rows = 4, bytes = 18, weights = 32, vectors = 2, apart = 4, blocks = 16 };
+    typedef nv_values<2> values;
+    static int first(int part) { return 2*part; }
+    static uint skip(int block, int part) { return (18*block + 2)%8; }
+    nv_8bytes b;
+    half d;
+    void fetch(device const char * x, int part, uint skip) {
+        b.fetch(x + 2 - skip + 8*part, skip);
+        d = *(device const half *) x;
+    }
+    float dot(int part, uint skip, thread const values * y2) const {
+        const uint2 w = b.get(skip);
+        half2 r = 0.0f;
+        { thread const values & y = y2[0]; NV_EACH2(NV_LOWIQ4) }
+        { thread const values & y = y2[1]; NV_EACH2(NV_HIGHIQ4) }
+        return float(d)*NV_SHRINK*nv_total(r);
     }
 };
 
@@ -969,4 +1123,7 @@ NV_KERNEL(q8_0, "_x4", 4)
 NV_KERNEL(q4_K, "_xe", 0)
 NV_KERNEL(q6_K, "_xe", 0)
 NV_KERNEL(q8_0, "_xe", 0)
+NV_KERNEL(q5_K, "_xe", 0)
+NV_KERNEL(iq4_xs, "_xe", 0)
+NV_KERNEL(iq4_nl, "_xe", 0)
 #endif // GGML_METAL_NVIDIA

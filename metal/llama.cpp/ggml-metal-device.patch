@@ -167,14 +167,15 @@ index 23dc505a..1661a14c 100644
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
      GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
  
-@@ -1313,6 +1386,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1313,6 +1386,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
      const int16_t r2 = (int16_t) (ne12 / ne02);
      const int16_t r3 = (int16_t) (ne13 / ne03);
  
 +    // GGML_METAL_NVIDIA=1: kernels/nvidia.metal has these three; GGML_METAL_INTEL=1: for Intel's cards
 +    static const bool use_xmx = getenv("GGML_METAL_INTEL") != NULL && atoi(getenv("GGML_METAL_INTEL"));
 +    static const bool use_nvidia = use_xmx || (getenv("GGML_METAL_NVIDIA") != NULL && atoi(getenv("GGML_METAL_NVIDIA")));
-+    if (ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->is_card && use_nvidia && tsrc1 == GGML_TYPE_F32 && (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_Q8_0) &&
++    if (ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->is_card && use_nvidia && tsrc1 == GGML_TYPE_F32 && (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K || tsrc0 == GGML_TYPE_Q8_0 ||
++         (use_xmx && (tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_IQ4_XS || tsrc0 == GGML_TYPE_IQ4_NL))) &&
 +        ((uintptr_t) op->src[0]->data | (uintptr_t) op->src[1]->data | op->src[1]->nb[1] | op->src[1]->nb[2] | op->src[1]->nb[3]) % 16 == 0 && op->src[0]->nb[1] % 8 == 0) {
 +        nsg = 2;
 +        nr0 = tsrc0 == GGML_TYPE_Q8_0 ? 8*nsg : 4; // rows in nvidia.metal; ggml_metal_op_mul_mat takes q8_0's per threadgroup
