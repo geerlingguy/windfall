@@ -236,7 +236,7 @@ All cards, tested or not: [AMD](amdgpu/README.md#compatibility), [Nvidia](nvidia
       <td>✅</td>
       <td>✅</td>
       <td>✅</td>
-      <td>Untested</td>
+      <td>✅</td>
       <td>✅</td>
       <td>✅</td>
       <td>✅</td>
