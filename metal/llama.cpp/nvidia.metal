@@ -541,6 +541,144 @@ kernel void kernel_mul_mm_xmx(
     XMX_ALL(XMX_STORE)
 }
 
+// Flash attention on Intel's matrix units, for the same cases as kernel_flash_attn_ext_hmma: 32 queries of one head in each
+// threadgroup, with a SIMD-group for every 16 columns. At a time each SIMD-group multiplies 8 keys by all queries, and then
+// all keys' values in its columns by the result. In both products the queries are the columns, thread l has queries l%16 and
+// l%16 + 16: a maximum or sum over the keys needs no other thread of the SIMD-group but l^16.
+template<short DK> // head size of keys and values: 64, 128 or 256
+kernel void kernel_flash_attn_ext_xmx(
+        constant ggml_metal_kargs_flash_attn_ext & args,
+        device const char * src0,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * sinks,
+        device const char * pad,
+        device const char * blk,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr int NSG = DK/16, KEYS = 8*NSG; // keys at a time
+    threadgroup uint4  sq[DK*4];     // the queries: 16 columns of 16 of them after each other
+    threadgroup uint2  sw[KEYS*8];   // the keys' weights: 8 keys of 16 queries after each other
+    threadgroup float2 sm[NSG*32];   // maxima or sums of each SIMD-group
+
+    const int l = tiisg, c = l%16, h = l/16, sg = sgitg, iq1 = tgpig.x*32, iq2 = tgpig.y, iq3 = tgpig.z;
+
+    src0 += iq2*args.nb02 + iq3*args.nb03;
+    for (short g = 0; g < 2; g++) { // each SIMD-group has 16 columns
+        device const float2 * q = (device const float2 *) (src0 + min(iq1 + 16*g + c, args.ne01 - 1)*args.nb01) + 8*sg + h;
+        sq[(2*sg + g)*32 + l] = uint4(as_type<uint>(half2(q[0])), as_type<uint>(half2(q[2])), as_type<uint>(half2(q[4])), as_type<uint>(half2(q[6])));
+    }
+
+    const uint64_t ikv2 = iq2/(args.ne02/args.ne_12_2), ikv3 = iq3/(args.ne03/args.ne_12_3);
+    const int u = l%8, r = l/8;
+    k += ikv2*args.nb12 + ikv3*args.nb13 + 4*u;
+    v += ikv2*args.nb22 + ikv3*args.nb23 + 2*(16*sg + r);
+    mask += (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33 + iq1*args.nb31;
+    blk += (((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*((args.ne01 + 31)/32) + iq1/32)*((args.ne11 + 63)/64);
+
+    float4 o[2][2]; // columns 2*n + h and 8 more of the values' sums, for both queries
+#define XA_EACH(X) X(0, 0) X(1, 0) X(0, 1) X(1, 1)
+#define XA_O0(i, g) o[i][g] = 0.0f;
+    XA_EACH(XA_O0)
+    float2 S = 0.0f, M = -FLT_MAX/2;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int ic = 0; ic < args.ne11; ic += KEYS) {
+        const int mine = ic + 8*sg;
+        bool any = true, some = false; // keys that aren't masked, keys that are
+        if (FC_nv_fa_has_mask) {
+            const char b0 = blk[ic/64], b1 = KEYS > 64 && ic + 64 < args.ne11 ? blk[ic/64 + 1] : b0;
+            any = b0 != 0 || b1 != 0;
+            some = b0 != 2 || b1 != 2;
+        }
+        if (!any) {
+            continue;
+        }
+        const bool in = KEYS <= 64 || mine < args.ne11; // the cache's length is a multiple of 64
+
+        // s = K*Q^T: key mine + 2*n + h
+        float4 s[2] = { 0.0f, 0.0f };
+        {
+            device const char * k0 = k + (in ? mine + r : 0)*args.nb11;
+            device const char * k1 = k0 + (in ? 4*args.nb11 : 0);
+            for (short p = 0; p < DK/16; p++) {
+                const half4 a = as_type<half4>(uint2(*(device const uint *) (k0 + 32*p), *(device const uint *) (k1 + 32*p)));
+                const uint4 b0 = sq[2*p*32 + l], b1 = sq[(2*p + 1)*32 + l];
+                s[0] = windfall_matmul8x16(s[0], a, as_type<half4>(b0.xy), as_type<half4>(b0.zw));
+                s[1] = windfall_matmul8x16(s[1], a, as_type<half4>(b1.xy), as_type<half4>(b1.zw));
+            }
+        }
+        s[0] *= args.scale;
+        s[1] *= args.scale;
+        if (some) {
+#define XA_MASK1(g, n) s[g][n] += *(device const half *) (mask + min(16*g + c, args.ne01 - 1 - iq1)*args.nb31 + (in ? mine + 2*n + h : 0)*2);
+#define XA_MASK(n) XA_MASK1(0, n) XA_MASK1(1, n)
+            NV_EACH4(XA_MASK)
+        }
+        if (!in) {
+            s[0] = s[1] = -FLT_MAX;
+        }
+
+        // softmax so far: each new maximum scales what is there down
+        sm[sg*32 + l] = float2(max(max(s[0].x, s[0].y), max(s[0].z, s[0].w)), max(max(s[1].x, s[1].y), max(s[1].z, s[1].w)));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float2 m = M;
+        for (short g = 0; g < NSG; g++) {
+            m = max(m, max(sm[g*32 + c], sm[g*32 + c + 16]));
+        }
+        const float2 ms = exp(M - m);
+        M = m;
+        s[0] = exp(s[0] - m.x);
+        s[1] = exp(s[1] - m.y);
+        S = S*ms + float2(s[0].x + s[0].y + s[0].z + s[0].w, s[1].x + s[1].y + s[1].z + s[1].w);
+        sw[(2*sg)*32 + l]     = as_type<uint2>(half4(s[0]));
+        sw[(2*sg + 1)*32 + l] = as_type<uint2>(half4(s[1]));
+#define XA_RESCALE(i, g) o[i][g] *= ms[g];
+        XA_EACH(XA_RESCALE)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // o += V^T*s
+        device const char * vt = v + (ic + u/4*8 + u/2%2*4 + u%2)*args.nb21;
+        for (short p = 0; p < NSG/2; p++) { // 16 keys
+            const bool there = KEYS <= 64 || ic + 16*p < args.ne11;
+            device const char * v0 = vt + (there ? 16*p : 0)*args.nb21, * v1 = v0 + 2*args.nb21;
+#define XA_V(d, i) *(device const half *) (d + 2*(i))
+            const half4 a0 = half4(XA_V(v0, 0), XA_V(v1, 0), XA_V(v0, 4),  XA_V(v1, 4));
+            const half4 a1 = half4(XA_V(v0, 8), XA_V(v1, 8), XA_V(v0, 12), XA_V(v1, 12));
+            threadgroup const uint2 * w = sw + 4*p*32 + l;
+#define XA_VALUES(g) { const half4 b0 = as_type<half4>(w[32*g]), b1 = as_type<half4>(w[64 + 32*g]); \
+                o[0][g] = windfall_matmul8x16(o[0][g], a0, b0, b1); \
+                o[1][g] = windfall_matmul8x16(o[1][g], a1, b0, b1); }
+            XA_VALUES(0)
+            XA_VALUES(1)
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sm[sg*32 + l] = S;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    S = 0.0f;
+    for (short g = 0; g < NSG; g++) {
+        S += sm[g*32 + c] + sm[g*32 + c + 16];
+    }
+    S = select(1.0f/S, float2(0.0f), S == 0.0f);
+    device float * d = (device float *) dst + ((ulong) iq3*args.ne2*args.ne1 + iq2)*DK + 16*sg + h;
+#define XA_STORE1(i, g, n) e[8*i + 2*n] = o[i][g][n]*S[g];
+#define XA_STORE(g) { const int row = iq1 + 16*g + c; if (row < args.ne01) { device float * e = d + (ulong) row*args.ne1*DK; \
+        XA_STORE1(0, g, 0) XA_STORE1(0, g, 1) XA_STORE1(0, g, 2) XA_STORE1(0, g, 3) \
+        XA_STORE1(1, g, 0) XA_STORE1(1, g, 1) XA_STORE1(1, g, 2) XA_STORE1(1, g, 3) } }
+    XA_STORE(0)
+    XA_STORE(1)
+}
+
+typedef decltype(kernel_flash_attn_ext_xmx<64>) flash_attn_ext_xmx_t;
+template [[host_name("kernel_flash_attn_ext_windfall_xmx_f16_dk64_dv64")]]   kernel flash_attn_ext_xmx_t kernel_flash_attn_ext_xmx<64>;
+template [[host_name("kernel_flash_attn_ext_windfall_xmx_f16_dk128_dv128")]] kernel flash_attn_ext_xmx_t kernel_flash_attn_ext_xmx<128>;
+template [[host_name("kernel_flash_attn_ext_windfall_xmx_f16_dk256_dv256")]] kernel flash_attn_ext_xmx_t kernel_flash_attn_ext_xmx<256>;
+
 typedef decltype(kernel_mul_mm_hmma<nv_weights_q4_K>) mul_mm_hmma_t;
 #define HMMA_KERNELS(type, nl) \
 template [[host_name("kernel_mul_mm_windfall_" #type "_f32")]] kernel mul_mm_hmma_t kernel_mul_mm_hmma<nv_weights<block_##type, nl, dequantize_##type>>; \
