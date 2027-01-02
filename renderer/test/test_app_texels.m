@@ -51,6 +51,7 @@ __attribute__((objc_root_class)) @interface Texture {
 }
 @end
 static void app_show(Texture *t, uint32_t how) { (void)t, (void)how; }
+static void app_canvas_back(void *surface) { (void)surface; }
 @implementation Texture
 - (Texture *)root { return self; }
 #include "texels.inc"
