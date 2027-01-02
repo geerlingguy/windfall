@@ -166,6 +166,14 @@ compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_
    prog->walk_order = INTEL_WALK_ORDER_XYZ;
    NIR_PASS(_, s, nir_lower_memory_model);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   unsigned arrays = s->scratch_size; /* what is left of them goes to scratch memory */
+   nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(s))
+      arrays += glsl_get_explicit_size(var->type, false) ?: glsl_get_component_slots(var->type) * 4;
+   if (arrays > 8192) { /* Jay never ends */
+      snprintf(err, errlen, "%s: private arrays of %u bytes, and the card has 8192 for each thread", kernel, arrays);
+      ralloc_free(s);
+      return 0;
+   }
    nir_validate_shader(s, "paco_intel");
    if (print_nir)
       nir_print_shader(s, stdout);
@@ -200,10 +208,6 @@ compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_
    }
    if (!code)
       goto out;
-   if (!prog->prog_mask && s->scratch_size * 32 > 256 * 1024) {
-      snprintf(err, errlen, "%s: private arrays of %u bytes, and the card has 8192 for each thread", kernel, s->scratch_size);
-      goto out;
-   }
    if (prog->prog_mask != 1u << 2 || prog->prog_offset[2] || prog->base.num_relocs || prog->push.cross_thread.size ||
        prog->push.per_thread.size) {
       snprintf(err, errlen, "%s: the compiler asks for something unexpected (programs %x, %u relocations)", kernel, prog->prog_mask,

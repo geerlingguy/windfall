@@ -1665,6 +1665,7 @@ paco_init(char *err, size_t errlen)
  * Apple's MPS read float4 from any multiple of 4, which Apple's and AMD's cards allow. So the promise isn't taken: a vector
  * is read whole only if the arithmetic of its offset says that it is a multiple, and the caller that its buffer is bound at
  * one of 16 bytes (paco_kernel.aligned). Otherwise only the element's own alignment counts.
+ * An Intel card reads 32 bits from any multiple of 4, but leaves out an odd multiple of 2: there this is for smaller elements.
  * Kernels with _windfall in their name are written for this and keep their promises (metal/llama.cpp/nvidia.metal): their
  * vectors are read whole, which is faster. */
 struct buffer_align {
@@ -1679,6 +1680,11 @@ distrust_buffer_align(nir_builder *b, nir_intrinsic_instr *in, void *data)
    (void)b;
    struct buffer_align *st = data;
    const bool store = in->intrinsic == nir_intrinsic_store_ssbo;
+   const bool stores = store || in->intrinsic == nir_intrinsic_store_global;
+   if (is_intel() && (stores || in->intrinsic == nir_intrinsic_load_global || in->intrinsic == nir_intrinsic_load_ssbo ||
+                      in->intrinsic == nir_intrinsic_load_ubo) &&
+       (stores ? in->src[0].ssa->bit_size : in->def.bit_size) >= 32)
+      return false;
    if (in->intrinsic == nir_intrinsic_load_global || in->intrinsic == nir_intrinsic_store_global) {
       /* through an address from memory, of which nothing is known */
       nir_intrinsic_set_align(in, (in->intrinsic == nir_intrinsic_store_global ? in->src[0].ssa->bit_size : in->def.bit_size) / 8, 0);
@@ -1752,7 +1758,7 @@ paco_compile_once(const void *air_bytes, size_t air_size, const char *kernel,
       ralloc_free(s);
       return false;
    }
-   if (is_nvidia() && !strstr(kernel, "_windfall")) { /* nor Windfall's own blits, which see to it */
+   if ((is_nvidia() || is_intel()) && !strstr(kernel, "_windfall")) { /* nor Windfall's own blits, which see to it */
       struct buffer_align st = {.aligned = aligned, .lsb = _mesa_pointer_hash_table_create(NULL)};
       NIR_PASS(_, s, nir_opt_copy_prop);
       NIR_PASS(_, s, nir_opt_constant_folding);

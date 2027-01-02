@@ -3464,7 +3464,7 @@ static BOOL texture_cpu_copy(WindfallTexture *t, MTLRegion r, NSUInteger level, 
         return done;
     }
     /* whole rows go at once; the texels around a narrower region are read first and written back */
-    const BOOL whole = r.size.width == texture_size(t, level).width;
+    const BOOL whole = r.size.width == texture_size(t, level).width && !(gPol.intel && t->_layout.levels > 1); /* others lie beside it there */
     const NSUInteger maxRows = pitch < kStageBytes ? kStageBytes / pitch : 1;
     uint8_t *tmp = b->_host ? NULL : malloc((r.size.height < maxRows ? r.size.height : maxRows) * (uint64_t)pitch);
     if (!b->_host && !tmp) return NO;
@@ -3479,13 +3479,14 @@ static BOOL texture_cpu_copy(WindfallTexture *t, MTLRegion r, NSUInteger level, 
             const NSUInteger rows = r.size.height - y < maxRows ? r.size.height - y : maxRows;
             const uint64_t at = texture_at(t, slice + r.origin.z + z, level, 0, r.origin.y + y);
             uint8_t *texels = b->_host ? b->_host + at : tmp;
-            if (tmp && (!write || !whole)) ok = private_read(b, at, tmp, rows * (uint64_t)pitch);
+            const uint64_t span = (rows - 1) * (uint64_t)pitch + ((skip + rowBytes + 7) & ~7ull); /* the last row can be the texture's end */
+            if (tmp && (!write || !whole)) ok = private_read(b, at, tmp, span);
             for (NSUInteger i = 0; i < rows && ok; ++i) {
                 uint8_t *app = (uint8_t *)bytes + z * bytesPerImage + (y + i) * bytesPerRow, *row = texels + i * (uint64_t)pitch + skip;
                 if (write) memcpy(row, app, rowBytes);
                 else memcpy(app, row, rowBytes);
             }
-            if (tmp && write && ok) ok = private_write(b, at, tmp, rows * (uint64_t)pitch);
+            if (tmp && write && ok) ok = private_write(b, at, tmp, span);
             if (b->_managed && write) managed_dirty(b, at, at + (rows - 1) * (uint64_t)pitch + skip + rowBytes);
         }
     }
@@ -4298,7 +4299,8 @@ static void dump_file(const char *path, const void *bytes, size_t n) {
  * wide: one has more than 4 GiB from where it is bound. */
 static const WfVariant *pipeline_variant(WindfallComputePipeline *p, const uint32_t local[3],
                                               const uint32_t *tgLenIn, uint32_t odd, uint32_t odd64, BOOL wide, char *err, size_t errlen) {
-    if (!gPol.nvidia) odd = odd64 = 0; /* AMD's and Intel's code is the same for any offset */
+    if (!gPol.nvidia) odd64 = 0;
+    if (!gPol.nvidia && !gPol.intel) odd = 0; /* AMD's code is the same for any offset */
     os_unfair_lock_lock(&p->_lock);
     /* only the kernel's own threadgroup buffers matter, rounded as laid out */
     uint32_t tgLen[PACO_MAX_TG_BUFFERS] = {0};
