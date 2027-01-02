@@ -10,11 +10,11 @@ Windfall's driver for Intel's Arc B-series (Battlemage, Xe2), made on an Arc Pro
 | A context with its own address space for each program | Works, with the 3D checks | Works |
 | 3D: Mesa's anv and Zink over Windfall's kernel part | 72 of the renderer's 74 checks were right; one has a fix since, one is refused on purpose | Draws the desktop |
 | Sound | The codec plays a tone over DisplayPort; nobody has listened | Plays without an error to the DisplayPort monitor; nobody has listened |
-| Video engines: their own GuC, and jobs | Works | Not run yet |
-| Video decode | H.264 and HEVC with 8 or 10 bits: 7 small films, every pixel as ffmpeg has it | Not run yet: `serve` shares it with `windfall video PROGRAM` |
-| Video encode | H.264 and HEVC up to 4K, 11 films, read by the card and by ffmpeg, at worst 41 dB. A 4K picture takes the engine 13 ms and 9 ms | Not run yet: `serve` shares it with `windfall video PROGRAM` |
+| Video engines: their own GuC, and jobs | Works | Works |
+| Video decode | H.264 and HEVC with 8 or 10 bits: 7 small films, every pixel as ffmpeg has it | ffmpeg through `windfall video`, 1080p: 206 pictures per second of H.264, 310 of HEVC, all as ffmpeg's own decoder has them |
+| Video encode | H.264 and HEVC up to 4K, 11 films, read by the card and by ffmpeg, at worst 41 dB. A 4K picture takes the engine 13 ms and 9 ms | ffmpeg through `windfall video`, 1080p: 220 pictures per second of H.264, 216 of HEVC |
 
-What has "not run yet" passes against the simulated card (`ci/intel_sim.sh`, `ci/hda_sim.sh`), which can't tell whether a register's number is right.
+Everything also runs against the simulated card (`ci/intel_sim.sh`, `ci/hda_sim.sh`), which can't tell whether a register's number is right.
 
 ## Try it in Linux
 
