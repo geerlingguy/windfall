@@ -4492,6 +4492,7 @@ static WindfallComputePipeline *new_compute_pipeline(id device, id fn, id linked
         const uint32_t fit = file / ((vgprs + step - 1) / step * step);
         max = (NSUInteger)(fit > 16 ? 16 : fit) * 2 * 32;
     }
+    if (gPol.intel) max = 1024; /* a core runs 64 threads of 32 */
     if (max > 1024) max = 1024;
     if (descMax && descMax < max) max = descMax;
     p->_maxThreads = max;
