@@ -75,13 +75,13 @@ constexpr uint32_t kAnswer = 64 << 10;
 constexpr uint32_t pat(uint32_t np, uint32_t comp, uint32_t clos, uint32_t l3, uint32_t l4, uint32_t coh) {
     return np << 10 | comp << 9 | clos << 6 | l3 << 4 | l4 << 2 | coh;
 }
-constexpr uint32_t kPat[] = { // xe2_pat_table, without L3 class 3 (Wa_16023588340)
+constexpr uint32_t kPat[] = { // xe2_pat_table
     pat(0, 0, 0, 0, 3, 0), pat(0, 0, 0, 0, 3, 2), pat(0, 0, 0, 0, 3, 3), pat(0, 0, 0, 3, 3, 0), pat(0, 0, 0, 3, 0, 2), pat(0, 0, 0, 3, 3, 2),
     pat(1, 0, 0, 1, 3, 0), pat(0, 0, 0, 3, 0, 3), pat(0, 0, 0, 3, 0, 0), pat(0, 1, 0, 0, 3, 0), pat(0, 1, 0, 3, 0, 0), pat(1, 1, 0, 1, 3, 0),
     pat(0, 1, 0, 3, 3, 0), pat(0, 0, 0, 0, 0, 0), pat(0, 1, 0, 0, 0, 0), pat(1, 1, 0, 1, 1, 0), 0, 0, 0, 0,
     pat(0, 0, 1, 0, 3, 0), pat(0, 1, 1, 0, 3, 0), pat(0, 0, 1, 0, 3, 2), pat(0, 0, 1, 0, 3, 3), pat(0, 0, 2, 0, 3, 0), pat(0, 1, 2, 0, 3, 0),
-    pat(0, 0, 2, 0, 3, 2), pat(0, 0, 2, 0, 3, 3)};
-static_assert(std::size(kPat) == 28);
+    pat(0, 0, 2, 0, 3, 2), pat(0, 0, 2, 0, 3, 3), pat(0, 0, 3, 0, 3, 0), pat(0, 1, 3, 0, 3, 0), pat(0, 0, 3, 0, 3, 2), pat(0, 0, 3, 0, 3, 3)};
+static_assert(std::size(kPat) == 32);
 
 // xe2_mocs_table: 3 is uncached, and what the GuC uses. The rest of the 16 are as 4
 constexpr uint32_t kMocs[] = {3 << 2, 1 << 8 | 3 << 2, 1 << 8 | 3 << 4, 1 << 8 | 3 << 4 | 3 << 2, 1 << 8};
@@ -122,8 +122,8 @@ const char *firmware_error(uint32_t code) { // xe_guc_load_status
 } // namespace
 
 Guc::Guc(Bus &bus, const Identity &id, const Details &details, const std::vector<uint8_t> &file, uint16_t device, uint8_t revision)
-    : bus_(bus), file_(parse_guc(file)), bytes_(file), device_(uint32_t(device) << 16 | revision) {
-    if (id.graphics != 2001) fail("graphics %u.%02u: only 20.01 (B580, B570) is prepared here", id.graphics / 100, id.graphics % 100);
+    : bus_(bus), file_(parse_guc(file)), bytes_(file), device_(uint32_t(device) << 16 | revision), first_(id.graphics == 2001) {
+    if (!first_ && id.graphics != 2002) fail("graphics %u.%02u: only 20.01 and 20.02 are prepared here", id.graphics / 100, id.graphics % 100);
     constexpr uint32_t k64 = 64 << 10;
     tables_ = align(uint32_t(bytes_.size()), k64);
     private_ = tables_ + align(sizeof(Tables), k64);
@@ -148,11 +148,13 @@ void Guc::reset() { // xe_guc_reset
 
 void Guc::caches() { // xe_pat_init, xe_gt_enable_host_l2_vram, xe_mocs_init
     Steered all(bus_);
-    for (uint32_t i = 0; i < std::size(kPat); i++) all.wr32(pat_register(i), kPat[i]);
+    for (uint32_t i = 0; i < (first_ ? 28 : std::size(kPat)); i++) all.wr32(pat_register(i), kPat[i]);
     all.wr32(PAT_ATS, pat(0, 0, 0, 0, 3, 3));
     all.wr32(PAT_PTA, pat(0, 0, 0, 0, 3, 0));
-    all.wr32(XE2_GAMREQSTRM_CTRL, all.rd32(XE2_GAMREQSTRM_CTRL) | CG_DIS_CNTLBUS); // Wa_16023588340
-    all.wr32(XEHPC_L3CLOS_MASK_3, 0xf);
+    if (first_) { // Wa_16023588340. It also leaves L3 class 3 out of the table above
+        all.wr32(XE2_GAMREQSTRM_CTRL, all.rd32(XE2_GAMREQSTRM_CTRL) | CG_DIS_CNTLBUS);
+        all.wr32(XEHPC_L3CLOS_MASK_3, 0xf);
+    }
     for (uint32_t i = 0; i < 16; i++) all.wr32(XEHP_GLOBAL_MOCS + i * 4, kMocs[std::min(i, 4u)]);
 }
 
@@ -177,9 +179,9 @@ void Guc::reserve() {
 void Guc::map(bool on) { // xelpg_ggtt_pte_flags with index 2, xe_ggtt_set_pte_and_flush, xe_ggtt_invalidate
     for (uint32_t at = 0; at < size_; at += kPage) {
         bus_.wr64(kGgttEntries + (kGgtt + at) / kPage * 8, on ? (kVram + at) | XE_PAGE_PRESENT | XE_GGTT_PTE_DM | XELPG_GGTT_PTE_PAT1 : 0);
-        if (at / kPage % 1000 == 999) bus_.wr32(GMD_ID, 0); // Wa_22019338487: waits for the writes before it
+        if (first_ && at / kPage % 1000 == 999) bus_.wr32(GMD_ID, 0); // Wa_22019338487: waits for the writes before it
     }
-    bus_.wr32(GMD_ID, 0);
+    if (first_) bus_.wr32(GMD_ID, 0);
     mapped_ = on;
     bus_.rd32(VF_CAP_REG);
     bus_.wr32(PVC_GUC_TLB_INV_DESC1, 1 << 6);
@@ -222,8 +224,8 @@ void Guc::start() {
     fill();
     map(true);
 
-    // xe_guc_pc_raise_unslice: at its slowest the start takes much longer. 128 * 50 / 3 MHz is BMG_MERT_FREQ_CAP
-    const uint32_t fastest = std::min(bus_.rd32(MTL_RP_STATE_CAP) & 0x1ff, 128u);
+    // xe_guc_pc_raise_unslice: at its slowest the start takes much longer. 128 * 50 / 3 MHz is BMG_MERT_FREQ_CAP (Wa_22019338487)
+    const uint32_t fastest = std::min(bus_.rd32(MTL_RP_STATE_CAP) & 0x1ff, first_ ? 128u : 0x1ffu);
     bus_.wr32(RP_CONTROL, RPSWCTL_ENABLE);
     bus_.wr32(RPNSWREQ, fastest << 23);
     bus_.delay_us(200);

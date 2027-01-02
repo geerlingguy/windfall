@@ -105,6 +105,7 @@ struct GucCard final : Card {
     std::map<uint32_t, uint64_t> ggtt; // by page
     std::map<uint32_t, uint32_t> set;  // steered and GuC registers that were written
     std::vector<uint32_t> table{1, 1, 5, 2, 1, 20, 70, 2, 7, 8};
+    bool larger = false; // graphics 20.02, 32 GiB
     bool flushed = false, running = false, copied = false;
     int starts = 0, polls = 0, busy = 0, unflushed = 0;
     explicit GucCard(const std::vector<uint8_t> &f, Fault x = None) : fault(x), file(f) {
@@ -113,6 +114,14 @@ struct GucCard final : Card {
         regs[0x138000] = 171; // 2850 MHz
         regs[0xa168] = ~0u;
         regs[0xc014] = 0;
+    }
+    void enlarge() {
+        larger = true;
+        regs[0xd8c] = 20u << 22 | 2u << 14, regs[0x380d8c] = 13u << 22 | 1u << 14;
+        regs[0x4900] = 32u << 8 | 1, regs[0x9118] = 0x00ff00f0, regs[0x913c] = regs[0x9144] = ~0u;
+        const uint64_t ggtt = (32ull << 30) - (64ull << 20), share = (ggtt - (64ull << 20)) / 8 & ~0x3full;
+        regs[0x108100] = uint32_t(ggtt), regs[0x108104] = uint32_t(ggtt >> 32);
+        regs[0x8800] = uint32_t(share) | 1, regs[0x8804] = uint32_t(share >> 32);
     }
     uint32_t guc32(uint32_t at) { // what the GuC reads
         check(flushed, "the GuC used the GGTT before its old entries were dropped");
@@ -134,7 +143,7 @@ struct GucCard final : Card {
         return v;
     }
     static bool steeredRegister(uint32_t r) {
-        return (r >= 0x4000 && r < 0x4040) || r == 0x4194 || (r >= 0x47fc && r <= 0x4820) || (r >= 0x4848 && r < 0x4898) || r == 0xb1ac;
+        return (r >= 0x4000 && r < 0x4040) || r == 0x4194 || (r >= 0x47fc && r <= 0x4820) || (r >= 0x4848 && r < 0x48a8) || r == 0xb1ac;
     }
     uint32_t rd32(uint32_t r) override {
         if (r == 0x1901f8) return 0;
@@ -169,7 +178,7 @@ struct GucCard final : Card {
             check(v == 1u << 6, "PVC_GUC_TLB_INV_DESC1");
             set[r] = v;
         } else if (r == 0xcf7c) {
-            check(v == 1 && set[0xcf80] && !unflushed, "PVC_GUC_TLB_INV_DESC0");
+            check(v == 1 && set[0xcf80] && (larger || !unflushed), "PVC_GUC_TLB_INV_DESC0");
             flushed = true;
         } else if (r == 0x941c) {
             check(v == 1u << 3, "something other than the GuC was reset");
@@ -196,7 +205,7 @@ struct GucCard final : Card {
     void wr64(uint32_t r, uint64_t v) override {
         check(awake && r >= 8u << 20 && r < 16u << 20 && !(r & 7), "a GGTT write");
         check(!running, "the GGTT was changed under a running GuC");
-        check(++unflushed <= 1100, "too many GGTT writes in a row");
+        check(++unflushed <= 1100 || larger, "too many GGTT writes in a row");
         flushed = false;
         const uint32_t page = (r - (8u << 20)) / 8;
         if (v) ggtt[page] = v;
@@ -210,10 +219,11 @@ struct GucCard final : Card {
     void copy() {
         check(regs[0xc000] & 1, "the copy started without a reset");
         // caches
-        check(set[0x4000] == 0xc && set[0x400c] == 0x13c && set[0x403c] == 0x100 && set[0xb1ac] == 0xf && set[0x4194] & 64, "caches");
+        check(set[0x4000] == 0xc && set[0x400c] == 0x13c && set[0x403c] == 0x100, "caches");
+        check(larger ? !set.contains(0xb1ac) && !set.contains(0x4194) && set[0x48a4] == 0xcf : set[0xb1ac] == 0xf && set[0x4194] & 64 && !set.contains(0x4898), "workarounds");
         check(set[0x4808] == 0xf && set[0x4894] == 0x8f && set[0x480c] == 0x3c && set[0x4848] == 0x30 && set[0x4820] == 0xc && set[0x47fc] == 0xf, "PAT entries");
         check(set[0xc064] == 0x03008602 && set[0x13816c] == 1 && set[0xa168] == ~0x200u, "the GuC's own settings");
-        check(set[0xa008] == 128u << 23 && set[0xa024] == 0, "the clock");
+        check(set[0xa008] == (larger ? 171u : 128u) << 23 && set[0xa024] == 0, "the clock");
         // the file
         const uint32_t from = set[0xc300], code = (file32(24) - file32(4)) * 4;
         check(set[0xc304] == 8u << 16 && set[0xc308] == 0x2000 && set[0xc30c] == 7u << 16 && set[0xc310] == 128 + code, "the copy's addresses");
@@ -253,10 +263,13 @@ struct GucCard final : Card {
 };
 
 static void guc_tests(const std::vector<uint8_t> &file) {
+    for (const bool larger : {false, true})
     for (const auto fault : {GucCard::None, GucCard::LaterAnswer}) {
         GucCard card(file, fault);
+        if (larger) card.enlarge();
         const Identity id = identify(card);
         const Details d = details(card, id);
+        check(!larger || (d.vram == 32ull << 30 && d.computeCores == 32 && d.l3Nodes == 8), "the larger card");
         {
             Guc guc(card, id, d, file, 0xe20b, 0);
             for (int i = 1; i <= 2; i++) {
@@ -301,7 +314,7 @@ static void guc_tests(const std::vector<uint8_t> &file) {
     GucCard other(file);
     Identity id = identify(other);
     const Details d = details(other, id);
-    id.graphics = 2002;
+    id.graphics = 2004;
     refuses("only 20.01", [&] { Guc guc(other, id, d, file, 0xe212, 0); });
 }
 

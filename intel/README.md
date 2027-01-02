@@ -1,7 +1,7 @@
 # Intel cards
 
-**Nothing works yet, and no card has run this code.** It is the first two steps for Intel's Arc B-series (Battlemage, Xe2), on an Arc B580,
-in Linux: find out what the card is and whether it starts well, then start its firmware. macOS, Metal and a picture come later.
+**Nothing works yet, and no card has run this code.** It is the first two steps for Intel's Arc B-series (Battlemage, Xe2), for an Arc B580
+or Arc Pro B70, in Linux: find out what the card is and whether it starts well, then start its firmware. macOS, Metal and a picture come later.
 
 ## Try it
 
@@ -38,7 +38,7 @@ Each step ends with something to run. Linux comes first, because there a hang co
 
 | Step | Works when | Mostly from |
 |---|---|---|
-| 1. Identify (written) | `details` shows 12 GB and the same Xe cores as Linux | `xe_pci.c`, `xe_vram.c`, `xe_gt_topology.c` |
+| 1. Identify (written) | `details` shows the card's memory size and the same Xe cores as Linux | `xe_pci.c`, `xe_vram.c`, `xe_gt_topology.c` |
 | 2. Start the GuC (written) | It reports that it is ready, and starts again after a stop | `xe_ggtt.c`, `xe_guc.c`, `xe_guc_ads.c`, `xe_wa.c` |
 | 3. First compute shader | A fence and a small shader give the right results | `xe_guc_submit.c`, `xe_lrc.c`, `xe_pt.c` |
 | 4. Shader compiler | Metal kernels run on the card in Linux | Mesa's `src/intel/compiler`, behind the AIR front end that ACO and NAK have here |

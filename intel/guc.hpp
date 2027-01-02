@@ -44,6 +44,7 @@ private:
     GucFile file_;
     std::vector<uint8_t> bytes_;
     uint32_t device_;
+    bool first_; // graphics 20.01 (B580, B570), which needs workarounds that 20.02 (the larger chip) doesn't
     uint32_t tables_ = 0, private_ = 0, log_ = 0, answer_ = 0, size_ = 0; // offsets
     bool mapped_ = false;
 };
