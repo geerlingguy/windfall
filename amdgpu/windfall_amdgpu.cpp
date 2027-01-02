@@ -39,6 +39,7 @@
 #include "gfx9.hpp"
 #include "navi_rom.hpp"
 #include "polaris_rom.hpp"
+#include "vega10_rom.hpp"
 #include "soc15.hpp"
 #include "pm/windfall_pm.h"
 #include "video_server.hpp"
@@ -399,7 +400,11 @@ void open_hardware(Device &dev, [[maybe_unused]] Open why = Open::Look) {
             if (dev.rom.empty()) die("could not read the VBIOS from the card: set WINDFALL_ROM to a file with it");
             printf("Read the VBIOS from the card\n");
         } else if (windfall::amdgpu::is_vega10(dev.deviceId)) {
-            die("this host has no copy of the card's VBIOS: set WINDFALL_ROM to a file with it");
+            const windfall::amdgpu::CardLock lock;
+            dev.soc15 = true;
+            dev.rom = windfall::vega10_rom([&](uint32_t reg) { return dev.rd(reg); }, [&](uint32_t reg, uint32_t v) { dev.wr(reg, v); });
+            if (dev.rom.empty()) die("could not read the VBIOS from the card: set WINDFALL_ROM to a file with it");
+            printf("Read the VBIOS from the card\n");
         } else {
             dev.rom = read_navi_rom(dev);
             if (dev.rom.empty()) die("could not read the VBIOS from the card: set WINDFALL_ROM to a file with it");
