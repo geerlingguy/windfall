@@ -830,6 +830,10 @@ int start(const std::string &dir, double hold, const char *logs, const std::stri
     for (const int s : {SIGINT, SIGTERM, SIGHUP}) sigaction(s, &action, nullptr);
     signal(SIGPIPE, SIG_IGN);
     bus.allow_dma();
+    if (const char *const gen = getenv("WINDFALL_PCIE_GEN"); gen && *gen) { // for docks where the firmware falls back to gen 1
+        if (*gen < '2' || *gen > '4' || gen[1]) fail("WINDFALL_PCIE_GEN is 2, 3 or 4");
+        bus.info.pcieGen = uint8_t(*gen - '0');
+    }
     Gsp gsp(bus, bus.info, fw, std::move(rom));
     bool good = false;
     try {

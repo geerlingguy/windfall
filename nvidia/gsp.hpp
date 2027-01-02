@@ -50,6 +50,7 @@ struct PciInfo {
     uint32_t id = 0, subsystem = 0;        // (device << 16) | vendor
     uint8_t revision = 0;
     uint16_t busDevFn = 0;
+    uint8_t pcieGen = 0; // the fastest PCIe generation the firmware may use, 2 to 4, and it keeps to that while it starts. 0: as it likes
 };
 
 enum class Generation : uint8_t { Ampere, Ada, Blackwell }; // GA10x, AD10x, GB20x. Ada starts as Ampere does, with signed programs of its own
