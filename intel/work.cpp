@@ -501,8 +501,8 @@ std::vector<std::string> first_jobs(Guc &guc) {
     constexpr uint32_t kBytes = 1 << 20, kPitch = 4096;
     constexpr uint32_t XY_FAST_COPY_BLT = 2u << 29 | 0x42 << 22, kLinear32 = 3 << 24, kTile4 = 3u << 30, kMocs = 3 << 20;
     Space space(guc);
-    const uint32_t commands = guc.take(kPage), numbers = guc.take(kPage), from = guc.take(kBytes), to = guc.take(kBytes);
-    space.map(kCommands, Guc::kVram + commands, kPage);
+    const uint32_t commands = guc.take(kPage + Queue::kAhead), numbers = guc.take(kPage), from = guc.take(kBytes), to = guc.take(kBytes);
+    space.map(kCommands, Guc::kVram + commands, kPage + Queue::kAhead);
     space.map(kNumbers, Guc::kVram + numbers, kPage);
     space.map(kFrom, Guc::kVram + from, kBytes);
     space.map(kTo, Guc::kVram + to, kBytes);

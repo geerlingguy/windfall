@@ -665,6 +665,7 @@ struct WorkCard final : GucCard {
             const uint32_t w = next();
             if (w == 0x05000000) {
                 check(waited, "the end doesn't wait for the shaders");
+                check(job(at - 4 + (c.kind == 0 ? 4096 : 1024)), "nothing mapped where the engine reads ahead"); // a page fault on the real card
                 return true;
             }
             if (w == 0x7a000a04) {
@@ -756,9 +757,9 @@ static void work_tests(const std::vector<uint8_t> &file) {
             refuses("mapped already", [&] { space.map(5 << 20, 5ull << 30, 4096); });
             refuses("mapped already", [&] { space.map(6 << 20, 6ull << 30, 2 << 20); });
             refuses("can't map", [&] { space.map(1ull << 48, 0, 4096); });
-            const uint32_t batch = guc.take(4096);
+            const uint32_t batch = guc.take(8192);
             guc.set_word(batch, 0x05000000);
-            space.map(0x1000, Guc::kVram + batch, 4096);
+            space.map(0x1000, Guc::kVram + batch, 8192);
             {
                 Queue queue(guc, guc.engines()[1], 9, space); // many jobs: both rings go around
                 for (int i = 0; i < 600; i++) {

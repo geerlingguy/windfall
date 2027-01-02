@@ -26,7 +26,8 @@ public:
     Queue(Guc &guc, const Engine &engine, uint32_t id, const Space &space); // id: one that no other queue has
     ~Queue();
     Queue(const Queue &) = delete;
-    void submit(uint64_t batch); // commands in the space, which end with MI_BATCH_BUFFER_END
+    void submit(uint64_t batch); // commands in the space, which end with MI_BATCH_BUFFER_END. kAhead bytes after them must be mapped
+    static constexpr uint32_t kAhead = 4096; // the render engine reads that far ahead, others less (Mesa's engine_class_prefetch)
     void wait(uint32_t us);      // for everything submitted. Throws Error with what the GuC and the engine say
     bool done(); // all of it
     const Engine &engine() const { return engine_; }

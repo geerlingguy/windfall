@@ -25,11 +25,11 @@ class Shaders {
 public:
     Shaders(Guc &guc, const Details &details, uint32_t mocs)
         : guc_(guc), space_(guc), perCore_(details.unitsPerCore * kThreadsPerUnit), threads_(perCore_ * details.computeCores), mocs_(mocs), heap_(guc.take(kHeapBytes)),
-          blocks_(guc.take(kBlocksBytes)), batch_(guc.take(kBatchBytes)), data_(guc.take(kDataBytes)) {
+          blocks_(guc.take(kBlocksBytes)), batch_(guc.take(kBatchBytes + Queue::kAhead)), data_(guc.take(kDataBytes)) {
         const uint32_t cache = mocs == PACO_XE2_UNCACHED ? Space::kUncached : Space::kCached;
         space_.map(kHeap, Guc::kVram + heap_, kHeapBytes, cache);
         space_.map(kBlocks, Guc::kVram + blocks_, kBlocksBytes, cache);
-        space_.map(kBatch, Guc::kVram + batch_, kBatchBytes);
+        space_.map(kBatch, Guc::kVram + batch_, kBatchBytes + Queue::kAhead);
         space_.map(kData, Guc::kVram + data_, kDataBytes, cache);
         if (details.usable < kScratchVram + kScratchBytes) fail("too little VRAM");
         space_.map(kScratch, kScratchVram, kScratchBytes, cache);
@@ -44,7 +44,7 @@ public:
         paco_header h;
         memcpy(&h, file, sizeof h);
         constexpr uint32_t header = sizeof h / 4;
-        if (h.magic != PACO_MAGIC || h.version != PACO_VERSION || h.gfx != PACO_XE2 || N != header + h.code_dw || N * 4 > kHeapBytes) fail("not a kernel for this card");
+        if (h.magic != PACO_MAGIC || h.version != PACO_VERSION || h.gfx != PACO_XE2 || N != header + h.code_dw || N * 4 > kHeapBytes - 4096) fail("not a kernel for this card");
         if (uint64_t(h.scratch_bytes_per_wave) * PACO_XE2_SCRATCH_THREADS > kScratchBytes) fail("the kernel needs too much scratch memory");
         for (uint32_t i = 0; i < h.code_dw; i++) guc_.set_word(heap_ + i * 4, file[header + i]);
         paco_xe2_grid g{};
