@@ -215,6 +215,7 @@ struct wf_display {
 #define WF_EXIT_REPLUGGED 75           /* a tool's exit status after REPLUG: worth another start once the card is back */
 #define WF_CAP_GFX10_1 (1u << 21)      /* with WF_CAP_GFX10: a GFX10.1 card (RDNA1), whose shaders and display engine differ */
 #define WF_CAP_DISPLAYS (1u << 22)     /* with WF_CAP_SCANOUT and DISPLAY: the host has a display for each of several monitors on the card */
+#define WF_CAP_INTEL (1u << 23)        /* an Intel Battlemage card runs (windfall_intel.h). As with WF_CAP_NVIDIA, INFO out[0] is 0, and buffers hold its own commands */
 #define WF_GLYPH_SIDE 128u             /* SCREEN */
 #define WF_PUSH_MAX 128u               /* entries in one PUSH */
 #define WF_PUSH_COPY 1u                /* PUSH in[0], WAIT in[2] */

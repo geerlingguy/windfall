@@ -4,6 +4,8 @@
 #include "awake.hpp"
 #include "tables.hpp"
 
+#include "../include/windfall_intel.h"
+
 #include <bit>
 #include <cstring>
 
@@ -15,7 +17,8 @@ constexpr uint32_t kPage = 4096;
 // Where things are in the part of the GuC's memory that only jobs need. kExtra in guc.cpp is its size
 constexpr uint32_t kRegisters = 0, kNoCapture = 0x1000, kWorkarounds = 0x2000, kGolden = 0x4000;
 constexpr uint32_t kSendState = 0x10000, kReceiveState = 0x10800, kSend = 0x11000, kReceive = 0x12000;
-constexpr uint32_t kSendBytes = 4 << 10, kReceiveBytes = 128 << 10;
+static_assert(kSend - kSendState == WF_XE_SEND_QUEUE);
+constexpr uint32_t kSendBytes = WF_XE_SEND_DWORDS * 4, kReceiveBytes = 128 << 10;
 constexpr uint32_t kFaults = 0x40000, kFaultBytes = 64 << 10;
 constexpr uint32_t kHead = 0, kTail = 4, kState = 8; // guc_ct_buffer_desc
 
@@ -100,9 +103,6 @@ const char *name(uint32_t action) {
 // instructions/xe_mi_commands.h, xe_gpu_commands.h
 constexpr uint32_t MI_ARB_CHECK = 0x5 << 23, MI_ARB_ON_OFF = 0x8 << 23, MI_BATCH_BUFFER_END = 0xa << 23, MI_STORE_DATA_IMM = 0x20 << 23;
 constexpr uint32_t MI_LOAD_REGISTER_IMM = 0x22 << 23, MI_FLUSH_DW = 0x26 << 23, MI_BATCH_BUFFER_START = 0x31 << 23;
-constexpr uint32_t kPipeControl = 3u << 29 | 3 << 27 | 2 << 24 | (6 - 2);
-// PIPE_CONTROL_3D_ENGINE_FLAGS, which a compute engine doesn't have
-constexpr uint32_t k3d = 1 << 12 | 1 << 0 | 1 << 28 | 1 << 13 | 1 << 1 | 1 << 17 | 1 << 25 | 1 << 4 | 1 << 19;
 
 // reg_offsets for Xe2: what a context keeps of an engine's registers, as the list of writes that the engine replays
 void registers(std::vector<uint32_t> &image, const Engine &e) {
@@ -264,8 +264,9 @@ void Guc::tell(const std::vector<uint32_t> &action) { // h2g_write
     }
     await_space(words);
     fence_ = (fence_ + 1) & 0x7fff;
-    set_word(queue + sendTail_ * 4, fence_ << 16 | uint32_t(action.size()));
-    set_word(queue + sendTail_ * 4 + 4, 2u << 28 | action[0]); // GUC_HXG_TYPE_FAST_REQUEST: it answers only when it refuses
+    uint32_t start[WF_XE_MESSAGE_DWORDS];
+    wf_xe_message(start, fence_, action[0], uint32_t(action.size()) - 1);
+    for (uint32_t i = 0; i < WF_XE_MESSAGE_DWORDS; i++) set_word(queue + (sendTail_ + i) * 4, start[i]);
     for (uint32_t i = 1; i < action.size(); i++) set_word(queue + (sendTail_ + 1 + i) * 4, action[i]);
     word(queue + sendTail_ * 4); // all of it has to be there before the tail moves
     sendTail_ = (sendTail_ + words) % room;
@@ -418,17 +419,8 @@ void Queue::submit(uint64_t batch) {
         add({MI_BATCH_BUFFER_START | 1 << 8 | 1, low, high});
         add({MI_FLUSH_DW | 1 << 14 | 2, done | 1 << 2, 0, n});
     } else { // __emit_job_gen12_render_compute
-        const uint32_t without = engine_.kind == kCompute ? k3d : 0;
-        // CS stall, TLB, and the command, instruction, texture, vertex, constant and state caches
-        const uint32_t drop = (1 << 20 | 1 << 18 | 1 << 29 | 1 << 11 | 1 << 10 | 1 << 4 | 1 << 3 | 1 << 2 | 1 << 14 | 1 << 21) & ~without;
-        add({MI_ARB_CHECK | 1 << 8 | 1});
-        add({kPipeControl | (drop & 1 << 4 ? 1u << 10 : 0), drop, 0x34 * 4, 0, 0, 0});
-        add({MI_ARB_CHECK | 1 << 8});
-        add({MI_STORE_DATA_IMM | 1 << 22 | 2, started, 0, n});
-        add({MI_BATCH_BUFFER_START | 1 << 8 | 1, low, high});
-        // CS stall, and the tile, render target, depth, data and other caches written back
-        add({kPipeControl | 1 << 9, (1 << 20 | 1 << 28 | 1 << 12 | 1 << 0 | 1 << 5 | 1 << 7) & ~without, 0, 0, 0, 0});
-        add({kPipeControl, 1 << 20 | 1 << 24 | 1 << 14 | 1 << 7, done, 0, n, 0});
+        w.resize(WF_XE_JOB_DWORDS);
+        w.resize(wf_xe_job(w.data(), engine_.kind == kCompute, 1, batch, started, done, n));
     }
     if (w.size() % 2) w.push_back(0); // the tail is in 8 bytes
     emit(w);
