@@ -15,6 +15,7 @@ cat >"$dir/job.plist" <<END
 <plist version="1.0"><dict>
 <key>Label</key><string>$name</string>
 <key>ProgramArguments</key><array><string>$dir/test</string><string>serve</string></array>
+<key>LimitLoadToSessionType</key><string>Background</string>
 <key>MachServices</key><dict><key>$name</key><true/></dict>
 </dict></plist>
 END
