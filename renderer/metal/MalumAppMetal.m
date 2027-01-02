@@ -109,8 +109,10 @@ static BOOL app_blender_family(NSInteger f) {
 /* To find out what a program needs: WINDFALL_APP_FAMILIES=2002,5001 has it see these families too, and tells of each one that it asks
  * for. They promise more than works here, so it is only for tests */
 static BOOL app_test_family(NSInteger f, BOOL known) {
-    const char *p = getenv("WINDFALL_APP_FAMILIES");
-    if (!p) return known;
+    static const char *const none = "-", *families; /* read once: ANGLE asks twice for every draw */
+    if (!families) families = getenv("WINDFALL_APP_FAMILIES") ? getenv("WINDFALL_APP_FAMILIES") : none;
+    const char *p = families;
+    if (p == none) return known;
     BOOL listed = NO;
     while (*p && !listed) {
         NSInteger v = 0;
