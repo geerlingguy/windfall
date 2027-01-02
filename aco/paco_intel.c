@@ -163,6 +163,20 @@ store_bytes(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* NIR shifts by 32-bit counts. air2nir.c leaves narrower ones, which brw stops at */
+static bool
+widen_counts(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_ishl && alu->op != nir_op_ishr && alu->op != nir_op_ushr) || nir_src_bit_size(alu->src[1].src) == 32)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *count = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_src_rewrite(&alu->src[1].src, count);
+   for (unsigned i = 0; i < alu->def.num_components; i++)
+      alu->src[1].swizzle[i] = i;
+   return true;
+}
+
 /* The bytes of the code without its tables, 0 if it failed */
 static uint32_t
 compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_nir, struct paco_kernel *out, char *err, size_t errlen)
@@ -173,6 +187,7 @@ compile(const struct compiler *c, nir_shader *s, const char *kernel, bool print_
    union brw_any_prog_key key = {0};
    const uint16_t *size = s->info.workgroup_size;
 
+   NIR_PASS(_, s, nir_shader_alu_pass, widen_counts, nir_metadata_control_flow, NULL);
    if (!strncmp(kernel, "pectin_", 7))
       NIR_PASS(_, s, nir_shader_intrinsics_pass, store_bytes, nir_metadata_none, NULL);
    if (tables)
