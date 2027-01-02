@@ -85,9 +85,9 @@ std::string Shared::watch(uint32_t us) {
     const auto read = [&](uint64_t at) { return at >= kAddress && at - kAddress < usable_ ? bus.vram32((at - kAddress) & ~3ull) : 0; };
     const uint32_t base = engine().base;
     const uint64_t at = bus.rd32(base + 0x74) | uint64_t(bus.rd32(base + 0x5c)) << 32; // RING_ACTHD
-    char t[256];
-    snprintf(t, sizeof t, "job %u takes long. The engine is at 0x%llx of the batch at 0x%llx, INSTDONE 0x%08x, SC_INSTDONE 0x%08x. Its last kernels:", done + 1, (unsigned long long)at,
-             (unsigned long long)batch, bus.rd32(base + 0x6c), bus.rd32(0x7100));
+    char t[384];
+    snprintf(t, sizeof t, "job %u takes long. The engine is at 0x%llx of the batch at 0x%llx, command 0x%08x, INSTDONE 0x%08x, SC_INSTDONE 0x%08x, CS_CHICKEN1 0x%x, EXECLIST_STATUS 0x%08x 0x%08x. Its last kernels:", done + 1,
+             (unsigned long long)at, (unsigned long long)batch, bus.rd32(base + 0x68), bus.rd32(base + 0x6c), bus.rd32(0x7100), bus.rd32(base + 0x580), bus.rd32(base + 0x234), bus.rd32(base + 0x238));
     std::vector<std::string> kernels;
     uint64_t heap = 0;
     for (uint64_t p = batch; p < batch + (4 << 20) && !(at > batch && p > at);) { // if the engine is elsewhere, all

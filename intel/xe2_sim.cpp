@@ -945,7 +945,7 @@ static void work_tests(const std::vector<uint8_t> &file) {
                 check(shared.engine().kind == 4, "the programs' jobs on the engine that draws");
                 wf_xe_job(job, 1, 0, address, 0, h[5] + h[3] + 64, 1); // kTurnFence in kernel/windfall_accel.cpp
                 for (uint32_t i = 0; i < WF_XE_JOB_DWORDS; i++) card.set_vram32(h[0] + (h[2] + i) * 4, job[i]);
-                for (const uint32_t r : {0x74, 0x5c, 0x6c}) card.regs[shared.engine().base + r] = 0;
+                for (const uint32_t r : {0x74, 0x5c, 0x68, 0x6c, 0x580, 0x234, 0x238}) card.regs[shared.engine().base + r] = 0;
                 card.regs[0x7100] = 0;
                 const std::string slow = shared.watch(0);
                 char hash[16];
