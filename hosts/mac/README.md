@@ -26,7 +26,7 @@ does; comma.ai's chestnut, as shipped, does not. Most tests ran on an M4 Mac min
 
 Skip this unless Windfall asks for the file.
 
-The VBIOS is a small chip on the card with the card's own settings, such as its power limits and ports. Windfall reads it from the card. If that fails, it needs a copy, which you can save on a Linux computer with the card in it:
+The VBIOS is a small chip on the card with the card's own settings, such as its power limits and ports. Windfall reads it from the card at each start, and keeps a copy in `~/Library/Caches/Windfall/VBIOS` for commands that come later, such as `modeset`. If that fails, it needs a copy, which you can save on a Linux computer with the card in it:
 
 1. Find the card's address, such as `0000:03:00.0`:
 

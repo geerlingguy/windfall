@@ -4,8 +4,12 @@
 // a copy (amdgpu_soc15_read_bios_from_rom in amdgpu_bios.c, v6.18; offsets from smuio_11_0_0_offset.h, smuio_11_0_6_offset.h
 // and nbio_4_3_0_offset.h). It works before ASIC_Init, once the card's own boot firmware has finished: that leaves the
 // table that says where the blocks are. rd and wr take dword offsets, vram takes a byte offset.
+// Only while nothing else uses the card: the SMU's firmware shares the block, and a hang of a running card about a minute
+// after a write to ROM_INDEX is not explained yet. So each start keeps a copy in a file for the commands that come later.
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace windfall {
@@ -46,6 +50,14 @@ template <class Vram> NaviRom find_navi_rom(Vram vram, uint64_t vramBytes) {
     return r;
 }
 
+// The first image: its header, and its bytes add up to 0. A file can have more behind it.
+inline bool whole_rom(const std::vector<uint8_t> &rom) {
+    if (rom.size() < 512 || rom[0] != 0x55 || rom[1] != 0xaa || !rom[2] || rom.size() < size_t(rom[2]) * 512) return false;
+    uint8_t sum = 0;
+    for (size_t i = 0; i < size_t(rom[2]) * 512; ++i) sum = uint8_t(sum + rom[i]);
+    return !sum;
+}
+
 // Empty: not a ROM image, or not read right
 template <class Read, class Write> std::vector<uint8_t> navi_rom(Read rd, Write wr, const NaviRom &r) {
     std::vector<uint8_t> out;
@@ -60,9 +72,28 @@ template <class Read, class Write> std::vector<uint8_t> navi_rom(Read rd, Write 
             bytes = size_t(out[2]) * 512;
         }
     }
-    uint8_t sum = 0;
-    for (const uint8_t b : out) sum = uint8_t(sum + b);
-    if (out.size() != bytes || sum) out.clear();
+    if (out.size() != bytes || !whole_rom(out)) out.clear();
+    return out;
+}
+
+// The copy: written beside the old one first, so that nobody reads half of it
+inline bool save_rom_copy(const std::string &path, const std::vector<uint8_t> &rom) {
+    const std::string fresh = path + ".new";
+    FILE *f = fopen(fresh.c_str(), "wb");
+    if (!f) return false;
+    const bool written = fwrite(rom.data(), 1, rom.size(), f) == rom.size();
+    if (fclose(f) || !written || rename(fresh.c_str(), path.c_str())) return remove(fresh.c_str()), false;
+    return true;
+}
+// Empty: there is none, or it is damaged
+inline std::vector<uint8_t> load_rom_copy(const std::string &path) {
+    std::vector<uint8_t> out;
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return out;
+    uint8_t buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    if (!whole_rom(out)) out.clear();
     return out;
 }
 
