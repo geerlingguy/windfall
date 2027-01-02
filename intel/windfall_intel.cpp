@@ -132,12 +132,13 @@ int show(bool more) {
     printf("graphics %u.%02u step %u, media %u.%02u step %u%s\n", id.graphics / 100, id.graphics % 100, id.graphicsStep, id.media / 100,
            id.media % 100, id.mediaStep, id.known ? "" : ": NOT a Battlemage's");
     printf("the card's own firmware: start %s (%u), VRAM %s\n", id.bootFailed ? "FAILED" : "without a failure", id.bootStatus, id.vramReady ? "ready" : "NOT ready");
-    printf("temperature: %u C, VRAM %u C\n", id.packageTemperature, id.vramTemperature);
+    printf("VRAM temperature: %u C\n", id.vramTemperature);
     fflush(stdout);
     if (!more) return id.known && !id.bootFailed && id.vramReady ? 0 : 1;
     const Details d = details(bus, id);
     printf("VRAM %" PRIu64 " MiB, %" PRIu64 " MiB of it usable, GGTT at 0x%" PRIx64 "\n", d.vram >> 20, d.usable >> 20, d.ggtt);
     printf("Xe cores: %u for graphics, %u for compute, with %u vector engines each; %u L3 nodes\n", d.geometryCores, d.computeCores, d.unitsPerCore, d.l3Nodes);
+    printf("GPU temperature: %u C (register 0x%08x)\n", d.packageTemperature & 0xff, d.packageTemperature);
     printf("GuC status 0x%08x: %s\n", d.guc, d.gucInReset ? "in reset" : "NOT in reset");
     if (bus.bar2Size < d.vram) printf("the CPU sees only %" PRIu64 " MiB of the VRAM at a time\n", bus.bar2Size >> 20);
     return 0;

@@ -35,7 +35,7 @@ struct Identity {
     uint32_t bootStatus = 0;  // of the card's own firmware (pcode)
     bool bootFailed = false;
     bool vramReady = false;   // trained by that firmware. Nothing else of the card may be touched before
-    uint32_t packageTemperature = 0, vramTemperature = 0; // degrees Celsius
+    uint32_t vramTemperature = 0; // degrees Celsius
 };
 Identity identify(Bus &bus); // only reads
 
@@ -46,6 +46,7 @@ struct Details {
     uint32_t l3Nodes = 0;
     uint32_t guc = 0;              // GUC_STATUS
     bool gucInReset = false;
+    uint32_t packageTemperature = 0; // BMG_PACKAGE_TEMPERATURE, degrees Celsius in the low 8 bits. The B70 gave 0 while asleep
 };
 // Wakes the graphics part up for a moment, which writes to its FORCEWAKE and steering registers and to no others. Throws Error
 // if the card hasn't started, or if the numbers contradict each other.

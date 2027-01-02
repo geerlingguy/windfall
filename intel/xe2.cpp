@@ -74,7 +74,6 @@ Identity identify(Bus &bus) {
     id.bootStatus = bus.rd32(PCODE_SCRATCH0) >> 1 & 7;
     id.bootFailed = id.bootStatus == kCriticalFailure || id.bootStatus == kNonCriticalFailure;
     id.vramReady = bus.rd32(GU_CNTL) & LMEM_INIT;
-    id.packageTemperature = bus.rd32(BMG_PACKAGE_TEMPERATURE) & 0xff;
     id.vramTemperature = bus.rd32(BMG_VRAM_TEMPERATURE) & 0xff;
     return id;
 }
@@ -92,6 +91,7 @@ Details details(Bus &bus, const Identity &id) {
     d.unitsPerCore = uint32_t(std::popcount(bus.rd32(XELP_EU_ENABLE) & 0xff));
     d.guc = bus.rd32(GUC_STATUS);
     d.gucInReset = d.guc & 1; // GS_MIA_IN_RESET
+    d.packageTemperature = bus.rd32(BMG_PACKAGE_TEMPERATURE);
     d.ggtt = uint64_t(bus.rd32(GSMBASE + 4)) << 32 | bus.rd32(GSMBASE);
     uint32_t range, low, high;
     {

@@ -63,6 +63,7 @@ struct Card : Bus {
         const bool always = r >= 0x40000 || r == 0xd8c;
         if (!always) check(awake, "a graphics register was read while the card sleeps");
         if (r == 0x4900 || r == 0x8800 || r == 0x8804) check(locked && steered, "a steered register was read without the selector");
+        if (r == 0x138434 && !awake) return 0; // as the real B70
         return regs[r];
     }
     void wr32(uint32_t r, uint32_t v) override {
@@ -800,11 +801,12 @@ int main(int argc, char **argv) {
         const Identity id = identify(card);
         check(card.writes == 0, "identify wrote to the card");
         check(id.known && id.graphics == 2001 && id.media == 1301 && id.graphicsStep == 4, "versions");
-        check(!id.bootFailed && id.vramReady && id.packageTemperature == 41 && id.vramTemperature == 46, "state");
+        check(!id.bootFailed && id.vramReady && id.vramTemperature == 46, "state");
         const Details d = details(card, id);
         check(!card.awake && !card.locked, "the card was left awake or locked");
         check(d.vram == 12ull << 30 && d.ggtt == (12ull << 30) - (64ull << 20) && d.usable == d.ggtt - (24ull << 20), "VRAM");
         check(d.geometryCores == 20 && d.computeCores == 20 && d.unitsPerCore == 8 && d.l3Nodes == 6 && d.gucInReset, "fuses");
+        check((d.packageTemperature & 0xff) == 41, "temperature");
     }
     for (const uint32_t nodes : {5u, 4u}) { // a share that isn't a whole number of 64 bytes
         Card card;
